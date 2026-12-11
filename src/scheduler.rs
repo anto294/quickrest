@@ -93,7 +93,7 @@ impl Scheduler {
                 key: format!("plan:{}", plan.id),
                 cron: plan.schedule.clone(),
                 kind: BACKUP,
-                repo: plan.repo.clone(),
+                repo: plan.id.clone(),
                 plan: Some(plan.id.clone()),
                 run_missed: plan.run_missed,
             });
@@ -239,7 +239,7 @@ mod tests {
     use super::*;
     use crate::procs::LogBuffer;
     use crate::restic::tests::fake_restic;
-    use crate::store::tests::store_in;
+    use crate::store::tests::{local_storage, plan_on, store_in};
     use chrono::{Local, TimeZone};
     use serde_json::json;
     use std::sync::Mutex;
@@ -248,19 +248,15 @@ mod tests {
     async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
         let store = Arc::new(store_in(dir));
         store.set_global_key("global-key-123").await.unwrap();
-        let url = dir.join("repos/main").to_string_lossy().into_owned();
-        let (repo, change) = store
-            .check_repo(None, &json!({"name": "Main", "url": url, "prune_schedule": "30 4 * * *"}))
-            .unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
-        let data = dir.join("data").to_string_lossy().into_owned();
-        let plan = store
-            .save_plan(
-                None,
-                &json!({"name": "Data", "repo": repo.id, "paths": [data], "schedule": "0 3 * * *", "run_missed": true}),
-            )
-            .await
-            .unwrap();
+        let disk = local_storage(&store, dir, "disk").await;
+        let plan = plan_on(
+            &store,
+            dir,
+            &disk,
+            "main",
+            json!({"schedule": "0 3 * * *", "run_missed": true, "prune_schedule": "30 4 * * *"}),
+        )
+        .await;
         let (restic, _) = fake_restic(dir);
         let engine = Engine::new(
             store,
@@ -270,7 +266,7 @@ mod tests {
             dir.join("tmp"),
             false,
         );
-        (engine, repo.id, plan.id)
+        (engine, plan.id.clone(), plan.id)
     }
 
     /// A local time of today as a timestamp.

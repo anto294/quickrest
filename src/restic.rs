@@ -1,7 +1,7 @@
 //! Run restic: the only place a restic command line and its environment are built.
 //!
-//! Every run gets an environment made from scratch (base_env, then the repository's own
-//! variables, names of config::BACKEND_ENV only), never the core's. The repository and its
+//! Every run gets an environment made from scratch (base_env, then the secrets of the
+//! repository's storage, names of config::REST_ENV only), never the core's. The repository and its
 //! password go in RESTIC_REPOSITORY and RESTIC_PASSWORD, never on the command line (other
 //! users of the host see command lines in /proc; only root reads a root process's
 //! environment). Values from the user only ever come after "--" or as "--flag=value" in one

@@ -1,8 +1,13 @@
-//! The configuration: repositories, backup plans, rclone remotes and settings, and the only place their values are checked.
+//! The configuration: storages, backup plans and settings, and the only place their values are checked.
 //!
 //! Every value that reaches a restic command line, its environment or a path of the host goes
 //! through here, and a problem is reported as {field, code, params}, translated as
 //! error.<code> by the page. Nothing is fixed up silently.
+//!
+//! A storage is where backups go: a local folder, a restic REST server, or any backend of
+//! rclone. Each plan has its own restic repository: a path inside a storage (and one more
+//! for each replica). The repositories are not part of the document: they are derived from
+//! the plans (Config::repos), so two plans never share one.
 //!
 //! What the core may touch is set by the environment, never by the page (a gateway taken
 //! over can send any configuration):
@@ -10,23 +15,23 @@
 //! - BACKUP_ROOTS: the folders a plan may back up;
 //! - RESTORE_ROOTS: the folders a restore may write into (always a new subfolder, never
 //!   over existing files);
-//! - REPO_ROOTS: the folders a local repository may live in.
+//! - REPO_ROOTS: the folders a local storage may live in.
 //!
 //! Unset means none. Paths are compared once cleaned, and again, at run time, as real paths
 //! (paths.rs), so a link cannot lead out of a root.
 //!
-//! Secrets (the global encryption key and the repositories' own, backend keys, the secret
-//! options of rclone remotes, the notification address, the health check addresses) are not
-//! part of this document: vault.rs keeps them, and the API takes them write-only.
+//! Secrets (the global encryption key and the repositories' own, the secret options of the
+//! storages, the notification address, the health check addresses) are not part of this
+//! document: vault.rs keeps them, and the API takes them write-only.
 //!
 //! The encryption key: every repository uses the global key, unless own_key is set, and then
 //! its own (vault).
 //!
-//! rclone remotes are configured here too (rclone.rs writes rclone.conf from them): a type of
-//! RCLONE_TYPES and only the options it lists. Never an option that names a program or a file
-//! of the host (sftp's ssh, *_command, service_account_file, key_file...), nor the local,
-//! alias or union types: as root, any of those would run a program or read or write any file
-//! for whoever controls the configuration.
+//! rclone storages take a type of RCLONE_TYPES and only the options it lists (rclone.rs
+//! writes rclone.conf from them). Never an option that names a program or a file of the host
+//! (sftp's ssh, *_command, service_account_file, key_file...), nor the local, alias or union
+//! types: as root, any of those would run a program or read or write any file for whoever
+//! controls the configuration.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,44 +44,10 @@ use serde_json::{Map, Value, json};
 use crate::consts::Env;
 use crate::{cron, notify, random, text};
 
-/// The variables a repository may set for restic, rclone or ssh: the keys of the cloud
-/// backends. Never one that names a file or a program restic would read or run
-/// (AWS_SHARED_CREDENTIALS_FILE, GOOGLE_APPLICATION_CREDENTIALS, RESTIC_PASSWORD_COMMAND...).
-pub const BACKEND_ENV: &[&str] = &[
-    "AWS_ACCESS_KEY_ID",
-    "AWS_SECRET_ACCESS_KEY",
-    "AWS_SESSION_TOKEN",
-    "AWS_DEFAULT_REGION",
-    "RESTIC_S3_STORAGE_CLASS",
-    "B2_ACCOUNT_ID",
-    "B2_ACCOUNT_KEY",
-    "AZURE_ACCOUNT_NAME",
-    "AZURE_ACCOUNT_KEY",
-    "AZURE_ACCOUNT_SAS",
-    "AZURE_ENDPOINT_SUFFIX",
-    "GOOGLE_PROJECT_ID",
-    "GOOGLE_ACCESS_TOKEN",
-    "OS_AUTH_URL",
-    "OS_REGION_NAME",
-    "OS_USERNAME",
-    "OS_USER_ID",
-    "OS_PASSWORD",
-    "OS_TENANT_ID",
-    "OS_TENANT_NAME",
-    "OS_USER_DOMAIN_NAME",
-    "OS_USER_DOMAIN_ID",
-    "OS_PROJECT_NAME",
-    "OS_PROJECT_DOMAIN_NAME",
-    "OS_PROJECT_DOMAIN_ID",
-    "OS_TRUST_ID",
-    "OS_APPLICATION_CREDENTIAL_ID",
-    "OS_APPLICATION_CREDENTIAL_NAME",
-    "OS_APPLICATION_CREDENTIAL_SECRET",
-    "OS_STORAGE_URL",
-    "OS_AUTH_TOKEN",
-    "RESTIC_REST_USERNAME",
-    "RESTIC_REST_PASSWORD",
-];
+/// The secret options of a REST server storage: restic reads them from its environment.
+pub const REST_ENV: &[&str] = &["RESTIC_REST_USERNAME", "RESTIC_REST_PASSWORD"];
+/// The kinds of storage.
+pub const STORAGE_KINDS: &[&str] = &["local", "rest", "rclone"];
 /// restic's compression modes.
 const COMPRESSION: &[&str] = &["auto", "off", "max"];
 /// The notification formats.
@@ -86,8 +57,14 @@ const NOTIFY_ON: &[&str] = &["failure", "always", "never"];
 /// The languages of the notifications (those of the page).
 // English only for now: the other translations come later.
 pub const LANGUAGES: &[&str] = &["en"];
-/// Heavy operations (backup, prune, check) at once, at most.
-const MAX_CONCURRENT: i64 = 4;
+/// Heavy operations (backup, prune, check) at once on the whole node, at most.
+const MAX_CONCURRENT: i64 = 64;
+/// Heavy operations at once on one storage, at most.
+const MAX_STORAGE_CONCURRENT: i64 = 32;
+/// Parts of the path of a repository inside its storage, at most.
+const MAX_REPO_DEPTH: usize = 16;
+/// The longest part of that path.
+const MAX_REPO_PART: usize = 128;
 /// The longest name.
 const MAX_NAME: usize = 80;
 /// Paths of a plan, at most.
@@ -203,38 +180,6 @@ static SIZE: LazyLock<Regex> = LazyLock::new(|| whole("[0-9]{1,12}[KMGT]?"));
 static WITHIN: LazyLock<Regex> = LazyLock::new(|| whole("(?:[0-9]{1,5}y)?(?:[0-9]{1,5}m)?(?:[0-9]{1,5}d)?(?:[0-9]{1,6}h)?"));
 /// --read-data-subset.
 static SUBSET: LazyLock<Regex> = LazyLock::new(|| whole(r"[0-9]{1,3}(?:\.[0-9]{1,3})?%|[1-9][0-9]{0,4}/[1-9][0-9]{0,4}"));
-/// sftp:user@host:/path.
-static SFTP: LazyLock<Regex> = LazyLock::new(|| {
-    whole(
-        r"sftp:(?:(?P<user>[A-Za-z0-9_][A-Za-z0-9_.-]{0,63})@)?(?P<host>[A-Za-z0-9][A-Za-z0-9.-]{0,252}|\[[0-9A-Fa-f:.]+\]):(?P<path>\S+)",
-    )
-});
-/// sftp://user@host:port//path.
-static SFTP_URL: LazyLock<Regex> = LazyLock::new(|| {
-    whole(
-        r"sftp://(?:(?P<user>[A-Za-z0-9_][A-Za-z0-9_.-]{0,63})@)?(?P<host>[A-Za-z0-9][A-Za-z0-9.-]{0,252}|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?/(?P<path>\S*)",
-    )
-});
-/// A bucket or container name.
-const BUCKET: &str = r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}";
-/// The cloud backends with a bucket.
-static BUCKETS: LazyLock<[Regex; 5]> = LazyLock::new(|| {
-    [
-        whole(&format!(r"b2:{BUCKET}(?::\S*)?")),
-        whole(&format!(r"azure:{BUCKET}:/\S*")),
-        whole(&format!(r"gs:{BUCKET}:/\S*")),
-        whole(&format!(r"swift:{BUCKET}:/\S*")),
-        whole(&format!(
-            r"s3:[A-Za-z0-9][A-Za-z0-9.-]{{0,252}}(?::[0-9]{{1,5}})?/{BUCKET}(?:/\S*)?"
-        )),
-    ]
-});
-/// An rclone remote by name only: never a connection string (":s3,provider=...:"), which sets any option of rclone.
-pub static RCLONE: LazyLock<Regex> =
-    LazyLock::new(|| whole(r"rclone:(?P<remote>[A-Za-z0-9_][A-Za-z0-9_.+@-]{0,63}):(?P<path>\S*)"));
-/// The name of an rclone remote (usable as an environment name too).
-static RCLONE_NAME: LazyLock<Regex> = LazyLock::new(|| whole("[A-Za-z0-9_]{1,40}"));
-
 // ---------------------------
 //   Problem
 // ---------------------------
@@ -380,84 +325,69 @@ fn http_url(text: &str) -> Option<url::Url> {
 }
 
 // ---------------------------
-//   check_repo_url
+//   check_location
 // ---------------------------
-/// The code of what is wrong with a repository address, or None when restic may be given it.
+/// The code of what is wrong with where a local or REST storage is, or None.
 ///
-/// Every backend restic offers, written so that no part can be read as an option of ssh or
-/// rclone (a host or user starting with "-" would be one of ssh's: "sftp:-oProxyCommand=..."
-/// runs a command as root). repo_roots None checks the form only (reading config.json: the
-/// roots are checked again before every run).
-pub fn check_repo_url(url: &str, repo_roots: Option<&[String]>) -> Option<&'static str> {
-    const INVALID: Option<&str> = Some("repo_url_invalid");
-    if url.is_empty() || url.len() > MAX_URL || url.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
+/// local: an absolute folder, inside REPO_ROOTS (repo_roots None checks the form only:
+/// reading config.json; the roots are checked again before every run). rest: an http or
+/// https address (restic's REST server).
+pub fn check_location(kind: &str, location: &str, repo_roots: Option<&[String]>) -> Option<&'static str> {
+    const INVALID: Option<&str> = Some("location_invalid");
+    if location.is_empty() || location.len() > MAX_URL || location.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
         return INVALID;
     }
-    if url.starts_with('/') {
-        let path = clean_path(url)?;
-        if path != url {
-            // Kept as written: the check at run time compares the address itself.
-            return INVALID;
+    match kind {
+        "local" => {
+            let Some(path) = clean_path(location) else { return INVALID };
+            if path != location {
+                // Kept as written: the check at run time compares the address itself.
+                return INVALID;
+            }
+            match repo_roots {
+                None => None,
+                Some([]) => Some("repo_roots_unset"),
+                Some(roots) if within(&path, roots) => None,
+                Some(_) => Some("repo_outside_roots"),
+            }
         }
-        return match repo_roots {
-            None => None,
-            Some([]) => Some("repo_roots_unset"),
-            Some(roots) if within(&path, roots) => None,
-            Some(_) => Some("repo_outside_roots"),
-        };
-    }
-    if url.starts_with("sftp:") {
-        let pattern = if url.starts_with("sftp://") { &SFTP_URL } else { &SFTP };
-        return match pattern.captures(url) {
-            Some(found) if !found.name("path").is_some_and(|p| p.as_str().starts_with('-')) => None,
+        "rest" => match http_url(location) {
+            Some(parsed) if parsed.query().is_none() && parsed.fragment().is_none() => None,
             _ => INVALID,
-        };
-    }
-    if let Some(rest) = url.strip_prefix("rest:") {
-        return if http_url(rest).is_some() { None } else { INVALID };
-    }
-    if let Some(rest) = url.strip_prefix("s3:") {
-        if rest.starts_with("http://") || rest.starts_with("https://") {
-            return match http_url(rest) {
-                Some(parsed) if parsed.path().len() > 1 => None,
-                _ => INVALID,
-            };
-        }
-    }
-    if url.starts_with("rclone:") {
-        return match RCLONE.captures(url) {
-            Some(found) if !found.name("path").is_some_and(|p| p.as_str().starts_with('-')) => None,
-            _ => INVALID,
-        };
-    }
-    if BUCKETS.iter().any(|pattern| pattern.is_match(url)) {
-        None
-    } else {
-        INVALID
+        },
+        _ => INVALID,
     }
 }
 
 // ---------------------------
-//   rclone_remote_of
+//   check_repo_path
 // ---------------------------
-/// The remote an "rclone:name:path" address names.
-pub fn rclone_remote_of(url: &str) -> Option<&str> {
-    RCLONE
-        .captures(url)
-        .and_then(|found| found.name("remote"))
-        .map(|m| m.as_str())
+/// The path of a repository inside its storage, cleaned ("a/b"), or the code of what is wrong.
+///
+/// Parts of letters, digits, spaces and "_.-@+", never starting with "." or "-" (no ".."
+/// and nothing rclone or ssh could read as an option), at most MAX_REPO_DEPTH of them.
+pub fn check_repo_path(path: &str) -> Result<String, &'static str> {
+    let parts: Vec<&str> = path.split('/').map(str::trim).filter(|p| !p.is_empty()).collect();
+    if parts.is_empty() {
+        return Err("required");
+    }
+    let part_ok = |part: &str| {
+        part.chars().count() <= MAX_REPO_PART
+            && !part.starts_with(['.', '-'])
+            && part.chars().all(|c| c.is_alphanumeric() || " _.-@+".contains(c))
+    };
+    if parts.len() > MAX_REPO_DEPTH || !parts.iter().all(|p| part_ok(p)) {
+        return Err("repo_path_invalid");
+    }
+    Ok(parts.join("/"))
 }
 
 // ---------------------------
-//   backend_options
+//   nested
 // ---------------------------
-/// The "-o" options restic gets for an address: ssh in batch mode for sftp, so it never waits for a password.
-pub fn backend_options(url: &str) -> Vec<String> {
-    if url.starts_with("sftp:") {
-        vec!["sftp.args=-oBatchMode=yes".to_string()]
-    } else {
-        Vec::new()
-    }
+/// Whether two clean repository paths are the same folder or one is inside the other.
+fn nested(a: &str, b: &str) -> bool {
+    a == b || a.starts_with(&format!("{b}/")) || b.starts_with(&format!("{a}/"))
 }
 
 // ---------------------------
@@ -537,20 +467,75 @@ impl Retention {
 }
 
 // ---------------------------
+//   Storage
+// ---------------------------
+/// Where backups go. The values of its secret options are in the vault.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Storage {
+    /// 8 letters and digits; also its name for rclone.
+    pub id: String,
+    /// Shown in the page.
+    pub name: String,
+    /// One of STORAGE_KINDS.
+    pub kind: String,
+    /// local: the folder; rest: the server's address; rclone: empty.
+    pub location: String,
+    /// rclone: one of RCLONE_TYPES; empty for the others.
+    pub rclone_type: String,
+    /// rclone: the plain options set, sorted.
+    pub options: BTreeMap<String, String>,
+    /// The secret options set (names only): rclone's, or REST_ENV for a REST server.
+    pub secret_names: Vec<String>,
+    /// Heavy operations at once on it.
+    pub max_concurrent: i64,
+    /// KiB/s, 0 for no limit.
+    pub limit_upload: i64,
+    /// KiB/s, 0 for no limit.
+    pub limit_download: i64,
+}
+
+// ---------------------------
+//   Storage impl
+// ---------------------------
+impl Storage {
+    /// What restic is given as the repository at path (clean) inside this storage.
+    pub fn repo_url(&self, path: &str) -> String {
+        match self.kind.as_str() {
+            "local" => format!("{}/{path}", self.location.trim_end_matches('/')),
+            "rest" => format!("rest:{}/{path}", self.location.trim_end_matches('/')),
+            _ => format!("rclone:{}:{path}", self.id),
+        }
+    }
+
+    /// The names of its secrets restic reads from its environment.
+    pub fn env_names(&self) -> Vec<String> {
+        if self.kind == "rest" {
+            self.secret_names.clone()
+        } else {
+            Vec::new()
+        }
+    }
+}
+
+// ---------------------------
 //   Repo
 // ---------------------------
-/// A restic repository. Its key and the values of env_names are in the vault.
+/// A restic repository: a plan's own, or one of its replicas. Derived from the plans, never saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Repo {
-    /// 8 letters and digits.
+    /// The plan's ID, or the replica's.
     pub id: String,
+    /// The plan it belongs to.
+    pub plan: String,
+    /// The storage it is in.
+    pub storage: String,
     /// Shown in the page.
     pub name: String,
     /// What restic is given as the repository.
     pub url: String,
     /// False: the global encryption key; true: a key of its own (vault).
     pub own_key: bool,
-    /// The backend variables set for it (names of BACKEND_ENV).
+    /// The storage's secrets restic reads from its environment.
     pub env_names: Vec<String>,
     /// auto, off or max.
     pub compression: String,
@@ -560,21 +545,21 @@ pub struct Repo {
     pub check_schedule: String,
     /// --read-data-subset of the scheduled check ("" reads the structure only).
     pub check_subset: String,
-    /// KiB/s, 0 for no limit.
+    /// KiB/s, 0 for no limit (the storage's).
     pub limit_upload: i64,
-    /// KiB/s, 0 for no limit.
+    /// KiB/s, 0 for no limit (the storage's).
     pub limit_download: i64,
 }
 
 // ---------------------------
 //   Remote
 // ---------------------------
-/// An rclone remote; the values of its secret options are in the vault.
+/// An rclone remote, as rclone.rs writes it: derived from an rclone storage, never saved.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Remote {
-    /// 8 letters and digits.
+    /// The storage's ID.
     pub id: String,
-    /// The name rclone and the repository addresses use.
+    /// The name rclone and the repository addresses use: the storage's ID.
     pub name: String,
     /// One of RCLONE_TYPES.
     #[serde(rename = "type")]
@@ -611,8 +596,22 @@ pub struct Plan {
     pub id: String,
     /// Shown in the page.
     pub name: String,
-    /// The repository's ID.
-    pub repo: String,
+    /// The storage of its repository.
+    pub storage: String,
+    /// The path of its repository inside the storage ("a/b").
+    pub path: String,
+    /// False: the global encryption key; true: a key of its own (vault).
+    pub own_key: bool,
+    /// auto, off or max.
+    pub compression: String,
+    /// When to prune its repositories (cron, local time), empty for never.
+    pub prune_schedule: String,
+    /// When to check them.
+    pub check_schedule: String,
+    /// --read-data-subset of the scheduled check ("" reads the structure only).
+    pub check_subset: String,
+    /// A backup interrupted by a stop of quickrest is queued again at the next start.
+    pub resume: bool,
     /// What to back up.
     pub paths: Vec<String>,
     /// --exclude patterns.
@@ -642,9 +641,25 @@ pub struct Plan {
     /// Minutes before a retry.
     pub retry_delay: i64,
     /// Repositories the new snapshots are copied to after each backup (3-2-1).
-    pub replicas: Vec<String>,
+    pub replicas: Vec<Replica>,
     /// Whether the schedule runs.
     pub enabled: bool,
+}
+
+// ---------------------------
+//   Replica
+// ---------------------------
+/// A second repository of a plan, on another storage (or another path).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Replica {
+    /// 8 letters and digits: the ID of its repository.
+    pub id: String,
+    /// The storage.
+    pub storage: String,
+    /// The path inside it.
+    pub path: String,
+    /// False: the global encryption key; true: a key of its own (vault).
+    pub own_key: bool,
 }
 
 // ---------------------------
@@ -654,6 +669,17 @@ impl Plan {
     /// The tag of this plan's snapshots.
     pub fn tag(&self) -> String {
         format!("{PLAN_TAG_PREFIX}{}", self.id)
+    }
+
+    /// (repository ID, storage, path, own_key) of its own repository, then of each replica.
+    pub fn places(&self) -> Vec<(&str, &str, &str, bool)> {
+        let mut places = vec![(self.id.as_str(), self.storage.as_str(), self.path.as_str(), self.own_key)];
+        places.extend(
+            self.replicas
+                .iter()
+                .map(|r| (r.id.as_str(), r.storage.as_str(), r.path.as_str(), r.own_key)),
+        );
+        places
     }
 }
 
@@ -669,7 +695,7 @@ pub struct Settings {
     pub notify_on: String,
     /// One of LANGUAGES.
     pub notify_language: String,
-    /// Heavy operations at once.
+    /// Heavy operations at once on the whole node.
     pub max_concurrent: i64,
 }
 
@@ -677,13 +703,13 @@ pub struct Settings {
 //   Settings Default
 // ---------------------------
 impl Default for Settings {
-    /// ntfy, on failure, in English, one at a time.
+    /// ntfy, on failure, in English, four at a time.
     fn default() -> Self {
         Self {
             notify_format: "ntfy".into(),
             notify_on: "failure".into(),
             notify_language: "en".into(),
-            max_concurrent: 1,
+            max_concurrent: 4,
         }
     }
 }
@@ -691,16 +717,18 @@ impl Default for Settings {
 // ---------------------------
 //   Config
 // ---------------------------
-/// The whole configuration document.
+/// The whole configuration document, and what is derived from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Config {
     /// The settings.
     pub settings: Settings,
-    /// The repositories.
-    pub repos: Vec<Repo>,
+    /// The storages.
+    pub storages: Vec<Storage>,
     /// The plans.
     pub plans: Vec<Plan>,
-    /// The rclone remotes.
+    /// The repositories of the plans (derived: Config::derive).
+    pub repos: Vec<Repo>,
+    /// The rclone remotes of the rclone storages (derived).
     pub remotes: Vec<Remote>,
 }
 
@@ -708,6 +736,62 @@ pub struct Config {
 //   Config impl
 // ---------------------------
 impl Config {
+    /// A configuration of these parts, with what derives from them.
+    pub fn new(settings: Settings, storages: Vec<Storage>, plans: Vec<Plan>) -> Self {
+        let mut config = Self {
+            settings,
+            storages,
+            plans,
+            repos: Vec::new(),
+            remotes: Vec::new(),
+        };
+        config.derive();
+        config
+    }
+
+    /// Build the repositories and the rclone remotes again from the storages and the plans.
+    pub fn derive(&mut self) {
+        self.remotes = self
+            .storages
+            .iter()
+            .filter(|s| s.kind == "rclone")
+            .map(|s| Remote {
+                id: s.id.clone(),
+                name: s.id.clone(),
+                kind: s.rclone_type.clone(),
+                options: s.options.clone(),
+                secret_names: s.secret_names.clone(),
+            })
+            .collect();
+        let mut repos = Vec::new();
+        for plan in &self.plans {
+            for (index, (id, storage_id, path, own_key)) in plan.places().into_iter().enumerate() {
+                let Some(storage) = self.storage(storage_id) else { continue };
+                let name = if index == 0 {
+                    plan.name.clone()
+                } else {
+                    format!("{} → {}", plan.name, storage.name)
+                };
+                repos.push(Repo {
+                    id: id.to_string(),
+                    plan: plan.id.clone(),
+                    storage: storage.id.clone(),
+                    name,
+                    url: storage.repo_url(path),
+                    own_key,
+                    env_names: storage.env_names(),
+                    compression: plan.compression.clone(),
+                    prune_schedule: plan.prune_schedule.clone(),
+                    check_schedule: plan.check_schedule.clone(),
+                    check_subset: plan.check_subset.clone(),
+                    limit_upload: storage.limit_upload,
+                    limit_download: storage.limit_download,
+                });
+            }
+        }
+        self.repos = repos;
+    }
+
     /// The repository with this ID.
     pub fn repo(&self, id: &str) -> Option<&Repo> {
         self.repos.iter().find(|r| r.id == id)
@@ -718,31 +802,24 @@ impl Config {
         self.plans.iter().find(|p| p.id == id)
     }
 
+    /// The storage with this ID.
+    pub fn storage(&self, id: &str) -> Option<&Storage> {
+        self.storages.iter().find(|s| s.id == id)
+    }
+
     /// The rclone remote with this ID.
     pub fn remote(&self, id: &str) -> Option<&Remote> {
         self.remotes.iter().find(|r| r.id == id)
     }
 
-    /// The remote an rclone repository address names.
-    pub fn remote_of_url(&self, url: &str) -> Option<&Remote> {
-        let name = rclone_remote_of(url)?;
-        self.remotes.iter().find(|r| r.name == name)
+    /// Whether an ID is taken by a storage, a plan or a replica.
+    pub fn taken(&self, id: &str) -> bool {
+        self.storage(id).is_some() || self.plans.iter().any(|p| p.places().iter().any(|(r, ..)| *r == id))
     }
 
-    /// What config.json holds: no secret.
+    /// What config.json holds: no secret, nothing derived.
     pub fn to_json(&self) -> Value {
-        json!({"version": 1, "settings": self.settings, "repos": self.repos, "plans": self.plans, "remotes": self.remotes})
-    }
-
-    /// The configuration without a repository; it must not be any plan's own (replicas of it are dropped).
-    #[must_use]
-    pub fn without_repo(&self, repo_id: &str) -> Self {
-        let mut config = self.clone();
-        config.repos.retain(|r| r.id != repo_id);
-        for plan in &mut config.plans {
-            plan.replicas.retain(|r| r != repo_id);
-        }
-        config
+        json!({"version": 2, "settings": self.settings, "storages": self.storages, "plans": self.plans})
     }
 }
 
@@ -913,68 +990,10 @@ fn short(value: &Value, limit: usize) -> String {
 }
 
 // ---------------------------
-//   repo_from_json
-// ---------------------------
-/// A repository from the page's document (secrets apart), or its problems.
-///
-/// roots None checks no root; remotes (the names of the rclone remotes) None does not check
-/// that an rclone address names one of them.
-pub fn repo_from_json(
-    data: &Value,
-    id: &str,
-    roots: Option<&Roots>,
-    remotes: Option<&[String]>,
-) -> Result<Repo, Vec<Problem>> {
-    let data = object(data)?;
-    let mut check = Checker::new(data, "");
-    let name = check.text("name", "", true, MAX_NAME);
-    let url = match data.get("url") {
-        Some(Value::String(url)) => url.trim().to_string(),
-        _ => String::new(),
-    };
-    if let Some(code) = check_repo_url(&url, roots.map(|r| r.repo.as_slice())) {
-        check.problem("url", code, Value::Null);
-    } else if let (Some(remotes), Some(remote)) = (remotes, rclone_remote_of(&url)) {
-        if !remotes.iter().any(|r| r == remote) {
-            check.problem("url", "remote_unknown", Value::Null);
-        }
-    }
-    let mut env_names: Vec<String> = Vec::new();
-    for item in check.items("env_names", BACKEND_ENV.len()) {
-        match item.as_str() {
-            Some(name) if BACKEND_ENV.contains(&name) => {
-                if !env_names.iter().any(|n| n == name) {
-                    env_names.push(name.to_string());
-                }
-            }
-            _ => check.problem("env_names", "env_not_allowed", json!({"name": short(item, 64)})),
-        }
-    }
-    let repo = Repo {
-        id: id.to_string(),
-        name,
-        url,
-        own_key: check.flag("own_key", false),
-        env_names,
-        compression: check.choice("compression", "auto", COMPRESSION),
-        prune_schedule: check.cron("prune_schedule"),
-        check_schedule: check.cron("check_schedule"),
-        check_subset: check.pattern("check_subset", &SUBSET),
-        limit_upload: check.number("limit_upload", 0, 0, MAX_RATE),
-        limit_download: check.number("limit_download", 0, 0, MAX_RATE),
-    };
-    if check.problems.is_empty() {
-        Ok(repo)
-    } else {
-        Err(check.problems)
-    }
-}
-
-// ---------------------------
-//   rclone_type
+//   rclone_type_of
 // ---------------------------
 /// The (plain, secret) options of an rclone type.
-pub fn rclone_type(kind: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
+pub fn rclone_type_of(kind: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     RCLONE_TYPES
         .iter()
         .find(|(name, _, _)| *name == kind)
@@ -982,31 +1001,81 @@ pub fn rclone_type(kind: &str) -> Option<(&'static [&'static str], &'static [&'s
 }
 
 // ---------------------------
-//   remote_from_json
+//   storage_from_json
 // ---------------------------
-/// An rclone remote from the page's document (secret values apart), or its problems. others: the remotes besides it.
-pub fn remote_from_json(data: &Value, id: &str, others: &[Remote]) -> Result<Remote, Vec<Problem>> {
+/// A storage from the page's document (secret values apart), or its problems.
+///
+/// roots None checks no root (reading config.json: the roots are checked again before
+/// every run).
+pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Result<Storage, Vec<Problem>> {
     let data = object(data)?;
     let mut check = Checker::new(data, "");
-    let name = match data.get("name") {
-        Some(Value::String(name)) if RCLONE_NAME.is_match(name) => {
-            if others.iter().any(|r| r.name.eq_ignore_ascii_case(name) && r.id != id) {
-                check.problem("name", "remote_name_taken", Value::Null);
-            }
-            name.clone()
+    let name = check.text("name", "", true, MAX_NAME);
+    let kind = check.choice("kind", "", STORAGE_KINDS);
+    if kind.is_empty() {
+        if !check.problems.iter().any(|p| p.field == "kind") {
+            check.problem("kind", "required", Value::Null);
         }
-        _ => {
-            check.problem("name", "remote_name_invalid", Value::Null);
-            String::new()
-        }
-    };
-    let kind = data.get("type").and_then(Value::as_str).unwrap_or_default();
-    let Some((plain, secret)) = rclone_type(kind) else {
-        let mut choices: Vec<&str> = RCLONE_TYPES.iter().map(|(n, _, _)| *n).collect();
-        choices.sort_unstable();
-        check.problem("type", "choice_invalid", json!({"choices": choices}));
         return Err(check.problems);
+    }
+    let location = match data.get("location") {
+        Some(Value::String(location)) => location.trim().to_string(),
+        _ => String::new(),
     };
+    let (mut rclone_type, mut options) = (String::new(), BTreeMap::new());
+    let secret_names;
+    if kind == "rclone" {
+        if !location.is_empty() {
+            check.problem("location", "location_invalid", Value::Null);
+        }
+        let wanted = data.get("rclone_type").and_then(Value::as_str).unwrap_or_default();
+        let Some((plain, secret)) = rclone_type_of(wanted) else {
+            let mut choices: Vec<&str> = RCLONE_TYPES.iter().map(|(n, _, _)| *n).collect();
+            choices.sort_unstable();
+            check.problem("rclone_type", "choice_invalid", json!({"choices": choices}));
+            return Err(check.problems);
+        };
+        rclone_type = wanted.to_string();
+        options = rclone_options(data, plain, &mut check);
+        secret_names = secret_names_of(&mut check, secret);
+    } else {
+        if let Some(code) = check_location(&kind, &location, roots.map(|r| r.repo.as_slice())) {
+            check.problem("location", code, Value::Null);
+        }
+        if data
+            .get("options")
+            .is_some_and(|o| o.as_object().is_none_or(|o| !o.is_empty()))
+        {
+            check.problem("options", "option_not_allowed", Value::Null);
+        }
+        let allowed: &[&str] = if kind == "rest" { REST_ENV } else { &[] };
+        secret_names = secret_names_of(&mut check, allowed);
+    }
+    let default_concurrent = if kind == "local" { 4 } else { 2 };
+    let storage = Storage {
+        id: id.to_string(),
+        name,
+        location: if kind == "rclone" { String::new() } else { location },
+        kind,
+        rclone_type,
+        options,
+        secret_names,
+        max_concurrent: check.number("max_concurrent", default_concurrent, 1, MAX_STORAGE_CONCURRENT),
+        limit_upload: check.number("limit_upload", 0, 0, MAX_RATE),
+        limit_download: check.number("limit_download", 0, 0, MAX_RATE),
+    };
+    if check.problems.is_empty() {
+        Ok(storage)
+    } else {
+        Err(check.problems)
+    }
+}
+
+// ---------------------------
+//   rclone_options
+// ---------------------------
+/// The plain options of an rclone storage's document, only those of plain; problems go to check.
+fn rclone_options(data: &Map<String, Value>, plain: &[&str], check: &mut Checker<'_>) -> BTreeMap<String, String> {
     let mut options = BTreeMap::new();
     match data.get("options") {
         None => {}
@@ -1029,29 +1098,26 @@ pub fn remote_from_json(data: &Value, id: &str, others: &[Remote]) -> Result<Rem
         }
         Some(_) => check.problem("options", "invalid_document", Value::Null),
     }
-    let mut secret_names: Vec<String> = Vec::new();
-    for item in check.items("secret_names", secret.len()) {
+    options
+}
+
+// ---------------------------
+//   secret_names_of
+// ---------------------------
+/// The names in the document's secret_names, only those of allowed, without repeats.
+fn secret_names_of(check: &mut Checker<'_>, allowed: &[&str]) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for item in check.items("secret_names", allowed.len().max(1)) {
         match item.as_str() {
-            Some(key) if secret.contains(&key) => {
-                if !secret_names.iter().any(|n| n == key) {
-                    secret_names.push(key.to_string());
+            Some(key) if allowed.contains(&key) => {
+                if !names.iter().any(|n| n == key) {
+                    names.push(key.to_string());
                 }
             }
             _ => check.problem(&format!("secrets.{}", short(item, 64)), "option_not_allowed", Value::Null),
         }
     }
-    let remote = Remote {
-        id: id.to_string(),
-        name,
-        kind: kind.to_string(),
-        options,
-        secret_names,
-    };
-    if check.problems.is_empty() {
-        Ok(remote)
-    } else {
-        Err(check.problems)
-    }
+    names
 }
 
 // ---------------------------
@@ -1069,21 +1135,30 @@ pub fn check_rclone_secret(value: &str) -> bool {
 ///
 /// hooks: the names HOOKS_DIR offers now. roots and hooks None check the form only: reading
 /// config.json must not drop a plan because a root was narrowed or a hook removed since; the
-/// engine checks both again before each run, and refuses it then.
+/// engine checks both again before each run, and refuses it then. others: the other plans,
+/// whose repositories this one's must not overlap.
 pub fn plan_from_json(
     data: &Value,
     id: &str,
     roots: Option<&Roots>,
-    repos: &[Repo],
+    storages: &[Storage],
+    others: &[Plan],
     hooks: Option<&[String]>,
 ) -> Result<Plan, Vec<Problem>> {
     let data = object(data)?;
     let mut check = Checker::new(data, "");
     let name = check.text("name", "", true, MAX_NAME);
-    let repo = data.get("repo").and_then(Value::as_str).unwrap_or_default().to_string();
-    if !repos.iter().any(|r| r.id == repo) {
-        check.problem("repo", "repo_unknown", Value::Null);
+    let storage = data.get("storage").and_then(Value::as_str).unwrap_or_default().to_string();
+    if !storages.iter().any(|s| s.id == storage) {
+        check.problem("storage", "storage_unknown", Value::Null);
     }
+    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
+        Ok(path) => path,
+        Err(code) => {
+            check.problem("path", code, Value::Null);
+            String::new()
+        }
+    };
     let mut paths: Vec<String> = Vec::new();
     let raw_paths = check.items("paths", MAX_PATHS);
     if raw_paths.is_empty() {
@@ -1149,15 +1224,24 @@ pub fn plan_from_json(
             Some(value) => check.problem(&format!("hooks.{key}"), "hook_unknown", json!({"hook": short(value, 64)})),
         }
     }
-    let mut replicas: Vec<String> = Vec::new();
-    for raw in check.items("replicas", MAX_REPLICAS) {
-        match raw.as_str() {
-            Some(replica) if replica != repo && repos.iter().any(|r| r.id == replica) => {
-                if !replicas.iter().any(|r| r == replica) {
-                    replicas.push(replica.to_string());
-                }
+    let mut replicas: Vec<Replica> = Vec::new();
+    for (index, raw) in check.items("replicas", MAX_REPLICAS).iter().enumerate() {
+        if let Some(mut replica) = replica_of(raw, index, storages, &mut check) {
+            let used = |candidate: &str| {
+                candidate == id
+                    || storages.iter().any(|s| s.id == candidate)
+                    || replicas.iter().any(|r| r.id == candidate)
+                    || others.iter().any(|p| p.places().iter().any(|(r, ..)| *r == candidate))
+            };
+            if replica.id.is_empty() || used(&replica.id) {
+                replica.id = loop {
+                    let candidate = new_id();
+                    if !used(&candidate) {
+                        break candidate;
+                    }
+                };
             }
-            _ => check.problem("replicas", "replica_invalid", Value::Null),
+            replicas.push(replica);
         }
     }
     let [before, after, failure] = hook_values;
@@ -1165,7 +1249,14 @@ pub fn plan_from_json(
     let plan = Plan {
         id: id.to_string(),
         name,
-        repo,
+        storage,
+        path,
+        own_key: check.flag("own_key", false),
+        compression: check.choice("compression", "auto", COMPRESSION),
+        prune_schedule: check.cron("prune_schedule"),
+        check_schedule: check.cron("check_schedule"),
+        check_subset: check.pattern("check_subset", &SUBSET),
+        resume: check.flag("resume", true),
         paths,
         excludes,
         iexcludes,
@@ -1184,9 +1275,79 @@ pub fn plan_from_json(
         enabled: check.flag("enabled", true),
     };
     if check.problems.is_empty() {
+        check_overlaps(&plan, others, &mut check);
+    }
+    if check.problems.is_empty() {
         Ok(plan)
     } else {
         Err(check.problems)
+    }
+}
+
+// ---------------------------
+//   replica_of
+// ---------------------------
+/// A replica of a plan's document (its ID empty when it has none yet); problems go to check.
+fn replica_of(raw: &Value, index: usize, storages: &[Storage], check: &mut Checker<'_>) -> Option<Replica> {
+    let field = format!("replicas.{index}");
+    let Some(data) = raw.as_object() else {
+        check.problem(&field, "invalid_document", Value::Null);
+        return None;
+    };
+    let storage = data.get("storage").and_then(Value::as_str).unwrap_or_default();
+    if !storages.iter().any(|s| s.id == storage) {
+        check.problem(&format!("{field}.storage"), "storage_unknown", Value::Null);
+        return None;
+    }
+    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
+        Ok(path) => path,
+        Err(code) => {
+            check.problem(&format!("{field}.path"), code, Value::Null);
+            return None;
+        }
+    };
+    let own_key = match data.get("own_key") {
+        None => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => {
+            check.problem(&format!("{field}.own_key"), "not_bool", Value::Null);
+            return None;
+        }
+    };
+    let id = data
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|id| ID.is_match(id))
+        .unwrap_or_default();
+    Some(Replica {
+        id: id.to_string(),
+        storage: storage.to_string(),
+        path,
+        own_key,
+    })
+}
+
+// ---------------------------
+//   check_overlaps
+// ---------------------------
+/// Report a repository of plan that is the folder of another (of its own or of others), or inside one.
+fn check_overlaps(plan: &Plan, others: &[Plan], check: &mut Checker<'_>) {
+    let places = plan.places();
+    for (index, (_, storage, path, _)) in places.iter().enumerate() {
+        let field = if index == 0 {
+            "path".to_string()
+        } else {
+            format!("replicas.{}.path", index - 1)
+        };
+        let clash_own = places[..index].iter().any(|(_, s, p, _)| s == storage && nested(p, path));
+        let clash_other = others
+            .iter()
+            .filter(|o| o.id != plan.id)
+            .flat_map(Plan::places)
+            .any(|(_, s, p, _)| s == *storage && nested(p, path));
+        if clash_own || clash_other {
+            check.problem(&field, "repo_path_taken", Value::Null);
+        }
     }
 }
 
@@ -1285,58 +1446,37 @@ pub fn from_json(data: &Value) -> (Config, Vec<Problem>) {
         }
     };
     let items = |key: &str| map.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
-    let mut config = Config {
-        settings,
-        ..Config::default()
-    };
-    for item in items("repos") {
+    let mut storages: Vec<Storage> = Vec::new();
+    for item in items("storages") {
         let Some(id) = item
             .get("id")
             .and_then(Value::as_str)
-            .filter(|id| ID.is_match(id) && config.repo(id).is_none())
+            .filter(|id| ID.is_match(id) && !storages.iter().any(|s| s.id == *id))
         else {
-            problems.push(Problem::new("repos", "id_invalid", Value::Null));
+            problems.push(Problem::new("storages", "id_invalid", Value::Null));
             continue;
         };
-        match repo_from_json(&item, id, None, None) {
-            Ok(repo) => config.repos.push(repo),
-            Err(found) => problems.extend(found.into_iter().map(|p| p.prefixed(&format!("repos.{id}.")))),
+        match storage_from_json(&item, id, None) {
+            Ok(storage) => storages.push(storage),
+            Err(found) => problems.extend(found.into_iter().map(|p| p.prefixed(&format!("storages.{id}.")))),
         }
     }
+    let mut plans: Vec<Plan> = Vec::new();
     for item in items("plans") {
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| ID.is_match(id) && config.plan(id).is_none())
-        else {
+        let Some(id) = item.get("id").and_then(Value::as_str).filter(|id| {
+            ID.is_match(id)
+                && !storages.iter().any(|s| s.id == *id)
+                && !plans.iter().any(|p| p.places().iter().any(|(r, ..)| r == id))
+        }) else {
             problems.push(Problem::new("plans", "id_invalid", Value::Null));
             continue;
         };
-        match plan_from_json(&item, id, None, &config.repos, None) {
-            Ok(plan) => config.plans.push(plan),
+        match plan_from_json(&item, id, None, &storages, &plans, None) {
+            Ok(plan) => plans.push(plan),
             Err(found) => problems.extend(found.into_iter().map(|p| p.prefixed(&format!("plans.{id}.")))),
         }
     }
-    for item in items("remotes") {
-        let Some(id) = item
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|id| ID.is_match(id) && config.remote(id).is_none())
-        else {
-            problems.push(Problem::new("remotes", "id_invalid", Value::Null));
-            continue;
-        };
-        let mut item = item.clone();
-        // config.json keeps the secret names; the page's document sends them the same way.
-        if let Some(object) = item.as_object_mut() {
-            object.remove("id");
-        }
-        match remote_from_json(&item, id, &config.remotes) {
-            Ok(remote) => config.remotes.push(remote),
-            Err(found) => problems.extend(found.into_iter().map(|p| p.prefixed(&format!("remotes.{id}.")))),
-        }
-    }
-    (config, problems)
+    (Config::new(settings, storages, plans), problems)
 }
 
 #[cfg(test)]
@@ -1358,6 +1498,28 @@ mod tests {
         problems.iter().map(|p| p.code.as_str()).collect()
     }
 
+    /// A local storage with this ID, in /repos/<id>.
+    fn local(id: &str) -> Storage {
+        storage_from_json(
+            &json!({"name": id, "kind": "local", "location": format!("/repos/{id}")}),
+            id,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// A plan of these parts on storage "ssss0000", backing up /data.
+    fn plan(id: &str, path: &str, others: &[Plan]) -> Result<Plan, Vec<Problem>> {
+        plan_from_json(
+            &json!({"name": id, "storage": "ssss0000", "path": path, "paths": ["/data"]}),
+            id,
+            None,
+            &[local("ssss0000"), local("tttt0000")],
+            others,
+            None,
+        )
+    }
+
     #[test]
     fn paths_and_roots() {
         assert_eq!(parse_roots(Some("/data:/srv  /data relative /x/../y")), vec!["/data", "/srv"]);
@@ -1374,150 +1536,128 @@ mod tests {
     }
 
     #[test]
-    fn repository_addresses() {
+    fn locations_and_repository_paths() {
         let repo_roots = vec!["/repos".to_string()];
-        for good in [
-            "sftp:user@host:/srv/restic",
-            "sftp://user@host:2222//srv/restic",
-            "sftp:[::1]:/x",
-            "rest:https://user:pw@host:8000/repo",
-            "s3:s3.amazonaws.com/bucket/path",
-            "s3:https://minio.lan:9000/bucket",
-            "b2:bucket:path",
-            "azure:container:/path",
-            "gs:bucket:/",
-            "swift:container:/path",
-            "rclone:remote:path/x",
-        ] {
-            assert_eq!(check_repo_url(good, Some(&repo_roots)), None, "{good}");
+        assert_eq!(check_location("local", "/repos/a", Some(&repo_roots)), None);
+        assert_eq!(check_location("local", "/repos/a", None), None);
+        assert_eq!(check_location("local", "/etc", Some(&repo_roots)), Some("repo_outside_roots"));
+        assert_eq!(check_location("local", "/repos/a", Some(&[])), Some("repo_roots_unset"));
+        assert_eq!(check_location("local", "/repos//a", None), Some("location_invalid"));
+        assert_eq!(check_location("local", "repos", None), Some("location_invalid"));
+        assert_eq!(check_location("rest", "https://backup.lan:8000/", None), None);
+        assert_eq!(
+            check_location("rest", "https://backup.lan/?x=1", None),
+            Some("location_invalid")
+        );
+        assert_eq!(check_location("rest", "ftp://backup.lan/", None), Some("location_invalid"));
+        assert_eq!(check_location("rest", "", None), Some("location_invalid"));
+        assert_eq!(check_location("rclone", "x", None), Some("location_invalid"));
+        assert_eq!(check_repo_path(" nas / Documenti /"), Ok("nas/Documenti".into()));
+        assert_eq!(check_repo_path("Foto è 2024"), Ok("Foto è 2024".into()));
+        assert_eq!(check_repo_path("/"), Err("required"));
+        for bad in ["a/../b", "-o", "a/.hidden", "a;b", "a\\b"] {
+            assert_eq!(check_repo_path(bad), Err("repo_path_invalid"), "{bad}");
         }
-        for bad in [
-            "sftp:-oProxyCommand=x:/p",
-            "sftp:host:-x",
-            "rclone::s3,provider=x:path",
-            "rclone:remote:-x",
-            "rest:ftp://host/",
-            "s3:https://host/",
-            "local:/x",
-            "",
-            "/repos/a b\n",
-            "/repos//a",
-        ] {
-            assert_eq!(check_repo_url(bad, Some(&repo_roots)), Some("repo_url_invalid"), "{bad}");
-        }
-        assert_eq!(check_repo_url("/srv/r", Some(&repo_roots)), Some("repo_outside_roots"));
-        assert_eq!(check_repo_url("/srv/r", Some(&[])), Some("repo_roots_unset"));
-        assert_eq!(check_repo_url("/srv/r", None), None);
-        assert_eq!(rclone_remote_of("rclone:gdrive:backups"), Some("gdrive"));
-        assert_eq!(backend_options("sftp:h:/x"), vec!["sftp.args=-oBatchMode=yes"]);
-        assert!(backend_options("/x").is_empty());
+        assert_eq!(check_repo_path(&"a/".repeat(17)), Err("repo_path_invalid"));
+        assert!(nested("a/b", "a"));
+        assert!(nested("a", "a"));
+        assert!(!nested("ab", "a"));
     }
 
     #[test]
-    fn repositories() {
-        let r = roots(&["/data"], &["/restore"], &["/repos"]);
-        let remotes = vec!["gdrive".to_string()];
-        let repo = repo_from_json(
-            &json!({"name": " Home ", "url": "/repos/home", "env_names": ["AWS_ACCESS_KEY_ID", "AWS_ACCESS_KEY_ID"], "compression": "max", "prune_schedule": "0 3 * * 0", "check_subset": "10%"}),
-            "abcd1234",
+    fn storages() {
+        let r = roots(&[], &[], &["/repos"]);
+        let disk = storage_from_json(
+            &json!({"name": "Disk", "kind": "local", "location": "/repos/disk"}),
+            "ssss0000",
             Some(&r),
-            Some(&remotes),
         )
         .unwrap();
-        assert_eq!(repo.name, "Home");
-        assert_eq!(repo.env_names, vec!["AWS_ACCESS_KEY_ID"]);
-        let problems = repo_from_json(
-            &json!({"name": "", "url": "rclone:other:x", "env_names": ["RESTIC_PASSWORD_COMMAND"], "own_key": "yes", "compression": "zstd", "prune_schedule": "nope", "check_subset": "200", "limit_upload": -1}),
-            "abcd1234",
-            Some(&r),
-            Some(&remotes),
+        assert_eq!(disk.max_concurrent, 4);
+        assert_eq!(disk.repo_url("nas/docs"), "/repos/disk/nas/docs");
+        assert!(disk.env_names().is_empty());
+        let rest = storage_from_json(
+            &json!({"name": "Rest", "kind": "rest", "location": "https://b.lan:8000/", "secret_names": ["RESTIC_REST_USERNAME"]}),
+            "rrrr0000",
+            None,
+        )
+        .unwrap();
+        assert_eq!(rest.max_concurrent, 2);
+        assert_eq!(rest.repo_url("a"), "rest:https://b.lan:8000/a");
+        assert_eq!(rest.env_names(), vec!["RESTIC_REST_USERNAME"]);
+        let cloud = storage_from_json(
+            &json!({"name": "Cloud", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS", "region": " "}, "secret_names": ["secret_access_key", "secret_access_key"], "max_concurrent": 1}),
+            "cccc0000",
+            None,
+        )
+        .unwrap();
+        assert_eq!(cloud.repo_url("x/y"), "rclone:cccc0000:x/y");
+        assert_eq!(cloud.options.len(), 1);
+        assert_eq!(cloud.secret_names, vec!["secret_access_key"]);
+        assert!(cloud.env_names().is_empty());
+        let problems = storage_from_json(
+            &json!({"name": "", "kind": "rclone", "location": "/x", "rclone_type": "drive", "options": {"bad": "1", "scope": 5}, "secret_names": ["nope"], "max_concurrent": 99}),
+            "x",
+            None,
         )
         .unwrap_err();
         assert_eq!(
             codes(&problems),
             vec![
                 "required",
-                "remote_unknown",
-                "env_not_allowed",
-                "not_bool",
-                "choice_invalid",
-                "cron_fields",
-                "format_invalid",
+                "location_invalid",
+                "option_not_allowed",
+                "text_invalid",
+                "option_not_allowed",
                 "number_range"
             ]
         );
-        assert_eq!(
-            codes(&repo_from_json(&json!([]), "x", None, None).unwrap_err()),
-            vec!["invalid_document"]
-        );
-        assert_eq!(
-            codes(&repo_from_json(&json!({"name": 3, "url": "/r"}), "x", None, None).unwrap_err()),
-            vec!["not_text"]
-        );
-        assert_eq!(
-            codes(&repo_from_json(&json!({"name": "a\u{202e}b", "url": "/r"}), "x", None, None).unwrap_err()),
-            vec!["text_invalid"]
-        );
-    }
-
-    #[test]
-    fn remotes() {
-        let remote = remote_from_json(
-            &json!({"name": "gdrive", "type": "drive", "options": {"scope": " drive ", "client_id": ""}, "secret_names": ["token", "token"]}),
-            "aaaa1111",
-            &[],
-        )
-        .unwrap();
-        assert_eq!(remote.options.get("scope").map(String::as_str), Some("drive"));
-        assert!(!remote.options.contains_key("client_id"));
-        assert_eq!(remote.secret_names, vec!["token"]);
-        let problems = remote_from_json(
-            &json!({"name": "GDRIVE", "type": "sftp", "options": {"ssh": "evil", "host": "a\nb"}, "secret_names": ["key_file"]}),
-            "bbbb2222",
-            std::slice::from_ref(&remote),
+        let problems =
+            storage_from_json(&json!({"name": "x", "kind": "rclone", "rclone_type": "local"}), "x", None).unwrap_err();
+        assert_eq!(codes(&problems), vec!["choice_invalid"]);
+        let problems = storage_from_json(
+            &json!({"name": "x", "kind": "local", "location": "/etc", "options": {"a": "b"}, "secret_names": ["RESTIC_REST_USERNAME"]}),
+            "x",
+            Some(&r),
         )
         .unwrap_err();
         assert_eq!(
             codes(&problems),
-            vec![
-                "remote_name_taken",
-                "text_invalid",
-                "option_not_allowed",
-                "option_not_allowed"
-            ]
+            vec!["repo_outside_roots", "option_not_allowed", "option_not_allowed"]
         );
         assert_eq!(
-            codes(&remote_from_json(&json!({"name": "x", "type": "local"}), "c", &[]).unwrap_err()),
+            codes(&storage_from_json(&json!({"name": "x"}), "x", None).unwrap_err()),
+            vec!["required"]
+        );
+        assert_eq!(
+            codes(&storage_from_json(&json!({"name": "x", "kind": "ftp"}), "x", None).unwrap_err()),
             vec!["choice_invalid"]
         );
         assert_eq!(
-            codes(&remote_from_json(&json!({"name": "a b", "type": "b2", "options": 1}), "c", &[]).unwrap_err()),
-            vec!["remote_name_invalid", "invalid_document"]
+            codes(&storage_from_json(&json!(1), "x", None).unwrap_err()),
+            vec!["invalid_document"]
         );
-        assert!(check_rclone_secret("{\"json\": 1}"));
+        assert!(check_rclone_secret("{\"token\": 1}"));
         assert!(!check_rclone_secret("a\nb"));
-    }
-
-    /// A repository with this ID.
-    fn repo(id: &str) -> Repo {
-        repo_from_json(&json!({"name": id, "url": format!("/repos/{id}")}), id, None, None).unwrap()
     }
 
     #[test]
     fn plans() {
         let r = roots(&["/data"], &[], &["/repos"]);
-        let repos = vec![repo("aaaa1111"), repo("bbbb2222")];
+        let storages = vec![local("ssss0000"), local("tttt0000")];
         let hooks = vec!["notify.sh".to_string()];
         let plan = plan_from_json(
-            &json!({"name": "Docs", "repo": "aaaa1111", "paths": ["/data/docs/", "/data/docs"], "excludes": ["*.tmp"], "tags": ["t1", "t1"], "schedule": "@daily", "retention": {"keep_last": 3, "keep_within": "1y2m"}, "hooks": {"before": "notify.sh", "after": ""}, "replicas": ["bbbb2222"]}),
+            &json!({"name": "Docs", "storage": "ssss0000", "path": "nas/Docs", "own_key": true, "check_subset": "1/12", "paths": ["/data/docs/", "/data/docs"], "excludes": ["*.tmp"], "tags": ["t1", "t1"], "schedule": "@daily", "retention": {"keep_last": 3, "keep_within": "1y2m"}, "hooks": {"before": "notify.sh", "after": ""}, "replicas": [{"storage": "tttt0000", "path": "nas/Docs", "own_key": true}]}),
             "pppp0000",
             Some(&r),
-            &repos,
+            &storages,
+            &[],
             Some(&hooks),
         )
         .unwrap();
         assert_eq!(plan.paths, vec!["/data/docs"]);
         assert_eq!(plan.tag(), "qr-plan-pppp0000");
+        assert!(plan.resume);
         assert_eq!(
             plan.retention.args(),
             vec![
@@ -1529,51 +1669,65 @@ mod tests {
             ]
         );
         assert_eq!(plan.hooks.before, "notify.sh");
+        assert_eq!(plan.replicas.len(), 1);
+        assert!(ID.is_match(&plan.replicas[0].id), "a new replica gets an ID");
+        assert_eq!(plan.places().len(), 2);
         let problems = plan_from_json(
-            &json!({"name": "x", "repo": "zzzz9999", "paths": ["/etc", "rel"], "excludes": [""], "tags": ["qr-plan-x"], "retention": {"keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "hooks": {"before": "missing.sh"}, "replicas": ["zzzz9999"], "exclude_larger_than": "5Q"}),
+            &json!({"name": "x", "storage": "zzzz9999", "path": "..", "paths": ["/etc", "rel"], "excludes": [""], "tags": ["qr-plan-x"], "retention": {"keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "hooks": {"before": "missing.sh"}, "replicas": [1, {"storage": "zzzz9999"}, {"storage": "tttt0000", "path": "-x"}, {"storage": "tttt0000", "path": "a", "own_key": 1}], "exclude_larger_than": "5Q"}),
             "pppp0000",
             Some(&r),
-            &repos,
+            &storages,
+            &[],
             Some(&hooks),
         )
         .unwrap_err();
         assert_eq!(
             codes(&problems),
             vec![
-                "repo_unknown",
+                "storage_unknown",
+                "repo_path_invalid",
                 "path_outside_roots",
                 "path_invalid",
                 "pattern_invalid",
                 "tag_invalid",
                 "retention_empty",
                 "hook_unknown",
-                "replica_invalid",
+                "invalid_document",
+                "storage_unknown",
+                "repo_path_invalid",
+                "not_bool",
                 "format_invalid"
             ]
         );
         let unset = plan_from_json(
-            &json!({"name": "x", "repo": "aaaa1111", "paths": ["/data"]}),
+            &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"]}),
             "p",
             Some(&Roots::default()),
-            &repos,
+            &storages,
+            &[],
             None,
         )
         .unwrap_err();
         assert_eq!(codes(&unset), vec!["backup_roots_unset"]);
         let empty = plan_from_json(
-            &json!({"name": "x", "repo": "aaaa1111", "paths": [], "hooks": 1, "retention": []}),
+            &json!({"name": "x", "storage": "ssss0000", "paths": [], "hooks": 1, "retention": []}),
             "p",
             None,
-            &repos,
+            &storages,
+            &[],
             None,
         )
         .unwrap_err();
-        assert_eq!(codes(&empty), vec!["required", "invalid_document", "invalid_document"]);
+        assert_eq!(
+            codes(&empty),
+            vec!["required", "required", "invalid_document", "invalid_document"]
+        );
         let many = plan_from_json(
-            &json!({"name": "x", "repo": "aaaa1111", "paths": "x", "tags": vec!["t"; 21]}),
+            &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": "x", "tags": vec!["t"; 21]}),
             "p",
             None,
-            &repos,
+            &storages,
+            &[],
             None,
         )
         .unwrap_err();
@@ -1581,11 +1735,52 @@ mod tests {
     }
 
     #[test]
+    fn repositories_never_overlap() {
+        let first = plan("pppp0000", "nas/docs", &[]).unwrap();
+        let others = vec![first.clone()];
+        assert_eq!(
+            codes(&plan("qqqq0000", "nas/docs", &others).unwrap_err()),
+            vec!["repo_path_taken"]
+        );
+        assert_eq!(codes(&plan("qqqq0000", "nas", &others).unwrap_err()), vec!["repo_path_taken"]);
+        assert_eq!(
+            codes(&plan("qqqq0000", "nas/docs/old", &others).unwrap_err()),
+            vec!["repo_path_taken"]
+        );
+        assert!(plan("qqqq0000", "nas/photos", &others).is_ok());
+        assert!(
+            plan("pppp0000", "nas/docs", &others).is_ok(),
+            "a plan does not clash with itself"
+        );
+        let own = plan_from_json(
+            &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "replicas": [{"storage": "ssss0000", "path": "a/b"}]}),
+            "pppp0000",
+            None,
+            &[local("ssss0000")],
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(own[0].field, "replicas.0.path");
+        let kept = plan_from_json(
+            &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "replicas": [{"id": "rrrr1111", "storage": "tttt0000", "path": "a"}, {"id": "rrrr1111", "storage": "tttt0000", "path": "b"}]}),
+            "pppp0000",
+            None,
+            &[local("ssss0000"), local("tttt0000")],
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(kept.replicas[0].id, "rrrr1111", "a replica keeps its ID");
+        assert_ne!(kept.replicas[1].id, "rrrr1111", "a repeated ID is replaced");
+    }
+
+    #[test]
     fn settings_and_urls() {
         let settings =
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
         assert_eq!(settings.notify_language, "en");
-        let problems = settings_from_json(&json!({"notify_on": "sometimes", "max_concurrent": 9})).unwrap_err();
+        let problems = settings_from_json(&json!({"notify_on": "sometimes", "max_concurrent": 99})).unwrap_err();
         assert_eq!(codes(&problems), vec!["choice_invalid", "number_range"]);
         assert_eq!(check_web_url(""), None);
         assert_eq!(check_web_url("https://ntfy.sh/topic"), None);
@@ -1599,35 +1794,40 @@ mod tests {
 
     #[test]
     fn whole_documents() {
-        let config = Config {
-            repos: vec![repo("aaaa1111")],
-            plans: vec![
-                plan_from_json(
-                    &json!({"name": "p", "repo": "aaaa1111", "paths": ["/x"]}),
-                    "pppp0000",
-                    None,
-                    &[repo("aaaa1111")],
-                    None,
-                )
-                .unwrap(),
-            ],
-            remotes: vec![remote_from_json(&json!({"name": "r", "type": "b2"}), "rrrr0000", &[]).unwrap()],
-            ..Config::default()
-        };
+        let cloud = storage_from_json(
+            &json!({"name": "Cloud", "kind": "rclone", "rclone_type": "b2"}),
+            "cccc0000",
+            None,
+        )
+        .unwrap();
+        let storages = vec![local("ssss0000"), cloud];
+        let plan = plan_from_json(
+            &json!({"name": "p", "storage": "ssss0000", "path": "a", "paths": ["/x"], "replicas": [{"id": "rrrr0000", "storage": "cccc0000", "path": "a"}]}),
+            "pppp0000",
+            None,
+            &storages,
+            &[],
+            None,
+        )
+        .unwrap();
+        let config = Config::new(Settings::default(), storages, vec![plan]);
+        assert_eq!(config.repos.len(), 2);
+        assert_eq!(config.repo("rrrr0000").unwrap().url, "rclone:cccc0000:a");
+        assert_eq!(config.repo("rrrr0000").unwrap().name, "p → Cloud");
+        assert_eq!(config.remotes.len(), 1);
+        assert_eq!(config.remote("cccc0000").unwrap().kind, "b2");
+        assert!(config.taken("rrrr0000") && config.taken("cccc0000") && !config.taken("zzzz0000"));
         let (read, problems) = from_json(&config.to_json());
         assert!(problems.is_empty(), "{problems:?}");
         assert_eq!(read, config);
         let (read, problems) = from_json(
-            &json!({"settings": {"max_concurrent": 0}, "repos": [{"id": "BAD"}, {"id": "aaaa1111", "name": "", "url": "/r"}], "plans": [{"id": "pppp0000"}], "remotes": [{"id": "rrrr0000", "name": "x", "type": "local"}]}),
+            &json!({"settings": {"max_concurrent": 0}, "storages": [{"id": "BAD"}, {"id": "ssss0000", "name": "", "kind": "local", "location": "/r"}], "plans": [{"id": "pppp0000"}, {"id": "BAD"}]}),
         );
         assert_eq!(read, Config::default());
-        assert_eq!(problems.len(), 7, "{problems:?}");
+        assert_eq!(problems.len(), 8, "{problems:?}");
         assert_eq!(problems[0].field, "settings.max_concurrent");
-        assert_eq!(problems[2].field, "repos.aaaa1111.name");
+        assert_eq!(problems[2].field, "storages.ssss0000.name");
         assert_eq!(from_json(&json!(1)).1.len(), 1);
-        let without = config.without_repo("aaaa1111");
-        assert!(without.repos.is_empty());
-        assert_eq!(config.remote_of_url("rclone:r:x").map(|r| r.id.as_str()), Some("rrrr0000"));
         assert_eq!(new_id().len(), 8);
     }
 }

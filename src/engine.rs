@@ -9,8 +9,11 @@
 //!   own; this keeps quickrest from starting what restic would make wait or refuse. Two
 //!   locks are always taken in the order of the repositories' IDs, so a copy between two
 //!   repositories can never wait on another going the other way;
-//! - a semaphore of settings.max_concurrent for the heavy ones (backup, prune, check), so the
-//!   host is not swamped; a restore or a listing never waits behind a long backup.
+//! - places for the heavy ones (backup, prune, check): one of the storage's max_concurrent
+//!   (of each storage, for a copy between two), then one of settings.max_concurrent, so
+//!   neither a storage nor the host is swamped; a restore or a listing never waits behind
+//!   a long backup. The storage's place is taken first: an operation waiting for a busy
+//!   storage never holds a place another storage's operation could use.
 //!
 //! A backup runs: the health check start ping, the "before" hook (its failure stops the
 //! backup), restic backup (retried after retry_delay minutes, up to retries times, unless the
@@ -350,6 +353,8 @@ pub struct Engine {
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     /// (size, semaphore) of the heavy operations.
     slots: Mutex<(i64, Arc<Semaphore>)>,
+    /// (size, semaphore) of the heavy operations of each storage.
+    storage_slots: Mutex<HashMap<String, (i64, Arc<Semaphore>)>>,
     /// No new operation once the core stops.
     closing: AtomicBool,
 }
@@ -380,6 +385,7 @@ impl Engine {
             active: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
+            storage_slots: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
         })
     }
@@ -590,16 +596,37 @@ impl Engine {
         self.log(op, &format!("Started {}{suffix}", op.kind), SOURCE_RESTIC);
     }
 
-    /// A place among max_concurrent for a heavy operation; none needed for the others.
-    async fn slot(&self, kind: &str, cancel: &CancellationToken) -> OpResult<Option<OwnedSemaphorePermit>> {
+    /// The places of a heavy operation on these storages: one of each storage's, then one of the node's; none for the others.
+    async fn slot(&self, kind: &str, storages: &[&str], cancel: &CancellationToken) -> OpResult<Vec<OwnedSemaphorePermit>> {
         if !HEAVY.contains(&kind) {
-            return Ok(None);
+            return Ok(Vec::new());
         }
-        let semaphore = Arc::clone(&lock(&self.slots).1);
-        tokio::select! {
-            permit = semaphore.acquire_owned() => Ok(permit.ok()),
-            () = cancel.cancelled() => Err(OpError::Cancelled),
+        let mut ids: Vec<&str> = storages.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut semaphores: Vec<Arc<Semaphore>> = ids.iter().map(|id| self.storage_semaphore(id)).collect();
+        semaphores.push(Arc::clone(&lock(&self.slots).1));
+        let mut permits = Vec::new();
+        for semaphore in semaphores {
+            tokio::select! {
+                permit = semaphore.acquire_owned() => permits.extend(permit.ok()),
+                () = cancel.cancelled() => return Err(OpError::Cancelled),
+            }
         }
+        Ok(permits)
+    }
+
+    /// The semaphore of a storage, made again when its max_concurrent changed (for the operations from now on).
+    fn storage_semaphore(&self, storage_id: &str) -> Arc<Semaphore> {
+        let size = self.store.config().storage(storage_id).map_or(1, |s| s.max_concurrent);
+        let mut slots = lock(&self.storage_slots);
+        let entry = slots
+            .entry(storage_id.to_string())
+            .or_insert_with(|| (size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1)))));
+        if entry.0 != size {
+            *entry = (size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))));
+        }
+        Arc::clone(&entry.1)
     }
 
     /// Share the locks of these repositories, taken in the order of their IDs.
@@ -683,13 +710,19 @@ impl Engine {
         let store = Arc::clone(&self.store);
         let hooks = tokio::task::spawn_blocking(move || store.hooks()).await.unwrap_or_default();
         let document = serde_json::to_value(&plan).unwrap_or_default();
-        if let Err(problems) =
-            config::plan_from_json(&document, &plan.id, Some(&self.store.roots), &config.repos, Some(&hooks))
-        {
+        let others: Vec<Plan> = config.plans.iter().filter(|p| p.id != plan.id).cloned().collect();
+        if let Err(problems) = config::plan_from_json(
+            &document,
+            &plan.id,
+            Some(&self.store.roots),
+            &config.storages,
+            &others,
+            Some(&hooks),
+        ) {
             let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
             return Err(OpError::failed("plan_invalid", &text.join("; ")));
         }
-        let (repo, target) = self.repo(&plan.repo)?;
+        let (repo, target) = self.repo(&plan.id)?;
         let health = self.store.vault().healthcheck_url(&plan.id).to_string();
         self.ping(op, &health, "start", "").await;
         let result = async {
@@ -740,7 +773,7 @@ impl Engine {
     async fn backup_with_retries(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         loop {
             let attempt = async {
-                let _slot = self.slot(BACKUP, &op.cancel).await?;
+                let _slot = self.slot(BACKUP, &[&repo.storage], &op.cancel).await?;
                 let _shared = self.shared(&[&repo.id], &op.cancel).await?;
                 self.start(op);
                 self.backup_once(op, plan, repo, target).await
@@ -865,11 +898,11 @@ impl Engine {
             });
         }
         let mut replicas = Vec::new();
-        for replica_id in &plan.replicas {
+        for replica_id in plan.replicas.iter().map(|r| &r.id) {
             let result = async {
                 let (replica, replica_target) = self.repo(replica_id)?;
                 {
-                    let _slot = self.slot(BACKUP, &op.cancel).await?;
+                    let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;
                     let _shared = self.shared(&[&repo.id, &replica.id], &op.cancel).await?;
                     let conflict: Vec<&String> = replica_target
                         .env
@@ -994,7 +1027,7 @@ impl Engine {
     async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         {
-            let _slot = self.slot(kind, &op.cancel).await?;
+            let _slot = self.slot(kind, &[&repo.storage], &op.cancel).await?;
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             self.start(op);
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
@@ -1014,7 +1047,7 @@ impl Engine {
             args.push(format!("--read-data-subset={}", repo.check_subset));
         }
         {
-            let _slot = self.slot(CHECK, &op.cancel).await?;
+            let _slot = self.slot(CHECK, &[&repo.storage], &op.cancel).await?;
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             self.start(op);
             self.restic(op, &target, &args, None, None).await?;
@@ -1286,20 +1319,25 @@ fn progress_of(data: &Value) -> Map<String, Value> {
 mod tests {
     use super::*;
     use crate::restic::tests::fake_restic;
-    use crate::store::tests::store_in;
+    use crate::store::tests::{local_storage, plan_on, store_in};
     use std::os::unix::fs::PermissionsExt;
 
     /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
     async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
         let store = Arc::new(store_in(dir));
         store.set_global_key("global-key-123").await.unwrap();
-        let url = dir.join("repos/main").to_string_lossy().into_owned();
-        let (repo, change) = store.check_repo(None, &json!({"name": "Main", "url": url})).unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
+        let disk = local_storage(&store, dir, "disk").await;
         std::fs::create_dir_all(dir.join("data/docs")).unwrap();
         std::fs::write(dir.join("data/docs/a.txt"), "hello").unwrap();
-        let data = dir.join("data").to_string_lossy().into_owned();
-        let plan = store.save_plan(None, &json!({"name": "Data", "repo": repo.id, "paths": [data], "retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}})).await.unwrap();
+        let plan = plan_on(
+            &store,
+            dir,
+            &disk,
+            "main",
+            json!({"retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}}),
+        )
+        .await;
+        let repo = store.config().repo(&plan.id).unwrap().clone();
         let (restic, _) = fake_restic(dir);
         let logs = LogBuffer::new(1000, false);
         let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.join("tmp"), false);
@@ -1429,9 +1467,6 @@ mod tests {
         let (engine, repo, plan) = setup(dir.path()).await;
         let store = Arc::clone(&engine.store);
         // A replica that does not exist yet: the copy fails, the backup is a warning.
-        let url = dir.path().join("repos/copy").to_string_lossy().into_owned();
-        let (replica, change) = store.check_repo(None, &json!({"name": "Copy", "url": url})).unwrap();
-        store.commit_repo(replica.clone(), change).await.unwrap();
         let hooks = dir.path().join("hooks");
         std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
         let script = hooks.join("note.sh");
@@ -1448,9 +1483,10 @@ mod tests {
         std::fs::write(&failing, "#!/bin/sh\necho no >&2\nexit 4\n").unwrap();
         std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
-        document["replicas"] = json!([replica.id]);
+        document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
         document["hooks"] = json!({"before": "note.sh", "after": "note.sh", "failure": "note.sh"});
-        store.save_plan(Some(&plan), &document).await.unwrap();
+        let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+        let replica = store.config().repo(&saved.replicas[0].id).unwrap().clone();
         let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
         assert_eq!(op.status(), WARNING, "{:?}", op.with_log());
         assert_eq!(op.error_code().as_deref(), Some("replica_failed"));

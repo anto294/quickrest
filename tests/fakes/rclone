@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A fake rclone for the tests: version, obscure (from stdin) and lsjson of a remote named in RCLONE_CONFIG.
 
-FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing or whose name starts with "bad".
+FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
 """
 
 import configparser
@@ -22,7 +22,8 @@ def main():
         remote = args[-1].rstrip(":")
         parser = configparser.ConfigParser(interpolation=None)
         parser.read(os.environ.get("RCLONE_CONFIG", ""))
-        if os.environ.get("FAKE_RCLONE_FAIL") or remote not in parser or remote.startswith("bad"):
+        bad = remote.startswith("bad") or parser.get(remote, "host", fallback="").startswith("bad")
+        if os.environ.get("FAKE_RCLONE_FAIL") or remote not in parser or bad:
             print(f"ERROR : {remote}: failed to list: access denied for secret-token", file=sys.stderr)
             sys.exit(3)
         print("[]")

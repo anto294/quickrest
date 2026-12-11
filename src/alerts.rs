@@ -210,7 +210,7 @@ mod tests {
     use super::*;
     use crate::engine::{Engine, KEY};
     use crate::restic::tests::fake_restic;
-    use crate::store::tests::store_in;
+    use crate::store::tests::{local_storage, plan_on, store_in};
     use serde_json::json;
 
     #[test]
@@ -236,9 +236,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(store_in(dir.path()));
         store.set_global_key("global-key-123").await.unwrap();
-        let url = dir.path().join("repos/main").to_string_lossy().into_owned();
-        let (repo, change) = store.check_repo(None, &json!({"name": "Main", "url": url})).unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let repo = plan_on(&store, dir.path(), &disk, "main", json!({"name": "Main"})).await;
         let (restic, _) = fake_restic(dir.path());
         let logs = LogBuffer::new(100, false);
         let engine = Engine::new(

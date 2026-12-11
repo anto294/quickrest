@@ -165,7 +165,7 @@ mod tests {
     use super::*;
     use crate::procs::LogBuffer;
     use crate::restic::tests::fake_restic;
-    use crate::store::tests::store_in;
+    use crate::store::tests::{local_storage, plan_on, store_in};
     use tokio_util::sync::CancellationToken;
 
     /// An engine with two local repositories, a and b, made with the global key "global-key-123".
@@ -182,10 +182,10 @@ mod tests {
             false,
         );
         let mut ids = Vec::new();
+        let disk = local_storage(&store, dir, "disk").await;
         for name in ["a", "b"] {
-            let url = dir.join("repos").join(name).to_string_lossy().into_owned();
-            let (repo, change) = store.check_repo(None, &json!({"name": name, "url": url})).unwrap();
-            store.commit_repo(repo.clone(), change).await.unwrap();
+            let plan = plan_on(&store, dir, &disk, name, json!({})).await;
+            let repo = store.config().repo(&plan.id).unwrap().clone();
             let target = store.target(&repo, None).unwrap();
             engine
                 .restic
@@ -225,7 +225,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (engine, a, b) = setup(dir.path()).await;
         // b cannot be reached now: it keeps the old key as its own.
-        std::fs::rename(dir.path().join("repos/b"), dir.path().join("repos/b-away")).unwrap();
+        std::fs::rename(dir.path().join("repos/disk/b"), dir.path().join("repos/disk/b-away")).unwrap();
         let report = change_global(&engine, Some("second-global-1")).await.unwrap();
         assert_eq!(report["repos"][0], json!({"repo": a, "ok": true, "code": ""}));
         assert_eq!(report["repos"][1]["ok"], false);
@@ -235,7 +235,7 @@ mod tests {
         assert!(!config.repo(&a).unwrap().own_key);
         assert!(config.repo(&b).unwrap().own_key);
         assert_eq!(engine.store.vault().repo_password(&b), "global-key-123");
-        std::fs::rename(dir.path().join("repos/b-away"), dir.path().join("repos/b")).unwrap();
+        std::fs::rename(dir.path().join("repos/disk/b-away"), dir.path().join("repos/disk/b")).unwrap();
         assert!(opens(&engine, &a).await);
         assert!(opens(&engine, &b).await);
         // b moves back to the global key.
@@ -264,7 +264,7 @@ mod tests {
         assert!(opens(&engine, &a).await);
         assert!(opens(&engine, &b).await);
         // A failed change keeps the vault as it was.
-        std::fs::rename(dir.path().join("repos/a"), dir.path().join("repos/a-away")).unwrap();
+        std::fs::rename(dir.path().join("repos/disk/a"), dir.path().join("repos/disk/a-away")).unwrap();
         let before = engine.store.vault().repo_password(&a).to_string();
         let report = change_repo(&engine, &a, false, Some("another-key-123")).await.unwrap();
         assert_eq!(report["repos"][0]["ok"], false);
@@ -288,14 +288,15 @@ mod tests {
             dir.path().join("tmp"),
             false,
         );
-        let url = dir.path().join("repos/own").to_string_lossy().into_owned();
-        let (repo, change) = store
-            .check_repo(
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let repo = store
+            .save_plan(
                 None,
-                &json!({"name": "own", "url": url, "own_key": true, "password": "repo-own-key-1"}),
+                &json!({"name": "own", "storage": disk, "path": "own", "paths": [data], "own_key": true, "password": "repo-own-key-1"}),
             )
+            .await
             .unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
         assert!(matches!(
             change_repo(&engine, &repo.id, true, None).await,
             Err(KeyChangeError::Code("global_key_unset"))

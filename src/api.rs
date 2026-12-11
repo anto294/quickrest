@@ -35,7 +35,7 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{BACKEND_ENV, PLAN_TAG_PREFIX, clean_path};
+use crate::config::{PLAN_TAG_PREFIX, clean_path};
 use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RESTORE, STATS, SubmitError, UNLOCK};
@@ -295,8 +295,9 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/status", get(get_status))
         .route("/api/config", get(get_config))
         .route("/api/settings", put(put_settings))
-        .route("/api/repos", post(save_new_repo))
-        .route("/api/repos/{repo}", put(save_repo).delete(delete_repo))
+        .route("/api/storages", post(save_new_storage))
+        .route("/api/storages/{storage}", put(save_storage).delete(delete_storage))
+        .route("/api/storages/{storage}/test", post(test_storage))
         .route("/api/repos/{repo}/test", post(test_repo))
         .route("/api/repos/{repo}/{op}", post(repo_operation))
         .route("/api/repos/{repo}/snapshots", get(get_snapshots))
@@ -305,9 +306,6 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/repos/{repo}/download", get(get_download))
         .route("/api/repos/{repo}/restore", post(post_restore))
         .route("/api/repos/{repo}/key", post(post_repo_key))
-        .route("/api/remotes", post(save_new_remote))
-        .route("/api/remotes/{remote}", put(save_remote).delete(delete_remote))
-        .route("/api/remotes/{remote}/test", post(test_remote))
         .route("/api/plans", post(save_new_plan))
         .route("/api/plans/{plan}", put(save_plan).delete(delete_plan))
         .route("/api/plans/{plan}/{op}", post(plan_operation))
@@ -401,7 +399,6 @@ async fn get_config(State(app): State<App>) -> Response {
     let parts = &app.parts;
     let roots = &parts.store.roots;
     data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
-    data["backend_env"] = json!(BACKEND_ENV);
     data["host"] = json!(parts.host);
     data["protect"] = json!(parts.protect);
     data["load_problems"] = serde_json::to_value(&parts.store.load_problems).unwrap_or_default();
@@ -495,60 +492,6 @@ async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value
     })
     .await
     .unwrap_or_default()
-}
-
-// ---------------------------
-//   save_new_repo
-// ---------------------------
-/// Add a repository.
-async fn save_new_repo(State(app): State<App>, body: Bytes) -> Response {
-    write_repo(&app, None, &body).await
-}
-
-// ---------------------------
-//   save_repo
-// ---------------------------
-/// Change a repository.
-async fn save_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
-    if !ID.is_match(&id) {
-        return error(404, "not_found");
-    }
-    write_repo(&app, Some(&id), &body).await
-}
-
-// ---------------------------
-//   write_repo
-// ---------------------------
-/// Add or change a repository, then test it; init: true creates it when the address holds none.
-async fn write_repo(app: &App, id: Option<&str>, body: &Bytes) -> Response {
-    let parts = &app.parts;
-    let data = match read_json(body) {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-    let saved = match parts.store.check_repo(id, &data) {
-        Ok((repo, change)) => parts.store.commit_repo(repo.clone(), change).await.map(|()| repo),
-        Err(err) => Err(err),
-    };
-    let repo = match saved {
-        Ok(repo) => repo,
-        Err(err) => return store_error(parts, err),
-    };
-    let init = data.get("init") == Some(&Value::Bool(true));
-    let tested = test_and_record(parts, &repo.id, init).await;
-    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"repo": repo, "tested": tested}))).into_response()
-}
-
-// ---------------------------
-//   delete_repo
-// ---------------------------
-/// Forget a repository; its data stays where it is.
-async fn delete_repo(State(app): State<App>, Path(id): Path<String>) -> Response {
-    match app.parts.store.delete_repo(&id).await {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(err) => store_error(&app.parts, err),
-    }
 }
 
 // ---------------------------
@@ -939,93 +882,140 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
 }
 
 // ---------------------------
-//   test_remote_now
+//   test_storage_now
 // ---------------------------
-/// List the top of a remote; record and return the outcome.
-async fn test_remote_now(parts: &Arc<Parts>, remote_id: &str) -> Value {
-    let Some(remote) = parts.store.config().remote(remote_id).cloned() else {
+/// Reach a storage; record and return the outcome.
+///
+/// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
+/// TCP connection. rclone: rclone lists its top.
+async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
+    let config = parts.store.config();
+    let Some(storage) = config.storage(storage_id).cloned() else {
         return json!({"state": "failed", "code": "not_found"});
     };
-    let fingerprint = parts.store.fingerprint("remote", remote_id);
-    let code = match parts.rclone.test(&remote).await {
+    let fingerprint = parts.store.fingerprint("storage", storage_id);
+    let result: Result<(), (String, String)> = match storage.kind.as_str() {
+        "local" => {
+            let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
+            match blocking(move || {
+                check_local_repo(&location, &roots)
+                    .map_err(|e| e.code.to_string())
+                    .and_then(|()| {
+                        if std::path::Path::new(&location).is_dir() {
+                            Ok(())
+                        } else {
+                            Err("storage_missing".to_string())
+                        }
+                    })
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(code)) => Err((code, storage.location.clone())),
+                Err(_) => Err(("internal_error".into(), String::new())),
+            }
+        }
+        "rest" => reach(&storage.location).await,
+        _ => match config.remote(&storage.id) {
+            Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
+                let secrets: Vec<String> = parts
+                    .store
+                    .vault()
+                    .storage_secrets(&storage.id, &storage.secret_names)
+                    .into_values()
+                    .collect();
+                (err.code.to_string(), Redactor::new(secrets).apply(&err.text))
+            }),
+            None => Err(("not_found".into(), String::new())),
+        },
+    };
+    let code = match result {
         Ok(()) => String::new(),
-        Err(err) => {
-            let secrets: Vec<String> = parts
-                .store
-                .vault()
-                .remote_secrets(&remote.id, &remote.secret_names)
-                .into_values()
-                .collect();
-            parts.logs.add(
-                SOURCE_RCLONE,
-                &format!("Test of {} failed: {}", remote.name, Redactor::new(secrets).apply(&err.text)),
-            );
-            err.code.to_string()
+        Err((code, text)) => {
+            parts
+                .logs
+                .add(SOURCE_RCLONE, &format!("Test of {} failed: {code} {text}", storage.name));
+            code
         }
     };
-    let (store, id) = (Arc::clone(&parts.store), remote_id.to_string());
+    let (store, id) = (Arc::clone(&parts.store), storage_id.to_string());
     blocking(move || {
-        store.record_test("remote", &id, code.is_empty(), &code, Some(fingerprint));
-        store.tested("remote", &id)
+        store.record_test("storage", &id, code.is_empty(), &code, Some(fingerprint));
+        store.tested("storage", &id)
     })
     .await
     .unwrap_or_default()
 }
 
 // ---------------------------
-//   save_new_remote
+//   reach
 // ---------------------------
-/// Add an rclone remote.
-async fn save_new_remote(State(app): State<App>, body: Bytes) -> Response {
-    write_remote(&app, None, &body).await
+/// Open a TCP connection to the host and port of an http(s) address, within TEST_TIMEOUT.
+async fn reach(address: &str) -> Result<(), (String, String)> {
+    let parsed = url::Url::parse(address).map_err(|_| ("location_invalid".to_string(), String::new()))?;
+    let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match tokio::time::timeout(TEST_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(("storage_unreachable".into(), err.to_string())),
+        Err(_) => Err(("test_timeout".into(), String::new())),
+    }
 }
 
 // ---------------------------
-//   save_remote
+//   save_new_storage
 // ---------------------------
-/// Change an rclone remote.
-async fn save_remote(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+/// Add a storage.
+async fn save_new_storage(State(app): State<App>, body: Bytes) -> Response {
+    write_storage(&app, None, &body).await
+}
+
+// ---------------------------
+//   save_storage
+// ---------------------------
+/// Change a storage.
+async fn save_storage(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     if !ID.is_match(&id) {
         return error(404, "not_found");
     }
-    write_remote(&app, Some(&id), &body).await
+    write_storage(&app, Some(&id), &body).await
 }
 
 // ---------------------------
-//   write_remote
+//   write_storage
 // ---------------------------
-/// Add or change an rclone remote, then test it.
-async fn write_remote(app: &App, id: Option<&str>, body: &Bytes) -> Response {
+/// Add or change a storage, then test it.
+async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
     let data = match read_json(body) {
         Ok(data) => data,
         Err(response) => return response,
     };
-    let remote = match app.parts.store.save_remote(id, &data).await {
-        Ok(remote) => remote,
+    let storage = match app.parts.store.save_storage(id, &data).await {
+        Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
     };
-    let tested = test_remote_now(&app.parts, &remote.id).await;
+    let tested = test_storage_now(&app.parts, &storage.id).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"remote": remote, "tested": tested}))).into_response()
+    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
 }
 
 // ---------------------------
-//   test_remote
+//   test_storage
 // ---------------------------
-/// Test an rclone remote now.
-async fn test_remote(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if app.parts.store.config().remote(&id).is_none() {
+/// Test a storage now.
+async fn test_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if app.parts.store.config().storage(&id).is_none() {
         return error(404, "not_found");
     }
-    Json(test_remote_now(&app.parts, &id).await).into_response()
+    Json(test_storage_now(&app.parts, &id).await).into_response()
 }
 
 // ---------------------------
-//   delete_remote
+//   delete_storage
 // ---------------------------
-/// Remove an rclone remote.
-async fn delete_remote(State(app): State<App>, Path(id): Path<String>) -> Response {
-    match app.parts.store.delete_remote(&id).await {
+/// Remove a storage; its data stays.
+async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match app.parts.store.delete_storage(&id).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => store_error(&app.parts, err),
     }
@@ -1053,16 +1043,39 @@ async fn save_plan(State(app): State<App>, Path(id): Path<String>, body: Bytes) 
 // ---------------------------
 //   write_plan
 // ---------------------------
-/// Add or change a plan.
+/// Add or change a plan, then test its repositories: a new one (or one at a new address) is created when there is none.
 async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
+    let parts = &app.parts;
     let data = match read_json(body) {
         Ok(data) => data,
         Err(response) => return response,
     };
-    match app.parts.store.save_plan(id, &data).await {
-        Ok(plan) => (if id.is_none() { StatusCode::CREATED } else { StatusCode::OK }, Json(plan)).into_response(),
-        Err(err) => store_error(&app.parts, err),
+    let before: HashMap<String, String> = parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .map(|r| (r.id.clone(), r.url.clone()))
+        .collect();
+    let plan = match parts.store.save_plan(id, &data).await {
+        Ok(plan) => plan,
+        Err(err) => return store_error(parts, err),
+    };
+    let repos: Vec<(String, String)> = parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .filter(|r| r.plan == plan.id)
+        .map(|r| (r.id.clone(), r.url.clone()))
+        .collect();
+    let mut tested = serde_json::Map::new();
+    for (repo_id, url) in repos {
+        let init = before.get(&repo_id) != Some(&url);
+        tested.insert(repo_id.clone(), test_and_record(parts, &repo_id, init).await);
     }
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
 }
 
 // ---------------------------
@@ -1089,7 +1102,7 @@ async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, St
     let Some(plan) = app.parts.store.config().plan(&id).cloned() else {
         return error(404, "not_found");
     };
-    submit(&app.parts, kind, &plan.repo, Some(&plan.id), Value::Null).await
+    submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
 }
 
 // ---------------------------
@@ -1638,37 +1651,30 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path(), None, false).await;
         let socket = &core.socket;
-        let url = dir.path().join("repos/main").to_string_lossy().into_owned();
-        // Without init the test fails; with it the repository is made.
-        let (status, _, body) = call(
-            socket,
-            "POST",
-            "/api/repos",
-            &[],
-            &json!({"name": "Main", "url": url}).to_string(),
-        )
-        .await;
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        // A storage whose folder is missing fails its test; once made, it passes.
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/storages", &[], &document).await;
         assert_eq!(status, 201);
         let body = parsed(&body);
-        assert_eq!(body["tested"]["state"], "failed");
-        let id = body["repo"]["id"].as_str().unwrap().to_string();
-        let (status, _, body) = call(
-            socket,
-            "PUT",
-            &format!("/api/repos/{id}"),
-            &[],
-            &json!({"name": "Main", "url": url, "init": true}).to_string(),
-        )
-        .await;
+        assert_eq!(body["tested"]["code"], "storage_missing");
+        let storage = body["storage"]["id"].as_str().unwrap().to_string();
+        std::fs::create_dir_all(&location).unwrap();
+        let (status, _, body) = call(socket, "PUT", &format!("/api/storages/{storage}"), &[], &document).await;
         assert_eq!((status, parsed(&body)["tested"]["state"].clone()), (200, json!("ok")));
         assert_eq!(
-            parsed(&call(socket, "POST", &format!("/api/repos/{id}/test"), &[], "").await.2)["state"],
+            parsed(
+                &call(socket, "POST", &format!("/api/storages/{storage}/test"), &[], "")
+                    .await
+                    .2
+            )["state"],
             "ok"
         );
-        assert_eq!(call(socket, "PUT", "/api/repos/BAD", &[], "{}").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/repos", &[], "[1]").await.0, 400);
+        assert_eq!(call(socket, "PUT", "/api/storages/BAD", &[], "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/storages", &[], "[1]").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/storages/zzzz9999/test", &[], "").await.0, 404);
         assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/test", &[], "").await.0, 404);
-        // A plan, run now.
+        // A plan: its repository is made when it is saved; then it runs now.
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
         let data = dir.path().join("data").to_string_lossy().into_owned();
@@ -1677,11 +1683,22 @@ pub mod tests {
             "POST",
             "/api/plans",
             &[],
-            &json!({"name": "Data", "repo": id, "paths": [data], "schedule": "0 3 * * *"}).to_string(),
+            &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data], "schedule": "0 3 * * *"}).to_string(),
         )
         .await;
-        assert_eq!(status, 201);
-        let plan = parsed(&body)["id"].as_str().unwrap().to_string();
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let body = parsed(&body);
+        let plan = body["plan"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["tested"][&plan]["state"], "ok", "{body}");
+        let id = plan.clone();
+        assert_eq!(
+            parsed(&call(socket, "POST", &format!("/api/repos/{id}/test"), &[], "").await.2)["state"],
+            "ok"
+        );
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/storages/{storage}"), &[], "").await.0,
+            409
+        );
         let (status, _, body) = call(socket, "POST", &format!("/api/plans/{plan}/run"), &[], "").await;
         assert_eq!(status, 202);
         let op = parsed(&body)["id"].as_i64().unwrap();
@@ -1709,7 +1726,7 @@ pub mod tests {
                 "PUT",
                 &format!("/api/plans/{plan}"),
                 &[],
-                &json!({"name": "Data", "repo": id, "paths": [data]}).to_string()
+                &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data]}).to_string()
             )
             .await
             .0,
@@ -1725,7 +1742,7 @@ pub mod tests {
             metrics.contains(&format!("quickrest_backup_last_status{{plan=\"Data\",id=\"{plan}\"}} 0")),
             "{metrics}"
         );
-        assert!(metrics.contains("quickrest_repo_tested{repo=\"Main\""));
+        assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
         // Snapshots, listing, download, restore.
         let (_, _, body) = call(socket, "GET", &format!("/api/repos/{id}/snapshots"), &[], "").await;
         let snapshots = parsed(&body);
@@ -1943,11 +1960,17 @@ pub mod tests {
                 .0,
             404
         );
-        // Delete: plan first (a repository in use cannot go).
-        assert_eq!(call(socket, "DELETE", &format!("/api/repos/{id}"), &[], "").await.0, 409);
+        // Delete: plan first (a storage in use cannot go).
         assert_eq!(call(socket, "DELETE", &format!("/api/plans/{plan}"), &[], "").await.0, 200);
         assert_eq!(call(socket, "DELETE", &format!("/api/plans/{plan}"), &[], "").await.0, 404);
-        assert_eq!(call(socket, "DELETE", &format!("/api/repos/{id}"), &[], "").await.0, 200);
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/storages/{storage}"), &[], "").await.0,
+            200
+        );
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/storages/{storage}"), &[], "").await.0,
+            404
+        );
         core.stop.cancel();
     }
 
@@ -1957,16 +1980,17 @@ pub mod tests {
         let core = start(dir.path(), None, true).await;
         let socket = &core.socket;
         let reauth = [(HEADER_REAUTH, "1")];
-        let url = dir.path().join("repos/k").to_string_lossy().into_owned();
-        let (_, _, body) = call(
-            socket,
-            "POST",
-            "/api/repos",
-            &[],
-            &json!({"name": "K", "url": url, "init": true}).to_string(),
-        )
-        .await;
-        let id = parsed(&body)["repo"]["id"].as_str().unwrap().to_string();
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "K", "storage": storage, "path": "k", "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/plans", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
         // A generated repository key is shown once.
         let (status, _, body) = call(socket, "POST", &format!("/api/repos/{id}/key"), &reauth, "{}").await;
         assert_eq!(status, 200);
@@ -2025,44 +2049,27 @@ pub mod tests {
                 .0,
             403
         );
-        // Remotes.
-        let (status, _, body) = call(
-            socket,
-            "POST",
-            "/api/remotes",
-            &[],
-            &json!({"name": "box", "type": "sftp", "options": {"host": "example.com", "user": "u"}}).to_string(),
-        )
-        .await;
+        // An rclone storage: tested through its remote, named by the storage id.
+        let document =
+            json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "example.com", "user": "u"}});
+        let (status, _, body) = call(socket, "POST", "/api/storages", &[], &document.to_string()).await;
         assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
-        let remote = parsed(&body);
-        let remote_id = remote["remote"]["id"].as_str().unwrap().to_string();
-        assert_eq!(remote["tested"]["state"], "ok");
+        let body = parsed(&body);
+        let remote = body["storage"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["tested"]["state"], "ok", "{body}");
         assert_eq!(
-            parsed(
-                &call(socket, "POST", &format!("/api/remotes/{remote_id}/test"), &[], "")
-                    .await
-                    .2
-            )["state"],
+            parsed(&call(socket, "POST", &format!("/api/storages/{remote}/test"), &[], "").await.2)["state"],
             "ok"
         );
-        let (_, _, body) = call(
-            socket,
-            "PUT",
-            &format!("/api/remotes/{remote_id}"),
-            &[],
-            &json!({"name": "badbox", "type": "sftp", "options": {"host": "example.com", "user": "u"}}).to_string(),
-        )
-        .await;
+        let document = json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "bad.example.com", "user": "u"}});
+        let (_, _, body) = call(socket, "PUT", &format!("/api/storages/{remote}"), &[], &document.to_string()).await;
         assert_eq!(parsed(&body)["tested"]["state"], "failed");
-        assert_eq!(call(socket, "PUT", "/api/remotes/X", &[], "{}").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/remotes/zzzz9999/test", &[], "").await.0, 404);
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/remotes/{remote_id}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/storages/{remote}"), &[], "").await.0,
             200
         );
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/remotes/{remote_id}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/storages/{remote}"), &[], "").await.0,
             404
         );
         // Settings, notifications, cron, browse, logs, config.
@@ -2085,7 +2092,6 @@ pub mod tests {
             5
         );
         assert_eq!(call(socket, "GET", "/api/cron?expr=x", &[], "").await.0, 400);
-        let data = dir.path().join("data").to_string_lossy().into_owned();
         assert_eq!(call(socket, "GET", &format!("/api/browse?path={data}"), &[], "").await.0, 200);
         assert_eq!(call(socket, "GET", "/api/browse?path=/etc", &[], "").await.0, 400);
         assert!(
