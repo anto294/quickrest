@@ -19,14 +19,17 @@ A secure web UI for [restic](https://restic.net) backups, with [rclone](https://
 
 ## Goals
 
-- **Repositories** (local, SFTP, REST server, S3 and compatible, B2, Azure, Google Cloud Storage, Swift, rclone) set up, checked and tested from the web UI.
-- **rclone remotes** configured from the web UI like the repositories. A **green dot** marks what was tested successfully, so what has never been checked stands out.
-- **One global encryption key**, which any repository can replace with its own. Keys are write-only from the API and can be rotated.
-- **Backup plans** with schedules (cron syntax), retention (`forget` / `prune`), hooks, checks and notifications.
-- **Snapshots**: browse, download single files, restore into a new folder (never over existing files), forget.
-- **Operations** with history, live logs, cancellation and one heavy operation at a time.
-- **Prometheus metrics** and health check pings.
-- **API first**: everything the page does goes through a documented JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
+The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
+
+- **Install and go:** restic and rclone are built from source and shipped inside quickrest (`.deb`, `.rpm`, Arch, tarball, Docker).
+- **Storages** (local, SFTP, REST server, S3, B2, Azure, Google Cloud Storage, Swift and every rclone backend) set up with a guided flow. A **green dot** marks what was tested successfully, so what was never checked stands out.
+- **Plans** in clear steps: each plan has **its own restic repository** on a storage of your choice, with interactive schedules for backups, prune and checks, visual retention and optional replicas (3-2-1).
+- **Concurrency limits** per storage and for the whole node.
+- **One global encryption key**, which any plan can replace with its own, and a **recovery kit** to save at first start.
+- **Backups resumed** after a restart, rotating checks and automatic restore tests.
+- **API first**: everything the page does goes through a versioned JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
+
+Much of this is not built yet: today's code is the first, simpler version.
 
 ## How it is built
 
