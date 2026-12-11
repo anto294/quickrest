@@ -147,8 +147,9 @@ pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
 /// A request body must come whole within this.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The key endpoints of the core: the request carries the password (and a code) in REAUTH_PASSWORD and REAUTH_CODE.
-static REAUTH_PATHS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key)$").expect("valid"));
+static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit)$").expect("valid")
+});
 /// The password of a key request.
 pub const REAUTH_PASSWORD: &str = "x-reauth-password";
 /// The one-time code of a key request.

@@ -81,6 +81,12 @@ Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is 
 
 Losing the key means losing every backup. The first start has you save a recovery kit, quickrest keeps an encrypted copy of its configuration on every storage, and each repository can carry a separate recovery key.
 
+## A recovery key in every repository, and a kit that knows when it is stale
+
+When quickrest creates a repository, it adds a second, random key to it (`restic key add`, user "recovery"). A change of the global or own key replaces only the key quickrest opens the repository with, so the recovery key still opens it after a mistaken or lost key change. The vault keeps the recovery keys so the kit can be shown again, but nothing else uses them, and the API shows them only in the kit.
+
+The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date.
+
 ## Signed releases, no automatic updates
 
 A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.

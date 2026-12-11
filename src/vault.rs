@@ -1,7 +1,8 @@
 //! The secrets of the configuration: secrets.json, root's, mode 0600.
 //!
-//! The global encryption key, the keys of the repositories that have their own, the secret
-//! options of the storages (rclone's, or a REST server's user and password), the notification
+//! The global encryption key, the keys of the repositories that have their own, the recovery
+//! key of each repository (a second key restic holds, shown only in the recovery kit), the
+//! fingerprint of the last recovery kit saved, the secret options of the storages (rclone's, or a REST server's user and password), the notification
 //! address and the health check addresses of the plans. None of them ever leaves the core
 //! but by the re-authenticated reveal: the API takes them write-only (a value sent replaces
 //! the saved one, null keeps it, "" removes it) and answers only whether each is set.
@@ -29,6 +30,9 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 struct RepoSecrets {
     /// Its own key (with own_key), else empty.
     password: String,
+    /// Its recovery key, empty when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    recovery: String,
 }
 
 // ---------------------------
@@ -47,6 +51,9 @@ struct Data {
     notify_url: String,
     /// The key of every repository without its own.
     global_password: String,
+    /// The fingerprint of the last recovery kit saved, empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    kit_saved: String,
 }
 
 // ---------------------------
@@ -69,6 +76,10 @@ pub struct StorageChange {
 pub struct Change {
     /// Per repository: its own key ("" removes it).
     pub repos: BTreeMap<String, String>,
+    /// Per repository: its recovery key.
+    pub recovery: BTreeMap<String, String>,
+    /// The fingerprint of the recovery kit saved (None keeps it).
+    pub kit_saved: Option<String>,
     /// Per plan: the health check address (None keeps it).
     pub plans: BTreeMap<String, Option<String>>,
     /// Per storage.
@@ -181,6 +192,7 @@ impl Vault {
                         k,
                         RepoSecrets {
                             password: text_of(&v, "password"),
+                            recovery: text_of(&v, "recovery"),
                         },
                     )
                 })
@@ -197,6 +209,7 @@ impl Vault {
                 .collect(),
             notify_url: text_of(&value, "notify_url"),
             global_password: text_of(&value, "global_password"),
+            kit_saved: text_of(&value, "kit_saved"),
         };
         vault
     }
@@ -204,6 +217,16 @@ impl Vault {
     /// The own key of a repository, empty when none is saved.
     pub fn repo_password(&self, repo_id: &str) -> &str {
         self.data.repos.get(repo_id).map_or("", |r| r.password.as_str())
+    }
+
+    /// The recovery key of a repository, empty when it has none.
+    pub fn recovery_key(&self, repo_id: &str) -> &str {
+        self.data.repos.get(repo_id).map_or("", |r| r.recovery.as_str())
+    }
+
+    /// The fingerprint of the last recovery kit saved, empty for none.
+    pub fn kit_saved(&self) -> &str {
+        &self.data.kit_saved
     }
 
     /// The global encryption key, empty when none is set.
@@ -280,6 +303,17 @@ impl Vault {
                 .or_default()
                 .password
                 .clone_from(password);
+        }
+        for (repo_id, recovery) in &change.recovery {
+            self.data
+                .repos
+                .entry(repo_id.clone())
+                .or_default()
+                .recovery
+                .clone_from(recovery);
+        }
+        if let Some(fingerprint) = &change.kit_saved {
+            self.data.kit_saved.clone_from(fingerprint);
         }
         for (plan_id, url) in &change.plans {
             if let Some(url) = url {
@@ -374,6 +408,22 @@ mod tests {
         assert_eq!(read.healthcheck_url("p1"), "https://hc/1");
         assert_eq!(read.notify_url(), "https://ntfy.sh/x");
         assert_eq!(read.storage_secrets("m1", &names(&["token", "x"])).len(), 1);
+        // Recovery keys and the kit's fingerprint are kept apart from the keys.
+        let mut read = read;
+        let mut recovery = Change {
+            kit_saved: Some("f1".into()),
+            ..Change::default()
+        };
+        recovery.recovery.insert("r1".into(), "rec-1".into());
+        recovery.recovery.insert("r2".into(), "rec-2".into());
+        read.apply(&recovery).unwrap();
+        let read = Vault::new(&path);
+        assert_eq!(read.recovery_key("r1"), "rec-1");
+        assert_eq!(read.recovery_key("r2"), "rec-2");
+        assert_eq!(read.recovery_key("r3"), "");
+        assert_eq!(read.key_of("r1", true), "own");
+        assert_eq!(read.repo_password("r2"), "");
+        assert_eq!(read.kit_saved(), "f1");
         let mut second = Change::default();
         second.storages.insert(
             "m1".into(),

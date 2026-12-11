@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A fake restic for the tests: the commands and JSON quickrest uses, on a folder (RESTIC_REPOSITORY, a local path).
 
-The repository is a folder with repo.json ({password, snapshots}) and the
+The repository is a folder with repo.json ({password, keys, snapshots}: keys are
+the passwords added with key add) and the
 backed up files under data/<snapshot>/<path>. Environment knobs for the
 tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
 (a file each command line and its environment names are appended to).
@@ -27,7 +28,7 @@ def load(url, password):
         print(f"Fatal: repository does not exist: unable to open config file: stat {folder}/config: no such file or directory", file=sys.stderr)
         sys.exit(10)
     data = json.loads(meta.read_text())
-    if data["password"] != password:
+    if data["password"] != password and password not in data.get("keys", []):
         print("Fatal: wrong password or no key found", file=sys.stderr)
         sys.exit(12)
     return folder, data
@@ -87,6 +88,12 @@ def main():
         folder.mkdir(parents=True, exist_ok=True)
         save(folder, {"password": password, "snapshots": []})
         print(f"created restic repository 1234abcd at {url}")
+        return
+    if command == "key" and rest and rest[0] == "add":
+        folder, data = load(url, password)
+        data.setdefault("keys", []).append(Path(opts["new-password-file"][0]).read_text())
+        save(folder, data)
+        print("saved new key")
         return
     if command == "key" and rest and rest[0] == "passwd":
         folder, data = load(url, password)

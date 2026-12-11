@@ -38,18 +38,20 @@ use crate::alerts::Notifier;
 use crate::config::{PLAN_TAG_PREFIX, clean_path};
 use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RESTORE, STATS, SubmitError, UNLOCK};
+use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
 use crate::paths::{browse, check_local_repo};
 use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
+use crate::recovery;
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::store::{Store, StoreError};
 
 /// The paths that need HEADER_REAUTH.
-static REAUTH_PATHS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key)$").expect("valid"));
+static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit)$").expect("valid")
+});
 /// The ID of a repository, remote or plan in a path.
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expect("valid"));
 /// The same audit line again within this long is counted instead of logged again.
@@ -318,6 +320,8 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
         .route("/api/v1/key/reveal", post(post_key_reveal))
+        .route("/api/v1/recovery-kit", post(post_recovery_kit))
+        .route("/api/v1/recovery-kit/saved", post(post_recovery_kit_saved))
         .route("/metrics", get(get_metrics))
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -382,6 +386,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "checks": parts.checks,
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
+        "recovery_kit": recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host),
         "log_seq": parts.logs.last_seq(),
     }))
     .into_response()
@@ -459,6 +464,8 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
                     "repo_init_failed",
                 ));
             }
+            // A new repository gets its recovery key at once; one that failed shows in the kit's state.
+            let _ = parts.engine.submit(RECOVERY, &repo.id, None, "auto", Value::Null).await;
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
         }
         if result.exit_code != EXIT_OK {
@@ -532,6 +539,7 @@ async fn repo_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "check" => CHECK,
         "unlock" => UNLOCK,
         "stats" => STATS,
+        "recovery" => RECOVERY,
         _ => return error(404, "not_found"),
     };
     if app.parts.store.config().repo(&id).is_none() {
@@ -1319,6 +1327,43 @@ async fn post_key_reveal(State(app): State<App>, body: Bytes) -> Response {
 }
 
 // ---------------------------
+//   post_recovery_kit
+// ---------------------------
+/// The recovery kit (re-authenticated), dated now.
+async fn post_recovery_kit(State(app): State<App>) -> Response {
+    let parts = &app.parts;
+    if parts.store.vault().global_password().is_empty() {
+        return error(409, "global_key_unset");
+    }
+    let mut kit = recovery::kit(&parts.store.config(), &parts.store.vault(), &parts.host);
+    kit["created"] = json!(history::now());
+    parts.logs.add(SOURCE_AUDIT, "Recovery kit shown");
+    Json(kit).into_response()
+}
+
+// ---------------------------
+//   post_recovery_kit_saved
+// ---------------------------
+/// Note that the kit was saved: its fingerprint must be the current kit's.
+async fn post_recovery_kit_saved(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let given = data.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
+    let current = recovery::kit(&parts.store.config(), &parts.store.vault(), &parts.host);
+    if given.is_empty() || current["fingerprint"] != given {
+        return error(409, "kit_changed");
+    }
+    if let Err(err) = parts.store.set_kit_saved(given).await {
+        return store_error(parts, err);
+    }
+    parts.logs.add(SOURCE_AUDIT, "Recovery kit saved");
+    Json(recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host)).into_response()
+}
+
+// ---------------------------
 //   g15
 // ---------------------------
 /// A number as Python's "%.15g" (what Prometheus reads back exactly for the values here).
@@ -1707,13 +1752,14 @@ pub mod tests {
         idle(&core).await;
         let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await;
         assert_eq!(parsed(&body)["status"], SUCCESS);
-        assert_eq!(
-            parsed(&call(socket, "GET", "/api/v1/operations?limit=5", &[], "").await.2)
-                .as_array()
-                .unwrap()
-                .len(),
-            1
-        );
+        // The backup, and the recovery key added when the repository was created.
+        let kinds: Vec<Value> = parsed(&call(socket, "GET", "/api/v1/operations?limit=5", &[], "").await.2)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("backup"), json!("recovery")]);
         assert_eq!(call(socket, "GET", "/api/v1/operations?before=x", &[], "").await.0, 400);
         assert_eq!(call(socket, "GET", "/api/v1/operations/x", &[], "").await.0, 400);
         assert_eq!(call(socket, "GET", "/api/v1/operations/999", &[], "").await.0, 404);
@@ -1985,6 +2031,85 @@ pub mod tests {
                 .0,
             404
         );
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn recovery_kit() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let reauth = [(HEADER_REAUTH, "1")];
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&data).unwrap();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "R", "storage": storage, "path": "r", "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        // The new repository got its recovery key.
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        let state = parsed(&body)["recovery_kit"].clone();
+        assert_eq!(state, json!({"state": "unsaved", "missing_recovery_keys": []}));
+        // The kit needs the password again.
+        assert_eq!(call(socket, "POST", "/api/v1/recovery-kit", &[], "").await.0, 403);
+        let (status, _, body) = call(socket, "POST", "/api/v1/recovery-kit", &reauth, "").await;
+        assert_eq!(status, 200);
+        let kit = parsed(&body);
+        assert_eq!(kit["repositories"][0]["id"], id);
+        let recovery_key = kit["repositories"][0]["recovery_key"].as_str().unwrap().to_string();
+        assert_eq!(recovery_key.len(), keys::GENERATED_LENGTH);
+        assert!(kit["created"].is_number());
+        let saved = |fingerprint: &str| json!({"fingerprint": fingerprint}).to_string();
+        assert_eq!(
+            call(socket, "POST", "/api/v1/recovery-kit/saved", &[], &saved("0000"))
+                .await
+                .0,
+            409
+        );
+        assert_eq!(call(socket, "POST", "/api/v1/recovery-kit/saved", &[], "{").await.0, 400);
+        let fingerprint = kit["fingerprint"].as_str().unwrap();
+        let (status, _, body) = call(socket, "POST", "/api/v1/recovery-kit/saved", &[], &saved(fingerprint)).await;
+        assert_eq!((status, parsed(&body)["state"].clone()), (200, json!("saved")));
+        // Asked again, the recovery key stays the one in the kit.
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/recovery"), &[], "").await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        idle(&core).await;
+        assert_eq!(core.parts.store.vault().recovery_key(&id), recovery_key);
+        // The recovery key opens the repository.
+        let repo = core.parts.store.config().repo(&id).unwrap().clone();
+        let mut target = core.parts.store.target(&repo, None).unwrap();
+        target.password = recovery_key;
+        let opened = core
+            .parts
+            .restic
+            .run(
+                &target,
+                &["cat".into(), "config".into()],
+                None,
+                None,
+                None,
+                true,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened.exit_code, EXIT_OK);
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
+        assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
         core.stop.cancel();
     }
 

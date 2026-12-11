@@ -482,6 +482,33 @@ impl Store {
         self.save(config, change, None).await
     }
 
+    /// After restic added a recovery key to a repository: save it.
+    pub async fn set_recovery_key(&self, id: &str, key: &str) -> Result<(), StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let config = (*self.config()).clone();
+        if config.repo(id).is_none() {
+            return Err(StoreError::not_found());
+        }
+        let mut change = Change::default();
+        change.recovery.insert(id.to_string(), key.to_string());
+        self.save(config, change, None).await
+    }
+
+    /// Note that the recovery kit with this fingerprint was saved.
+    pub async fn set_kit_saved(&self, fingerprint: &str) -> Result<(), StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let config = (*self.config()).clone();
+        self.save(
+            config,
+            Change {
+                kit_saved: Some(fingerprint.to_string()),
+                ..Change::default()
+            },
+            None,
+        )
+        .await
+    }
+
     /// Set the global key (keys.rs rotated the repositories that use it first).
     pub async fn set_global_key(&self, password: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;

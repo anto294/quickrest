@@ -52,9 +52,11 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{self, Plan, Repo};
 use crate::consts::{SOURCE_HOOK, SOURCE_RESTIC};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
+use crate::keys;
 use crate::notify;
 use crate::paths;
 use crate::procs::{Line, LogBuffer, Running, lock, new_session, next_line, stop_child};
+use crate::random;
 use crate::restic::{
     EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
 };
@@ -76,6 +78,8 @@ pub const UNLOCK: &str = "unlock";
 pub const STATS: &str = "stats";
 /// A key change of a repository.
 pub const KEY: &str = "key";
+/// A recovery key added to a repository that has none.
+pub const RECOVERY: &str = "recovery";
 /// The kinds that take a place among max_concurrent.
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK];
 /// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
@@ -615,6 +619,7 @@ impl Engine {
                 UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
                 STATS => self.stats(&op).await,
                 KEY => self.key(&op).await,
+                RECOVERY => self.recovery(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
@@ -1383,6 +1388,55 @@ impl Engine {
         drop(file);
         *lock(&op.params) = Value::Null;
         result.map(|_| ())
+    }
+
+    /// Add a recovery key to a repository that has none (restic key add), then save it in the
+    /// vault. A key added whose save failed is a random one nobody knows: it opens nothing.
+    async fn recovery(&self, op: &Operation) -> OpResult<()> {
+        let repo = self
+            .store
+            .config()
+            .repo(&op.repo)
+            .cloned()
+            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
+        if !self.store.vault().recovery_key(&repo.id).is_empty() {
+            op.summary(|s| {
+                s.insert("added".into(), json!(false));
+            });
+            return Ok(());
+        }
+        let key = random::token(keys::GENERATED_LENGTH);
+        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        // Opened with the key in force once the lock is held: a key change may have ended meanwhile.
+        let target = self.store.target(&repo, None)?;
+        self.start(op);
+        std::fs::create_dir_all(&self.tmp_dir).map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".key-")
+            .tempfile_in(&self.tmp_dir)
+            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        file.write_all(key.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        let args = vec![
+            "key".to_string(),
+            "add".into(),
+            "--user=recovery".into(),
+            format!("--host={}", self.host),
+            format!("--new-password-file={}", file.path().display()),
+        ];
+        let result = self.restic(op, &target, &args, None, None).await;
+        drop(file);
+        result?;
+        self.store
+            .set_recovery_key(&repo.id, &key)
+            .await
+            .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))?;
+        self.log(op, "Recovery key added", SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("added".into(), json!(true));
+        });
+        Ok(())
     }
 
     // ---- hooks and pings ----

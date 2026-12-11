@@ -22,6 +22,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `api.rs` | The core's JSON API |
 | `config.rs` | The configuration and the only place its values are checked |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
+| `recovery.rs` | The recovery kit and whether the one saved is current |
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |

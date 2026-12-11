@@ -14,6 +14,7 @@ First public commit, under heavy development: not tested against real restic rep
 - Scheduler, retention, hooks, checks, notifications, health check pings and Prometheus metrics.
 - Snapshot browsing, single file download, restore into a new folder, forget.
 - Operation history with live logs and cancellation.
+- A recovery key added to every new repository, and a recovery kit (every key, repository and storage) shown after re-authentication; the status says whether the kit saved is current.
 - English web UI.
 
 ### Changed

@@ -27,6 +27,7 @@ pub mod privsep;
 pub mod procs;
 pub mod random;
 pub mod rclone;
+pub mod recovery;
 pub mod restic;
 pub mod scheduler;
 pub mod storage;

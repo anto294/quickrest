@@ -17,7 +17,7 @@
 - **Progress saved, backups resumed.** The progress of a running backup (phase, totals, bytes done) is saved every few seconds. After a restart, an interrupted backup is queued again first. Data restic already uploaded is not uploaded again. The previous scan's totals give an estimate until the new scan ends. Per-plan option, on by default.
 - **Recovery kit.** At first start, quickrest creates the global key and has you download or print a recovery sheet (key, storages, plans), and confirm you saved it.
 - **Configuration backed up to every storage**, encrypted. After a lost node: reinstall, point quickrest at a storage, enter the key, and every plan comes back.
-- **Separate recovery key** for each repository (`restic key add`), kept only in the recovery kit.
+- **Separate recovery key** for each repository (`restic key add`), shown only in the recovery kit.
 - **Rotating check:** each scheduled check reads a slice of the data (`--read-data-subset n/12`), so all of it is verified over a cycle.
 - **Automatic restore test:** now and then, a few random files are restored and their hashes compared. A plan then shows "restorable, verified on …".
 
