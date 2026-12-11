@@ -32,6 +32,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.
 - A plan's page shows what the plan is doing now, above its summary: its queued and running operations (backups, and checks, prunes or restore tests of its repositories) with their progress and the file being read.
 
+### Fixed
+
+- Security: a path of the API with an escaped character (`%`) is refused by the gateway and the core; one could reach a key endpoint without the password asked again.
+- No copy of the state is made while `config.json` or `secrets.json` cannot be read: the copies of the empty state pushed the good ones out. An import or a restore now mends such an install, keeping the unreadable files as `config.json.broken` and `secrets.json.broken`.
+- An import or a restore holds every new operation until it is done, so no scheduled backup starts on a state or a history being replaced.
+- A plan whose check subset an older version allowed ("150%") stays, without the subset, instead of being dropped at start.
+- An update from the page that systemd-run refuses says it cannot start, with the reason in the log, instead of "already running". With `UPDATE_CHECK=false` nothing is asked of GitHub, not even by hand.
+- Bulk actions on plans reach only the plans on screen; copies made in the same second are kept newest first.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added
