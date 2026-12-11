@@ -172,7 +172,7 @@ impl Copies {
             })
             .filter(|n| COPY_NAME.is_match(n))
             .collect();
-        names.sort_unstable_by(|a, b| b.cmp(a));
+        names.sort_unstable_by(|a, b| copy_order(b).cmp(&copy_order(a)));
         names
             .iter()
             .map(|name| {
@@ -266,6 +266,17 @@ pub fn copy_state(
     Ok((name, gone))
 }
 
+// ---------------------------
+//   copy_order
+// ---------------------------
+/// The order of a copy's name: its time (text sorts it, UTC, fixed width), then the number
+/// of the copies made in the same second (as a number: -10 comes after -9).
+fn copy_order(name: &str) -> (&str, u32) {
+    let stamp_end = "state-YYYYMMDDTHHMMSSZ".len().min(name.len());
+    let (stamp, rest) = name.split_at(stamp_end);
+    (stamp, rest.strip_prefix('-').and_then(|n| n.parse().ok()).unwrap_or(0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,6 +337,26 @@ mod tests {
 
     /// Only a state document is read; a sealed state opens with its passphrase only, and
     /// never as the configuration of the repositories.
+    #[test]
+    fn copies_of_one_second_in_order() {
+        let mut names = [
+            "state-20261211T001500Z-9",
+            "state-20261211T001500Z",
+            "state-20261211T001500Z-10",
+            "state-20261212T000000Z",
+        ];
+        names.sort_unstable_by(|a, b| copy_order(b).cmp(&copy_order(a)));
+        assert_eq!(
+            names,
+            [
+                "state-20261212T000000Z",
+                "state-20261211T001500Z-10",
+                "state-20261211T001500Z-9",
+                "state-20261211T001500Z"
+            ]
+        );
+    }
+
     #[test]
     fn documents_and_their_seal() {
         assert_eq!(read_document(&json!({"format": "x"})).unwrap_err(), "state_invalid");
