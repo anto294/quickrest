@@ -443,6 +443,9 @@ pub struct Engine {
     gate: RwLock<()>,
     /// What brings a storage's folder into a plan's local copy: rclone, and STAGING_DIR.
     sources: OnceLock<(Arc<Rclone>, PathBuf)>,
+    /// Counts the times cached snapshot lists were dropped: a list read before a drop is
+    /// never kept after it (see keep_snapshot_list).
+    lists: Arc<Mutex<u64>>,
 }
 
 // ---------------------------
@@ -492,7 +495,88 @@ impl Engine {
             held: AtomicBool::new(false),
             gate: RwLock::new(()),
             sources: OnceLock::new(),
+            lists: Arc::new(Mutex::new(0)),
         })
+    }
+
+    /// The cached snapshot list of a repository (history.db's meta "snapshots:<repo>"):
+    /// {"at": when it was read, "snapshots": [...]}, when there is one.
+    pub async fn cached_snapshot_list(&self, repo: &str) -> Option<Value> {
+        let history = Arc::clone(&self.history);
+        let key = snapshot_list_key(repo);
+        tokio::task::spawn_blocking(move || history.get_meta(&key))
+            .await
+            .ok()?
+            .ok()?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|list| list.get("snapshots").is_some_and(Value::is_array))
+    }
+
+    /// The count of drops, to give keep_snapshot_list: read it before reading the list.
+    pub fn snapshot_list_generation(&self) -> u64 {
+        *lock(&self.lists)
+    }
+
+    /// Keep a repository's snapshot list, read from it at a moment of generation; not
+    /// when a list was dropped since (an operation may have changed it while it was read).
+    pub async fn keep_snapshot_list(&self, repo: &str, generation: u64, list: Value) {
+        let (history, lists, key) = (Arc::clone(&self.history), Arc::clone(&self.lists), snapshot_list_key(repo));
+        let _ = tokio::task::spawn_blocking(move || {
+            let now = lock(&lists);
+            if *now == generation {
+                let _ = history.set_meta(&key, &list.to_string());
+            }
+        })
+        .await;
+    }
+
+    /// Drop the cached snapshot lists of repositories: the next look reads them again.
+    pub async fn drop_snapshot_lists(&self, repos: Vec<String>) {
+        let (history, lists) = (Arc::clone(&self.history), Arc::clone(&self.lists));
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut count = lock(&lists);
+            *count += 1;
+            for repo in repos {
+                let _ = history.delete_meta(&snapshot_list_key(&repo));
+            }
+        })
+        .await;
+    }
+
+    /// The repositories an operation may have changed the snapshots of: none for one that
+    /// only reads; else its own and the others of its plan (a backup copies to replicas).
+    fn changed_repos(&self, op: &Operation) -> Vec<String> {
+        let changes = match op.kind.as_str() {
+            BACKUP | FORGET => true,
+            COMMAND => {
+                let words: Vec<String> = lock(&op.params)
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                crate::console::check_command(&words).is_ok_and(|(_, writes)| writes)
+            }
+            _ => false,
+        };
+        if !changes {
+            return Vec::new();
+        }
+        let config = self.store.config();
+        let plan = op
+            .plan
+            .clone()
+            .or_else(|| config.repo(&op.repo).map(|r| r.plan.clone()))
+            .unwrap_or_default();
+        let mut repos: Vec<String> = config
+            .repos
+            .iter()
+            .filter(|r| !plan.is_empty() && r.plan == plan)
+            .map(|r| r.id.clone())
+            .collect();
+        if !repos.contains(&op.repo) {
+            repos.push(op.repo.clone());
+        }
+        repos
     }
 
     /// Let plans back up a folder of a storage: rclone downloads it into a copy in staging.
@@ -784,7 +868,11 @@ impl Engine {
             Err(err) => self.log(&op, &format!("Failed: {}", err.text()), SOURCE_RESTIC),
             Ok(()) => {}
         }
+        let changed = self.changed_repos(&op);
         *lock(&op.params) = Value::Null;
+        if !changed.is_empty() {
+            self.drop_snapshot_lists(changed).await;
+        }
         lock(&self.active).remove(&op.id);
         self.record(&op).await;
         if let Some(on_done) = lock(&self.on_done).as_ref() {
@@ -2203,6 +2291,15 @@ fn estimate(data: &Value, files: &str, bytes: &str) -> Option<Map<String, Value>
 }
 
 // ---------------------------
+//   snapshot_list_key
+// ---------------------------
+/// The meta key of a repository's cached snapshot list in history.db.
+#[must_use]
+pub fn snapshot_list_key(repo: &str) -> String {
+    format!("snapshots:{repo}")
+}
+
+// ---------------------------
 //   download_progress
 // ---------------------------
 /// The progress of a download from rclone's statistics, in the fields of restic's.
@@ -2295,6 +2392,47 @@ mod tests {
         let op = engine.submit(kind, repo, plan, "manual", params).await.unwrap();
         op.finished().await;
         op
+    }
+
+    /// A repository's snapshot list is kept until an operation that may change it ends;
+    /// one read before such an end is never kept after it.
+    #[tokio::test]
+    async fn snapshot_lists_kept_and_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let list = json!({"snapshots": [], "at": 1.0});
+        engine
+            .keep_snapshot_list(&repo, engine.snapshot_list_generation(), list.clone())
+            .await;
+        assert_eq!(engine.cached_snapshot_list(&repo).await, Some(list.clone()));
+        // Commands that only read leave it; one that writes drops it.
+        run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+        assert!(engine.cached_snapshot_list(&repo).await.is_some());
+        run(&engine, STATS, &repo, None, Value::Null).await;
+        assert!(engine.cached_snapshot_list(&repo).await.is_some());
+        run(
+            &engine,
+            COMMAND,
+            &repo,
+            Some(&plan),
+            json!({"args": ["tag", "--add", "x", "latest"]}),
+        )
+        .await;
+        assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+        // Read before a drop, kept after it: never.
+        let before = engine.snapshot_list_generation();
+        engine.drop_snapshot_lists(vec![repo.clone()]).await;
+        engine.keep_snapshot_list(&repo, before, list.clone()).await;
+        assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+        // A backup drops it too.
+        engine
+            .keep_snapshot_list(&repo, engine.snapshot_list_generation(), list)
+            .await;
+        run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+        // Something else in meta is no list.
+        engine.history.set_meta(&snapshot_list_key(&repo), "{\"at\": 1}").unwrap();
+        assert_eq!(engine.cached_snapshot_list(&repo).await, None);
     }
 
     #[tokio::test]

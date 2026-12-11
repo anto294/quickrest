@@ -191,3 +191,13 @@ A plan can back up a folder of an rclone storage (remote to local, remote to rem
 The copies live in `STAGING_DIR` (`staging/` in `CONFIG_DIR`), set by whoever installs QuickRest, never by the page: `rclone sync` deletes in its destination what the remote no longer has, so the destination must be QuickRest's alone. Each copy is a folder named after its plan, mode 0700, never a link; `STAGING_DIR` gets a marker file the first time it is used, and only when empty, so a `STAGING_DIR` pointed by mistake at a folder holding other things is refused, and nothing in it is removed. Copies of deleted plans, or of plans back to folders of this machine, are removed.
 
 restic backs up the copy as `.` from inside it, so the snapshot holds the folder's content at its top, as it is in the storage, and does not depend on where `STAGING_DIR` is. A download that leaves the copy empty (a wrong or emptied folder) fails the backup: empty snapshots would otherwise pile up and the retention would keep them in place of the good ones. rclone deletes in the copy only after every transfer went well, so a failed download leaves the copy as it was. A folder that holds a repository (the plan's own, a replica, another plan's) cannot be chosen: the backups would copy themselves.
+
+## The snapshot list is kept, and read again when it may have changed
+
+Listing a repository's snapshots means reading every snapshot file on its storage: on a cloud storage it takes seconds, and the Snapshots tab and Find a file asked for it each time. The list is now kept in history.db (meta `snapshots:<repo>`, with when it was read), and read again only when it may be wrong:
+
+- after each operation that may change it, whatever its outcome: a backup (its plan's repositories, since it copies to the replicas), a forget, a console command that writes; and when a plan is saved (a repository may now be somewhere else) or removed;
+- after 6 hours, for what changes it from outside QuickRest: another machine on the same repository, restic by hand;
+- when asked, with Read again on the Snapshots tab, which also measures the repository's size again (a stats operation), so the page agrees with the repository again.
+
+A list read while an operation ends could miss what that operation did, and would then be kept: a counter goes up at each drop, under a lock, and a list is kept only if the counter is where it was when its reading began. The answer says when the list was read and whether it is the kept one, and the page shows it. Nothing else is kept: folders of a snapshot, a search, a diff are read each time, since they are asked for less often and are larger.

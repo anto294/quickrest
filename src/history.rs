@@ -331,6 +331,12 @@ impl History {
         Ok(())
     }
 
+    /// Remove a meta value (none is fine).
+    pub fn delete_meta(&self, key: &str) -> rusqlite::Result<()> {
+        self.db().execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
     /// Copy the database, whole and consistent, into a new file at path. Blocking.
     pub fn copy_to(&self, path: &Path) -> rusqlite::Result<()> {
         let target = path.to_str().ok_or(rusqlite::Error::InvalidPath(path.to_path_buf()))?;

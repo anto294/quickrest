@@ -112,15 +112,26 @@ async function snapshotsPane(pane, plan) {
     load();
   } })) : null;
   pane.append(...[picker, body].filter(Boolean));
-  const load = async () => {
-    clear(body).append(el("p", { class: "muted", text: t("message.loading") }));
-    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots`);
+  // fresh: read the list from the repository again (and its size), not the one kept.
+  const load = async (fresh = false) => {
+    clear(body).append(el("p", { class: "muted", text: t(fresh ? "snapshot.reading" : "message.loading") }));
+    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots${fresh ? "?refresh=1" : ""}`);
     clear(body);
     if (!answer.ok) {
       body.append(el("p", { class: "error", text: errorText(answer.data) }));
       return;
     }
-    const snaps = answer.data.filter((s) => !s.plan || s.plan === plan.id);
+    // When the list was read from the repository, and a way to read it again: what was
+    // changed from outside QuickRest (another machine, restic by hand) shows then.
+    const reread = button(t("action.reread"), async () => {
+      reread.disabled = true;
+      api("POST", `/api/v1/repos/${repo}/stats`);
+      await load(true);
+    }, "secondary small", "refresh");
+    body.append(el("div", { class: "snapshot-source" },
+      el("span", { class: "muted small", title: t("snapshot.read_help"), text: t("snapshot.read_at", { time: relative(answer.data.at) }) }),
+      reread));
+    const snaps = answer.data.snapshots.filter((s) => !s.plan || s.plan === plan.id);
     if (!snaps.length) {
       body.append(empty("history", t("snapshot.none")));
       return;

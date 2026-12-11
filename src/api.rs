@@ -64,6 +64,9 @@ static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTER
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expect("valid"));
 /// The same audit line again within this long is counted instead of logged again.
 pub const AUDIT_REPEAT: Duration = Duration::from_secs(60);
+/// How long a repository's snapshot list is kept before it is read again, for what
+/// changes it from outside QuickRest (another machine, restic by hand).
+pub const SNAPSHOT_LIST_MAX_AGE: Duration = Duration::from_secs(6 * 3600);
 /// A listing of a snapshot folder gives at most this many entries.
 pub const LS_LIMIT: usize = 5000;
 /// The longest search for a file name.
@@ -686,13 +689,31 @@ fn repo_plan(parts: &Parts, id: &str) -> String {
 // ---------------------------
 //   get_snapshots
 // ---------------------------
-/// The snapshots of a repository, newest first, with the plan each belongs to.
-async fn get_snapshots(State(app): State<App>, Path(id): Path<String>) -> Response {
+/// The snapshots of a repository, newest first: {"snapshots": [...], "at": when they were
+/// read from it, "cached": whether this is the list kept in history.db}. The list is kept
+/// until an operation may change it, or SNAPSHOT_LIST_MAX_AGE (for what changes it from
+/// outside); "?refresh=1" reads it from the repository again.
+async fn get_snapshots(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
     let parts = &app.parts;
     let target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
+    if self::query(&query, "refresh") != "1"
+        && let Some(mut kept) = parts.engine.cached_snapshot_list(&id).await
+        && kept["at"]
+            .as_f64()
+            .is_some_and(|at| history::now() - at < SNAPSHOT_LIST_MAX_AGE.as_secs_f64())
+    {
+        kept["cached"] = json!(true);
+        return Json(kept).into_response();
+    }
+    let generation = parts.engine.snapshot_list_generation();
+    let at = history::now();
     let data = {
         let _shared = parts.engine.repo_lock(&id).read_owned().await;
         parts.restic.json(&target, &["snapshots"], &CancellationToken::new()).await
@@ -735,7 +756,11 @@ async fn get_snapshots(State(app): State<App>, Path(id): Path<String>) -> Respon
         })
         .collect();
     snapshots.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
-    Json(snapshots).into_response()
+    let list = json!({"snapshots": snapshots, "at": at});
+    parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
+    let mut answer = list;
+    answer["cached"] = json!(false);
+    Json(answer).into_response()
 }
 
 // ---------------------------
@@ -1375,6 +1400,11 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         .filter(|r| r.plan == plan.id)
         .map(|r| (r.id.clone(), r.url.clone()))
         .collect();
+    // A repository may now be somewhere else: its snapshots are read again.
+    parts
+        .engine
+        .drop_snapshot_lists(repos.iter().map(|(id, _)| id.clone()).collect())
+        .await;
     let mut tested = serde_json::Map::new();
     for (repo_id, url) in repos {
         let init = before.get(&repo_id) != Some(&url);
@@ -1389,8 +1419,18 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
 // ---------------------------
 /// Remove a plan; its snapshots stay.
 async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response {
+    let repos: Vec<String> = app
+        .parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .filter(|r| r.plan == id)
+        .map(|r| r.id.clone())
+        .collect();
     match app.parts.store.delete_plan(&id).await {
         Ok(()) => {
+            app.parts.engine.drop_snapshot_lists(repos).await;
             app.parts.engine.tidy_copies(Some(&id)).await;
             Json(json!({"ok": true})).into_response()
         }
@@ -3043,8 +3083,18 @@ pub mod tests {
         assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
         // Snapshots, listing, download, restore.
         let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
-        let snapshots = parsed(&body);
+        let listed = parsed(&body);
+        assert_eq!(listed["cached"], false, "read from the repository the first time");
+        let snapshots = &listed["snapshots"];
         assert_eq!(snapshots[0]["plan"], plan);
+        // Then kept, until an operation may change it, or asked again.
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        assert_eq!(
+            (parsed(&body)["cached"].clone(), parsed(&body)["at"].clone()),
+            (json!(true), listed["at"].clone())
+        );
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+        assert_eq!(parsed(&body)["cached"], false);
         let snapshot = snapshots[0]["id"].as_str().unwrap().to_string();
         let (status, _, body) = call(
             socket,
@@ -3081,10 +3131,11 @@ pub mod tests {
             202
         );
         idle(&core).await;
-        let newest = parsed(&call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await.2)[0]["id"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        // The backup dropped the kept list: the new snapshot is in it.
+        let listed = parsed(&call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await.2);
+        assert_eq!(listed["cached"], false);
+        let newest = listed["snapshots"][0]["id"].as_str().unwrap().to_string();
+        assert_ne!(newest, snapshot);
         let (status, _, body) = call(
             socket,
             "GET",
@@ -3840,7 +3891,7 @@ pub mod tests {
         assert_eq!(parsed(&body)["plans"][0]["verified"]["files"], 1);
         // The page sees only the plan's snapshots.
         let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{plan}/snapshots"), &[], "").await;
-        assert_eq!(parsed(&body).as_array().unwrap().len(), 2);
+        assert_eq!(parsed(&body)["snapshots"].as_array().unwrap().len(), 2);
         // Not on an install with plans.
         let restore = |storage: &str, path: &str, key: &str| json!({"storage": storage, "path": path, "key": key}).to_string();
         let (status, _, body) = call(

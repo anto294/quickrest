@@ -3517,3 +3517,12 @@ dialog.dialog::backdrop {
 .console-line-input input {
   flex: 1;
 }
+
+/* When a plan's snapshot list was read from the repository, and Read again. */
+.snapshot-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  margin-bottom: 0.75rem;
+}

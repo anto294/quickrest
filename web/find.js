@@ -91,7 +91,7 @@ async function runFind(planId, typed, results, search) {
     results.append(el("p", { class: "error", text: errorText((snaps.ok ? answer : snaps).data) }));
     return;
   }
-  const groups = findGroups(answer.data.found, snaps.data);
+  const groups = findGroups(answer.data.found, snaps.data.snapshots);
   if (!groups.length) {
     results.append(el("p", { class: "muted", text: t("find.none") }));
     return;
