@@ -235,12 +235,6 @@ function daysCard(board) {
 //   Next 24 hours
 // ---------------------------
 
-// The time zone the server runs the schedules in, as words.
-function zoneText() {
-  const zone = (STATE.status && STATE.status.zone) || {};
-  if (!zone.offset) return "";
-  return zone.name ? `${zone.name} (UTC${zone.offset})` : `UTC${zone.offset}`;
-}
 
 // What runs in the next 24 hours: a line with a dot for each run, then the list.
 function nextCard() {

@@ -306,7 +306,9 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
     draw();
     changed();
   }));
-  box.append(modes, body, el("div", { class: "schedule-preview" }, words, runs));
+  const zone = zoneText();
+  box.append(modes, body, el("div", { class: "schedule-preview" }, words, runs,
+    zone ? el("small", { class: "muted", text: t("dashboard.zone", { zone }) }) : null));
   draw();
   changed();
   box.value = () => scheduleCron(state);

@@ -84,6 +84,13 @@ function day(seconds) {
   return new Date(seconds * 1000).toLocaleDateString(I18N.locale, { day: "numeric", month: "short" });
 }
 
+// The time zone the server runs the schedules in, as words.
+function zoneText() {
+  const zone = (STATE.status && STATE.status.zone) || {};
+  if (!zone.offset) return "";
+  return zone.name ? `${zone.name} (UTC${zone.offset})` : `UTC${zone.offset}`;
+}
+
 // How long ago, or in how long, in words.
 function relative(seconds) {
   if (!seconds) return "—";
