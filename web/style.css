@@ -1590,6 +1590,50 @@ details > summary {
 /* ---------------------------
    Plans
    --------------------------- */
+.list-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.8rem;
+}
+
+.list-tools .search,
+.list-tools .sort {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.list-tools .search {
+  flex: 1 1 260px;
+  max-width: 420px;
+}
+
+.list-tools .search .icon,
+.list-tools .sort .icon {
+  position: absolute;
+  inset-inline-start: 0.6rem;
+  width: 1rem;
+  height: 1rem;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.list-tools .search input,
+.list-tools .sort select {
+  width: 100%;
+  padding-inline-start: 2rem;
+}
+
+.list-tools select {
+  width: auto;
+}
+
+.list-tools > .muted {
+  margin-inline-start: auto;
+}
+
 .plan-list {
   display: flex;
   flex-direction: column;

@@ -184,7 +184,8 @@ async function tick() {
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   if (before !== after) await Promise.all([loadBoard(), loadConfig()]);
   if (busy()) return;
-  if (before !== after && ["dashboard", "plans"].includes(STATE.route.name)) {
+  // The plan list redraws its own rows (data-live), so a search being typed keeps its focus.
+  if (before !== after && (STATE.route.name === "dashboard" || (STATE.route.name === "plans" && STATE.route.id))) {
     await render();
     return;
   }
