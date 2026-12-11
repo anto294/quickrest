@@ -2069,6 +2069,10 @@ async fn post_state_export(State(app): State<App>, body: Bytes) -> Response {
         Err(response) => return response,
     };
     let copy = data.get("copy").and_then(Value::as_str).map(str::to_string);
+    // The state of a broken install is an empty one: sealed, it would empty an install it is brought to.
+    if copy.is_none() && parts.store.broken().is_some() {
+        return error(409, "config_broken");
+    }
     let (store, host) = (Arc::clone(&parts.store), parts.host.clone());
     let what = copy.clone();
     let sealed = blocking(move || {
@@ -2496,7 +2500,9 @@ pub mod tests {
     /// Start a core API on a store in dir (global key set), with peers.
     pub async fn start(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool) -> Core {
         let store = Arc::new(store_in(dir));
-        store.set_global_key("global-key-123").await.unwrap();
+        if store.broken().is_none() {
+            store.set_global_key("global-key-123").await.unwrap();
+        }
         let (restic, _) = fake_restic(dir);
         let restic = Arc::new(restic);
         let logs = LogBuffer::new(1000, false);
@@ -3287,6 +3293,21 @@ pub mod tests {
         ] {
             assert!(!REAUTH_PATHS.is_match(path), "{path}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_broken_state_is_neither_copied_nor_exported() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        let reauth = [(HEADER_REAUTH, "1")];
+        let export = json!({"passphrase": "a-long-passphrase-123"}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
+        core.stop.cancel();
     }
 
     #[tokio::test]
