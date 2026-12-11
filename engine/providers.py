@@ -1,0 +1,222 @@
+#!/usr/bin/env python3
+# ---------------------------
+#   providers.py
+# ---------------------------
+"""Write web/providers.json: the rclone backends a storage may use, and their options.
+
+Run it after every update of the engine (engine/build.sh first):
+
+    engine/providers.py target/engine/quickrest-engine > web/providers.json
+
+It reads rclone's own description of its backends ("rclone config providers") and keeps
+only what is safe for a storage set from a web page, since rclone runs as root:
+
+- no backend that wraps another remote, reads the local disk, or cannot hold a repository;
+- no option that runs a program, reads or writes a local file, or turns a security check
+  off (each is listed in DENIED_OPTIONS or matched by DENIED_PATTERNS);
+- options rclone hides from its own configurator (often set by its interactive steps,
+  which a page cannot run) are kept as advanced ones.
+
+The result is checked into the repository, so an engine update shows every new backend and
+option in the diff before it can be used. The CI rebuilds it and fails on any difference.
+"""
+
+import json
+import re
+import subprocess
+import sys
+
+# Backends left out, and why.
+DENIED_BACKENDS = {
+    "alias": "wraps another remote",
+    "archive": "read only",
+    "cache": "wraps another remote",
+    "chunker": "wraps another remote",
+    "cloudinary": "media library, not a file store",
+    "combine": "wraps other remotes",
+    "compress": "wraps another remote",
+    "crypt": "wraps another remote (restic encrypts already)",
+    "doi": "read only",
+    "google photos": "photos only",
+    "hasher": "wraps another remote",
+    "http": "read only",
+    "imagekit": "media library, not a file store",
+    "internetarchive": "public archive",
+    "local": "the local disk is the local storage kind",
+    "memory": "lost at exit",
+    "union": "wraps other remotes",
+}
+
+# Options left out: they run programs, read or write local files, or weaken security.
+DENIED_OPTIONS = {
+    "ssh",  # sftp: runs an external ssh program
+    "path_override",  # sftp: paths for remote commands
+    "tmp_upload_path",  # local folder
+    "client_certificate_path",  # local file
+    "profile",  # reads a local credentials file
+    "config_profile",  # reads a local configuration file
+    "no_check_certificate",  # turns TLS checks off
+    "skip_tls_verify",  # turns TLS checks off
+    "insecure_skip_verify",  # turns TLS checks off
+    "disable_tls13",  # weakens TLS
+    "use_insecure_cipher",  # sftp: weak ciphers
+    "known_hosts_file",  # quickrest sets it
+    "db_path",  # local file
+    "description",  # nothing to set from the page
+    "configVersion",  # rclone's own state
+    "test_mode",  # rclone's own tests
+    "memory_pool_use_mmap",  # memory of the core
+    "allow_insecure_tls_ciphers",  # weakens TLS
+    "kerberos_ccache",  # local file
+    "unix_socket",  # local socket
+    "debug",  # logs may hold secrets
+    "sdk_log_mode",  # logs may hold secrets
+    "key_use_agent",  # sftp: the core's ssh agent
+}
+
+# Patterns of option names left out.
+DENIED_PATTERNS = [re.compile(p) for p in (r"_command$", r"_file$", r"(^|_)dir$", r"^env_auth$")]
+
+# Options holding a secret, besides rclone's passwords: kept in the vault, never shown again.
+SECRET_PATTERN = re.compile(
+    r"pass|secret|key|token|credential|sas_url|cookie|private|pem|api|^authorization$|^headers$|^2fa$|"
+    r"connection_string|access_grant"
+)
+
+# Options that look secret by the pattern but are not.
+NOT_SECRET = {
+    "api_url",
+    "application_credential_id",
+    "application_credential_name",
+    "auth_url",
+    "client_id",
+    "host_key_algorithms",
+    "host_keys",
+    "key_exchange",
+    "pubkey",
+    "public_key",
+    "role_session_name",
+    "sse_customer_key_md5",
+    "sse_customer_key_sha256",
+    "sse_kms_key_id",
+    "tenant_api_version",
+    "token_expiry",
+    "token_url",
+}
+
+# Option types that never hold a secret.
+PLAIN_TYPES = {"bool", "int", "Duration", "SizeSuffix", "Tristate", "Encoding", "Bits", "float64", "Time"}
+
+# Groups shown in the page's provider grid.
+CATEGORIES = {
+    "object": {
+        "azureblob",
+        "b2",
+        "gcs",
+        "netstorage",
+        "oos",
+        "qingstor",
+        "s3",
+        "sia",
+        "storj",
+        "swift",
+    },
+    "server": {"ftp", "hdfs", "sftp", "smb", "webdav", "azurefiles", "seafile", "filescom"},
+}
+
+# Longest help text kept.
+HELP_LIMIT = 280
+
+
+# ---------------------------
+#   first_paragraph
+# ---------------------------
+def first_paragraph(text):
+    """The first paragraph of a help text, on one line, clipped."""
+    first = (text or "").strip().split("\n\n")[0].replace("\n", " ").strip()
+    return first if len(first) <= HELP_LIMIT else first[: HELP_LIMIT - 1].rstrip() + "…"
+
+
+# ---------------------------
+#   denied
+# ---------------------------
+def denied(option):
+    """Whether an option is left out."""
+    name = option["Name"]
+    return name in DENIED_OPTIONS or any(p.search(name) for p in DENIED_PATTERNS)
+
+
+# ---------------------------
+#   secret
+# ---------------------------
+def secret(option):
+    """Whether an option holds a secret."""
+    name = option["Name"]
+    if option.get("IsPassword"):
+        return True
+    if option.get("Type") in PLAIN_TYPES:
+        return False
+    return name not in NOT_SECRET and bool(SECRET_PATTERN.search(name))
+
+
+# ---------------------------
+#   option_of
+# ---------------------------
+def option_of(option):
+    """The page's description of an option."""
+    found = {
+        "name": option["Name"],
+        "help": first_paragraph(option.get("Help")),
+        "type": option.get("Type") or "string",
+    }
+    if option.get("DefaultStr"):
+        found["default"] = option["DefaultStr"]
+    for key, flag in (("required", "Required"), ("advanced", "Advanced"), ("exclusive", "Exclusive")):
+        if option.get(flag):
+            found[key] = True
+    if option.get("Hide"):
+        found["advanced"] = True
+    if secret(option):
+        found["secret"] = True
+    if option.get("IsPassword"):
+        found["obscure"] = True
+    if option.get("Provider"):
+        found["provider"] = option["Provider"]
+    examples = [
+        {"value": e["Value"], "help": first_paragraph(e.get("Help"))}
+        for e in option.get("Examples") or []
+        if isinstance(e.get("Value"), str)
+    ]
+    if examples:
+        found["examples"] = examples
+    return found
+
+
+# ---------------------------
+#   main
+# ---------------------------
+def main():
+    """Print the providers' document."""
+    if len(sys.argv) != 2:
+        sys.exit("usage: providers.py <engine>")
+    raw = subprocess.run([sys.argv[1], "rclone", "config", "providers"], check=True, capture_output=True, text=True).stdout
+    providers = []
+    for backend in json.loads(raw):
+        if backend.get("Hide") or backend["Name"] in DENIED_BACKENDS:
+            continue
+        kind = backend["Prefix"]
+        category = next((c for c, kinds in CATEGORIES.items() if kind in kinds), "cloud")
+        providers.append(
+            {
+                "type": kind,
+                "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
+                "description": first_paragraph(backend["Description"]),
+                "category": category,
+                "options": [option_of(o) for o in backend["Options"] if not denied(o)],
+            }
+        )
+    providers.sort(key=lambda p: p["type"])
+    print(json.dumps({"providers": providers}, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
+
+
+main()

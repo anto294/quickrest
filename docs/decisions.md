@@ -63,6 +63,14 @@ That program runs as a child process of the core, not linked into it. Inside the
 
 A plan chooses a storage and a path inside it, and that path is its own restic repository. Plans do not share repositories: retention, checks, keys, locks and restores of one plan never touch another, and a plan can be moved or removed alone. Native restic backends and rclone backends are both "storages", set up in one guided flow.
 
+## Every rclone backend, from rclone's own description, filtered
+
+The guided storage setup offers every backend rclone has, built from rclone's own description of them (`rclone config providers`), not from a hand-written list that falls behind. rclone runs as root, so a configuration set from the page must not reach anything but the storage: `engine/providers.py` keeps only what is safe and writes `web/providers.json`, which the page builds its forms from and the core checks every storage against.
+
+Left out: backends that wrap another remote or read the local disk (alias, union, crypt, local...), read-only ones, and every option that runs a program (`ssh`, `*_command`), names a local file or folder (`*_file`, `*_dir`, `*_path`) or turns a security check off (`no_check_certificate`, insecure ciphers). The file is checked into the repository, so an engine update shows every new backend and option in a diff, and the CI fails when it no longer matches the engine.
+
+Providers are shown with a monogram and a colour, not their logos: logos are trademarks of their owners, and an embedded copy of each would only grow the binary.
+
 ## Concurrency limits per storage and global
 
 Storages differ: a local disk takes several backups at once, a small S3 bucket or a slow link only one. Each storage has its own maximum of plans at once, and the node has a global one; a plan starts only when both have room. Operations of the same plan never run together, so restic's locks never fight.

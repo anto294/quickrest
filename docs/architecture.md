@@ -21,6 +21,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, sessions, TOTP, TLS (rustls) |
 | `api.rs` | The core's JSON API |
 | `config.rs` | The configuration and the only place its values are checked |
+| `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
 | `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
 | `store.rs`, `storage.rs` | Atomic, private files |

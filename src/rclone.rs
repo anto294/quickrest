@@ -21,8 +21,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::config::{RCLONE_OBSCURED, Remote};
+use crate::config::Remote;
 use crate::procs::{Running, new_session};
+use crate::providers;
 use crate::storage;
 
 /// A run of rclone takes at most this long.
@@ -170,7 +171,7 @@ impl Rclone {
             let mut section: BTreeMap<String, String> = remote.options.clone();
             section.insert("type".into(), remote.kind.clone());
             for (name, value) in secrets.get(&remote.id).into_iter().flatten() {
-                let value = if RCLONE_OBSCURED.contains(&name.as_str()) {
+                let value = if providers::obscured(&remote.kind, name) {
                     self.obscure(value).await?
                 } else {
                     value.clone()

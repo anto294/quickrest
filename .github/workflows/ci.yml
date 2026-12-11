@@ -48,5 +48,9 @@ jobs:
           first="$(sha256sum < target/engine/quickrest-engine)"
           engine/build.sh
           test "$first" = "$(sha256sum < target/engine/quickrest-engine)"
+      - name: Check that web/providers.json matches the engine
+        run: |
+          engine/providers.py target/engine/quickrest-engine > target/providers.json
+          diff -u web/providers.json target/providers.json
       - name: Test against the real engine
         run: QUICKREST_TEST_ENGINE="$PWD/target/engine/quickrest-engine" cargo test --locked real_engine

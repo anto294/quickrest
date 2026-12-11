@@ -25,6 +25,7 @@ pub mod notify;
 pub mod paths;
 pub mod privsep;
 pub mod procs;
+pub mod providers;
 pub mod random;
 pub mod rclone;
 pub mod recovery;

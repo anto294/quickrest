@@ -27,7 +27,7 @@
 //! The encryption key: every repository uses the global key, unless own_key is set, and then
 //! its own (vault).
 //!
-//! rclone storages take a type of RCLONE_TYPES and only the options it lists (rclone.rs
+//! rclone storages take a type of providers.rs and only the options it lists (rclone.rs
 //! writes rclone.conf from them). Never an option that names a program or a file of the host
 //! (sftp's ssh, *_command, service_account_file, key_file...), nor the local, alias or union
 //! types: as root, any of those would run a program or read or write any file for whoever
@@ -42,7 +42,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::consts::Env;
-use crate::{cron, notify, random, text};
+use crate::{cron, notify, providers, random, text};
 
 /// The secret options of a REST server storage: restic reads them from its environment.
 pub const REST_ENV: &[&str] = &["RESTIC_REST_USERNAME", "RESTIC_REST_PASSWORD"];
@@ -103,68 +103,6 @@ pub const DEFAULT_VERIFY_SCHEDULE: &str = "@weekly";
 pub const RESERVED_TAG_PREFIX: &str = "qr-";
 /// The tag of the snapshots that hold quickrest's configuration (recovery.rs).
 pub const CONFIG_TAG: &str = "qr-config";
-/// The secret rclone options rclone wants "obscured" in its file.
-pub const RCLONE_OBSCURED: &[&str] = &["pass", "password", "key_file_pass"];
-
-/// rclone remote types: (type, plain options, secret options).
-pub const RCLONE_TYPES: &[(&str, &[&str], &[&str])] = &[
-    (
-        "s3",
-        &[
-            "provider",
-            "region",
-            "endpoint",
-            "location_constraint",
-            "acl",
-            "storage_class",
-            "server_side_encryption",
-            "force_path_style",
-            "no_check_bucket",
-        ],
-        &["access_key_id", "secret_access_key", "session_token"],
-    ),
-    ("b2", &["account", "endpoint", "hard_delete"], &["key"]),
-    ("azureblob", &["account", "endpoint", "access_tier"], &["key", "sas_url"]),
-    (
-        "gcs",
-        &[
-            "project_number",
-            "bucket_policy_only",
-            "location",
-            "storage_class",
-            "client_id",
-        ],
-        &["service_account_credentials", "token", "client_secret"],
-    ),
-    (
-        "swift",
-        &["user", "auth", "tenant", "region", "domain", "auth_version", "storage_url"],
-        &["key"],
-    ),
-    (
-        "drive",
-        &["client_id", "scope", "root_folder_id", "team_drive"],
-        &["client_secret", "token", "service_account_credentials"],
-    ),
-    (
-        "onedrive",
-        &["client_id", "drive_id", "drive_type", "region"],
-        &["client_secret", "token"],
-    ),
-    ("dropbox", &["client_id"], &["client_secret", "token"]),
-    ("box", &["client_id", "box_sub_type"], &["client_secret", "token"]),
-    ("pcloud", &["client_id", "hostname"], &["client_secret", "token"]),
-    ("mega", &["user"], &["pass"]),
-    ("webdav", &["url", "vendor", "user"], &["pass", "bearer_token"]),
-    (
-        "sftp",
-        &["host", "user", "port", "shell_type"],
-        &["pass", "key_pem", "key_file_pass"],
-    ),
-    ("ftp", &["host", "user", "port", "tls", "explicit_tls"], &["pass"]),
-    ("smb", &["host", "user", "port", "domain"], &["pass"]),
-    ("koofr", &["provider", "endpoint", "user"], &["password"]),
-];
 
 // ---------------------------
 //   regex
@@ -487,7 +425,7 @@ pub struct Storage {
     pub kind: String,
     /// local: the folder; rest: the server's address; rclone: empty.
     pub location: String,
-    /// rclone: one of RCLONE_TYPES; empty for the others.
+    /// rclone: a type of providers.rs; empty for the others.
     pub rclone_type: String,
     /// rclone: the plain options set, sorted.
     pub options: BTreeMap<String, String>,
@@ -571,7 +509,7 @@ pub struct Remote {
     pub id: String,
     /// The name rclone and the repository addresses use: the storage's ID.
     pub name: String,
-    /// One of RCLONE_TYPES.
+    /// A type of providers.rs.
     #[serde(rename = "type")]
     pub kind: String,
     /// The plain options set, sorted.
@@ -1013,17 +951,6 @@ fn short(value: &Value, limit: usize) -> String {
 }
 
 // ---------------------------
-//   rclone_type_of
-// ---------------------------
-/// The (plain, secret) options of an rclone type.
-pub fn rclone_type_of(kind: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
-    RCLONE_TYPES
-        .iter()
-        .find(|(name, _, _)| *name == kind)
-        .map(|(_, plain, secret)| (*plain, *secret))
-}
-
-// ---------------------------
 //   storage_from_json
 // ---------------------------
 /// A storage from the page's document (secret values apart), or its problems.
@@ -1052,15 +979,13 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
             check.problem("location", "location_invalid", Value::Null);
         }
         let wanted = data.get("rclone_type").and_then(Value::as_str).unwrap_or_default();
-        let Some((plain, secret)) = rclone_type_of(wanted) else {
-            let mut choices: Vec<&str> = RCLONE_TYPES.iter().map(|(n, _, _)| *n).collect();
-            choices.sort_unstable();
-            check.problem("rclone_type", "choice_invalid", json!({"choices": choices}));
+        let Some(provider) = providers::find(wanted) else {
+            check.problem("rclone_type", "choice_invalid", json!({"choices": providers::kinds()}));
             return Err(check.problems);
         };
         rclone_type = wanted.to_string();
-        options = rclone_options(data, plain, &mut check);
-        secret_names = secret_names_of(&mut check, secret);
+        options = rclone_options(data, &provider.plain(), &mut check);
+        secret_names = secret_names_of(&mut check, &provider.secrets());
     } else {
         if let Some(code) = check_location(&kind, &location, roots.map(|r| r.repo.as_slice())) {
             check.problem("location", code, Value::Null);

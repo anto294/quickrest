@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    self, Config, MAX_RCLONE_SECRET, MAX_SECRET, Plan, Problem, RCLONE_TYPES, Repo, Roots, STORAGE_KINDS, Settings, Storage,
+    self, Config, MAX_RCLONE_SECRET, MAX_SECRET, Plan, Problem, Repo, Roots, STORAGE_KINDS, Settings, Storage,
     check_rclone_secret, check_secret, check_web_url,
 };
 use crate::history::{self, History};
@@ -306,10 +306,6 @@ impl Store {
         let mut settings = serde_json::to_value(&config.settings).unwrap_or_default();
         settings["notify_set"] = json!(!vault.notify_url().is_empty());
         settings["global_key_set"] = json!(!vault.global_password().is_empty());
-        let types: BTreeMap<&str, Value> = RCLONE_TYPES
-            .iter()
-            .map(|(name, plain, secret)| (*name, json!({"options": plain, "secrets": secret})))
-            .collect();
         json!({
             "settings": settings,
             "storages": storages,
@@ -318,7 +314,6 @@ impl Store {
             "hooks": hooks,
             "storage_kinds": STORAGE_KINDS,
             "rest_secrets": config::REST_ENV,
-            "rclone_types": types,
         })
     }
 
@@ -1024,12 +1019,6 @@ pub mod tests {
         assert_eq!(public["storages"][0]["plans"], 1);
         assert_eq!(public["plans"][0]["problems"], json!([]));
         assert_eq!(public["settings"]["global_key_set"], true);
-        assert!(
-            public["rclone_types"]["s3"]["secrets"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("secret_access_key"))
-        );
         store
             .save_storage(Some(&disk), &json!({"name": "disk", "kind": "local", "location": dir.path().join("repos").to_string_lossy(), "max_concurrent": 2}))
             .await

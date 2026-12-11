@@ -1,0 +1,186 @@
+//! The rclone backends a storage may use, and their options: web/providers.json.
+//!
+//! engine/providers.py writes that file from rclone's own description of its backends
+//! (`rclone config providers`), keeping only what is safe for a configuration set from a web
+//! page: no backend that wraps another remote or reads the local disk, no option that runs a
+//! program, names a local file or turns a security check off. The file is embedded (assets.rs):
+//! the page reads it to build its forms, and the core checks every storage against the same
+//! copy, so an option the page offers is always one the core accepts, and nothing else is.
+
+use std::collections::BTreeMap;
+use std::sync::LazyLock;
+
+use serde::Deserialize;
+
+use crate::assets;
+
+/// The embedded file.
+pub const FILE: &str = "providers.json";
+
+// ---------------------------
+//   Setting
+// ---------------------------
+/// One option of a backend, as far as the core is concerned.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Setting {
+    /// Kept in the vault and never shown again.
+    pub secret: bool,
+    /// Written "obscured" to rclone.conf (rclone's passwords).
+    pub obscure: bool,
+}
+
+// ---------------------------
+//   Provider
+// ---------------------------
+/// One rclone backend: its options by name.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Provider {
+    /// The options; one name may appear several times in the file (once per S3 provider,
+    /// for example): here it is secret or obscured if any of them is.
+    pub options: BTreeMap<String, Setting>,
+}
+
+// ---------------------------
+//   Provider impl
+// ---------------------------
+impl Provider {
+    /// The names of its plain options.
+    pub fn plain(&self) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(_, o)| !o.secret)
+            .map(|(n, _)| n.as_str())
+            .collect()
+    }
+
+    /// The names of its secret options.
+    pub fn secrets(&self) -> Vec<&str> {
+        self.options
+            .iter()
+            .filter(|(_, o)| o.secret)
+            .map(|(n, _)| n.as_str())
+            .collect()
+    }
+}
+
+/// The file's document.
+#[derive(Deserialize)]
+struct File {
+    /// The backends.
+    providers: Vec<FileProvider>,
+}
+
+/// A backend in the file.
+#[derive(Deserialize)]
+struct FileProvider {
+    /// rclone's type.
+    #[serde(rename = "type")]
+    kind: String,
+    /// Its options.
+    options: Vec<FileOption>,
+}
+
+/// An option in the file.
+#[derive(Deserialize)]
+struct FileOption {
+    /// Its name.
+    name: String,
+    /// Whether it holds a secret.
+    #[serde(default)]
+    secret: bool,
+    /// Whether rclone wants it obscured.
+    #[serde(default)]
+    obscure: bool,
+}
+
+/// The backends by type, read once.
+static PROVIDERS: LazyLock<BTreeMap<String, Provider>> = LazyLock::new(|| {
+    let (bytes, _) = assets::get(FILE).expect("providers.json is embedded");
+    let file: File = serde_json::from_slice(bytes).expect("providers.json is valid");
+    let mut found = BTreeMap::new();
+    for backend in file.providers {
+        let mut provider = Provider::default();
+        for option in backend.options {
+            let entry = provider.options.entry(option.name).or_default();
+            entry.secret |= option.secret;
+            entry.obscure |= option.obscure;
+        }
+        found.insert(backend.kind, provider);
+    }
+    found
+});
+
+// ---------------------------
+//   find
+// ---------------------------
+/// The backend of an rclone type, if a storage may use it.
+pub fn find(kind: &str) -> Option<&'static Provider> {
+    PROVIDERS.get(kind)
+}
+
+// ---------------------------
+//   kinds
+// ---------------------------
+/// Every type a storage may use, sorted.
+pub fn kinds() -> Vec<&'static str> {
+    PROVIDERS.keys().map(String::as_str).collect()
+}
+
+// ---------------------------
+//   obscured
+// ---------------------------
+/// Whether rclone wants the value of this option of this type obscured in its file.
+pub fn obscured(kind: &str, name: &str) -> bool {
+    find(kind).and_then(|p| p.options.get(name)).is_some_and(|o| o.obscure)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backends_and_their_options() {
+        let kinds = kinds();
+        for kind in [
+            "s3",
+            "b2",
+            "sftp",
+            "webdav",
+            "drive",
+            "onedrive",
+            "smb",
+            "ftp",
+            "gcs",
+            "azureblob",
+        ] {
+            assert!(kinds.contains(&kind), "{kind} is offered");
+        }
+        let s3 = find("s3").unwrap();
+        assert!(s3.plain().contains(&"endpoint") && s3.plain().contains(&"provider"));
+        assert!(s3.secrets().contains(&"secret_access_key") && s3.secrets().contains(&"access_key_id"));
+        assert!(obscured("sftp", "pass") && obscured("sftp", "key_file_pass") && !obscured("sftp", "key_pem"));
+        assert!(!obscured("s3", "secret_access_key") && !obscured("nothing", "pass"));
+    }
+
+    #[test]
+    fn nothing_unsafe() {
+        for kind in [
+            "local", "alias", "union", "crypt", "combine", "chunker", "cache", "hasher", "memory", "http",
+        ] {
+            assert!(find(kind).is_none(), "{kind} is not offered");
+        }
+        for (kind, provider) in PROVIDERS.iter() {
+            for name in provider.options.keys() {
+                assert!(
+                    !(name == "ssh"
+                        || name.ends_with("_command")
+                        || name.ends_with("_file")
+                        || name.ends_with("_dir")
+                        || name.contains("no_check_certificate")
+                        || name.contains("insecure")),
+                    "{kind}: {name} is offered"
+                );
+            }
+        }
+    }
+}
