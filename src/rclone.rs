@@ -71,6 +71,8 @@ impl std::fmt::Display for RcloneError {
 pub struct Rclone {
     /// The program.
     binary: String,
+    /// The arguments before every command ("rclone" for the engine).
+    prefix: Vec<String>,
     /// The base environment (it names conf as RCLONE_CONFIG).
     env: BTreeMap<String, String>,
     /// rclone.conf.
@@ -87,16 +89,25 @@ impl Rclone {
     pub fn new(binary: &str, env: BTreeMap<String, String>, conf: PathBuf, known_hosts: PathBuf) -> Self {
         Self {
             binary: binary.to_string(),
+            prefix: Vec::new(),
             env,
             conf,
             known_hosts,
         }
     }
 
+    /// Run rclone through the engine binary: "<engine> rclone ...".
+    #[must_use]
+    pub fn engine(mut self) -> Self {
+        self.prefix = vec!["rclone".into()];
+        self
+    }
+
     /// Run rclone: its exit code, stdout and stderr.
     async fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(i32, String, String), RcloneError> {
         let mut command = Command::new(&self.binary);
         command
+            .args(&self.prefix)
             .args(args)
             .env_clear()
             .envs(self.env.clone())

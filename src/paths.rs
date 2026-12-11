@@ -160,20 +160,49 @@ pub fn hook(folder: &Path, name: &str) -> Result<PathBuf, PathError> {
     if !HOOK_NAME.is_match(name) {
         return Err(PathError::new("hook_unknown", name));
     }
-    let owner = nix::unistd::geteuid().as_raw();
     let path = folder.join(name);
-    let (Ok(folder_info), Ok(info)) = (fs::symlink_metadata(folder), fs::symlink_metadata(&path)) else {
-        return Err(PathError::new("hook_unknown", name));
+    match trusted_program(&path) {
+        Ok(()) => Ok(path),
+        Err(ProgramFault::Missing) => Err(PathError::new("hook_unknown", name)),
+        Err(ProgramFault::Unsafe) => Err(PathError::new("hook_unsafe", name)),
+    }
+}
+
+// ---------------------------
+//   ProgramFault
+// ---------------------------
+/// Why trusted_program refused a program.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProgramFault {
+    /// Not there, or not a regular executable file in a folder.
+    Missing,
+    /// There, but another user could change it or its folder.
+    Unsafe,
+}
+
+// ---------------------------
+//   trusted_program
+// ---------------------------
+/// Check that the program at path may be run as root.
+///
+/// The program and its folder must be root's and writable by root only, the program a
+/// regular executable file (not a link), so no other user of the host can put code there.
+/// When the core does not run as root (tests), the owner must be the current user.
+pub fn trusted_program(path: &Path) -> Result<(), ProgramFault> {
+    let owner = nix::unistd::geteuid().as_raw();
+    let folder = path.parent().unwrap_or(Path::new("/"));
+    let (Ok(folder_info), Ok(info)) = (fs::symlink_metadata(folder), fs::symlink_metadata(path)) else {
+        return Err(ProgramFault::Missing);
     };
     for item in [&folder_info, &info] {
         if item.uid() != owner || item.permissions().mode() & 0o022 != 0 {
-            return Err(PathError::new("hook_unsafe", name));
+            return Err(ProgramFault::Unsafe);
         }
     }
     if !folder_info.is_dir() || !info.is_file() || info.permissions().mode() & 0o100 == 0 {
-        return Err(PathError::new("hook_unknown", name));
+        return Err(ProgramFault::Missing);
     }
-    Ok(path)
+    Ok(())
 }
 
 // ---------------------------

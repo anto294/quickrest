@@ -71,10 +71,8 @@ pub const WEB_DIR: &str = "web";
 
 /// The port of the web UI unless WEBUI_PORT says otherwise.
 pub const DEFAULT_PORT: u16 = 28470;
-/// The restic program unless RESTIC_BIN says otherwise.
-pub const RESTIC_BIN: &str = "restic";
-/// The rclone program unless RCLONE_BIN says otherwise.
-pub const RCLONE_BIN: &str = "rclone";
+/// The engine (restic with rclone built in), next to the quickrest binary unless ENGINE_BIN says otherwise.
+pub const ENGINE_NAME: &str = "quickrest-engine";
 
 /// Names of the parts, as they appear in the logs and in the API.
 pub const SOURCE_QUICKREST: &str = "quickrest";

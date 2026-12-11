@@ -237,6 +237,10 @@ pub type OnJson<'a> = &'a mut (dyn FnMut(&Value) + Send);
 pub struct Restic {
     /// The program.
     pub binary: String,
+    /// The arguments before every command ("restic" for the engine).
+    prefix: Vec<String>,
+    /// The rclone.program option of rclone repositories (the engine itself), or empty.
+    rclone_program: String,
     /// PATH, HOME, RESTIC_CACHE_DIR, RCLONE_CONFIG, TZ, LANG, TMPDIR: the start of every run's environment.
     pub base_env: BTreeMap<String, String>,
     /// Where each command line goes (redacted).
@@ -251,9 +255,29 @@ impl Restic {
     pub fn new(binary: &str, base_env: BTreeMap<String, String>, log: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         Self {
             binary: binary.to_string(),
+            prefix: Vec::new(),
+            rclone_program: String::new(),
             base_env,
             log,
         }
+    }
+
+    /// Run restic through the engine binary: "<engine> restic ...", and rclone repositories
+    /// through "<engine> rclone serve restic", never an rclone found on PATH.
+    ///
+    /// binary must hold no space nor quote: restic splits rclone.program like a shell would.
+    #[must_use]
+    pub fn engine(mut self) -> Self {
+        self.prefix = vec!["restic".into()];
+        self.rclone_program = format!("{} rclone", self.binary);
+        self
+    }
+
+    /// A command of the program, its prefix arguments added.
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        command.args(&self.prefix);
+        command
     }
 
     /// The environment of a run on target (and, for copy, from source).
@@ -270,10 +294,14 @@ impl Restic {
         env
     }
 
-    /// The options every command on target takes.
-    pub fn global_args(target: &Target) -> Vec<String> {
+    /// The options every command on target (and, for copy, from source) takes.
+    pub fn global_args(&self, target: &Target, source: Option<&Target>) -> Vec<String> {
         let mut args = vec![format!("--retry-lock={RETRY_LOCK}")];
         args.extend(target.options.iter().map(|o| format!("--option={o}")));
+        let rclone = std::iter::once(target).chain(source).any(|t| t.url.starts_with("rclone:"));
+        if rclone && !self.rclone_program.is_empty() {
+            args.push(format!("--option=rclone.program={}", self.rclone_program));
+        }
         if target.limit_upload > 0 {
             args.push(format!("--limit-upload={}", target.limit_upload));
         }
@@ -290,10 +318,10 @@ impl Restic {
             secrets.extend(source.secrets());
         }
         let redact = Redactor::new(secrets);
-        let mut command_line = Self::global_args(target);
+        let mut command_line = self.global_args(target, source);
         command_line.extend(args.iter().cloned());
         (self.log)(&redact.apply(&format!("restic {}", command_line.join(" "))));
-        let mut command = Command::new(&self.binary);
+        let mut command = self.command();
         command
             .args(&command_line)
             .env_clear()
@@ -414,7 +442,7 @@ impl Restic {
 
     /// The version restic reports.
     pub async fn version(&self) -> Result<String, ResticError> {
-        let mut command = Command::new(&self.binary);
+        let mut command = self.command();
         command
             .arg("version")
             .env_clear()
@@ -567,7 +595,7 @@ pub mod tests {
         to.limit_upload = 10;
         to.limit_download = 20;
         assert_eq!(
-            Restic::global_args(&to),
+            restic.global_args(&to, None),
             vec![
                 "--retry-lock=5m",
                 "--option=sftp.args=-oBatchMode=yes",
@@ -575,6 +603,16 @@ pub mod tests {
                 "--limit-download=20"
             ]
         );
+        // Through the engine, rclone repositories run its own rclone, never one on PATH.
+        let engine = Restic::new("/opt/quickrest-engine", BTreeMap::new(), Arc::new(|_: &str| {})).engine();
+        let cloud = target("rclone:box:repo");
+        assert_eq!(engine.global_args(&to, None).len(), 4);
+        assert!(
+            engine
+                .global_args(&to, Some(&cloud))
+                .contains(&"--option=rclone.program=/opt/quickrest-engine rclone".to_string())
+        );
+        assert_eq!(restic.global_args(&cloud, None), vec!["--retry-lock=5m"]);
         let from = Target {
             url: "/s".into(),
             password: "p2".into(),
@@ -649,5 +687,53 @@ pub mod tests {
             "restic_missing"
         );
         assert_eq!(absent.version().await.unwrap_err().code, "restic_missing");
+    }
+
+    /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
+    /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
+    #[tokio::test]
+    async fn real_engine() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("f.txt"), "content").unwrap();
+        let conf = dir.path().join("rclone.conf");
+        std::fs::write(&conf, "[box]\ntype = local\n").unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env: BTreeMap<String, String> = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+            ("RCLONE_CONFIG", conf.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let rclone = crate::rclone::Rclone::new(&binary, env.clone(), conf.clone(), dir.path().join("known_hosts")).engine();
+        assert!(rclone.version().await.unwrap().starts_with("v1."));
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        assert!(restic.version().await.unwrap().starts_with("0."));
+        let cancel = CancellationToken::new();
+        for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {
+            let to = target(&url);
+            restic.json(&to, &["init"], &cancel).await.unwrap();
+            let mut summaries = 0;
+            let mut on_json = |line: &Value| summaries += usize::from(line["message_type"] == "summary");
+            let args = vec![
+                "--json".to_string(),
+                "backup".to_string(),
+                data.to_string_lossy().into_owned(),
+            ];
+            let outcome = restic
+                .run(&to, &args, Some(&mut on_json), None, None, false, &cancel)
+                .await
+                .unwrap();
+            assert_eq!((outcome.exit_code, summaries), (EXIT_OK, 1), "{url}: {:?}", outcome.stderr);
+            let snapshots = restic.json(&to, &["snapshots"], &cancel).await.unwrap();
+            assert_eq!(snapshots.as_array().unwrap().len(), 1, "{url}");
+        }
     }
 }
