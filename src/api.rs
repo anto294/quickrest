@@ -1451,6 +1451,7 @@ async fn console_command(app: &App, id: &str, body: &[u8], reauthenticated: bool
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
     match crate::console::check_command(&words) {
+        Ok((_, true)) if app.parts.protect => error(403, "snapshots_protected"),
         Ok((_, true)) if !reauthenticated => error(403, "reauth_required"),
         Ok((args, writes)) => {
             if writes {
@@ -3443,7 +3444,7 @@ pub mod tests {
     #[tokio::test]
     async fn restic_console() {
         let dir = tempfile::tempdir().unwrap();
-        let core = start(dir.path(), None, true).await;
+        let core = start(dir.path(), None, false).await;
         let socket = &core.socket;
         let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
         std::fs::create_dir_all(&location).unwrap();
@@ -3810,6 +3811,11 @@ pub mod tests {
         let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
         let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
         idle(&core).await;
+        // PROTECT_SNAPSHOTS: the console changes nothing, even with the password.
+        let tag = json!({"args": ["tag", "--add", "x", "latest"]}).to_string();
+        let write = format!("/api/v1/plans/{plan}/command/write");
+        let (status, _, body) = call(socket, "POST", &write, &[(HEADER_REAUTH, "1")], &tag).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("snapshots_protected")));
         // A backup saves the configuration; a second one, unchanged, does not again.
         for _ in 0..2 {
             call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;

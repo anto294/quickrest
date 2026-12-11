@@ -1657,7 +1657,11 @@ impl Engine {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        let (args, _) = crate::console::check_command(&words).map_err(|code| OpError::failed(code, ""))?;
+        let (args, writes) = crate::console::check_command(&words).map_err(|code| OpError::failed(code, ""))?;
+        // PROTECT_SNAPSHOTS: nothing from the console changes the snapshots either.
+        if writes && self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
         let (repo, target) = self.repo(&op.repo)?;
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);
@@ -2709,6 +2713,12 @@ mod tests {
         let op = run(&protected, BACKUP, &repo, Some(&plan), Value::Null).await;
         assert_eq!(op.status(), SUCCESS);
         assert!(op.row().summary.unwrap().get("forgot").is_none());
+        // Nor by hand in the console; reading is fine.
+        let tag = json!({"args": ["tag", "--add", "x", "latest"]});
+        let op = run(&protected, COMMAND, &repo, Some(&plan), tag).await;
+        assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
+        let op = run(&protected, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+        assert_eq!(op.status(), SUCCESS);
     }
 
     #[tokio::test]
