@@ -1,0 +1,563 @@
+"use strict";
+
+// The building blocks of the page: DOM nodes (never innerHTML with what the server
+// sends), the API, formats, toasts, the dialog and the side panel, form fields and charts.
+
+// ---------------------------
+//   Shared state
+// ---------------------------
+
+// What the views share: the configuration, the status, the dashboard, the route.
+const STATE = { config: null, status: null, board: null, providers: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false };
+// The views: route name -> render(view).
+const VIEWS = {};
+
+// ---------------------------
+//   DOM
+// ---------------------------
+
+// An element: attributes (on* are listeners, "class", "text"), then children (nodes or text).
+function el(tag, attrs = {}, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null || value === false) continue;
+    if (name.startsWith("on") && typeof value === "function") node.addEventListener(name.slice(2), value);
+    else if (name === "text") node.textContent = value;
+    else if (name === "class") node.className = value;
+    else if (value === true) node.setAttribute(name, "");
+    else node.setAttribute(name, String(value));
+  }
+  for (const child of children.flat(Infinity)) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+// An SVG element with attributes, then children.
+function svg(tag, attrs = {}, ...children) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attrs)) {
+    if (value === undefined || value === null) continue;
+    if (name === "text") node.textContent = value;
+    else node.setAttribute(name, String(value));
+  }
+  for (const child of children.flat(Infinity)) if (child) node.append(child);
+  return node;
+}
+
+// Remove every child of a node.
+function clear(node) {
+  node.replaceChildren();
+  return node;
+}
+
+// A button: label, action, classes, icon.
+function button(label, onclick, cls = "", iconName = "") {
+  const node = el("button", { type: "button", class: cls, onclick }, label);
+  if (iconName) node.prepend(icon(iconName));
+  return node;
+}
+
+// A button with an icon only, its label for screen readers and as a tooltip.
+function iconButton(iconName, label, onclick, cls = "") {
+  return el("button", { type: "button", class: `icon-only ${cls}`.trim(), title: label, "aria-label": label, onclick }, icon(iconName));
+}
+
+// A link inside the page.
+function link(href, ...children) {
+  return el("a", { href }, ...children);
+}
+
+// ---------------------------
+//   Formats
+// ---------------------------
+
+// A date and time, local.
+function when(seconds) {
+  if (!seconds) return "—";
+  return new Date(seconds * 1000).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" });
+}
+
+// A short date.
+function day(seconds) {
+  return new Date(seconds * 1000).toLocaleDateString(I18N.locale, { day: "numeric", month: "short" });
+}
+
+// How long ago, or in how long, in words.
+function relative(seconds) {
+  if (!seconds) return "—";
+  const diff = seconds - Date.now() / 1000;
+  const format = new Intl.RelativeTimeFormat(I18N.locale, { numeric: "auto" });
+  const steps = [[60, "second"], [3600, "minute"], [86400, "hour"], [86400 * 30, "day"], [86400 * 365, "month"], [Infinity, "year"]];
+  const sizes = { second: 1, minute: 60, hour: 3600, day: 86400, month: 86400 * 30, year: 86400 * 365 };
+  for (const [limit, unit] of steps) {
+    if (Math.abs(diff) < limit) return format.format(Math.round(diff / sizes[unit]), unit);
+  }
+  return when(seconds);
+}
+
+// A size in bytes, binary units.
+function bytes(value) {
+  if (typeof value !== "number") return "—";
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"];
+  let n = value;
+  let unit = 0;
+  while (n >= 1024 && unit < units.length - 1) {
+    n /= 1024;
+    unit += 1;
+  }
+  return `${n.toLocaleString(I18N.locale, { maximumFractionDigits: unit ? 1 : 0 })} ${units[unit]}`;
+}
+
+// A number of minutes in words: "10 min", "2 h".
+function minutes(count) {
+  return count % 60 === 0 && count >= 60 ? t("time.hours", { n: count / 60 }) : t("time.minutes", { n: count });
+}
+
+// A duration in seconds, short: "3m 20s", "1h 5m", "2d 3h".
+function duration(seconds) {
+  if (typeof seconds !== "number") return "—";
+  const s = Math.round(seconds);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d) return `${d}d ${h}h`;
+  return h ? `${h}h ${m}m` : m ? `${m}m ${s % 60}s` : `${s}s`;
+}
+
+// A number, local.
+function number(value, digits = 0) {
+  return typeof value === "number" ? value.toLocaleString(I18N.locale, { maximumFractionDigits: digits }) : "—";
+}
+
+// A percentage of a fraction.
+function percent(fraction) {
+  return typeof fraction === "number" ? `${Math.round(fraction * 100)}%` : "—";
+}
+
+// ---------------------------
+//   API
+// ---------------------------
+
+// Call the API: { ok, status, data }. A 401 means the session is over: back to the login.
+async function api(method, path, body, headers = {}) {
+  const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
+  if (body !== undefined) {
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  let response;
+  try {
+    response = await fetch(path, options);
+  } catch {
+    return { ok: false, status: 0, data: { error: "network", problems: [] } };
+  }
+  if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
+    location.href = "/login";
+    return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
+  }
+  const data = await response.json().catch(() => ({}));
+  return { ok: response.ok, status: response.status, data };
+}
+
+// The text of an error answer: its code, then each problem of a field.
+function errorText(data) {
+  const lines = [t(`error.${data.error || "unknown"}`, data.params || {})];
+  for (const problem of data.problems || []) {
+    lines.push(problemText(problem));
+  }
+  return lines.join("\n");
+}
+
+// One problem of a field, in words.
+function problemText(problem) {
+  const field = problem.field ? `${problem.field}: ` : "";
+  const text = problem.params && problem.params.text ? ` (${problem.params.text})` : "";
+  return `${field}${t(`error.${problem.code}`, problem.params || {})}${text}`;
+}
+
+// ---------------------------
+//   Toasts
+// ---------------------------
+
+// A message in the corner; errors stay until closed.
+function toast(text, kind = "info") {
+  const box = document.getElementById("toasts");
+  const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
+    icon(kind === "error" ? "error" : kind === "warning" ? "warning" : kind === "ok" ? "check" : "info"),
+    el("p", { text }),
+    iconButton("close", t("action.close"), () => node.remove(), "ghost"));
+  box.append(node);
+  if (kind !== "error") setTimeout(() => node.remove(), 6000);
+}
+
+// A banner at the top of a view.
+function banner(kind, text, ...actions) {
+  return el("div", { class: `banner ${kind}`, role: kind === "error" ? "alert" : "status" },
+    icon(kind === "error" ? "error" : kind === "warning" ? "warning" : "info"),
+    el("p", { text }),
+    actions.length ? el("div", { class: "banner-actions" }, actions) : null);
+}
+
+// ---------------------------
+//   Dialog and side panel
+// ---------------------------
+
+// Open the dialog with a title and a body; onclose runs once when it closes.
+function openDialog(title, body, onclose) {
+  const dialog = document.getElementById("dialog");
+  document.getElementById("dialog-title").textContent = title;
+  clear(document.getElementById("dialog-body")).append(body);
+  dialog.onclose = () => {
+    dialog.onclose = null;
+    if (onclose) onclose();
+    redrawIfStale();
+  };
+  if (!dialog.open) dialog.showModal();
+}
+
+// Close the dialog.
+function closeDialog() {
+  const dialog = document.getElementById("dialog");
+  if (dialog.open) dialog.close();
+}
+
+// Ask a yes or no question in the dialog: true when confirmed.
+function confirmDialog(title, text, confirmLabel, danger = false) {
+  return new Promise((resolve) => {
+    let answer = false;
+    openDialog(title, el("div", { class: "stack" },
+      el("p", { text }),
+      el("div", { class: "actions" },
+        button(t("action.cancel"), closeDialog, "secondary"),
+        button(confirmLabel, () => {
+          answer = true;
+          closeDialog();
+        }, danger ? "danger" : ""))), () => resolve(answer));
+  });
+}
+
+// Open the side panel with a title and a body; onclose runs when it closes.
+function openPanel(title, body, onclose) {
+  const panel = document.getElementById("panel");
+  document.getElementById("panel-title").textContent = title;
+  clear(document.getElementById("panel-body")).append(body);
+  panel.onclose = onclose || null;
+  panel.hidden = false;
+  document.body.classList.add("panel-open");
+  requestAnimationFrame(() => panel.classList.add("open"));
+  panel.querySelector("#panel-close").focus();
+}
+
+// Close the side panel.
+function closePanel() {
+  const panel = document.getElementById("panel");
+  if (panel.hidden) return;
+  panel.classList.remove("open");
+  document.body.classList.remove("panel-open");
+  panel.hidden = true;
+  clear(document.getElementById("panel-body"));
+  const done = panel.onclose;
+  panel.onclose = null;
+  if (done) done();
+  redrawIfStale();
+}
+
+// Whether a dialog or the side panel is open (the views do not redraw under them).
+function busy() {
+  return document.getElementById("dialog").open || !document.getElementById("panel").hidden;
+}
+
+// Redraw the view once nothing covers it, when a refresh was held back meanwhile.
+function redrawIfStale() {
+  if (!STATE.stale || busy()) return;
+  STATE.stale = false;
+  render();
+}
+
+// ---------------------------
+//   Fields
+// ---------------------------
+
+// A labelled field around a control, with help and a place for its error.
+function field(label, control, help = "", wide = false) {
+  const id = control.id || `f${Math.random().toString(36).slice(2, 9)}`;
+  control.id = id;
+  return el("div", { class: `field${wide ? " wide" : ""}` },
+    el("label", { for: id, text: label }),
+    control,
+    help ? el("small", { class: "muted", text: help }) : null,
+    el("small", { class: "field-error", role: "alert" }));
+}
+
+// A text input.
+function textInput(value = "", attrs = {}) {
+  const node = el("input", { type: "text", spellcheck: "false", autocomplete: "off", ...attrs });
+  node.value = value ?? "";
+  return node;
+}
+
+// A number input.
+function numberInput(value, min, max, attrs = {}) {
+  const node = el("input", { type: "number", min, max, step: 1, inputmode: "numeric", ...attrs });
+  node.value = value ?? "";
+  return node;
+}
+
+// A secret input: never filled; a placeholder says when one is saved.
+function secretInput(saved, attrs = {}) {
+  return el("input", { type: "password", autocomplete: "new-password", spellcheck: "false", placeholder: saved ? t("secret.saved") : "", ...attrs });
+}
+
+// A select of [value, label] pairs.
+function select(options, value, attrs = {}) {
+  return el("select", attrs, options.map(([v, label]) => el("option", { value: v, selected: String(v) === String(value) }, label)));
+}
+
+// A switch with its label.
+function toggle(label, checked, help = "", onchange = null) {
+  const input = el("input", { type: "checkbox", role: "switch", checked: Boolean(checked), onchange });
+  const node = el("label", { class: "toggle" }, input, el("span", { class: "track" }), el("span", { class: "toggle-text" }, el("span", { text: label }), help ? el("small", { class: "muted", text: help }) : null));
+  node.input = input;
+  return node;
+}
+
+// A list of texts, one per line.
+function listInput(values = [], attrs = {}) {
+  const node = el("textarea", { rows: 3, spellcheck: "false", ...attrs });
+  node.value = (values || []).join("\n");
+  node.values = () => node.value.split("\n").map((s) => s.trim()).filter(Boolean);
+  return node;
+}
+
+// Choice chips: values [[value, label]], selected a Set; onchange gets the Set.
+function chips(values, selected, onchange, multiple = true) {
+  const box = el("div", { class: "chips", role: multiple ? "group" : "radiogroup" });
+  const draw = () => {
+    clear(box);
+    for (const [value, label] of values) {
+      const on = selected.has(value);
+      box.append(el("button", {
+        type: "button",
+        class: `chip${on ? " on" : ""}`,
+        "aria-pressed": String(on),
+        onclick: () => {
+          if (multiple) {
+            if (on) selected.delete(value);
+            else selected.add(value);
+          } else {
+            selected.clear();
+            selected.add(value);
+          }
+          draw();
+          onchange(selected);
+        },
+      }, label));
+    }
+  };
+  draw();
+  return box;
+}
+
+// Segmented buttons for one choice of [value, label]; onchange gets the value.
+function segmented(values, value, onchange) {
+  const box = el("div", { class: "segmented", role: "radiogroup" });
+  let current = value;
+  const draw = () => {
+    clear(box);
+    for (const [v, label] of values) {
+      box.append(el("button", { type: "button", role: "radio", "aria-checked": String(v === current), class: v === current ? "on" : "", onclick: () => {
+        current = v;
+        draw();
+        onchange(v);
+      } }, label));
+    }
+  };
+  draw();
+  return box;
+}
+
+// Show the problems of an answer next to the fields named by data-field, the rest in box.
+function showProblems(root, data, box) {
+  for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
+  const rest = [];
+  for (const problem of data.problems || []) {
+    const target = root.querySelector(`[data-field="${CSS.escape(problem.field)}"] .field-error`);
+    if (target) {
+      target.textContent = t(`error.${problem.code}`, problem.params || {});
+      // A folded part with a problem in it opens.
+      for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+    } else {
+      rest.push(problemText(problem));
+    }
+  }
+  if (box) box.textContent = [t(`error.${data.error || "unknown"}`, data.params || {}), ...rest].join("\n");
+}
+
+// A folded part: its title and what it is for, then its fields when opened.
+function more(title, help, ...children) {
+  return el("details", { class: "more" },
+    el("summary", {}, el("span", { class: "more-title", text: title }), help ? el("span", { class: "muted small", text: help }) : null),
+    el("div", { class: "stack" }, ...children));
+}
+
+// A field wrapper marked with the name of the document's field its problems come for.
+function named(name, node) {
+  node.dataset.field = name;
+  return node;
+}
+
+// ---------------------------
+//   Pieces
+// ---------------------------
+
+// The dot of something tested: green tested with this configuration, red failed, grey not tested.
+function dot(tested) {
+  const state = (tested && tested.state) || "untested";
+  let title = t(`tested.${state}`);
+  if (tested && tested.at) title += ` · ${when(tested.at)}`;
+  if (tested && tested.code) title += ` · ${t(`error.${tested.code}`)}`;
+  return el("span", { class: `dot ${state}`, title, role: "img", "aria-label": title });
+}
+
+// The badge of an operation's status.
+function statusBadge(status) {
+  const kind = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted", interrupted: "bad", running: "info", queued: "muted" }[status] || "";
+  return el("span", { class: `badge ${kind}`, text: t(`status.${status}`) });
+}
+
+// A card with a title, actions, then content.
+function card(title, actions, ...content) {
+  return el("section", { class: "card" },
+    title || actions ? el("div", { class: "card-head" }, title ? el("h2", { text: title }) : el("span"), actions ? el("div", { class: "card-actions" }, actions) : null) : null,
+    ...content);
+}
+
+// A row of key and value pairs.
+function facts(pairs) {
+  return el("dl", { class: "facts" }, pairs.filter(Boolean).map(([key, value]) => [el("dt", { text: key }), el("dd", {}, value ?? "—")]));
+}
+
+// An empty state: an icon, a text and an action.
+function empty(iconName, text, action = null) {
+  return el("div", { class: "empty" }, icon(iconName), el("p", { text }), action);
+}
+
+// A monogram tile for a provider: its initials on a color of its name.
+function monogram(name, kind = "") {
+  const words = name.replace(/[^\p{L}\p{N} ]/gu, " ").split(/\s+/).filter(Boolean);
+  const letters = (words.length > 1 ? words[0][0] + words[1][0] : (words[0] || "?").slice(0, 2)).toUpperCase();
+  let hash = 0;
+  for (const c of kind || name) hash = (hash * 31 + c.charCodeAt(0)) % 360;
+  const node = el("span", { class: "monogram", "aria-hidden": "true", text: letters });
+  node.style.setProperty("--hue", hash);
+  return node;
+}
+
+// Tabs over panes: [[key, label, render(pane)]]; the chosen key is kept in the address.
+function tabs(list, chosen, onchoose) {
+  const bar = el("div", { class: "tabbar", role: "tablist" });
+  const pane = el("div", { class: "tabpane", role: "tabpanel" });
+  const show = (key) => {
+    clear(bar);
+    for (const [k, label] of list) {
+      bar.append(el("button", { type: "button", role: "tab", "aria-selected": String(k === key), class: k === key ? "on" : "", onclick: () => {
+        show(k);
+        if (onchoose) onchoose(k);
+      } }, label));
+    }
+    clear(pane);
+    const found = list.find(([k]) => k === key) || list[0];
+    found[2](pane);
+  };
+  show(chosen);
+  return el("div", { class: "tabs" }, bar, pane);
+}
+
+// ---------------------------
+//   Charts
+// ---------------------------
+
+// A ring showing a fraction, with its text inside.
+function gauge(fraction, label) {
+  const r = 42;
+  const length = 2 * Math.PI * r;
+  const value = typeof fraction === "number" ? Math.max(0, Math.min(1, fraction)) : 0;
+  const tone = typeof fraction !== "number" ? "muted" : value >= 0.95 ? "ok" : value >= 0.8 ? "warn" : "bad";
+  return el("div", { class: `gauge ${tone}` },
+    svg("svg", { viewBox: "0 0 100 100", "aria-hidden": "true" },
+      svg("circle", { cx: 50, cy: 50, r, class: "gauge-track" }),
+      svg("circle", { cx: 50, cy: 50, r, class: "gauge-value", "stroke-dasharray": `${value * length} ${length}`, transform: "rotate(-90 50 50)" })),
+    el("div", { class: "gauge-text" }, el("strong", { text: percent(fraction) }), el("small", { text: label })));
+}
+
+// Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]].
+function stackedBars(columns, keys, title) {
+  const height = 120;
+  const width = Math.max(columns.length * 14, 140);
+  const max = Math.max(1, ...columns.map((c) => keys.reduce((sum, [k]) => sum + (c.parts[k] || 0), 0)));
+  const chart = svg("svg", { viewBox: `0 0 ${width} ${height + 16}`, class: "chart", role: "img", "aria-label": title, preserveAspectRatio: "none" });
+  chart.append(svg("line", { x1: 0, x2: width, y1: height, y2: height, class: "axis" }));
+  columns.forEach((column, i) => {
+    let y = height;
+    const tip = [column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${column.parts[k]}`)].join("\n");
+    const group = svg("g", {}, svg("title", { text: tip }));
+    for (const [k, , cls] of keys) {
+      const n = column.parts[k] || 0;
+      if (!n) continue;
+      const h = (n / max) * (height - 6);
+      y -= h;
+      group.append(svg("rect", { x: i * 14 + 2, y, width: 10, height: h, rx: 2, class: cls }));
+    }
+    if (y === height) group.append(svg("rect", { x: i * 14 + 2, y: height - 2, width: 10, height: 2, class: "bar-empty" }));
+    chart.append(group);
+  });
+  const legend = el("div", { class: "legend" }, keys.map(([, label, cls]) => el("span", {}, el("i", { class: cls }), label)));
+  return el("figure", { class: "figure" }, chart, legend);
+}
+
+// Lines over days: series [{label, values: [n|null]}] over labels.
+function lines(labels, series, title, format = bytes) {
+  const height = 140;
+  const width = 600;
+  const all = series.flatMap((s) => s.values).filter((v) => typeof v === "number");
+  if (!all.length) return el("p", { class: "muted", text: t("chart.no_data") });
+  const max = Math.max(...all) * 1.1 || 1;
+  const x = (i) => (labels.length > 1 ? (i / (labels.length - 1)) * width : width / 2);
+  const y = (v) => height - (v / max) * height;
+  const chart = svg("svg", { viewBox: `0 0 ${width} ${height + 4}`, class: "chart", role: "img", "aria-label": title, preserveAspectRatio: "none" });
+  for (const fraction of [0.25, 0.5, 0.75]) chart.append(svg("line", { x1: 0, x2: width, y1: height * fraction, y2: height * fraction, class: "grid" }));
+  series.forEach((s, n) => {
+    let d = "";
+    s.values.forEach((v, i) => {
+      if (typeof v !== "number") return;
+      const joined = typeof s.values[i - 1] === "number";
+      d += `${d && joined ? "L" : "M"}${x(i).toFixed(1)},${y(v).toFixed(1)}`;
+      // A point alone is drawn as a dot (a round cap on a tiny step).
+      if (!joined && typeof s.values[i + 1] !== "number") d += "h0.1";
+    });
+    chart.append(svg("path", { d, class: `line c${(n % 8) + 1}` }, svg("title", { text: s.label })));
+  });
+  const legend = el("div", { class: "legend" }, series.map((s, n) => {
+    const last = [...s.values].reverse().find((v) => typeof v === "number");
+    return el("span", {}, el("i", { class: `c${(n % 8) + 1}` }), `${s.label} · ${format(last)}`);
+  }));
+  const axis = el("div", { class: "axis-labels" }, el("span", { text: labels[0] || "" }), el("span", { text: labels[labels.length - 1] || "" }));
+  return el("figure", { class: "figure" }, chart, axis, legend);
+}
+
+// A strip of the last runs: green, amber, red squares, oldest first.
+function runStrip(recent, size = RECENT_RUNS) {
+  const box = el("div", { class: "strip", role: "img", "aria-label": t("plan.recent_runs") });
+  const runs = (recent || []).slice(-size);
+  for (let i = runs.length; i < size; i += 1) box.append(el("i", { class: "none" }));
+  for (const run of runs) {
+    const cls = { success: "ok", warning: "warn", failed: "bad" }[run.status] || "muted";
+    box.append(el("i", { class: cls, title: `${t(`status.${run.status}`)} · ${when(run.at)}` }));
+  }
+  return box;
+}
+
+// The runs a strip shows.
+const RECENT_RUNS = 12;

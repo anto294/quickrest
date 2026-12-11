@@ -1,0 +1,355 @@
+"use strict";
+
+// The storages, and the guided setup of one: pick a kind from a grid (a local folder, a
+// REST server, or any rclone backend, with search and groups), fill in the form built
+// from rclone's own description of that backend (web/providers.json), save, and the core
+// tests it: a green dot when it answers. Secrets are write-only: the page never gets them back.
+
+// ---------------------------
+//   Kinds
+// ---------------------------
+
+// The native kinds offered before the rclone backends.
+function nativeKinds() {
+  return [
+    { type: "local", name: t("storage.kind_local_name"), description: t("storage.kind_local"), category: "local", icon: "folder" },
+    { type: "rest", name: t("storage.kind_rest_name"), description: t("storage.kind_rest"), category: "server", icon: "server" },
+  ];
+}
+// The groups of the grid.
+const CATEGORIES = ["all", "object", "server", "cloud", "local"];
+// The icon of a group.
+const CATEGORY_ICONS = { object: "bucket", server: "server", cloud: "cloud", local: "folder" };
+
+// The description of a storage's kind: { type, name, category, options }.
+function kindOf(storage) {
+  if (storage.kind !== "rclone") return nativeKinds().find((k) => k.type === storage.kind);
+  return (STATE.providers || []).find((p) => p.type === storage.rclone_type) || { type: storage.rclone_type, name: storage.rclone_type, category: "cloud", options: [] };
+}
+
+// A short text of where a storage is.
+function storageWhere(storage) {
+  if (storage.kind !== "rclone") return storage.location;
+  const o = storage.options || {};
+  return o.endpoint || o.host || o.url || o.region || o.provider || storage.rclone_type;
+}
+
+// The tile of a kind.
+function kindTile(kind) {
+  return kind.icon ? el("span", { class: "monogram native", "aria-hidden": "true" }, icon(kind.icon)) : monogram(kind.name, kind.type);
+}
+
+// ---------------------------
+//   Options of a backend
+// ---------------------------
+
+// Whether an option applies to the chosen S3 (or other) provider.
+function appliesTo(option, provider) {
+  if (!option.provider) return true;
+  if (!provider) return false;
+  const negated = option.provider.startsWith("!");
+  const list = option.provider.replace(/^!/, "").split(",");
+  return negated ? !list.includes(provider) : list.includes(provider);
+}
+
+// The options of a backend for a provider: one per name (the first that applies).
+function optionsFor(backend, provider) {
+  const seen = new Set();
+  const found = [];
+  for (const option of backend.options) {
+    if (seen.has(option.name) || option.name === "provider" || !appliesTo(option, provider)) continue;
+    seen.add(option.name);
+    found.push(option);
+  }
+  return found;
+}
+
+// The control of one option: its value() gives the text to send ("" for unset), or null to keep a saved secret.
+function optionControl(option, value, savedSecret) {
+  let control;
+  if (option.secret) {
+    // Keys and credentials span lines: a text area, never shown back either.
+    control = /pem|credentials/.test(option.name)
+      ? el("textarea", { rows: 4, spellcheck: "false", class: "mono", placeholder: savedSecret ? t("secret.saved") : "" })
+      : secretInput(savedSecret);
+    control.value_ = () => (control.value === "" ? (savedSecret ? null : "") : control.value);
+  } else if (option.type === "bool") {
+    const on = (value || option.default || "false") === "true";
+    const node = toggle(option.name, on, "");
+    control = node;
+    control.value_ = () => {
+      const text = node.input.checked ? "true" : "false";
+      return text === (option.default || "false") ? "" : text;
+    };
+  } else if (option.examples && option.exclusive) {
+    control = select([["", t("storage.default_value", { value: option.default || "—" })], ...option.examples.map((e) => [e.value, e.help ? `${e.value} — ${e.help}` : e.value])], value || "");
+    control.value_ = () => control.value;
+  } else {
+    const list = option.examples ? el("datalist", { id: `dl-${option.name}-${Math.random().toString(36).slice(2, 7)}` }, option.examples.map((e) => el("option", { value: e.value }, e.help))) : null;
+    control = textInput(value || "", { placeholder: option.default || "", list: list ? list.id : null });
+    control.list_ = list;
+    control.value_ = () => control.value.trim();
+  }
+  return control;
+}
+
+// The field of an option.
+function optionField(option, control) {
+  const label = option.type === "bool" ? null : option.name.replaceAll("_", " ");
+  const help = option.help || "";
+  if (option.type === "bool") {
+    control.querySelector(".toggle-text span").textContent = option.name.replaceAll("_", " ");
+    if (help) control.querySelector(".toggle-text").append(el("small", { class: "muted", text: help }));
+    return named(`options.${option.name}`, el("div", {}, control, el("small", { class: "field-error", role: "alert" })));
+  }
+  const node = field(`${label}${option.required ? " *" : ""}`, control, help, option.secret && control.tagName === "TEXTAREA");
+  if (control.list_) node.append(control.list_);
+  return named(option.secret ? `secrets.${option.name}` : `options.${option.name}`, node);
+}
+
+// ---------------------------
+//   The form of a storage
+// ---------------------------
+
+// The form of a storage of a kind (existing: the storage to change); onsaved gets the answer.
+function storageForm(kind, existing, onsaved) {
+  const native = ["local", "rest"].includes(kind.type) && !kind.options;
+  const storage = existing || { name: "", kind: native ? kind.type : "rclone", location: "", rclone_type: kind.type, options: {}, secret_set: [], max_concurrent: kind.type === "local" ? 4 : 2, limit_upload: 0, limit_download: 0 };
+  const isRclone = storage.kind === "rclone";
+  const name = textInput(storage.name || (existing ? "" : kind.name), { maxlength: 100 });
+  const root = el("div", { class: "stack" });
+  const errorBox = el("p", { class: "error", role: "alert" });
+  const controls = {};
+  const secretControls = {};
+  root.append(el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: kind.name }), el("p", { class: "muted small", text: kind.description || "" }))));
+  root.append(named("name", field(t("storage.name"), name, t("storage.name_help"))));
+  let location = null;
+  let providerSelect = null;
+  if (storage.kind === "local") {
+    location = textInput(storage.location, { class: "mono", placeholder: `${STATE.config.roots.repo[0] || "/backups"}/…` });
+    root.append(named("location", field(t("storage.folder"), location, STATE.config.roots.repo.length ? t("storage.folder_help", { roots: STATE.config.roots.repo.join(", ") }) : t("check.roots_unset", { name: "REPO_ROOTS" }), true)));
+  } else if (storage.kind === "rest") {
+    location = textInput(storage.location, { class: "mono", placeholder: "https://backup.example.com:8000/" });
+    root.append(named("location", field(t("storage.rest_url"), location, t("storage.rest_url_help"), true)));
+    for (const secret of STATE.config.rest_secrets) {
+      secretControls[secret] = secretInput((storage.secret_set || []).includes(secret));
+      secretControls[secret].value_ = () => (secretControls[secret].value === "" ? ((storage.secret_set || []).includes(secret) ? null : "") : secretControls[secret].value);
+      root.append(named(`secrets.${secret}`, field(t(`storage.${secret.toLowerCase()}`), secretControls[secret])));
+    }
+  } else {
+    const backend = kind;
+    const providerOption = backend.options.find((o) => o.name === "provider");
+    let provider = (storage.options || {}).provider || "";
+    const optionsBox = el("div", { class: "stack" });
+    const drawOptions = () => {
+      clear(optionsBox);
+      for (const key of Object.keys(controls)) delete controls[key];
+      for (const key of Object.keys(secretControls)) delete secretControls[key];
+      if (providerOption && !provider) {
+        optionsBox.append(el("p", { class: "muted", text: t("storage.pick_provider") }));
+        return;
+      }
+      const all = optionsFor(backend, provider);
+      if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
+      const basic = all.filter((o) => !o.advanced);
+      const advanced = all.filter((o) => o.advanced);
+      const add = (option, box) => {
+        const saved = (storage.secret_set || []).includes(option.name);
+        const control = optionControl(option, (storage.options || {})[option.name], saved);
+        if (option.secret) secretControls[option.name] = control;
+        else controls[option.name] = control;
+        box.append(optionField(option, control));
+      };
+      for (const option of basic) add(option, optionsBox);
+      if (advanced.length) {
+        const details = el("details", { class: "advanced" }, el("summary", { text: t("storage.advanced", { count: advanced.length }) }));
+        const filter = textInput("", { type: "search", placeholder: t("storage.filter_options") });
+        const list = el("div", { class: "stack" });
+        details.append(filter, list);
+        for (const option of advanced) add(option, list);
+        filter.addEventListener("input", () => {
+          const wanted = filter.value.toLowerCase();
+          for (const node of list.children) node.hidden = wanted && !node.textContent.toLowerCase().includes(wanted);
+        });
+        const usedAdvanced = advanced.some((o) => (storage.options || {})[o.name] !== undefined || (storage.secret_set || []).includes(o.name));
+        details.open = usedAdvanced;
+        optionsBox.append(details);
+      }
+    };
+    if (providerOption) {
+      const choices = [["", t("storage.choose")], ...(providerOption.examples || []).map((e) => [e.value, e.help || e.value])];
+      providerSelect = select(choices, provider, { onchange: (e) => {
+        provider = e.target.value;
+        drawOptions();
+      } });
+      root.append(named("options.provider", field(t("storage.provider"), providerSelect)));
+    }
+    root.append(optionsBox);
+    drawOptions();
+  }
+  const concurrent = numberInput(storage.max_concurrent, 1, 64);
+  const up = numberInput(storage.limit_upload, 0, 10000000);
+  const down = numberInput(storage.limit_download, 0, 10000000);
+  root.append(el("details", { class: "advanced" }, el("summary", { text: t("storage.limits") }),
+    el("div", { class: "grid-fields" },
+      named("max_concurrent", field(t("storage.max_concurrent"), concurrent, t("storage.max_concurrent_help"))),
+      named("limit_upload", field(t("storage.limit_upload"), up, t("storage.limit_help"))),
+      named("limit_download", field(t("storage.limit_download"), down, t("storage.limit_help"))))));
+  const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
+    const documentToSend = {
+      name: name.value.trim(),
+      kind: storage.kind,
+      max_concurrent: Number(concurrent.value) || 1,
+      limit_upload: Number(up.value) || 0,
+      limit_download: Number(down.value) || 0,
+      secrets: {},
+    };
+    if (location) documentToSend.location = location.value.trim();
+    if (isRclone) {
+      documentToSend.rclone_type = kind.type;
+      documentToSend.options = providerSelect && providerSelect.value ? { provider: providerSelect.value } : {};
+      for (const [key, control] of Object.entries(controls)) {
+        const value = control.value_();
+        if (value) documentToSend.options[key] = value;
+      }
+    }
+    for (const [key, control] of Object.entries(secretControls)) {
+      const value = control.value_();
+      if (value === null || value !== "") documentToSend.secrets[key] = value;
+    }
+    // Saved secrets not shown with this provider are kept.
+    for (const key of storage.secret_set || []) if (!(key in documentToSend.secrets) && !(key in secretControls)) documentToSend.secrets[key] = null;
+    save.disabled = true;
+    errorBox.textContent = "";
+    const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
+    save.disabled = false;
+    if (!answer.ok) {
+      showProblems(root, answer.data, errorBox);
+      return;
+    }
+    onsaved(answer.data);
+  }, "", "check");
+  root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save));
+  return root;
+}
+
+// ---------------------------
+//   The guided setup
+// ---------------------------
+
+// The grid of kinds, with search and groups; onpick gets the kind.
+function kindGrid(onpick) {
+  const all = [...nativeKinds(), ...(STATE.providers || [])];
+  let category = "all";
+  const search = textInput("", { type: "search", placeholder: t("storage.search"), "aria-label": t("storage.search") });
+  const grid = el("div", { class: "kind-grid" });
+  const draw = () => {
+    const wanted = search.value.trim().toLowerCase();
+    clear(grid);
+    const shown = all.filter((k) => (category === "all" || k.category === category) && (!wanted || `${k.name} ${k.type} ${k.description || ""}`.toLowerCase().includes(wanted)));
+    for (const kind of shown) {
+      grid.append(el("button", { type: "button", class: "kind", onclick: () => onpick(kind) }, kindTile(kind), el("span", { class: "kind-name", text: kind.name }), el("small", { class: "muted", text: kind.type })));
+    }
+    if (!shown.length) grid.append(el("p", { class: "muted", text: t("storage.no_match") }));
+  };
+  search.addEventListener("input", draw);
+  const groups = segmented(CATEGORIES.map((c) => [c, t(`storage.category_${c}`)]), category, (c) => {
+    category = c;
+    draw();
+  });
+  draw();
+  return el("div", { class: "stack" }, search, groups, grid);
+}
+
+// After a save: the test's outcome, and the next steps.
+function savedStep(answer) {
+  const storage = answer.storage;
+  const tested = answer.tested || {};
+  const ok = tested.state === "ok";
+  const kind = kindOf({ ...storage });
+  return el("div", { class: "stack" },
+    el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
+    ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`) })),
+    el("div", { class: "actions" },
+      ok ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
+      ok && storage.kind !== "rest" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
+      button(t("action.new_plan_here"), () => {
+        closePanel();
+        go("plans/new");
+      }, "", "plus"),
+      button(t("action.done"), closePanel, "secondary")));
+}
+
+// The guided setup in the side panel: kind, then form, then the test.
+async function newStoragePanel() {
+  await loadProviders();
+  const body = el("div");
+  const toForm = (kind) => {
+    clear(body).append(button(t("action.back"), () => clear(body).append(kindGrid(toForm)), "link", "arrow_left"), storageForm(kind, null, async (answer) => {
+      await refresh();
+      clear(body).append(savedStep(answer));
+    }));
+  };
+  body.append(kindGrid(toForm));
+  openPanel(t("storage.new_title"), body, () => {
+    if (STATE.route.name === "storages" && STATE.route.id === "new") history.replaceState(null, "", "#/storages");
+  });
+}
+
+// Change a storage in the side panel.
+async function editStoragePanel(storage) {
+  await loadProviders();
+  const kind = kindOf(storage);
+  const body = el("div");
+  body.append(storageForm(kind, storage, async (answer) => {
+    await refresh();
+    clear(body).append(savedStep(answer));
+  }));
+  openPanel(t("storage.edit_title", { name: storage.name }), body);
+}
+
+// Test a storage now.
+async function testStorage(storage) {
+  const answer = await api("POST", `/api/v1/storages/${storage.id}/test`);
+  const ok = answer.ok && answer.data.state === "ok";
+  toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`) }), ok ? "ok" : "error");
+  await refresh();
+}
+
+// Delete a storage after a confirmation (its data stays).
+async function deleteStorage(storage) {
+  if (!(await confirmDialog(t("storage.delete_title", { name: storage.name }), t("storage.delete_text"), t("action.delete"), true))) return;
+  const answer = await api("DELETE", `/api/v1/storages/${storage.id}`);
+  if (!answer.ok) toast(errorText(answer.data), "error");
+  else toast(t("storage.deleted", { name: storage.name }), "ok");
+  await refresh();
+}
+
+// ---------------------------
+//   View
+// ---------------------------
+
+VIEWS.storages = async (view) => {
+  setHeader(t("nav.storages"), null, button(t("action.add_storage"), () => go("storages/new"), "", "plus"));
+  await loadProviders();
+  const storages = STATE.config.storages;
+  const sizes = (STATE.board && STATE.board.sizes) || {};
+  if (!storages.length) {
+    view.append(card(null, null, empty("storage", t("storage.none"), button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+  } else {
+    view.append(el("div", { class: "storage-grid" }, storages.map((storage) => {
+      const kind = kindOf(storage);
+      const used = [...(sizes[storage.id] || [])].reverse().find((v) => typeof v === "number");
+      return el("article", { class: "card storage" },
+        el("div", { class: "storage-head" }, kindTile(kind), el("div", { class: "grow" }, el("strong", { text: storage.name }), el("p", { class: "muted small", text: kind.name })), dot(storage.tested)),
+        el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
+        facts([[t("storage.plans"), number(storage.plans)], [t("storage.used"), bytes(used)], [t("storage.max_concurrent"), number(storage.max_concurrent)]]),
+        el("div", { class: "actions" },
+          button(t("action.test"), () => testStorage(storage), "secondary small", "check"),
+          button(t("action.edit"), () => editStoragePanel(storage), "secondary small", "edit"),
+          storage.kind !== "rest" ? iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "ghost") : null,
+          iconButton("trash", t("action.delete"), () => deleteStorage(storage), "ghost danger")));
+    })));
+  }
+  if (STATE.route.id === "new") await newStoragePanel();
+};

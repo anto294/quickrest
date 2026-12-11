@@ -1,0 +1,179 @@
+"use strict";
+
+// The retention editor: presets, the counts of restic forget, and a timeline of what a
+// policy keeps of a daily backup over the last years (the same rules as restic: newest
+// first, one snapshot per hour, day, week, month or year, as many as each count says).
+
+// ---------------------------
+//   Presets
+// ---------------------------
+
+// The presets: [key, counts].
+const RETENTION_PRESETS = [
+  ["recent", { keep_last: 14, keep_hourly: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0, keep_within: "" }],
+  ["standard", { keep_last: 0, keep_hourly: 0, keep_daily: 7, keep_weekly: 4, keep_monthly: 12, keep_yearly: 0, keep_within: "" }],
+  ["long", { keep_last: 0, keep_hourly: 0, keep_daily: 7, keep_weekly: 4, keep_monthly: 12, keep_yearly: 3, keep_within: "" }],
+  ["frequent", { keep_last: 0, keep_hourly: 24, keep_daily: 14, keep_weekly: 8, keep_monthly: 12, keep_yearly: 2, keep_within: "" }],
+];
+// The counts, in the order restic applies them.
+const RETENTION_COUNTS = ["keep_last", "keep_hourly", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"];
+// Years the timeline covers.
+const TIMELINE_YEARS = 3;
+
+// ---------------------------
+//   Simulation
+// ---------------------------
+
+// The ISO week of a date, as "year-week".
+function isoWeek(date) {
+  const d = new Date(Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()));
+  const dayNumber = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNumber);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  return `${d.getUTCFullYear()}-${Math.ceil(((d - yearStart) / 86400000 + 1) / 7)}`;
+}
+
+// The seconds of a keep_within text ("1y2m3d4h"), or 0.
+function withinSeconds(text) {
+  const units = { y: 365 * 86400, m: 30 * 86400, d: 86400, h: 3600 };
+  let total = 0;
+  for (const [, n, unit] of (text || "").matchAll(/(\d+)([ymdh])/g)) total += Number(n) * units[unit];
+  return total;
+}
+
+// Which of the snapshots (Dates, newest first) a policy keeps: a Set of their indexes.
+function keptBy(policy, snapshots) {
+  const kept = new Set();
+  const buckets = {
+    keep_last: (d, i) => String(i),
+    keep_hourly: (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}-${d.getHours()}`,
+    keep_daily: (d) => `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`,
+    keep_weekly: (d) => isoWeek(d),
+    keep_monthly: (d) => `${d.getFullYear()}-${d.getMonth()}`,
+    keep_yearly: (d) => String(d.getFullYear()),
+  };
+  for (const name of RETENTION_COUNTS) {
+    let left = Number(policy[name]) || 0;
+    let last = null;
+    snapshots.forEach((date, i) => {
+      if (left <= 0) return;
+      const bucket = buckets[name](date, i);
+      if (bucket !== last) {
+        kept.add(i);
+        last = bucket;
+        left -= 1;
+      }
+    });
+  }
+  const within = withinSeconds(policy.keep_within);
+  if (within && snapshots.length) {
+    snapshots.forEach((date, i) => {
+      if ((snapshots[0] - date) / 1000 <= within) kept.add(i);
+    });
+  }
+  return kept;
+}
+
+// Whether a policy keeps everything (forget does not run).
+function keepsAll(policy) {
+  return RETENTION_COUNTS.every((n) => !Number(policy[n])) && !policy.keep_within;
+}
+
+// ---------------------------
+//   Timeline
+// ---------------------------
+
+// A timeline of what policy keeps of a daily 03:00 backup: one column per month, a dot per snapshot kept.
+function retentionTimeline(policy) {
+  const now = new Date();
+  const snapshots = [];
+  for (let i = 0; i < TIMELINE_YEARS * 366; i += 1) snapshots.push(new Date(now.getFullYear(), now.getMonth(), now.getDate() - i, 3, 0));
+  const box = el("div", { class: "timeline" });
+  if (keepsAll(policy)) {
+    box.append(el("p", { class: "muted", text: t("retention.keeps_all") }));
+    return box;
+  }
+  const kept = keptBy(policy, snapshots);
+  const months = new Map();
+  for (const i of kept) {
+    const d = snapshots[i];
+    const key = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    months.set(key, (months.get(key) || 0) + 1);
+  }
+  // As many months as reach the oldest snapshot kept, six at least.
+  const first = snapshots[Math.max(...kept)];
+  const span = Math.max(6, Math.min(TIMELINE_YEARS * 12, (now.getFullYear() - first.getFullYear()) * 12 + now.getMonth() - first.getMonth() + 1));
+  const columns = [];
+  for (let m = 0; m < span; m += 1) {
+    const d = new Date(now.getFullYear(), now.getMonth() - m, 1);
+    columns.unshift([`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`, d]);
+  }
+  const strip = el("div", { class: "timeline-strip", role: "img", "aria-label": t("retention.timeline") });
+  for (const [key, date] of columns) {
+    const count = months.get(key) || 0;
+    const label = date.toLocaleDateString(I18N.locale, { month: "short", year: "numeric" });
+    const column = el("div", { class: "timeline-month", title: `${label}: ${count}` });
+    for (let i = 0; i < Math.min(count, 8); i += 1) column.append(el("i"));
+    if (count > 8) column.append(el("b", { text: `+${count - 8}` }));
+    strip.append(column);
+  }
+  const oldest = Math.max(...kept);
+  box.append(
+    strip,
+    el("div", { class: "axis-labels" }, el("span", { text: columns[0][1].toLocaleDateString(I18N.locale, { month: "short", year: "numeric" }) }), el("span", { text: t("retention.today") })),
+    el("p", { class: "muted small", text: t("retention.summary", { count: kept.size, oldest: snapshots[oldest].toLocaleDateString(I18N.locale, { dateStyle: "medium" }) }) }),
+  );
+  return box;
+}
+
+// ---------------------------
+//   Editor
+// ---------------------------
+
+// The editor of a retention policy; the node's value() gives it.
+function retentionEditor(retention) {
+  const policy = { ...RETENTION_PRESETS[1][1], ...(retention || {}) };
+  const box = el("div", { class: "retention" });
+  const timeline = el("div");
+  const inputs = {};
+  const redraw = () => {
+    clear(timeline).append(retentionTimeline(policy));
+    const match = RETENTION_PRESETS.find(([, p]) => RETENTION_COUNTS.every((n) => Number(p[n]) === Number(policy[n])) && p.keep_within === policy.keep_within);
+    for (const node of presets.querySelectorAll("button")) node.classList.toggle("on", Boolean(match) && node.dataset.preset === match[0]);
+  };
+  const presets = el("div", { class: "presets" }, RETENTION_PRESETS.map(([key, values]) => el("button", {
+    type: "button",
+    class: "preset",
+    "data-preset": key,
+    onclick: () => {
+      Object.assign(policy, values);
+      for (const [name, input] of Object.entries(inputs)) input.value = policy[name];
+      redraw();
+    },
+  }, el("strong", { text: t(`retention.preset_${key}`) }), el("small", { text: t(`retention.preset_${key}_help`) }))));
+  const grid = el("div", { class: "grid-fields" });
+  for (const name of RETENTION_COUNTS) {
+    inputs[name] = numberInput(policy[name], 0, 100000, { oninput: (e) => {
+      policy[name] = Number(e.target.value) || 0;
+      redraw();
+    } });
+    grid.append(named(`retention.${name}`, field(t(`retention.${name}`), inputs[name])));
+  }
+  inputs.keep_within = textInput(policy.keep_within, { placeholder: "1y6m", class: "mono", oninput: (e) => {
+    policy.keep_within = e.target.value.trim();
+    redraw();
+  } });
+  grid.append(named("retention.keep_within", field(t("retention.keep_within"), inputs.keep_within, t("retention.keep_within_help"))));
+  box.append(presets, grid, timeline);
+  redraw();
+  box.value = () => ({ ...policy });
+  return box;
+}
+
+// A policy in a few words.
+function describeRetention(policy, forget) {
+  if (!forget || keepsAll(policy)) return t("retention.everything");
+  const parts = RETENTION_COUNTS.filter((n) => Number(policy[n])).map((n) => t(`retention.short_${n}`, { n: policy[n] }));
+  if (policy.keep_within) parts.push(t("retention.short_within", { within: policy.keep_within }));
+  return parts.join(" · ");
+}

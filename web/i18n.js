@@ -16,9 +16,11 @@ const LANGUAGE_KEY = "lang";
 
 // The language chosen in this browser, or "" to follow the browser. Storage
 // can be missing (private windows); then the choice lasts for the page only.
+// The language chosen in this browser, "" for automatic (or one no longer offered).
 function savedLanguage() {
   try {
-    return localStorage.getItem(LANGUAGE_KEY) || "";
+    const code = localStorage.getItem(LANGUAGE_KEY) || "";
+    return LANGUAGES.includes(code) ? code : "";
   } catch {
     return "";
   }
@@ -293,8 +295,11 @@ async function loadI18n() {
   setupThemeToggle();
 }
 
+// A text in the chosen language, with each {name} replaced by params[name].
 function t(key, params = {}) {
-  let text = I18N.strings[key] ?? key;
+  // A count of one picks the singular text, "<key>_one", when there is one.
+  const one = (params.count === 1 || params.n === 1) && I18N.strings[`${key}_one`];
+  let text = one || (I18N.strings[key] ?? key);
   for (const [name, value] of Object.entries(params)) {
     text = text.replaceAll(`{${name}}`, String(value));
   }

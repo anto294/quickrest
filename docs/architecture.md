@@ -47,7 +47,19 @@ restic with rclone built in, one Go binary (`quickrest-engine`) built from pinne
 
 ## Web UI (`web/`)
 
-Plain JavaScript modules, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages). Texts come from `web/i18n/en.json`; only English is shipped for now.
+Plain JavaScript files loaded in order, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages), a strict Content Security Policy (no inline script or style). Texts come from `web/i18n/en.json`; only English is shipped for now.
+
+| File | Holds |
+|---|---|
+| `i18n.js` | Texts, language and theme pickers (shared with the login page) |
+| `icons.js` | SVG icons |
+| `ui.js` | Shared state, DOM helpers, the API, formats, toasts, dialog, side panel, fields, charts |
+| `schedule.js` | The schedule picker and schedules in words |
+| `retention.js` | Retention presets, the simulation of what is kept, the timeline |
+| `sources.js` | The tree of folders and files a plan backs up, with its excludes |
+| `views/*.js` | One file per page: dashboard, plans, plan, editor, storages, activity, settings |
+| `app.js` | Routes (`#/plans/<id>`), the sidebar, polling |
+| `login.js` | The login page and the first setup |
 
 ## Files in `CONFIG_DIR`
 

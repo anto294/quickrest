@@ -21,7 +21,7 @@
 - **Rotating check:** each scheduled check reads a slice of the data (`--read-data-subset n/12`), so all of it is verified over a cycle.
 - **Automatic restore test:** now and then, a few random files are restored and their hashes compared. A plan then shows "restorable, verified on …".
 
-## 3. New web UI
+## 3. New web UI (done)
 
 - **Sidebar** navigation: Dashboard, Plans, Storages, Activity, Settings.
 - **Dashboard:** success rate, backups of the month, storage use over time, latest events, late or never-run plans.

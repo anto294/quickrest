@@ -22,11 +22,14 @@ First public commit, under heavy development: not tested against real restic rep
 - Cron expressions take `L` (the last day of the month) and `day#n` (the n-th such day of the month, `mon#1` for the first Monday).
 - Each backup measures its repository afterwards (`repo_size` in its summary), for the use of each storage over time.
 - `GET /api/v1/dashboard` (backups per day, success rate, use of each storage over time, state of each plan: ok, late, failing, never, manual, off) and `GET /api/v1/calendar` (every scheduled run in a range).
-- English web UI.
+- A new English web UI: a sidebar (Dashboard, Plans, Storages, Activity, Settings), a dashboard with charts and plans that need attention, a guided storage setup over every rclone backend, a plan editor in steps that will not go on while a step misses something, a tree of folders and files to tick what is backed up and untick what is left out, a schedule picker with drop-down times and the next runs, visual retention presets with a timeline, a calendar of scheduled runs, a page per plan with its snapshots, runs and repositories, light and dark themes, and a layout for phones.
 
 ### Changed
 
-- Storages (local, REST, rclone) replace repositories and remotes: each plan has its own repository, a storage and a path in it; replicas are more repositories on any storage. `config.json` is now version 2. The web UI still speaks the old API until its rewrite.
+- `GET /api/v1/browse` lists the files of a folder too, with their sizes, for the plan's file tree.
+- The login asks for the one-time code only after a right password, when the second factor is on (`code_required`); a wrong code answers `wrong_code`.
+
+- Storages (local, REST, rclone) replace repositories and remotes: each plan has its own repository, a storage and a path in it; replicas are more repositories on any storage. `config.json` is now version 2.
 - A limit of operations at once per storage, next to the global one.
 - The progress of a running operation (phase, totals, an estimate from the scan before) is saved every 5 seconds. A backup interrupted by a stop or a crash is queued again first at the next start (`resume`, per plan, on by default; at most three times in a row).
 - Restore tests: weekly by default (`verify_schedule`), a few random files of the newest snapshot are read back and compared with their unchanged sources; the status shows when each plan was last verified.

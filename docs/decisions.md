@@ -85,6 +85,14 @@ While restic scans, it does not know the totals yet: the page shows the totals o
 
 `restic check` proves the repository is sound; it does not prove a file comes back as it was. Every week by default (`verify_schedule`), each repository of a plan reads back five files chosen at random in the plan's newest snapshot with `restic dump`, hashing them as they come: nothing is written to disk, so a test cannot fill it or overwrite anything. restic checks every piece it reads; quickrest checks the size against the snapshot and, when the source file has not changed since (same size, same time to the nanosecond), its SHA-256 against the source's. A source is read only if it is a regular file inside the backup roots, as a real path. The page shows when each plan was last verified.
 
+## The plan's file tree lists names and sizes, never contents
+
+To tick what a plan backs up and untick what it leaves out, the page needs the names of the files, not only of the folders. `GET /api/v1/browse` gives the folders and the files (name and size) of one folder inside `BACKUP_ROOTS`, as a real path, at most 2000 entries; it never reads a file, and a link is listed as itself, not followed. An unticked item inside a ticked folder becomes an exact exclude pattern (its full path, with `*`, `?`, `[` and `\` escaped), so it can be read back into the tree.
+
+## The one-time code is asked after the password
+
+The login page shows only the username and the password. When they are right and the second factor is on, the gateway answers `code_required` without opening a session, and only then the page asks for the code. Only someone who knows the password learns that a code is needed; a wrong code still counts as a failed login, and the code is still checked only after a right password, so a wrong password never uses up the owner's code.
+
 ## Interactive schedules
 
 Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.
