@@ -228,7 +228,7 @@ impl Rclone {
     }
 
     /// The OAuth token of each remote in the current file (rclone may have refreshed them).
-    fn tokens(&self) -> BTreeMap<String, String> {
+    pub fn tokens(&self) -> BTreeMap<String, String> {
         let Ok(Some(data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
             return BTreeMap::new();
         };

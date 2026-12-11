@@ -58,6 +58,12 @@ pub const EMAIL_SECURITY: &[&str] = &["tls", "starttls"];
 const MAX_EMAIL_TO: usize = 10;
 /// The longest instance name.
 const MAX_INSTANCE_NAME: usize = 60;
+/// When the copies of quickrest's own state are made, by default: every night at 00:15.
+pub const STATE_COPY_SCHEDULE: &str = "15 0 * * *";
+/// How many copies of the state are kept, by default.
+pub const STATE_COPIES: i64 = 14;
+/// The most copies of the state kept.
+const MAX_STATE_COPIES: i64 = 365;
 /// The longest email address (RFC 5321).
 const MAX_EMAIL: usize = 254;
 /// When to notify.
@@ -692,13 +698,18 @@ pub struct Settings {
     pub email_from: String,
     /// The recipients.
     pub email_to: Vec<String>,
+    /// When a copy of quickrest's own state is made in its folder (cron), empty for never.
+    pub state_copy_schedule: String,
+    /// How many of those copies are kept; 0 makes none.
+    pub state_copies: i64,
 }
 
 // ---------------------------
 //   Settings Default
 // ---------------------------
 impl Default for Settings {
-    /// ntfy, on failure, in English, four at a time; email over TLS on 465.
+    /// ntfy, on failure, in English, four at a time; email over TLS on 465; a copy of the
+    /// state every night, the last 14 kept.
     fn default() -> Self {
         Self {
             instance_name: String::new(),
@@ -712,6 +723,8 @@ impl Default for Settings {
             email_user: String::new(),
             email_from: String::new(),
             email_to: Vec::new(),
+            state_copy_schedule: STATE_COPY_SCHEDULE.into(),
+            state_copies: STATE_COPIES,
         }
     }
 }
@@ -1397,6 +1410,12 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
         email_user: check.text("email_user", "", false, 256),
         email_from: check.text("email_from", "", email, MAX_EMAIL),
         email_to: Vec::new(),
+        state_copy_schedule: if data.contains_key("state_copy_schedule") {
+            check.cron("state_copy_schedule")
+        } else {
+            STATE_COPY_SCHEDULE.into()
+        },
+        state_copies: check.number("state_copies", STATE_COPIES, 0, MAX_STATE_COPIES),
     };
     if !settings.email_host.is_empty()
         && (!HOST.is_match(&settings.email_host) || notify::forbidden_host(&settings.email_host))
@@ -1813,6 +1832,15 @@ mod tests {
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
         assert_eq!(settings.notify_language, "en");
         assert_eq!(settings.instance_name, "");
+        assert_eq!(
+            (settings.state_copy_schedule.as_str(), settings.state_copies),
+            (STATE_COPY_SCHEDULE, STATE_COPIES)
+        );
+        let never = settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0})).unwrap();
+        assert_eq!((never.state_copy_schedule.as_str(), never.state_copies), ("", 0));
+        let wrong = settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366})).unwrap_err();
+        let fields: Vec<&str> = wrong.iter().map(|p| p.field.as_str()).collect();
+        assert_eq!(fields, ["state_copy_schedule", "state_copies"]);
         let named = settings_from_json(&json!({"instance_name": "  TrueNAS office  "})).unwrap();
         assert_eq!(named.instance_name, "TrueNAS office");
         for wrong in [json!("x".repeat(61)), json!("a\nb"), json!(5)] {

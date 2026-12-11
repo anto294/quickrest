@@ -2,7 +2,8 @@
 
 // Settings, in tabs with icons: general (operations at once, notifications, the
 // environment), the login (password, second factor), the keys (the global key, the
-// recovery kit) and bringing a configuration back on a new install. Each setting is one
+// recovery kit) and the backup of quickrest itself (copies on this machine, a sealed file
+// to take away or bring in, a configuration brought back from a repository). Each setting is one
 // row: what it is on the left, its control on the right; notifications open in the side
 // panel. Everything that shows or changes a key asks for the password (and the code, when
 // the second factor is on) again: the gateway checks them before the core sees the request.
@@ -58,6 +59,7 @@ function reauthBox() {
 }
 
 // Ask for the password again, then run action(headers): it returns an error text or "".
+// text is a line of help, or the nodes to show above the password (fields of the action).
 function withReauth(title, text, actionLabel, action) {
   const box = reauthBox();
   const error = el("p", { class: "error", role: "alert" });
@@ -66,7 +68,8 @@ function withReauth(title, text, actionLabel, action) {
     error.textContent = await action(box.headers());
     go_.disabled = false;
   }, "", "key");
-  openDialog(title, el("div", { class: "stack" }, text ? el("p", { class: "muted", text }) : null, box, error, el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), go_)));
+  const intro = typeof text === "string" ? (text ? el("p", { class: "muted", text }) : null) : text;
+  openDialog(title, el("div", { class: "stack" }, intro, box, error, el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), go_)));
   box.querySelector("input").focus();
 }
 
@@ -232,6 +235,7 @@ async function saveSettings(changes, root, error) {
     instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
+    state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14,
     ...changes,
   };
   const answer = await api("PUT", "/api/v1/settings", body);
@@ -462,8 +466,171 @@ function keysPane(pane) {
       (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "")));
 }
 
+// ---------------------------
+//   Backup and restore
+// ---------------------------
+
+// A file of the page's own making, to download: a link that saves it.
+function downloadLink(data, name, label) {
+  const blob = new Blob([`${JSON.stringify(data, null, 2)}\n`], { type: "application/json" });
+  return el("a", { href: URL.createObjectURL(blob), download: name, class: "button" }, icon("download"), label);
+}
+
+// The name of a file of the state: quickrest-state-<install>-<day>.json.
+function stateFileName(created) {
+  const install = (instanceName() || STATE.config.host || "quickrest").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const stamp = new Date((created || Date.now() / 1000) * 1000).toISOString().slice(0, 10);
+  return `quickrest-state-${install || "quickrest"}-${stamp}.json`;
+}
+
+// The passphrase of a file, typed twice; value() gives it, or "" when the two differ.
+function passphraseFields() {
+  const first = el("input", { type: "password", autocomplete: "new-password", class: "mono" });
+  const again = el("input", { type: "password", autocomplete: "new-password", class: "mono" });
+  const box = el("div", { class: "grid-fields" },
+    field(t("selfbackup.passphrase"), first, t("selfbackup.passphrase_help")),
+    field(t("selfbackup.passphrase_again"), again));
+  box.value = () => (first.value === again.value ? first.value : "");
+  return box;
+}
+
+// Take the state (now, or of the copy named) away: sealed with a passphrase, after the password.
+function exportState(copy = null) {
+  const passphrase = passphraseFields();
+  const intro = el("div", { class: "stack" }, el("p", { class: "muted", text: t("selfbackup.export_help") }), passphrase);
+  withReauth(t("selfbackup.export_title"), intro, t("action.export_state"), async (headers) => {
+    if (!passphrase.value()) return t("selfbackup.passphrase_differs");
+    const answer = await api("POST", "/api/v1/state/export", { passphrase: passphrase.value(), copy }, headers);
+    if (!answer.ok) return errorText(answer.data);
+    openDialog(t("selfbackup.export_title"), el("div", { class: "stack" },
+      banner("warning", t("selfbackup.export_keep")),
+      el("div", { class: "actions" }, button(t("action.close"), closeDialog, "secondary"), downloadLink(answer.data, stateFileName(), t("action.download_kit")))));
+    return "";
+  });
+}
+
+// Bring a state in from a file: it replaces everything, after a copy of the state of now.
+function importState(file) {
+  const passphrase = el("input", { type: "password", autocomplete: "off", class: "mono" });
+  const intro = el("div", { class: "stack" },
+    banner("error", t("selfbackup.import_warning")),
+    field(t("selfbackup.passphrase"), passphrase));
+  withReauth(t("selfbackup.import_title"), intro, t("action.import_state"), async (headers) => {
+    let sealed;
+    try {
+      sealed = JSON.parse(await file.text());
+    } catch {
+      return t("error.state_invalid");
+    }
+    const answer = await api("POST", "/api/v1/state/import", { file: sealed, passphrase: passphrase.value }, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    stateBroughtBack(answer.data);
+    return "";
+  });
+}
+
+// Say what came back, then show it.
+async function stateBroughtBack(result) {
+  toast(t("selfbackup.brought_back", { plans: result.plans, storages: result.storages, before: result.before }), "ok");
+  for (const problem of result.problems || []) toast(problemText(problem), "warning");
+  await refresh();
+}
+
+// Bring a copy of this machine back (with its history when chosen), after the password.
+function restoreCopy(copy) {
+  const withHistory = toggle(t("selfbackup.with_history"), false, t("selfbackup.with_history_help"));
+  withHistory.input.disabled = !copy.history;
+  const intro = el("div", { class: "stack" },
+    banner("error", t("selfbackup.restore_warning", { time: when(copy.created) })),
+    withHistory);
+  withReauth(t("selfbackup.restore_title"), intro, t("action.restore_copy"), async (headers) => {
+    const answer = await api("POST", `/api/v1/state/copies/${encodeURIComponent(copy.name)}/restore`, { history: withHistory.input.checked }, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    stateBroughtBack(answer.data);
+    return "";
+  });
+}
+
+// Remove a copy of this machine, once confirmed.
+async function removeCopy(copy, redraw) {
+  if (!(await confirmDialog(t("selfbackup.remove_title"), t("selfbackup.remove_text", { time: when(copy.created) }), t("action.delete"), true))) return;
+  const answer = await api("DELETE", `/api/v1/state/copies/${encodeURIComponent(copy.name)}`);
+  if (!answer.ok) toast(errorText(answer.data), "error");
+  await redraw();
+}
+
+// The copies on this machine, newest first, with restore, download and remove.
+function copiesTable(copies, redraw) {
+  if (!copies.length) return el("p", { class: "muted", text: t("selfbackup.no_copies") });
+  return el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("selfbackup.copy_when"), t("selfbackup.copy_why"), t("selfbackup.copy_what"), t("selfbackup.copy_size"), ""].map((h) => el("th", { text: h })))),
+    el("tbody", {}, copies.map((copy) => el("tr", {},
+      el("td", { title: when(copy.created), text: copy.error ? copy.name : relative(copy.created) }),
+      el("td", { text: copy.error ? t(`error.${copy.error}`) : t(`selfbackup.reason_${copy.reason}`) }),
+      el("td", { class: "small", text: copy.error ? "—" : t("selfbackup.copy_counts", { plans: copy.plans, storages: copy.storages }) + (copy.history ? ` · ${t("selfbackup.copy_history")}` : "") }),
+      el("td", { text: bytes(copy.size) }),
+      el("td", { class: "row-actions" },
+        copy.error ? null : button(t("action.restore_copy"), () => restoreCopy(copy), "secondary small", "restore"),
+        copy.error ? null : iconButton("download", t("action.export_state"), () => exportState(copy.name), "ghost"),
+        iconButton("trash", t("action.delete"), () => removeCopy(copy, redraw), "ghost danger"))))));
+}
+
+// quickrest's own state: copies on this machine, a file to take away or bring in, and a
+// configuration brought back from a repository on a new install.
+async function backupPane(pane) {
+  const s = STATE.config.settings;
+  const list = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  const where = el("p", { class: "muted small mono" });
+  const redraw = async () => {
+    const answer = await api("GET", "/api/v1/state/copies");
+    if (!answer.ok) {
+      clear(list).append(el("p", { class: "error", text: errorText(answer.data) }));
+      return;
+    }
+    where.textContent = t("selfbackup.copies_where", { dir: answer.data.dir });
+    clear(list).append(copiesTable(answer.data.copies, redraw));
+  };
+  const root = el("div", { class: "stack" });
+  const error = el("p", { class: "error", role: "alert" });
+  const schedule = schedulePicker(s.state_copy_schedule ?? "15 0 * * *", false);
+  const keep = numberInput(s.state_copies ?? 14, 0, 365);
+  const save = button(t("action.save"), async () => {
+    if (await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, root, error)) toast(t("message.saved"), "ok");
+  }, "secondary small", "check");
+  const copyNow = button(t("action.copy_now"), async () => {
+    copyNow.disabled = true;
+    const answer = await api("POST", "/api/v1/state/copies");
+    copyNow.disabled = false;
+    if (answer.ok) toast(t("selfbackup.copied"), "ok");
+    else toast(errorText(answer.data), "error");
+    await redraw();
+  }, "small", "copy");
+  const file = el("input", { type: "file", accept: "application/json,.json" });
+  const bringIn = button(t("action.import_state"), () => importState(file.files[0]), "secondary small", "upload");
+  bringIn.disabled = true;
+  file.addEventListener("change", () => (bringIn.disabled = !file.files.length));
+  const repository = el("div", { class: "stack" });
+  bringBackFromRepository(repository);
+  root.append(
+    el("p", { class: "muted small", text: t("selfbackup.help") }),
+    settingGroup("history", t("selfbackup.copies_title"),
+      settingRow(t("selfbackup.copies_schedule"), t("selfbackup.copies_schedule_help"), schedule, "state_copy_schedule"),
+      settingRow(t("selfbackup.copies_keep"), t("selfbackup.copies_keep_help"), inline(keep, save), "state_copies"),
+      el("div", { class: "setting-block stack" }, el("div", { class: "actions start" }, copyNow), list, where)),
+    settingGroup("download", t("selfbackup.export_title"),
+      settingRow(t("selfbackup.export_title"), t("selfbackup.export_help"), button(t("action.export_state"), () => exportState(), "secondary small", "download"))),
+    settingGroup("upload", t("selfbackup.import_title"),
+      settingRow(t("selfbackup.import_file"), t("selfbackup.import_help"), inline(file, bringIn))),
+    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository)),
+    error);
+  pane.append(root);
+  await redraw();
+}
+
 // Bring a configuration back from a repository on a storage (a new install).
-function restorePane(pane) {
+function bringBackFromRepository(pane) {
   if (STATE.config.plans.length) {
     pane.append(el("p", { class: "muted", text: t("bring_back.not_empty") }));
     return;
@@ -478,10 +645,9 @@ function restorePane(pane) {
   const keys = listInput([], { class: "mono", placeholder: "a1b2c3d4=key" });
   const root = el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("bring_back.help") }),
-    settingGroup("restore", t("bring_back.title"),
-      settingRow(t("plan.storage"), "", storage),
-      settingRow(t("bring_back.path"), t("bring_back.path_help"), inline(path, iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.value, "", (p) => (path.value = p))))),
-      settingRow(t("bring_back.key"), t("bring_back.key_help"), key)),
+    settingRow(t("plan.storage"), "", storage),
+    settingRow(t("bring_back.path"), t("bring_back.path_help"), inline(path, iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.value, "", (p) => (path.value = p))))),
+    settingRow(t("bring_back.key"), t("bring_back.key_help"), key),
     more(t("bring_back.own_keys"), t("bring_back.own_keys_help"), keys));
   root.append(el("div", { class: "actions" }, button(t("action.bring_back"), () => withReauth(t("bring_back.title"), "", t("action.bring_back"), async (headers) => {
     const own = {};
@@ -514,6 +680,6 @@ VIEWS.settings = async (view) => {
     ["general", tab("settings", "settings.tab_general"), generalPane],
     ["security", tab("security", "settings.tab_security"), securityPane],
     ["keys", tab("key", "settings.tab_keys"), keysPane],
-    ["bring-back", tab("restore", "settings.tab_bring_back"), restorePane],
-  ], STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
+    ["backup", tab("restore", "settings.tab_backup"), backupPane],
+  ], STATE.route.id === "bring-back" ? "backup" : STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
 };

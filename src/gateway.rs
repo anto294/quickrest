@@ -46,7 +46,8 @@ use crate::api::error;
 use crate::assets;
 use crate::auth::{AuthError, AuthStore, SESSION_COOKIE, SESSION_LIFETIME};
 use crate::consts::{
-    CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, VERSION, WEB_DIR_ENV, env_flag, env_text,
+    CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, STATE_IMPORT_PATH,
+    STATE_MAX_BODY, VERSION, WEB_DIR_ENV, env_flag, env_text,
 };
 use crate::procs::lock;
 use crate::random;
@@ -147,10 +148,7 @@ pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
 /// A request body must come whole within this.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The key endpoints of the core: the request carries the password (and a code) in REAUTH_PASSWORD and REAUTH_CODE.
-static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore)$")
-        .expect("valid")
-});
+static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
 /// The password of a key request.
 pub const REAUTH_PASSWORD: &str = "x-reauth-password";
 /// The one-time code of a key request.
@@ -1105,9 +1103,9 @@ async fn healthz(State(gateway): State<Arc<Gateway>>) -> Response {
 // ---------------------------
 //   read_body
 // ---------------------------
-/// The body of a request: at most CLIENT_MAX_SIZE, whole within BODY_TIMEOUT.
-async fn read_body(body: Body) -> Result<Bytes, Response> {
-    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, CLIENT_MAX_SIZE)).await {
+/// The body of a request: at most limit bytes, whole within BODY_TIMEOUT.
+async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
+    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(_)) => Err(error(413, "too_large")),
         Err(_) => Err(error(408, "timeout")),
@@ -1119,7 +1117,7 @@ async fn read_body(body: Body) -> Result<Bytes, Response> {
 // ---------------------------
 /// The JSON object of a request body, or the answer to give.
 async fn read_object(body: Body) -> Result<serde_json::Map<String, Value>, Response> {
-    let bytes = read_body(body).await?;
+    let bytes = read_body(body, CLIENT_MAX_SIZE).await?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(error(400, "invalid_document")),
@@ -1549,7 +1547,13 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         }
         outgoing = outgoing.header(HEADER_REAUTH, "1");
     }
-    let body = match read_body(body).await {
+    // A sealed state is larger than any other request; it comes after the password was checked.
+    let limit = if path == STATE_IMPORT_PATH {
+        STATE_MAX_BODY
+    } else {
+        CLIENT_MAX_SIZE
+    };
+    let body = match read_body(body, limit).await {
         Ok(body) => body,
         Err(response) => return response,
     };

@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Settings, Backup and restore: quickrest's own state (every plan, storage, setting and key) is copied every night into its folder with its history, the newest 14 kept; a copy is made before every import or restore, and stays until removed by hand. A copy can be restored, with or without its history. The whole state can be exported to a file sealed with a passphrase and imported here or on another install. The login and the TLS certificate are never in them. Bringing a configuration back from a repository moved to this tab.
+
 ### Changed
 
 - A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.

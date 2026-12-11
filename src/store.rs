@@ -27,6 +27,7 @@ use crate::history::{self, History};
 use crate::paths;
 use crate::rclone::{Rclone, RcloneError, TOKEN};
 use crate::restic::Target;
+use crate::selfbackup;
 use crate::storage;
 use crate::vault::{Change, StorageChange, Vault, VaultError};
 
@@ -560,6 +561,53 @@ impl Store {
         });
         self.save(restored, change, Some(BTreeSet::new())).await?;
         Ok(summary)
+    }
+
+    /// Replace the whole configuration and every secret by those of a state document
+    /// (selfbackup): what it holds, and what was dropped from its configuration. rclone.conf
+    /// is written again, every token from the state.
+    pub async fn replace_state(&self, document: &Value) -> Result<Value, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let (restored, secrets, problems) =
+            selfbackup::read_document(document).map_err(|code| StoreError::Invalid(400, code, Vec::new()))?;
+        let summary = json!({
+            "storages": restored.storages.len(),
+            "plans": restored.plans.len(),
+            "problems": problems,
+        });
+        let tokens = restored.remotes.iter().map(|r| r.id.clone()).collect();
+        let change = Change {
+            replace: Some(secrets),
+            ..Change::default()
+        };
+        self.save(restored, change, Some(tokens)).await?;
+        Ok(summary)
+    }
+
+    /// The state document of now (selfbackup), made for reason: the OAuth tokens as rclone
+    /// keeps them in rclone.conf, which it refreshes. Blocking (reads rclone.conf).
+    pub fn state_document(&self, host: &str, reason: &str) -> Value {
+        let config = self.config();
+        let mut document = selfbackup::document(&config, &self.vault(), host, reason);
+        let tokens = self.rclone.tokens();
+        for remote in &config.remotes {
+            let saved = document
+                .get_mut("secrets")
+                .and_then(|s| s.get_mut("storages"))
+                .and_then(|s| s.get_mut(&remote.id))
+                .and_then(Value::as_object_mut);
+            if let (Some(token), Some(object)) = (tokens.get(&remote.name), saved)
+                && object.contains_key(TOKEN)
+            {
+                object.insert(TOKEN.into(), json!(token));
+            }
+        }
+        document
+    }
+
+    /// The configuration folder (where config.json is).
+    pub fn dir(&self) -> PathBuf {
+        self.path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf)
     }
 
     /// Note that the recovery kit with this fingerprint was saved.

@@ -331,6 +331,26 @@ impl History {
         Ok(())
     }
 
+    /// Copy the database, whole and consistent, into a new file at path. Blocking.
+    pub fn copy_to(&self, path: &Path) -> rusqlite::Result<()> {
+        let target = path.to_str().ok_or(rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        self.db().execute("VACUUM INTO ?1", params![target])?;
+        Ok(())
+    }
+
+    /// Replace the database by a copy made with copy_to. What the copy had queued or running
+    /// is marked interrupted: it is not running now. Blocking.
+    pub fn restore_from(&self, path: &Path) -> rusqlite::Result<()> {
+        let mut db = self.db();
+        db.restore(rusqlite::MAIN_DB, path, None::<fn(rusqlite::backup::Progress)>)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute(
+            "UPDATE operations SET status = ?1, ended = COALESCE(ended, ?2) WHERE status IN (?3, ?4)",
+            params![INTERRUPTED, now(), QUEUED, RUNNING],
+        )?;
+        Ok(())
+    }
+
     /// Drop operations older than KEEP_DAYS, and the oldest past KEEP_ROWS; how many went.
     pub fn purge(&self, now: f64) -> rusqlite::Result<usize> {
         let cutoff = now - KEEP_DAYS * 86400.0;

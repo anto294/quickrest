@@ -123,6 +123,16 @@ It never holds a key. The global key opens the repository it is in; the own keys
 
 Its snapshot can be browsed in the page like any other, and it holds the storages' credentials: so it is sealed again (AES-256-GCM, its key derived from the global key with scrypt), and the page cannot read those credentials without the global key, which it only gets after the password is entered again. Tags starting with `qr-` are quickrest's own, and "latest" always means a plan's newest snapshot, never the configuration's.
 
+## quickrest backs itself up: copies on the machine, a sealed file to take away
+
+The configuration in the repositories brings plans back on a new install, but it holds no key, and it needs the repositories to be reachable. A broken `secrets.json`, a mistaken change or a move to another machine need the whole state: the configuration and every secret. Settings, Backup and restore, keeps it two ways.
+
+Copies on the machine: on a schedule (every night at 00:15 by default, the newest 14 kept), the state and a copy of `history.db` made whole by SQLite (`VACUUM INTO`, while the core runs) go to `backups/` in the configuration folder, 0700 and 0600 like `secrets.json`: they add no exposure to what is already there. A copy is made before every import or restore, so a mistaken one can always be undone. The count removes only scheduled copies: one made by hand or before a change stays until it is removed by hand. A copy can be restored with or without its history; without is the default, since the history is the record of what really happened.
+
+A file to take away: the state sealed with a passphrase chosen at export (AES-256-GCM, its key derived with scrypt, bound to its own kind so that it never opens as the configuration of the repositories, nor the reverse). Not with the global key: the file holds the global key. The passphrase is asked twice, is as long as a key at least, and is never saved. The file holds the OAuth tokens as rclone keeps them in `rclone.conf`, which it refreshes, not the older ones of the vault. It does not hold the history.
+
+Neither holds the login nor the TLS certificate: they belong to the install, and a file brought in must not change who can log in. Export, import and restore ask for the password again, like every key, and are in the audit log; import and restore are refused while an operation is queued or running. The import is the one request whose body may be larger than 64 KiB (8 MiB), read only after the password was checked.
+
 ## Signed releases, no automatic updates
 
 A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.

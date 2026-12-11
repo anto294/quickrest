@@ -36,7 +36,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
-use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
+use crate::consts::{
+    HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH,
+    STATE_MAX_BODY, VERSION,
+};
 use crate::cron;
 use crate::dashboard;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
@@ -46,15 +49,13 @@ use crate::paths::{self, browse, check_local_repo};
 use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
-use crate::recovery;
+use crate::recovery::{self, SealError};
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
+use crate::selfbackup::{self, Copies, STATE_SEAL};
 use crate::store::{Store, StoreError};
 
 /// The paths that need HEADER_REAUTH.
-static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore)$")
-        .expect("valid")
-});
+static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
 /// The ID of a repository, remote or plan in a path.
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expect("valid"));
 /// The same audit line again within this long is counted instead of logged again.
@@ -335,6 +336,14 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/recovery-kit", post(post_recovery_kit))
         .route("/api/v1/recovery-kit/saved", post(post_recovery_kit_saved))
         .route("/api/v1/recovery/restore", post(post_recovery_restore))
+        .route("/api/v1/state/export", post(post_state_export))
+        .route(
+            STATE_IMPORT_PATH,
+            post(post_state_import).layer(DefaultBodyLimit::max(STATE_MAX_BODY)),
+        )
+        .route("/api/v1/state/copies", get(get_state_copies).post(post_state_copy))
+        .route("/api/v1/state/copies/{name}", axum::routing::delete(delete_state_copy))
+        .route("/api/v1/state/copies/{name}/restore", post(post_state_copy_restore))
         .route("/metrics", get(get_metrics))
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -1677,6 +1686,234 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
 }
 
 // ---------------------------
+//   State: export, import, copies
+// ---------------------------
+/// 409 while an operation is queued or running: the state must not change under it.
+fn refuse_while_busy(parts: &Parts) -> Option<Response> {
+    (!parts.engine.status().is_empty()).then(|| error(409, "operations_running"))
+}
+
+/// The passphrase of a sealed state in data: at least as long as a key; else the answer.
+fn passphrase_of(data: &Value) -> Result<String, Response> {
+    let given = data.get("passphrase").and_then(Value::as_str).unwrap_or_default();
+    match keys::new_key(Some(given)) {
+        Ok(passphrase) if !given.is_empty() => Ok(passphrase),
+        _ => Err(error_with(
+            400,
+            "passphrase_too_short",
+            &json!([{"field": "passphrase", "code": "key_too_short", "params": null}]),
+        )),
+    }
+}
+
+/// Copy the state before it is replaced, for reason; the answer when the copy fails.
+async fn copy_before(parts: &Arc<Parts>, reason: &'static str) -> Result<String, Response> {
+    let (store, history, host) = (Arc::clone(&parts.store), Arc::clone(&parts.history), parts.host.clone());
+    match blocking(move || selfbackup::copy_state(&store, &history, &host, reason, None)).await? {
+        Ok((name, _)) => Ok(name),
+        Err(err) => {
+            parts
+                .logs
+                .add(SOURCE_AUDIT, &format!("ERROR: cannot copy the state first: {err}"));
+            Err(error(500, "state_copy_failed"))
+        }
+    }
+}
+
+// ---------------------------
+//   post_state_export
+// ---------------------------
+/// The state (now, or of a copy) sealed with the passphrase given, as a file to take away.
+async fn post_state_export(State(app): State<App>, body: Bytes) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let passphrase = match passphrase_of(&data) {
+        Ok(passphrase) => passphrase,
+        Err(response) => return response,
+    };
+    let copy = data.get("copy").and_then(Value::as_str).map(str::to_string);
+    let (store, host) = (Arc::clone(&parts.store), parts.host.clone());
+    let what = copy.clone();
+    let sealed = blocking(move || {
+        let document = match &what {
+            Some(name) => Copies::new(&store.dir()).read(name)?,
+            None => store.state_document(&host, "export"),
+        };
+        Ok::<_, &'static str>(recovery::seal_as(&STATE_SEAL, &document, &passphrase))
+    })
+    .await;
+    match sealed {
+        Ok(Ok(sealed)) => {
+            let from = copy.map_or_else(String::new, |name| format!(" (copy {name})"));
+            parts.logs.add(SOURCE_AUDIT, &format!("State exported{from}"));
+            Json(sealed).into_response()
+        }
+        Ok(Err(code)) => error(if code == "copy_unknown" { 404 } else { 409 }, code),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
+//   post_state_import
+// ---------------------------
+/// Replace the whole state by a sealed one (its file, and its passphrase), after a copy of
+/// the state of now. Never while an operation runs.
+async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let Some(file) = data.get("file").filter(|f| f.is_object()).map(Value::to_string) else {
+        return error(400, "state_invalid");
+    };
+    let passphrase = data.get("passphrase").and_then(Value::as_str).unwrap_or_default().to_string();
+    if passphrase.is_empty() {
+        return error(400, "passphrase_required");
+    }
+    if let Some(busy) = refuse_while_busy(&parts) {
+        return busy;
+    }
+    let opened = blocking(move || recovery::unseal_as(&STATE_SEAL, file.as_bytes(), &passphrase)).await;
+    let document = match opened {
+        Ok(Ok(document)) => document,
+        Ok(Err(SealError::WrongKey)) => return error(409, "passphrase_wrong"),
+        Ok(Err(SealError::Format)) => return error(409, "state_invalid"),
+        Err(response) => return response,
+    };
+    if let Err(code) = selfbackup::read_document(&document) {
+        return error(409, code);
+    }
+    let before = match copy_before(&parts, "before-import").await {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    match parts.store.replace_state(&document).await {
+        Ok(mut summary) => {
+            let host = document["host"].as_str().unwrap_or("?");
+            parts.logs.add(
+                SOURCE_AUDIT,
+                &format!("State imported (made on {host}); the state before it is in copy {before}"),
+            );
+            summary["before"] = json!(before);
+            Json(summary).into_response()
+        }
+        Err(err) => store_error(&parts, err),
+    }
+}
+
+// ---------------------------
+//   get_state_copies
+// ---------------------------
+/// The copies of the state, newest first, and where they are.
+async fn get_state_copies(State(app): State<App>) -> Response {
+    let copies = Copies::new(&app.parts.store.dir());
+    let dir = copies.dir().display().to_string();
+    match blocking(move || copies.list()).await {
+        Ok(list) => Json(json!({"dir": dir, "copies": list})).into_response(),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
+//   post_state_copy
+// ---------------------------
+/// Make a copy of the state now.
+async fn post_state_copy(State(app): State<App>) -> Response {
+    let parts = Arc::clone(&app.parts);
+    match copy_before(&parts, "manual").await {
+        Ok(name) => {
+            parts.logs.add(SOURCE_AUDIT, &format!("State copied: {name}"));
+            (StatusCode::CREATED, Json(json!({"name": name}))).into_response()
+        }
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
+//   delete_state_copy
+// ---------------------------
+/// Remove a copy of the state.
+async fn delete_state_copy(State(app): State<App>, Path(name): Path<String>) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let copies = Copies::new(&parts.store.dir());
+    let target = name.clone();
+    match blocking(move || copies.remove(&target)).await {
+        Ok(Ok(true)) => {
+            parts.logs.add(SOURCE_AUDIT, &format!("State copy removed: {name}"));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Ok(Ok(false)) => error(404, "copy_unknown"),
+        Ok(Err(_)) => error(500, "state_copy_failed"),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
+//   post_state_copy_restore
+// ---------------------------
+/// Bring a copy of the state back (with its history when asked), after a copy of the
+/// state of now. Never while an operation runs.
+async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String>, body: Bytes) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let data = if body.is_empty() {
+        json!({})
+    } else {
+        match read_json(&body) {
+            Ok(data) => data,
+            Err(response) => return response,
+        }
+    };
+    let with_history = data.get("history").and_then(Value::as_bool).unwrap_or(false);
+    if let Some(busy) = refuse_while_busy(&parts) {
+        return busy;
+    }
+    let copies = Copies::new(&parts.store.dir());
+    let (reader, target) = (copies.clone(), name.clone());
+    let document = match blocking(move || reader.read(&target)).await {
+        Ok(Ok(document)) => document,
+        Ok(Err(code)) => return error(if code == "copy_unknown" { 404 } else { 409 }, code),
+        Err(response) => return response,
+    };
+    let history_file = copies.history_path(&name);
+    if with_history && history_file.is_none() {
+        return error(409, "copy_has_no_history");
+    }
+    let before = match copy_before(&parts, "before-restore").await {
+        Ok(before) => before,
+        Err(response) => return response,
+    };
+    let mut summary = match parts.store.replace_state(&document).await {
+        Ok(summary) => summary,
+        Err(err) => return store_error(&parts, err),
+    };
+    if let Some(file) = history_file.filter(|_| with_history) {
+        let history = Arc::clone(&parts.history);
+        match blocking(move || history.restore_from(&file)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                parts.logs.add(
+                    SOURCE_AUDIT,
+                    &format!("ERROR: the history of copy {name} cannot come back: {err}"),
+                );
+                return error(500, "history_restore_failed");
+            }
+            Err(response) => return response,
+        }
+    }
+    let history_note = if with_history { " with its history" } else { "" };
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!("State brought back from copy {name}{history_note}; the state before it is in copy {before}"),
+    );
+    summary["before"] = json!(before);
+    Json(summary).into_response()
+}
+
+// ---------------------------
 //   g15
 // ---------------------------
 /// A number as Python's "%.15g" (what Prometheus reads back exactly for the values here).
@@ -2462,6 +2699,153 @@ pub mod tests {
             .collect();
         assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
         assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
+        core.stop.cancel();
+    }
+
+    #[test]
+    fn what_needs_the_password_again() {
+        for path in [
+            "/api/v1/key",
+            "/api/v1/key/reveal",
+            "/api/v1/repos/abcd1234/key",
+            "/api/v1/recovery-kit",
+            "/api/v1/recovery/restore",
+            "/api/v1/state/export",
+            STATE_IMPORT_PATH,
+            "/api/v1/state/copies/state-20261211T001500Z/restore",
+            "/api/v1/state/copies/state-20261211T001500Z-2/restore",
+        ] {
+            assert!(REAUTH_PATHS.is_match(path), "{path}");
+        }
+        for path in [
+            "/api/v1/state/copies",
+            "/api/v1/state/copies/state-20261211T001500Z",
+            "/api/v1/state/export/x",
+        ] {
+            assert!(!REAUTH_PATHS.is_match(path), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn state_exported_imported_copied_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let reauth = [(HEADER_REAUTH, "1")];
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let plan = |name: &str| json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+        assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan("first")).await.0, 201);
+        idle(&core).await;
+        // The export needs the password again, and a passphrase as long as a key.
+        let export = |passphrase: &str, copy: Option<&str>| json!({"passphrase": passphrase, "copy": copy}).to_string();
+        let long = "a long passphrase";
+        assert_eq!(
+            call(socket, "POST", "/api/v1/state/export", &[], &export(long, None)).await.0,
+            403
+        );
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export("short", None)).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("passphrase_too_short")));
+        assert_eq!(
+            call(socket, "POST", "/api/v1/state/export", &reauth, &export("", None))
+                .await
+                .0,
+            400
+        );
+        assert_eq!(call(socket, "POST", "/api/v1/state/export", &reauth, "{").await.0, 400);
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export(long, None)).await;
+        assert_eq!(status, 200);
+        let sealed = parsed(&body);
+        assert_eq!(sealed["format"], "quickrest-state-sealed");
+        assert!(!String::from_utf8_lossy(&body).contains("global-key-123"));
+        // A copy now, then a second plan.
+        let (status, _, body) = call(socket, "GET", "/api/v1/state/copies", &[], "").await;
+        assert_eq!((status, parsed(&body)["copies"].clone()), (200, json!([])));
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
+        assert_eq!(status, 201);
+        let manual = parsed(&body)["name"].as_str().unwrap().to_string();
+        assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan("second")).await.0, 201);
+        idle(&core).await;
+        assert_eq!(core.parts.store.config().plans.len(), 2);
+        // The import needs the password again, the file and its passphrase.
+        let import = |file: &Value, passphrase: &str| json!({"file": file, "passphrase": passphrase}).to_string();
+        assert_eq!(
+            call(socket, "POST", STATE_IMPORT_PATH, &[], &import(&sealed, long)).await.0,
+            403
+        );
+        let cases = [
+            (import(&json!("text"), long), 400, "state_invalid"),
+            (import(&sealed, ""), 400, "passphrase_required"),
+            (import(&sealed, "another passphrase"), 409, "passphrase_wrong"),
+            (import(&json!({"format": "x"}), long), 409, "state_invalid"),
+            ("[".to_string(), 400, "invalid_json"),
+        ];
+        for (body, status, code) in cases {
+            let (got, _, answer) = call(socket, "POST", STATE_IMPORT_PATH, &reauth, &body).await;
+            assert_eq!((got, parsed(&answer)["error"].clone()), (status, json!(code)), "{body}");
+        }
+        let (status, _, body) = call(socket, "POST", STATE_IMPORT_PATH, &reauth, &import(&sealed, long)).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let summary = parsed(&body);
+        assert_eq!(summary["plans"], 1);
+        let before = summary["before"].as_str().unwrap().to_string();
+        assert_eq!(core.parts.store.config().plans.len(), 1);
+        assert_eq!(core.parts.store.vault().global_password(), "global-key-123");
+        let (_, _, body) = call(socket, "GET", "/api/v1/state/copies", &[], "").await;
+        let list = parsed(&body)["copies"].clone();
+        assert_eq!(list.as_array().unwrap().len(), 2);
+        assert_eq!(list[0]["reason"], "before-import");
+        assert_eq!(list[0]["plans"], 2);
+        // The copy made before the import brings the second plan back, with its history.
+        let restore = |name: &str| format!("/api/v1/state/copies/{name}/restore");
+        let with_history = json!({"history": true}).to_string();
+        assert_eq!(call(socket, "POST", &restore(&before), &[], "").await.0, 403);
+        assert_eq!(
+            call(socket, "POST", &restore("state-20200101T000000Z"), &reauth, "").await.0,
+            404
+        );
+        assert_eq!(call(socket, "POST", &restore(&before), &reauth, "{").await.0, 400);
+        let (status, _, body) = call(socket, "POST", &restore(&before), &reauth, &with_history).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(core.parts.store.config().plans.len(), 2);
+        // Without its history, a copy cannot bring one back; without asking, it does not need one.
+        let copies = Copies::new(&core.parts.store.dir());
+        std::fs::remove_file(copies.history_path(&manual).unwrap()).unwrap();
+        let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_has_no_history")));
+        assert_eq!(call(socket, "POST", &restore(&manual), &reauth, "").await.0, 200);
+        assert_eq!(core.parts.store.config().plans.len(), 1);
+        // A copy can be taken away sealed, and removed.
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export(long, Some(&manual))).await;
+        assert_eq!(status, 200);
+        let opened = recovery::unseal_as(&STATE_SEAL, &body, long).unwrap();
+        assert_eq!(opened["reason"], "manual");
+        let missing = export(long, Some("state-20200101T000000Z"));
+        assert_eq!(call(socket, "POST", "/api/v1/state/export", &reauth, &missing).await.0, 404);
+        let gone = format!("/api/v1/state/copies/{manual}");
+        assert_eq!(call(socket, "DELETE", &gone, &[], "").await.0, 204);
+        assert_eq!(call(socket, "DELETE", &gone, &[], "").await.0, 404);
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        for line in [
+            "State exported",
+            "State copied",
+            "State imported",
+            "State brought back",
+            "State copy removed",
+        ] {
+            assert!(audit.iter().any(|l| l.contains(line)), "{line}");
+        }
         core.stop.cancel();
     }
 

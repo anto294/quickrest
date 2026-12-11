@@ -99,6 +99,9 @@ pub struct Change {
     pub drop_plans: Vec<String>,
     /// Storages removed.
     pub drop_storages: Vec<String>,
+    /// Every secret replaced by these (a whole secrets.json, as `Vault::export` gives it),
+    /// before the rest of the change.
+    pub replace: Option<Value>,
 }
 
 // ---------------------------
@@ -158,6 +161,43 @@ fn text_of(value: &Value, key: &str) -> String {
 }
 
 // ---------------------------
+//   data_of
+// ---------------------------
+/// The secrets in a JSON object laid out as secrets.json; what is not as expected is left out.
+fn data_of(value: &Value) -> Data {
+    let objects = |key: &str| value.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
+    Data {
+        repos: objects("repos")
+            .into_iter()
+            .filter(|(_, v)| v.is_object())
+            .map(|(k, v)| {
+                (
+                    k,
+                    RepoSecrets {
+                        password: text_of(&v, "password"),
+                        recovery: text_of(&v, "recovery"),
+                    },
+                )
+            })
+            .collect(),
+        plans: objects("plans")
+            .into_iter()
+            .filter(|(_, v)| v.is_object())
+            .map(|(k, v)| (k, strings(Some(&v))))
+            .collect(),
+        storages: objects("storages")
+            .into_iter()
+            .filter(|(_, v)| v.is_object())
+            .map(|(k, v)| (k, strings(Some(&v))))
+            .collect(),
+        notify_url: text_of(value, "notify_url"),
+        email_password: text_of(value, "email_password"),
+        global_password: text_of(value, "global_password"),
+        kit_saved: text_of(value, "kit_saved"),
+    }
+}
+
+// ---------------------------
 //   Vault impl
 // ---------------------------
 impl Vault {
@@ -187,36 +227,7 @@ impl Vault {
                 return vault;
             }
         };
-        let objects = |key: &str| value.get(key).and_then(Value::as_object).cloned().unwrap_or_default();
-        vault.data = Data {
-            repos: objects("repos")
-                .into_iter()
-                .filter(|(_, v)| v.is_object())
-                .map(|(k, v)| {
-                    (
-                        k,
-                        RepoSecrets {
-                            password: text_of(&v, "password"),
-                            recovery: text_of(&v, "recovery"),
-                        },
-                    )
-                })
-                .collect(),
-            plans: objects("plans")
-                .into_iter()
-                .filter(|(_, v)| v.is_object())
-                .map(|(k, v)| (k, strings(Some(&v))))
-                .collect(),
-            storages: objects("storages")
-                .into_iter()
-                .filter(|(_, v)| v.is_object())
-                .map(|(k, v)| (k, strings(Some(&v))))
-                .collect(),
-            notify_url: text_of(&value, "notify_url"),
-            email_password: text_of(&value, "email_password"),
-            global_password: text_of(&value, "global_password"),
-            kit_saved: text_of(&value, "kit_saved"),
-        };
+        vault.data = data_of(&value);
         vault
     }
 
@@ -282,6 +293,11 @@ impl Vault {
         &self.data.email_password
     }
 
+    /// Every secret, laid out as secrets.json: for a copy of the whole state, never for the page.
+    pub fn export(&self) -> Value {
+        serde_json::to_value(&self.data).unwrap_or_default()
+    }
+
     /// A copy with the change applied, not saved: what a check of a new repository uses.
     #[must_use]
     pub fn preview(&self, change: &Change) -> Self {
@@ -307,6 +323,9 @@ impl Vault {
 
     /// Apply a change in memory.
     fn apply_in_memory(&mut self, change: &Change) {
+        if let Some(whole) = &change.replace {
+            self.data = data_of(whole);
+        }
         for (repo_id, password) in &change.repos {
             self.data
                 .repos

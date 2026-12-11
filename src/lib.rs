@@ -33,6 +33,7 @@ pub mod rclone;
 pub mod recovery;
 pub mod restic;
 pub mod scheduler;
+pub mod selfbackup;
 pub mod storage;
 pub mod store;
 pub mod text;
