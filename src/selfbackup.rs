@@ -48,6 +48,8 @@ pub const STATE_SEAL: Seal = Seal {
 };
 /// The folder of the copies, inside the configuration folder.
 pub const COPIES_DIR: &str = "backups";
+/// The copies made before an import or a restore that are kept, the newest.
+pub const BEFORE_KEPT: usize = 5;
 /// A copy's state file is larger than this: it is broken.
 const MAX_COPY: u64 = 32 * 1024 * 1024;
 /// Why a copy was made.
@@ -130,8 +132,8 @@ impl Copies {
             .then_some(path)
     }
 
-    /// Make a copy of document, and of history: its name. The folder is made 0700.
-    pub fn make(&self, document: &Value, history: &History) -> io::Result<String> {
+    /// Make a copy of document, and of history when given: its name. The folder is made 0700.
+    pub fn make(&self, document: &Value, history: Option<&History>) -> io::Result<String> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
         let stamp = chrono::Utc::now().format("state-%Y%m%dT%H%M%SZ").to_string();
@@ -157,16 +159,19 @@ impl Copies {
         made.map(|()| name)
     }
 
-    /// Write the copy name taken by make: its history, then its state; on failure, neither.
-    fn fill(&self, name: &str, document: &Value, history: &History) -> io::Result<()> {
+    /// Write the copy name taken by make: its history (when given), then its state; on
+    /// failure, neither.
+    fn fill(&self, name: &str, document: &Value, history: Option<&History>) -> io::Result<()> {
         let db = self.dir.join(format!("{name}.db"));
-        let copied = history
-            .copy_to(&db)
-            .map_err(io::Error::other)
-            .and_then(|()| fs::set_permissions(&db, fs::Permissions::from_mode(0o600)));
-        if let Err(err) = copied {
-            let _ = fs::remove_file(&db);
-            return Err(err);
+        if let Some(history) = history {
+            let copied = history
+                .copy_to(&db)
+                .map_err(io::Error::other)
+                .and_then(|()| fs::set_permissions(&db, fs::Permissions::from_mode(0o600)));
+            if let Err(err) = copied {
+                let _ = fs::remove_file(&db);
+                return Err(err);
+            }
         }
         let text = serde_json::to_vec_pretty(document).unwrap_or_default();
         if let Err(err) = storage::write_atomic(&self.dir.join(format!("{name}.json")), &text) {
@@ -246,15 +251,21 @@ impl Copies {
         Ok(found)
     }
 
-    /// Keep the newest keep scheduled copies, remove the older ones: how many went. The
-    /// copies made by hand or before a change stay until removed by hand; 0 keeps every copy.
+    /// Keep the newest keep scheduled copies and the newest BEFORE_KEPT made before a change,
+    /// remove the older ones: how many went. The copies made by hand stay until removed by
+    /// hand; 0 keeps every copy.
     pub fn prune(&self, keep: usize) -> io::Result<usize> {
         if keep == 0 {
             return Ok(0);
         }
         let mut gone = 0;
         let scheduled: Vec<Value> = self.list().into_iter().filter(|e| e["reason"] == "schedule").collect();
-        for entry in scheduled.iter().skip(keep) {
+        let before: Vec<Value> = self
+            .list()
+            .into_iter()
+            .filter(|e| e["reason"].as_str().is_some_and(|r| r.starts_with("before-")))
+            .collect();
+        for entry in scheduled.iter().skip(keep).chain(before.iter().skip(BEFORE_KEPT)) {
             if let Some(name) = entry["name"].as_str()
                 && self.remove(name)?
             {
@@ -278,9 +289,13 @@ pub fn copy_state(
     keep: Option<usize>,
 ) -> io::Result<(String, usize)> {
     let copies = Copies::new(&store.dir());
+    // The history can be large: the nightly copies leave it out, those made by hand or
+    // before a change keep it.
+    let history = (reason != "schedule").then_some(history);
     let name = copies.make(&store.state_document(host, reason), history)?;
     let gone = match keep {
         Some(keep) => copies.prune(keep)?,
+        None if reason.starts_with("before-") => copies.prune(usize::MAX)?,
         None => 0,
     };
     Ok((name, gone))
@@ -315,8 +330,8 @@ mod tests {
         let copies = Copies::new(dir.path());
         assert!(copies.list().is_empty());
         let document = document(&store.config(), &store.vault(), "host", "manual");
-        let first = copies.make(&document, &history).unwrap();
-        let second = copies.make(&document, &history).unwrap();
+        let first = copies.make(&document, Some(&history)).unwrap();
+        let second = copies.make(&document, Some(&history)).unwrap();
         assert_ne!(first, second);
         assert_eq!(fs::metadata(copies.dir()).unwrap().permissions().mode() & 0o777, 0o700);
         let db = copies.history_path(&first).unwrap();
@@ -345,18 +360,34 @@ mod tests {
         assert_eq!(copies.prune(1).unwrap(), 0, "copies by hand stay");
         assert!(copies.remove("state-20200101T000000Z").unwrap());
         let scheduled = super::document(&store.config(), &store.vault(), "host", "schedule");
-        copies.make(&scheduled, &history).unwrap();
-        copies.make(&scheduled, &history).unwrap();
+        copies.make(&scheduled, Some(&history)).unwrap();
+        copies.make(&scheduled, Some(&history)).unwrap();
         assert_eq!(copies.prune(1).unwrap(), 1);
         assert_eq!(copies.list().len(), 3);
+        // The copies made before a change: the newest BEFORE_KEPT stay.
+        let before = super::document(&store.config(), &store.vault(), "host", "before-import");
+        for _ in 0..=BEFORE_KEPT {
+            copies.make(&before, None).unwrap();
+        }
+        assert_eq!(copies.prune(usize::MAX).unwrap(), 1);
+        let kept = copies.list().into_iter().filter(|c| c["reason"] == "before-import").count();
+        assert_eq!(kept, BEFORE_KEPT);
+        assert!(
+            copies
+                .list()
+                .iter()
+                .filter(|c| c["reason"] == "before-import")
+                .all(|c| c["history"] == false)
+        );
+        for copy in copies.list().into_iter().filter(|c| c["reason"] == "before-import") {
+            assert!(copies.remove(copy["name"].as_str().unwrap()).unwrap());
+        }
         assert!(copies.remove(&first).unwrap());
         assert!(copies.remove(&second).unwrap());
         assert!(!copies.remove(&second).unwrap());
         assert_eq!(copies.list().len(), 1);
     }
 
-    /// Only a state document is read; a sealed state opens with its passphrase only, and
-    /// never as the configuration of the repositories.
     #[test]
     fn a_name_taken_is_never_reused() {
         let dir = tempfile::tempdir().unwrap();
@@ -368,7 +399,7 @@ mod tests {
             let stamp = (chrono::Utc::now() + chrono::Duration::seconds(second)).format("state-%Y%m%dT%H%M%SZ");
             fs::write(copies.dir().join(format!("{stamp}.lock")), "").unwrap();
         }
-        let name = copies.make(&json!({}), &history).unwrap();
+        let name = copies.make(&json!({}), Some(&history)).unwrap();
         assert!(name.ends_with("-1"), "{name}");
         assert!(!copies.dir().join(format!("{name}.lock")).exists());
         assert!(copies.history_path(&name).is_some());
@@ -394,6 +425,8 @@ mod tests {
         );
     }
 
+    /// Only a state document is read; a sealed state opens with its passphrase only, and
+    /// never as the configuration of the repositories.
     #[test]
     fn documents_and_their_seal() {
         assert_eq!(read_document(&json!({"format": "x"})).unwrap_err(), "state_invalid");
