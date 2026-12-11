@@ -98,6 +98,11 @@ function waitForUpdate(from) {
       text.textContent = t("update.failed", { error: run.error || "" });
       return;
     }
+    // apt ended well and this is still the same version: the repository had nothing newer yet.
+    if (run && run.ok === true) {
+      text.textContent = t("update.nothing_installed");
+      return;
+    }
     if (Date.now() - started > UPDATE_WAIT_MS) {
       text.textContent = t("update.too_long");
       return;

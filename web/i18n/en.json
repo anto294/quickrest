@@ -978,6 +978,7 @@
   "update.how_tarball": "Installed with install.sh: get.sh downloads the latest release, checks it and updates.",
   "update.how_title": "How to update",
   "update.not_checked": "Not checked yet.",
+  "update.nothing_installed": "The update ran, but the APT repository had no newer version yet: try again in a few minutes.",
   "update.out": "QuickRest {version} is out (this is {current}).",
   "update.running": "Installing the new release. The page reloads by itself when it is in; you may need to log in again.",
   "update.running_title": "Updating",
