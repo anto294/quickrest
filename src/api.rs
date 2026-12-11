@@ -420,6 +420,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "protect": parts.protect,
         "recovery_kit": recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host),
         "log_seq": parts.logs.last_seq(),
+        "zone": cron::zone(),
     }))
     .into_response()
 }
@@ -2437,6 +2438,7 @@ pub mod tests {
         let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
         assert_eq!(status["plans"][0]["last"]["status"], SUCCESS);
         assert_eq!(status["checks"][0]["code"], "x");
+        assert!(status["zone"]["offset"].is_string());
         let (_, _, metrics) = call(socket, "GET", "/metrics", &[], "").await;
         let metrics = String::from_utf8(metrics).unwrap();
         assert!(

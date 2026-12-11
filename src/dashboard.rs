@@ -89,6 +89,16 @@ pub fn summary(
             .map(|plan| {
                 let (ended, good) = last.get(&plan.id).cloned().unwrap_or_default();
                 let mine: Vec<&Record> = backups.iter().filter(|b| b.row.plan.as_deref() == Some(plan.id.as_str())).collect();
+                // The worst outcome of each day, for the plan's row of squares.
+                let mut worst: BTreeMap<String, &str> = BTreeMap::new();
+                for backup in &mine {
+                    let key = status_key(&backup.row.status);
+                    let slot = worst.entry(day_of(backup.row.queued)).or_insert(key);
+                    if rank(key) > rank(slot) {
+                        *slot = key;
+                    }
+                }
+                let plan_days: Vec<Value> = per_day.keys().map(|day| worst.get(day).map_or(Value::Null, |k| json!(k))).collect();
                 let recent: Vec<Value> = mine[mine.len().saturating_sub(RECENT)..]
                     .iter()
                     .map(|b| json!({"id": b.id, "status": b.row.status, "at": b.row.queued}))
@@ -97,6 +107,7 @@ pub fn summary(
                     "id": plan.id,
                     "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now),
                     "recent": recent,
+                    "days": plan_days,
                 })
             })
             .collect::<Vec<_>>(),
@@ -113,6 +124,19 @@ fn status_key(status: &str) -> &'static str {
         WARNING => "warning",
         FAILED => "failed",
         _ => "cancelled",
+    }
+}
+
+// ---------------------------
+//   rank
+// ---------------------------
+/// How bad a counted status is: a day shows the worst of its backups.
+fn rank(key: &str) -> u8 {
+    match key {
+        "failed" => 3,
+        "warning" => 2,
+        "success" => 1,
+        _ => 0,
     }
 }
 
@@ -315,6 +339,10 @@ mod tests {
         assert_eq!(found["plans"][0]["recent"].as_array().unwrap().len(), 4);
         assert_eq!(found["plans"][0]["recent"][3]["status"], CANCELLED);
         assert_eq!(found["plans"][1]["state"], "never");
+        // A day shows the worst of its backups; one with none is null.
+        assert_eq!(found["plans"][0]["days"], json!(["success", "failed", "success"]));
+        assert_eq!(found["plans"][1]["days"], json!([null, "warning", null]));
+        assert!(rank("failed") > rank("warning") && rank("warning") > rank("success") && rank("success") > rank("cancelled"));
         assert_eq!(summary(&config, &[], &BTreeMap::new(), now, 1)["success_rate"], Value::Null);
         // The calendar: the daily backup, and each plan's weekly restore test.
         #[allow(clippy::cast_possible_truncation)]

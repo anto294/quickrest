@@ -357,6 +357,32 @@ fn parse_uncached(expression: &str) -> Result<Cron, CronError> {
     Ok(cron)
 }
 
+// ---------------------------
+//   zone
+// ---------------------------
+/// The time zone the schedules run in, for the page to say so next to each time: its name
+/// (TZ, else the zone /etc/localtime points to, else /etc/timezone; null if none is known)
+/// and its offset from UTC now ("+01:00").
+pub fn zone() -> Value {
+    let name = std::env::var("TZ")
+        .ok()
+        .map(|tz| tz.trim_start_matches(':').to_string())
+        .filter(|tz| !tz.is_empty() && !tz.starts_with('/'))
+        .or_else(|| {
+            std::fs::read_link("/etc/localtime").ok().and_then(|target| {
+                let text = target.to_string_lossy().into_owned();
+                text.split_once("zoneinfo/").map(|(_, zone)| zone.to_string())
+            })
+        })
+        .or_else(|| {
+            std::fs::read_to_string("/etc/timezone")
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|zone| !zone.is_empty())
+        });
+    json!({"name": name, "offset": Local::now().format("%:z").to_string()})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -434,6 +460,14 @@ mod tests {
         assert_eq!(parse("0 0 * * mon#").unwrap_err().code, "cron_value");
         assert_eq!(parse("0 0 * * x#1").unwrap_err().code, "cron_value");
         assert_eq!(parse("0 0 * L *").unwrap_err().code, "cron_value");
+    }
+
+    #[test]
+    fn the_zone() {
+        let zone = zone();
+        let offset = zone["offset"].as_str().unwrap();
+        assert!(offset.len() == 6 && (offset.starts_with('+') || offset.starts_with('-')));
+        assert!(zone["name"].is_null() || zone["name"].is_string());
     }
 
     #[test]
