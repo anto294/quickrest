@@ -288,6 +288,20 @@ struct OpState {
 //   OpState impl
 // ---------------------------
 impl OpState {
+    /// Add a line to the log, the oldest dropped past OP_LOG_LINES. For a console command
+    /// the lines dropped are counted in its summary ("log_dropped"), so the page knows
+    /// where each line kept stands in the whole output.
+    fn push_log(&mut self, text: &str, count: bool) {
+        if self.log.len() >= OP_LOG_LINES {
+            self.log.pop_front();
+            if count {
+                let dropped = self.summary.get("log_dropped").and_then(Value::as_u64).unwrap_or(0);
+                self.summary.insert("log_dropped".into(), json!(dropped + 1));
+            }
+        }
+        self.log.push_back(text.to_string());
+    }
+
     /// The row, with the summary.
     fn full_row(&self) -> OpRow {
         let mut row = self.row.clone();
@@ -751,13 +765,7 @@ impl Engine {
 
     /// Add a line to an operation's log, and to the log buffer with its ID.
     fn log(&self, op: &Operation, text: &str, source: &str) {
-        {
-            let mut state = lock(&op.state);
-            if state.log.len() >= OP_LOG_LINES {
-                state.log.pop_front();
-            }
-            state.log.push_back(text.to_string());
-        }
+        lock(&op.state).push_log(text, op.kind == COMMAND);
         self.logs.add(source, &format!("#{} {text}", op.id));
     }
 
@@ -1754,13 +1762,7 @@ impl Engine {
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
-        let mut on_text = |text: &str| {
-            let mut state = lock(&op.state);
-            if state.log.len() >= OP_LOG_LINES {
-                state.log.pop_front();
-            }
-            state.log.push_back(text.to_string());
-        };
+        let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
         let outcome = self
             .restic
             .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
@@ -2392,6 +2394,28 @@ mod tests {
         let op = engine.submit(kind, repo, plan, "manual", params).await.unwrap();
         op.finished().await;
         op
+    }
+
+    /// A console command's log keeps its last lines and counts those dropped; other
+    /// operations' logs only keep their last lines.
+    #[tokio::test]
+    async fn console_log_counts_what_it_drops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let op = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["version"]})).await;
+        let mut state = lock(&op.state).clone();
+        let before = state.log.len();
+        for n in 0..OP_LOG_LINES {
+            state.push_log(&n.to_string(), true);
+        }
+        assert_eq!(state.log.len(), OP_LOG_LINES);
+        assert_eq!(state.summary["log_dropped"], json!(before));
+        assert_eq!(state.log.front().map(String::as_str), Some("0"));
+        let mut other = lock(&op.state).clone();
+        for n in 0..OP_LOG_LINES {
+            other.push_log(&n.to_string(), false);
+        }
+        assert!(!other.summary.contains_key("log_dropped"));
     }
 
     /// A repository's snapshot list is kept until an operation that may change it ends;

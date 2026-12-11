@@ -82,8 +82,11 @@ function resticConsole(plan) {
     stop.hidden = !on;
     if (!on) input.focus();
   };
-  // Show the lines of the operation not shown yet; when it ended, how it ended.
-  let shown = 0;
+  // Show the lines of the operation not shown yet; when it ended, how it ended. The log
+  // keeps only its last lines, and the summary counts those dropped (log_dropped), so
+  // next is the place in the whole output of the next line to show: null until the
+  // command line is found (what restic wrote comes after it).
+  let next = null;
   const follow = async () => {
     const answer = await api("GET", `/api/v1/operations/${running}`);
     if (!answer.ok) {
@@ -92,11 +95,22 @@ function resticConsole(plan) {
       return;
     }
     const op = answer.data;
-    // What restic wrote: the lines after the command, already written.
     const log = op.log || [];
-    const lines = log.slice(log.findIndex((l) => l.startsWith("$ restic ")) + 1 || log.length);
-    for (const line of lines.slice(shown)) write(line);
-    shown = lines.length;
+    const dropped = (op.summary && op.summary.log_dropped) || 0;
+    if (next === null) {
+      const at = log.findIndex((l) => l.startsWith("$ restic "));
+      if (at >= 0) next = dropped + at + 1;
+      // The command line itself was dropped already: everything kept is output.
+      else if (dropped > 0) next = 0;
+    }
+    if (next !== null) {
+      if (next < dropped) {
+        write(t("console.skipped", { count: dropped - next }), "muted");
+        next = dropped;
+      }
+      for (const line of log.slice(next - dropped)) write(line);
+      next = dropped + log.length;
+    }
     if (["success", "warning"].includes(op.status)) {
       finish();
     } else if (["failed", "cancelled", "interrupted"].includes(op.status)) {
@@ -154,7 +168,7 @@ function resticConsole(plan) {
       return;
     }
     running = answer.data.id;
-    shown = 0;
+    next = null;
     follow();
   };
   const start = async () => {

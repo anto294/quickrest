@@ -115,6 +115,7 @@
   "console.open_quote": "A quote is left open.",
   "console.repository": "Repository",
   "console.run": "Run",
+  "console.skipped": "… {count} earlier lines not kept: a command keeps the last 400 lines of its output. Narrow it (a path, --latest, --tag) to see all of it.",
   "console.title": "restic console · {name}",
   "console.welcome": "Type a restic command without the word restic, for example snapshots --latest 3, then Enter. The repository, its password and its options are given by QuickRest.",
   "console.writes": "This command changes the repository, and what forget and prune remove cannot be brought back. Enter the password to run it.",
