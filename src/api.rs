@@ -49,7 +49,7 @@ use crate::store::{Store, StoreError};
 
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:/api/key(?:/reveal)?|/api/repos/[a-z0-9]{8}/key)$").expect("valid"));
+    LazyLock::new(|| Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key)$").expect("valid"));
 /// The ID of a repository, remote or plan in a path.
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expect("valid"));
 /// The same audit line again within this long is counted instead of logged again.
@@ -292,32 +292,32 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
     };
     let router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/status", get(get_status))
-        .route("/api/config", get(get_config))
-        .route("/api/settings", put(put_settings))
-        .route("/api/storages", post(save_new_storage))
-        .route("/api/storages/{storage}", put(save_storage).delete(delete_storage))
-        .route("/api/storages/{storage}/test", post(test_storage))
-        .route("/api/repos/{repo}/test", post(test_repo))
-        .route("/api/repos/{repo}/{op}", post(repo_operation))
-        .route("/api/repos/{repo}/snapshots", get(get_snapshots))
-        .route("/api/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
-        .route("/api/repos/{repo}/ls", get(get_ls))
-        .route("/api/repos/{repo}/download", get(get_download))
-        .route("/api/repos/{repo}/restore", post(post_restore))
-        .route("/api/repos/{repo}/key", post(post_repo_key))
-        .route("/api/plans", post(save_new_plan))
-        .route("/api/plans/{plan}", put(save_plan).delete(delete_plan))
-        .route("/api/plans/{plan}/{op}", post(plan_operation))
-        .route("/api/operations", get(get_operations))
-        .route("/api/operations/{op}", get(get_operation))
-        .route("/api/operations/{op}/cancel", post(cancel_operation))
-        .route("/api/logs", get(get_logs))
-        .route("/api/notify/test", post(post_notify_test))
-        .route("/api/cron", get(get_cron))
-        .route("/api/browse", get(get_browse))
-        .route("/api/key", post(post_key))
-        .route("/api/key/reveal", post(post_key_reveal))
+        .route("/api/v1/status", get(get_status))
+        .route("/api/v1/config", get(get_config))
+        .route("/api/v1/settings", put(put_settings))
+        .route("/api/v1/storages", post(save_new_storage))
+        .route("/api/v1/storages/{storage}", put(save_storage).delete(delete_storage))
+        .route("/api/v1/storages/{storage}/test", post(test_storage))
+        .route("/api/v1/repos/{repo}/test", post(test_repo))
+        .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
+        .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
+        .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
+        .route("/api/v1/repos/{repo}/ls", get(get_ls))
+        .route("/api/v1/repos/{repo}/download", get(get_download))
+        .route("/api/v1/repos/{repo}/restore", post(post_restore))
+        .route("/api/v1/repos/{repo}/key", post(post_repo_key))
+        .route("/api/v1/plans", post(save_new_plan))
+        .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
+        .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
+        .route("/api/v1/operations", get(get_operations))
+        .route("/api/v1/operations/{op}", get(get_operation))
+        .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
+        .route("/api/v1/logs", get(get_logs))
+        .route("/api/v1/notify/test", post(post_notify_test))
+        .route("/api/v1/cron", get(get_cron))
+        .route("/api/v1/browse", get(get_browse))
+        .route("/api/v1/key", post(post_key))
+        .route("/api/v1/key/reveal", post(post_key_reveal))
         .route("/metrics", get(get_metrics))
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -1598,24 +1598,24 @@ pub mod tests {
     async fn guards_the_socket() {
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path(), Some(vec![u32::MAX - 1]), false).await;
-        let (status, _, body) = call(&core.socket, "GET", "/api/status", &[], "").await;
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/status", &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("forbidden")));
         core.stop.cancel();
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path(), Some(vec![nix::unistd::getuid().as_raw()]), false).await;
         assert_eq!(call(&core.socket, "GET", "/healthz", &[], "").await.2, b"ok");
-        let (status, _, body) = call(&core.socket, "POST", "/api/key/reveal", &[], "{}").await;
+        let (status, _, body) = call(&core.socket, "POST", "/api/v1/key/reveal", &[], "{}").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
         let (status, _, body) = call(
             &core.socket,
             "POST",
-            "/api/key/reveal",
+            "/api/v1/key/reveal",
             &[(HEADER_REAUTH, "1"), (HEADER_USER, "ann\"x")],
             "{}",
         )
         .await;
         assert_eq!((status, parsed(&body)["key"].clone()), (200, json!("global-key-123")));
-        let (status, _, _) = call(&core.socket, "POST", "/api/key/reveal", &[(HEADER_REAUTH, "1")], "{").await;
+        let (status, _, _) = call(&core.socket, "POST", "/api/v1/key/reveal", &[(HEADER_REAUTH, "1")], "{").await;
         assert_eq!(status, 400);
         let audit: Vec<String> = core
             .parts
@@ -1629,7 +1629,7 @@ pub mod tests {
         assert!(audit.iter().any(|l| l == "Encryption key shown (global)"));
         assert_eq!(call(&core.socket, "GET", "/nothing", &[], "").await.0, 404);
         let big = "x".repeat(MAX_BODY + 1);
-        assert_eq!(call(&core.socket, "PUT", "/api/settings", &[], &big).await.0, 413);
+        assert_eq!(call(&core.socket, "PUT", "/api/v1/settings", &[], &big).await.0, 413);
         core.stop.cancel();
     }
 
@@ -1654,26 +1654,26 @@ pub mod tests {
         let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
         // A storage whose folder is missing fails its test; once made, it passes.
         let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
-        let (status, _, body) = call(socket, "POST", "/api/storages", &[], &document).await;
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
         assert_eq!(status, 201);
         let body = parsed(&body);
         assert_eq!(body["tested"]["code"], "storage_missing");
         let storage = body["storage"]["id"].as_str().unwrap().to_string();
         std::fs::create_dir_all(&location).unwrap();
-        let (status, _, body) = call(socket, "PUT", &format!("/api/storages/{storage}"), &[], &document).await;
+        let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{storage}"), &[], &document).await;
         assert_eq!((status, parsed(&body)["tested"]["state"].clone()), (200, json!("ok")));
         assert_eq!(
             parsed(
-                &call(socket, "POST", &format!("/api/storages/{storage}/test"), &[], "")
+                &call(socket, "POST", &format!("/api/v1/storages/{storage}/test"), &[], "")
                     .await
                     .2
             )["state"],
             "ok"
         );
-        assert_eq!(call(socket, "PUT", "/api/storages/BAD", &[], "{}").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/storages", &[], "[1]").await.0, 400);
-        assert_eq!(call(socket, "POST", "/api/storages/zzzz9999/test", &[], "").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/test", &[], "").await.0, 404);
+        assert_eq!(call(socket, "PUT", "/api/v1/storages/BAD", &[], "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/storages", &[], "[1]").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/v1/storages/zzzz9999/test", &[], "").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/test", &[], "").await.0, 404);
         // A plan: its repository is made when it is saved; then it runs now.
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
@@ -1681,7 +1681,7 @@ pub mod tests {
         let (status, _, body) = call(
             socket,
             "POST",
-            "/api/plans",
+            "/api/v1/plans",
             &[],
             &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data], "schedule": "0 3 * * *"}).to_string(),
         )
@@ -1692,39 +1692,41 @@ pub mod tests {
         assert_eq!(body["tested"][&plan]["state"], "ok", "{body}");
         let id = plan.clone();
         assert_eq!(
-            parsed(&call(socket, "POST", &format!("/api/repos/{id}/test"), &[], "").await.2)["state"],
+            parsed(&call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await.2)["state"],
             "ok"
         );
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/storages/{storage}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+                .await
+                .0,
             409
         );
-        let (status, _, body) = call(socket, "POST", &format!("/api/plans/{plan}/run"), &[], "").await;
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
         assert_eq!(status, 202);
         let op = parsed(&body)["id"].as_i64().unwrap();
         idle(&core).await;
-        let (_, _, body) = call(socket, "GET", &format!("/api/operations/{op}"), &[], "").await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await;
         assert_eq!(parsed(&body)["status"], SUCCESS);
         assert_eq!(
-            parsed(&call(socket, "GET", "/api/operations?limit=5", &[], "").await.2)
+            parsed(&call(socket, "GET", "/api/v1/operations?limit=5", &[], "").await.2)
                 .as_array()
                 .unwrap()
                 .len(),
             1
         );
-        assert_eq!(call(socket, "GET", "/api/operations?before=x", &[], "").await.0, 400);
-        assert_eq!(call(socket, "GET", "/api/operations/x", &[], "").await.0, 400);
-        assert_eq!(call(socket, "GET", "/api/operations/999", &[], "").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/operations/999/cancel", &[], "").await.0, 404);
+        assert_eq!(call(socket, "GET", "/api/v1/operations?before=x", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/operations/x", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/operations/999", &[], "").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/operations/999/cancel", &[], "").await.0, 404);
         assert_eq!(
-            call(socket, "POST", &format!("/api/plans/{plan}/other"), &[], "").await.0,
+            call(socket, "POST", &format!("/api/v1/plans/{plan}/other"), &[], "").await.0,
             404
         );
         assert_eq!(
             call(
                 socket,
                 "PUT",
-                &format!("/api/plans/{plan}"),
+                &format!("/api/v1/plans/{plan}"),
                 &[],
                 &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data]}).to_string()
             )
@@ -1733,7 +1735,7 @@ pub mod tests {
             200
         );
         // Status and metrics.
-        let status = parsed(&call(socket, "GET", "/api/status", &[], "").await.2);
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
         assert_eq!(status["plans"][0]["last"]["status"], SUCCESS);
         assert_eq!(status["checks"][0]["code"], "x");
         let (_, _, metrics) = call(socket, "GET", "/metrics", &[], "").await;
@@ -1744,14 +1746,14 @@ pub mod tests {
         );
         assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
         // Snapshots, listing, download, restore.
-        let (_, _, body) = call(socket, "GET", &format!("/api/repos/{id}/snapshots"), &[], "").await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
         let snapshots = parsed(&body);
         assert_eq!(snapshots[0]["plan"], plan);
         let snapshot = snapshots[0]["id"].as_str().unwrap().to_string();
         let (status, _, body) = call(
             socket,
             "GET",
-            &format!("/api/repos/{id}/ls?snapshot={snapshot}&path={data}"),
+            &format!("/api/v1/repos/{id}/ls?snapshot={snapshot}&path={data}"),
             &[],
             "",
         )
@@ -1759,7 +1761,7 @@ pub mod tests {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert_eq!(parsed(&body)["entries"][0]["name"], "f.txt");
         assert_eq!(
-            call(socket, "GET", &format!("/api/repos/{id}/ls?snapshot=-x"), &[], "")
+            call(socket, "GET", &format!("/api/v1/repos/{id}/ls?snapshot=-x"), &[], "")
                 .await
                 .0,
             400
@@ -1768,7 +1770,7 @@ pub mod tests {
             call(
                 socket,
                 "GET",
-                &format!("/api/repos/{id}/ls?snapshot=latest&path=a/../b"),
+                &format!("/api/v1/repos/{id}/ls?snapshot=latest&path=a/../b"),
                 &[],
                 ""
             )
@@ -1780,7 +1782,7 @@ pub mod tests {
         let (status, headers, body) = call(
             socket,
             "GET",
-            &format!("/api/repos/{id}/download?snapshot={snapshot}&path={file}"),
+            &format!("/api/v1/repos/{id}/download?snapshot={snapshot}&path={file}"),
             &[],
             "",
         )
@@ -1796,7 +1798,7 @@ pub mod tests {
             call(
                 socket,
                 "GET",
-                &format!("/api/repos/{id}/download?snapshot=latest&archive=rar"),
+                &format!("/api/v1/repos/{id}/download?snapshot=latest&archive=rar"),
                 &[],
                 ""
             )
@@ -1807,7 +1809,7 @@ pub mod tests {
         let (status, _, _) = call(
             socket,
             "GET",
-            &format!("/api/repos/{id}/download?snapshot=latest&path=/missing"),
+            &format!("/api/v1/repos/{id}/download?snapshot=latest&path=/missing"),
             &[],
             "",
         )
@@ -1820,7 +1822,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!([file]), &root)
             )
@@ -1833,7 +1835,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!([]), &root)
             )
@@ -1845,7 +1847,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!(["a/../b"]), &root)
             )
@@ -1857,7 +1859,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!(["/"]), "/etc")
             )
@@ -1866,14 +1868,16 @@ pub mod tests {
             400
         );
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/restore"), &[], "[]").await.0,
+            call(socket, "POST", &format!("/api/v1/repos/{id}/restore"), &[], "[]")
+                .await
+                .0,
             400
         );
         assert_eq!(
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 "{\"snapshot\": \"-\"}"
             )
@@ -1885,7 +1889,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &json!({"snapshot": "latest", "paths": ["/"]}).to_string()
             )
@@ -1893,35 +1897,41 @@ pub mod tests {
             .0,
             400
         );
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/restore", &[], "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/restore", &[], "{}").await.0, 404);
         // Repository operations and a duplicate.
-        assert_eq!(call(socket, "POST", &format!("/api/repos/{id}/stats"), &[], "").await.0, 202);
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/repos/{id}/stats"), &[], "").await.0,
+            202
+        );
         idle(&core).await;
         let lock = core.parts.engine.repo_lock(&id);
         let held = lock.write_owned().await;
-        assert_eq!(call(socket, "POST", &format!("/api/repos/{id}/prune"), &[], "").await.0, 202);
-        let (status, _, body) = call(socket, "POST", &format!("/api/repos/{id}/prune"), &[], "").await;
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await.0,
+            202
+        );
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("already_queued")));
         let running = parsed(&body)["operation"]["id"].as_i64().unwrap();
         assert_eq!(
-            call(socket, "POST", &format!("/api/operations/{running}/cancel"), &[], "")
+            call(socket, "POST", &format!("/api/v1/operations/{running}/cancel"), &[], "")
                 .await
                 .0,
             200
         );
         drop(held);
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/nothing"), &[], "").await.0,
+            call(socket, "POST", &format!("/api/v1/repos/{id}/nothing"), &[], "").await.0,
             404
         );
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/check", &[], "").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/check", &[], "").await.0, 404);
         // Forget chosen snapshots.
         let forget = |ids: Value| json!({"snapshots": ids}).to_string();
         assert_eq!(
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/snapshots/forget"),
+                &format!("/api/v1/repos/{id}/snapshots/forget"),
                 &[],
                 &forget(json!(["latest"]))
             )
@@ -1933,7 +1943,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/snapshots/forget"),
+                &format!("/api/v1/repos/{id}/snapshots/forget"),
                 &[],
                 &forget(json!([]))
             )
@@ -1945,7 +1955,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/snapshots/forget"),
+                &format!("/api/v1/repos/{id}/snapshots/forget"),
                 &[],
                 &forget(json!([snapshot]))
             )
@@ -1955,20 +1965,24 @@ pub mod tests {
         );
         idle(&core).await;
         assert_eq!(
-            call(socket, "POST", "/api/repos/zzzz9999/snapshots/forget", &[], "{}")
+            call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/forget", &[], "{}")
                 .await
                 .0,
             404
         );
         // Delete: plan first (a storage in use cannot go).
-        assert_eq!(call(socket, "DELETE", &format!("/api/plans/{plan}"), &[], "").await.0, 200);
-        assert_eq!(call(socket, "DELETE", &format!("/api/plans/{plan}"), &[], "").await.0, 404);
+        assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
+        assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/storages/{storage}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+                .await
+                .0,
             200
         );
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/storages/{storage}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+                .await
+                .0,
             404
         );
         core.stop.cancel();
@@ -1985,20 +1999,27 @@ pub mod tests {
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         let data = dir.path().join("data").to_string_lossy().into_owned();
         let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
-        let (_, _, body) = call(socket, "POST", "/api/storages", &[], &document).await;
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
         let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
         let document = json!({"name": "K", "storage": storage, "path": "k", "paths": [data]}).to_string();
-        let (status, _, body) = call(socket, "POST", "/api/plans", &[], &document).await;
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
         assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
         let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
         // A generated repository key is shown once.
-        let (status, _, body) = call(socket, "POST", &format!("/api/repos/{id}/key"), &reauth, "{}").await;
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/key"), &reauth, "{}").await;
         assert_eq!(status, 200);
         let key = parsed(&body)["key"].as_str().unwrap().to_string();
-        let (_, _, body) = call(socket, "POST", "/api/key/reveal", &reauth, &json!({"repo": id}).to_string()).await;
+        let (_, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/key/reveal",
+            &reauth,
+            &json!({"repo": id}).to_string(),
+        )
+        .await;
         assert_eq!(parsed(&body)["key"], key);
         assert_eq!(
-            call(socket, "POST", "/api/key/reveal", &reauth, "{\"repo\": \"zzzz9999\"}")
+            call(socket, "POST", "/api/v1/key/reveal", &reauth, "{\"repo\": \"zzzz9999\"}")
                 .await
                 .0,
             404
@@ -2007,7 +2028,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/key"),
+                &format!("/api/v1/repos/{id}/key"),
                 &reauth,
                 "{\"use_global\": 1}"
             )
@@ -2016,17 +2037,17 @@ pub mod tests {
             400
         );
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/key"), &reauth, "{\"new\": 1}")
+            call(socket, "POST", &format!("/api/v1/repos/{id}/key"), &reauth, "{\"new\": 1}")
                 .await
                 .0,
             400
         );
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/key", &reauth, "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/key", &reauth, "{}").await.0, 404);
         assert_eq!(
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/key"),
+                &format!("/api/v1/repos/{id}/key"),
                 &reauth,
                 "{\"new\": \"short\"}"
             )
@@ -2035,16 +2056,16 @@ pub mod tests {
             400
         );
         // The global key: the repository has its own, so none moves.
-        let (_, _, body) = call(socket, "POST", "/api/key", &reauth, "{}").await;
+        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{}").await;
         let body = parsed(&body);
         assert_eq!(body["repos"], json!([]));
         assert_eq!(body["key"].as_str().unwrap().len(), keys::GENERATED_LENGTH);
-        assert_eq!(call(socket, "POST", "/api/key", &reauth, "{\"new\": 5}").await.0, 400);
-        let (_, _, body) = call(socket, "POST", "/api/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
+        assert_eq!(call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": 5}").await.0, 400);
+        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
         assert!(parsed(&body).get("key").is_none());
         // Protected snapshots.
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/snapshots/forget"), &[], "{}")
+            call(socket, "POST", &format!("/api/v1/repos/{id}/snapshots/forget"), &[], "{}")
                 .await
                 .0,
             403
@@ -2052,56 +2073,74 @@ pub mod tests {
         // An rclone storage: tested through its remote, named by the storage id.
         let document =
             json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "example.com", "user": "u"}});
-        let (status, _, body) = call(socket, "POST", "/api/storages", &[], &document.to_string()).await;
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
         assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
         let body = parsed(&body);
         let remote = body["storage"]["id"].as_str().unwrap().to_string();
         assert_eq!(body["tested"]["state"], "ok", "{body}");
         assert_eq!(
-            parsed(&call(socket, "POST", &format!("/api/storages/{remote}/test"), &[], "").await.2)["state"],
+            parsed(
+                &call(socket, "POST", &format!("/api/v1/storages/{remote}/test"), &[], "")
+                    .await
+                    .2
+            )["state"],
             "ok"
         );
         let document = json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "bad.example.com", "user": "u"}});
-        let (_, _, body) = call(socket, "PUT", &format!("/api/storages/{remote}"), &[], &document.to_string()).await;
+        let (_, _, body) = call(
+            socket,
+            "PUT",
+            &format!("/api/v1/storages/{remote}"),
+            &[],
+            &document.to_string(),
+        )
+        .await;
         assert_eq!(parsed(&body)["tested"]["state"], "failed");
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/storages/{remote}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
             200
         );
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/storages/{remote}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
             404
         );
         // Settings, notifications, cron, browse, logs, config.
         assert_eq!(
-            call(socket, "PUT", "/api/settings", &[], "{\"max_concurrent\": 2}").await.0,
+            call(socket, "PUT", "/api/v1/settings", &[], "{\"max_concurrent\": 2}")
+                .await
+                .0,
             200
         );
         assert_eq!(
-            call(socket, "PUT", "/api/settings", &[], "{\"max_concurrent\": 0}").await.0,
+            call(socket, "PUT", "/api/v1/settings", &[], "{\"max_concurrent\": 0}")
+                .await
+                .0,
             400
         );
-        assert_eq!(call(socket, "PUT", "/api/settings", &[], "x").await.0, 400);
-        let (status, _, body) = call(socket, "POST", "/api/notify/test", &[], "").await;
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "x").await.0, 400);
+        let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("notify_unset")));
         assert_eq!(
-            parsed(&call(socket, "GET", "/api/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
+            parsed(&call(socket, "GET", "/api/v1/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
                 .as_array()
                 .unwrap()
                 .len(),
             5
         );
-        assert_eq!(call(socket, "GET", "/api/cron?expr=x", &[], "").await.0, 400);
-        assert_eq!(call(socket, "GET", &format!("/api/browse?path={data}"), &[], "").await.0, 200);
-        assert_eq!(call(socket, "GET", "/api/browse?path=/etc", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/cron?expr=x", &[], "").await.0, 400);
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/browse?path={data}"), &[], "").await.0,
+            200
+        );
+        assert_eq!(call(socket, "GET", "/api/v1/browse?path=/etc", &[], "").await.0, 400);
         assert!(
-            !parsed(&call(socket, "GET", "/api/logs?since=0", &[], "").await.2)
+            !parsed(&call(socket, "GET", "/api/v1/logs?since=0", &[], "").await.2)
                 .as_array()
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(call(socket, "GET", "/api/logs?since=x", &[], "").await.0, 400);
-        let config = parsed(&call(socket, "GET", "/api/config", &[], "").await.2);
+        assert_eq!(call(socket, "GET", "/api/v1/logs?since=x", &[], "").await.0, 400);
+        let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
         assert_eq!(config["protect"], true);
         assert_eq!(config["host"], "testhost");
         assert!(config["roots"]["backup"].is_array());

@@ -84,7 +84,7 @@ async function api(method, path, body, headers = {}) {
   } catch {
     return { ok: false, status: 0, data: { error: "network", problems: [] } };
   }
-  if (response.status === 401 && !path.startsWith("/api/auth/")) {
+  if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
     location.href = "/login";
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
@@ -200,13 +200,13 @@ function form(fields, onsubmit, submitLabel) {
 // ---------------------------
 
 async function loadConfig() {
-  const answer = await api("GET", "/api/config");
+  const answer = await api("GET", "/api/v1/config");
   if (answer.ok) STATE.config = answer.data;
   return answer.ok;
 }
 
 async function loadStatus() {
-  const answer = await api("GET", "/api/status");
+  const answer = await api("GET", "/api/v1/status");
   if (!answer.ok) return;
   STATE.status = answer.data;
   document.getElementById("version").textContent = `quickrest ${answer.data.version}`;
@@ -265,7 +265,7 @@ function renderOverview(view) {
         el("td", {}, info.last ? statusBadge(info.last.status) : "—", " ", info.last ? when(info.last.ended) : ""),
         el("td", { text: info.last_good ? when(info.last_good.ended) : "—" }),
         el("td", { text: plan.enabled ? when(info.next) : t("plan.disabled") }),
-        el("td", {}, button(t("action.run_now"), () => submit("POST", `/api/plans/${plan.id}/run`), "secondary", "backup")),
+        el("td", {}, button(t("action.run_now"), () => submit("POST", `/api/v1/plans/${plan.id}/run`), "secondary", "backup")),
       ),
     );
   }
@@ -285,7 +285,7 @@ function operationLine(op) {
   if (progress.retry_at) line.append(" · ", t("overview.retry_at", { time: when(progress.retry_at) }));
   if (progress.current) line.append(el("div", { class: "muted small", text: progress.current }));
   line.append(button(t("action.cancel"), async () => {
-    const answer = await api("POST", `/api/operations/${op.id}/cancel`);
+    const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
     if (!answer.ok) toast(errorText(answer.data), "error");
     await loadStatus();
     render();
@@ -310,10 +310,10 @@ function renderPlans(view) {
       el("td", { text: plan.enabled ? plan.schedule || t("plan.manual") : t("plan.disabled") }),
       el("td", { class: "small", text: plan.paths.join(", ") }),
       el("td", {},
-        button(t("action.run_now"), () => submit("POST", `/api/plans/${plan.id}/run`), "secondary"),
-        button(t("action.forget"), () => submit("POST", `/api/plans/${plan.id}/forget`), "link"),
+        button(t("action.run_now"), () => submit("POST", `/api/v1/plans/${plan.id}/run`), "secondary"),
+        button(t("action.forget"), () => submit("POST", `/api/v1/plans/${plan.id}/forget`), "link"),
         button(t("action.edit"), () => editPlan(plan), "link"),
-        button(t("action.delete"), () => remove(`/api/plans/${plan.id}`, plan.name), "link danger"),
+        button(t("action.delete"), () => remove(`/api/v1/plans/${plan.id}`, plan.name), "link danger"),
       )));
   }
   card.append(el("div", { class: "table-scroll" }, table));
@@ -362,7 +362,7 @@ function editPlan(plan) {
       retention: { keep_last: v.keep_last, keep_hourly: v.keep_hourly, keep_daily: v.keep_daily, keep_weekly: v.keep_weekly, keep_monthly: v.keep_monthly, keep_yearly: v.keep_yearly, keep_within: v.keep_within },
     };
     if (v.healthcheck_url) body.healthcheck_url = v.healthcheck_url;
-    const answer = await api(plan ? "PUT" : "POST", plan ? `/api/plans/${plan.id}` : "/api/plans", body);
+    const answer = await api(plan ? "PUT" : "POST", plan ? `/api/v1/plans/${plan.id}` : "/api/v1/plans", body);
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
     await refresh();
@@ -382,7 +382,7 @@ function cronPreview(input) {
       out.textContent = t("plan.manual");
       return;
     }
-    const answer = await api("GET", `/api/cron?expr=${encodeURIComponent(input.value)}`);
+    const answer = await api("GET", `/api/v1/cron?expr=${encodeURIComponent(input.value)}`);
     out.textContent = answer.ok
       ? t("plan.next_runs", { runs: answer.data.runs.slice(0, 3).map(when).join(" · ") })
       : t(`error.${answer.data.error}`, answer.data.params || {});
@@ -417,15 +417,15 @@ function renderRepos(view) {
       el("td", { text: repo.own_key ? t("repo.own_key") : t("repo.global_key") }),
       el("td", {},
         button(t("action.test"), async () => {
-          const answer = await api("POST", `/api/repos/${repo.id}/test`);
+          const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
           if (!answer.ok) toast(errorText(answer.data), "error");
           await refresh();
         }, "secondary"),
         button(t("action.snapshots"), () => { STATE.snapshotsRepo = repo.id; switchTab("snapshots"); }, "link"),
-        ["stats", "check", "prune", "unlock"].map((op) => button(t(`action.${op}`), () => submit("POST", `/api/repos/${repo.id}/${op}`), "link")),
+        ["stats", "check", "prune", "unlock"].map((op) => button(t(`action.${op}`), () => submit("POST", `/api/v1/repos/${repo.id}/${op}`), "link")),
         button(t("action.key"), () => repoKeyDialog(repo), "link"),
         button(t("action.edit"), () => editRepo(repo), "link"),
-        button(t("action.delete"), () => remove(`/api/repos/${repo.id}`, repo.name), "link danger"),
+        button(t("action.delete"), () => remove(`/api/v1/repos/${repo.id}`, repo.name), "link danger"),
       )));
   }
   card.append(el("div", { class: "table-scroll" }, table));
@@ -482,7 +482,7 @@ function editRepo(repo) {
     const body = { name: v.name, url: v.url, compression: v.compression, prune_schedule: v.prune_schedule, check_schedule: v.check_schedule, check_subset: v.check_subset, limit_upload: v.limit_upload, limit_download: v.limit_download, own_key: repo ? repo.own_key : v.own_key, ...env.read() };
     if (!repo && v.own_key) body.password = v.password;
     if (!repo) body.init = v.init;
-    const answer = await api(repo ? "PUT" : "POST", repo ? `/api/repos/${repo.id}` : "/api/repos", body);
+    const answer = await api(repo ? "PUT" : "POST", repo ? `/api/v1/repos/${repo.id}` : "/api/v1/repos", body);
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
     const tested = answer.data.tested || {};
@@ -523,7 +523,7 @@ function repoKeyDialog(repo) {
   ], async (v) => {
     const body = { use_global: v.use_global };
     if (!v.use_global && v.new) body.new = v.new;
-    const answer = await api("POST", `/api/repos/${repo.id}/key`, body, reauthHeaders(v));
+    const answer = await api("POST", `/api/v1/repos/${repo.id}/key`, body, reauthHeaders(v));
     if (!answer.ok) return errorText(answer.data);
     const result = answer.data.repos[0];
     if (!result.ok) return t("key.repo_failed", { error: t(`error.${result.code}`) });
@@ -534,7 +534,7 @@ function repoKeyDialog(repo) {
   }, t("action.change_key"));
   const reveal = button(t("action.reveal_key"), async () => {
     const v = f.read();
-    const answer = await api("POST", "/api/key/reveal", { repo: repo.id }, reauthHeaders(v));
+    const answer = await api("POST", "/api/v1/key/reveal", { repo: repo.id }, reauthHeaders(v));
     if (!answer.ok) f.error.textContent = errorText(answer.data);
     else showKey(answer.data.key);
   }, "secondary");
@@ -557,12 +557,12 @@ function renderRemotes(view) {
       el("td", { text: remote.type }),
       el("td", {},
         button(t("action.test"), async () => {
-          const answer = await api("POST", `/api/remotes/${remote.id}/test`);
+          const answer = await api("POST", `/api/v1/remotes/${remote.id}/test`);
           if (!answer.ok) toast(errorText(answer.data), "error");
           await refresh();
         }, "secondary"),
         button(t("action.edit"), () => editRemote(remote), "link"),
-        button(t("action.delete"), () => remove(`/api/remotes/${remote.id}`, remote.name), "link danger"),
+        button(t("action.delete"), () => remove(`/api/v1/remotes/${remote.id}`, remote.name), "link danger"),
       )));
   }
   card.append(el("div", { class: "table-scroll" }, table));
@@ -591,7 +591,7 @@ function editRemote(remote) {
         if (v[`s_${secret}`]) doc.secrets[secret] = v[`s_${secret}`];
         else if (saved) doc.secrets[secret] = null;
       }
-      const answer = await api(remote ? "PUT" : "POST", remote ? `/api/remotes/${remote.id}` : "/api/remotes", doc);
+      const answer = await api(remote ? "PUT" : "POST", remote ? `/api/v1/remotes/${remote.id}` : "/api/v1/remotes", doc);
       if (!answer.ok) return errorText(answer.data);
       closeDialog();
       const tested = answer.data.tested || {};
@@ -623,7 +623,7 @@ async function renderSnapshots(view) {
   const body = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
   card.append(body);
   view.append(card);
-  const answer = await api("GET", `/api/repos/${STATE.snapshotsRepo}/snapshots`);
+  const answer = await api("GET", `/api/v1/repos/${STATE.snapshotsRepo}/snapshots`);
   clear(body);
   if (!answer.ok) {
     body.append(el("p", { class: "error", text: errorText(answer.data) }));
@@ -647,7 +647,7 @@ async function renderSnapshots(view) {
   if (answer.data.length && !(STATE.status && STATE.status.protect)) {
     body.append(el("div", { class: "actions" }, button(t("action.forget_chosen"), async () => {
       if (!chosen.size || !confirm(t("confirm.forget", { count: chosen.size }))) return;
-      await submit("POST", `/api/repos/${STATE.snapshotsRepo}/snapshots/forget`, { snapshots: [...chosen] });
+      await submit("POST", `/api/v1/repos/${STATE.snapshotsRepo}/snapshots/forget`, { snapshots: [...chosen] });
     }, "danger")));
   }
 }
@@ -655,7 +655,7 @@ async function renderSnapshots(view) {
 // One folder of a snapshot: open folders, download files or folders, restore what is chosen.
 async function browseSnapshot(snap, path) {
   const repo = STATE.snapshotsRepo;
-  const answer = await api("GET", `/api/repos/${repo}/ls?snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(path)}`);
+  const answer = await api("GET", `/api/v1/repos/${repo}/ls?snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(path)}`);
   if (!answer.ok) {
     toast(errorText(answer.data), "error");
     return;
@@ -669,7 +669,7 @@ async function browseSnapshot(snap, path) {
     const name = entry.type === "dir" ? button(`${entry.name}/`, () => browseSnapshot(snap, entry.path), "link") : entry.name;
     const link = (archive) => {
       const query = `snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(entry.path)}${archive ? `&archive=${archive}` : ""}`;
-      return el("a", { href: `/api/repos/${repo}/download?${query}`, download: "" }, archive || t("action.download"));
+      return el("a", { href: `/api/v1/repos/${repo}/download?${query}`, download: "" }, archive || t("action.download"));
     };
     table.append(el("tr", {}, el("td", {}, box), el("td", {}, name), el("td", { text: entry.type === "dir" ? "" : bytes(entry.size) }), el("td", { class: "small", text: entry.mtime ? new Date(entry.mtime).toLocaleString(I18N.locale) : "" }),
       el("td", {}, entry.type === "dir" ? [link("zip"), " ", link("tar")] : link(""))));
@@ -680,7 +680,7 @@ async function browseSnapshot(snap, path) {
     { name: "name", label: t("restore.name"), value: `restore-${snap.short_id}`, help: t("help.restore") },
   ], async (v) => {
     const paths = chosen.size ? [...chosen] : [path];
-    const result = await submit("POST", `/api/repos/${repo}/restore`, { snapshot: snap.id, paths, root: v.root, name: v.name });
+    const result = await submit("POST", `/api/v1/repos/${repo}/restore`, { snapshot: snap.id, paths, root: v.root, name: v.name });
     if (result.ok) closeDialog();
     return result.ok ? "" : errorText(result.data);
   }, t("action.restore"));
@@ -697,7 +697,7 @@ async function browseSnapshot(snap, path) {
 async function renderOperations(view) {
   const card = el("section", { class: "card" }, el("div", { class: "card-head" }, el("h2", { text: t("tab.operations") })));
   view.append(card);
-  const answer = await api("GET", "/api/operations?limit=200");
+  const answer = await api("GET", "/api/v1/operations?limit=200");
   if (!answer.ok) {
     card.append(el("p", { class: "error", text: errorText(answer.data) }));
     return;
@@ -717,7 +717,7 @@ async function renderOperations(view) {
 }
 
 async function showOperation(id) {
-  const answer = await api("GET", `/api/operations/${id}`);
+  const answer = await api("GET", `/api/v1/operations/${id}`);
   if (!answer.ok) {
     toast(errorText(answer.data), "error");
     return;
@@ -746,7 +746,7 @@ async function renderLogs(view) {
 }
 
 async function pollLogs() {
-  const answer = await api("GET", `/api/logs?since=${STATE.logSeq}`);
+  const answer = await api("GET", `/api/v1/logs?since=${STATE.logSeq}`);
   if (!answer.ok) return;
   for (const line of answer.data) {
     STATE.logs.push(`${new Date(line.time * 1000).toLocaleTimeString(I18N.locale)} [${line.source}] ${line.text}`);
@@ -777,14 +777,14 @@ function renderSettings(view) {
   ], async (v) => {
     const body = { max_concurrent: v.max_concurrent, notify_format: v.notify_format, notify_on: v.notify_on, notify_language: v.notify_language };
     if (v.notify_url) body.notify_url = v.notify_url;
-    const answer = await api("PUT", "/api/settings", body);
+    const answer = await api("PUT", "/api/v1/settings", body);
     if (!answer.ok) return errorText(answer.data);
     toast(t("message.saved"));
     await refresh();
     return "";
   });
   f.node.querySelector(".actions").append(button(t("action.notify_test"), async () => {
-    const answer = await api("POST", "/api/notify/test");
+    const answer = await api("POST", "/api/v1/notify/test");
     toast(answer.ok ? t("message.notify_sent") : errorText(answer.data), answer.ok ? "info" : "error");
   }, "secondary"));
   const roots = STATE.config.roots;
@@ -806,13 +806,13 @@ function renderSettings(view) {
 // ---------------------------
 
 async function renderSecurity(view) {
-  const auth = (await api("GET", "/api/auth")).data;
+  const auth = (await api("GET", "/api/v1/auth")).data;
   const global = form([
     { name: "new", type: "password", label: t("key.new_global"), help: t("help.key_new") },
     ...reauthFields(),
   ], async (v) => {
     const body = v.new ? { new: v.new } : {};
-    const answer = await api("POST", "/api/key", body, reauthHeaders(v));
+    const answer = await api("POST", "/api/v1/key", body, reauthHeaders(v));
     if (!answer.ok) return errorText(answer.data);
     const failed = answer.data.repos.filter((r) => !r.ok);
     if (failed.length) toast(t("key.some_kept", { names: failed.map((r) => repoName(r.repo)).join(", ") }), "warning");
@@ -821,7 +821,7 @@ async function renderSecurity(view) {
     return "";
   }, t("action.change_key"));
   global.node.querySelector(".actions").append(button(t("action.reveal_key"), async () => {
-    const answer = await api("POST", "/api/key/reveal", {}, reauthHeaders(global.read()));
+    const answer = await api("POST", "/api/v1/key/reveal", {}, reauthHeaders(global.read()));
     if (!answer.ok) global.error.textContent = errorText(answer.data);
     else showKey(answer.data.key);
   }, "secondary"));
@@ -833,7 +833,7 @@ async function renderSecurity(view) {
     { name: "password", type: "password", label: t("security.new_password") },
     { name: "current", type: "password", label: t("security.current_password") },
   ], async (v) => {
-    const answer = await api("PUT", "/api/auth", v);
+    const answer = await api("PUT", "/api/v1/auth", v);
     if (!answer.ok) return errorText(answer.data);
     toast(t("message.saved"));
     return "";
@@ -846,7 +846,7 @@ async function renderSecurity(view) {
     { name: "current", type: "password", label: t("security.current_password") },
     { name: "code", label: t("security.code") },
   ], async (v) => {
-    const answer = await api("POST", on ? "/api/auth/totp/confirm" : "/api/auth/totp/disable", v);
+    const answer = await api("POST", on ? "/api/v1/auth/totp/confirm" : "/api/v1/auth/totp/disable", v);
     if (!answer.ok) return errorText(answer.data);
     if (answer.data.recovery) openDialog(t("security.recovery"), el("div", {}, el("p", { class: "warning", text: t("security.recovery_help") }), el("pre", { class: "log", text: answer.data.recovery.join("\n") })));
     render();
@@ -856,7 +856,7 @@ async function renderSecurity(view) {
     totpCard.append(el("p", { class: "ok", text: t("security.totp_on") }), confirmForm(false).node);
   } else {
     totpCard.append(el("p", { class: "muted", text: t("security.totp_off") }), button(t("action.totp_begin"), async () => {
-      const answer = await api("POST", "/api/auth/totp", {});
+      const answer = await api("POST", "/api/v1/auth/totp", {});
       if (!answer.ok) {
         toast(errorText(answer.data), "error");
         return;
@@ -919,7 +919,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (TABS.includes(wanted)) STATE.tab = wanted;
   document.getElementById("dialog-close").addEventListener("click", closeDialog);
   document.getElementById("logout").addEventListener("click", async () => {
-    await api("POST", "/api/logout");
+    await api("POST", "/api/v1/logout");
     location.href = "/login";
   });
   buildTabs();

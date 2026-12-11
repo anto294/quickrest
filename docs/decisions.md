@@ -43,7 +43,7 @@ Translations exist but are set aside until the texts settle: every text change w
 A future dashboard will drive many quickrest nodes. To keep that possible without a rewrite:
 
 - **API first.** The page does nothing the JSON API does not offer; there is no state that lives only in the page.
-- **Stable, versioned API.** The API will move under a version prefix (`/api/v1/…`) before the first release, and changes inside a version will be additive only.
+- **Stable, versioned API.** The API is under a version prefix (`/api/v1/…`); from the first release on, changes inside a version will be additive only.
 - **Node identity.** Each installation will get a stable id and a name, reported by the status endpoint.
 - **Machine access.** A dashboard will not use browser sessions: it will get its own revocable tokens (or client certificates), still behind the network and host filters and still through the gateway, never to the core directly.
 

@@ -4,7 +4,7 @@
 // the code written in the log of the container, then a username and a password.
 async function setupNeeded() {
   try {
-    const response = await fetch("/api/auth", { headers: { "X-Requested-With": "fetch" } });
+    const response = await fetch("/api/v1/auth", { headers: { "X-Requested-With": "fetch" } });
     const data = await response.json();
     return data.enabled === false;
   } catch {
@@ -57,7 +57,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       ? { code: form.code.value, username: form.username.value, password: form.password.value }
       : { username: form.username.value, password: form.password.value, code: form.otp.value };
     try {
-      const response = await fetch(setup ? "/api/setup" : "/api/login", {
+      const response = await fetch(setup ? "/api/v1/setup" : "/api/v1/login", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },
         body: JSON.stringify(body),

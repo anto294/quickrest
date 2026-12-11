@@ -61,9 +61,9 @@ pub const AUTH_FAILURE_DELAY: Duration = Duration::from_secs(1);
 pub const PUBLIC_PATHS: &[&str] = &[
     "/healthz",
     "/login",
-    "/api/login",
-    "/api/setup",
-    "/api/auth",
+    "/api/v1/login",
+    "/api/v1/setup",
+    "/api/v1/auth",
     "/static/style.css",
     "/static/login.js",
     "/static/i18n.js",
@@ -132,13 +132,13 @@ pub const REFUSED_LOG_PERIOD: Duration = Duration::from_secs(3600);
 pub const REFUSED_LOG_MAX: usize = 20;
 /// The endpoints the gateway answers itself.
 pub const GATEWAY_API: &[&str] = &[
-    "/api/login",
-    "/api/logout",
-    "/api/setup",
-    "/api/auth",
-    "/api/auth/totp",
-    "/api/auth/totp/confirm",
-    "/api/auth/totp/disable",
+    "/api/v1/login",
+    "/api/v1/logout",
+    "/api/v1/setup",
+    "/api/v1/auth",
+    "/api/v1/auth/totp",
+    "/api/v1/auth/totp/confirm",
+    "/api/v1/auth/totp/disable",
 ];
 /// The core must start answering, and keep sending, within this.
 pub const CORE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -148,7 +148,7 @@ pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The key endpoints of the core: the request carries the password (and a code) in REAUTH_PASSWORD and REAUTH_CODE.
 static REAUTH_PATHS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:/api/key(?:/reveal)?|/api/repos/[a-z0-9]{8}/key)$").expect("valid"));
+    LazyLock::new(|| Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key)$").expect("valid"));
 /// The password of a key request.
 pub const REAUTH_PASSWORD: &str = "x-reauth-password";
 /// The one-time code of a key request.
@@ -1568,13 +1568,13 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route("/", get(index))
         .route("/login", get(login_page))
         .route("/healthz", get(healthz))
-        .route("/api/login", post(post_login))
-        .route("/api/logout", post(post_logout))
-        .route("/api/setup", post(post_setup))
-        .route("/api/auth", get(get_auth).put(put_auth))
-        .route("/api/auth/totp", post(post_totp))
-        .route("/api/auth/totp/confirm", post(post_totp_confirm))
-        .route("/api/auth/totp/disable", post(post_totp_disable))
+        .route("/api/v1/login", post(post_login))
+        .route("/api/v1/logout", post(post_logout))
+        .route("/api/v1/setup", post(post_setup))
+        .route("/api/v1/auth", get(get_auth).put(put_auth))
+        .route("/api/v1/auth/totp", post(post_totp))
+        .route("/api/v1/auth/totp/confirm", post(post_totp_confirm))
+        .route("/api/v1/auth/totp/disable", post(post_totp_disable))
         .route("/static/{*path}", get(static_file))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
@@ -1851,18 +1851,18 @@ mod tests {
         let code = gateway.setup.code().unwrap();
         assert!(lines.lock().unwrap().iter().any(|l| l.contains(&code)));
         // Before the setup: only the setup.
-        assert_eq!(send(&router, "GET", "/api/status", &[], "", LAN).await.0, 401);
+        assert_eq!(send(&router, "GET", "/api/v1/status", &[], "", LAN).await.0, 401);
         assert_eq!(send(&router, "GET", "/", &[], "", LAN).await.0, 302);
         assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.2, "ok");
         assert_eq!(
-            send(&router, "POST", "/api/setup", &[], "{}", LAN).await.0,
+            send(&router, "POST", "/api/v1/setup", &[], "{}", LAN).await.0,
             403,
             "no CSRF header"
         );
         let (status, _, _) = send(
             &router,
             "POST",
-            "/api/setup",
+            "/api/v1/setup",
             &[FETCH],
             &json!({"code": "1234", "username": "ann", "password": "a-long-password"}).to_string(),
             LAN,
@@ -1870,13 +1870,13 @@ mod tests {
         .await;
         assert_eq!(status, 401);
         assert_eq!(
-            send(&router, "POST", "/api/setup", &[FETCH], "{\"code\": 1}", LAN).await.0,
+            send(&router, "POST", "/api/v1/setup", &[FETCH], "{\"code\": 1}", LAN).await.0,
             400
         );
         let (status, headers, _) = send(
             &router,
             "POST",
-            "/api/setup",
+            "/api/v1/setup",
             &[FETCH],
             &json!({"code": code, "username": "ann", "password": "a-long-password"}).to_string(),
             LAN,
@@ -1884,10 +1884,11 @@ mod tests {
         .await;
         assert_eq!(status, 200);
         let session = session_of(&headers);
-        assert_eq!(send(&router, "POST", "/api/setup", &[FETCH], "{}", LAN).await.0, 409);
+        assert_eq!(send(&router, "POST", "/api/v1/setup", &[FETCH], "{}", LAN).await.0, 409);
         // A session reaches the core, with the user and client set by the gateway.
         let cookie = ("cookie", session.as_str());
-        let (status, headers, body) = send(&router, "GET", "/api/status", &[cookie, (HEADER_USER, "mallory")], "", LAN).await;
+        let (status, headers, body) =
+            send(&router, "GET", "/api/v1/status", &[cookie, (HEADER_USER, "mallory")], "", LAN).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(headers[header::CACHE_CONTROL], "no-store");
         assert_eq!(headers[header::SERVER], "quickrest");
@@ -1896,7 +1897,7 @@ mod tests {
             send(
                 &router,
                 "PUT",
-                "/api/settings",
+                "/api/v1/settings",
                 &[cookie, FETCH],
                 "{\"max_concurrent\": 2}",
                 LAN
@@ -1912,7 +1913,7 @@ mod tests {
         );
         // Login, logout, wrong passwords.
         let login = |password: &str| json!({"username": "ann", "password": password}).to_string();
-        let (status, headers, _) = send(&router, "POST", "/api/login", &[FETCH], &login("a-long-password"), LAN).await;
+        let (status, headers, _) = send(&router, "POST", "/api/v1/login", &[FETCH], &login("a-long-password"), LAN).await;
         assert_eq!(status, 200);
         assert!(
             headers[header::SET_COOKIE]
@@ -1921,15 +1922,15 @@ mod tests {
                 .contains("HttpOnly; SameSite=Strict")
         );
         assert_eq!(
-            send(&router, "POST", "/api/login", &[FETCH], &login("wrong"), LAN).await.0,
+            send(&router, "POST", "/api/v1/login", &[FETCH], &login("wrong"), LAN).await.0,
             401
         );
-        assert_eq!(send(&router, "POST", "/api/login", &[FETCH], "[]", LAN).await.0, 400);
-        assert_eq!(send(&router, "POST", "/api/login", &[FETCH], "{", LAN).await.0, 400);
-        let (_, auth_status, body) = send(&router, "GET", "/api/auth", &[], "", LAN).await;
+        assert_eq!(send(&router, "POST", "/api/v1/login", &[FETCH], "[]", LAN).await.0, 400);
+        assert_eq!(send(&router, "POST", "/api/v1/login", &[FETCH], "{", LAN).await.0, 400);
+        let (_, auth_status, body) = send(&router, "GET", "/api/v1/auth", &[], "", LAN).await;
         assert!(auth_status.contains_key(header::CONTENT_SECURITY_POLICY));
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["username"], "");
-        let (_, _, body) = send(&router, "GET", "/api/auth", &[cookie], "", LAN).await;
+        let (_, _, body) = send(&router, "GET", "/api/v1/auth", &[cookie], "", LAN).await;
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["username"], "ann");
         // Basic credentials, for scripts.
         let basic = format!(
@@ -1937,27 +1938,29 @@ mod tests {
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "ann:a-long-password")
         );
         assert_eq!(
-            send(&router, "GET", "/api/status", &[("authorization", &basic)], "", LAN)
+            send(&router, "GET", "/api/v1/status", &[("authorization", &basic)], "", LAN)
                 .await
                 .0,
             200
         );
         assert_eq!(
-            send(&router, "GET", "/api/status", &[("authorization", "Basic eDp5")], "", LAN)
+            send(&router, "GET", "/api/v1/status", &[("authorization", "Basic eDp5")], "", LAN)
                 .await
                 .0,
             401
         );
         // Key endpoints need the password again.
         assert_eq!(
-            send(&router, "POST", "/api/key/reveal", &[cookie, FETCH], "{}", LAN).await.0,
+            send(&router, "POST", "/api/v1/key/reveal", &[cookie, FETCH], "{}", LAN)
+                .await
+                .0,
             403
         );
         assert_eq!(
             send(
                 &router,
                 "POST",
-                "/api/key/reveal",
+                "/api/v1/key/reveal",
                 &[cookie, FETCH, (REAUTH_PASSWORD, "nope")],
                 "{}",
                 LAN
@@ -1969,7 +1972,7 @@ mod tests {
         let (status, _, body) = send(
             &router,
             "POST",
-            "/api/key/reveal",
+            "/api/v1/key/reveal",
             &[cookie, FETCH, (REAUTH_PASSWORD, "a-long-password")],
             "{}",
             LAN,
@@ -1980,12 +1983,12 @@ mod tests {
             (200, json!("global-key-123"))
         );
         // CSRF.
-        assert_eq!(send(&router, "PUT", "/api/settings", &[cookie], "{}", LAN).await.0, 403);
+        assert_eq!(send(&router, "PUT", "/api/v1/settings", &[cookie], "{}", LAN).await.0, 403);
         assert_eq!(
             send(
                 &router,
                 "PUT",
-                "/api/settings",
+                "/api/v1/settings",
                 &[cookie, FETCH, ("origin", "http://evil.com")],
                 "{}",
                 LAN
@@ -1998,7 +2001,7 @@ mod tests {
             send(
                 &router,
                 "PUT",
-                "/api/settings",
+                "/api/v1/settings",
                 &[cookie, FETCH, ("origin", "http://nas.local")],
                 "{}",
                 LAN
@@ -2011,7 +2014,7 @@ mod tests {
             send(
                 &router,
                 "GET",
-                "/api/status",
+                "/api/v1/status",
                 &[cookie, ("sec-fetch-site", "cross-site")],
                 "",
                 LAN
@@ -2024,7 +2027,10 @@ mod tests {
         assert_eq!(send(&router, "GET", "/static/i18n/../x.js", &[], "", LAN).await.0, 404);
         assert_eq!(send(&router, "GET", "/static/i18n/%2e%2e/x.js", &[], "", LAN).await.0, 404);
         assert_eq!(send(&router, "GET", "/other", &[cookie], "", LAN).await.0, 404);
-        assert_eq!(send(&router, "DELETE", "/api/login", &[cookie, FETCH], "", LAN).await.0, 405);
+        assert_eq!(
+            send(&router, "DELETE", "/api/v1/login", &[cookie, FETCH], "", LAN).await.0,
+            405
+        );
         let (status, headers, _) = send(&router, "GET", "/static/i18n/en.json", &[], "", LAN).await;
         assert_eq!(status, 200);
         let tag = headers[header::ETAG].to_str().unwrap().to_string();
@@ -2056,15 +2062,18 @@ mod tests {
         );
         // Change the credentials: every session ends, the caller gets a new one.
         let change = json!({"username": "bob", "password": "another-password", "current": "wrong"}).to_string();
-        assert_eq!(send(&router, "PUT", "/api/auth", &[cookie, FETCH], &change, LAN).await.0, 400);
+        assert_eq!(
+            send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await.0,
+            400
+        );
         let change = json!({"username": "bob", "password": "another-password", "current": "a-long-password"}).to_string();
-        let (status, headers, _) = send(&router, "PUT", "/api/auth", &[cookie, FETCH], &change, LAN).await;
+        let (status, headers, _) = send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await;
         assert_eq!(status, 200);
-        assert_eq!(send(&router, "GET", "/api/status", &[cookie], "", LAN).await.0, 401);
+        assert_eq!(send(&router, "GET", "/api/v1/status", &[cookie], "", LAN).await.0, 401);
         let session = session_of(&headers);
         let cookie = ("cookie", session.as_str());
         // The second factor.
-        let (status, _, body) = send(&router, "POST", "/api/auth/totp", &[cookie, FETCH], "{}", LAN).await;
+        let (status, _, body) = send(&router, "POST", "/api/v1/auth/totp", &[cookie, FETCH], "{}", LAN).await;
         assert_eq!(status, 200);
         let secret = serde_json::from_str::<Value>(&body).unwrap()["secret"]
             .as_str()
@@ -2072,7 +2081,8 @@ mod tests {
             .to_string();
         let now_code = totp::code_at(&secret, totp::now() / totp::STEP).unwrap();
         let confirm = json!({"current": "another-password", "code": now_code}).to_string();
-        let (status, headers, body) = send(&router, "POST", "/api/auth/totp/confirm", &[cookie, FETCH], &confirm, LAN).await;
+        let (status, headers, body) =
+            send(&router, "POST", "/api/v1/auth/totp/confirm", &[cookie, FETCH], &confirm, LAN).await;
         assert_eq!(status, 200, "{body}");
         assert_eq!(
             serde_json::from_str::<Value>(&body).unwrap()["recovery"]
@@ -2086,7 +2096,7 @@ mod tests {
         let (status, _, _) = send(
             &router,
             "POST",
-            "/api/auth/totp/disable",
+            "/api/v1/auth/totp/disable",
             &[cookie, FETCH],
             &json!({"current": "another-password", "code": "000000"}).to_string(),
             LAN,
@@ -2094,14 +2104,17 @@ mod tests {
         .await;
         assert_eq!(status, 400);
         assert_eq!(
-            send(&router, "POST", "/api/auth/totp/disable", &[cookie, FETCH], "{}", LAN)
+            send(&router, "POST", "/api/v1/auth/totp/disable", &[cookie, FETCH], "{}", LAN)
                 .await
                 .0,
             400
         );
-        assert_eq!(send(&router, "POST", "/api/auth/totp", &[FETCH], "{}", LAN).await.0, 401);
-        assert_eq!(send(&router, "POST", "/api/logout", &[cookie, FETCH], "", LAN).await.0, 200);
-        assert_eq!(send(&router, "GET", "/api/status", &[cookie], "", LAN).await.0, 401);
+        assert_eq!(send(&router, "POST", "/api/v1/auth/totp", &[FETCH], "{}", LAN).await.0, 401);
+        assert_eq!(
+            send(&router, "POST", "/api/v1/logout", &[cookie, FETCH], "", LAN).await.0,
+            200
+        );
+        assert_eq!(send(&router, "GET", "/api/v1/status", &[cookie], "", LAN).await.0, 401);
         core.stop.cancel();
         // The core gone: 502, and an unhealthy check.
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -2129,7 +2142,7 @@ mod tests {
         assert!(logged.contains("WEBUI_HOSTS is not valid"));
         assert!(logged.contains("METRICS_TOKEN is shorter"));
         assert_eq!(
-            send(&router, "GET", "/api/status", &[], "", LAN).await.2,
+            send(&router, "GET", "/api/v1/status", &[], "", LAN).await.2,
             "{\"error\":\"https_required\",\"problems\":[]}"
         );
         let (status, headers, _) = send(&router, "GET", "/login", &[], "", LAN).await;

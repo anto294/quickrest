@@ -336,7 +336,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let (status, _, body) = api::tests::call(&socket, "GET", "/api/status", &[], "").await;
+        let (status, _, body) = api::tests::call(&socket, "GET", "/api/v1/status", &[], "").await;
         assert_eq!(status, 200);
         let status: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status["protect"], true);
