@@ -322,17 +322,17 @@ function planSections(draft, isNew) {
     shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
 
   // Retention.
-  const editor = retentionEditor(draft.retention);
-  const retentionBox = el("div", { hidden: !draft.forget }, editor);
-  editor.addEventListener("input", () => (draft.retention = editor.value()));
-  editor.addEventListener("click", () => (draft.retention = editor.value()));
+  // Forever (forget off) is one of the choices, next to the presets.
+  const editor = retentionEditor(draft.retention, draft.forget);
+  const keep = () => {
+    draft.retention = editor.value();
+    draft.forget = !editor.forever();
+  };
+  editor.addEventListener("input", keep);
+  editor.addEventListener("click", keep);
   const retention = el("div", { class: "stack" },
-    toggle(t("plan.forget"), draft.forget, t("plan.forget_help"), (e) => {
-      draft.forget = e.target.checked;
-      retentionBox.hidden = !draft.forget;
-    }),
     named("retention", el("div", {}, el("small", { class: "field-error", role: "alert" }))),
-    retentionBox);
+    editor);
 
   // Maintenance: one compact row per task, its schedule in words; its picker opens on demand.
   const checks = el("div", { class: "stack" },

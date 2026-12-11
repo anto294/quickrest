@@ -131,26 +131,33 @@ function retentionTimeline(policy) {
 // ---------------------------
 
 // The editor of a retention policy; the node's value() gives it.
-function retentionEditor(retention) {
+// forget false is "forever": no snapshot is ever removed (the counts stay, unused, for a
+// later change of mind). box.value() gives the counts, box.forever() the choice.
+function retentionEditor(retention, forget = true) {
   const policy = { ...RETENTION_PRESETS[1][1], ...(retention || {}) };
+  let forever = !forget;
   const box = el("div", { class: "retention" });
   const timeline = el("div");
+  const foreverNote = el("p", { class: "muted small", text: t("retention.forever_note") });
   const inputs = {};
   const redraw = () => {
-    clear(timeline).append(retentionTimeline(policy));
-    const match = RETENTION_PRESETS.find(([, p]) => RETENTION_COUNTS.every((n) => Number(p[n]) === Number(policy[n])) && p.keep_within === policy.keep_within);
+    grid.hidden = forever;
+    foreverNote.hidden = !forever;
+    clear(timeline).append(forever ? el("p", { class: "muted", text: t("retention.keeps_all") }) : retentionTimeline(policy));
+    const match = forever ? ["forever"] : RETENTION_PRESETS.find(([, p]) => RETENTION_COUNTS.every((n) => Number(p[n]) === Number(policy[n])) && p.keep_within === policy.keep_within);
     for (const node of presets.querySelectorAll("button")) node.classList.toggle("on", Boolean(match) && node.dataset.preset === match[0]);
   };
-  const presets = el("div", { class: "presets" }, RETENTION_PRESETS.map(([key, values]) => el("button", {
-    type: "button",
-    class: "preset",
-    "data-preset": key,
-    onclick: () => {
+  const preset = (key, pick) => el("button", { type: "button", class: "preset", "data-preset": key, onclick: () => {
+    pick();
+    redraw();
+  } }, el("strong", { text: t(`retention.preset_${key}`) }), el("small", { text: t(`retention.preset_${key}_help`) }));
+  const presets = el("div", { class: "presets" },
+    RETENTION_PRESETS.map(([key, values]) => preset(key, () => {
+      forever = false;
       Object.assign(policy, values);
       for (const [name, input] of Object.entries(inputs)) input.value = policy[name];
-      redraw();
-    },
-  }, el("strong", { text: t(`retention.preset_${key}`) }), el("small", { text: t(`retention.preset_${key}_help`) }))));
+    })),
+    preset("forever", () => (forever = true)));
   const grid = el("div", { class: "grid-fields" });
   for (const name of RETENTION_COUNTS) {
     inputs[name] = numberInput(policy[name], 0, 100000, { oninput: (e) => {
@@ -164,9 +171,10 @@ function retentionEditor(retention) {
     redraw();
   } });
   grid.append(named("retention.keep_within", field(t("retention.keep_within"), inputs.keep_within, t("retention.keep_within_help"))));
-  box.append(presets, grid, timeline);
+  box.append(presets, grid, foreverNote, timeline);
   redraw();
   box.value = () => ({ ...policy });
+  box.forever = () => forever;
   return box;
 }
 

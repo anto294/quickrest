@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Retention: Forever is a choice next to the presets (nothing is ever removed), with when it fits: an archive, or an append-only storage (REST server `--append-only`, Object Lock), where prune must be turned off too. It replaces the "Remove old snapshots" switch.
 - Basic and advanced mode: the first time in, the page asks how much to show; basic keeps the essentials (what, where, when, how long) and leaves maintenance, retries, hooks, tags, storage limits and options, custom and cron schedules, several plans at once, the log, CSV exports and the System tab at their values, out of sight; advanced shows everything. Changed in Settings, General; saved on the server for every browser. An option set to something other than its default always shows.
 - A plan's summary shows its size, what compression saves and the compression mode.
 - Settings, Backup and restore: quickrest's own state (every plan, storage, setting and key) is copied every night into its folder, the newest 14 kept; a copy is made before every import or restore (the newest 5 kept), and a manual one can be made at any time (kept until removed); these two also hold the history. When copies are made and how many are kept is one line, changed in a dialog. A copy can be restored, with or without its history. The whole state can be exported to a file sealed with a passphrase and imported here or on another install (Move to another install). The login and the TLS certificate are never in them. Bringing a configuration back from a repository moved to this tab.
@@ -36,7 +37,6 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
-- "Apply the retention now" on a plan that removes no snapshot ran restic forget with the counts saved for it, removing snapshots; it is now refused (`retention_forever`) and no longer offered.
 - Security: a path of the API with an escaped character (`%`) is refused by the gateway and the core; one could reach a key endpoint without the password asked again.
 - No copy of the state is made while `config.json` or `secrets.json` cannot be read: the copies of the empty state pushed the good ones out. An import or a restore now mends such an install, keeping the unreadable files as `config.json.broken` and `secrets.json.broken`.
 - An import or a restore holds every new operation until it is done, so no scheduled backup starts on a state or a history being replaced.
