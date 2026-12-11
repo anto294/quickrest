@@ -179,7 +179,8 @@ static SIZE: LazyLock<Regex> = LazyLock::new(|| whole("[0-9]{1,12}[KMGT]?"));
 /// --keep-within (never empty: Checker::pattern checks only a value given).
 static WITHIN: LazyLock<Regex> = LazyLock::new(|| whole("(?:[0-9]{1,5}y)?(?:[0-9]{1,5}m)?(?:[0-9]{1,5}d)?(?:[0-9]{1,6}h)?"));
 /// --read-data-subset.
-static SUBSET: LazyLock<Regex> = LazyLock::new(|| whole(r"[0-9]{1,3}(?:\.[0-9]{1,3})?%|[1-9][0-9]{0,4}/[1-9][0-9]{0,4}"));
+static SUBSET: LazyLock<Regex> =
+    LazyLock::new(|| whole(r"[0-9]{1,3}(?:\.[0-9]{1,3})?%|[1-9][0-9]{0,4}/[1-9][0-9]{0,4}|\*/[1-9][0-9]{0,2}"));
 // ---------------------------
 //   Problem
 // ---------------------------
@@ -543,7 +544,8 @@ pub struct Repo {
     pub prune_schedule: String,
     /// When to check it.
     pub check_schedule: String,
-    /// --read-data-subset of the scheduled check ("" reads the structure only).
+    /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
+    /// next of m slices each time, so the whole data over m checks).
     pub check_subset: String,
     /// KiB/s, 0 for no limit (the storage's).
     pub limit_upload: i64,
@@ -608,7 +610,8 @@ pub struct Plan {
     pub prune_schedule: String,
     /// When to check them.
     pub check_schedule: String,
-    /// --read-data-subset of the scheduled check ("" reads the structure only).
+    /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
+    /// next of m slices each time, so the whole data over m checks).
     pub check_subset: String,
     /// A backup interrupted by a stop of quickrest is queued again at the next start.
     pub resume: bool,
@@ -1647,7 +1650,7 @@ mod tests {
         let storages = vec![local("ssss0000"), local("tttt0000")];
         let hooks = vec!["notify.sh".to_string()];
         let plan = plan_from_json(
-            &json!({"name": "Docs", "storage": "ssss0000", "path": "nas/Docs", "own_key": true, "check_subset": "1/12", "paths": ["/data/docs/", "/data/docs"], "excludes": ["*.tmp"], "tags": ["t1", "t1"], "schedule": "@daily", "retention": {"keep_last": 3, "keep_within": "1y2m"}, "hooks": {"before": "notify.sh", "after": ""}, "replicas": [{"storage": "tttt0000", "path": "nas/Docs", "own_key": true}]}),
+            &json!({"name": "Docs", "storage": "ssss0000", "path": "nas/Docs", "own_key": true, "check_subset": "*/12", "paths": ["/data/docs/", "/data/docs"], "excludes": ["*.tmp"], "tags": ["t1", "t1"], "schedule": "@daily", "retention": {"keep_last": 3, "keep_within": "1y2m"}, "hooks": {"before": "notify.sh", "after": ""}, "replicas": [{"storage": "tttt0000", "path": "nas/Docs", "own_key": true}]}),
             "pppp0000",
             Some(&r),
             &storages,
@@ -1673,7 +1676,7 @@ mod tests {
         assert!(ID.is_match(&plan.replicas[0].id), "a new replica gets an ID");
         assert_eq!(plan.places().len(), 2);
         let problems = plan_from_json(
-            &json!({"name": "x", "storage": "zzzz9999", "path": "..", "paths": ["/etc", "rel"], "excludes": [""], "tags": ["qr-plan-x"], "retention": {"keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "hooks": {"before": "missing.sh"}, "replicas": [1, {"storage": "zzzz9999"}, {"storage": "tttt0000", "path": "-x"}, {"storage": "tttt0000", "path": "a", "own_key": 1}], "exclude_larger_than": "5Q"}),
+            &json!({"name": "x", "storage": "zzzz9999", "path": "..", "paths": ["/etc", "rel"], "excludes": [""], "tags": ["qr-plan-x"], "retention": {"keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "hooks": {"before": "missing.sh"}, "replicas": [1, {"storage": "zzzz9999"}, {"storage": "tttt0000", "path": "-x"}, {"storage": "tttt0000", "path": "a", "own_key": 1}], "exclude_larger_than": "5Q", "check_subset": "*/0"}),
             "pppp0000",
             Some(&r),
             &storages,
@@ -1696,6 +1699,7 @@ mod tests {
                 "storage_unknown",
                 "repo_path_invalid",
                 "not_bool",
+                "format_invalid",
                 "format_invalid"
             ]
         );

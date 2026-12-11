@@ -1234,11 +1234,29 @@ impl Engine {
         Ok(())
     }
 
-    /// restic check, reading the share of the data the repository asks for.
+    /// restic check, reading the share of the data the repository asks for; with "*/m", the
+    /// slice after the last one checked whole (history.db's meta "check_slice:<repo>").
     async fn check(&self, op: &Operation) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         let mut args = vec!["check".to_string()];
-        if !repo.check_subset.is_empty() {
+        let mut slice = None;
+        if let Some(slices) = repo.check_subset.strip_prefix("*/").and_then(|m| m.parse::<u64>().ok()) {
+            let history = Arc::clone(&self.history);
+            let key = format!("check_slice:{}", repo.id);
+            let last = tokio::task::spawn_blocking(move || history.get_meta(&key))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            let next = last % slices + 1;
+            slice = Some(next);
+            args.push(format!("--read-data-subset={next}/{slices}"));
+            op.summary(|s| {
+                s.insert("slice".into(), json!(format!("{next}/{slices}")));
+            });
+        } else if !repo.check_subset.is_empty() {
             args.push(format!("--read-data-subset={}", repo.check_subset));
         }
         {
@@ -1246,6 +1264,15 @@ impl Engine {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             self.start(op);
             self.restic(op, &target, &args, None, None).await?;
+        }
+        if let Some(next) = slice {
+            let history = Arc::clone(&self.history);
+            let key = format!("check_slice:{}", repo.id);
+            let saved = tokio::task::spawn_blocking(move || history.set_meta(&key, &next.to_string())).await;
+            if !matches!(saved, Ok(Ok(()))) {
+                self.logs
+                    .add(SOURCE_RESTIC, &format!("#{} cannot save the slice checked", op.id));
+            }
         }
         self.tested(&repo, true, "").await;
         Ok(())
@@ -1974,6 +2001,32 @@ while [ -e {} ]; do sleep 0.05; done
         };
         engine.resume().await;
         assert_eq!(engine.active_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn checks_rotate_over_slices() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["check_subset"] = json!("*/3");
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let mut slices = Vec::new();
+        for _ in 0..4 {
+            let op = run(&engine, CHECK, &repo, None, Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+            slices.push(op.row().summary.unwrap()["slice"].as_str().unwrap().to_string());
+        }
+        assert_eq!(slices, ["1/3", "2/3", "3/3", "1/3"]);
+        // Fewer slices now: the next one stays inside them.
+        document["check_subset"] = json!("*/2");
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, CHECK, &repo, None, Value::Null).await;
+        assert_eq!(op.row().summary.unwrap()["slice"], "2/2");
+        // A fixed share has no slice.
+        document["check_subset"] = json!("10%");
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, CHECK, &repo, None, Value::Null).await;
+        assert!(op.row().summary.is_none());
     }
 
     #[test]
