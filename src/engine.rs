@@ -25,6 +25,9 @@
 //! Every path is checked again here, as real paths, before restic or a hook starts
 //! (paths.rs): the configuration may predate a change of the roots.
 //!
+//! After the retention, the repository is measured (restic stats --mode raw-data, the index
+//! only): the size goes to the summary, and the page draws the use of each storage from it.
+//!
 //! A cancel (the page, or the core stopping) stops restic with SIGINT, so it removes its lock;
 //! the failure hook and the fail ping still run.
 //!
@@ -1138,6 +1141,7 @@ impl Engine {
             });
         }
         self.save_config(op, repo, target).await?;
+        self.measure(op, repo, target).await?;
         let mut replicas = Vec::new();
         for replica_id in plan.replicas.iter().map(|r| &r.id) {
             let result = async {
@@ -1191,6 +1195,48 @@ impl Engine {
             });
         }
         Ok(())
+    }
+
+    /// The size of the repository after a backup (restic stats --mode raw-data, which reads the
+    /// index only), in the summary (repo_size, repo_uncompressed) and in history.db's meta
+    /// "stats:<repo>": the page draws the use of each storage over time from it. Only a cancel
+    /// is an error; a failure is logged.
+    async fn measure(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
+        op.phase("size");
+        let found = {
+            let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+            self.restic.json(target, &["stats", "--mode=raw-data"], &op.cancel).await
+        };
+        match found {
+            Ok(data) => {
+                let mut stored = pick(
+                    &data,
+                    &[
+                        "total_size",
+                        "total_uncompressed_size",
+                        "snapshots_count",
+                        "compression_ratio",
+                    ],
+                );
+                stored.insert("at".into(), json!(history::now()));
+                op.summary(|s| {
+                    s.insert("repo_size".into(), data.get("total_size").cloned().unwrap_or(Value::Null));
+                    s.insert(
+                        "repo_uncompressed".into(),
+                        data.get("total_uncompressed_size").cloned().unwrap_or(Value::Null),
+                    );
+                });
+                let history = Arc::clone(&self.history);
+                let key = format!("stats:{}", repo.id);
+                let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(stored).to_string())).await;
+                Ok(())
+            }
+            Err(err) if err.is_cancelled() => Err(OpError::Cancelled),
+            Err(err) => {
+                self.log(op, &format!("Cannot measure the repository: {}", err.text), SOURCE_RESTIC);
+                Ok(())
+            }
+        }
     }
 
     /// Save the configuration bundle in a repository opened with the global key, when it changed
@@ -1962,7 +2008,13 @@ mod tests {
             assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
         }
         let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
-        assert_eq!(op.row().summary.unwrap()["forgot"], 1);
+        let summary = op.row().summary.unwrap();
+        assert_eq!(summary["forgot"], 1);
+        // Measured after each backup, for the use of the storage over time.
+        assert_eq!(
+            (summary["repo_size"].clone(), summary["repo_uncompressed"].clone()),
+            (json!(1234), json!(2000))
+        );
         assert_eq!(done.lock().unwrap().len(), 4);
         assert_eq!(engine.store.tested("repo", &repo)["state"], "ok");
         let record = engine.history.get(op.id).unwrap().unwrap();
