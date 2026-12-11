@@ -557,12 +557,15 @@ function restoreCopy(copy) {
   });
 }
 
-// Remove a copy of this machine, once confirmed.
-async function removeCopy(copy, redraw) {
-  if (!(await confirmDialog(t("selfbackup.remove_title"), t("selfbackup.remove_text", { time: when(copy.created) }), t("action.delete"), true))) return;
-  const answer = await api("DELETE", `/api/v1/state/copies/${encodeURIComponent(copy.name)}`);
-  if (!answer.ok) toast(errorText(answer.data), "error");
-  await redraw();
+// Remove a copy of this machine, after the password (a copy is what undoes a mistake).
+function removeCopy(copy, redraw) {
+  withReauth(t("selfbackup.remove_title"), t("selfbackup.remove_text", { time: when(copy.created) }), t("action.delete"), async (headers) => {
+    const answer = await api("DELETE", `/api/v1/state/copies/${encodeURIComponent(copy.name)}`, undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    await redraw();
+    return "";
+  });
 }
 
 // The copies on this machine, newest first, with restore, download and remove.

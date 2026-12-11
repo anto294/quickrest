@@ -114,8 +114,9 @@ pub const HEADER_USER: &str = "x-quickrest-user";
 /// Set by the gateway: the client address.
 pub const HEADER_CLIENT: &str = "x-quickrest-client";
 /// The paths whose requests carry the password again (and a code): the keys, the recovery
-/// kit, a configuration brought back, quickrest's own state taken away or brought back.
-pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore|/api/v1/state/(?:export|import)|/api/v1/state/copies/state-[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?/restore|/api/v1/update/install)$";
+/// kit, a configuration brought back, quickrest's own state taken away or brought back,
+/// and a copy of it removed (the copies are what undoes a mistake).
+pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore|/api/v1/state/(?:export|import)|/api/v1/state/copies/state-[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?(?:/restore)?|/api/v1/update/install)$";
 /// Where a sealed state is brought in: the one request whose body may be larger.
 pub const STATE_IMPORT_PATH: &str = "/api/v1/state/import";
 /// The largest body of STATE_IMPORT_PATH.

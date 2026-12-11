@@ -3453,14 +3453,11 @@ pub mod tests {
             STATE_IMPORT_PATH,
             "/api/v1/state/copies/state-20261211T001500Z/restore",
             "/api/v1/state/copies/state-20261211T001500Z-2/restore",
+            "/api/v1/state/copies/state-20261211T001500Z",
         ] {
             assert!(REAUTH_PATHS.is_match(path), "{path}");
         }
-        for path in [
-            "/api/v1/state/copies",
-            "/api/v1/state/copies/state-20261211T001500Z",
-            "/api/v1/state/export/x",
-        ] {
+        for path in ["/api/v1/state/copies", "/api/v1/state/export/x"] {
             assert!(!REAUTH_PATHS.is_match(path), "{path}");
         }
     }
@@ -3586,8 +3583,9 @@ pub mod tests {
         let missing = export(long, Some("state-20200101T000000Z"));
         assert_eq!(call(socket, "POST", "/api/v1/state/export", &reauth, &missing).await.0, 404);
         let gone = format!("/api/v1/state/copies/{manual}");
-        assert_eq!(call(socket, "DELETE", &gone, &[], "").await.0, 204);
-        assert_eq!(call(socket, "DELETE", &gone, &[], "").await.0, 404);
+        assert_eq!(call(socket, "DELETE", &gone, &[], "").await.0, 403);
+        assert_eq!(call(socket, "DELETE", &gone, &reauth, "").await.0, 204);
+        assert_eq!(call(socket, "DELETE", &gone, &reauth, "").await.0, 404);
         let audit: Vec<String> = core
             .parts
             .logs
