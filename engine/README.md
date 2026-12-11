@@ -3,7 +3,7 @@
 `quickrest-engine` is restic with rclone built in: one Go binary, built from pinned sources, that the quickrest core runs as a child process.
 
 - `quickrest-engine restic …` runs restic.
-- `quickrest-engine rclone …` runs rclone (only the commands quickrest uses).
+- `quickrest-engine rclone …` runs rclone (only the commands quickrest uses). With `QR_ARGS_STDIN=1` it also takes arguments from stdin, each ended by a NUL byte, so a secret never shows in the command line other users can read.
 - restic reaches rclone backends through the same binary (`-o rclone.program="<engine> rclone"`), never an rclone on the `PATH`.
 
 | File | Content |

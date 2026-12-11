@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 """A fake rclone for the tests: version, obscure (from stdin) and lsjson of a remote named in RCLONE_CONFIG.
 
+With QR_ARGS_STDIN=1 more arguments come on stdin, each ended by a NUL byte (as the engine
+takes them). "config create NAME jottacloud ... config_login_token=T --config FILE" writes
+the section a Jottacloud sign-in leaves; a token starting with "bad" is refused, and the
+command line must not hold the token.
+
 FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
 With FAKE_RCLONE_ROOT, lsjson lists that folder joined with the path of the target; otherwise it lists nothing.
 """
@@ -13,6 +18,25 @@ import sys
 
 def main():
     args = sys.argv[1:]
+    if os.environ.get("QR_ARGS_STDIN") == "1":
+        args += [a for a in sys.stdin.read().split("\0") if a]
+    if args[:2] == ["config", "create"]:
+        if any(a.startswith("config_login_token=") for a in sys.argv[1:]):
+            print("the login token is on the command line", file=sys.stderr)
+            sys.exit(4)
+        name, kind = args[2], args[3]
+        answers = dict(a.split("=", 1) for a in args[4:] if "=" in a and not a.startswith("-"))
+        conf = args[args.index("--config") + 1]
+        token = answers.get("config_login_token", "")
+        with open(conf, "w", encoding="utf-8") as out:
+            out.write(f"[{name}]\ntype = {kind}\nconfigVersion = 1\nclient_id = jottacli\nclient_secret = \n")
+            if token and not token.startswith("bad"):
+                out.write("tokenURL = https://id.example/token\n")
+                out.write('token = {"access_token":"at-' + token + '","refresh_token":"rt"}\n')
+        if not token or token.startswith("bad"):
+            print("Fatal error: failed to get oauth token: invalid_grant", file=sys.stderr)
+            sys.exit(1)
+        return
     if args[:1] == ["version"]:
         print("rclone v1.68.2\n- os/version: test")
         return

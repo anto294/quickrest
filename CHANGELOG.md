@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- Jottacloud storages work: the page takes a personal login token, which the core exchanges with rclone (the token on stdin, never in a command line) for the OAuth token, and rclone.conf gets the `configVersion` rclone requires. Before, the page pointed to `rclone authorize`, which Jottacloud does not support.
+
 ## [0.1.0] - 2026-12-11
 
 First release, under heavy development: its first real installations are its test against real restic repositories. Keep an independent backup until a restore has been tried.
