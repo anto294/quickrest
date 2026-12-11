@@ -2,7 +2,7 @@
 
 > quickrest is under heavy development. This is the plan towards the first release (v1); it will change as the work goes on. Why each choice was made is in [decisions.md](decisions.md).
 
-## 1. Foundations
+## 1. Foundations (done)
 
 - **restic and rclone built from source into one engine.** A single Go program, built by our CI from pinned sources (`go mod verify`, source hashes, reproducible build), runs restic, and rclone as a second process of the same binary. It ships inside quickrest and runs as a separate child process of the core, never inside it.
 - **New data model:**
@@ -12,7 +12,7 @@
 - **Concurrency limits:** a maximum of plans at once for each storage (for example 2 on one S3 bucket, 1 on another, 5 on a local disk), plus a global maximum. A plan waits in a queue until both have room. Operations on the same plan never overlap.
 - **Versioned API:** every route moves under `/api/v1/`.
 
-## 2. Reliability
+## 2. Reliability (done; the web UI for them comes with phase 3)
 
 - **Progress saved, backups resumed.** The progress of a running backup (phase, totals, bytes done) is saved every few seconds. After a restart, an interrupted backup is queued again first. Data restic already uploaded is not uploaded again. The previous scan's totals give an estimate until the new scan ends. Per-plan option, on by default.
 - **Recovery kit.** At first start, quickrest creates the global key and has you download or print a recovery sheet (key, storages, plans), and confirm you saved it.
