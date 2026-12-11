@@ -91,7 +91,9 @@ async function runFind(planId, typed, results, search) {
   }
   const groups = findGroups(answer.data.found, answer.data.snapshots);
   if (!groups.length) {
-    results.append(el("p", { class: "muted", text: t("find.none") }));
+    // Stopped before anything was found is not "nothing there": the newest backups only were searched.
+    if (answer.data.truncated) results.append(el("p", { class: "warning small", text: t("find.truncated_none") }));
+    else results.append(el("p", { class: "muted", text: t("find.none") }));
     return;
   }
   if (answer.data.truncated) results.append(el("p", { class: "warning small", text: t("find.truncated") }));

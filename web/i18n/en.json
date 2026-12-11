@@ -358,6 +358,7 @@
   "find.searching": "Searching the backups, newest first…",
   "find.title": "Find a lost file",
   "find.truncated": "The search stopped early (too many matches, or it took too long): only what was found so far is shown. Type more of the name.",
+  "find.truncated_none": "The search stopped early (too many matches, or it took too long) before finding anything: the file may still be in the older backups. Type more of the name, or a pattern such as *.pdf.",
   "find.version": "{size} · modified {time}",
   "help.environment": "These come from the environment of the service (/etc/quickrest/env, or the container's) and cannot be changed here.",
   "help.global_key_first": "Set the global encryption key first (Settings, Keys and recovery): new repositories use it unless they have their own.",
