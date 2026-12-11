@@ -6,9 +6,26 @@
 //! page shows it after a re-authentication, for download or print, and asks to confirm it was
 //! saved. The vault keeps the fingerprint of the kit confirmed: once a key, a repository or a
 //! storage changes, the kit saved is out of date and the page says so.
+//!
+//! The configuration bundle is what a new install needs to bring every plan back: config.json,
+//! the secret options of the storages, the notification and health check addresses. After each
+//! backup it is saved, when it changed, as a snapshot (tag CONFIG_TAG) in each repository opened
+//! with the global key, so restic encrypts it with that key. It never holds a key: not the
+//! global one (the repository is opened with it), not the own keys nor the recovery keys (they
+//! would let whoever has the global key into the repositories that do not use it). Those come
+//! from the recovery kit.
+//!
+//! The bundle is sealed again before it is saved (AES-256-GCM, its key derived from the global
+//! key with scrypt): its snapshot can be browsed and downloaded in the page like any other, and
+//! the storages' secrets in it must not reach the page that way.
 
+use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+
+use crate::random;
 
 use crate::config::Config;
 use crate::vault::Vault;
@@ -17,6 +34,32 @@ use crate::vault::Vault;
 pub const KIT_FORMAT: &str = "quickrest-recovery-kit";
 /// The version of its layout.
 pub const KIT_VERSION: u64 = 1;
+/// What a configuration bundle is.
+pub const BUNDLE_FORMAT: &str = "quickrest-config";
+/// The version of its layout.
+pub const BUNDLE_VERSION: u64 = 1;
+/// The file name of the bundle inside its snapshot.
+pub const BUNDLE_FILE: &str = "quickrest-config.json";
+/// What a sealed bundle is.
+pub const SEALED_FORMAT: &str = "quickrest-config-sealed";
+/// scrypt's cost (log2 of N) for the key of a sealed bundle; r 8, p 1 (32 MiB).
+const SEAL_LOG_N: u8 = 15;
+/// The bytes of a sealed bundle's salt.
+const SALT_LEN: usize = 16;
+/// The additional data bound to every sealed bundle.
+const SEAL_AAD: &[u8] = b"quickrest-config-sealed/1";
+
+// ---------------------------
+//   SealError
+// ---------------------------
+/// Why a sealed bundle cannot be opened.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealError {
+    /// Not a sealed bundle of a known version.
+    Format,
+    /// The key is not the one it was sealed with (or the data changed).
+    WrongKey,
+}
 
 // ---------------------------
 //   kit
@@ -67,9 +110,109 @@ pub fn kit(config: &Config, vault: &Vault, host: &str) -> Value {
 }
 
 // ---------------------------
+//   bundle
+// ---------------------------
+/// The configuration bundle of a configuration and its vault (no key at all), with its fingerprint.
+pub fn bundle(config: &Config, vault: &Vault, host: &str) -> Value {
+    let storages: serde_json::Map<String, Value> = config
+        .storages
+        .iter()
+        .map(|s| (s.id.clone(), json!(vault.storage_secrets(&s.id, &s.secret_names))))
+        .collect();
+    let healthchecks: serde_json::Map<String, Value> = config
+        .plans
+        .iter()
+        .filter(|p| !vault.healthcheck_url(&p.id).is_empty())
+        .map(|p| (p.id.clone(), json!(vault.healthcheck_url(&p.id))))
+        .collect();
+    let mut bundle = json!({
+        "format": BUNDLE_FORMAT,
+        "version": BUNDLE_VERSION,
+        "host": host,
+        "config": config.to_json(),
+        "secrets": {
+            "storages": storages,
+            "notify_url": vault.notify_url(),
+            "healthchecks": healthchecks,
+        },
+    });
+    bundle["fingerprint"] = json!(fingerprint(&bundle));
+    bundle
+}
+
+// ---------------------------
+//   seal_key
+// ---------------------------
+/// The AES-256 key of a sealed bundle: scrypt of the global key with salt. Blocking (~100 ms).
+fn seal_key(global_key: &str, salt: &[u8], log_n: u8) -> Result<LessSafeKey, SealError> {
+    let params = scrypt::Params::new(log_n, 8, 1).map_err(|_| SealError::Format)?;
+    let mut key = [0u8; 32];
+    scrypt::scrypt(global_key.as_bytes(), salt, &params, &mut key).map_err(|_| SealError::Format)?;
+    let unbound = UnboundKey::new(&AES_256_GCM, &key).map_err(|_| SealError::Format)?;
+    Ok(LessSafeKey::new(unbound))
+}
+
+// ---------------------------
+//   seal
+// ---------------------------
+/// A bundle sealed with the global key: a new salt and nonce each time. Blocking.
+pub fn seal(bundle: &Value, global_key: &str) -> Value {
+    let salt = random::bytes(SALT_LEN);
+    let nonce_bytes = random::bytes(NONCE_LEN);
+    let mut data = bundle.to_string().into_bytes();
+    let sealed = seal_key(global_key, &salt, SEAL_LOG_N).and_then(|key| {
+        let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).map_err(|_| SealError::Format)?;
+        key.seal_in_place_append_tag(nonce, Aad::from(SEAL_AAD), &mut data)
+            .map_err(|_| SealError::Format)
+    });
+    // The parameters are fixed and valid: sealing cannot fail.
+    assert!(sealed.is_ok(), "sealing with fixed parameters");
+    json!({
+        "format": SEALED_FORMAT,
+        "version": BUNDLE_VERSION,
+        "kdf": {"name": "scrypt", "log_n": SEAL_LOG_N, "r": 8, "p": 1, "salt": hex::encode(&salt)},
+        "nonce": hex::encode(&nonce_bytes),
+        "data": STANDARD.encode(&data),
+    })
+}
+
+// ---------------------------
+//   unseal
+// ---------------------------
+/// The bundle inside a sealed one (the bytes of its file), opened with the global key. Blocking.
+pub fn unseal(raw: &[u8], global_key: &str) -> Result<Value, SealError> {
+    /// A text field, else Format.
+    fn text(field: &Value) -> Result<&str, SealError> {
+        field.as_str().ok_or(SealError::Format)
+    }
+    let sealed: Value = serde_json::from_slice(raw).map_err(|_| SealError::Format)?;
+    if sealed["format"] != SEALED_FORMAT || sealed["version"] != BUNDLE_VERSION || sealed["kdf"]["name"] != "scrypt" {
+        return Err(SealError::Format);
+    }
+    let log_n = sealed["kdf"]["log_n"]
+        .as_u64()
+        .and_then(|n| u8::try_from(n).ok())
+        .filter(|n| (10..=20).contains(n))
+        .ok_or(SealError::Format)?;
+    let salt = hex::decode(text(&sealed["kdf"]["salt"])?).map_err(|_| SealError::Format)?;
+    let nonce_bytes = hex::decode(text(&sealed["nonce"])?).map_err(|_| SealError::Format)?;
+    let mut data = STANDARD.decode(text(&sealed["data"])?).map_err(|_| SealError::Format)?;
+    let key = seal_key(global_key, &salt, log_n)?;
+    let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).map_err(|_| SealError::Format)?;
+    let plain = key
+        .open_in_place(nonce, Aad::from(SEAL_AAD), &mut data)
+        .map_err(|_| SealError::WrongKey)?;
+    let bundle: Value = serde_json::from_slice(plain).map_err(|_| SealError::Format)?;
+    if bundle["format"] != BUNDLE_FORMAT || bundle["version"] != BUNDLE_VERSION {
+        return Err(SealError::Format);
+    }
+    Ok(bundle)
+}
+
+// ---------------------------
 //   fingerprint
 // ---------------------------
-/// The SHA-256 of a kit's content (without its fingerprint and date), in hex.
+/// The SHA-256 of a kit's or bundle's content (without its fingerprint and date), in hex.
 pub fn fingerprint(kit: &Value) -> String {
     let mut content = kit.clone();
     if let Some(object) = content.as_object_mut() {
@@ -106,6 +249,51 @@ pub fn state(config: &Config, vault: &Vault, host: &str) -> Value {
 mod tests {
     use super::*;
     use crate::store::tests::{local_storage, plan_on, store_in};
+
+    #[tokio::test]
+    async fn bundles_hold_no_key_and_are_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let plan = plan_on(&store, dir.path(), &disk, "main", json!({})).await;
+        let own = plan_on(
+            &store,
+            dir.path(),
+            &disk,
+            "own",
+            json!({"name": "Own", "own_key": true, "password": "own-key-123456"}),
+        )
+        .await;
+        store.set_recovery_key(&plan.id, "recovery-key-1").await.unwrap();
+        let made = bundle(&store.config(), &store.vault(), "h");
+        let text = made.to_string();
+        for secret in ["global-key-123", "own-key-123456", "recovery-key-1"] {
+            assert!(!text.contains(secret), "{secret} in the bundle");
+        }
+        assert_eq!(made["config"]["plans"].as_array().unwrap().len(), 2);
+        assert_eq!(made["config"]["plans"][1]["id"], own.id);
+        assert_eq!(fingerprint(&made), made["fingerprint"]);
+        // Sealed: nothing readable; opened only with the key.
+        let sealed = seal(&made, "global-key-123");
+        assert!(!sealed.to_string().contains(plan.id.as_str()));
+        let raw = sealed.to_string().into_bytes();
+        assert_eq!(unseal(&raw, "global-key-123").unwrap(), made);
+        assert_eq!(unseal(&raw, "another-key-12"), Err(SealError::WrongKey));
+        assert_ne!(seal(&made, "global-key-123")["nonce"], sealed["nonce"]);
+        let mut changed = sealed.clone();
+        changed["kdf"]["log_n"] = json!(30);
+        assert_eq!(unseal(changed.to_string().as_bytes(), "k"), Err(SealError::Format));
+        let mut changed = sealed.clone();
+        changed["format"] = json!("other");
+        assert_eq!(unseal(changed.to_string().as_bytes(), "k"), Err(SealError::Format));
+        let mut changed = sealed.clone();
+        changed["nonce"] = json!("zz");
+        assert_eq!(unseal(changed.to_string().as_bytes(), "k"), Err(SealError::Format));
+        assert_eq!(unseal(b"not json", "k"), Err(SealError::Format));
+        // A sealed document that is not a bundle inside.
+        let other = seal(&json!({"format": "x"}), "k");
+        assert_eq!(unseal(other.to_string().as_bytes(), "k"), Err(SealError::Format));
+    }
 
     #[tokio::test]
     async fn kit_and_its_state() {

@@ -87,6 +87,14 @@ When quickrest creates a repository, it adds a second, random key to it (`restic
 
 The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date.
 
+## The configuration travels inside the repositories, sealed, without keys
+
+A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, quickrest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only a storage set up on the new install, the path of one repository and the global key.
+
+It never holds a key. The global key opens the repository it is in; the own keys and the recovery keys stay out, or whoever has the global key would get into the repositories that were given their own key to keep them apart. They come from the recovery kit. Only repositories opened with the global key receive it, for the same reason.
+
+Its snapshot can be browsed in the page like any other, and it holds the storages' credentials: so it is sealed again (AES-256-GCM, its key derived from the global key with scrypt), and the page cannot read those credentials without the global key, which it only gets after the password is entered again. Tags starting with `qr-` are quickrest's own, and "latest" always means a plan's newest snapshot, never the configuration's.
+
 ## Signed releases, no automatic updates
 
 A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.

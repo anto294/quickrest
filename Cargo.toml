@@ -15,6 +15,7 @@ axum = { version = "0.8.9", default-features = false, features = ["json", "query
 base64 = "0.23.1"
 bytes = "1.12.2"
 chrono = "0.4.46"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 data-encoding = "2.11.1"
 futures-util = "0.3.34"
 getrandom = "0.4.4"

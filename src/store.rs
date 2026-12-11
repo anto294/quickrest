@@ -494,6 +494,76 @@ impl Store {
         self.save(config, change, None).await
     }
 
+    /// Bring back a configuration bundle (recovery.rs) on an install without plans: its
+    /// configuration replaces this one, the global key is the one it was opened with, and the
+    /// own keys given (from the recovery kit) go to their repositories. What it holds, and what
+    /// is still missing.
+    pub async fn restore_bundle(
+        &self,
+        bundle: &Value,
+        global_key: &str,
+        own_keys: &BTreeMap<String, String>,
+    ) -> Result<Value, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let current = self.config();
+        if !current.plans.is_empty() {
+            return Err(StoreError::Invalid(409, "config_not_empty", Vec::new()));
+        }
+        let (restored, problems) = config::from_json(&bundle["config"]);
+        let secrets = &bundle["secrets"];
+        let mut change = Change {
+            global_password: Some(global_key.to_string()),
+            notify_url: Some(secrets["notify_url"].as_str().unwrap_or_default().to_string()),
+            drop_storages: current
+                .storages
+                .iter()
+                .filter(|s| restored.storage(&s.id).is_none())
+                .map(|s| s.id.clone())
+                .collect(),
+            ..Change::default()
+        };
+        for storage in &restored.storages {
+            let values = storage
+                .secret_names
+                .iter()
+                .filter_map(|n| {
+                    secrets["storages"][&storage.id][n]
+                        .as_str()
+                        .map(|v| (n.clone(), Some(v.to_string())))
+                })
+                .collect();
+            change.storages.insert(
+                storage.id.clone(),
+                StorageChange {
+                    values,
+                    keep: Some(storage.secret_names.clone()),
+                },
+            );
+        }
+        for plan in &restored.plans {
+            if let Some(url) = secrets["healthchecks"][&plan.id].as_str() {
+                change.plans.insert(plan.id.clone(), Some(url.to_string()));
+            }
+        }
+        let mut missing = Vec::new();
+        for repo in restored.repos.iter().filter(|r| r.own_key) {
+            match own_keys.get(&repo.id).filter(|k| !k.is_empty()) {
+                Some(key) => {
+                    change.repos.insert(repo.id.clone(), key.clone());
+                }
+                None => missing.push(repo.id.clone()),
+            }
+        }
+        let summary = json!({
+            "storages": restored.storages.len(),
+            "plans": restored.plans.len(),
+            "problems": problems,
+            "own_keys_missing": missing,
+        });
+        self.save(restored, change, Some(BTreeSet::new())).await?;
+        Ok(summary)
+    }
+
     /// Note that the recovery kit with this fingerprint was saved.
     pub async fn set_kit_saved(&self, fingerprint: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
@@ -818,6 +888,42 @@ pub mod tests {
             StoreError::Invalid(_, _, problems) => problems.into_iter().map(|p| p.code).collect(),
             other => vec![format!("{other:?}")],
         }
+    }
+
+    #[tokio::test]
+    async fn bundles_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir.path().join("a"));
+        let disk = local_storage(&store, &dir.path().join("a"), "disk").await;
+        let shared = plan_on(&store, &dir.path().join("a"), &disk, "one", json!({})).await;
+        let own = plan_on(
+            &store,
+            &dir.path().join("a"),
+            &disk,
+            "two",
+            json!({"name": "Two", "own_key": true, "password": "own-key-123456", "replicas": [{"storage": disk, "path": "three", "own_key": true, "password": "replica-key-1234"}]}),
+        )
+        .await;
+        let bundle = crate::recovery::bundle(&store.config(), &store.vault(), "h");
+        // A new install, with a storage of its own made to reach the old one.
+        let fresh = store_in(&dir.path().join("b"));
+        let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
+        let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
+        let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys).await.unwrap();
+        assert_eq!(summary["plans"], 2);
+        assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
+        let config = fresh.config();
+        assert!(config.storage(&temporary).is_none());
+        assert!(config.plan(&shared.id).is_some());
+        let vault = fresh.vault();
+        assert_eq!(vault.global_password(), "global-key-123");
+        assert_eq!(vault.key_of(&own.id, true), "own-key-123456");
+        assert_eq!(vault.key_of(&own.replicas[0].id, true), "");
+        // Once it has plans, never again.
+        assert!(matches!(
+            fresh.restore_bundle(&bundle, "global-key-123", &BTreeMap::new()).await,
+            Err(StoreError::Invalid(409, "config_not_empty", _))
+        ));
     }
 
     #[tokio::test]

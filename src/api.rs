@@ -13,7 +13,7 @@
 //!
 //! Every value is checked in config.rs and again, as a real path, in paths.rs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -35,7 +35,7 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{PLAN_TAG_PREFIX, clean_path};
+use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK};
@@ -50,7 +50,8 @@ use crate::store::{Store, StoreError};
 
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit)$").expect("valid")
+    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore)$")
+        .expect("valid")
 });
 /// The ID of a repository, remote or plan in a path.
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expect("valid"));
@@ -322,6 +323,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/key/reveal", post(post_key_reveal))
         .route("/api/v1/recovery-kit", post(post_recovery_kit))
         .route("/api/v1/recovery-kit/saved", post(post_recovery_kit_saved))
+        .route("/api/v1/recovery/restore", post(post_recovery_restore))
         .route("/metrics", get(get_metrics))
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -567,6 +569,14 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
 }
 
 // ---------------------------
+//   repo_plan
+// ---------------------------
+/// The plan of a repository, empty when it has none.
+fn repo_plan(parts: &Parts, id: &str) -> String {
+    parts.store.config().repo(id).map(|r| r.plan.clone()).unwrap_or_default()
+}
+
+// ---------------------------
 //   get_snapshots
 // ---------------------------
 /// The snapshots of a repository, newest first, with the plan each belongs to.
@@ -589,6 +599,13 @@ async fn get_snapshots(State(app): State<App>, Path(id): Path<String>) -> Respon
         .into_iter()
         .flatten()
         .filter(|item| item.is_object())
+        // The configuration's own snapshots (recovery.rs) are not a plan's backups.
+        .filter(|item| {
+            !item
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG))
+        })
         .map(|item| {
             let tags: Vec<&str> = item
                 .get("tags")
@@ -662,7 +679,9 @@ async fn get_ls(State(app): State<App>, Path(id): Path<String>, Query(query): Qu
             "mtime": data.get("mtime"),
         }));
     };
-    let args = ["ls".to_string(), "--json".into(), "--".into(), snapshot, path.clone()];
+    let mut args = vec!["ls".to_string(), "--json".into()];
+    args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
+    args.extend(["--".into(), snapshot, path.clone()]);
     let result = {
         let _shared = parts.engine.repo_lock(&id).read_owned().await;
         parts
@@ -740,6 +759,7 @@ async fn get_download(
     if !archive.is_empty() {
         args.push(format!("--archive={archive}"));
     }
+    args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot, path.clone()]);
     let shared = parts.engine.repo_lock(&id).read_owned().await;
     let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {
@@ -1361,6 +1381,100 @@ async fn post_recovery_kit_saved(State(app): State<App>, body: Bytes) -> Respons
     }
     parts.logs.add(SOURCE_AUDIT, "Recovery kit saved");
     Json(recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host)).into_response()
+}
+
+// ---------------------------
+//   post_recovery_restore
+// ---------------------------
+/// Bring back the configuration saved in a repository (re-authenticated), on an install without
+/// plans: {storage (one set up here), path, key (the global key), keys (own keys, from the kit)}.
+async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    if !parts.store.config().plans.is_empty() {
+        return error(409, "config_not_empty");
+    }
+    let key = data.get("key").and_then(Value::as_str).unwrap_or_default().to_string();
+    let own_keys: Option<BTreeMap<String, String>> = match data.get("keys") {
+        None | Some(Value::Null) => Some(BTreeMap::new()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(id, k)| k.as_str().map(|k| (id.clone(), k.to_string())))
+            .collect(),
+        Some(_) => None,
+    };
+    let Some(own_keys) = own_keys else {
+        return error(400, "keys_invalid");
+    };
+    if key.is_empty() {
+        return error(400, "key_required");
+    }
+    let Some(storage) = data
+        .get("storage")
+        .and_then(Value::as_str)
+        .and_then(|id| parts.store.config().storage(id).cloned())
+    else {
+        return error(404, "storage_unknown");
+    };
+    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
+        Ok(path) => path,
+        Err(code) => return error(400, code),
+    };
+    let target = Target {
+        url: storage.repo_url(&path),
+        password: key.clone(),
+        env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
+        options: Vec::new(),
+        limit_upload: storage.limit_upload,
+        limit_download: storage.limit_download,
+    };
+    let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
+    match blocking(move || check_local_repo(&url, &roots)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return error(409, err.code),
+        Err(response) => return response,
+    }
+    let cancel = CancellationToken::new();
+    let tag = format!("--tag={CONFIG_TAG}");
+    let found = parts.restic.json(&target, &["snapshots", &tag, "--latest=1"], &cancel).await;
+    let snapshot = match found {
+        Ok(list) => list
+            .as_array()
+            .and_then(|l| l.last())
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let Some(snapshot) = snapshot else {
+        return error(404, "config_backup_missing");
+    };
+    let args = ["dump".to_string(), snapshot, format!("/{}", recovery::BUNDLE_FILE)];
+    let dumped = match parts.restic.run(&target, &args, None, None, None, true, &cancel).await {
+        Ok(outcome) if outcome.exit_code == EXIT_OK => outcome.stdout,
+        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let opened = blocking(move || recovery::unseal(&dumped, &key).map(|bundle| (bundle, key))).await;
+    let (bundle, key) = match opened {
+        Ok(Ok(found)) => found,
+        Ok(Err(recovery::SealError::WrongKey)) => return error(409, "config_key_wrong"),
+        Ok(Err(recovery::SealError::Format)) => return error(409, "config_backup_invalid"),
+        Err(response) => return response,
+    };
+    match parts.store.restore_bundle(&bundle, &key, &own_keys).await {
+        Ok(summary) => {
+            parts.logs.add(
+                SOURCE_AUDIT,
+                &format!("Configuration restored from {} ({path})", storage.name),
+            );
+            Json(summary).into_response()
+        }
+        Err(err) => store_error(parts, err),
+    }
 }
 
 // ---------------------------
@@ -2110,6 +2224,141 @@ pub mod tests {
             .collect();
         assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
         assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn configuration_saved_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let reauth = [(HEADER_REAUTH, "1")];
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "Saved", "storage": storage, "path": "s", "paths": [data]}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        idle(&core).await;
+        // A backup saves the configuration; a second one, unchanged, does not again.
+        for _ in 0..2 {
+            call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+            idle(&core).await;
+        }
+        let repo = core.parts.store.config().repo(&plan).unwrap().clone();
+        let target = core.parts.store.target(&repo, None).unwrap();
+        let cancel = CancellationToken::new();
+        let all = core.parts.restic.json(&target, &["snapshots"], &cancel).await.unwrap();
+        let saved: Vec<&Value> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["tags"].as_array().unwrap().contains(&json!(CONFIG_TAG)))
+            .collect();
+        assert_eq!(saved.len(), 1);
+        // The page sees only the plan's snapshots.
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{plan}/snapshots"), &[], "").await;
+        assert_eq!(parsed(&body).as_array().unwrap().len(), 2);
+        // Not on an install with plans.
+        let restore = |storage: &str, path: &str, key: &str| json!({"storage": storage, "path": path, "key": key}).to_string();
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "s", "global-key-123"),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_not_empty")));
+        assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
+        // Without the password again, or with wrong values: refused.
+        assert_eq!(
+            call(socket, "POST", "/api/v1/recovery/restore", &[], &restore(&storage, "s", "k"))
+                .await
+                .0,
+            403
+        );
+        for (body, code) in [
+            (restore(&storage, "s", ""), "key_required"),
+            (restore("zzzz9999", "s", "k"), "storage_unknown"),
+            (restore(&storage, "../x", "k"), "repo_path_invalid"),
+            (
+                json!({"storage": storage, "path": "s", "key": "k", "keys": 1}).to_string(),
+                "keys_invalid",
+            ),
+        ] {
+            let (_, _, answer) = call(socket, "POST", "/api/v1/recovery/restore", &reauth, &body).await;
+            assert_eq!(parsed(&answer)["error"], code, "{body}");
+        }
+        let (status, _, _) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "s", "wrong-key-0000"),
+        )
+        .await;
+        assert_eq!(status, 502);
+        std::fs::create_dir_all(dir.path().join("repos/disk/empty")).unwrap();
+        let empty = core
+            .parts
+            .restic
+            .run(
+                &Target {
+                    url: format!("{location}/empty"),
+                    password: "global-key-123".into(),
+                    ..target.clone()
+                },
+                &["init".into()],
+                None,
+                None,
+                None,
+                false,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.exit_code, EXIT_OK);
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "empty", "global-key-123"),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&body)["error"].clone()),
+            (404, json!("config_backup_missing"))
+        );
+        // Restored: the plan is back, with its ID.
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "s", "global-key-123"),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(parsed(&body)["plans"], 1);
+        assert_eq!(parsed(&body)["own_keys_missing"], json!([]));
+        assert_eq!(core.parts.store.config().plan(&plan).unwrap().name, "Saved");
+        assert_eq!(core.parts.store.vault().global_password(), "global-key-123");
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(audit.iter().any(|l| l.contains("Configuration restored from Disk (s)")));
         core.stop.cancel();
     }
 

@@ -28,6 +28,11 @@
 //! A cancel (the page, or the core stopping) stops restic with SIGINT, so it removes its lock;
 //! the failure hook and the fail ping still run.
 //!
+//! After a backup, and after each copy to a replica, the configuration bundle (recovery.rs) is
+//! saved in the repository, when it is opened with the global key and the bundle changed since
+//! the last one saved there (history.db's meta "config_saved:<repo>"); the last CONFIG_KEEP are
+//! kept. A failure is a warning: the backup itself is there.
+//!
 //! While an operation runs, its progress (with the phase, and for a backup an estimate of the
 //! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
 //! resume() queues again, before anything else, each backup a stop interrupted, when its plan
@@ -49,7 +54,7 @@ use tokio::process::Command;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{self, Plan, Repo};
+use crate::config::{self, CONFIG_TAG, Plan, Repo};
 use crate::consts::{SOURCE_HOOK, SOURCE_RESTIC};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
 use crate::keys;
@@ -57,6 +62,7 @@ use crate::notify;
 use crate::paths;
 use crate::procs::{Line, LogBuffer, Running, lock, new_session, next_line, stop_child};
 use crate::random;
+use crate::recovery;
 use crate::restic::{
     EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
 };
@@ -96,6 +102,8 @@ const PROGRESS_SAVE: Duration = Duration::from_secs(5);
 /// How often the progress of a running operation is saved in history.db (short, for the tests).
 #[cfg(test)]
 const PROGRESS_SAVE: Duration = Duration::from_millis(100);
+/// The configuration snapshots kept in each repository.
+const CONFIG_KEEP: u32 = 10;
 /// A backup interrupted this many times in a row is not queued again.
 const MAX_RESUMES: u64 = 3;
 /// The trigger of a backup queued again after a stop.
@@ -1096,6 +1104,7 @@ impl Engine {
                 s.insert("forgot".into(), json!(removed));
             });
         }
+        self.save_config(op, repo, target).await?;
         let mut replicas = Vec::new();
         for replica_id in plan.replicas.iter().map(|r| &r.id) {
             let result = async {
@@ -1128,6 +1137,7 @@ impl Engine {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;
                     self.forget(op, plan, &replica_target).await?;
                 }
+                self.save_config(op, &replica, &replica_target).await?;
                 self.tested(&replica, true, "").await;
                 Ok(())
             }
@@ -1148,6 +1158,92 @@ impl Engine {
             });
         }
         Ok(())
+    }
+
+    /// Save the configuration bundle in a repository opened with the global key, when it changed
+    /// since the last one saved there, and keep the last CONFIG_KEEP. Only a cancel is an error;
+    /// a failure is a warning.
+    async fn save_config(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
+        if repo.own_key {
+            return Ok(());
+        }
+        let bundle = recovery::bundle(&self.store.config(), &self.store.vault(), &self.host);
+        let fingerprint = bundle["fingerprint"].as_str().unwrap_or_default().to_string();
+        let key = format!("config_saved:{}", repo.id);
+        let history = Arc::clone(&self.history);
+        let lookup = key.clone();
+        let saved = tokio::task::spawn_blocking(move || history.get_meta(&lookup))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        if saved.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(());
+        }
+        op.phase("configuration");
+        let global_key = target.password.clone();
+        let result = async {
+            let sealed = tokio::task::spawn_blocking(move || recovery::seal(&bundle, &global_key).to_string())
+                .await
+                .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+            {
+                let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+                let args = vec![
+                    "backup".to_string(),
+                    "--stdin".into(),
+                    format!("--stdin-filename={}", recovery::BUNDLE_FILE),
+                    format!("--tag={CONFIG_TAG}"),
+                    format!("--host={}", self.host),
+                ];
+                let outcome = self.restic.run_input(target, &args, sealed.into_bytes(), &op.cancel).await?;
+                if outcome.exit_code != EXIT_OK {
+                    return Err(OpError::failed(
+                        &code_of(outcome.exit_code, "config_backup_failed"),
+                        &outcome.error_text(),
+                    ));
+                }
+            }
+            if !self.protect_snapshots {
+                let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+                let args = vec![
+                    "forget".to_string(),
+                    format!("--tag={CONFIG_TAG}"),
+                    "--group-by=".into(),
+                    format!("--keep-last={CONFIG_KEEP}"),
+                ];
+                let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+                if outcome.exit_code != EXIT_OK {
+                    return Err(OpError::failed(
+                        &code_of(outcome.exit_code, "config_backup_failed"),
+                        &outcome.error_text(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                let history = Arc::clone(&self.history);
+                let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &fingerprint)).await;
+                if !matches!(stored, Ok(Ok(()))) {
+                    self.logs
+                        .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
+                }
+                self.log(op, &format!("Configuration saved in {}", repo.name), SOURCE_RESTIC);
+                Ok(())
+            }
+            Err(OpError::Cancelled) => Err(OpError::Cancelled),
+            Err(err) => {
+                self.log(
+                    op,
+                    &format!("Configuration not saved in {}: {}", repo.name, err.text()),
+                    SOURCE_RESTIC,
+                );
+                op.warn("config_backup_failed", err.text());
+                Ok(())
+            }
+        }
     }
 
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
@@ -1336,6 +1432,7 @@ impl Engine {
         });
         let mut args = vec!["restore".to_string(), "--json".into(), format!("--target={shown}")];
         args.extend(paths.iter().filter(|p| *p != "/").map(|p| format!("--include={p}")));
+        args.extend(config::latest_filter(&snapshot, &repo.plan));
         args.push("--".into());
         args.push(snapshot);
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
@@ -1700,7 +1797,8 @@ mod tests {
         let forget = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
         assert_eq!(forget.status(), SUCCESS);
         let stats = run(&engine, STATS, &repo, None, Value::Null).await;
-        assert_eq!(stats.row().summary.unwrap()["snapshots_count"], 2);
+        // The plan's two, and the configuration's.
+        assert_eq!(stats.row().summary.unwrap()["snapshots_count"], 3);
         assert!(engine.history.get_meta(&format!("stats:{repo}")).unwrap().is_some());
         for kind in [PRUNE, CHECK, UNLOCK] {
             assert_eq!(run(&engine, kind, &repo, None, Value::Null).await.status(), SUCCESS, "{kind}");

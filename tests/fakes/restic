@@ -55,9 +55,10 @@ def options(args):
     return opts, pos
 
 
-def find(data, ident):
+def find(data, ident, tags=()):
     if ident == "latest":
-        return data["snapshots"][-1] if data["snapshots"] else None
+        mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        return mine[-1] if mine else None
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
@@ -116,6 +117,14 @@ def main():
         target = folder / "data" / snap["id"]
         files, size, errors = 0, 0, 0
         out({"message_type": "status", "percent_done": 0, "total_files": 0, "files_done": 0, "total_bytes": 0, "bytes_done": 0})
+        if "stdin" in opts:
+            name = opts["stdin-filename"][0]
+            content = sys.stdin.buffer.read()
+            dest = target / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            snap["paths"] = ["/" + name]
+            files, size = 1, len(content)
         for source in pos:
             for root, _dirs, names in os.walk(source):
                 for name in names:
@@ -155,9 +164,13 @@ def main():
         if errors:
             sys.exit(3)
     elif command == "snapshots":
-        out(data["snapshots"])
+        tags = opts.get("tag", [])
+        found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        if "latest" in opts:
+            found = found[-int(opts["latest"][0]):]
+        out(found)
     elif command == "ls":
-        snap = find(data, pos[0])
+        snap = find(data, pos[0], opts.get("tag", []))
         if snap is None:
             print("Fatal: no matching ID found", file=sys.stderr)
             sys.exit(1)
@@ -169,14 +182,14 @@ def main():
                 kind = "dir" if entry.is_dir() else "file"
                 out({"name": entry.name, "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
     elif command == "dump":
-        snap = find(data, pos[0])
+        snap = find(data, pos[0], opts.get("tag", []))
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")
         if "archive" in opts:
             sys.stdout.buffer.write(b"ARCHIVE:" + opts["archive"][0].encode())
         else:
             sys.stdout.buffer.write(source.read_bytes())
     elif command == "restore":
-        snap = find(data, pos[0])
+        snap = find(data, pos[0], opts.get("tag", []))
         target = Path(opts["target"][0])
         base = folder / "data" / snap["id"]
         includes = opts.get("include", [])

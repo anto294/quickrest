@@ -97,6 +97,10 @@ const MAX_RCLONE_VALUE: usize = 1024;
 pub const MAX_RCLONE_SECRET: usize = 16384;
 /// What every plan's snapshots are tagged with, so forget and copy touch only them.
 pub const PLAN_TAG_PREFIX: &str = "qr-plan-";
+/// The tags quickrest sets itself start with this: a plan cannot add one.
+pub const RESERVED_TAG_PREFIX: &str = "qr-";
+/// The tag of the snapshots that hold quickrest's configuration (recovery.rs).
+pub const CONFIG_TAG: &str = "qr-config";
 /// The secret rclone options rclone wants "obscured" in its file.
 pub const RCLONE_OBSCURED: &[&str] = &["pass", "password", "key_file_pass"];
 
@@ -650,6 +654,15 @@ pub struct Plan {
 }
 
 // ---------------------------
+//   latest_filter
+// ---------------------------
+/// The option that makes restic's "latest" the plan's newest snapshot (not the newest of the
+/// repository, which may be a configuration snapshot); none for a snapshot ID.
+pub fn latest_filter(snapshot: &str, plan_id: &str) -> Option<String> {
+    (snapshot == "latest").then(|| format!("--tag={PLAN_TAG_PREFIX}{plan_id}"))
+}
+
+// ---------------------------
 //   Replica
 // ---------------------------
 /// A second repository of a plan, on another storage (or another path).
@@ -1195,7 +1208,7 @@ pub fn plan_from_json(
     let mut tags: Vec<String> = Vec::new();
     for raw in check.items("tags", MAX_TAGS) {
         match raw.as_str() {
-            Some(tag) if TAG.is_match(tag) && !tag.starts_with(PLAN_TAG_PREFIX) => {
+            Some(tag) if TAG.is_match(tag) && !tag.starts_with(RESERVED_TAG_PREFIX) => {
                 if !tags.iter().any(|t| t == tag) {
                     tags.push(tag.to_string());
                 }
