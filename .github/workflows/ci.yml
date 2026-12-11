@@ -108,7 +108,7 @@ jobs:
       - name: Build the packages from stand-in binaries
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
-          dist=target/fake
+          dist=target/package
           mkdir -p "$dist/engine-licenses"
           printf '#!/bin/sh\necho "quickrest 0.0.0"\nexec sleep infinity\n' > "$dist/quickrest"
           printf '#!/bin/sh\n' > "$dist/quickrest-engine"
@@ -116,7 +116,7 @@ jobs:
           cp LICENSE README.md SECURITY.md CHANGELOG.md "$dist/"
           touch "$dist/engine-licenses/LICENSE"
           for format in deb rpm archlinux; do
-            VERSION=0.0.0 ARCH=amd64 DIST="$dist" "$(go env GOPATH)/bin/nfpm" package \
+            VERSION=0.0.0 ARCH=amd64 "$(go env GOPATH)/bin/nfpm" package \
               -f packaging/nfpm.yaml -p "$format" -t target/
           done
       - name: Install, update and remove the .deb

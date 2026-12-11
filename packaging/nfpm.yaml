@@ -1,10 +1,11 @@
 # The .deb, .rpm and Arch packages, built by release.yml with nfpm from the static
 # binaries of the release tarball (one package per architecture fits every distribution):
 #
-#   VERSION=1.2.3 ARCH=amd64 DIST=dist/quickrest-v1.2.3-linux-x86_64 \
-#     nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+#   cp -r dist/quickrest-v1.2.3-linux-x86_64 target/package
+#   VERSION=1.2.3 ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
 #
-# DIST is the extracted tarball. ARCH is nfpm's name (amd64, arm64): nfpm turns it into
+# target/package holds the files of the tarball (nfpm expands no variable in a file's
+# source, so the place is fixed). ARCH is nfpm's name (amd64, arm64): nfpm turns it into
 # each format's own (x86_64, aarch64).
 name: quickrest
 arch: ${ARCH}
@@ -31,10 +32,10 @@ recommends:
   - logrotate
 
 contents:
-  - src: ${DIST}/quickrest
+  - src: target/package/quickrest
     dst: /usr/bin/quickrest
     file_info: {mode: 0755}
-  - src: ${DIST}/quickrest-engine
+  - src: target/package/quickrest-engine
     dst: /usr/libexec/quickrest/quickrest-engine
     file_info: {mode: 0755}
   - src: packaging/first-start
@@ -54,15 +55,15 @@ contents:
   - src: packaging/env.example
     dst: /usr/share/doc/quickrest/env.example
     file_info: {mode: 0644}
-  - src: ${DIST}/README.md
+  - src: target/package/README.md
     dst: /usr/share/doc/quickrest/README.md
-  - src: ${DIST}/SECURITY.md
+  - src: target/package/SECURITY.md
     dst: /usr/share/doc/quickrest/SECURITY.md
-  - src: ${DIST}/CHANGELOG.md
+  - src: target/package/CHANGELOG.md
     dst: /usr/share/doc/quickrest/CHANGELOG.md
-  - src: ${DIST}/LICENSE
+  - src: target/package/LICENSE
     dst: /usr/share/licenses/quickrest/LICENSE
-  - src: ${DIST}/engine-licenses
+  - src: target/package/engine-licenses
     dst: /usr/share/licenses/quickrest/engine
     type: tree
 

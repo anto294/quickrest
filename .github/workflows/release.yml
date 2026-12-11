@@ -84,8 +84,10 @@ jobs:
           # A tag v1.2.3 gives 1.2.3; a dry run, 0.0.0~dev.
           version="${VERSION#v}"
           case "$version" in [0-9]*) ;; *) version="0.0.0-dev" ;; esac
+          rm -rf target/package
+          cp -r "dist/$name" target/package
           for format in deb rpm archlinux; do
-            VERSION="$version" ARCH="$pkgarch" DIST="dist/$name" \
+            VERSION="$version" ARCH="$pkgarch" \
               "$(go env GOPATH)/bin/nfpm" package -f packaging/nfpm.yaml -p "$format" -t dist/
           done
           # The image takes the same binaries.
