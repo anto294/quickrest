@@ -7,6 +7,11 @@
 //   Operations
 // ---------------------------
 
+// The sources of the log lines, the audit (every change made through the API) first.
+const LOG_SOURCES = ["audit", "quickrest", "scheduler", "restic", "rclone", "hook", "alerts", "gateway"];
+// The lines of the log the page keeps.
+const LOG_KEPT = 3000;
+
 // The operations loaded as a CSV file: one row each, for an audit or a spreadsheet.
 function exportOperations(ops) {
   const iso = (seconds) => (seconds ? new Date(seconds * 1000).toISOString() : "");
@@ -151,14 +156,23 @@ async function calendarPane(pane) {
 // The live log: new lines every few seconds while it is shown.
 async function logPane(pane) {
   const pre = el("pre", { class: "log tall" });
-  const filter = textInput("", { type: "search", placeholder: t("log.filter") });
+  const filter = textInput("", { type: "search", placeholder: t("log.filter"), "aria-label": t("log.filter") });
+  const sources = select([["", t("log.all_sources")], ...LOG_SOURCES.map((s) => [s, t(`log.source_${s}`)])], "", { "aria-label": t("log.source") });
   let seq = 0;
   let lines = [];
-  const holder = el("div", { class: "stack" }, filter, pre);
-  const draw = () => {
+  // The lines the filters let through.
+  const shown = () => {
     const wanted = filter.value.toLowerCase();
+    return lines.filter((l) => (!sources.value || l.source === sources.value) && (!wanted || l.shown.toLowerCase().includes(wanted)));
+  };
+  const exportLines = button(t("action.export_csv"), () => {
+    const rows = shown().map((l) => [new Date(l.time * 1000).toISOString(), l.source, l.text]);
+    saveFile(csvText([["time", "source", "text"], ...rows]), datedName(`quickrest-log${sources.value ? `-${sources.value}` : ""}`, "csv"), "text/csv");
+  }, "secondary small", "download");
+  const holder = el("div", { class: "stack" }, el("div", { class: "list-tools" }, el("label", { class: "search" }, icon("search"), filter), sources, el("span", { class: "spacer" }), exportLines), pre);
+  const draw = () => {
     const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
-    pre.textContent = (wanted ? lines.filter((l) => l.toLowerCase().includes(wanted)) : lines).join("\n");
+    pre.textContent = shown().map((l) => l.shown).join("\n");
     if (atEnd) pre.scrollTop = pre.scrollHeight;
   };
   holder.dataset.live = "1";
@@ -166,13 +180,14 @@ async function logPane(pane) {
     const answer = await api("GET", `/api/v1/logs?since=${seq}`);
     if (!answer.ok) return;
     for (const line of answer.data) {
-      lines.push(`${new Date(line.time * 1000).toLocaleTimeString(I18N.locale)} [${line.source}] ${line.text}`);
+      lines.push({ ...line, shown: `${new Date(line.time * 1000).toLocaleTimeString(I18N.locale)} [${line.source}] ${line.text}` });
       seq = Math.max(seq, line.seq);
     }
-    lines = lines.slice(-3000);
+    lines = lines.slice(-LOG_KEPT);
     draw();
   };
   filter.addEventListener("input", draw);
+  sources.addEventListener("change", draw);
   pane.append(holder);
   await holder.refresh();
   pre.scrollTop = pre.scrollHeight;
