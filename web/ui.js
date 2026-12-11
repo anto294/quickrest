@@ -479,19 +479,6 @@ function tabs(list, chosen, onchoose) {
 //   Charts
 // ---------------------------
 
-// A ring showing a fraction, with its text inside.
-function gauge(fraction, label) {
-  const r = 42;
-  const length = 2 * Math.PI * r;
-  const value = typeof fraction === "number" ? Math.max(0, Math.min(1, fraction)) : 0;
-  const tone = typeof fraction !== "number" ? "muted" : value >= 0.95 ? "ok" : value >= 0.8 ? "warn" : "bad";
-  return el("div", { class: `gauge ${tone}` },
-    svg("svg", { viewBox: "0 0 100 100", "aria-hidden": "true" },
-      svg("circle", { cx: 50, cy: 50, r, class: "gauge-track" }),
-      svg("circle", { cx: 50, cy: 50, r, class: "gauge-value", "stroke-dasharray": `${value * length} ${length}`, transform: "rotate(-90 50 50)" })),
-    el("div", { class: "gauge-text" }, el("strong", { text: percent(fraction) }), el("small", { text: label })));
-}
-
 // Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]].
 function stackedBars(columns, keys, title) {
   const height = 120;

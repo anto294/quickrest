@@ -54,9 +54,9 @@ async function loadStatus() {
   return true;
 }
 
-// Read the dashboard of the last 30 days.
+// Read the dashboard of the last 90 days.
 async function loadBoard() {
-  const answer = await api("GET", "/api/v1/dashboard?days=30");
+  const answer = await api("GET", "/api/v1/dashboard?days=90");
   if (answer.ok) STATE.board = answer.data;
   return answer.ok;
 }
