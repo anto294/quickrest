@@ -93,6 +93,14 @@ To tick what a plan backs up and untick what it leaves out, the page needs the n
 
 The login page shows only the username and the password. When they are right and the second factor is on, the gateway answers `code_required` without opening a session, and only then the page asks for the code. Only someone who knows the password learns that a code is needed; a wrong code still counts as a failed login, and the code is still checked only after a right password, so a wrong password never uses up the owner's code.
 
+## Email notifications never in clear text, with no new dependency
+
+Email is sent by a small SMTP client of quickrest's own over tokio and rustls, which the binary has already: a mail crate would bring far more code than the few commands needed. The connection is TLS from the start (port 465) or STARTTLS, which is then required: a server that does not offer it gets nothing, not even the login. Anything the server sends before the TLS handshake is dropped with the session (STARTTLS injection). The server is reached like the other notification addresses (not the server itself, not link-local), its certificate is checked against the system's authorities, and the addresses, checked when saved, cannot carry a line break into a command or a header. The password is a secret like the others: never sent back to the page, in the recovery kit.
+
+## Changing the global key needs a typed phrase
+
+Changing a global key that is set changes the key of every repository on it: a mistake there is the most expensive one quickrest can make. Besides the password (and the code), the core wants the phrase `CHANGE THE GLOBAL KEY` in the request, and the page lets you press the button only after a few seconds of reading what it does.
+
 ## Interactive schedules
 
 Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.

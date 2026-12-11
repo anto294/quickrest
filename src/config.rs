@@ -51,7 +51,13 @@ pub const STORAGE_KINDS: &[&str] = &["local", "rest", "rclone"];
 /// restic's compression modes.
 const COMPRESSION: &[&str] = &["auto", "off", "max"];
 /// The notification formats.
-pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slack"];
+pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slack", "email"];
+/// How an email server is reached: TLS from the start (465), or STARTTLS, always required (587).
+pub const EMAIL_SECURITY: &[&str] = &["tls", "starttls"];
+/// Recipients of the emails, at most.
+const MAX_EMAIL_TO: usize = 10;
+/// The longest email address (RFC 5321).
+const MAX_EMAIL: usize = 254;
 /// When to notify.
 const NOTIFY_ON: &[&str] = &["failure", "always", "never"];
 /// The languages of the notifications (those of the page).
@@ -124,6 +130,14 @@ pub static HOOK_NAME: LazyLock<Regex> = LazyLock::new(|| whole("[A-Za-z0-9_][A-Z
 static SIZE: LazyLock<Regex> = LazyLock::new(|| whole("[0-9]{1,12}[KMGT]?"));
 /// --keep-within (never empty: Checker::pattern checks only a value given).
 static WITHIN: LazyLock<Regex> = LazyLock::new(|| whole("(?:[0-9]{1,5}y)?(?:[0-9]{1,5}m)?(?:[0-9]{1,5}d)?(?:[0-9]{1,6}h)?"));
+/// An email address: no space, quote, bracket or line break, one @, a domain with a dot.
+static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
+    whole(
+        r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,62}[A-Za-z0-9])?)+",
+    )
+});
+/// A host name or an IPv4 address.
+static HOST: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"));
 /// --read-data-subset.
 static SUBSET: LazyLock<Regex> =
     LazyLock::new(|| whole(r"[0-9]{1,3}(?:\.[0-9]{1,3})?%|[1-9][0-9]{0,4}/[1-9][0-9]{0,4}|\*/[1-9][0-9]{0,2}"));
@@ -662,19 +676,37 @@ pub struct Settings {
     pub notify_language: String,
     /// Heavy operations at once on the whole node.
     pub max_concurrent: i64,
+    /// The email server (format "email"); its password is in the vault.
+    pub email_host: String,
+    /// Its port.
+    pub email_port: i64,
+    /// One of EMAIL_SECURITY.
+    pub email_security: String,
+    /// The user name on it, empty to send without logging in.
+    pub email_user: String,
+    /// The sender's address.
+    pub email_from: String,
+    /// The recipients.
+    pub email_to: Vec<String>,
 }
 
 // ---------------------------
 //   Settings Default
 // ---------------------------
 impl Default for Settings {
-    /// ntfy, on failure, in English, four at a time.
+    /// ntfy, on failure, in English, four at a time; email over TLS on 465.
     fn default() -> Self {
         Self {
             notify_format: "ntfy".into(),
             notify_on: "failure".into(),
             notify_language: "en".into(),
             max_concurrent: 4,
+            email_host: String::new(),
+            email_port: 465,
+            email_security: "tls".into(),
+            email_user: String::new(),
+            email_from: String::new(),
+            email_to: Vec::new(),
         }
     }
 }
@@ -1346,12 +1378,44 @@ fn retention_of(data: Option<&Value>, parent: &mut Checker<'_>) -> Retention {
 pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
     let data = object(data)?;
     let mut check = Checker::new(data, "");
-    let settings = Settings {
-        notify_format: check.choice("notify_format", "ntfy", NOTIFY_FORMATS),
+    let notify_format = check.choice("notify_format", "ntfy", NOTIFY_FORMATS);
+    let email = notify_format == "email";
+    let mut settings = Settings {
+        notify_format,
         notify_on: check.choice("notify_on", "failure", NOTIFY_ON),
         notify_language: check.choice("notify_language", "en", LANGUAGES),
         max_concurrent: check.number("max_concurrent", 1, 1, MAX_CONCURRENT),
+        email_host: check.text("email_host", "", email, 253),
+        email_port: check.number("email_port", 465, 1, 65535),
+        email_security: check.choice("email_security", "tls", EMAIL_SECURITY),
+        email_user: check.text("email_user", "", false, 256),
+        email_from: check.text("email_from", "", email, MAX_EMAIL),
+        email_to: Vec::new(),
     };
+    if !settings.email_host.is_empty()
+        && (!HOST.is_match(&settings.email_host) || notify::forbidden_host(&settings.email_host))
+    {
+        let code = if HOST.is_match(&settings.email_host) {
+            "notify_address_forbidden"
+        } else {
+            "host_invalid"
+        };
+        check.problem("email_host", code, Value::Null);
+    }
+    if !settings.email_from.is_empty() && !EMAIL.is_match(&settings.email_from) {
+        check.problem("email_from", "email_invalid", Value::Null);
+    }
+    for (index, item) in check.items("email_to", MAX_EMAIL_TO).iter().enumerate() {
+        match item.as_str().map(str::trim) {
+            Some(address) if address.len() <= MAX_EMAIL && EMAIL.is_match(address) => {
+                settings.email_to.push(address.to_string());
+            }
+            _ => check.problem(&format!("email_to.{index}"), "email_invalid", Value::Null),
+        }
+    }
+    if email && settings.email_to.is_empty() && !check.problems.iter().any(|p| p.field.starts_with("email_to")) {
+        check.problem("email_to", "required", Value::Null);
+    }
     if check.problems.is_empty() {
         Ok(settings)
     } else {
@@ -1742,6 +1806,39 @@ mod tests {
         let settings =
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
         assert_eq!(settings.notify_language, "en");
+        let email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_port": 587, "email_security": "starttls",
+            "email_user": "me", "email_from": "backup@example.com", "email_to": ["a@example.com", " b@example.org "]});
+        let settings = settings_from_json(&email).unwrap();
+        assert_eq!(settings.email_to, ["a@example.com", "b@example.org"]);
+        assert_eq!(settings.email_security, "starttls");
+        let fields = |data: Value| -> Vec<String> {
+            settings_from_json(&data)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| format!("{}:{}", p.field, p.code))
+                .collect()
+        };
+        assert_eq!(
+            fields(json!({"notify_format": "email"})),
+            ["email_host:required", "email_from:required", "email_to:required"]
+        );
+        assert_eq!(
+            fields(
+                json!({"notify_format": "email", "email_host": "localhost", "email_from": "a@b", "email_to": ["x\r\nBcc: y@z.com", 5]})
+            ),
+            [
+                "email_host:notify_address_forbidden",
+                "email_from:email_invalid",
+                "email_to.0:email_invalid",
+                "email_to.1:email_invalid"
+            ]
+        );
+        assert_eq!(
+            fields(
+                json!({"notify_format": "email", "email_host": "a b", "email_from": "a@b.c", "email_to": ["c@d.e"], "email_security": "none"})
+            ),
+            ["email_security:choice_invalid", "email_host:host_invalid"]
+        );
         let problems = settings_from_json(&json!({"notify_on": "sometimes", "max_concurrent": 99})).unwrap_err();
         assert_eq!(codes(&problems), vec!["choice_invalid", "number_range"]);
         assert_eq!(check_web_url(""), None);

@@ -133,6 +133,7 @@ pub fn bundle(config: &Config, vault: &Vault, host: &str) -> Value {
         "secrets": {
             "storages": storages,
             "notify_url": vault.notify_url(),
+            "email_password": vault.email_password(),
             "healthchecks": healthchecks,
         },
     });

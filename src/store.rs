@@ -305,6 +305,7 @@ impl Store {
             .collect();
         let mut settings = serde_json::to_value(&config.settings).unwrap_or_default();
         settings["notify_set"] = json!(!vault.notify_url().is_empty());
+        settings["email_password_set"] = json!(!vault.email_password().is_empty());
         settings["global_key_set"] = json!(!vault.global_password().is_empty());
         json!({
             "settings": settings,
@@ -509,6 +510,7 @@ impl Store {
         let mut change = Change {
             global_password: Some(global_key.to_string()),
             notify_url: Some(secrets["notify_url"].as_str().unwrap_or_default().to_string()),
+            email_password: Some(secrets["email_password"].as_str().unwrap_or_default().to_string()),
             drop_storages: current
                 .storages
                 .iter()
@@ -688,6 +690,15 @@ impl Store {
                 None
             }
         };
+        // The email password: null or missing keeps it, "" removes it.
+        let email_password = match data.get("email_password") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(password)) if check_secret(password) => Some(password.clone()),
+            Some(_) => {
+                problems.push(Problem::new("email_password", "secret_invalid", Value::Null));
+                None
+            }
+        };
         let settings = match settings {
             Some(settings) if problems.is_empty() => settings,
             _ => return Err(StoreError::problems(problems)),
@@ -698,6 +709,7 @@ impl Store {
             next,
             Change {
                 notify_url: url,
+                email_password,
                 ..Change::default()
             },
             None,
@@ -1169,6 +1181,23 @@ pub mod tests {
             codes(store.save_settings(&json!({"notify_url": 1})).await.unwrap_err()),
             vec!["url_invalid"]
         );
+        // The email password: kept apart, kept when not sent, removed by "".
+        let email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_from": "q@example.com", "email_to": ["me@example.com"]});
+        let mut with_password = email.clone();
+        with_password["email_password"] = json!("smtp-secret");
+        store.save_settings(&with_password).await.unwrap();
+        assert_eq!(store.vault().email_password(), "smtp-secret");
+        assert_eq!(store.public()["settings"]["email_password_set"], true);
+        store.save_settings(&email).await.unwrap();
+        assert_eq!(store.vault().email_password(), "smtp-secret");
+        with_password["email_password"] = json!(5);
+        assert_eq!(
+            codes(store.save_settings(&with_password).await.unwrap_err()),
+            vec!["secret_invalid"]
+        );
+        with_password["email_password"] = json!("");
+        store.save_settings(&with_password).await.unwrap();
+        assert_eq!(store.vault().email_password(), "");
     }
 
     #[tokio::test]

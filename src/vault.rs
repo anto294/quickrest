@@ -49,6 +49,9 @@ struct Data {
     storages: BTreeMap<String, BTreeMap<String, String>>,
     /// Where notifications go.
     notify_url: String,
+    /// The password on the email server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    email_password: String,
     /// The key of every repository without its own.
     global_password: String,
     /// The fingerprint of the last recovery kit saved, empty for none.
@@ -86,6 +89,8 @@ pub struct Change {
     pub storages: BTreeMap<String, StorageChange>,
     /// The notification address (None keeps it).
     pub notify_url: Option<String>,
+    /// The password on the email server (None keeps it).
+    pub email_password: Option<String>,
     /// The global key (None keeps it).
     pub global_password: Option<String>,
     /// Repositories forgotten.
@@ -208,6 +213,7 @@ impl Vault {
                 .map(|(k, v)| (k, strings(Some(&v))))
                 .collect(),
             notify_url: text_of(&value, "notify_url"),
+            email_password: text_of(&value, "email_password"),
             global_password: text_of(&value, "global_password"),
             kit_saved: text_of(&value, "kit_saved"),
         };
@@ -269,6 +275,11 @@ impl Vault {
     /// The notification address, empty for none.
     pub fn notify_url(&self) -> &str {
         &self.data.notify_url
+    }
+
+    /// The password on the email server, empty for none.
+    pub fn email_password(&self) -> &str {
+        &self.data.email_password
     }
 
     /// A copy with the change applied, not saved: what a check of a new repository uses.
@@ -333,6 +344,9 @@ impl Vault {
         }
         if let Some(url) = &change.notify_url {
             self.data.notify_url.clone_from(url);
+        }
+        if let Some(password) = &change.email_password {
+            self.data.email_password.clone_from(password);
         }
         if let Some(password) = &change.global_password {
             self.data.global_password.clone_from(password);

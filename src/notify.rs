@@ -59,7 +59,7 @@ pub struct NotifyError {
 // ---------------------------
 impl NotifyError {
     /// A failure to deliver.
-    fn failed(text: impl Into<String>) -> Self {
+    pub fn failed(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             code: NOTIFY_FAILED,
@@ -291,23 +291,46 @@ async fn deliver(
         _ => return Err(NotifyError::failed("not an http or https address")),
     };
     let port = url.port_or_known_default().unwrap_or(if https { 443 } else { 80 });
-    let (addresses, server_name) = match url.host() {
-        Some(Host::Ipv4(ip)) => (vec![SocketAddr::new(IpAddr::V4(ip), port)], ServerName::from(IpAddr::V4(ip))),
-        Some(Host::Ipv6(ip)) => (vec![SocketAddr::new(IpAddr::V6(ip), port)], ServerName::from(IpAddr::V6(ip))),
-        Some(Host::Domain(name)) => {
-            // localhost is the server itself, whatever the resolver says.
-            if forbidden_host(name) && forbidden(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
-                return Err(NotifyError::forbidden(
-                    "a forbidden address (the server itself, or link-local)",
-                ));
-            }
-            let found = tokio::net::lookup_host((name, port))
-                .await
-                .map_err(|_| NotifyError::failed("cannot resolve the name"))?;
-            let server_name = ServerName::try_from(name.to_string()).map_err(|_| NotifyError::failed("not a host name"))?;
-            (found.collect(), server_name)
-        }
+    let host = match url.host() {
+        Some(Host::Ipv4(ip)) => ip.to_string(),
+        Some(Host::Ipv6(ip)) => ip.to_string(),
+        Some(Host::Domain(name)) => name.to_string(),
         None => return Err(NotifyError::failed("no host")),
+    };
+    let (stream, server_name) = connect(&host, port, forbidden).await?;
+    if !https {
+        return exchange(stream, url, body, content_type, headers).await;
+    }
+    let tls = tls_over(stream, server_name).await?;
+    exchange(tls, url, body, content_type, headers).await
+}
+
+// ---------------------------
+//   connect
+// ---------------------------
+/// A TCP connection to host (a name or an IP address) on port, to an address forbidden allows, and its name for TLS.
+///
+/// Every address the name resolves to is checked, and the one connected to is one of
+/// those checked: a resolver that answers differently later cannot slip past.
+pub async fn connect(
+    host: &str,
+    port: u16,
+    forbidden: fn(IpAddr) -> bool,
+) -> Result<(TcpStream, ServerName<'static>), NotifyError> {
+    let (addresses, server_name) = if let Ok(ip) = host.trim_start_matches('[').trim_end_matches(']').parse::<IpAddr>() {
+        (vec![SocketAddr::new(ip, port)], ServerName::from(ip))
+    } else {
+        // localhost is the server itself, whatever the resolver says.
+        if forbidden_host(host) && forbidden(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+            return Err(NotifyError::forbidden(
+                "a forbidden address (the server itself, or link-local)",
+            ));
+        }
+        let found = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| NotifyError::failed("cannot resolve the name"))?;
+        let server_name = ServerName::try_from(host.to_string()).map_err(|_| NotifyError::failed("not a host name"))?;
+        (found.collect(), server_name)
     };
     let allowed: Vec<SocketAddr> = addresses.iter().copied().filter(|a| !forbidden(a.ip())).collect();
     if allowed.is_empty() {
@@ -318,21 +341,25 @@ async fn deliver(
     let mut last_error = String::from("cannot connect");
     for address in allowed {
         match TcpStream::connect(address).await {
-            Ok(stream) => {
-                if !https {
-                    return exchange(stream, url, body, content_type, headers).await;
-                }
-                let connector = tokio_rustls::TlsConnector::from(Arc::clone(&TLS_CONFIG));
-                let tls = connector
-                    .connect(server_name.clone(), stream)
-                    .await
-                    .map_err(|err| NotifyError::failed(format!("TLS: {err}")))?;
-                return exchange(tls, url, body, content_type, headers).await;
-            }
+            Ok(stream) => return Ok((stream, server_name)),
             Err(err) => last_error = format!("cannot connect: {err}"),
         }
     }
     Err(NotifyError::failed(last_error))
+}
+
+// ---------------------------
+//   tls_over
+// ---------------------------
+/// TLS over a connection, checked against the system's certificate authorities for name.
+pub async fn tls_over<S>(stream: S, name: ServerName<'static>) -> Result<tokio_rustls::client::TlsStream<S>, NotifyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    tokio_rustls::TlsConnector::from(Arc::clone(&TLS_CONFIG))
+        .connect(name, stream)
+        .await
+        .map_err(|err| NotifyError::failed(format!("TLS: {err}")))
 }
 
 /// The TLS client settings: the system's certificate authorities.
