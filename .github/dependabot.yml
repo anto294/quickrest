@@ -1,4 +1,4 @@
-# Dependabot: the Rust crates and the actions of the workflows, once a week, grouped so
+# Dependabot: the Rust crates, the actions of the workflows and the image base, once a week, grouped so
 # that one pull request carries the minor updates. The engine's Go modules follow the
 # pinned restic and rclone versions (engine/build.sh update); the daily audit watches them.
 version: 2
@@ -26,3 +26,11 @@ updates:
     commit-message:
       prefix: ci
 
+
+  - package-ecosystem: docker
+    directory: /packaging
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: image

@@ -1,0 +1,20 @@
+#!/bin/sh
+# Print the address of the web UI and, on a first start, the setup code from the log.
+# Called by the installers; safe to run by hand: /usr/libexec/quickrest/first-start
+set -u
+
+port=$(sed -n 's/^WEBUI_PORT=//p' /etc/quickrest/env 2>/dev/null | tail -n 1)
+code=""
+tries=0
+while [ "$tries" -lt 15 ] && [ -z "$code" ]; do
+    code=$(journalctl -u quickrest.service -b --no-pager -o cat 2>/dev/null \
+        | sed -n 's/.*enter this setup code: \([^ ]*\).*/\1/p' | tail -n 1)
+    [ -n "$code" ] && break
+    tries=$((tries + 1))
+    sleep 1
+done
+printf 'quickrest: https://%s:%s\n' "$(hostname -f 2>/dev/null || hostname)" "${port:-28470}"
+if [ -n "$code" ]; then
+    printf 'Setup code: %s (a new one at every start: journalctl -u quickrest)\n' "$code"
+fi
+printf 'Settings: /etc/quickrest/env   Data: /var/lib/quickrest   Logs: journalctl -u quickrest\n'

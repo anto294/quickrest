@@ -86,6 +86,49 @@ jobs:
             exit 1
           fi
 
+  packaging:
+    name: Packaging scripts and packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --shell=sh packaging/install.sh packaging/get.sh packaging/first-start \
+            packaging/scripts/*.sh
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: engine/go.mod
+          cache: false
+      - name: Build the packages from stand-in binaries
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          dist=target/fake
+          mkdir -p "$dist/engine-licenses"
+          printf '#!/bin/sh\necho "quickrest 0.0.0"\nexec sleep infinity\n' > "$dist/quickrest"
+          printf '#!/bin/sh\n' > "$dist/quickrest-engine"
+          chmod 0755 "$dist/quickrest" "$dist/quickrest-engine"
+          cp LICENSE README.md SECURITY.md CHANGELOG.md "$dist/"
+          touch "$dist/engine-licenses/LICENSE"
+          for format in deb rpm archlinux; do
+            VERSION=0.0.0 ARCH=amd64 DIST="$dist" "$(go env GOPATH)/bin/nfpm" package \
+              -f packaging/nfpm.yaml -p "$format" -t target/
+          done
+      - name: Install, update and remove the .deb
+        run: |
+          deb=$(ls target/quickrest_*_amd64.deb)
+          dpkg-deb --info "$deb"
+          sudo apt-get install -y "./$deb"
+          id quickrest
+          test "$(stat -c %a /etc/quickrest/env)" = 600
+          systemctl is-enabled quickrest.service
+          sudo apt-get install -y --reinstall "./$deb"
+          sudo apt-get purge -y quickrest
+          ! id quickrest
+          test ! -e /etc/quickrest
+
   coverage:
     name: Coverage
     runs-on: ubuntu-latest

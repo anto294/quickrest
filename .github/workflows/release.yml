@@ -60,11 +60,40 @@ jobs:
           mkdir -p "dist/$name"
           cp "target/$TARGET/release/quickrest" target/engine/quickrest-engine "dist/$name/"
           cp LICENSE README.md SECURITY.md CHANGELOG.md "dist/$name/"
+          cp packaging/install.sh packaging/quickrest.service packaging/env.example \
+            packaging/first-start "dist/$name/"
           cp -r target/engine/licenses "dist/$name/engine-licenses"
           # Same bytes for the same sources: fixed owner, order and times.
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -C dist -czf "dist/$name.tar.gz" "$name"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: engine/go.mod
+          cache: false
+      - name: Packages (.deb, .rpm, Arch)
+        env:
+          ARCH: ${{ matrix.arch }}
+          VERSION: ${{ github.ref_name }}
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          name="quickrest-${VERSION}-linux-${ARCH}"
+          case "$ARCH" in x86_64) pkgarch=amd64 ;; aarch64) pkgarch=arm64 ;; esac
+          # A tag v1.2.3 gives 1.2.3; a dry run, 0.0.0~dev.
+          version="${VERSION#v}"
+          case "$version" in [0-9]*) ;; *) version="0.0.0-dev" ;; esac
+          for format in deb rpm archlinux; do
+            VERSION="$version" ARCH="$pkgarch" DIST="dist/$name" \
+              "$(go env GOPATH)/bin/nfpm" package -f packaging/nfpm.yaml -p "$format" -t dist/
+          done
+          # The image takes the same binaries.
+          mkdir -p "image/$pkgarch"
+          cp "dist/$name/quickrest" "dist/$name/quickrest-engine" "image/$pkgarch/"
           rm -r "dist/$name"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image-${{ matrix.arch }}
+          path: image/
+          retention-days: 7
       - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-cyclonedx
@@ -111,6 +140,9 @@ jobs:
         with:
           subject-path: |
             dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
             dist/*.json
             dist/SHA256SUMS
       - uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
@@ -121,5 +153,62 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             dist/*.tar.gz
+            dist/*.deb
+            dist/*.rpm
+            dist/*.pkg.tar.zst
             dist/*.json
             dist/SHA256SUMS
+
+  image:
+    name: Container image
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: image-*
+          path: image
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ghcr.io/${{ github.repository }}
+          # latest only for a final release, never for a pre-release (v1.2.3-rc.1).
+          flavor: latest=false
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+      - id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: image
+          file: packaging/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          provenance: mode=max
+          sbom: true
+          build-args: APP_VERSION=${{ github.ref_name }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ github.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true

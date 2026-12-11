@@ -1,0 +1,48 @@
+[Unit]
+Description=quickrest (web UI for restic backups)
+Documentation=https://github.com/anto294/quickrest
+After=network-online.target local-fs.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=CONFIG_DIR=/var/lib/quickrest
+Environment=ENGINE_BIN=/usr/libexec/quickrest/quickrest-engine
+# Values in this file win over the ones above.
+EnvironmentFile=-/etc/quickrest/env
+ExecStart=/usr/bin/quickrest
+StateDirectory=quickrest
+# 0711: the gateway's user may reach its own folder (web/), nothing else.
+StateDirectoryMode=0711
+# SIGTERM goes to the core, which stops the gateway and the running operations
+# (an interrupted backup is queued again at the next start).
+KillMode=mixed
+TimeoutStopSec=90
+Restart=on-failure
+RestartSec=5
+
+# The core is root because a backup reads everything and a restore writes owners back.
+# The web server itself runs as the quickrest user (the gateway). What root keeps here,
+# and nothing more: reading any file (DAC_READ_SEARCH), writing a restore and a local
+# repository whatever the owner (DAC_OVERRIDE, CHOWN, FOWNER, FSETID), starting the
+# gateway as its user (SETUID, SETGID) and stopping it (KILL).
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_CHOWN CAP_FOWNER CAP_FSETID CAP_SETUID CAP_SETGID CAP_KILL
+ProtectSystem=full
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+PrivateTmp=true
+PrivateDevices=true
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+SystemCallArchitectures=native
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+
+[Install]
+WantedBy=multi-user.target

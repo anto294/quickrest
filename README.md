@@ -40,9 +40,58 @@ Two processes from one binary:
 
 What the core may read and write is set by the environment, never by the web UI: `BACKUP_ROOTS`, `RESTORE_ROOTS`, `REPO_ROOTS`. A gateway taken over cannot widen them. More in [SECURITY.md](SECURITY.md) and [docs/architecture.md](docs/architecture.md).
 
+## Install
+
+No release is published yet: these are the ways a release will install. Every release
+carries static binaries for x86_64 and aarch64 (restic and rclone built in), their
+checksums and build provenance (`gh attestation verify <file> --repo anto294/quickrest`).
+Each way creates the `quickrest` user, installs the systemd service, keeps the settings in
+`/etc/quickrest/env` (0600) and the data in `/var/lib/quickrest`, and prints the address
+and the first setup code.
+
+### Ubuntu 24.04 and 26.04 (APT)
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://anto294.github.io/quickrest/quickrest.asc | sudo tee /etc/apt/keyrings/quickrest.asc >/dev/null
+sudo tee /etc/apt/sources.list.d/quickrest.sources >/dev/null <<SOURCES
+Types: deb
+URIs: https://anto294.github.io/quickrest
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: main
+Signed-By: /etc/apt/keyrings/quickrest.asc
+SOURCES
+sudo apt update && sudo apt install quickrest
+```
+
+Update with `sudo apt upgrade`; remove with `sudo apt remove quickrest` (settings and data
+kept) or `sudo apt purge quickrest` (settings, data and the user removed too).
+
+### Other distributions
+
+- **Debian, Fedora/RHEL, Arch:** the `.deb`, `.rpm` and `.pkg.tar.zst` of the release
+  (`apt install ./quickrest_*.deb`, `dnf install ./quickrest-*.rpm`, `pacman -U quickrest-*.pkg.tar.zst`).
+- **Any distribution with systemd (bare metal, VM, LXC):** the tarball with its `install.sh`,
+  or `get.sh`, which downloads the latest release, checks it and runs `install.sh`:
+
+  ```bash
+  curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
+  sudo sh get.sh              # install or update
+  ```
+
+  From an extracted tarball: `sudo ./install.sh` (install or update), `--no-start`,
+  `--uninstall` (settings and data kept), `--purge` (everything removed). The repositories
+  holding the backups are never touched.
+- **Container:** `ghcr.io/anto294/quickrest`, see [packaging/docker-compose.yml](packaging/docker-compose.yml).
+  Mount what to back up under `/source` (read only); `/config` holds the data.
+
+In an LXC container, the service's sandboxing (`PrivateTmp`, `ProtectSystem`, …) needs
+nesting on (the default for new Proxmox containers); backing up the host's files needs
+them mounted into the container.
+
 ## Building from source
 
-There is no package and no image yet. You need Rust 1.85 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
+You need Rust 1.85 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
 
 ```bash
 git clone https://github.com/anto294/quickrest.git

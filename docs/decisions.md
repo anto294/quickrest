@@ -126,3 +126,11 @@ Its snapshot can be browsed in the page like any other, and it holds the storage
 ## Signed releases, no automatic updates
 
 A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.
+
+## One set of binaries, every way to install
+
+The release builds static binaries once per architecture, and every format carries those same bytes: the tarball with `install.sh`, the `.deb`, `.rpm` and Arch packages (nfpm, one package per architecture for every distribution: nothing in them links against the system), and the container image (Alpine pinned by digest, for CA certificates and time zones only). One build means one provenance to verify, and a bug found in one format is the same in all.
+
+The packages and `install.sh` share the systemd unit and its sandbox: the core keeps only the capabilities a backup and a restore need (read any file, write owners back, start and stop the gateway's user), the system folders are read only. A first install enables and starts the service and prints the setup code; an update restarts it only if it was running; a service the admin disabled stays disabled. Removing keeps the settings, the data and the user; purging removes them. The repositories are never touched by any of them.
+
+The APT repository for Ubuntu 24.04 and 26.04 is static files on GitHub Pages, rebuilt from the last three final releases after each one is published. Each package must match its release's checksums and build provenance before it enters the pool, and the indexes are signed with a key used for nothing else (`Signed-By` in the sources file, never a key trusted for every repository). Both suites share one pool, since the binaries do not depend on the release.

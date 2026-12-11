@@ -1,0 +1,102 @@
+# The APT repository on GitHub Pages, for Ubuntu 24.04 (noble) and 26.04 (resolute):
+# rebuilt from the .deb of the last releases whenever a release is published, and
+# signed with the repository's own key (secret APT_SIGNING_KEY, an armored private key
+# without passphrase used for nothing else; its public half is served as quickrest.asc).
+# The packages hold static binaries, so both suites share one pool.
+name: APT repository
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: apt-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build and sign
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Install the tools
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils gnupg
+      - name: Download the packages of the last releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          pool=site/pool/main/q/quickrest
+          mkdir -p "$pool"
+          # Final releases only, the newest three: an update and two to go back to. Each
+          # package must match its release's SHA256SUMS and build provenance.
+          for tag in $(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
+              --limit 3 --json tagName --jq '.[].tagName'); do
+            work="$RUNNER_TEMP/$tag"
+            mkdir -p "$work"
+            gh release download "$tag" --repo "$REPO" --pattern '*.deb' --pattern SHA256SUMS --dir "$work"
+            (cd "$work" && grep '\.deb$' SHA256SUMS | sha256sum -c --quiet -)
+            for deb in "$work"/*.deb; do
+              gh attestation verify "$deb" --repo "$REPO" >/dev/null
+            done
+            mv "$work"/*.deb "$pool/"
+          done
+          ls "$pool"
+      - name: Write the indexes
+        run: |
+          cd site
+          for suite in noble resolute; do
+            for arch in amd64 arm64; do
+              dir="dists/$suite/main/binary-$arch"
+              mkdir -p "$dir"
+              apt-ftparchive --arch "$arch" packages pool > "$dir/Packages"
+              gzip -9kn "$dir/Packages"
+            done
+            apt-ftparchive \
+              -o APT::FTPArchive::Release::Origin=quickrest \
+              -o APT::FTPArchive::Release::Label=quickrest \
+              -o APT::FTPArchive::Release::Suite="$suite" \
+              -o APT::FTPArchive::Release::Codename="$suite" \
+              -o APT::FTPArchive::Release::Architectures="amd64 arm64" \
+              -o APT::FTPArchive::Release::Components=main \
+              release "dists/$suite" > "dists/$suite/Release"
+          done
+      - name: Sign
+        env:
+          APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}
+        run: |
+          [ -n "$APT_SIGNING_KEY" ] || { echo "the secret APT_SIGNING_KEY is not set"; exit 1; }
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 0700 "$GNUPGHOME"
+          printf '%s\n' "$APT_SIGNING_KEY" | gpg --batch --import
+          fingerprint=$(gpg --batch --with-colons --list-secret-keys | awk -F: '/^fpr:/ {print $10; exit}')
+          gpg --batch --armor --export "$fingerprint" > site/quickrest.asc
+          for suite in noble resolute; do
+            gpg --batch --yes --local-user "$fingerprint" --clearsign \
+              -o "site/dists/$suite/InRelease" "site/dists/$suite/Release"
+            gpg --batch --yes --local-user "$fingerprint" --armor --detach-sign \
+              -o "site/dists/$suite/Release.gpg" "site/dists/$suite/Release"
+          done
+          rm -rf "$GNUPGHOME"
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: site
+
+  deploy:
+    name: Publish
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

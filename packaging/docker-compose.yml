@@ -1,0 +1,28 @@
+# quickrest in a container. Mount what to back up under /source (read only), where a
+# restore may write under /restore, and local repositories under /repositories.
+# The log shows the setup code at the first start: docker compose logs quickrest
+services:
+  quickrest:
+    image: ghcr.io/anto294/quickrest:latest
+    container_name: quickrest
+    restart: unless-stopped
+    ports:
+      - "28470:28470"
+    environment:
+      TZ: Europe/Rome
+      # Networks allowed to reach the port (private networks by default).
+      # WEBUI_ALLOW: 192.168.1.0/24
+    volumes:
+      - ./config:/config
+      - /home:/source/home:ro
+      - /etc:/source/etc:ro
+      - ./restore:/restore
+      - ./repositories:/repositories
+    # What root keeps in the container, and nothing more (see packaging/quickrest.service).
+    cap_drop: [ALL]
+    cap_add: [DAC_READ_SEARCH, DAC_OVERRIDE, CHOWN, FOWNER, FSETID, SETUID, SETGID, KILL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
