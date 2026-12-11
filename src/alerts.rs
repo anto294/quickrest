@@ -243,7 +243,7 @@ impl Notifier {
             texts(&settings.notify_language)
                 .get("notify.test")
                 .cloned()
-                .unwrap_or_else(|| "quickrest: test".into()),
+                .unwrap_or_else(|| "QuickRest: test".into()),
         );
         target.send(&text, false).await
     }
@@ -272,18 +272,18 @@ mod tests {
     fn messages_in_a_language() {
         assert_eq!(
             message(BACKUP, SUCCESS, None, None, "Docs", "en"),
-            "quickrest: Backup Docs completed"
+            "QuickRest: Backup Docs completed"
         );
         assert_eq!(
             message(PRUNE, FAILED, Some("repo_locked_x"), Some("locked"), "Main", "xx"),
-            "quickrest: Prune Main failed: locked"
+            "QuickRest: Prune Main failed: locked"
         );
         assert_eq!(message("odd", "odd", None, None, "N", "it"), "odd N: odd");
         assert_eq!(named("", "text".into()), "text");
         assert_eq!(named("Office", "text".into()), "[Office] text");
         assert_eq!(
             texts("en").get("notify.test").map(String::as_str),
-            Some("quickrest: test notification")
+            Some("QuickRest: test notification")
         );
         assert!(read_texts("none").is_empty());
     }
