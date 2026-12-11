@@ -583,7 +583,11 @@ impl Store {
         };
         // A broken install is what a copy is for: both files are replaced whole, so what
         // could not be read stops mattering. It is kept aside first, never lost.
-        if self.broken().is_some() {
+        let was = {
+            let state = self.read();
+            (state.error.clone(), state.vault.error.clone())
+        };
+        if was.0.is_some() || was.1.is_some() {
             let files = [self.path.clone(), self.read().vault.path().to_path_buf()];
             tokio::task::spawn_blocking(move || keep_aside(&files))
                 .await
@@ -593,7 +597,18 @@ impl Store {
             state.error = None;
             state.vault.error = None;
         }
-        self.save(restored, change, Some(tokens)).await?;
+        if let Err(err) = self.save(restored, change, Some(tokens)).await {
+            // Not replaced after all: what could not be read still cannot, and the install
+            // stays broken (nothing saved over it, no copy of its empty state).
+            let mut state = self.write();
+            if was.0.is_some() {
+                state.error = was.0;
+            }
+            if was.1.is_some() {
+                state.vault.error = was.1;
+            }
+            return Err(err);
+        }
         Ok(summary)
     }
 
@@ -898,11 +913,11 @@ fn plan_keys(plan: &Plan, old: Option<&Plan>, data: &Value, vault: &Vault) -> (B
 // ---------------------------
 //   keep_aside
 // ---------------------------
-/// Copy each file that exists to <name>.broken (blocking), so a restore over a broken
+/// Copy each regular file that exists to <name>.broken (blocking), so a restore over a broken
 /// install never destroys what someone may still want to read by hand.
 fn keep_aside(files: &[PathBuf]) -> io::Result<()> {
     for file in files {
-        if file.exists() {
+        if file.is_file() {
             let mut aside = file.as_os_str().to_owned();
             aside.push(".broken");
             std::fs::copy(file, PathBuf::from(aside))?;
@@ -1311,5 +1326,23 @@ pub mod tests {
         );
         assert!(dir.path().join("secrets.json.broken").exists());
         assert!(store_in(dir.path()).broken().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_mend_leaves_the_install_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = store_in(dir.path());
+        good.set_global_key("k").await.unwrap();
+        let copy = good.state_document("host", "manual");
+        drop(good);
+        // secrets.json cannot be read nor written over: a folder (not empty) in its place.
+        std::fs::remove_file(dir.path().join("secrets.json")).unwrap();
+        std::fs::create_dir_all(dir.path().join("secrets.json/x")).unwrap();
+        let store = store_in(dir.path());
+        assert!(store.broken().is_some());
+        assert!(store.replace_state(&copy).await.is_err());
+        assert!(dir.path().join("config.json.broken").exists(), "the save itself failed");
+        assert!(store.broken().is_some());
+        assert!(matches!(store.set_global_key("x").await, Err(StoreError::Broken)));
     }
 }
