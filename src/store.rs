@@ -402,7 +402,7 @@ impl Store {
         };
         if let (Some(storage), Some(old)) = (&storage, &old)
             && storage.kind != old.kind
-            && config.repos.iter().any(|r| r.storage == old.id)
+            && (config.repos.iter().any(|r| r.storage == old.id) || config.plans.iter().any(|p| p.source == old.id))
         {
             problems.push(Problem::new("kind", "storage_in_use", Value::Null));
         }
@@ -439,14 +439,15 @@ impl Store {
         Ok(storage)
     }
 
-    /// Remove a storage; refused while a plan uses it. The data in it stays.
+    /// Remove a storage; refused while a plan uses it, for a repository or as the storage it
+    /// backs up from. The data in it stays.
     pub async fn delete_storage(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
         if config.storage(id).is_none() {
             return Err(StoreError::not_found());
         }
-        if config.repos.iter().any(|r| r.storage == id) {
+        if config.repos.iter().any(|r| r.storage == id) || config.plans.iter().any(|p| p.source == id) {
             return Err(StoreError::Invalid(409, "storage_in_use", Vec::new()));
         }
         let mut next = (*config).clone();
@@ -1239,6 +1240,35 @@ pub mod tests {
         );
         assert_eq!(
             codes(store.delete_storage(&cloud.id).await.unwrap_err()),
+            vec!["storage_in_use"]
+        );
+        // A storage a plan only backs up from is in use too.
+        let source = store
+            .save_storage(None, &json!({"name": "Source", "kind": "rclone", "rclone_type": "b2"}))
+            .await
+            .unwrap();
+        plan_on(
+            &store,
+            dir.path(),
+            &rest.id,
+            "from",
+            json!({"source": source.id, "source_path": "x"}),
+        )
+        .await;
+        assert_eq!(
+            codes(store.delete_storage(&source.id).await.unwrap_err()),
+            vec!["storage_in_use"]
+        );
+        assert_eq!(
+            codes(
+                store
+                    .save_storage(
+                        Some(&source.id),
+                        &json!({"name": "Source", "kind": "rest", "location": "https://y.lan"})
+                    )
+                    .await
+                    .unwrap_err()
+            ),
             vec!["storage_in_use"]
         );
         let data = dir.path().join("data").to_string_lossy().into_owned();
