@@ -98,9 +98,12 @@ jobs:
         run: |
           shellcheck --shell=sh packaging/install.sh packaging/get.sh packaging/first-start \
             packaging/scripts/*.sh
+      - name: Read the Go version
+        id: go
+        run: echo "version=$(sed -n 's/^GO_VERSION=//p' engine/versions)" >> "$GITHUB_OUTPUT"
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: engine/go.mod
+          go-version: ${{ steps.go.outputs.version }}
           cache: false
       - name: Build the packages from stand-in binaries
         run: |
