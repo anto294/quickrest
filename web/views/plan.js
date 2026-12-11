@@ -187,7 +187,8 @@ function repositoriesPane(pane, plan) {
 //   View
 // ---------------------------
 
-// The page of the plan id, on a tab (snapshots, runs, repositories).
+// The page of the plan id, on a tab (snapshots, runs, repositories); above them, what it
+// is doing now.
 async function planPage(view, id, tab) {
   const plan = planOf(id);
   if (!plan) {
@@ -209,6 +210,9 @@ async function planPage(view, id, tab) {
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
   const charts = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  // What the plan is doing now: its backups, and the work on its repositories.
+  const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
+  view.append(runningCard((op) => op.plan === plan.id || repos.has(op.repo)));
   view.append(el("div", { class: "grid two" }, card(t("plan.summary"), stateChip(plan.id), planFacts(plan)), card(t("plan.history"), runStrip(boardPlan(plan.id).recent), charts)));
   const panes = el("div");
   view.append(card(null, null, panes));

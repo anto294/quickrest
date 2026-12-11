@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.
+- A plan's page shows what the plan is doing now, above its summary: its queued and running operations (backups, and checks, prunes or restore tests of its repositories) with their progress and the file being read.
 
 ## [0.1.1] - 2026-12-11
 

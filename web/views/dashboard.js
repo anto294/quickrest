@@ -64,13 +64,15 @@ function operationRow(op) {
   return row;
 }
 
-// A card of the queued and running operations that redraws itself on each status.
-function runningCard() {
+// A card of the queued and running operations that redraws itself on each status. With
+// a filter it shows only the operations that pass it, and hides itself when there is none.
+function runningCard(filter) {
   const body = el("div", { class: "ops" });
   const node = card(t("dashboard.running"), null, body);
   node.dataset.live = "1";
   node.refresh = () => {
-    const ops = (STATE.status && STATE.status.operations) || [];
+    const ops = ((STATE.status && STATE.status.operations) || []).filter(filter || (() => true));
+    node.hidden = Boolean(filter) && !ops.length;
     clear(body).append(...(ops.length ? ops.map(operationRow) : [el("p", { class: "muted", text: t("dashboard.nothing_running") })]));
   };
   node.refresh();
