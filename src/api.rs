@@ -3421,6 +3421,8 @@ pub mod tests {
             (json!(["snapshots", "--password-command=sh"]), "flag_not_allowed"),
             (json!(["snapshots", "-o", "rclone.program=/bin/sh"]), "flag_not_allowed"),
             (json!(["cat", "masterkey"]), "argument_not_allowed"),
+            (json!(["snapshots", "&", "touch", "/tmp/x"]), "argument_not_allowed"),
+            (json!(["snapshots & touch /tmp/x"]), "argument_not_allowed"),
             (json!([]), "command_empty"),
         ] {
             let (status, _, body) = call(socket, "POST", &path, &[], &command(args.clone())).await;

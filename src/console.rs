@@ -12,6 +12,11 @@
 // ---------------------------
 //   Constants
 // ---------------------------
+/// Characters a shell would act on. No shell ever reads the words (they are restic's
+/// arguments as they are), so these would be plain text; they are refused anyway, so a
+/// line that looks like `snapshots & rm -rf /` is never queued, and so no later change
+/// can turn them into a way out.
+const SHELL_CHARS: &[char] = &['&', ';', '|', '$', '`', '<', '>'];
 /// The most words a command may have, and the longest word.
 const MAX_WORDS: usize = 32;
 const MAX_WORD: usize = 512;
@@ -167,7 +172,10 @@ pub fn check_command(words: &[String]) -> Result<Vec<String>, &'static str> {
     if words.len() > MAX_WORDS || words.iter().any(|w| w.len() > MAX_WORD || w.is_empty()) {
         return Err("command_too_long");
     }
-    if words.iter().any(|w| w.chars().any(char::is_control)) {
+    if words
+        .iter()
+        .any(|w| w.chars().any(|c| c.is_control() || SHELL_CHARS.contains(&c)))
+    {
         return Err("argument_not_allowed");
     }
     let Some(command) = COMMANDS.iter().find(|c| c.name == words[0].as_str()) else {
@@ -289,6 +297,15 @@ mod tests {
             ("key add", "argument_not_allowed"),
             ("key passwd", "argument_not_allowed"),
             ("list everything", "argument_not_allowed"),
+            ("snapshots & rm -rf /", "argument_not_allowed"),
+            ("snapshots && id", "argument_not_allowed"),
+            ("snapshots;id", "argument_not_allowed"),
+            ("snapshots | sh", "argument_not_allowed"),
+            ("ls $(id)", "argument_not_allowed"),
+            ("ls `id`", "argument_not_allowed"),
+            ("ls latest > /etc/passwd", "argument_not_allowed"),
+            ("find x < /etc/shadow", "argument_not_allowed"),
+            ("find --host=a&b x", "argument_not_allowed"),
         ] {
             assert_eq!(
                 check_command(&words(line).into_iter().filter(|w| !w.is_empty()).collect::<Vec<_>>()),

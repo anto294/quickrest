@@ -756,6 +756,21 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(init.exit_code, EXIT_OK);
+        // No shell between QuickRest and restic: what a shell would run is only words.
+        let touched = dir.path().join("touched");
+        let file = touched.to_string_lossy().into_owned();
+        let words: Vec<String> = vec![
+            "snapshots".into(),
+            format!("x; touch {file}"),
+            "&&".into(),
+            "touch".into(),
+            file.clone(),
+            format!("$(touch {file})"),
+            format!("`touch {file}`"),
+            format!("| touch {file}"),
+        ];
+        restic.run(&repo, &words, None, None, None, false, &never).await.unwrap();
+        assert!(!touched.exists(), "a word ran as a command");
         let config = restic.json(&repo, &["cat", "config"], &never).await.unwrap();
         assert!(config.get("id").is_some());
         let source = dir.path().join("src");
