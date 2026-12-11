@@ -1660,13 +1660,13 @@ details > summary {
   background: var(--muted);
 }
 
-.timeline {
+.day-track {
   position: relative;
   height: 2.6rem;
   margin: 0.2rem 0.5rem 0.4rem;
 }
 
-.timeline::before {
+.day-track::before {
   content: "";
   position: absolute;
   inset: auto 0 0.7rem;
@@ -1674,7 +1674,7 @@ details > summary {
   background: var(--border);
 }
 
-.timeline > i {
+.day-track > i {
   position: absolute;
   bottom: calc(0.7rem - 7px);
   width: 16px;
@@ -1684,38 +1684,38 @@ details > summary {
   border: 3px solid var(--surface);
 }
 
-.timeline-from,
-.timeline-to {
+.day-track-from,
+.day-track-to {
   position: absolute;
   top: 0;
   font-size: 0.75rem;
   color: var(--muted);
 }
 
-.timeline-from {
+.day-track-from {
   left: -0.5rem;
 }
 
-.timeline-to {
+.day-track-to {
   right: -0.5rem;
 }
 
-.timeline .kind-backup,
+.day-track .kind-backup,
 .next-list .kind-backup {
   background: var(--c1);
 }
 
-.timeline .kind-prune,
+.day-track .kind-prune,
 .next-list .kind-prune {
   background: var(--c4);
 }
 
-.timeline .kind-check,
+.day-track .kind-check,
 .next-list .kind-check {
   background: var(--c6);
 }
 
-.timeline .kind-verify,
+.day-track .kind-verify,
 .next-list .kind-verify {
   background: var(--ok);
 }

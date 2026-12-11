@@ -259,8 +259,8 @@ function nextCard() {
       return;
     }
     const name = (run) => (run.plan ? planName(run.plan) : repoName(run.repo));
-    const track = el("div", { class: "timeline", role: "img", "aria-label": t("dashboard.next_title") },
-      el("span", { class: "timeline-from", text: t("dashboard.now") }), el("span", { class: "timeline-to", text: when(from + span) }));
+    const track = el("div", { class: "day-track", role: "img", "aria-label": t("dashboard.next_title") },
+      el("span", { class: "day-track-from", text: t("dashboard.now") }), el("span", { class: "day-track-to", text: when(from + span) }));
     for (const run of runs) {
       const dot = el("i", { class: `kind-${run.kind}`, title: `${when(run.at)} · ${t(`kind.${run.kind}`)} · ${name(run)}` });
       dot.style.left = `${(((run.at - from) / span) * 100).toFixed(2)}%`;
