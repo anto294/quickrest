@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>quickrest</title>
+  <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <meta name="theme-color" content="#0b1528">
+  <link rel="stylesheet" href="/static/style.css">
+  <script src="/static/i18n.js" defer></script>
+  <script src="/static/icons.js" defer></script>
+  <script src="/static/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="brand">
+      <img src="/static/logo.svg" alt="" width="36" height="36">
+      <h1>quickrest</h1>
+      <span class="pill" id="activity" data-mode="waiting"></span>
+    </div>
+    <div class="page-prefs">
+      <div class="lang"></div>
+      <button type="button" class="secondary" id="logout" data-icon="logout" data-i18n="action.logout"></button>
+    </div>
+  </header>
+  <nav class="tabs" role="tablist" id="tabs"></nav>
+  <div id="banners"></div>
+  <main id="view" tabindex="-1"></main>
+  <footer><span id="version"></span></footer>
+  <dialog class="details-dialog" id="dialog">
+    <div class="dialog-head"><h3 id="dialog-title"></h3><button type="button" class="link" id="dialog-close" data-i18n="action.close"></button></div>
+    <div id="dialog-body"></div>
+  </dialog>
+</body>
+</html>

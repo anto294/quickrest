@@ -1,0 +1,9 @@
+{
+  "name": "quickrest",
+  "short_name": "quickrest",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#0b1528",
+  "theme_color": "#0b1528",
+  "icons": [{ "src": "/static/logo.svg", "sizes": "any", "type": "image/svg+xml" }]
+}
