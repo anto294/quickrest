@@ -2510,6 +2510,10 @@ async fn post_state_copy(State(app): State<App>) -> Response {
     if parts.store.broken().is_some() {
         return error(409, "config_broken");
     }
+    // An import or a restore is replacing the state: a copy now would catch it halfway.
+    if parts.engine.is_held() {
+        return error(409, "state_changing");
+    }
     match copy_before(&parts, "manual", "cannot copy the state").await {
         Ok(Some(name)) => {
             parts.logs.add(SOURCE_AUDIT, &format!("State copied: {name}"));
@@ -3898,6 +3902,11 @@ pub mod tests {
         // A copy now, then a second plan.
         let (status, _, body) = call(socket, "GET", "/api/v1/state/copies", &[], "").await;
         assert_eq!((status, parsed(&body)["copies"].clone()), (200, json!([])));
+        // Not while the state is being replaced.
+        let hold = core.parts.engine.hold().await.unwrap();
+        let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("state_changing")));
+        drop(hold);
         let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
         assert_eq!(status, 201);
         let manual = parsed(&body)["name"].as_str().unwrap().to_string();

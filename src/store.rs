@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde_json::{Value, json};
@@ -125,6 +126,31 @@ pub struct Store {
     state: RwLock<State>,
     /// One change at a time.
     save_lock: tokio::sync::Mutex<()>,
+    /// Odd while save() puts a new vault, configuration and rclone.conf in force, one after
+    /// the other: state_document reads them only while it is even and does not move.
+    swaps: AtomicU64,
+}
+
+// ---------------------------
+//   Swap
+// ---------------------------
+/// Marks a save putting its parts in force: Store::swaps is odd from begin to drop,
+/// whichever way the save ends.
+struct Swap<'a>(&'a AtomicU64);
+
+impl<'a> Swap<'a> {
+    /// Start: the count goes odd.
+    fn begin(swaps: &'a AtomicU64) -> Self {
+        swaps.fetch_add(1, Ordering::SeqCst);
+        Self(swaps)
+    }
+}
+
+impl Drop for Swap<'_> {
+    /// End: the count goes even again.
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 // ---------------------------
@@ -172,6 +198,7 @@ impl Store {
                 load_problems,
             }),
             save_lock: tokio::sync::Mutex::new(()),
+            swaps: AtomicU64::new(0),
         }
     }
 
@@ -339,6 +366,7 @@ impl Store {
         }
         let text = serde_json::to_vec_pretty(&config.to_json()).unwrap_or_default();
         let path = self.path.clone();
+        let _swap = Swap::begin(&self.swaps);
         // The vault is written: it is in force even if config.json cannot be (its keys are still right).
         self.write().vault = vault;
         tokio::task::spawn_blocking(move || storage::write_atomic(&path, &text))
@@ -623,10 +651,26 @@ impl Store {
 
     /// The state document of now (selfbackup), made for reason: the OAuth tokens as rclone
     /// keeps them in rclone.conf, which it refreshes. Blocking (reads rclone.conf).
+    ///
+    /// The configuration, the vault and the tokens are read together, never halfway through
+    /// a save that puts new ones in force (an import): a copy could pair the old
+    /// configuration with the new keys. Blocking: it waits for such a save to end.
     pub fn state_document(&self, host: &str, reason: &str) -> Value {
-        let config = self.config();
-        let mut document = selfbackup::document(&config, &self.vault(), host, reason);
-        let tokens = self.rclone.tokens();
+        let (config, vault, tokens) = loop {
+            let before = self.swaps.load(Ordering::SeqCst);
+            if before.is_multiple_of(2) {
+                let (config, vault) = {
+                    let state = self.read();
+                    (Arc::clone(&state.config), state.vault.clone())
+                };
+                let tokens = self.rclone.tokens();
+                if self.swaps.load(Ordering::SeqCst) == before {
+                    break (config, vault, tokens);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut document = selfbackup::document(&config, &vault, host, reason);
         for remote in &config.remotes {
             let saved = document
                 .get_mut("secrets")
@@ -1346,6 +1390,21 @@ pub mod tests {
         // Once the state is replaced, what was dropped at the start is no longer in force.
         store.replace_state(&store.state_document("h", "manual")).await.unwrap();
         assert!(store.load_problems().is_empty());
+    }
+
+    /// The state document waits for a save that is putting a new state in force: never
+    /// the old configuration with the new keys.
+    #[test]
+    fn the_state_document_waits_for_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let swap = Swap::begin(&store.swaps);
+        let reader = Arc::clone(&store);
+        let read = std::thread::spawn(move || reader.state_document("h", "manual"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!read.is_finished(), "read halfway through a save");
+        drop(swap);
+        assert_eq!(read.join().unwrap()["reason"], "manual");
     }
 
     #[tokio::test]
