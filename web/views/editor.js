@@ -498,7 +498,8 @@ async function planEditorPage(view, template = "") {
     current = Math.max(0, Math.min(steps.length - 1, index));
     clear(rail);
     steps.forEach(([key, label], i) => rail.append(el("li", { class: i === current ? "on" : i < current ? "done" : "" }, button(label, () => show(i), "link"))));
-    clear(body).append(current === 0 ? picker : null, el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
+    // append() writes null as text: only the parts there are.
+    clear(body).append(...[current === 0 ? picker : null, el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]].filter(Boolean));
     back.hidden = current === 0;
     next.hidden = current === steps.length - 1;
     save.hidden = saveRun.hidden = current !== steps.length - 1;
