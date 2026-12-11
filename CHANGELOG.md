@@ -11,6 +11,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Plans: a check can read a percentage of the data of your choice (above 0, at most 100); the core refuses a percentage or a slice that makes no sense.
 - Finished operations can be removed from the history (Activity, several at once, or from an operation's details); queued or running ones never. Each removal is in the audit log.
 - What changed between two snapshots: a "Changes" link on each snapshot compares it with the one before, and any two can be compared; the files added, changed and removed, the bytes, and each path, a file to download.
+- New releases: once a day quickrest asks GitHub for the latest release and the page says when a newer one is out, with how to update this kind of install (`UPDATE_CHECK=false` turns it off). With `UPDATE_FROM_UI=true` in `/etc/quickrest/env`, an install from the APT repository updates from the page (Settings, General), after the password is asked again.
 - A repository that went missing is never created again unasked: the plan's page says so and offers to create it, once confirmed, in the audit log.
 
 ### Changed

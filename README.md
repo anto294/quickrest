@@ -128,6 +128,8 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
 | `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
+| `UPDATE_CHECK` | `true` | Ask GitHub once a day for the latest release, and say in the page when a newer one is out |
+| `UPDATE_FROM_UI` | `false` | Allow updating from the page (APT installs only; asks for the password again) |
 | `ENGINE_BIN` | `quickrest-engine` next to `quickrest` | The engine: restic with rclone built in (absolute path, root's) |
 
 ## Development

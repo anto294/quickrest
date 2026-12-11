@@ -133,9 +133,13 @@ A file to take away: the state sealed with a passphrase chosen at export (AES-25
 
 Neither holds the login nor the TLS certificate: they belong to the install, and a file brought in must not change who can log in. Export, import and restore ask for the password again, like every key, and are in the audit log; import and restore are refused while an operation is queued or running. The import is the one request whose body may be larger than 64 KiB (8 MiB), read only after the password was checked.
 
-## Signed releases, no automatic updates
+## Signed releases; an update only when a person starts it, and only where apt checks it
 
-A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.
+A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM, and quickrest never updates itself unasked.
+
+Once a day the core asks GitHub for the latest release (one GET of a fixed address, nothing about the install sent), and the page says when a newer one is out, with how to update this kind of install. `UPDATE_CHECK=false` turns the question off, for an install without internet or one kept up to date by other means. The answer is trusted for a version number and a link only: a tag that is not `vX.Y.Z`, a draft or a pre-release is ignored, and a link outside the project's releases is replaced by the releases page.
+
+Updating from the page is off unless `UPDATE_FROM_UI=true` is in `/etc/quickrest/env`, root's alone: the page can never turn it on, so a stolen session cannot either. It then works for an install from the APT repository only, where apt checks the package against the repository's own key (see below); a tarball or a package file would be trusted on the checksum it came with, which proves nothing about who made it. It asks for the password again, like a key, and is in the audit log. The service's sandbox keeps `/usr` read only and the package restarts the service, which would kill anything the service started: the core starts `systemd-run --unit=quickrest-update <this program> update`, a unit of its own outside both, which runs `apt-get update` and `apt-get install --only-upgrade quickrest` (no shell, the configuration files kept) and writes how it went where the page reads it. One unit name means one update at a time.
 
 ## One set of binaries, every way to install
 

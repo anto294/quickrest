@@ -359,6 +359,7 @@ function generalPane(pane) {
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
     settingGroup("bell", t("settings.notifications"),
       settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
+    settingGroup("download", t("settings.updates"), updateRow()),
     error,
     more(t("settings.environment"), t("help.environment"),
       facts([
@@ -367,6 +368,8 @@ function generalPane(pane) {
         ["REPO_ROOTS", roots.repo.join(", ") || "—"],
         [t("settings.host"), STATE.config.host],
         ["PROTECT_SNAPSHOTS", STATE.config.protect ? t("value.on") : t("value.off")],
+        ["UPDATE_CHECK", updateState().check ? t("value.on") : t("value.off")],
+        ["UPDATE_FROM_UI", updateState().from_ui ? t("value.on") : t("value.off")],
       ])));
   pane.append(root);
 }

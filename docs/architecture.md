@@ -33,6 +33,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
+| `updates.rs` | The latest release: the daily check, and the update from the page (`quickrest update`, APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
 

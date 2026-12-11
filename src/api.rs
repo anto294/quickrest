@@ -53,6 +53,7 @@ use crate::recovery::{self, SealError};
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::selfbackup::{self, Copies, STATE_SEAL};
 use crate::store::{Store, StoreError};
+use crate::updates::Updates;
 
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
@@ -110,6 +111,8 @@ pub struct Parts {
     pub protect: bool,
     /// Problems found at the start (restic missing, roots unset...): [{code, params}].
     pub checks: Vec<Value>,
+    /// The new releases.
+    pub updates: Arc<Updates>,
 }
 
 // ---------------------------
@@ -350,6 +353,8 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/state/copies", get(get_state_copies).post(post_state_copy))
         .route("/api/v1/state/copies/{name}", axum::routing::delete(delete_state_copy))
         .route("/api/v1/state/copies/{name}/restore", post(post_state_copy_restore))
+        .route("/api/v1/update/check", post(post_update_check))
+        .route("/api/v1/update/install", post(post_update_install))
         .route("/metrics", get(get_metrics))
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -422,6 +427,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "recovery_kit": recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host),
         "log_seq": parts.logs.last_seq(),
         "zone": cron::zone(),
+        "update": parts.updates.status(),
     }))
     .into_response()
 }
@@ -1468,6 +1474,28 @@ async fn post_notify_test(State(app): State<App>) -> Response {
 }
 
 // ---------------------------
+//   post_update_check
+// ---------------------------
+/// Ask for the latest release now: the update state, or 502 update_check_failed.
+async fn post_update_check(State(app): State<App>) -> Response {
+    match app.parts.updates.check_now().await {
+        Ok(()) => Json(app.parts.updates.status()).into_response(),
+        Err(_) => error(502, "update_check_failed"),
+    }
+}
+
+// ---------------------------
+//   post_update_install
+// ---------------------------
+/// Start installing the latest release (UPDATE_FROM_UI, APT installs only); the service restarts when it is in.
+async fn post_update_install(State(app): State<App>) -> Response {
+    match app.parts.updates.install().await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(code) => error(409, code),
+    }
+}
+
+// ---------------------------
 //   get_cron
 // ---------------------------
 /// The next runs of a cron expression (server time), for the preview under each schedule field.
@@ -2275,6 +2303,14 @@ pub mod tests {
             host: "testhost".into(),
             protect,
             checks: vec![json!({"code": "x", "params": {}})],
+            updates: Updates::new(
+                &[("UPDATE_URL".to_string(), "http://127.0.0.1:9/none".to_string())]
+                    .into_iter()
+                    .collect(),
+                Arc::new(History::open(&dir.join("updates.db")).unwrap()),
+                FsPath::new("/usr/local/bin/quickrest"),
+                dir,
+            ),
         });
         let socket = dir.join("core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -2501,6 +2537,13 @@ pub mod tests {
         assert_eq!(status["plans"][0]["last"]["status"], SUCCESS);
         assert_eq!(status["checks"][0]["code"], "x");
         assert!(status["zone"]["offset"].is_string());
+        assert_eq!(status["update"]["check"], true);
+        assert_eq!(status["update"]["from_ui"], false);
+        // No release server here; installing needs the password again, then UPDATE_FROM_UI.
+        assert_eq!(call(socket, "POST", "/api/v1/update/check", &[], "").await.0, 502);
+        assert_eq!(call(socket, "POST", "/api/v1/update/install", &[], "").await.0, 403);
+        let (code, _, body) = call(socket, "POST", "/api/v1/update/install", &[(HEADER_REAUTH, "1")], "").await;
+        assert_eq!((code, parsed(&body)["error"].clone()), (409, json!("update_not_allowed")));
         let (_, _, metrics) = call(socket, "GET", "/metrics", &[], "").await;
         let metrics = String::from_utf8(metrics).unwrap();
         assert!(

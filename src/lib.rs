@@ -39,4 +39,5 @@ pub mod store;
 pub mod text;
 pub mod tls;
 pub mod totp;
+pub mod updates;
 pub mod vault;

@@ -29,6 +29,7 @@ use crate::rclone::Rclone;
 use crate::restic::Restic;
 use crate::scheduler::Scheduler;
 use crate::store::Store;
+use crate::updates::Updates;
 use crate::vault::Vault;
 
 /// The oldest restic quickrest works with.
@@ -169,6 +170,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
+    let updates = Updates::new(env, Arc::clone(&history), program, &config_dir);
     let parts = Arc::new(Parts {
         store,
         engine,
@@ -180,6 +182,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         host,
         protect,
         checks: Vec::new(),
+        updates,
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -296,6 +299,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         parts.engine.resume().await;
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
+    let releases = tokio::spawn(Arc::clone(&parts.updates).run(Arc::clone(&parts.logs), stop.clone()));
     let mut server = None;
     if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
         let listener = UnixListener::bind(socket).map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?;
@@ -309,6 +313,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         gateway.stop().await;
     }
     let _ = scheduled.await;
+    let _ = releases.await;
     parts.engine.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {

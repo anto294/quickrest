@@ -15,6 +15,8 @@ function attentionBanners() {
   if (status.broken) list.push(banner("error", t("check.broken")));
   for (const check of status.checks || []) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
+  const update = updateBanner();
+  if (update) list.push(update);
   if (!STATE.config.settings.global_key_set) {
     list.push(banner("info", t("help.global_key_first"), button(t("action.open_settings"), () => go("settings/keys"), "secondary")));
   } else if (status.recovery_kit && status.recovery_kit.state !== "saved" && STATE.config.repos.length) {
