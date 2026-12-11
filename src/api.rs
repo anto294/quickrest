@@ -41,7 +41,7 @@ use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
-use crate::paths::{browse, check_local_repo};
+use crate::paths::{self, browse, check_local_repo};
 use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::recovery;
@@ -67,6 +67,8 @@ pub const FORGET_MAX: usize = 200;
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// The largest request body.
 pub const MAX_BODY: usize = 256 * 1024;
+/// Most entries a storage's folder listing reads.
+const FOLDER_LIMIT: usize = 2000;
 /// The size of a piece of a download.
 const DOWNLOAD_CHUNK: usize = 64 * 1024;
 /// The end of restic's error output kept for the answer.
@@ -301,6 +303,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/storages", post(save_new_storage))
         .route("/api/v1/storages/{storage}", put(save_storage).delete(delete_storage))
         .route("/api/v1/storages/{storage}/test", post(test_storage))
+        .route("/api/v1/storages/{storage}/folders", get(get_storage_folders))
         .route("/api/v1/repos/{repo}/test", post(test_repo))
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
@@ -1042,6 +1045,65 @@ async fn test_storage(State(app): State<App>, Path(id): Path<String>) -> Respons
         return error(404, "not_found");
     }
     Json(test_storage_now(&app.parts, &id).await).into_response()
+}
+
+// ---------------------------
+//   get_storage_folders
+// ---------------------------
+/// The folders directly in a path of a storage ("" for its top), for the plan's path picker,
+/// and whether that path already holds a restic repository. A REST server cannot be listed.
+async fn get_storage_folders(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let config = app.parts.store.config();
+    let Some(storage) = config.storage(&id).cloned() else {
+        return error(404, "not_found");
+    };
+    let path = match self::query(&query, "path") {
+        "" => String::new(),
+        wanted => match check_repo_path(wanted) {
+            Ok(clean) => clean,
+            Err(code) => return error(400, code),
+        },
+    };
+    let listed = match storage.kind.as_str() {
+        "local" => {
+            let (location, roots, wanted) = (storage.location.clone(), app.parts.store.roots.repo.clone(), path.clone());
+            match blocking(move || paths::list_folder(&location, &wanted, &roots, FOLDER_LIMIT)).await {
+                Ok(found) => found.map_err(|err| err.code.to_string()),
+                Err(response) => return response,
+            }
+        }
+        "rclone" => match config.remote(&storage.id) {
+            Some(remote) => app.parts.rclone.list(remote, &path, FOLDER_LIMIT).await.map_err(|err| {
+                let secrets: Vec<String> = app
+                    .parts
+                    .store
+                    .vault()
+                    .storage_secrets(&storage.id, &storage.secret_names)
+                    .into_values()
+                    .collect();
+                let text = Redactor::new(secrets).apply(&err.text);
+                app.parts
+                    .logs
+                    .add(SOURCE_RCLONE, &format!("Listing {} of {} failed: {text}", path, storage.name));
+                err.code.to_string()
+            }),
+            None => Err("not_found".to_string()),
+        },
+        _ => Err("browse_unsupported".to_string()),
+    };
+    match listed {
+        Ok((entries, more)) => {
+            let repo =
+                entries.iter().any(|(n, dir)| n == "config" && !dir) && entries.iter().any(|(n, dir)| n == "keys" && *dir);
+            let folders: Vec<&String> = entries.iter().filter(|(_, dir)| *dir).map(|(n, _)| n).collect();
+            Json(json!({"path": path, "folders": folders, "truncated": more, "repo": repo})).into_response()
+        }
+        Err(code) => error(400, &code),
+    }
 }
 
 // ---------------------------
@@ -1860,6 +1922,14 @@ pub mod tests {
             parsed(&call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await.2)["state"],
             "ok"
         );
+        // Its folder in the storage, which now holds a repository.
+        let folders = |path: &str| format!("/api/v1/storages/{storage}/folders?path={path}");
+        let top = parsed(&call(socket, "GET", &folders(""), &[], "").await.2);
+        assert_eq!((top["folders"].clone(), top["repo"].clone()), (json!(["main"]), json!(false)));
+        assert_eq!(parsed(&call(socket, "GET", &folders("main"), &[], "").await.2)["repo"], true);
+        assert_eq!(call(socket, "GET", &folders("..%2Fx"), &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", &folders("missing"), &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/storages/zzzz9999/folders", &[], "").await.0, 404);
         assert_eq!(
             call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
                 .await
@@ -2472,6 +2542,15 @@ pub mod tests {
             )["state"],
             "ok"
         );
+        let listing = parsed(
+            &call(socket, "GET", &format!("/api/v1/storages/{remote}/folders"), &[], "")
+                .await
+                .2,
+        );
+        assert_eq!(
+            (listing["folders"].clone(), listing["repo"].clone()),
+            (json!([]), json!(false))
+        );
         let document = json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "bad.example.com", "user": "u"}});
         let (_, _, body) = call(
             socket,
@@ -2482,6 +2561,8 @@ pub mod tests {
         )
         .await;
         assert_eq!(parsed(&body)["tested"]["state"], "failed");
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{remote}/folders"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("rclone_failed")));
         assert_eq!(
             call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
             200

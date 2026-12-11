@@ -288,6 +288,39 @@ pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
     Ok(json!({"path": clean, "folders": folders, "truncated": truncated}))
 }
 
+// ---------------------------
+//   list_folder
+// ---------------------------
+/// What is directly in path (clean, relative, "" for the top) of a local storage at location:
+/// (name, is a folder), at most limit, sorted; true with them when there were more. The folder's
+/// real path must be inside REPO_ROOTS.
+pub fn list_folder(
+    location: &str,
+    path: &str,
+    roots: &[String],
+    limit: usize,
+) -> Result<(Vec<(String, bool)>, bool), PathError> {
+    let full = if path.is_empty() {
+        location.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{path}", location.trim_end_matches('/'))
+    };
+    check_local_repo(&full, roots)?;
+    let entries = fs::read_dir(&full).map_err(|_| PathError::new("path_unreadable", &full))?;
+    let mut found = Vec::new();
+    let mut more = false;
+    for entry in entries.flatten() {
+        if found.len() >= limit {
+            more = true;
+            break;
+        }
+        let folder = entry.file_type().is_ok_and(|t| t.is_dir());
+        found.push((entry.file_name().to_string_lossy().into_owned(), folder));
+    }
+    found.sort();
+    Ok((found, more))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,6 +352,29 @@ mod tests {
             check_sources(&["/etc".to_string()], &roots).unwrap_err().code,
             "path_outside_roots"
         );
+    }
+
+    #[test]
+    fn local_storages_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_of(dir.path());
+        fs::create_dir_all(dir.path().join("store/a/b")).unwrap();
+        fs::write(dir.path().join("store/a/config"), "x").unwrap();
+        symlink("/etc", dir.path().join("store/out")).unwrap();
+        let location = dir.path().join("store").to_string_lossy().into_owned();
+        let (found, more) = list_folder(&location, "a", &roots, 10).unwrap();
+        assert_eq!(found, vec![("b".to_string(), true), ("config".to_string(), false)]);
+        assert!(!more);
+        assert!(list_folder(&location, "a", &roots, 1).unwrap().1);
+        assert_eq!(
+            list_folder(&location, "out", &roots, 10).unwrap_err().code,
+            "repo_outside_roots"
+        );
+        assert_eq!(
+            list_folder(&location, "missing", &roots, 10).unwrap_err().code,
+            "path_unreadable"
+        );
+        assert_eq!(list_folder(&location, "", &[], 10).unwrap_err().code, "repo_roots_unset");
     }
 
     #[test]

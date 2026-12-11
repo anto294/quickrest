@@ -86,7 +86,8 @@ def main():
         if (folder / "repo.json").exists():
             print("Fatal: config file already exists", file=sys.stderr)
             sys.exit(1)
-        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "keys").mkdir(parents=True, exist_ok=True)
+        (folder / "config").write_text("fake")
         save(folder, {"password": password, "snapshots": []})
         print(f"created restic repository 1234abcd at {url}")
         return

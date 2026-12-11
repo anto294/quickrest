@@ -17,6 +17,7 @@ First public commit, under heavy development: not tested against real restic rep
 - The configuration (without any key, sealed with the global key) is saved in every repository that uses the global key after each backup, when it changed; `POST /api/v1/recovery/restore` brings it back on a new install from a storage, a path and the global key.
 - A recovery key added to every new repository, and a recovery kit (every key, repository and storage) shown after re-authentication; the status says whether the kit saved is current.
 - Storages can use every rclone backend (53), described by `web/providers.json`, which is built from rclone's own description and leaves out unsafe backends and options.
+- `GET /api/v1/storages/{id}/folders` lists the folders of a local or rclone storage, and tells whether a folder holds a restic repository, for the plan's path picker.
 - English web UI.
 
 ### Changed
