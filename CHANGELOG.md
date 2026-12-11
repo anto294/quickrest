@@ -38,7 +38,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - No copy of the state is made while `config.json` or `secrets.json` cannot be read: the copies of the empty state pushed the good ones out. An import or a restore now mends such an install, keeping the unreadable files as `config.json.broken` and `secrets.json.broken`.
 - An import or a restore holds every new operation until it is done, so no scheduled backup starts on a state or a history being replaced.
 - A plan whose check subset an older version allowed ("150%") stays, without the subset, instead of being dropped at start.
-- An update from the page that systemd-run refuses says it cannot start, with the reason in the log, instead of "already running". With `UPDATE_CHECK=false` nothing is asked of GitHub, not even by hand.
+- An update from the page no longer needs D-Bus nor polkit: the core writes a request that the package's new `quickrest-update.path` turns into `quickrest-update.service`, which checks `UPDATE_FROM_UI` again. With `UPDATE_CHECK=false` nothing is asked of GitHub, not even by hand.
 - Bulk actions on plans reach only the plans on screen; copies made in the same second are kept newest first.
 
 ## [0.1.1] - 2026-12-11

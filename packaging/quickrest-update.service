@@ -1,0 +1,16 @@
+# The update of quickrest asked from its page (see quickrest-update.path): apt-get update,
+# then apt-get install --only-upgrade quickrest, how it went written for the page. A unit
+# of its own, outside quickrest.service: the package restarts that service, which must
+# not stop the update, and that service's sandbox keeps /usr read only.
+[Unit]
+Description=Update quickrest from its APT repository
+Documentation=https://github.com/anto294/quickrest
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+Environment=CONFIG_DIR=/var/lib/quickrest
+EnvironmentFile=-/etc/quickrest/env
+ExecStart=/usr/bin/quickrest update
+TimeoutStartSec=30min

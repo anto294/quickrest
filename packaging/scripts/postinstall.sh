@@ -16,6 +16,8 @@ getent group adm >/dev/null && chgrp adm /var/log/quickrest
 
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload
+# The watch for an update asked from the page: it does nothing unless UPDATE_FROM_UI=true.
+systemctl enable --now quickrest-update.path >/dev/null 2>&1 || true
 if systemctl is-enabled --quiet quickrest.service 2>/dev/null; then
     systemctl try-restart quickrest.service
 elif [ ! -e /var/lib/quickrest/config.json ]; then

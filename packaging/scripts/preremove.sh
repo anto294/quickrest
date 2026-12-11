@@ -11,5 +11,6 @@ case "${1:-}" in
 esac
 if [ -d /run/systemd/system ]; then
     systemctl disable --now quickrest.service 2>/dev/null || true
+    systemctl disable --now quickrest-update.path 2>/dev/null || true
 fi
 exit 0

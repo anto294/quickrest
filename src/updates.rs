@@ -9,12 +9,15 @@
 //! Installing from the page is off unless UPDATE_FROM_UI=true in the service's environment
 //! (/etc/quickrest/env, root's alone: the page can never turn it on), and works for an
 //! install from the APT repository only, where apt checks the package against the
-//! repository's key. The core starts `systemd-run --unit=quickrest-update --collect
-//! <this program> update`: a unit of its own, outside the service's sandbox, that lives on
-//! when the package restarts the service. It runs apt-get update, then apt-get install
+//! repository's key. The core writes REQUEST_FILE in CONFIG_DIR (root's alone); the
+//! package's quickrest-update.path sees it and starts quickrest-update.service, a unit of
+//! its own, outside the service's sandbox, that lives on when the package restarts the
+//! service, and needs no D-Bus nor polkit from the core. `quickrest update` removes the
+//! request, checks UPDATE_FROM_UI again, runs apt-get update, then apt-get install
 //! --only-upgrade quickrest (no shell), and writes how it went to update-result.json in
 //! CONFIG_DIR, for the page. Every other install gets the command to type.
 
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -45,8 +48,12 @@ const WAKE_EVERY: Duration = Duration::from_secs(3_600);
 const ANSWER_LIMIT: usize = 4 << 20;
 /// The key of what was found, in the history's meta.
 const META_KEY: &str = "update";
-/// The transient unit the update runs in.
-pub const UPDATE_UNIT: &str = "quickrest-update";
+/// The unit that starts the update when REQUEST_FILE appears (installed by the package).
+pub const UPDATE_PATH_UNIT: &str = "/usr/lib/systemd/system/quickrest-update.path";
+/// Written by the core to ask for the update, in CONFIG_DIR.
+pub const REQUEST_FILE: &str = "update-request";
+/// An update still "running" after this long (seconds) is taken as lost.
+const RUN_LOST_AFTER: f64 = 1_800.0;
 /// How the update went, in CONFIG_DIR.
 pub const RESULT_FILE: &str = "update-result.json";
 /// The address of a release's page starts so.
@@ -144,8 +151,8 @@ pub struct Updates {
     history: Arc<History>,
     /// CONFIG_DIR: where the update writes how it went.
     config_dir: PathBuf,
-    /// The command that starts the update in a unit of its own, then its arguments.
-    starter: Vec<String>,
+    /// The path unit that starts the update; without it, no update from the page.
+    path_unit: PathBuf,
     /// The last check's failure, until one works.
     failure: Mutex<Option<String>>,
     /// What the last check that worked found (kept in the history too): the page asks every
@@ -159,16 +166,6 @@ pub struct Updates {
 impl Updates {
     /// The releases, as the environment says; program is this program, config_dir CONFIG_DIR.
     pub fn new(env: &Env, history: Arc<History>, program: &Path, config_dir: &Path) -> Arc<Self> {
-        let starter = vec![
-            "systemd-run".to_string(),
-            format!("--unit={UPDATE_UNIT}"),
-            "--collect".into(),
-            "--quiet".into(),
-            "--description=quickrest update".into(),
-            format!("--setenv=CONFIG_DIR={}", config_dir.display()),
-            program.to_string_lossy().into_owned(),
-            "update".into(),
-        ];
         let found = history
             .get_meta(META_KEY)
             .ok()
@@ -184,17 +181,17 @@ impl Updates {
             kind: install_kind(Path::new("/"), program),
             history,
             config_dir: config_dir.to_path_buf(),
-            starter,
+            path_unit: PathBuf::from(UPDATE_PATH_UNIT),
             failure: Mutex::new(None),
             found: Mutex::new(found),
         })
     }
 
-    /// The same, with the install kind and the starter given (tests).
+    /// The same, with the install kind and the path unit given (tests).
     #[cfg(test)]
-    pub fn with(self: Arc<Self>, kind: &'static str, starter: Vec<String>) -> Arc<Self> {
+    pub fn with(self: Arc<Self>, kind: &'static str, path_unit: PathBuf) -> Arc<Self> {
         let me = Arc::try_unwrap(self).ok().expect("one owner");
-        Arc::new(Self { kind, starter, ..me })
+        Arc::new(Self { kind, path_unit, ..me })
     }
 
     /// What was found by the last check that worked: {version, url, published, checked}.
@@ -295,8 +292,8 @@ impl Updates {
         }
     }
 
-    /// Start the update from the page: Err is a code for the page (error.<code>) and, when
-    /// the starter refused, what it said.
+    /// Ask for the update from the page: Err is a code for the page (error.<code>) and,
+    /// when it cannot start, why (for the log).
     pub async fn install(&self) -> Result<(), (&'static str, String)> {
         if !self.from_ui {
             return Err(("update_not_allowed", String::new()));
@@ -307,43 +304,48 @@ impl Updates {
         if !Self::newer(self.found().as_ref()) {
             return Err(("update_none", String::new()));
         }
-        let _ = std::fs::remove_file(self.config_dir.join(RESULT_FILE));
-        let output = Command::new(&self.starter[0])
-            .args(&self.starter[1..])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .output()
-            .await;
-        match output {
-            Ok(output) if output.status.success() => Ok(()),
-            Ok(output) => {
-                let said = String::from_utf8_lossy(&output.stderr)
-                    .trim()
-                    .chars()
-                    .take(500)
-                    .collect::<String>();
-                Err((starter_refusal(&said), said))
-            }
-            Err(err) => Err(("update_cannot_start", err.to_string())),
-        }
+        let (dir, path_unit) = (self.config_dir.clone(), self.path_unit.clone());
+        tokio::task::spawn_blocking(move || request_update(&dir, &path_unit))
+            .await
+            .map_err(|err| ("update_cannot_start", err.to_string()))?
     }
 }
 
-/// The code of a refusal of systemd-run: a unit of the same name means an update runs;
-/// anything else (no D-Bus, no permission) means it cannot start here.
-fn starter_refusal(said: &str) -> &'static str {
-    if said.contains("already loaded") || said.contains("already exists") || said.contains("already active") {
-        "update_running"
-    } else {
-        "update_cannot_start"
+/// Write the request the path unit waits for (blocking), unless an update is asked or
+/// running already.
+fn request_update(dir: &Path, path_unit: &Path) -> Result<(), (&'static str, String)> {
+    if !path_unit.exists() {
+        return Err(("update_cannot_start", format!("{} is not installed", path_unit.display())));
+    }
+    let last: Value = std::fs::read_to_string(dir.join(RESULT_FILE))
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or(Value::Null);
+    let running = last["running"] == true && last["time"].as_f64().is_some_and(|t| history::now() - t < RUN_LOST_AFTER);
+    if running {
+        return Err(("update_running", String::new()));
+    }
+    let request = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(dir.join(REQUEST_FILE));
+    match request {
+        Ok(_) => {
+            let _ = std::fs::remove_file(dir.join(RESULT_FILE));
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Err(("update_running", String::new())),
+        Err(err) => Err(("update_cannot_start", err.to_string())),
     }
 }
 
 // ---------------------------
 //   run_update
 // ---------------------------
-/// `quickrest update`: apt-get update, then upgrade quickrest; how it went goes to RESULT_FILE in CONFIG_DIR.
+/// `quickrest update` (quickrest-update.service): take the request away, then, if
+/// UPDATE_FROM_UI allows it, apt-get update and upgrade quickrest; how it went goes to
+/// RESULT_FILE in CONFIG_DIR ({"running": true} meanwhile).
 ///
 /// apt is the program run (apt-get, or a fake in tests). Its output goes to this
 /// process's own (the journal of the unit).
@@ -352,6 +354,17 @@ pub async fn run_update(env: &Env, apt: &str) -> Result<(), String> {
         "" => crate::consts::DEFAULT_CONFIG_DIR,
         dir => dir,
     });
+    // The path unit starts this again while the request is there: it goes first.
+    let _ = std::fs::remove_file(config_dir.join(REQUEST_FILE));
+    let write = |record: &Value| {
+        let _ = crate::storage::write_atomic(&config_dir.join(RESULT_FILE), record.to_string().as_bytes());
+    };
+    if !env_flag(env, "UPDATE_FROM_UI", false) {
+        let text = "UPDATE_FROM_UI is not true in the environment of the update".to_string();
+        write(&json!({"time": history::now(), "ok": false, "error": text}));
+        return Err(text);
+    }
+    write(&json!({"time": history::now(), "running": true}));
     let steps: [&[&str]; 2] = [
         &["update", "-q"],
         &[
@@ -391,7 +404,7 @@ pub async fn run_update(env: &Env, apt: &str) -> Result<(), String> {
         "ok": result.is_ok(),
         "error": result.as_ref().err(),
     });
-    let _ = std::fs::write(config_dir.join(RESULT_FILE), record.to_string());
+    write(&record);
     result
 }
 
@@ -511,23 +524,26 @@ mod tests {
 
         let up = updates(dir.path(), &url, true);
         assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_not_here"));
-        let up = up.with("apt", vec!["/bin/true".into()]);
+        // Without the path unit, the update cannot start.
+        let unit = dir.path().join("quickrest-update.path");
+        let up = up.with("apt", unit.clone());
         assert_eq!(up.status()["can_install"], true);
+        let (code, said) = up.install().await.unwrap_err();
+        assert_eq!(code, "update_cannot_start");
+        assert!(said.contains("not installed"), "{said}");
+        // With it: the request is written once; asked again, an update is under way.
+        std::fs::write(&unit, "").unwrap();
         assert_eq!(up.install().await, Ok(()));
-        let code = |result: Result<(), (&'static str, String)>| result.map_err(|(code, _)| code);
-        let refuse = |said: &str| vec!["/bin/sh".into(), "-c".into(), format!("echo '{said}' >&2; exit 1")];
-        let up = updates(dir.path(), &url, true).with("apt", refuse("Failed to start transient service unit: Unit quickrest-update.service was already loaded or has a fragment file."));
-        assert_eq!(code(up.install().await), Err("update_running"));
-        let up = updates(dir.path(), &url, true).with("apt", refuse("Failed to connect to bus: Operation not permitted"));
-        assert_eq!(
-            up.install().await,
-            Err((
-                "update_cannot_start",
-                "Failed to connect to bus: Operation not permitted".into()
-            ))
-        );
-        let up = updates(dir.path(), &url, true).with("apt", vec![dir.path().join("missing").to_string_lossy().into()]);
-        assert_eq!(code(up.install().await), Err("update_cannot_start"));
+        assert!(dir.path().join(REQUEST_FILE).exists());
+        assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_running"));
+        std::fs::remove_file(dir.path().join(REQUEST_FILE)).unwrap();
+        // One running (and not lost) is not asked for again.
+        let running = json!({"time": history::now(), "running": true}).to_string();
+        std::fs::write(dir.path().join(RESULT_FILE), &running).unwrap();
+        assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_running"));
+        let lost = json!({"time": history::now() - RUN_LOST_AFTER - 1.0, "running": true}).to_string();
+        std::fs::write(dir.path().join(RESULT_FILE), lost).unwrap();
+        assert_eq!(up.install().await, Ok(()));
     }
 
     #[tokio::test]
@@ -548,7 +564,7 @@ mod tests {
     async fn nothing_newer() {
         let dir = tempfile::tempdir().unwrap();
         let body = json!({"tag_name": "v0.0.1", "html_url": "x"}).to_string();
-        let up = updates(dir.path(), &server(200, body).await, true).with("apt", vec!["/bin/true".into()]);
+        let up = updates(dir.path(), &server(200, body).await, true).with("apt", dir.path().join("unit"));
         up.check_now().await.unwrap();
         assert_eq!(up.status()["newer"], false);
         assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_none"));
@@ -609,10 +625,16 @@ mod tests {
     #[tokio::test]
     async fn the_update_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let env: Env = [("CONFIG_DIR".to_string(), dir.path().to_string_lossy().into_owned())]
+        let mut env: Env = [("CONFIG_DIR".to_string(), dir.path().to_string_lossy().into_owned())]
             .into_iter()
             .collect();
         let apt = dir.path().join("apt-get");
+        // Not allowed in its own environment: nothing runs, and the request is gone.
+        std::fs::write(dir.path().join(REQUEST_FILE), "").unwrap();
+        let err = run_update(&env, &apt.to_string_lossy()).await.unwrap_err();
+        assert!(err.contains("UPDATE_FROM_UI"), "{err}");
+        assert!(!dir.path().join(REQUEST_FILE).exists());
+        env.insert("UPDATE_FROM_UI".into(), "true".into());
         script(&apt, &format!("echo \"$@\" >> {}/calls", dir.path().display()));
         run_update(&env, &apt.to_string_lossy()).await.unwrap();
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();

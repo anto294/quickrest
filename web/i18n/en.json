@@ -293,7 +293,7 @@
   "error.totp_off": "The second factor is off.",
   "error.unauthorized": "Log in again.",
   "error.unknown": "Something went wrong.",
-  "error.update_cannot_start": "Cannot start the update (systemd-run is needed).",
+  "error.update_cannot_start": "Cannot start the update: see the log (the package's quickrest-update.path must be enabled).",
   "error.update_check_failed": "Cannot reach the release server.",
   "error.update_check_off": "Checking for updates is off (UPDATE_CHECK=false).",
   "error.update_none": "There is no newer release.",
