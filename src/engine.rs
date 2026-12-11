@@ -248,6 +248,8 @@ pub enum SubmitError {
     Duplicate(Value),
     /// The core is stopping.
     ShuttingDown,
+    /// The state is being replaced (Engine::hold): nothing starts until it is in.
+    Held,
     /// history.db refused it.
     Storage(String),
 }
@@ -424,6 +426,27 @@ pub struct Engine {
     storage_slots: Mutex<HashMap<String, (i64, Arc<Semaphore>)>>,
     /// No new operation once the core stops.
     closing: AtomicBool,
+    /// No new operation while the state is replaced (Engine::hold).
+    held: AtomicBool,
+    /// Taken by every submit until its operation is in `active`, and by hold to see none is
+    /// on its way: a hold never misses an operation queued at the same moment.
+    gate: RwLock<()>,
+}
+
+// ---------------------------
+//   Hold
+// ---------------------------
+/// While it lives, no operation is queued (Engine::hold).
+pub struct Hold {
+    /// The engine held.
+    engine: Arc<Engine>,
+}
+
+impl Drop for Hold {
+    /// Let operations be queued again.
+    fn drop(&mut self) {
+        self.engine.held.store(false, Ordering::SeqCst);
+    }
 }
 
 // ---------------------------
@@ -454,6 +477,8 @@ impl Engine {
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
             storage_slots: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            gate: RwLock::new(()),
         })
     }
 
@@ -497,6 +522,10 @@ impl Engine {
     ) -> Result<Arc<Operation>, SubmitError> {
         if self.closing.load(Ordering::SeqCst) {
             return Err(SubmitError::ShuttingDown);
+        }
+        let _gate = self.gate.read().await;
+        if self.held.load(Ordering::SeqCst) {
+            return Err(SubmitError::Held);
         }
         if kind != RESTORE {
             let active = lock(&self.active);
@@ -545,6 +574,18 @@ impl Engine {
         let running = Arc::clone(&op);
         tokio::spawn(async move { engine.run(running).await });
         Ok(op)
+    }
+
+    /// Stop new operations while the state is replaced, if none is queued or running (and
+    /// none is being queued); None when one is, or another hold is in force.
+    pub async fn hold(self: &Arc<Self>) -> Option<Hold> {
+        let _gate = self.gate.write().await;
+        if !lock(&self.active).is_empty() || self.held.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(Hold {
+            engine: Arc::clone(self),
+        })
     }
 
     /// Cancel a queued or running operation and wait for its end; whether there was one.
@@ -2188,6 +2229,27 @@ mod tests {
             run(&engine, "other", &repo, None, Value::Null).await.error_code().as_deref(),
             Some("internal_error")
         );
+    }
+
+    #[tokio::test]
+    async fn a_hold_stops_new_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let hold = engine.hold().await.expect("nothing runs");
+        assert!(engine.hold().await.is_none(), "one hold at a time");
+        assert!(matches!(
+            engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null).await,
+            Err(SubmitError::Held)
+        ));
+        drop(hold);
+        let op = engine
+            .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))
+            .await
+            .unwrap();
+        assert!(engine.hold().await.is_none(), "an operation is queued");
+        assert!(engine.cancel(op.id).await);
+        assert!(engine.hold().await.is_some());
+        engine.stop().await;
     }
 
     #[tokio::test]

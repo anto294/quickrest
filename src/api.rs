@@ -43,7 +43,7 @@ use crate::consts::{
 };
 use crate::cron;
 use crate::dashboard;
-use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
+use crate::engine::{BACKUP, CHECK, Engine, FORGET, Hold, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
 use crate::paths::{self, browse, check_local_repo};
@@ -595,6 +595,7 @@ async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, param
         )
             .into_response(),
         Err(SubmitError::ShuttingDown) => error(409, "shutting_down"),
+        Err(SubmitError::Held) => error(409, "state_changing"),
         Err(SubmitError::Storage(_)) => error(500, "internal_error"),
     }
 }
@@ -1991,9 +1992,10 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
 // ---------------------------
 //   State: export, import, copies
 // ---------------------------
-/// 409 while an operation is queued or running: the state must not change under it.
-fn refuse_while_busy(parts: &Parts) -> Option<Response> {
-    (!parts.engine.status().is_empty()).then(|| error(409, "operations_running"))
+/// Hold the engine while the state is replaced: no operation is queued until the hold is
+/// dropped. 409 while one is queued or running: the state must not change under it.
+async fn hold_engine(parts: &Parts) -> Result<Hold, Response> {
+    parts.engine.hold().await.ok_or_else(|| error(409, "operations_running"))
 }
 
 /// The passphrase of a sealed state in data: at least as long as a key; else the answer.
@@ -2088,9 +2090,10 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
     if passphrase.is_empty() {
         return error(400, "passphrase_required");
     }
-    if let Some(busy) = refuse_while_busy(&parts) {
-        return busy;
-    }
+    let _hold = match hold_engine(&parts).await {
+        Ok(hold) => hold,
+        Err(busy) => return busy,
+    };
     let opened = blocking(move || recovery::unseal_as(&STATE_SEAL, file.as_bytes(), &passphrase)).await;
     let document = match opened {
         Ok(Ok(document)) => document,
@@ -2186,9 +2189,10 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
         }
     };
     let with_history = data.get("history").and_then(Value::as_bool).unwrap_or(false);
-    if let Some(busy) = refuse_while_busy(&parts) {
-        return busy;
-    }
+    let _hold = match hold_engine(&parts).await {
+        Ok(hold) => hold,
+        Err(busy) => return busy,
+    };
     let copies = Copies::new(&parts.store.dir());
     let (reader, target) = (copies.clone(), name.clone());
     let document = match blocking(move || reader.read(&target)).await {

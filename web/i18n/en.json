@@ -269,6 +269,7 @@
   "error.snapshot_invalid": "Not a valid snapshot.",
   "error.snapshots_invalid": "Choose from 1 to 200 snapshots.",
   "error.snapshots_protected": "Snapshots are protected (PROTECT_SNAPSHOTS).",
+  "error.state_changing": "The state of QuickRest is being replaced: try again in a moment.",
   "error.state_copy_failed": "The copy of the state could not be made: nothing was changed.",
   "error.state_invalid": "This is not a QuickRest state, or it is damaged.",
   "error.step_incomplete": "Fill in what is marked before going on.",

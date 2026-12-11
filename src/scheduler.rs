@@ -184,6 +184,7 @@ impl Scheduler {
                 op["id"]
             )),
             Err(SubmitError::ShuttingDown) => self.log(&format!("{key}: not queued (shutting_down)")),
+            Err(SubmitError::Held) => self.log(&format!("{key}: not queued (the state is being replaced)")),
             Err(SubmitError::Storage(err)) => self.log(&format!("{key}: not queued ({err})")),
         }
     }
