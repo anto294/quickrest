@@ -61,7 +61,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `CONFIG_DIR` | `/config` | Configuration, secrets, history, cache |
 | `BACKUP_ROOTS` | none | Folders a plan may back up (`:` or spaces between them) |
 | `RESTORE_ROOTS` | none | Folders a restore may write into |
-| `REPO_ROOTS` | none | Folders a local repository may live in |
+| `REPO_ROOTS` | none | Folders a local storage may be in |
 | `WEBUI_PORT` | `28470` | Port of the web UI |
 | `WEBUI_USER` | `quickrest` | Unprivileged user of the gateway |
 | `WEBUI_ALLOW` | private networks | Networks allowed to reach the port (`all` for any) |

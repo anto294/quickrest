@@ -23,13 +23,20 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `config.rs` | The configuration and the only place its values are checked |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine.rs` | Operations: locks per repository, one heavy operation at a time, cancellation |
+| `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans |
 | `history.rs` | History of the operations (SQLite) |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
+
+## Data model
+
+- A **storage** is a place repositories live in: `local` (a folder under `REPO_ROOTS`), `rest` (a REST server) or `rclone` (any rclone backend, SFTP and S3 included). It holds the connection and its secrets, and a limit of operations running on it at once.
+- A **plan** says what to back up, when, and where: a storage and a path in it. Each plan has its own restic repository there; each of its replicas (copies) is one more repository, on any storage.
+- **Repositories are derived** from the plans (id of the plan, or of the replica), never written on their own. Two repositories can never be the same place, nor one inside another.
+- A repository uses the global key, or its own key, chosen when it is added; only a key change moves it from one to the other.
 
 ## Web UI (`web/`)
 
@@ -39,10 +46,10 @@ Plain JavaScript modules, no build step, no `innerHTML` for server data, SVG ico
 
 | Path | Owner | Content |
 |---|---|---|
-| `config.json` | root | Repositories, plans, remotes, settings: no secret |
-| `secrets.json` | root | Keys, backend credentials, notification addresses |
+| `config.json` | root | Settings, storages, plans: no secret (version 2) |
+| `secrets.json` | root | Repository keys, storage credentials, notification addresses |
 | `history.db` | root | Operations |
-| `rclone/rclone.conf` | root | Written from the remotes |
+| `rclone/rclone.conf` | root | Written from the rclone storages: one remote per storage, named by its id |
 | `cache/`, `home/`, `hooks/`, `tmp/` | root | restic cache, home of restic/rclone/ssh, hook programs, temporary files |
 | `web/` | gateway | Credentials (scrypt), sessions secret, TLS certificate |
 

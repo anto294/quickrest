@@ -15,3 +15,8 @@ First public commit, under heavy development: not tested against real restic rep
 - Snapshot browsing, single file download, restore into a new folder, forget.
 - Operation history with live logs and cancellation.
 - English web UI.
+
+### Changed
+
+- Storages (local, REST, rclone) replace repositories and remotes: each plan has its own repository, a storage and a path in it; replicas are more repositories on any storage. `config.json` is now version 2. The web UI still speaks the old API until its rewrite.
+- A limit of operations at once per storage, next to the global one.
