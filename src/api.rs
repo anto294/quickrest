@@ -1690,14 +1690,19 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
 // ---------------------------
 //   disk_space
 // ---------------------------
-/// The space of the filesystems holding paths: one entry per filesystem, {paths, total, free}, in the order first met.
+/// The space of the filesystems holding paths: one entry per device, {paths, total, free}, in the order first met.
 fn disk_space(paths: &[String]) -> Vec<Value> {
     let mut found: Vec<(u64, Vec<String>, u64, u64)> = Vec::new();
     for path in paths {
         let Ok(stat) = nix::sys::statvfs::statvfs(path.as_str()) else {
             continue;
         };
-        let id = stat.filesystem_id();
+        // The device of the folder tells mounts apart; f_fsid does not on every filesystem
+        // (0 on some FUSE, NFS and overlay mounts), which would merge distinct disks.
+        let Ok(meta) = std::fs::metadata(path) else {
+            continue;
+        };
+        let id = std::os::unix::fs::MetadataExt::dev(&meta);
         let size = stat.fragment_size();
         let total = stat.blocks().saturating_mul(size);
         let free = stat.blocks_available().saturating_mul(size);
@@ -2928,6 +2933,12 @@ pub mod tests {
         assert!(disk["total"].as_u64().unwrap() >= disk["free"].as_u64().unwrap(), "{system}");
         assert_eq!(disk["paths"][0], json!(dir.path().to_string_lossy()));
         assert!(disk_space(&["/nonexistent/x".to_string()]).is_empty());
+        // Two folders of one filesystem are one disk; /proc is another.
+        let here = dir.path().to_string_lossy().into_owned();
+        let sub = dir.path().join("repos").to_string_lossy().into_owned();
+        let disks = disk_space(&[here.clone(), sub.clone(), "/proc".into()]);
+        assert_eq!(disks[0]["paths"], json!([here, sub]));
+        assert_eq!(disks.len(), 2, "{disks:?}");
         // No release server here; installing needs the password again, then UPDATE_FROM_UI.
         assert_eq!(call(socket, "POST", "/api/v1/update/check", &[], "").await.0, 502);
         assert_eq!(call(socket, "POST", "/api/v1/update/install", &[], "").await.0, 403);
