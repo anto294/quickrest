@@ -18,7 +18,11 @@ function newPlanDocument() {
     path: "",
     own_key: false,
     compression: "auto",
+    pack_size: 0,
     paths: [],
+    source: "",
+    source_path: "",
+    source_keep: true,
     excludes: [],
     iexcludes: [],
     exclude_caches: true,
@@ -41,6 +45,51 @@ function newPlanDocument() {
     replicas: [],
     enabled: true,
   };
+}
+
+// The templates a new plan can start from: [key, icon, what changes in the new document].
+// Each one's paths are kept only where BACKUP_ROOTS allows them.
+const PLAN_TEMPLATES = [
+  ["home", "folder", { paths: ["/home"], excludes: ["**/.cache", "**/node_modules", "**/.local/share/Trash", "**/*.tmp"], schedule: "0 2 * * *", retention: RETENTION_PRESETS[1][1] }],
+  ["settings", "settings", { paths: ["/etc", "/root"], excludes: [], schedule: "30 2 * * *", retention: RETENTION_PRESETS[2][1] }],
+  ["services", "server", { paths: ["/srv", "/opt"], excludes: ["**/cache", "**/*.tmp"], schedule: "0 3 * * *", retention: RETENTION_PRESETS[1][1] }],
+  ["docker", "storage", { paths: ["/var/lib/docker/volumes"], excludes: [], schedule: "0 3 * * *", retention: RETENTION_PRESETS[1][1] }],
+];
+
+// Whether BACKUP_ROOTS lets a plan back up path: it is a root or inside one.
+function allowedPath(path) {
+  return STATE.config.roots.backup.some((root) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));
+}
+
+// A new plan's document from a template: its name, the paths BACKUP_ROOTS allows, its filters, schedule and retention.
+function templateDocument(key) {
+  const draft = newPlanDocument();
+  const found = PLAN_TEMPLATES.find(([k]) => k === key);
+  if (!found) return draft;
+  const values = found[2];
+  draft.name = t(`template.${key}`);
+  draft.path = pathOfName(draft.name);
+  draft.paths = values.paths.filter(allowedPath);
+  draft.excludes = [...values.excludes];
+  draft.schedule = values.schedule;
+  draft.retention = { ...values.retention };
+  return draft;
+}
+
+// The templates to start from, as small cards: one not allowed by BACKUP_ROOTS says which folder it needs.
+function templatePicker(chosen, pick) {
+  const cards = PLAN_TEMPLATES.map(([key, iconName, values]) => {
+    const allowed = values.paths.filter(allowedPath);
+    const node = el("button", { type: "button", class: `template${chosen === key ? " on" : ""}`, disabled: !allowed.length, onclick: () => pick(key) },
+      el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`template.${key}`) })),
+      el("small", { class: "muted", text: allowed.length ? t(`template.${key}_help`) : t("template.not_allowed", { paths: values.paths.join(", ") }) }));
+    if (!allowed.length) node.title = t("template.not_allowed", { paths: values.paths.join(", ") });
+    return node;
+  });
+  cards.push(el("button", { type: "button", class: `template${chosen ? "" : " on"}`, onclick: () => pick("") },
+    el("span", { class: "template-head" }, icon("plus"), el("strong", { text: t("template.blank") })),
+    el("small", { class: "muted", text: t("template.blank_help") })));
+  return el("section", { class: "templates", "aria-label": t("template.title") }, el("h2", { class: "templates-title", text: t("template.title") }), el("div", { class: "template-list" }, cards));
 }
 
 // A random key for a repository: 32 letters and digits from the browser's random source.
@@ -96,6 +145,51 @@ function pickStoragePath(storage, start, onpick) {
 //   Sections
 // ---------------------------
 
+// One maintenance task: its name, its schedule in words and a button that opens the
+// picker; extra controls of the task (what a check reads) below. name is its field.
+function maintenanceTask(name, title, help, expression, onchange, extra = null) {
+  const words = el("span", { class: "muted", text: describeSchedule(expression) });
+  const picker = schedulePicker(expression, true, (cron) => {
+    words.textContent = describeSchedule(cron);
+    onchange(cron);
+  });
+  const body = el("div", { class: "task-body" }, picker);
+  body.hidden = true;
+  const change = button(t("action.change"), () => {
+    body.hidden = !body.hidden;
+    change.setAttribute("aria-expanded", String(!body.hidden));
+  }, "secondary small", "calendar");
+  change.setAttribute("aria-expanded", "false");
+  return named(name, el("section", { class: "task" },
+    el("div", { class: "task-head" },
+      el("div", { class: "task-text" }, el("strong", { text: title }), words, el("small", { class: "muted", text: help })),
+      change),
+    body,
+    el("small", { class: "field-error", role: "alert" }),
+    extra));
+}
+
+// The presets of how much data a check reads: [value, label key, parameters].
+const CHECK_SUBSETS = [["", "plan.check_structure"], ["*/12", "plan.check_rotating", { n: 12 }], ["*/4", "plan.check_rotating", { n: 4 }], ["10%", "plan.check_percent", { n: 10 }], ["100%", "plan.check_all"]];
+
+// How much data each check reads: a preset, or a percentage typed by hand.
+function checkSubsetField(draft) {
+  const options = CHECK_SUBSETS.map(([value, key, params]) => [value, t(key, params || {})]);
+  const preset = options.some(([v]) => v === draft.check_subset);
+  const ownPercent = !preset && /%$/.test(draft.check_subset);
+  if (!preset && !ownPercent) options.push([draft.check_subset, draft.check_subset]);
+  options.push(["custom", t("plan.check_custom")]);
+  const percent = numberInput(ownPercent ? parseFloat(draft.check_subset) : 5, 0.1, 100, { step: "any", "aria-label": t("plan.check_custom_percent") });
+  const percentBox = el("span", { class: "percent-field" }, percent, el("span", { text: "%" }));
+  percentBox.hidden = !ownPercent;
+  const choice = select(options, ownPercent ? "custom" : draft.check_subset, { onchange: (e) => {
+    percentBox.hidden = e.target.value !== "custom";
+    draft.check_subset = e.target.value === "custom" ? `${percent.value}%` : e.target.value;
+  } });
+  percent.addEventListener("input", () => (draft.check_subset = `${percent.value}%`));
+  return named("check_subset", field(t("plan.check_subset"), el("div", { class: "subset-fields" }, choice, percentBox), t("plan.check_subset_help")));
+}
+
 // The sections of the editor for a draft document (changed in place); isNew offers what only a new plan may set.
 function planSections(draft, isNew) {
   const storages = STATE.config.storages.map((s) => [s.id, `${s.name}${s.tested && s.tested.state === "ok" ? " ✓" : ""}`]);
@@ -145,18 +239,49 @@ function planSections(draft, isNew) {
     drawChosen();
   };
   drawChosen();
-  const what = el("div", { class: "stack" },
-    named("name", field(t("plan.name"), name, t("plan.name_help"))),
+  // Where the files come from: folders of this machine, or a folder of a storage copied here
+  // first. Each keeps its own choices, so going from one to the other loses nothing. The
+  // choice is a property the document sent leaves out (not enumerable): the core reads source.
+  Object.defineProperty(draft, "from_storage", { value: Boolean(draft.source), writable: true, enumerable: false });
+  let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
+  const localPart = el("div", { class: "stack" },
     named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
     chosen,
+    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
+      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+  const storagePart = el("div");
+  const kinds = el("div", { class: "template-list mode-list source-kinds", role: "radiogroup", "aria-label": t("source.title") });
+  const drawKinds = () => {
+    const card = (fromStorage, iconName, key) => {
+      const on = draft.from_storage === fromStorage;
+      return el("button", { type: "button", role: "radio", "aria-checked": String(on), class: `template${on ? " on" : ""}`, onclick: () => {
+        if (draft.from_storage === fromStorage) return;
+        if (draft.source) lastSource = draft.source;
+        draft.from_storage = fromStorage;
+        draft.source = fromStorage ? lastSource : "";
+        drawKinds();
+      } },
+      el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`source.${key}`) })),
+      el("small", { class: "muted", text: t(`source.${key}_help`) }));
+    };
+    clear(kinds).append(card(false, "drive", "local"), card(true, "cloud", "storage"));
+    localPart.hidden = draft.from_storage;
+    storagePart.hidden = !draft.from_storage;
+    if (draft.from_storage && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
+  };
+  drawKinds();
+  const what = el("div", { class: "stack" },
+    named("name", field(t("plan.name"), name, t("plan.name_help"))),
+    el("h3", { text: t("source.title") }),
+    kinds,
+    localPart,
+    storagePart,
     more(t("plan.more_filters"), t("plan.more_filters_help"),
       named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
       named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
       named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
       toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
-      toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked))),
-    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
-      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+      toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked))));
 
   // Where.
   const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });
@@ -216,7 +341,7 @@ function planSections(draft, isNew) {
       draft.path = path;
       pathInput.value = path;
     }), "secondary small", "folder")),
-    named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
+    shownOption(draft.compression === "auto") && named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
     keyBox,
     el("h3", { text: t("plan.replicas") }),
     el("p", { class: "muted small", text: t("plan.replicas_help") }),
@@ -229,35 +354,27 @@ function planSections(draft, isNew) {
     named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
     toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
     toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
-    named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
+    shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
 
   // Retention.
-  const editor = retentionEditor(draft.retention);
-  const retentionBox = el("div", { hidden: !draft.forget }, editor);
-  editor.addEventListener("input", () => (draft.retention = editor.value()));
-  editor.addEventListener("click", () => (draft.retention = editor.value()));
+  // Forever (forget off) is one of the choices, next to the presets.
+  const editor = retentionEditor(draft.retention, draft.forget);
+  const keep = () => {
+    draft.retention = editor.value();
+    draft.forget = !editor.forever();
+  };
+  editor.addEventListener("input", keep);
+  editor.addEventListener("click", keep);
   const retention = el("div", { class: "stack" },
-    toggle(t("plan.forget"), draft.forget, t("plan.forget_help"), (e) => {
-      draft.forget = e.target.checked;
-      retentionBox.hidden = !draft.forget;
-    }),
     named("retention", el("div", {}, el("small", { class: "field-error", role: "alert" }))),
-    retentionBox);
+    editor);
 
-  // Checks.
-  const subsets = [["", t("plan.check_structure")], ["*/12", t("plan.check_rotating", { n: 12 })], ["*/4", t("plan.check_rotating", { n: 4 })], ["10%", t("plan.check_percent", { n: 10 })], ["100%", t("plan.check_all")]];
-  if (!subsets.some(([v]) => v === draft.check_subset)) subsets.push([draft.check_subset, draft.check_subset]);
+  // Maintenance: one compact row per task, its schedule in words; its picker opens on demand.
   const checks = el("div", { class: "stack" },
-    el("h3", { text: t("plan.prune_schedule") }),
-    el("p", { class: "muted small", text: t("plan.prune_help") }),
-    named("prune_schedule", el("div", {}, schedulePicker(draft.prune_schedule, true, (cron) => (draft.prune_schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
-    el("h3", { text: t("plan.check_schedule") }),
-    el("p", { class: "muted small", text: t("plan.check_help") }),
-    named("check_schedule", el("div", {}, schedulePicker(draft.check_schedule, true, (cron) => (draft.check_schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
-    named("check_subset", field(t("plan.check_subset"), select(subsets, draft.check_subset, { onchange: (e) => (draft.check_subset = e.target.value) }), t("plan.check_subset_help"))),
-    el("h3", { text: t("plan.verify_schedule") }),
-    el("p", { class: "muted small", text: t("plan.verify_help") }),
-    named("verify_schedule", el("div", {}, schedulePicker(draft.verify_schedule, true, (cron) => (draft.verify_schedule = cron)), el("small", { class: "field-error", role: "alert" }))));
+    el("p", { class: "muted small", text: t("plan.maintenance_help") }),
+    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron)),
+    maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft)),
+    maintenanceTask("verify_schedule", t("plan.verify_schedule"), t("plan.verify_help"), draft.verify_schedule, (cron) => (draft.verify_schedule = cron)));
 
   // Advanced: what most plans keep as it is, each part with what it does; the rarer
   // ones folded.
@@ -268,6 +385,10 @@ function planSections(draft, isNew) {
   const delays = [...new Set([1, 5, 10, 15, 30, 60, 120, 240, draft.retry_delay])].sort((a, b) => a - b).map((n) => [n, minutes(n)]);
   const retryDelay = select(delays, draft.retry_delay, { onchange: (e) => (draft.retry_delay = Number(e.target.value)) });
   const delayField = named("retry_delay", field(t("plan.retry_delay"), retryDelay));
+  // The pack size of the repository: restic's own (0), or a size of its range, in MiB.
+  const packSizes = [...new Set([0, 32, 64, 128, draft.pack_size || 0])].sort((a, b) => a - b)
+    .map((n) => [n, n ? `${n} MiB` : t("plan.pack_size_default")]);
+  const packSize = select(packSizes, draft.pack_size || 0, { onchange: (e) => (draft.pack_size = Number(e.target.value)) });
   delayField.hidden = !draft.retries;
   const advanced = el("div", { class: "stack" },
     toggle(t("plan.enabled"), draft.enabled, t("plan.enabled_help"), (e) => (draft.enabled = e.target.checked)),
@@ -279,6 +400,8 @@ function planSections(draft, isNew) {
         delayField.hidden = !draft.retries;
       } }))),
       delayField),
+    Object.assign(more(t("plan.section_repository"), t("plan.repository_help"),
+      named("pack_size", field(t("plan.pack_size"), packSize, t("plan.pack_size_help")))), { open: Boolean(draft.pack_size) }),
     more(t("plan.section_monitor"), t("plan.monitor_help"),
       named("healthcheck_url", field(t("plan.healthcheck_url"), health, t("plan.healthcheck_help"), true))),
     more(t("plan.section_hooks"), t("plan.hooks_help"),
@@ -288,6 +411,16 @@ function planSections(draft, isNew) {
     more(t("plan.tags"), t("plan.tags_more_help"),
       named("tags", field(t("plan.tags"), tags, t("plan.tags_help")))));
 
+  // Basic mode keeps maintenance and the advanced part as they are, and says where they are.
+  if (!advancedMode()) {
+    retention.append(el("p", { class: "muted small", text: t("mode.more_in_advanced") }));
+    return [
+      ["what", t("plan.step_what"), what],
+      ["where", t("plan.step_where"), where],
+      ["when", t("plan.step_when"), when_],
+      ["retention", t("plan.step_retention"), retention],
+    ];
+  }
   return [
     ["what", t("plan.step_what"), what],
     ["where", t("plan.step_where"), where],
@@ -301,7 +434,7 @@ function planSections(draft, isNew) {
 // The section a problem's field belongs to.
 function sectionOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "what", paths: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] || "advanced";
 }
 
@@ -311,7 +444,8 @@ function stepProblems(key, draft) {
   const need = (ok, fieldName, code = "required") => ok || problems.push({ field: fieldName, code });
   if (key === "what") {
     need(draft.name.trim(), "name");
-    need(draft.paths.length, "paths", "paths_none");
+    if (draft.from_storage) need(draft.source, "source", "storage_none");
+    else need(draft.paths.length, "paths", "paths_none");
   } else if (key === "where") {
     need(draft.storage, "storage", "storage_none");
     need(draft.path.trim(), "path");
@@ -332,9 +466,51 @@ function planDocument(draft) {
   return documentToSend;
 }
 
-// Save a draft: the answer, with the problems shown next to their fields in root.
+// The password (and code) asked under errorBox, for a change that may remove snapshots
+// the plan kept: the headers, or null when cancelled. wrong: why the last try was refused.
+function askReauthUnder(errorBox, wrong) {
+  return new Promise((resolve) => {
+    const box = reauthBox();
+    const panel = el("div", { class: "stack" },
+      banner("warning", t("plan.reauth_retention")),
+      box,
+      wrong ? el("p", { class: "error", role: "alert", text: wrong }) : null);
+    // The form's own buttons step aside meanwhile: the panel's are the ones to use.
+    let aside = null;
+    const finish = (value) => {
+      panel.remove();
+      if (aside) aside.hidden = false;
+      resolve(value);
+    };
+    const go_ = button(t("action.save"), () => finish(box.headers()), "danger", "key");
+    box.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        go_.click();
+      }
+    });
+    panel.append(el("div", { class: "actions" }, button(t("action.cancel"), () => finish(null), "secondary"), go_));
+    errorBox.textContent = "";
+    errorBox.after(panel);
+    const next = panel.nextElementSibling;
+    if (next && next.classList.contains("actions")) {
+      aside = next;
+      aside.hidden = true;
+    }
+    box.querySelector("input").focus();
+  });
+}
+
+// Save a draft: the answer, with the problems shown next to their fields in root. A
+// change that may remove more snapshots asks for the password, then is sent again.
 async function savePlan(draft, id, root, errorBox) {
-  const answer = await api(id ? "PUT" : "POST", id ? `/api/v1/plans/${id}` : "/api/v1/plans", planDocument(draft));
+  const send = (headers = {}) => api(id ? "PUT" : "POST", id ? `/api/v1/plans/${id}` : "/api/v1/plans", planDocument(draft), headers);
+  let answer = await send();
+  while (!answer.ok && ["reauth_required", "reauth_wrong"].includes(answer.data.error)) {
+    const headers = await askReauthUnder(errorBox, answer.data.error === "reauth_wrong" ? errorText(answer.data) : "");
+    if (!headers) break;
+    answer = await send(headers);
+  }
   if (!answer.ok) {
     showProblems(root, answer.data, errorBox);
     return answer;
@@ -350,9 +526,16 @@ async function savePlan(draft, id, root, errorBox) {
 // ---------------------------
 
 // The page of a new plan: one step at a time, then a summary.
-async function planEditorPage(view) {
+async function planEditorPage(view, template = "") {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
-  const draft = newPlanDocument();
+  const draft = templateDocument(template);
+  // The templates, over the first step only.
+  const picker = STATE.config.roots.backup.length
+    ? templatePicker(template, (key) => {
+      clear(view);
+      planEditorPage(view, key);
+    })
+    : null;
   const sections = planSections(draft, true);
   const steps = [...sections, ["summary", t("plan.step_summary"), el("div")]];
   let current = 0;
@@ -365,7 +548,7 @@ async function planEditorPage(view) {
   const saveRun = button(t("action.save_and_run"), () => finish(true), "", "play");
   const summary = () => facts([
     [t("plan.name"), draft.name || "—"],
-    [t("plan.what"), draft.paths.join(", ") || "—"],
+    [t("plan.what"), draft.source ? sourceText(draft) : draft.paths.join(", ") || "—"],
     draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
     [t("plan.where"), `${(storageOf(draft.storage) || {}).name || "—"} / ${draft.path || "—"}${draft.replicas.length ? ` ${t("plan.and_replicas", { count: draft.replicas.length })}` : ""}`],
     [t("plan.schedule"), draft.schedule ? describeSchedule(draft.schedule) : t("plan.manual")],
@@ -392,7 +575,8 @@ async function planEditorPage(view) {
     current = Math.max(0, Math.min(steps.length - 1, index));
     clear(rail);
     steps.forEach(([key, label], i) => rail.append(el("li", { class: i === current ? "on" : i < current ? "done" : "" }, button(label, () => show(i), "link"))));
-    clear(body).append(el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
+    // append() writes null as text: only the parts there are.
+    clear(body).append(...[current === 0 ? picker : null, el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]].filter(Boolean));
     back.hidden = current === 0;
     next.hidden = current === steps.length - 1;
     save.hidden = saveRun.hidden = current !== steps.length - 1;
@@ -423,8 +607,8 @@ async function planEditorPage(view) {
 //   Side panel (existing plan)
 // ---------------------------
 
-// Edit a plan in the side panel, its sections as tabs.
-function editPlanPanel(plan) {
+// Edit a plan in the side panel, its sections as tabs, open on the section asked for.
+function editPlanPanel(plan, section = "what") {
   const draft = JSON.parse(JSON.stringify(plan));
   const sections = planSections(draft, false);
   const errorBox = el("p", { class: "error", role: "alert" });
@@ -436,7 +620,7 @@ function editPlanPanel(plan) {
     save.disabled = false;
     if (!answer.ok) {
       const first = (answer.data.problems || [])[0];
-      if (first) chooser.show(sectionOf(first.field));
+      if (first && sections.some(([k]) => k === sectionOf(first.field))) chooser.show(sectionOf(first.field));
       return;
     }
     closePanel();
@@ -452,5 +636,6 @@ function editPlanPanel(plan) {
   chooser.show = show;
   holder.append(...sections.map(([, , node]) => node));
   openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save)));
-  show("what");
+  // A section basic mode leaves out opens on the first one.
+  show(sections.some(([k]) => k === section) ? section : "what");
 }

@@ -17,6 +17,7 @@ function planWhere(plan) {
 
 // What a plan backs up, short.
 function planWhat(plan) {
+  if (plan.source) return sourceText(plan);
   if (!plan.paths.length) return "—";
   return plan.paths.length > 2 ? `${plan.paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: plan.paths.length - 2 })}` : plan.paths.join(", ");
 }
@@ -71,7 +72,8 @@ function menu(label, items) {
     }
   }, "ghost");
   toggleButton.setAttribute("aria-haspopup", "menu");
-  for (const [text, iconName, action, cls] of items) {
+  // An item left out is null.
+  for (const [text, iconName, action, cls] of items.filter(Boolean)) {
     list.append(el("button", { type: "button", role: "menuitem", class: cls || "", onclick: (e) => {
       e.stopPropagation();
       list.hidden = true;
@@ -91,14 +93,20 @@ const PLAN_SORTS = [["name", "plan.sort_name"], ["state", "plan.sort_state"], ["
 // The states a plan can be in, worst first: the order of sorting by state.
 const PLAN_STATES = ["failing", "late", "never", "ok", "manual", "off"];
 
-// Whether a plan passes the filter: words in its name, paths or storage; a state; a storage.
+// Whether a plan passes the filter: words in its name, paths, storage or tags; a state; a storage; a tag.
 function planMatches(plan, filter) {
   const words = filter.text.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const storages = [plan.storage, ...plan.replicas.map((r) => r.storage)];
-  const haystack = [plan.name, ...plan.paths, ...storages.map((id) => (storageOf(id) || {}).name || id), plan.path].join("\n").toLowerCase();
+  const haystack = [plan.name, ...plan.paths, plan.source ? sourceText(plan) : "", ...storages.map((id) => (storageOf(id) || {}).name || id), plan.path, ...(plan.tags || [])].join("\n").toLowerCase();
   if (!words.every((w) => haystack.includes(w))) return false;
   if (filter.state && (boardPlan(plan.id).state || "never") !== filter.state) return false;
+  if (filter.tag && !(plan.tags || []).includes(filter.tag)) return false;
   return !filter.storage || storages.includes(filter.storage);
+}
+
+// Every tag of the plans, in order.
+function planTags() {
+  return [...new Set(STATE.config.plans.flatMap((p) => p.tags || []))].sort((a, b) => a.localeCompare(b, I18N.locale));
 }
 
 // The plans in an order: by name, by state (worst first), by last backup (newest first),
@@ -127,10 +135,14 @@ function planTools(draw, count) {
   const storages = STATE.config.storages.length > 1
     ? select([["", t("plan.all_storages")], ...STATE.config.storages.map((s) => [s.id, s.name])], filter.storage, { onchange: set("storage"), "aria-label": t("plan.filter_storage") })
     : null;
+  const tags = planTags();
+  const tagSelect = tags.length && advancedMode()
+    ? select([["", t("plan.all_tags")], ...tags.map((tag) => [tag, tag])], filter.tag, { onchange: set("tag"), "aria-label": t("plan.filter_tag") })
+    : null;
   const sort = select(PLAN_SORTS.map(([k, label]) => [k, t(label)]), filter.sort, { onchange: set("sort"), "aria-label": t("plan.sort") });
   return el("div", { class: "list-tools" },
     el("label", { class: "search" }, icon("search"), search),
-    states, storages,
+    states, storages, tagSelect,
     el("label", { class: "sort" }, icon("sort"), sort),
     count);
 }
@@ -139,14 +151,33 @@ function planTools(draw, count) {
 //   Rows
 // ---------------------------
 
-// One plan as a row of the list.
+// A click on a row opens the plan, unless it lands on one of the row's own controls
+// or ends a text selection. The keyboard reaches the plan through the name's link.
+function openFromRow(plan) {
+  return (e) => {
+    if (e.button !== 0 || e.target.closest("a, button, input, select, [role=menu]")) return;
+    if (String(window.getSelection())) return;
+    go(`plans/${plan.id}`);
+  };
+}
+
+// One plan as a row of the list; the whole row opens the plan.
 function planRow(plan) {
   const info = statusPlan(plan.id);
   const board = boardPlan(plan.id);
   const schedule = plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual");
-  return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}` },
+  const chosen = STATE.planChosen.has(plan.id);
+  // Choosing several plans at once is of advanced mode.
+  return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}${chosen ? " chosen" : ""}${advancedMode() ? "" : " no-pick"}`, onclick: openFromRow(plan) },
+    advancedMode() && el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
+      if (e.target.checked) STATE.planChosen.add(plan.id);
+      else STATE.planChosen.delete(plan.id);
+      e.target.closest(".plan-row").classList.toggle("chosen", e.target.checked);
+      e.target.dispatchEvent(new CustomEvent("chosen", { bubbles: true }));
+    } }),
     el("div", { class: "plan-main" },
       el("div", { class: "plan-title" }, link(`#/plans/${plan.id}`, el("strong", { text: plan.name })), stateChip(plan.id),
+        ...(plan.tags || []).map((tag) => el("span", { class: "tag", text: tag })),
         plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null),
       el("p", { class: "muted small ellipsis" }, icon("folder"), planWhat(plan), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.schedule") }), el("span", { text: plan.enabled ? schedule : t("plan.paused_short") })),
@@ -165,6 +196,74 @@ function planRow(plan) {
 }
 
 // ---------------------------
+//   Several at once
+// ---------------------------
+
+// Run action(plan) on each chosen plan, one after the other, then say how many it did.
+async function onChosen(action, doneKey) {
+  const plans = STATE.config.plans.filter((p) => STATE.planChosen.has(p.id));
+  let done = 0;
+  const failed = [];
+  for (const plan of plans) {
+    const answer = await action(plan);
+    if (answer.ok) done += 1;
+    else failed.push(`${plan.name}: ${errorText(answer.data)}`);
+  }
+  if (done) toast(t(doneKey, { count: done }), "ok");
+  if (failed.length) toast(failed.join("\n"), "error");
+  STATE.planChosen.clear();
+  await refresh();
+}
+
+// The bar of the chosen plans: how many, back up, pause or resume them, or choose none.
+function chosenBar(redraw) {
+  const count = STATE.planChosen.size;
+  const bar = el("div", { class: "chosen-bar", role: "toolbar", "aria-label": t("plan.chosen_actions") });
+  bar.hidden = !count;
+  if (!count) return bar;
+  bar.append(
+    el("strong", { text: t("plan.chosen", { count }) }),
+    button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play"),
+    button(t("action.pause"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: false }), "plan.chosen_paused"), "secondary small", "pause"),
+    button(t("action.resume"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: true }), "plan.chosen_resumed"), "secondary small", "play"),
+    el("span", { class: "spacer" }),
+    button(t("action.choose_none"), () => {
+      STATE.planChosen.clear();
+      redraw();
+    }, "link small"));
+  return bar;
+}
+
+// The plans as a CSV file: one row each, what an audit or a spreadsheet wants.
+function exportPlans() {
+  const head = ["name", "state", "enabled", "tags", "paths", "storage", "repository_path", "replicas", "schedule", "schedule_words", "retention", "last_backup", "last_status", "next_run", "size_bytes", "restore_tested"];
+  const iso = (seconds) => (seconds ? new Date(seconds * 1000).toISOString() : "");
+  const rows = STATE.config.plans.map((plan) => {
+    const info = statusPlan(plan.id);
+    const board = boardPlan(plan.id);
+    return [
+      plan.name,
+      board.state || "never",
+      plan.enabled ? "yes" : "no",
+      (plan.tags || []).join(" "),
+      plan.source ? sourceText(plan) : plan.paths.join(" "),
+      (storageOf(plan.storage) || {}).name || plan.storage,
+      plan.path,
+      plan.replicas.map((r) => `${(storageOf(r.storage) || {}).name || r.storage}:${r.path}`).join(" "),
+      plan.schedule,
+      plan.schedule ? describeSchedule(plan.schedule) : "",
+      describeRetention(plan.retention, plan.forget),
+      iso(info.last && info.last.ended),
+      (info.last && info.last.status) || "",
+      iso(info.next),
+      board.size || "",
+      iso(info.verified && info.verified.time),
+    ];
+  });
+  saveFile(csvText([head, ...rows]), datedName("quickrest-plans", "csv"), "text/csv");
+}
+
+// ---------------------------
 //   View
 // ---------------------------
 
@@ -178,8 +277,10 @@ VIEWS.plans = async (view) => {
     await planPage(view, route.id, route.tab);
     return;
   }
-  setHeader(t("nav.plans"), null, button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
   const plans = STATE.config.plans;
+  setHeader(t("nav.plans"), null,
+    plans.length && advancedMode() ? button(t("action.export_csv"), exportPlans, "secondary", "download") : null,
+    button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
   if (!plans.length) {
     view.append(card(null, null, STATE.config.storages.length
       ? empty("plans", t("plan.none"), button(t("action.new_plan"), () => go("plans/new"), "", "plus"))
@@ -189,12 +290,26 @@ VIEWS.plans = async (view) => {
   const filter = STATE.planFilter;
   const list = el("div", { class: "plan-list" });
   const count = el("span", { class: "muted small" });
+  let bar = el("div");
+  // The chosen plans that no longer exist, or that the filter hides, are let go: an action
+  // never reaches a plan not on screen. The bar follows the choice.
+  const drawBar = () => {
+    for (const id of STATE.planChosen) {
+      const plan = planOf(id);
+      if (!plan || !planMatches(plan, filter)) STATE.planChosen.delete(id);
+    }
+    const fresh = chosenBar(draw);
+    bar.replaceWith(fresh);
+    bar = fresh;
+  };
+  list.addEventListener("chosen", drawBar);
   // Draw the rows that pass the filter, in the chosen order.
   const draw = () => {
     seen = JSON.stringify([STATE.config.plans, STATE.status && STATE.status.plans, STATE.board && STATE.board.plans]);
     const shown = sortPlans(STATE.config.plans.filter((plan) => planMatches(plan, filter)), filter.sort);
     count.textContent = t(shown.length === STATE.config.plans.length ? "plan.count_all" : "plan.count_shown", { n: shown.length, total: STATE.config.plans.length });
     clear(list).append(...(shown.length ? shown.map(planRow) : [el("p", { class: "muted", text: t("plan.none_match") })]));
+    drawBar();
   };
   // On each status the rows are drawn again only if a plan, its state or its runs changed.
   let seen = "";
@@ -203,6 +318,6 @@ VIEWS.plans = async (view) => {
     const now = JSON.stringify([STATE.config.plans, STATE.status && STATE.status.plans, STATE.board && STATE.board.plans]);
     if (now !== seen) draw();
   };
-  view.append(planTools(draw, count), list);
+  view.append(planTools(draw, count), bar, list);
   draw();
 };

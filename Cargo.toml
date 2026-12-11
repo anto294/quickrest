@@ -1,7 +1,7 @@
 [package]
 name = "quickrest"
 # The release workflow sets the real version from the tag.
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.89"
 description = "A secure web UI for restic backups: plans, schedules, retention, replicas, rclone remotes, browsing and restoring snapshots"
@@ -30,7 +30,7 @@ nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "host
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"
-rusqlite = { version = "0.44.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "tls12", "std"] }
 rustls-native-certs = "0.8.5"
 rustls-pki-types = { version = "1.16.0", features = ["std"] }

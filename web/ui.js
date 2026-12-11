@@ -8,9 +8,21 @@
 // ---------------------------
 
 // What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", sort: "name" } };
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set() };
 // The views: route name -> render(view).
 const VIEWS = {};
+
+// Whether the page shows every option. Basic mode shows the essentials and leaves the rest
+// at its defaults; advanced shows it all. Until a mode is chosen, every option shows.
+function advancedMode() {
+  return ((STATE.config && STATE.config.settings) || {}).ui_mode !== "basic";
+}
+
+// Whether an option is shown: always in advanced mode; in basic mode only when its value
+// is not the default (so a value set earlier is never hidden from the one who edits it).
+function shownOption(isDefault) {
+  return advancedMode() || !isDefault;
+}
 
 // ---------------------------
 //   DOM
@@ -82,6 +94,13 @@ function when(seconds) {
 // A short date.
 function day(seconds) {
   return new Date(seconds * 1000).toLocaleDateString(I18N.locale, { day: "numeric", month: "short" });
+}
+
+// The time zone the server runs the schedules in, as words.
+function zoneText() {
+  const zone = (STATE.status && STATE.status.zone) || {};
+  if (!zone.offset) return "";
+  return zone.name ? `${zone.name} (UTC${zone.offset})` : `UTC${zone.offset}`;
 }
 
 // How long ago, or in how long, in words.
@@ -175,6 +194,38 @@ function problemText(problem) {
   const field = problem.field ? `${problem.field}: ` : "";
   const text = problem.params && problem.params.text ? ` (${problem.params.text})` : "";
   return `${field}${t(`error.${problem.code}`, problem.params || {})}${text}`;
+}
+
+// ---------------------------
+//   Files
+// ---------------------------
+
+// One cell of a CSV file: quoted, its quotes doubled; a text a spreadsheet would run as a
+// formula (=, +, -, @, tab, return at the start) gets a ' in front.
+function csvCell(value) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(text) && !/^-?\d+(\.\d+)?$/.test(text)) text = `'${text}`;
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+// A CSV file of rows (arrays), lines ending in CRLF as spreadsheets expect.
+function csvText(rows) {
+  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+// Save text as a file named name, of the type given.
+function saveFile(text, name, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const anchor = el("a", { href: url, download: name });
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// A file name with today's date: "<base>-YYYY-MM-DD.<extension>".
+function datedName(base, extension) {
+  return `${base}-${new Date().toISOString().slice(0, 10)}.${extension}`;
 }
 
 // ---------------------------
@@ -478,19 +529,6 @@ function tabs(list, chosen, onchoose) {
 // ---------------------------
 //   Charts
 // ---------------------------
-
-// A ring showing a fraction, with its text inside.
-function gauge(fraction, label) {
-  const r = 42;
-  const length = 2 * Math.PI * r;
-  const value = typeof fraction === "number" ? Math.max(0, Math.min(1, fraction)) : 0;
-  const tone = typeof fraction !== "number" ? "muted" : value >= 0.95 ? "ok" : value >= 0.8 ? "warn" : "bad";
-  return el("div", { class: `gauge ${tone}` },
-    svg("svg", { viewBox: "0 0 100 100", "aria-hidden": "true" },
-      svg("circle", { cx: 50, cy: 50, r, class: "gauge-track" }),
-      svg("circle", { cx: 50, cy: 50, r, class: "gauge-value", "stroke-dasharray": `${value * length} ${length}`, transform: "rotate(-90 50 50)" })),
-    el("div", { class: "gauge-text" }, el("strong", { text: percent(fraction) }), el("small", { text: label })));
-}
 
 // Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]].
 function stackedBars(columns, keys, title) {

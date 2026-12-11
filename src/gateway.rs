@@ -46,7 +46,8 @@ use crate::api::error;
 use crate::assets;
 use crate::auth::{AuthError, AuthStore, SESSION_COOKIE, SESSION_LIFETIME};
 use crate::consts::{
-    CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, VERSION, WEB_DIR_ENV, env_flag, env_text,
+    CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, STATE_IMPORT_PATH,
+    STATE_MAX_BODY, VERSION, WEB_DIR_ENV, env_flag, env_text,
 };
 use crate::procs::lock;
 use crate::random;
@@ -147,10 +148,7 @@ pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
 /// A request body must come whole within this.
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The key endpoints of the core: the request carries the password (and a code) in REAUTH_PASSWORD and REAUTH_CODE.
-static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore)$")
-        .expect("valid")
-});
+static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
 /// The password of a key request.
 pub const REAUTH_PASSWORD: &str = "x-reauth-password";
 /// The one-time code of a key request.
@@ -1105,9 +1103,9 @@ async fn healthz(State(gateway): State<Arc<Gateway>>) -> Response {
 // ---------------------------
 //   read_body
 // ---------------------------
-/// The body of a request: at most CLIENT_MAX_SIZE, whole within BODY_TIMEOUT.
-async fn read_body(body: Body) -> Result<Bytes, Response> {
-    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, CLIENT_MAX_SIZE)).await {
+/// The body of a request: at most limit bytes, whole within BODY_TIMEOUT.
+async fn read_body(body: Body, limit: usize) -> Result<Bytes, Response> {
+    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, limit)).await {
         Ok(Ok(bytes)) => Ok(bytes),
         Ok(Err(_)) => Err(error(413, "too_large")),
         Err(_) => Err(error(408, "timeout")),
@@ -1119,7 +1117,7 @@ async fn read_body(body: Body) -> Result<Bytes, Response> {
 // ---------------------------
 /// The JSON object of a request body, or the answer to give.
 async fn read_object(body: Body) -> Result<serde_json::Map<String, Value>, Response> {
-    let bytes = read_body(body).await?;
+    let bytes = read_body(body, CLIENT_MAX_SIZE).await?;
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(Value::Object(map)) => Ok(map),
         Ok(_) => Err(error(400, "invalid_document")),
@@ -1502,7 +1500,7 @@ async fn reauthenticate(gateway: &Gateway, headers: &HeaderMap, address: &str) -
         Ok(Ok(true)) => None,
         Ok(Ok(false)) => {
             gateway.failed_login(address);
-            gateway.event(address, "Wrong password or code for a key operation");
+            gateway.event(address, "Wrong password or code for a protected operation");
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             Some(error(403, "reauth_wrong"))
         }
@@ -1522,6 +1520,11 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     let path = request.uri().path().to_string();
     if !is_program(&path) {
         return error(404, "not_found");
+    }
+    // No path of the API holds an escaped character; one that does could hide a key path
+    // from REAUTH_PATHS and still reach it once the router decodes it.
+    if path.contains('%') {
+        return error(400, "bad_request");
     }
     if GATEWAY_API.contains(&path.as_str()) {
         // The gateway's own endpoints, with a method they do not take: never the core's.
@@ -1543,13 +1546,21 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         HeaderValue::from_str(&gateway.auth.username()).unwrap_or_else(|_| HeaderValue::from_static("?")),
     );
     outgoing = outgoing.header(HEADER_CLIENT, address.as_str());
-    if REAUTH_PATHS.is_match(&path) {
+    // The key paths always need the password again; any other request may bring it (a
+    // plan's change that removes more snapshots, which the core asks it for).
+    if REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) {
         if let Some(refused) = reauthenticate(&gateway, &head.headers, &address).await {
             return refused;
         }
         outgoing = outgoing.header(HEADER_REAUTH, "1");
     }
-    let body = match read_body(body).await {
+    // A sealed state is larger than any other request; it comes after the password was checked.
+    let limit = if path == STATE_IMPORT_PATH {
+        STATE_MAX_BODY
+    } else {
+        CLIENT_MAX_SIZE
+    };
+    let body = match read_body(body, limit).await {
         Ok(body) => body,
         Err(response) => return response,
     };
@@ -2011,6 +2022,55 @@ mod tests {
         assert_eq!(
             (status, serde_json::from_str::<Value>(&body).unwrap()["key"].clone()),
             (200, json!("global-key-123"))
+        );
+        // Any request may bring the password: it is checked then too (a plan's change that
+        // removes more snapshots), and a wrong one never reaches the core.
+        assert_eq!(
+            send(
+                &router,
+                "PUT",
+                "/api/v1/plans/abcd1234",
+                &[cookie, FETCH, (REAUTH_PASSWORD, "nope")],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        // So do the console's commands that change a repository, and deleting snapshots.
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                "/api/v1/repos/abcd1234/snapshots/forget",
+                &[cookie, FETCH],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                "/api/v1/plans/abcd1234/command/write",
+                &[cookie, FETCH],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        // An escaped key path never gets past the check by being decoded later.
+        assert_eq!(
+            send(&router, "POST", "/api/v1/%6Bey/reveal", &[cookie, FETCH], "{}", LAN)
+                .await
+                .0,
+            400
         );
         // CSRF.
         assert_eq!(send(&router, "PUT", "/api/v1/settings", &[cookie], "{}", LAN).await.0, 403);

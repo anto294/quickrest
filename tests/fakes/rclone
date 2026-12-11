@@ -8,12 +8,63 @@ command line must not hold the token.
 
 FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
 With FAKE_RCLONE_ROOT, lsjson lists that folder joined with the path of the target; otherwise it lists nothing.
+
+"sync ... -- REMOTE:PATH DEST" makes DEST the same as FAKE_RCLONE_ROOT/PATH (copies what is
+new or changed, deletes what is gone), writing JSON log lines with "stats" on stderr as rclone
+does with --use-json-log. A missing source folder, or a remote as lsjson refuses, fails (exit 3).
 """
 
 import configparser
+import filecmp
 import json
 import os
+import shutil
 import sys
+
+
+def log(level, msg, **extra):
+    """A line of rclone's JSON log."""
+    print(json.dumps({"level": level, "msg": msg, **extra}), file=sys.stderr, flush=True)
+
+
+def sync(args):
+    """Mirror FAKE_RCLONE_ROOT/PATH into DEST."""
+    split = args.index("--")
+    source, dest = args[split + 1], args[split + 2]
+    remote, _, path = source.partition(":")
+    parser = configparser.ConfigParser(interpolation=None)
+    parser.read(os.environ.get("RCLONE_CONFIG", ""))
+    folder = os.path.join(os.environ.get("FAKE_RCLONE_ROOT", "/nonexistent"), path)
+    if remote not in parser or remote.startswith("bad") or not os.path.isdir(folder):
+        log("error", "error reading source root directory: directory not found")
+        sys.exit(3)
+    wanted = set()
+    moved = 0
+    total = sum(len(files) for _, _, files in os.walk(folder))
+    for here, dirs, files in os.walk(folder):
+        relative = os.path.relpath(here, folder)
+        os.makedirs(os.path.join(dest, relative), exist_ok=True)
+        wanted.add(os.path.normpath(relative))
+        for name in files:
+            inside = os.path.normpath(os.path.join(relative, name))
+            wanted.add(inside)
+            target = os.path.join(dest, inside)
+            if not (os.path.isfile(target) and filecmp.cmp(os.path.join(here, name), target, shallow=False)):
+                shutil.copy2(os.path.join(here, name), target)
+                moved += 1
+                log("info", "Copied (new)", object=inside)
+            log("notice", "stats", stats={"bytes": moved, "totalBytes": total, "transfers": moved, "totalTransfers": total, "eta": 0})
+    for here, dirs, files in os.walk(dest, topdown=False):
+        for name in files + dirs:
+            inside = os.path.normpath(os.path.relpath(os.path.join(here, name), dest))
+            if inside not in wanted:
+                full = os.path.join(here, name)
+                if os.path.isdir(full) and not os.path.islink(full):
+                    os.rmdir(full)
+                else:
+                    os.remove(full)
+                log("info", "Deleted", object=inside)
+    log("notice", "stats", stats={"bytes": moved, "totalBytes": moved, "transfers": moved, "totalTransfers": moved, "deletes": 0, "eta": None})
 
 
 def main():
@@ -36,6 +87,9 @@ def main():
         if not token or token.startswith("bad"):
             print("Fatal error: failed to get oauth token: invalid_grant", file=sys.stderr)
             sys.exit(1)
+        return
+    if args[:1] == ["sync"]:
+        sync(args)
         return
     if args[:1] == ["version"]:
         print("rclone v1.68.2\n- os/version: test")

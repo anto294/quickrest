@@ -1,0 +1,15 @@
+# Starts the update of quickrest when its page asks for one: the core (root) writes
+# update-request in its folder, which no other user can write to. quickrest-update.service
+# removes the request first, and does nothing unless UPDATE_FROM_UI=true in
+# /etc/quickrest/env. With a CONFIG_DIR other than /var/lib/quickrest, change PathExists
+# below with a drop-in (systemctl edit quickrest-update.path).
+[Unit]
+Description=Watch for an update of quickrest asked from its page
+Documentation=https://github.com/anto294/quickrest
+
+[Path]
+PathExists=/var/lib/quickrest/update-request
+Unit=quickrest-update.service
+
+[Install]
+WantedBy=multi-user.target

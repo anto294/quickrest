@@ -4,6 +4,60 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
+### Added
+
+- Deleting snapshots on a plan's page, and saving a plan whose retention may remove more than before, ask for the password (and the one-time code when it is on) again, as the console's commands that change a repository do.
+- The snapshot list of a repository is kept in history.db, so a plan's Snapshots tab and Find a file open at once, even on a slow storage; it is read again after each operation that may change it (a backup, a forget, a console command that writes, a plan saved), after 6 hours for what changes it from outside, or at once with Read again, which also measures the repository's size again.
+- A plan can back up a folder of a storage (a cloud or a server, any rclone storage) instead of folders of this machine: from a remote to a local repository, or to another remote. Plans, What, "Back up from": each backup first downloads the folder into a local copy (`STAGING_DIR`, `staging/` in `CONFIG_DIR` unless set), only what changed since the last time, then backs up that copy, whose content is at the top of the snapshots as it is in the storage. The page says, in three steps, where the copy goes and how much room is free there. The storage is only read; the download honours its speed limit and its place among concurrent operations, shows its progress ("downloading", file and bytes) and is retried like a backup. An empty folder fails the backup instead of making empty snapshots. In advanced mode the copy can be removed after each backup (less space, everything downloaded each time). A folder that holds a repository is refused. The engine now carries rclone's `sync`.
+- A plan's restic console (advanced mode, in the plan's menu): type a restic command, see its output as it comes, on the plan's main repository or a replica; each command is an operation in Activity. Commands that read the repository run at once (snapshots, ls, find, diff, stats, check, list, cat config or snapshot, key list, version, and unlock of stale locks); those that change it (tag, forget, prune, repair index or snapshots) ask for the password, and the one-time code when it is on, each time, and go to the audit log. No flag that starts a program, names another repository or is marked unsafe, no key change, and never a shell.
+- Plans, Advanced, Repository: the pack size restic aims at (its own 16 MiB, or 4 to 128 MiB), for every repository of the plan and every command on it (`--pack-size`); larger packs suit cloud storages.
+- Retention: Forever is a choice next to the presets (nothing is ever removed), with when it fits: an archive, or an append-only storage (REST server `--append-only`, Object Lock), where prune must be turned off too. It replaces the "Remove old snapshots" switch.
+- Basic and advanced mode: the first time in, the page asks how much to show; basic keeps the essentials (what, where, when, how long) and leaves maintenance, retries, hooks, tags, storage limits and options, custom and cron schedules, several plans at once, the log, CSV exports and the System tab at their values, out of sight; advanced shows everything. Changed in Settings, General; saved on the server for every browser. An option set to something other than its default always shows.
+- A plan's summary shows its size, what compression saves and the compression mode.
+- Settings, Backup and restore: quickrest's own state (every plan, storage, setting and key) is copied every night into its folder, the newest 14 kept; a copy is made before every import or restore (the newest 5 kept), and a manual one can be made at any time (kept until removed); these two also hold the history. When copies are made and how many are kept is one line, changed in a dialog. A copy can be restored, with or without its history. The whole state can be exported to a file sealed with a passphrase and imported here or on another install (Move to another install). The login and the TLS certificate are never in them. Bringing a configuration back from a repository moved to this tab.
+- Plans: a check can read a percentage of the data of your choice (above 0, at most 100); the core refuses a percentage or a slice that makes no sense.
+- Finished operations can be removed from the history (Activity, several at once, or from an operation's details); queued or running ones never. Each removal is in the audit log.
+- Find a lost file: type a part of its name (or a pattern such as `*.pdf`) and every version the plan's backups hold is listed, one per change, with the backups that keep it; download it, or restore it into a new folder. From the dashboard, a plan's page and the search.
+- Search everything with Ctrl+K (⌘K) or the search button: pages, plans, storages and the common actions (back up a plan now, find a file, new plan, add a storage).
+- Settings, System: what needs a look first (or that all is in place), then the versions of QuickRest, restic and rclone, the host, time zone and uptime, whether it runs as root, the size of the history, and the space of each filesystem quickrest writes to, with what each holds (QuickRest's data, local repositories, restores) and its folders one per line.
+- Files: a plan's page says how many files its last backup held, and a running backup or restore says which file it is at of how many ("File 100 of 20,000", with ≈ while the total is the last backup's).
+- A new plan can start from a template: home folders, server settings, services and apps, Docker volumes, each with its folders (those `BACKUP_ROOTS` allows), filters, schedule and retention; a template whose folders are not allowed says which it needs.
+- Plans, several at once: tick plans in the list to back them up, pause or resume them together; filter the list by tag, and a plan's tags show on its row.
+- docs/storages.md: how fit each kind of storage is for backups, from A (made for it) to D (not advised), with why, and which kinds were tried end to end with QuickRest. The open protocols (S3, SFTP, FTP, SMB, WebDAV) show a plain icon instead of a monogram.
+- Activity, Log: show one source only, the audit of every change first, and export what is shown to CSV.
+- Export to CSV: the plans (state, what, where, schedule, retention, last and next run, size, last restore test) and the operations of Activity. A cell a spreadsheet would run as a formula is written as text.
+- What changed between two snapshots: a "Changes" link on each snapshot compares it with the one before, and any two can be compared; the files added, changed and removed, the bytes, and each path, a file to download.
+- New releases: once a day quickrest asks GitHub for the latest release and the page says when a newer one is out, with how to update this kind of install (`UPDATE_CHECK=false` turns it off). With `UPDATE_FROM_UI=true` in `/etc/quickrest/env`, an install from the APT repository updates from the page (Settings, General), after the password is asked again.
+- A repository that went missing is never created again unasked: the plan's page says so and offers to create it, once confirmed, in the audit log.
+
+### Changed
+
+- What needs attention is under a bell in the top bar, with its count in the colour of the worst, in a popover that opens by itself once for each new one; the page keeps its whole height.
+- A new look, light and dark: calmer colours, larger type for titles and figures, figures that line up.
+- The dashboard tells the state at a glance: a band green, amber or red with the facts behind it (plans on time, last backup, restore tests of the week) and three figures (success over 90 days, data protected, next run); a square a day for each plan over 90 days, the worst backup of the day; the next 24 hours on a line, in the server's time zone; each storage with its size, a line of its days and how fast it grows; a table of the plans with their last runs, last restore test and size.
+- A plan's page: its state, whether a restore was verified and its last runs under the title; what it backs up and where, when, how long it keeps it, its maintenance and size in cards, each with a link that opens the editor on that section; what the repository takes, stored and without compression, and what each backup added.
+- A plan's maintenance is one compact row per task (prune, check, restore test): its schedule in words, the picker on demand.
+- A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.
+- A plan's page shows what the plan is doing now, above its summary: its queued and running operations (backups, and checks, prunes or restore tests of its repositories) with their progress and the file being read.
+
+### Fixed
+
+- Security: a path of the API with an escaped character (`%`) is refused by the gateway and the core; one could reach a key endpoint without the password asked again.
+- No copy of the state is made while `config.json` or `secrets.json` cannot be read: the copies of the empty state pushed the good ones out. An import or a restore now mends such an install, keeping the unreadable files as `config.json.broken` and `secrets.json.broken`.
+- An import or a restore holds every new operation until it is done, so no scheduled backup starts on a state or a history being replaced.
+- A plan whose check subset an older version allowed ("150%") stays, without the subset, instead of being dropped at start.
+- An update from the page no longer needs D-Bus nor polkit: the core writes a request that the package's new `quickrest-update.path` turns into `quickrest-update.service`, which checks `UPDATE_FROM_UI` again. With `UPDATE_CHECK=false` nothing is asked of GitHub, not even by hand.
+- Bulk actions on plans reach only the plans on screen; copies made in the same second are kept newest first.
+- Finding a lost file lists the entries whose own name matches, not every file inside a matching folder; it reads 10 snapshots at a time, newest first, and stops at its limit or after 90 seconds, saying so, instead of failing on a large repository.
+- A copy's history is checked before anything is restored; a restore over a broken install that fails leaves it marked broken; the state of a broken install cannot be exported; no scheduled copy is made while the state is being replaced; two copies of the same second never share a name.
+- After an import or a restore, its number of operations at once applies at once, and the warnings about a configuration that could not be read go away.
+- The status the page polls, and the System page, no longer wait on the history database on the event loop: a copy of the history could stall the whole API.
+- The dashboard is green only when every plan backs up on time: plans never backed up, paused, or a dashboard that did not load turn it amber.
+- Removing a copy of the state asks for the password again. A repository's creation is in the audit log only when it happened. The System page tells disks apart by device.
+- The palette's "Find a file" works on the new-plan page, and Ctrl+K no longer replaces an open dialog. An empty count of copies kept is refused, not saved as 0. An update that found nothing newer in the APT repository says so.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added
@@ -61,6 +115,7 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/anto294/quickrest/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anto294/quickrest/releases/tag/v0.1.0

@@ -16,6 +16,8 @@ const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "stora
 const COLLAPSED_KEY = "nav-collapsed";
 // How often the status is read again.
 const POLL_MS = 4000;
+// Where the browser keeps, for this session, the alerts already shown.
+const ALERTS_SEEN_KEY = "alerts-seen";
 
 // ---------------------------
 //   Data
@@ -54,9 +56,9 @@ async function loadStatus() {
   return true;
 }
 
-// Read the dashboard of the last 30 days.
+// Read the dashboard of the last 90 days.
 async function loadBoard() {
-  const answer = await api("GET", "/api/v1/dashboard?days=30");
+  const answer = await api("GET", "/api/v1/dashboard?days=90");
   if (answer.ok) STATE.board = answer.data;
   return answer.ok;
 }
@@ -141,7 +143,7 @@ function setHeader(title, crumb = null, ...actions) {
   document.title = `${title} · ${instanceName() || "QuickRest"}`;
   const crumbNode = clear(document.getElementById("crumb"));
   if (crumb) crumbNode.append(link(`#/${crumb[0]}`, crumb[1]));
-  clear(document.getElementById("actions")).append(...actions);
+  clear(document.getElementById("actions")).append(...actions.filter(Boolean));
 }
 
 // Draw the sidebar, with the count of running operations next to Activity.
@@ -210,6 +212,78 @@ async function tick() {
 }
 
 // ---------------------------
+//   Alerts
+// ---------------------------
+
+// The alerts already shown in this session, by their text.
+function seenAlerts() {
+  try {
+    return new Set(JSON.parse(sessionStorage.getItem(ALERTS_SEEN_KEY) || "[]"));
+  } catch {
+    return new Set();
+  }
+}
+
+// Keep the alerts shown in this session.
+function keepSeenAlerts(seen) {
+  try {
+    sessionStorage.setItem(ALERTS_SEEN_KEY, JSON.stringify([...seen]));
+  } catch {
+    // Nothing to keep them in: they open again on the next page.
+  }
+}
+
+// The bell: hidden with no alerts, else their count in the color of the worst; the
+// popover opens by itself once for each alert not seen yet in this session.
+function updateAlerts() {
+  const list = [...document.getElementById("banners").children];
+  const bell = document.getElementById("alerts-button");
+  const popover = document.getElementById("alerts");
+  bell.hidden = !list.length;
+  if (!list.length) {
+    if (popover.matches(":popover-open")) popover.hidePopover();
+    return;
+  }
+  const worst = list.some((n) => n.classList.contains("error")) ? "error" : list.some((n) => n.classList.contains("warning")) ? "warning" : "info";
+  bell.classList.remove("error", "warning", "info");
+  bell.classList.add(worst);
+  document.getElementById("alerts-count").textContent = String(list.length);
+  const label = t("alerts.count", { count: list.length });
+  bell.title = label;
+  bell.setAttribute("aria-label", label);
+  const seen = seenAlerts();
+  const fresh = list.map((n) => n.textContent).filter((text) => !seen.has(text));
+  if (fresh.length) {
+    for (const text of fresh) seen.add(text);
+    keepSeenAlerts(seen);
+    if (!popover.matches(":popover-open") && !document.getElementById("dialog").open) popover.showPopover();
+  }
+}
+
+// Follow what the views put in the alerts, and close them when one of their buttons is used.
+function watchAlerts() {
+  let pending = false;
+  new MutationObserver(() => {
+    if (pending) return;
+    pending = true;
+    queueMicrotask(() => {
+      pending = false;
+      updateAlerts();
+    });
+  }).observe(document.getElementById("banners"), { childList: true });
+  // Under the bell, its right edge on the bell's.
+  document.getElementById("alerts").addEventListener("beforetoggle", (event) => {
+    if (event.newState !== "open") return;
+    const place = document.getElementById("alerts-button").getBoundingClientRect();
+    event.target.style.top = `${place.bottom + 8}px`;
+    event.target.style.right = `${Math.max(8, window.innerWidth - place.right)}px`;
+  });
+  document.getElementById("alerts").addEventListener("click", (event) => {
+    if (event.target.closest("button")) document.getElementById("alerts").hidePopover();
+  });
+}
+
+// ---------------------------
 //   Start
 // ---------------------------
 
@@ -230,6 +304,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const open = document.body.classList.toggle("nav-open");
     document.getElementById("menu").setAttribute("aria-expanded", String(open));
   });
+  watchAlerts();
+  watchPaletteKey();
+  document.getElementById("search-button").addEventListener("click", openPalette);
   setCollapsed(savedCollapsed());
   document.getElementById("collapse").addEventListener("click", () => {
     const collapsed = !document.body.classList.contains("nav-collapsed");
@@ -251,4 +328,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);
+  if (STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
 });
+
+// ---------------------------
+//   Mode
+// ---------------------------
+
+// The first time in, choose how much the page shows: basic or advanced. Saved on the
+// server for every browser; changed later in Settings, General. Closing without a choice
+// asks again next time, and shows every option meanwhile.
+function chooseMode() {
+  const pick = async (mode) => {
+    const error = el("p", { class: "error", role: "alert" });
+    if (!(await saveSettings({ ui_mode: mode }, body, error))) {
+      body.append(error);
+      return;
+    }
+    closeDialog();
+  };
+  const choice = (mode, iconName) => el("button", { type: "button", class: "template", onclick: () => pick(mode) },
+    el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`mode.${mode}`) })),
+    el("small", { class: "muted", text: t(`mode.${mode}_help`) }));
+  const body = el("div", { class: "stack" },
+    el("p", { text: t("mode.intro") }),
+    el("div", { class: "template-list mode-list" }, choice("basic", "check"), choice("advanced", "settings")),
+    el("p", { class: "muted small", text: t("mode.later") }));
+  openDialog(t("mode.choose_title"), body);
+}

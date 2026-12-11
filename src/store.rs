@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde_json::{Value, json};
@@ -27,6 +28,7 @@ use crate::history::{self, History};
 use crate::paths;
 use crate::rclone::{Rclone, RcloneError, TOKEN};
 use crate::restic::Target;
+use crate::selfbackup;
 use crate::storage;
 use crate::vault::{Change, StorageChange, Vault, VaultError};
 
@@ -99,6 +101,10 @@ struct State {
     config: Arc<Config>,
     /// The secrets.
     vault: Vault,
+    /// Why config.json cannot be read, when it cannot.
+    error: Option<String>,
+    /// What was dropped from config.json when it was read (none once the state is replaced).
+    load_problems: Vec<Problem>,
 }
 
 // ---------------------------
@@ -120,10 +126,31 @@ pub struct Store {
     state: RwLock<State>,
     /// One change at a time.
     save_lock: tokio::sync::Mutex<()>,
-    /// Why config.json cannot be read, when it cannot.
-    error: Option<String>,
-    /// What was dropped from config.json when it was read.
-    pub load_problems: Vec<Problem>,
+    /// Odd while save() puts a new vault, configuration and rclone.conf in force, one after
+    /// the other: state_document reads them only while it is even and does not move.
+    swaps: AtomicU64,
+}
+
+// ---------------------------
+//   Swap
+// ---------------------------
+/// Marks a save putting its parts in force: Store::swaps is odd from begin to drop,
+/// whichever way the save ends.
+struct Swap<'a>(&'a AtomicU64);
+
+impl<'a> Swap<'a> {
+    /// Start: the count goes odd.
+    fn begin(swaps: &'a AtomicU64) -> Self {
+        swaps.fetch_add(1, Ordering::SeqCst);
+        Self(swaps)
+    }
+}
+
+impl Drop for Swap<'_> {
+    /// End: the count goes even again.
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 // ---------------------------
@@ -167,10 +194,11 @@ impl Store {
             state: RwLock::new(State {
                 config: Arc::new(config),
                 vault,
+                error,
+                load_problems,
             }),
             save_lock: tokio::sync::Mutex::new(()),
-            error,
-            load_problems,
+            swaps: AtomicU64::new(0),
         }
     }
 
@@ -194,9 +222,15 @@ impl Store {
         self.read().vault.clone()
     }
 
+    /// What was dropped from config.json when it was read.
+    pub fn load_problems(&self) -> Vec<Problem> {
+        self.read().load_problems.clone()
+    }
+
     /// Why nothing can be saved, or None.
     pub fn broken(&self) -> Option<String> {
-        self.error.clone().or_else(|| self.read().vault.error.clone())
+        let state = self.read();
+        state.error.clone().or_else(|| state.vault.error.clone())
     }
 
     /// The hook programs present now (blocking).
@@ -224,6 +258,7 @@ impl Store {
             options: Vec::new(),
             limit_upload: repo.limit_upload,
             limit_download: repo.limit_download,
+            pack_size: repo.pack_size,
         })
     }
 
@@ -331,6 +366,7 @@ impl Store {
         }
         let text = serde_json::to_vec_pretty(&config.to_json()).unwrap_or_default();
         let path = self.path.clone();
+        let _swap = Swap::begin(&self.swaps);
         // The vault is written: it is in force even if config.json cannot be (its keys are still right).
         self.write().vault = vault;
         tokio::task::spawn_blocking(move || storage::write_atomic(&path, &text))
@@ -394,7 +430,7 @@ impl Store {
         };
         if let (Some(storage), Some(old)) = (&storage, &old)
             && storage.kind != old.kind
-            && config.repos.iter().any(|r| r.storage == old.id)
+            && (config.repos.iter().any(|r| r.storage == old.id) || config.plans.iter().any(|p| p.source == old.id))
         {
             problems.push(Problem::new("kind", "storage_in_use", Value::Null));
         }
@@ -431,14 +467,15 @@ impl Store {
         Ok(storage)
     }
 
-    /// Remove a storage; refused while a plan uses it. The data in it stays.
+    /// Remove a storage; refused while a plan uses it, for a repository or as the storage it
+    /// backs up from. The data in it stays.
     pub async fn delete_storage(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
         if config.storage(id).is_none() {
             return Err(StoreError::not_found());
         }
-        if config.repos.iter().any(|r| r.storage == id) {
+        if config.repos.iter().any(|r| r.storage == id) || config.plans.iter().any(|p| p.source == id) {
             return Err(StoreError::Invalid(409, "storage_in_use", Vec::new()));
         }
         let mut next = (*config).clone();
@@ -562,6 +599,98 @@ impl Store {
         Ok(summary)
     }
 
+    /// Replace the whole configuration and every secret by those of a state document
+    /// (selfbackup): what it holds, and what was dropped from its configuration. rclone.conf
+    /// is written again, every token from the state.
+    pub async fn replace_state(&self, document: &Value) -> Result<Value, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let (restored, secrets, problems) =
+            selfbackup::read_document(document).map_err(|code| StoreError::Invalid(400, code, Vec::new()))?;
+        let summary = json!({
+            "storages": restored.storages.len(),
+            "plans": restored.plans.len(),
+            "problems": problems,
+        });
+        let tokens = restored.remotes.iter().map(|r| r.id.clone()).collect();
+        let change = Change {
+            replace: Some(secrets),
+            ..Change::default()
+        };
+        // A broken install is what a copy is for: both files are replaced whole, so what
+        // could not be read stops mattering. It is kept aside first, never lost.
+        let was = {
+            let state = self.read();
+            (state.error.clone(), state.vault.error.clone())
+        };
+        if was.0.is_some() || was.1.is_some() {
+            let files = [self.path.clone(), self.read().vault.path().to_path_buf()];
+            tokio::task::spawn_blocking(move || keep_aside(&files))
+                .await
+                .map_err(|err| StoreError::Io(io::Error::other(err)))?
+                .map_err(StoreError::Io)?;
+            let mut state = self.write();
+            state.error = None;
+            state.vault.error = None;
+        }
+        if let Err(err) = self.save(restored, change, Some(tokens)).await {
+            // Not replaced after all: what could not be read still cannot, and the install
+            // stays broken (nothing saved over it, no copy of its empty state).
+            let mut state = self.write();
+            if was.0.is_some() {
+                state.error = was.0;
+            }
+            if was.1.is_some() {
+                state.vault.error = was.1;
+            }
+            return Err(err);
+        }
+        // What was dropped when config.json was read is no longer in force.
+        self.write().load_problems.clear();
+        Ok(summary)
+    }
+
+    /// The state document of now (selfbackup), made for reason: the OAuth tokens as rclone
+    /// keeps them in rclone.conf, which it refreshes. Blocking (reads rclone.conf).
+    ///
+    /// The configuration, the vault and the tokens are read together, never halfway through
+    /// a save that puts new ones in force (an import): a copy could pair the old
+    /// configuration with the new keys. Blocking: it waits for such a save to end.
+    pub fn state_document(&self, host: &str, reason: &str) -> Value {
+        let (config, vault, tokens) = loop {
+            let before = self.swaps.load(Ordering::SeqCst);
+            if before.is_multiple_of(2) {
+                let (config, vault) = {
+                    let state = self.read();
+                    (Arc::clone(&state.config), state.vault.clone())
+                };
+                let tokens = self.rclone.tokens();
+                if self.swaps.load(Ordering::SeqCst) == before {
+                    break (config, vault, tokens);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        };
+        let mut document = selfbackup::document(&config, &vault, host, reason);
+        for remote in &config.remotes {
+            let saved = document
+                .get_mut("secrets")
+                .and_then(|s| s.get_mut("storages"))
+                .and_then(|s| s.get_mut(&remote.id))
+                .and_then(Value::as_object_mut);
+            if let (Some(token), Some(object)) = (tokens.get(&remote.name), saved)
+                && object.contains_key(TOKEN)
+            {
+                object.insert(TOKEN.into(), json!(token));
+            }
+        }
+        document
+    }
+
+    /// The configuration folder (where config.json is).
+    pub fn dir(&self) -> PathBuf {
+        self.path.parent().map_or_else(|| PathBuf::from("."), Path::to_path_buf)
+    }
+
     /// Note that the recovery kit with this fingerprint was saved.
     pub async fn set_kit_saved(&self, fingerprint: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
@@ -599,6 +728,12 @@ impl Store {
     /// repository with its own key takes it from "password" (the plan's) or
     /// "replicas.N.password". The caller then tests (and creates) the repositories.
     pub async fn save_plan(&self, id: Option<&str>, data: &Value) -> Result<Plan, StoreError> {
+        self.save_plan_as(id, data, true).await
+    }
+
+    /// Add or change a plan as save_plan does; a change that may remove snapshots the plan
+    /// kept (config::removes_more) only when reauthenticated, else reauth_required.
+    pub async fn save_plan_as(&self, id: Option<&str>, data: &Value, reauthenticated: bool) -> Result<Plan, StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
         let vault = self.vault();
@@ -637,6 +772,9 @@ impl Store {
             Some(plan) if problems.is_empty() => plan,
             _ => return Err(StoreError::problems(problems)),
         };
+        if !reauthenticated && old.as_ref().is_some_and(|old| config::removes_more(old, &plan)) {
+            return Err(StoreError::Invalid(403, "reauth_required", Vec::new()));
+        }
         let mut next = (*config).clone();
         match next.plans.iter_mut().find(|p| p.id == plan.id) {
             Some(slot) => *slot = plan.clone(),
@@ -832,6 +970,22 @@ fn plan_keys(plan: &Plan, old: Option<&Plan>, data: &Value, vault: &Vault) -> (B
         }
     }
     (keys, problems)
+}
+
+// ---------------------------
+//   keep_aside
+// ---------------------------
+/// Copy each regular file that exists to <name>.broken (blocking), so a restore over a broken
+/// install never destroys what someone may still want to read by hand.
+fn keep_aside(files: &[PathBuf]) -> io::Result<()> {
+    for file in files {
+        if file.is_file() {
+            let mut aside = file.as_os_str().to_owned();
+            aside.push(".broken");
+            std::fs::copy(file, PathBuf::from(aside))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1141,6 +1295,35 @@ pub mod tests {
             codes(store.delete_storage(&cloud.id).await.unwrap_err()),
             vec!["storage_in_use"]
         );
+        // A storage a plan only backs up from is in use too.
+        let source = store
+            .save_storage(None, &json!({"name": "Source", "kind": "rclone", "rclone_type": "b2"}))
+            .await
+            .unwrap();
+        plan_on(
+            &store,
+            dir.path(),
+            &rest.id,
+            "from",
+            json!({"source": source.id, "source_path": "x"}),
+        )
+        .await;
+        assert_eq!(
+            codes(store.delete_storage(&source.id).await.unwrap_err()),
+            vec!["storage_in_use"]
+        );
+        assert_eq!(
+            codes(
+                store
+                    .save_storage(
+                        Some(&source.id),
+                        &json!({"name": "Source", "kind": "rest", "location": "https://y.lan"})
+                    )
+                    .await
+                    .unwrap_err()
+            ),
+            vec!["storage_in_use"]
+        );
         let data = dir.path().join("data").to_string_lossy().into_owned();
         for (url, code) in [
             (json!("http://localhost/"), "notify_address_forbidden"),
@@ -1212,6 +1395,63 @@ pub mod tests {
         std::fs::write(dir.path().join("config.json"), r#"{"storages": [{"id": "bad"}]}"#).unwrap();
         let store = store_in(dir.path());
         assert!(store.broken().is_none());
-        assert_eq!(store.load_problems.len(), 1);
+        assert_eq!(store.load_problems().len(), 1);
+        // Once the state is replaced, what was dropped at the start is no longer in force.
+        store.replace_state(&store.state_document("h", "manual")).await.unwrap();
+        assert!(store.load_problems().is_empty());
+    }
+
+    /// The state document waits for a save that is putting a new state in force: never
+    /// the old configuration with the new keys.
+    #[test]
+    fn the_state_document_waits_for_a_save() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let swap = Swap::begin(&store.swaps);
+        let reader = Arc::clone(&store);
+        let read = std::thread::spawn(move || reader.state_document("h", "manual"));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(!read.is_finished(), "read halfway through a save");
+        drop(swap);
+        assert_eq!(read.join().unwrap()["reason"], "manual");
+    }
+
+    #[tokio::test]
+    async fn a_copy_mends_a_broken_install_and_keeps_the_broken_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = store_in(dir.path());
+        good.set_global_key("k").await.unwrap();
+        let copy = good.state_document("host", "manual");
+        drop(good);
+        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+        let store = store_in(dir.path());
+        assert!(store.broken().is_some());
+        store.replace_state(&copy).await.unwrap();
+        assert!(store.broken().is_none());
+        assert_eq!(store.vault().global_password(), "k");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.json.broken")).unwrap(),
+            "{nope"
+        );
+        assert!(dir.path().join("secrets.json.broken").exists());
+        assert!(store_in(dir.path()).broken().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_failed_mend_leaves_the_install_broken() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = store_in(dir.path());
+        good.set_global_key("k").await.unwrap();
+        let copy = good.state_document("host", "manual");
+        drop(good);
+        // secrets.json cannot be read nor written over: a folder (not empty) in its place.
+        std::fs::remove_file(dir.path().join("secrets.json")).unwrap();
+        std::fs::create_dir_all(dir.path().join("secrets.json/x")).unwrap();
+        let store = store_in(dir.path());
+        assert!(store.broken().is_some());
+        assert!(store.replace_state(&copy).await.is_err());
+        assert!(dir.path().join("config.json.broken").exists(), "the save itself failed");
+        assert!(store.broken().is_some());
+        assert!(matches!(store.set_global_key("x").await, Err(StoreError::Broken)));
     }
 }

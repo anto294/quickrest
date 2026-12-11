@@ -1,43 +1,102 @@
 "use strict";
 
-// A plan's page: what it backs up and where, when, how long it keeps it and whether a
-// restore was verified; its size over time; its snapshots (browse, download, restore,
-// forget), its runs and its repositories (test, check, prune, restore test, key).
+// A plan's page: its state, whether a restore was verified and its last runs; what it is
+// doing now; what it backs up and where, when, how long it keeps it, its maintenance and
+// size, each with a way to change it; its size over time and what each backup added; its
+// snapshots (browse, download, restore, forget), its runs and its repositories (test,
+// check, prune, restore test, key).
 
 // ---------------------------
 //   Summary
 // ---------------------------
 
-// The facts of a plan.
-function planFacts(plan) {
+// The line under the title: the plan's state, whether a restore was verified, its last
+// backups.
+function planHead(plan) {
   const info = statusPlan(plan.id);
   const verified = info.verified;
-  // Only a restore test that passed is recorded: { time, files, compared }.
-  const verifiedText = verified
-    ? t("plan.verified_on", { time: when(verified.time), files: verified.files })
-    : plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off");
-  return facts([
-    [t("plan.what"), el("span", { class: "mono small" }, plan.paths.join("\n"))],
-    [t("plan.where"), el("span", {}, planWhere(plan), plan.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null)],
-    [t("plan.schedule"), plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short")],
-    [t("plan.next"), info.next ? `${when(info.next)} (${relative(info.next)})` : "—"],
-    [t("plan.retention"), describeRetention(plan.retention, plan.forget)],
-    [t("plan.checks"), [plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null, plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null].filter(Boolean).join(" · ") || t("plan.no_checks")],
-    [t("plan.last"), info.last ? el("span", {}, statusBadge(info.last.status), " ", when(info.last.ended)) : t("plan.never_run")],
-    [t("plan.last_good"), info.last_good ? when(info.last_good.ended) : "—"],
-    [t("plan.restorable"), el("span", { class: verified ? "ok" : "muted" }, verified ? icon("shield") : null, verifiedText)],
-  ]);
+  const last = info.last_good;
+  return el("div", { class: "plan-head" },
+    stateChip(plan.id),
+    verified
+      ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), files: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
+      : el("span", { class: "state never", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
+    el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
+    el("span", { class: "spacer" }),
+    runStrip(boardPlan(plan.id).recent));
 }
 
-// The charts of a plan's backups: repository size and data added per backup.
+// One fact of a plan in a card: what it is, its value and a note, and a link to change it
+// in the editor's section.
+function factCard(plan, section, label, value, note) {
+  return el("section", { class: "card fact" },
+    el("div", { class: "fact-head" }, el("span", { text: label }), section ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
+    el("div", { class: "fact-value" }, value),
+    note ? el("div", { class: "muted small fact-note" }, note) : null);
+}
+
+// The facts of a plan: what, where, when, how long it keeps it, its maintenance and size.
+// The grid's files node says how many files the last backup held, once the runs are read.
+function planFacts(plan) {
+  const info = statusPlan(plan.id);
+  const board = boardPlan(plan.id);
+  const excludes = (plan.excludes || []).length + (plan.iexcludes || []).length;
+  const whatNote = [
+    excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
+    plan.exclude_caches ? t("plan.caches_left_out") : null,
+    plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
+  ].filter(Boolean).join(" · ");
+  // A storage's folder is backed up through its local copy: the card says where that is.
+  const whatValue = plan.source
+    ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
+    : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
+  const whereNote = plan.own_key ? t("plan.own_key") : t("plan.global_key_used");
+  const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
+  const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
+  const checks = [
+    plan.verify_schedule ? `${t("kind.verify")}: ${describeSchedule(plan.verify_schedule)}` : null,
+    plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null,
+    plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null,
+  ].filter(Boolean);
+  const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
+  const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
+  const sizeNote = [saved ? t("plan.size_saved_note", { saved, raw: bytes(board.uncompressed) }) : null, mode].filter(Boolean).join(" · ");
+  const files = el("span");
+  const grid = el("div", { class: "facts-grid" },
+    factCard(plan, "what", t("plan.what"), whatValue, [files, whatNote]),
+    factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
+    factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
+    factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
+    factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
+    factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
+  grid.files = files;
+  return grid;
+}
+
+// How many files the last backup that ended held, from the plan's runs (newest first).
+function lastFiles(ops) {
+  const last = ops.find((o) => o.kind === "backup" && ["success", "warning"].includes(o.status) && o.summary && typeof o.summary.total_files_processed === "number");
+  if (!last) return "";
+  const count = last.summary.total_files_processed;
+  return `${t("plan.files_count", { count, n: number(count) })} · `;
+}
+
+// The charts of a plan's backups: what the repository takes, stored and without
+// compression, and what each backup added.
 function planCharts(ops) {
   const backups = ops.filter((o) => o.kind === "backup" && o.summary && ["success", "warning"].includes(o.status)).reverse();
-  if (!backups.length) return el("p", { class: "muted", text: t("chart.no_data") });
+  if (!backups.length) return [card(t("plan.repo_size"), null, el("p", { class: "muted", text: t("chart.no_data") }))];
   const labels = backups.map((o) => day(o.ended || o.queued));
-  const size = lines(labels, [{ label: t("plan.repo_size"), values: backups.map((o) => o.summary.repo_size ?? null) }], t("plan.repo_size"));
-  const added = stackedBars(backups.map((o) => ({ label: when(o.ended), parts: { added: Math.max(1, Math.round((o.summary.data_added || 0) / 1048576)) } })), [["added", t("plan.data_added_mib"), "fill-accent"]], t("plan.data_added_mib"));
-  return el("div", { class: "grid two" }, el("div", {}, el("h3", { text: t("plan.repo_size") }), size), el("div", {}, el("h3", { text: t("plan.data_added_mib") }), added));
+  const size = lines(labels, [
+    { label: t("plan.size_stored"), values: backups.map((o) => o.summary.repo_size ?? null) },
+    { label: t("plan.size_raw"), values: backups.map((o) => o.summary.repo_uncompressed ?? null) },
+  ], t("plan.repo_size"));
+  const added = stackedBars(backups.slice(-ADDED_SHOWN).map((o) => ({ label: when(o.ended), parts: { added: Math.max(1, Math.round((o.summary.data_added || 0) / 1048576)) } })), [["added", t("plan.data_added_mib"), "fill-accent"]], t("plan.data_added_mib"));
+  return [card(t("plan.repo_size"), null, size), card(t("plan.data_added_title"), null, added)];
 }
+
+// The backups the chart of what each one added shows.
+const ADDED_SHOWN = 30;
 
 // ---------------------------
 //   Snapshots
@@ -53,27 +112,53 @@ async function snapshotsPane(pane, plan) {
     load();
   } })) : null;
   pane.append(...[picker, body].filter(Boolean));
-  const load = async () => {
-    clear(body).append(el("p", { class: "muted", text: t("message.loading") }));
-    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots`);
+  // fresh: read the list from the repository again (and its size), not the one kept.
+  const load = async (fresh = false) => {
+    clear(body).append(el("p", { class: "muted", text: t(fresh ? "snapshot.reading" : "message.loading") }));
+    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots?meta=1${fresh ? "&refresh=1" : ""}`);
     clear(body);
     if (!answer.ok) {
       body.append(el("p", { class: "error", text: errorText(answer.data) }));
       return;
     }
-    const snaps = answer.data.filter((s) => !s.plan || s.plan === plan.id);
+    // When the list was read from the repository, and a way to read it again: what was
+    // changed from outside QuickRest (another machine, restic by hand) shows then.
+    const reread = button(t("action.reread"), async () => {
+      reread.disabled = true;
+      api("POST", `/api/v1/repos/${repo}/stats`);
+      await load(true);
+    }, "secondary small", "refresh");
+    body.append(el("div", { class: "snapshot-source" },
+      el("span", { class: "muted small", title: t("snapshot.read_help"), text: t("snapshot.read_at", { time: relative(answer.data.at) }) }),
+      reread));
+    const snaps = answer.data.snapshots.filter((s) => !s.plan || s.plan === plan.id);
     if (!snaps.length) {
       body.append(empty("history", t("snapshot.none")));
       return;
     }
     const chosen = new Set();
     const protect = STATE.status && STATE.status.protect;
-    const forget = button(t("action.forget_chosen"), async () => {
+    // Deleting snapshots asks for the password (and the code) again, each time.
+    const forget = button(t("action.forget_chosen"), () => {
       if (!chosen.size) return;
-      if (!(await confirmDialog(t("snapshot.forget_title"), t("snapshot.forget_text", { count: chosen.size }), t("action.forget"), true))) return;
-      await queue(`/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] });
+      withReauth(t("snapshot.forget_title"), t("snapshot.forget_text", { count: chosen.size }), t("action.delete"), async (headers) => {
+        const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
+        if (!answer.ok) return errorText(answer.data);
+        closeDialog();
+        toast(t("message.queued", { id: answer.data.id }), "ok");
+        await loadStatus();
+        return "";
+      });
     }, "danger small", "trash");
     forget.disabled = true;
+    // Two snapshots chosen: compare the older with the newer.
+    const compare = button(t("action.compare_chosen"), () => {
+      const pair = snaps.filter((snap) => chosen.has(snap.id)).sort((a, b) => a.time.localeCompare(b.time));
+      if (pair.length === 2) showDiff(repo, pair[0], pair[1]);
+    }, "secondary small", "history");
+    compare.disabled = true;
+    const ordered = [...snaps].sort((a, b) => a.time.localeCompare(b.time));
+    const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
     const table = el("table", { class: "list" },
       el("thead", {}, el("tr", {}, protect ? null : el("th"), [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
       el("tbody", {}, [...snaps].reverse().map((snap) => {
@@ -82,6 +167,7 @@ async function snapshotsPane(pane, plan) {
           if (e.target.checked) chosen.add(snap.id);
           else chosen.delete(snap.id);
           forget.disabled = !chosen.size;
+          compare.disabled = chosen.size !== 2;
         } });
         const changes = s.files_new !== undefined
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
@@ -93,12 +179,72 @@ async function snapshotsPane(pane, plan) {
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
           el("td", { text: bytes(s.total_bytes_processed) }),
-          el("td", { class: "row-actions" }, button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
+          el("td", { class: "row-actions" },
+            previous(snap) ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
+            button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
       })));
     body.append(el("div", { class: "table-scroll" }, table));
-    if (!protect) body.append(el("div", { class: "actions" }, forget));
+    body.append(el("div", { class: "actions" }, protect ? null : compare, protect ? null : forget));
   };
   await load();
+}
+
+// The time of a snapshot, short.
+function snapTime(snap) {
+  return new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" });
+}
+
+// What changed from the snapshot older to newer, in the dialog: how many files were added,
+// changed and removed, the bytes, then each path, a file that is in newer to download.
+async function showDiff(repo, older, newer) {
+  const answer = await api("GET", `/api/v1/repos/${repo}/diff?from=${encodeURIComponent(older.id)}&to=${encodeURIComponent(newer.id)}`);
+  if (!answer.ok) {
+    toast(errorText(answer.data), "error");
+    return;
+  }
+  const { changes, truncated, stats } = answer.data;
+  const added = (stats && stats.added) || {};
+  const removed = (stats && stats.removed) || {};
+  const tile = (cls, value, label) => el("div", { class: `diff-tile ${cls}` }, el("strong", { class: "num", text: value }), el("span", { text: label }));
+  const tone = { "+": "ok", "-": "bad", M: "warn" };
+  const rows = changes.map((change) => {
+    const folder = change.path.endsWith("/");
+    const query = `snapshot=${encodeURIComponent(newer.id)}&path=${encodeURIComponent(change.path)}`;
+    return el("tr", {},
+      el("td", { class: `diff-sign ${tone[change.modifier] || "muted"}`, title: t(`snapshot.modifier_${{ "+": "added", "-": "removed", M: "changed" }[change.modifier] || "other"}`), text: change.modifier === "-" ? "−" : change.modifier }),
+      el("td", { class: "mono small", text: change.path }),
+      el("td", { class: "row-actions" }, change.modifier !== "-" && !folder ? el("a", { href: `/api/v1/repos/${repo}/download?${query}`, download: "", class: "small" }, t("action.download")) : null));
+  });
+  openDialog(t("snapshot.diff_title", { from: snapTime(older), to: snapTime(newer) }), el("div", { class: "stack" },
+    el("div", { class: "diff-tiles" },
+      tile("ok", `+${number(added.files || 0)}`, t("snapshot.diff_added")),
+      tile("warn", `~${number((stats && stats.changed_files) || 0)}`, t("snapshot.diff_changed")),
+      tile("bad", `−${number(removed.files || 0)}`, t("snapshot.diff_removed")),
+      tile("", bytes(added.bytes || 0), t("snapshot.diff_bytes"))),
+    rows.length
+      ? el("div", { class: "table-scroll tall" }, el("table", { class: "list" }, el("tbody", {}, rows)))
+      : el("p", { class: "muted", text: t("snapshot.diff_none") }),
+    truncated ? el("p", { class: "warning small", text: t("snapshot.diff_truncated") }) : null));
+}
+
+// Restore what paths() gives of a snapshot into a new folder under a RESTORE_ROOTS: the
+// folder, its name, and the button; done() runs once the restore is queued.
+function restoreBox(repo, snap, paths, done = closeDialog) {
+  const roots = STATE.config.roots.restore;
+  const rootSelect = select(roots.map((r) => [r, r]), roots[0]);
+  const nameInput = textInput(`restore-${snap.short_id}`);
+  const error = el("p", { class: "error", role: "alert" });
+  return el("div", { class: "restore-box" },
+    el("h3", { text: t("restore.title") }),
+    roots.length
+      ? el("div", { class: "grid-fields" }, field(t("restore.root"), rootSelect), field(t("restore.name"), nameInput, t("restore.help")))
+      : el("p", { class: "muted", text: t("check.roots_unset", { name: "RESTORE_ROOTS" }) }),
+    error,
+    roots.length ? el("div", { class: "actions" }, button(t("action.restore"), async () => {
+      const result = await queue(`/api/v1/repos/${repo}/restore`, { snapshot: snap.id, paths: paths(), root: rootSelect.value, name: nameInput.value });
+      if (result.ok) done();
+      else error.textContent = errorText(result.data);
+    }, "", "restore")) : null);
 }
 
 // One folder of a snapshot in the dialog: open folders, download files or folders, restore what is chosen.
@@ -120,22 +266,7 @@ async function browseSnapshot(repo, plan, snap, path) {
     el("td", { text: entry.type === "dir" ? "" : bytes(entry.size) }),
     el("td", { class: "small muted", text: entry.mtime ? new Date(entry.mtime).toLocaleString(I18N.locale, { dateStyle: "short", timeStyle: "short" }) : "" }),
     el("td", { class: "row-actions" }, entry.type === "dir" ? [download(entry, "zip"), " ", download(entry, "tar")] : download(entry, ""))));
-  const roots = STATE.config.roots.restore;
-  const rootSelect = select(roots.map((r) => [r, r]), roots[0]);
-  const nameInput = textInput(`restore-${snap.short_id}`);
-  const error = el("p", { class: "error", role: "alert" });
-  const restore = el("div", { class: "restore-box" },
-    el("h3", { text: t("restore.title") }),
-    roots.length
-      ? el("div", { class: "grid-fields" }, field(t("restore.root"), rootSelect), field(t("restore.name"), nameInput, t("restore.help")))
-      : el("p", { class: "muted", text: t("check.roots_unset", { name: "RESTORE_ROOTS" }) }),
-    error,
-    roots.length ? el("div", { class: "actions" }, button(t("action.restore"), async () => {
-      const paths = chosen.size ? [...chosen] : [path];
-      const result = await queue(`/api/v1/repos/${repo}/restore`, { snapshot: snap.id, paths, root: rootSelect.value, name: nameInput.value });
-      if (result.ok) closeDialog();
-      else error.textContent = errorText(result.data);
-    }, "", "restore")) : null);
+  const restore = restoreBox(repo, snap, () => (chosen.size ? [...chosen] : [path]));
   const crumbs = el("nav", { class: "path-crumbs" }, button("/", () => browseSnapshot(repo, plan, snap, "/"), "link"));
   let walked = "";
   for (const part of path.split("/").filter(Boolean)) {
@@ -183,11 +314,22 @@ function repositoriesPane(pane, plan) {
   }
 }
 
+// Create a repository that went missing, once confirmed: never done unasked, the place may
+// be a disk not mounted.
+async function createRepo(repo) {
+  if (!(await confirmDialog(t("repo.create_title"), t("repo.create_text", { url: repo.url }), t("action.create_repo")))) return;
+  const answer = await api("POST", `/api/v1/repos/${repo.id}/test`, { create: true });
+  const ok = answer.ok && answer.data.state === "ok";
+  toast(ok ? t("repo.created") : errorText(answer.ok ? { error: answer.data.code } : answer.data), ok ? "ok" : "error");
+  await refresh();
+}
+
 // ---------------------------
 //   View
 // ---------------------------
 
-// The page of the plan id, on a tab (snapshots, runs, repositories).
+// The page of the plan id, on a tab (snapshots, runs, repositories); above them, what it
+// is doing now.
 async function planPage(view, id, tab) {
   const plan = planOf(id);
   if (!plan) {
@@ -198,9 +340,11 @@ async function planPage(view, id, tab) {
   setHeader(plan.name, ["plans", t("nav.plans")],
     button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play"),
     button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
+    button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
     menu(t("action.more"), [
       plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
-      [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)],
+      plan.forget ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
+      advancedMode() ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
       [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],
@@ -208,12 +352,20 @@ async function planPage(view, id, tab) {
   const banners = document.getElementById("banners");
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
-  const charts = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
-  view.append(el("div", { class: "grid two" }, card(t("plan.summary"), stateChip(plan.id), planFacts(plan)), card(t("plan.history"), runStrip(boardPlan(plan.id).recent), charts)));
+  for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {
+    banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
+      button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus")));
+  }
+  const charts = el("div", { class: "grid two" }, card(null, null, el("p", { class: "muted", text: t("message.loading") })));
+  // What the plan is doing now: its backups, and the work on its repositories.
+  const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
+  const facts = planFacts(plan);
+  view.append(planHead(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);
-  clear(charts).append(ops.ok ? planCharts(ops.data) : el("p", { class: "error", text: errorText(ops.data) }));
+  clear(charts).append(...(ops.ok ? planCharts(ops.data) : [card(null, null, el("p", { class: "error", text: errorText(ops.data) }))]));
+  if (ops.ok) facts.files.textContent = lastFiles(ops.data);
   panes.append(tabs([
     ["snapshots", t("plan.tab_snapshots"), (pane) => snapshotsPane(pane, plan)],
     ["runs", t("plan.tab_runs"), (pane) => pane.append(ops.ok ? operationsTable(ops.data.slice(0, 50)) : el("p", { class: "error", text: errorText(ops.data) }))],

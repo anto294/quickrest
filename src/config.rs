@@ -58,10 +58,18 @@ pub const EMAIL_SECURITY: &[&str] = &["tls", "starttls"];
 const MAX_EMAIL_TO: usize = 10;
 /// The longest instance name.
 const MAX_INSTANCE_NAME: usize = 60;
+/// When the copies of quickrest's own state are made, by default: every night at 00:15.
+pub const STATE_COPY_SCHEDULE: &str = "15 0 * * *";
+/// How many copies of the state are kept, by default.
+pub const STATE_COPIES: i64 = 14;
+/// The most copies of the state kept.
+const MAX_STATE_COPIES: i64 = 365;
 /// The longest email address (RFC 5321).
 const MAX_EMAIL: usize = 254;
 /// When to notify.
 const NOTIFY_ON: &[&str] = &["failure", "always", "never"];
+/// The modes of the page ("" until one is chosen).
+const UI_MODES: &[&str] = &["", "basic", "advanced"];
 /// The languages of the notifications (those of the page).
 // English only for now: the other translations come later.
 pub const LANGUAGES: &[&str] = &["en"];
@@ -99,6 +107,9 @@ const MAX_URL: usize = 1024;
 pub const MAX_SECRET: usize = 4096;
 /// The largest upload or download limit (KiB/s).
 const MAX_RATE: i64 = 10_000_000;
+/// The pack sizes restic accepts, in MiB (0 leaves restic's own, 16).
+const PACK_SIZE_MIN: i64 = 4;
+const PACK_SIZE_MAX: i64 = 128;
 /// Replicas of a plan, at most.
 const MAX_REPLICAS: usize = 5;
 /// The longest value of a plain rclone option.
@@ -346,6 +357,23 @@ pub fn check_repo_path(path: &str) -> Result<String, &'static str> {
 }
 
 // ---------------------------
+//   check_source_path
+// ---------------------------
+/// A clean folder of an rclone storage to back up from: its parts joined with "/", "" for the
+/// top. Any printable name is allowed (folders of other people's systems are named freely),
+/// but no "." or ".." part, and at most MAX_PATH characters.
+pub fn check_source_path(path: &str) -> Result<String, &'static str> {
+    if path.chars().count() > MAX_PATH || !text::printable(path) {
+        return Err("source_path_invalid");
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err("source_path_invalid");
+    }
+    Ok(parts.join("/"))
+}
+
+// ---------------------------
 //   nested
 // ---------------------------
 /// Whether two clean repository paths are the same folder or one is inside the other.
@@ -502,6 +530,8 @@ pub struct Repo {
     pub env_names: Vec<String>,
     /// auto, off or max.
     pub compression: String,
+    /// The pack size restic aims at, in MiB; 0 for restic's own.
+    pub pack_size: i64,
     /// Cron expressions (local time), empty for never.
     pub prune_schedule: String,
     /// When to check it.
@@ -570,6 +600,9 @@ pub struct Plan {
     pub own_key: bool,
     /// auto, off or max.
     pub compression: String,
+    /// The pack size of its repositories, in MiB (PACK_SIZE_MIN to PACK_SIZE_MAX); 0 for
+    /// restic's own. Larger packs mean fewer files, which suits cloud storages.
+    pub pack_size: i64,
     /// When to prune its repositories (cron, local time), empty for never.
     pub prune_schedule: String,
     /// When to check them.
@@ -581,8 +614,16 @@ pub struct Plan {
     pub verify_schedule: String,
     /// A backup interrupted by a stop of quickrest is queued again at the next start.
     pub resume: bool,
-    /// What to back up.
+    /// What to back up (folders of this machine); empty when source is set.
     pub paths: Vec<String>,
+    /// The rclone storage the plan backs up from, empty for folders of this machine. A backup
+    /// first brings that folder into the plan's local copy (in STAGING_DIR), then backs up the copy.
+    pub source: String,
+    /// The folder inside that storage ("" for its top).
+    pub source_path: String,
+    /// Keep the local copy between backups, so only what changed is downloaded; false empties
+    /// it after each backup (less space, everything downloaded each time).
+    pub source_keep: bool,
     /// --exclude patterns.
     pub excludes: Vec<String>,
     /// --iexclude patterns.
@@ -692,13 +733,21 @@ pub struct Settings {
     pub email_from: String,
     /// The recipients.
     pub email_to: Vec<String>,
+    /// When a copy of quickrest's own state is made in its folder (cron), empty for never.
+    pub state_copy_schedule: String,
+    /// How many of those copies are kept; 0 makes none.
+    pub state_copies: i64,
+    /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
+    /// "advanced" (every option), or "" until chosen at the first login.
+    pub ui_mode: String,
 }
 
 // ---------------------------
 //   Settings Default
 // ---------------------------
 impl Default for Settings {
-    /// ntfy, on failure, in English, four at a time; email over TLS on 465.
+    /// ntfy, on failure, in English, four at a time; email over TLS on 465; a copy of the
+    /// state every night, the last 14 kept.
     fn default() -> Self {
         Self {
             instance_name: String::new(),
@@ -712,6 +761,9 @@ impl Default for Settings {
             email_user: String::new(),
             email_from: String::new(),
             email_to: Vec::new(),
+            state_copy_schedule: STATE_COPY_SCHEDULE.into(),
+            state_copies: STATE_COPIES,
+            ui_mode: String::new(),
         }
     }
 }
@@ -783,6 +835,7 @@ impl Config {
                     own_key,
                     env_names: storage.env_names(),
                     compression: plan.compression.clone(),
+                    pack_size: plan.pack_size,
                     prune_schedule: plan.prune_schedule.clone(),
                     check_schedule: plan.check_schedule.clone(),
                     check_subset: plan.check_subset.clone(),
@@ -1149,9 +1202,26 @@ pub fn plan_from_json(
             String::new()
         }
     };
+    let source = data.get("source").and_then(Value::as_str).unwrap_or_default().to_string();
+    let from_storage = !source.is_empty();
+    if from_storage && !storages.iter().any(|s| s.id == source && s.kind == "rclone") {
+        check.problem("source", "source_storage_invalid", Value::Null);
+    }
+    let source_path = if from_storage {
+        match check_source_path(data.get("source_path").and_then(Value::as_str).unwrap_or_default()) {
+            Ok(path) => path,
+            Err(code) => {
+                check.problem("source_path", code, Value::Null);
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
     let mut paths: Vec<String> = Vec::new();
-    let raw_paths = check.items("paths", MAX_PATHS);
-    if raw_paths.is_empty() {
+    // A plan backing up a storage has no folders of this machine: its paths are not read.
+    let raw_paths: &[Value] = if from_storage { &[] } else { check.items("paths", MAX_PATHS) };
+    if raw_paths.is_empty() && !from_storage {
         check.problem("paths", "required", Value::Null);
     }
     for raw in raw_paths {
@@ -1243,9 +1313,10 @@ pub fn plan_from_json(
         path,
         own_key: check.flag("own_key", false),
         compression: check.choice("compression", "auto", COMPRESSION),
+        pack_size: pack_size_of(&mut check),
         prune_schedule: check.cron("prune_schedule"),
         check_schedule: check.cron("check_schedule"),
-        check_subset: check.pattern("check_subset", &SUBSET),
+        check_subset: subset_of(&mut check),
         // Restore tests run weekly unless the plan says otherwise ("" turns them off).
         verify_schedule: if data.contains_key("verify_schedule") {
             check.cron("verify_schedule")
@@ -1254,6 +1325,9 @@ pub fn plan_from_json(
         },
         resume: check.flag("resume", true),
         paths,
+        source,
+        source_path,
+        source_keep: check.flag("source_keep", true),
         excludes,
         iexcludes,
         exclude_caches: check.flag("exclude_caches", true),
@@ -1281,6 +1355,48 @@ pub fn plan_from_json(
     }
 }
 
+// ---------------------------
+//   subset_of
+// ---------------------------
+/// The part of the data a check reads: a percentage above 0 and at most 100, a slice n/m
+/// with n at most m, a rotating slice */m, or "" for none.
+fn subset_of(check: &mut Checker<'_>) -> String {
+    let subset = check.pattern("check_subset", &SUBSET);
+    if subset_fits(&subset) {
+        subset
+    } else {
+        check.problem("check_subset", "subset_invalid", Value::Null);
+        String::new()
+    }
+}
+
+/// Whether a subset of the SUBSET form is in range: 0 < percent <= 100, n <= m.
+fn subset_fits(subset: &str) -> bool {
+    if let Some(percent) = subset.strip_suffix('%') {
+        percent.parse::<f64>().is_ok_and(|p| p > 0.0 && p <= 100.0)
+    } else if let Some((n, m)) = subset.split_once('/').filter(|(n, _)| *n != "*") {
+        matches!((n.parse::<u32>(), m.parse::<u32>()), (Ok(n), Ok(m)) if n <= m)
+    } else {
+        true
+    }
+}
+
+// ---------------------------
+//   pack_size_of
+// ---------------------------
+/// The plan's pack_size: 0, or PACK_SIZE_MIN to PACK_SIZE_MAX MiB.
+fn pack_size_of(check: &mut Checker<'_>) -> i64 {
+    let size = check.number("pack_size", 0, 0, PACK_SIZE_MAX);
+    if size != 0 && size < PACK_SIZE_MIN {
+        check.problem(
+            "pack_size",
+            "number_range",
+            json!({"min": PACK_SIZE_MIN, "max": PACK_SIZE_MAX}),
+        );
+        return 0;
+    }
+    size
+}
 // ---------------------------
 //   replica_of
 // ---------------------------
@@ -1345,7 +1461,76 @@ fn check_overlaps(plan: &Plan, others: &[Plan], check: &mut Checker<'_>) {
         if clash_own || clash_other {
             check.problem(&field, "repo_path_taken", Value::Null);
         }
+        // The other way round: a repository inside a folder another plan backs up.
+        let in_source = others
+            .iter()
+            .filter(|o| o.id != plan.id && o.source == *storage)
+            .any(|o| o.source_path.is_empty() || nested(path, &o.source_path));
+        if in_source {
+            check.problem(&field, "repo_in_source", Value::Null);
+        }
     }
+    // Backing up a folder that holds a repository would copy the backups into themselves.
+    if !plan.source.is_empty() {
+        let holds = std::iter::once(plan)
+            .chain(others.iter().filter(|o| o.id != plan.id))
+            .flat_map(Plan::places)
+            .any(|(_, s, p, _)| s == plan.source && (plan.source_path.is_empty() || nested(p, &plan.source_path)));
+        if holds {
+            check.problem("source_path", "source_holds_repository", Value::Null);
+        }
+    }
+}
+
+// ---------------------------
+//   removes_more
+// ---------------------------
+/// Whether a plan changed from before to after may remove snapshots before would have
+/// kept: forget turned on, or a rule of the retention made shorter (a keep count lower,
+/// 0 for a rule dropped; keep_within shorter or dropped). Saving such a change asks for
+/// the password again, as removing snapshots by hand does.
+#[must_use]
+pub fn removes_more(before: &Plan, after: &Plan) -> bool {
+    if !after.forget {
+        return false;
+    }
+    if !before.forget {
+        return true;
+    }
+    let (old, new) = (&before.retention, &after.retention);
+    let counts = [
+        (old.keep_last, new.keep_last),
+        (old.keep_hourly, new.keep_hourly),
+        (old.keep_daily, new.keep_daily),
+        (old.keep_weekly, new.keep_weekly),
+        (old.keep_monthly, new.keep_monthly),
+        (old.keep_yearly, new.keep_yearly),
+    ];
+    counts.iter().any(|(old, new)| new < old) || within_hours(&new.keep_within) < within_hours(&old.keep_within)
+}
+
+// ---------------------------
+//   within_hours
+// ---------------------------
+/// The hours of a keep_within ("1y2m3d4h"; a year 365 days, a month 30): 0 when empty.
+fn within_hours(within: &str) -> u64 {
+    let mut hours = 0;
+    let mut number = 0;
+    for c in within.chars() {
+        if let Some(digit) = c.to_digit(10) {
+            number = number * 10 + u64::from(digit);
+        } else {
+            let unit = match c {
+                'y' => 365 * 24,
+                'm' => 30 * 24,
+                'd' => 24,
+                _ => 1,
+            };
+            hours += number * unit;
+            number = 0;
+        }
+    }
+    hours
 }
 
 // ---------------------------
@@ -1397,6 +1582,13 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
         email_user: check.text("email_user", "", false, 256),
         email_from: check.text("email_from", "", email, MAX_EMAIL),
         email_to: Vec::new(),
+        state_copy_schedule: if data.contains_key("state_copy_schedule") {
+            check.cron("state_copy_schedule")
+        } else {
+            STATE_COPY_SCHEDULE.into()
+        },
+        state_copies: check.number("state_copies", STATE_COPIES, 0, MAX_STATE_COPIES),
+        ui_mode: check.choice("ui_mode", "", UI_MODES),
     };
     if !settings.email_host.is_empty()
         && (!HOST.is_match(&settings.email_host) || notify::forbidden_host(&settings.email_host))
@@ -1501,6 +1693,22 @@ pub fn from_json(data: &Value) -> (Config, Vec<Problem>) {
             problems.push(Problem::new("plans", "id_invalid", Value::Null));
             continue;
         };
+        // Older versions saved subsets out of range ("150%", "13/12"): the check then reads
+        // no data until it is set again, and the plan stays rather than vanish over one field.
+        let mut item = item.clone();
+        if let Some(fields) = item.as_object_mut()
+            && fields
+                .get("check_subset")
+                .and_then(Value::as_str)
+                .is_some_and(|s| SUBSET.is_match(s) && !subset_fits(s))
+        {
+            fields.insert("check_subset".into(), Value::String(String::new()));
+            problems.push(Problem::new(
+                &format!("plans.{id}.check_subset"),
+                "subset_invalid",
+                Value::Null,
+            ));
+        }
         match plan_from_json(&item, id, None, &storages, &plans, None) {
             Ok(plan) => plans.push(plan),
             Err(found) => problems.extend(found.into_iter().map(|p| p.prefixed(&format!("plans.{id}.")))),
@@ -1808,11 +2016,210 @@ mod tests {
     }
 
     #[test]
+    fn check_subsets() {
+        let subset = |value: &str| {
+            plan_from_json(
+                &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "check_subset": value}),
+                "pppp0000",
+                None,
+                &[local("ssss0000")],
+                &[],
+                None,
+            )
+            .map(|p| p.check_subset)
+            .map_err(|problems| problems[0].code.clone())
+        };
+        for good in ["", "2.5%", "100%", "1/12", "12/12", "*/4"] {
+            assert_eq!(subset(good), Ok(good.to_string()), "{good}");
+        }
+        for wrong in ["0%", "0.0%", "100.5%", "150%", "13/12"] {
+            assert_eq!(subset(wrong), Err("subset_invalid".to_string()), "{wrong}");
+        }
+        // A config.json of an older version keeps its plan, without the subset.
+        let (config, problems) = from_json(&json!({
+            "storages": [{"id": "ssss0000", "name": "s", "kind": "local", "location": "/repos"}],
+            "plans": [{"id": "pppp0000", "name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "check_subset": "150%"}],
+        }));
+        assert_eq!(config.plans.len(), 1, "{problems:?}");
+        assert_eq!(config.plans[0].check_subset, "");
+        assert_eq!(problems[0].field, "plans.pppp0000.check_subset");
+        assert_eq!(subset("half"), Err("format_invalid".to_string()));
+    }
+
+    /// A plan backing up a folder of an rclone storage: no paths of this machine, a clean
+    /// folder, never one that holds a repository.
+    #[test]
+    fn sources_on_a_storage() {
+        let cloud = storage_from_json(
+            &json!({"name": "Cloud", "kind": "rclone", "rclone_type": "b2"}),
+            "cccc0000",
+            None,
+        )
+        .unwrap();
+        let storages = vec![local("ssss0000"), cloud];
+        let read = |extra: Value| {
+            let mut data = json!({"name": "p", "storage": "ssss0000", "path": "a"});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            plan_from_json(&data, "pppp0000", Some(&roots(&["/data"], &[], &[])), &storages, &[], None)
+        };
+        let plan = read(json!({"source": "cccc0000", "source_path": "/Photos//2024 (Summer)/", "paths": ["/etc"]})).unwrap();
+        assert_eq!(plan.source_path, "Photos/2024 (Summer)");
+        assert!(plan.paths.is_empty() && plan.source_keep);
+        let plan = read(json!({"source": "cccc0000", "source_keep": false})).unwrap();
+        assert_eq!(plan.source_path, "");
+        assert!(!plan.source_keep);
+        let plan = read(json!({"paths": ["/data"]})).unwrap();
+        assert_eq!((plan.source.as_str(), plan.paths.len()), ("", 1));
+        assert_eq!(read(json!({})).unwrap_err()[0].field, "paths");
+        // Only an rclone storage is a source; a local one is a folder of this machine.
+        for (extra, code) in [
+            (json!({"source": "ssss0000"}), "source_storage_invalid"),
+            (json!({"source": "zzzz9999"}), "source_storage_invalid"),
+            (json!({"source": "cccc0000", "source_path": "a/../b"}), "source_path_invalid"),
+            (json!({"source": "cccc0000", "source_path": "a/\u{7}"}), "source_path_invalid"),
+            (json!({"source": "cccc0000", "source_path": "./a"}), "source_path_invalid"),
+        ] {
+            let problems = read(extra.clone()).unwrap_err();
+            assert_eq!(problems[0].code, code, "{extra}");
+        }
+        // The folder of a repository (its own replica, or another plan's) is never a source.
+        let other = plan_from_json(
+            &json!({"name": "o", "storage": "cccc0000", "path": "backups/o", "paths": ["/data"]}),
+            "oooo0000",
+            None,
+            &storages,
+            &[],
+            None,
+        )
+        .unwrap();
+        let with = |extra: Value| {
+            let mut data = json!({"name": "p", "storage": "ssss0000", "path": "a", "source": "cccc0000"});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            plan_from_json(&data, "pppp0000", None, &storages, std::slice::from_ref(&other), None)
+        };
+        for path in ["", "backups", "backups/o", "backups/o/data"] {
+            let problems = with(json!({"source_path": path})).unwrap_err();
+            assert_eq!(problems[0].code, "source_holds_repository", "{path}");
+        }
+        with(json!({"source_path": "backups/other"})).unwrap();
+        let problems =
+            with(json!({"source_path": "mine", "replicas": [{"storage": "cccc0000", "path": "mine/copy"}]})).unwrap_err();
+        assert_eq!(problems[0].code, "source_holds_repository");
+        // Nor, the other way round, a repository put later inside a folder a plan backs up.
+        let source = with(json!({"source_path": "photos"})).unwrap();
+        let later = |path: &str, replica: &str| {
+            plan_from_json(
+                &json!({"name": "l", "storage": "cccc0000", "path": path, "paths": ["/data"],
+                        "replicas": [{"storage": "cccc0000", "path": replica}]}),
+                "llll0000",
+                None,
+                &storages,
+                std::slice::from_ref(&source),
+                None,
+            )
+        };
+        let problems = later("photos/repo", "elsewhere").unwrap_err();
+        assert_eq!(
+            (problems[0].field.as_str(), problems[0].code.as_str()),
+            ("path", "repo_in_source")
+        );
+        let problems = later("mine", "photos").unwrap_err();
+        assert_eq!(
+            (problems[0].field.as_str(), problems[0].code.as_str()),
+            ("replicas.0.path", "repo_in_source")
+        );
+        later("mine", "photos2").unwrap();
+    }
+
+    /// A change that may remove snapshots the plan kept: forget on, a rule shorter or dropped.
+    #[test]
+    fn changes_that_remove_more() {
+        let plan = |forget: bool, last: i64, within: &str| {
+            plan_from_json(
+                &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "forget": forget,
+                        "retention": {"keep_last": last, "keep_within": within}}),
+                "pppp0000",
+                None,
+                &[local("ssss0000")],
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+        for (before, after) in [
+            (plan(false, 5, ""), plan(true, 5, "")),
+            (plan(true, 5, ""), plan(true, 4, "")),
+            (plan(true, 5, ""), plan(true, 0, "")),
+            (plan(true, 5, "1y"), plan(true, 5, "11m")),
+            (plan(true, 5, "2d"), plan(true, 5, "")),
+        ] {
+            assert!(removes_more(&before, &after), "{before:?} {after:?}");
+        }
+        for (before, after) in [
+            (plan(true, 5, ""), plan(false, 1, "")),
+            (plan(false, 5, ""), plan(false, 1, "")),
+            (plan(true, 5, ""), plan(true, 6, "")),
+            (plan(true, 5, "11m"), plan(true, 5, "1y")),
+            (plan(true, 5, "1y"), plan(true, 5, "1y")),
+            (plan(true, 5, ""), plan(true, 5, "1d")),
+        ] {
+            assert!(!removes_more(&before, &after), "{before:?} {after:?}");
+        }
+        assert_eq!(within_hours("1y2m3d4h"), 365 * 24 + 60 * 24 + 3 * 24 + 4);
+        assert_eq!(within_hours(""), 0);
+    }
+
+    /// The pack size: restic's own (0), or 4 to 128 MiB, carried to every repository of the plan.
+    #[test]
+    fn pack_sizes() {
+        let pack = |value: Value| {
+            plan_from_json(
+                &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "pack_size": value}),
+                "pppp0000",
+                None,
+                &[local("ssss0000")],
+                &[],
+                None,
+            )
+            .map(|p| p.pack_size)
+            .map_err(|problems| (problems[0].field.clone(), problems[0].code.clone()))
+        };
+        for good in [0, 4, 64, 128] {
+            assert_eq!(pack(json!(good)), Ok(good), "{good}");
+        }
+        for wrong in [json!(1), json!(3), json!(129), json!(-1), json!("16")] {
+            assert_eq!(
+                pack(wrong.clone()),
+                Err(("pack_size".into(), "number_range".into())),
+                "{wrong}"
+            );
+        }
+        let (config, _) = from_json(&json!({
+            "storages": [{"id": "ssss0000", "name": "s", "kind": "local", "location": "/repos"}],
+            "plans": [{"id": "pppp0000", "name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "pack_size": 32}],
+        }));
+        assert_eq!(config.repos[0].pack_size, 32);
+    }
+
+    #[test]
     fn settings_and_urls() {
         let settings =
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
         assert_eq!(settings.notify_language, "en");
         assert_eq!(settings.instance_name, "");
+        assert_eq!(
+            (settings.state_copy_schedule.as_str(), settings.state_copies),
+            (STATE_COPY_SCHEDULE, STATE_COPIES)
+        );
+        let never = settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0})).unwrap();
+        assert_eq!((never.state_copy_schedule.as_str(), never.state_copies), ("", 0));
+        let wrong = settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366})).unwrap_err();
+        let fields: Vec<&str> = wrong.iter().map(|p| p.field.as_str()).collect();
+        assert_eq!(fields, ["state_copy_schedule", "state_copies"]);
+        assert_eq!(settings.ui_mode, "");
+        assert_eq!(settings_from_json(&json!({"ui_mode": "basic"})).unwrap().ui_mode, "basic");
+        let problems = settings_from_json(&json!({"ui_mode": "expert"})).unwrap_err();
+        assert_eq!(problems[0].field, "ui_mode");
         let named = settings_from_json(&json!({"instance_name": "  TrueNAS office  "})).unwrap();
         assert_eq!(named.instance_name, "TrueNAS office");
         for wrong in [json!("x".repeat(61)), json!("a\nb"), json!(5)] {

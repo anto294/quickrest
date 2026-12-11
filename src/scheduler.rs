@@ -1,4 +1,5 @@
-//! Start the scheduled operations: each plan's backup, each repository's prune and check, the hourly housekeeping.
+//! Start the scheduled operations: each plan's backup, each repository's prune and check, the
+//! copies of quickrest's own state, the hourly housekeeping.
 //!
 //! Every minute (on the minute, local time, as cron), each schedule whose cron expression
 //! matches that minute queues its operation. A minute the loop missed (a busy or suspended
@@ -25,6 +26,7 @@ use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
 use crate::random::below as random_below;
+use crate::selfbackup;
 
 /// The minutes caught up after the loop fell behind.
 pub const CATCH_UP: i64 = 10;
@@ -182,6 +184,7 @@ impl Scheduler {
                 op["id"]
             )),
             Err(SubmitError::ShuttingDown) => self.log(&format!("{key}: not queued (shutting_down)")),
+            Err(SubmitError::Held) => self.log(&format!("{key}: not queued (the state is being replaced)")),
             Err(SubmitError::Storage(err)) => self.log(&format!("{key}: not queued ({err})")),
         }
     }
@@ -207,12 +210,58 @@ impl Scheduler {
         }
     }
 
-    /// Queue what is due at minute (a timestamp on the minute), and purge the history hourly.
+    /// Make a copy of quickrest's own state, and keep only the newest of them; logged.
+    pub async fn copy_state(&self, reason: &str) -> Result<String, String> {
+        // A broken install runs on an empty state: its copy would push the good ones out.
+        if let Some(broken) = self.engine.store.broken() {
+            self.log(&format!("ERROR: no copy of the state while it cannot be read: {broken}"));
+            return Err("config_broken".into());
+        }
+        // An import or a restore is replacing the state: a copy now could catch half of it.
+        if self.engine.is_held() {
+            self.log("No copy of the state now: it is being replaced");
+            return Err("state_changing".into());
+        }
+        let settings = self.engine.store.config().settings.clone();
+        let (store, history, host) = (
+            Arc::clone(&self.engine.store),
+            Arc::clone(&self.engine.history),
+            self.engine.host.clone(),
+        );
+        let reason = reason.to_string();
+        let keep = (reason == "schedule").then(|| usize::try_from(settings.state_copies).unwrap_or(0));
+        let made = tokio::task::spawn_blocking(move || selfbackup::copy_state(&store, &history, &host, &reason, keep, None))
+            .await
+            .map_err(|err| err.to_string())
+            .and_then(|made| made.map_err(|err| err.to_string()));
+        match made {
+            Ok((name, gone)) => {
+                let pruned = if gone > 0 {
+                    format!(", {gone} older removed")
+                } else {
+                    String::new()
+                };
+                self.log(&format!("State copied: {name}{pruned}"));
+                Ok(name)
+            }
+            Err(err) => {
+                self.log(&format!("ERROR: cannot copy the state: {err}"));
+                Err(err)
+            }
+        }
+    }
+
+    /// Queue what is due at minute (a timestamp on the minute), copy the state when its
+    /// schedule says so, and purge the history hourly.
     pub async fn tick(&self, minute: i64) {
         for schedule in self.schedules() {
             if cron::parse(&schedule.cron).is_ok_and(|c| c.matches(minute)) {
                 self.queue(&schedule, "schedule", minute).await;
             }
+        }
+        let settings = self.engine.store.config().settings.clone();
+        if settings.state_copies > 0 && cron::parse(&settings.state_copy_schedule).is_ok_and(|c| c.matches(minute)) {
+            let _ = self.copy_state("schedule").await;
         }
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
@@ -358,6 +407,81 @@ mod tests {
         assert!(logs.iter().any(|l| l.contains("still queued or running")), "{logs:?}");
         scheduler.tick(at(4, 30)).await;
         assert!(engine.logs.since(0).iter().any(|l| l.text.contains("shutting_down")));
+    }
+
+    #[tokio::test]
+    async fn copies_the_state_on_its_schedule() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let (clock, _) = clock(at(0, 15));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        let copies = crate::selfbackup::Copies::new(dir.path());
+        scheduler.tick(at(0, 14)).await;
+        assert!(copies.list().is_empty());
+        // Every night at 00:15 by default, the newest two kept here.
+        let mut settings = serde_json::to_value(&engine.store.config().settings).unwrap();
+        settings["state_copies"] = json!(2);
+        engine.store.save_settings(&settings).await.unwrap();
+        for _ in 0..3 {
+            scheduler.tick(at(0, 15)).await;
+        }
+        let list = copies.list();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0]["reason"], "schedule");
+        assert_eq!(scheduler.copy_state("manual").await.map(|_| ()), Ok(()));
+        assert_eq!(copies.list().len(), 3, "a copy by hand removes none");
+        // 0 makes none.
+        settings["state_copies"] = json!(0);
+        engine.store.save_settings(&settings).await.unwrap();
+        scheduler.tick(at(0, 15)).await;
+        assert_eq!(copies.list().len(), 3);
+        // A copy that cannot be made is logged.
+        std::fs::remove_dir_all(copies.dir()).unwrap();
+        std::fs::write(copies.dir(), "not a folder").unwrap();
+        assert!(scheduler.copy_state("manual").await.is_err());
+        let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(logs.iter().any(|l| l.contains("older removed")), "{logs:?}");
+        assert!(logs.iter().any(|l| l.contains("cannot copy the state")), "{logs:?}");
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn no_copy_while_the_state_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let (clock, _) = clock(at(0, 15));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        let hold = engine.hold().await.unwrap();
+        scheduler.tick(at(0, 15)).await;
+        assert!(crate::selfbackup::Copies::new(dir.path()).list().is_empty());
+        drop(hold);
+        scheduler.tick(at(0, 15)).await;
+        assert_eq!(crate::selfbackup::Copies::new(dir.path()).list().len(), 1);
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn no_copy_of_a_state_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+        let (restic, _) = fake_restic(dir.path());
+        let engine = Engine::new(
+            Arc::new(store_in(dir.path())),
+            Arc::new(restic),
+            LogBuffer::new(1000, false),
+            "h",
+            dir.path().join("tmp"),
+            false,
+        );
+        assert!(engine.store.broken().is_some());
+        let (clock, _) = clock(at(0, 15));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        scheduler.tick(at(0, 15)).await;
+        assert!(scheduler.copy_state("manual").await.is_err());
+        assert!(crate::selfbackup::Copies::new(dir.path()).list().is_empty());
+        let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(logs.iter().any(|l| l.contains("no copy of the state")), "{logs:?}");
+        engine.stop().await;
     }
 
     #[tokio::test]

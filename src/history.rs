@@ -331,6 +331,73 @@ impl History {
         Ok(())
     }
 
+    /// Remove every meta value whose key starts with prefix.
+    pub fn delete_meta_prefix(&self, prefix: &str) -> rusqlite::Result<()> {
+        let length = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+        self.db()
+            .execute("DELETE FROM meta WHERE substr(key, 1, ?2) = ?1", params![prefix, length])?;
+        Ok(())
+    }
+
+    /// Remove a meta value (none is fine).
+    pub fn delete_meta(&self, key: &str) -> rusqlite::Result<()> {
+        self.db().execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// Copy the database, whole and consistent, into a new file at path. Blocking.
+    pub fn copy_to(&self, path: &Path) -> rusqlite::Result<()> {
+        let target = path.to_str().ok_or(rusqlite::Error::InvalidPath(path.to_path_buf()))?;
+        self.db().execute("VACUUM INTO ?1", params![target])?;
+        Ok(())
+    }
+
+    /// Whether the database at path is a whole history (read only): what restore_from
+    /// needs, checked before anything is replaced.
+    pub fn check_file(path: &Path) -> rusqlite::Result<()> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let state: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if state != "ok" {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        db.query_row("SELECT count(*) FROM operations", [], |row| row.get::<_, i64>(0))?;
+        Ok(())
+    }
+
+    /// Replace the database by a copy made with copy_to. What the copy had queued or running
+    /// is marked interrupted: it is not running now. Blocking.
+    pub fn restore_from(&self, path: &Path) -> rusqlite::Result<()> {
+        let mut db = self.db();
+        db.restore(rusqlite::MAIN_DB, path, None::<fn(rusqlite::backup::Progress)>)?;
+        db.execute_batch(SCHEMA)?;
+        db.execute(
+            "UPDATE operations SET status = ?1, ended = COALESCE(ended, ?2) WHERE status IN (?3, ?4)",
+            params![INTERRUPTED, now(), QUEUED, RUNNING],
+        )?;
+        Ok(())
+    }
+
+    /// Remove finished operations by ID (one queued or running is never removed): the IDs
+    /// removed, in order.
+    pub fn remove(&self, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+        let mut db = self.db();
+        let transaction = db.transaction()?;
+        let mut removed = Vec::new();
+        for id in ids {
+            let gone = transaction.execute(
+                "DELETE FROM operations WHERE id = ?1 AND status IN (?2, ?3, ?4, ?5, ?6)",
+                params![id, DONE[0], DONE[1], DONE[2], DONE[3], DONE[4]],
+            )?;
+            if gone > 0 {
+                removed.push(*id);
+            }
+        }
+        transaction.commit()?;
+        removed.sort_unstable();
+        removed.dedup();
+        Ok(removed)
+    }
+
     /// Drop operations older than KEEP_DAYS, and the oldest past KEEP_ROWS; how many went.
     pub fn purge(&self, now: f64) -> rusqlite::Result<usize> {
         let cutoff = now - KEEP_DAYS * 86400.0;

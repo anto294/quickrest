@@ -17,18 +17,27 @@
 //! only in its own setup: jottacloud_login runs that setup in a file of its own, with the
 //! token on stdin (never in a command line), and returns the OAuth token it got. Every
 //! Jottacloud section gets configVersion 1, the version of that sign-in.
+//!
+//! A plan that backs up a folder of a storage has it brought into a local copy first
+//! (sync_into): "rclone sync" one way only, from the remote into that copy, never back. rclone
+//! deletes in the copy what the remote no longer has, after every transfer went well (its
+//! default), so a failed run leaves the copy as complete as it was.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use nix::sys::signal::Signal;
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
+use tokio_util::sync::CancellationToken;
 
 use crate::config::Remote;
-use crate::procs::{Running, new_session};
+use crate::procs::{Line, Running, new_session, next_line};
 use crate::providers;
+use crate::restic::Redactor;
 use crate::storage;
 
 /// A run of rclone takes at most this long.
@@ -45,6 +54,17 @@ pub const JOTTACLOUD: &str = "jottacloud";
 const LOGIN_KEPT: [&str; 3] = [TOKEN, "tokenURL", "client_id"];
 /// The longest login token taken.
 const LOGIN_TOKEN_LIMIT: usize = 8192;
+/// How often a download reports its progress.
+const STATS_EVERY: &str = "2s";
+/// The longest line of a download's log read (longer ones are skipped).
+const SYNC_LINE_LIMIT: usize = 256 * 1024;
+/// The error lines of a download kept for its error message.
+const SYNC_ERRORS_KEPT: usize = 10;
+
+/// Called with rclone's statistics during a download (its "stats" object).
+pub type OnStats<'a> = &'a mut (dyn FnMut(&Value) + Send);
+/// Called with each message of a download that is not statistics (redacted).
+pub type OnMessage<'a> = &'a mut (dyn FnMut(&str) + Send);
 
 // ---------------------------
 //   RcloneError
@@ -228,7 +248,7 @@ impl Rclone {
     }
 
     /// The OAuth token of each remote in the current file (rclone may have refreshed them).
-    fn tokens(&self) -> BTreeMap<String, String> {
+    pub fn tokens(&self) -> BTreeMap<String, String> {
         let Ok(Some(data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
             return BTreeMap::new();
         };
@@ -309,6 +329,105 @@ impl Rclone {
         Ok((found, more))
     }
 
+    /// Bring path (clean, relative) of remote into dest, a folder of this machine, as it is
+    /// there: new and changed files downloaded, those gone from the remote deleted from dest.
+    /// bwlimit is KiB/s (0 for none). Statistics go to on_stats, other messages (redacted) to
+    /// on_message. A cancel stops rclone and gives the code "cancelled".
+    // The parts of a download: all needed, none worth a struct.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn sync_into(
+        &self,
+        remote: &Remote,
+        path: &str,
+        dest: &Path,
+        bwlimit: i64,
+        redact: &Redactor,
+        on_stats: OnStats<'_>,
+        on_message: OnMessage<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<(), RcloneError> {
+        let mut args: Vec<String> = vec![
+            "sync".into(),
+            "--use-json-log".into(),
+            format!("--stats={STATS_EVERY}"),
+            "--stats-log-level=NOTICE".into(),
+            "--create-empty-src-dirs".into(),
+        ];
+        if bwlimit > 0 {
+            args.push(format!("--bwlimit={bwlimit}K"));
+        }
+        // After "--" neither address is read as an option.
+        args.extend([
+            "--".into(),
+            format!("{}:{path}", remote.name),
+            dest.to_string_lossy().into_owned(),
+        ]);
+        let mut command = Command::new(&self.binary);
+        command
+            .args(&self.prefix)
+            .args(&args)
+            .env_clear()
+            .envs(self.env.clone())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .current_dir("/");
+        new_session(&mut command);
+        let mut running = Running::new(
+            command
+                .spawn()
+                .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
+        );
+        let mut reader = BufReader::new(running.child().stderr.take().expect("piped"));
+        let mut errors: Vec<String> = Vec::new();
+        loop {
+            let line = tokio::select! {
+                line = next_line(&mut reader, SYNC_LINE_LIMIT) => line,
+                () = cancel.cancelled() => {
+                    running.stop(Signal::SIGINT).await;
+                    return Err(RcloneError::new("cancelled", "cancelled"));
+                }
+            };
+            let Ok(Some(line)) = line else { break };
+            let Line::Text(text) = line else { continue };
+            let entry: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            if let Some(stats) = entry.get("stats").filter(|s| s.is_object()) {
+                on_stats(stats);
+                continue;
+            }
+            let message = entry.get("msg").and_then(Value::as_str).map_or(text.as_str(), str::trim);
+            let object = entry.get("object").and_then(Value::as_str).unwrap_or_default();
+            let message = redact.apply(&if object.is_empty() {
+                message.to_string()
+            } else {
+                format!("{object}: {message}")
+            });
+            if entry.get("level").and_then(Value::as_str) == Some("error") {
+                if errors.len() >= SYNC_ERRORS_KEPT {
+                    errors.remove(0);
+                }
+                errors.push(message.clone());
+            }
+            on_message(&message);
+        }
+        let status = tokio::select! {
+            status = running.wait() => status.map_err(|err| RcloneError::new(err.to_string(), "download_failed"))?,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGINT).await;
+                return Err(RcloneError::new("cancelled", "cancelled"));
+            }
+        };
+        match status.code() {
+            Some(0) => Ok(()),
+            code => Err(RcloneError::new(
+                errors
+                    .last()
+                    .cloned()
+                    .unwrap_or_else(|| format!("rclone exited with code {}", code.unwrap_or(-1))),
+                "download_failed",
+            )),
+        }
+    }
+
     /// Sign in to Jottacloud with a personal login token: the options of the remote (TOKEN,
     /// tokenURL, client_id). The token goes to rclone on stdin; the setup's file is removed.
     pub async fn jottacloud_login(&self, login_token: &str) -> Result<BTreeMap<String, String>, RcloneError> {
@@ -387,6 +506,15 @@ pub mod tests {
         Rclone::new(&binary.to_string_lossy(), env, conf, folder.join("known_hosts"))
     }
 
+    /// The fake rclone of fake_rclone, its remotes reading their folders inside root.
+    pub fn fake_rclone_reading(folder: &std::path::Path, root: &std::path::Path) -> Rclone {
+        let mut rclone = fake_rclone(folder);
+        rclone
+            .env
+            .insert("FAKE_RCLONE_ROOT".into(), root.to_string_lossy().into_owned());
+        rclone
+    }
+
     /// A remote of a type.
     fn remote(id: &str, name: &str, kind: &str) -> Remote {
         Remote {
@@ -460,6 +588,67 @@ pub mod tests {
         );
         assert_eq!(absent.version().await.unwrap_err().code, "rclone_missing");
         assert_eq!(absent.obscure("x").await.unwrap_err().code, "rclone_missing");
+    }
+
+    /// A download mirrors the remote folder into the local copy, one way, with statistics.
+    #[tokio::test]
+    async fn downloads_a_folder_into_a_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut rclone = fake_rclone(dir.path());
+        let cloud = remote("cccc0000", "cccc0000", "b2");
+        rclone
+            .write(std::slice::from_ref(&cloud), &BTreeMap::new(), &BTreeSet::new())
+            .await
+            .unwrap();
+        let root = dir.path().join("remote");
+        std::fs::create_dir_all(root.join("Photos/2024")).unwrap();
+        std::fs::write(root.join("Photos/a.jpg"), "a").unwrap();
+        std::fs::write(root.join("Photos/2024/b.jpg"), "b").unwrap();
+        rclone
+            .env
+            .insert("FAKE_RCLONE_ROOT".into(), root.to_string_lossy().into_owned());
+        let copy = dir.path().join("copy");
+        std::fs::create_dir_all(&copy).unwrap();
+        std::fs::write(copy.join("stale.txt"), "old").unwrap();
+        let (mut stats, mut messages) = (Vec::new(), Vec::new());
+        let redact = Redactor::new(["secret-token"]);
+        let cancel = CancellationToken::new();
+        rclone
+            .sync_into(
+                &cloud,
+                "Photos",
+                &copy,
+                512,
+                &redact,
+                &mut |s| stats.push(s.clone()),
+                &mut |m| messages.push(m.to_string()),
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(copy.join("2024/b.jpg")).unwrap(), "b");
+        assert!(!copy.join("stale.txt").exists());
+        assert_eq!(stats.last().unwrap()["transfers"], 2);
+        assert!(messages.iter().any(|m| m == "a.jpg: Copied (new)"), "{messages:?}");
+        // The remote is only read: nothing is written there.
+        assert!(!root.join("Photos/stale.txt").exists());
+        let err = rclone
+            .sync_into(&cloud, "Missing", &copy, 0, &redact, &mut |_| {}, &mut |_| {}, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "download_failed");
+        assert!(err.text.contains("directory not found"), "{}", err.text);
+        let absent = Rclone::new(
+            "/nonexistent/rclone",
+            BTreeMap::new(),
+            dir.path().join("x"),
+            dir.path().join("k"),
+        );
+        let err = absent
+            .sync_into(&cloud, "", &copy, 0, &redact, &mut |_| {}, &mut |_| {}, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "rclone_missing");
     }
 
     #[tokio::test]

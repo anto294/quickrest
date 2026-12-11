@@ -18,7 +18,7 @@ use crate::api::{self, Parts};
 use crate::config::Roots;
 use crate::consts::{
     CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_CONFIG,
-    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, TMP_DIR, VERSION, env_flag, env_text,
+    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag, env_text,
 };
 use crate::engine::Engine;
 use crate::history::History;
@@ -29,6 +29,7 @@ use crate::rclone::Rclone;
 use crate::restic::Restic;
 use crate::scheduler::Scheduler;
 use crate::store::Store;
+use crate::updates::Updates;
 use crate::vault::Vault;
 
 /// The oldest restic quickrest works with.
@@ -121,6 +122,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         folder(parent.to_path_buf(), logs);
     }
     let tmp = folder(config_dir.join(TMP_DIR), logs);
+    let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs);
     let host = match env_text(env, "BACKUP_HOST") {
         "" => nix::unistd::gethostname()
             .ok()
@@ -166,9 +168,11 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     ));
     let notifier = Notifier::start(Arc::clone(&store), Arc::clone(logs));
     let engine = Engine::new(Arc::clone(&store), Arc::clone(&restic), Arc::clone(logs), &host, tmp, protect);
+    engine.set_sources(Arc::clone(&rclone), staging);
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
+    let updates = Updates::new(env, Arc::clone(&history), program, &config_dir);
     let parts = Arc::new(Parts {
         store,
         engine,
@@ -180,6 +184,9 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         host,
         protect,
         checks: Vec::new(),
+        updates,
+        config_dir: config_dir.clone(),
+        started: crate::history::now(),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -248,8 +255,9 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     if let Some(text) = parts.store.broken() {
         found.push(json!({"code": "config_broken", "params": {"text": text}}));
     }
-    if !parts.store.load_problems.is_empty() {
-        found.push(json!({"code": "config_problems", "params": {"count": parts.store.load_problems.len()}}));
+    let problems = parts.store.load_problems();
+    if !problems.is_empty() {
+        found.push(json!({"code": "config_problems", "params": {"count": problems.len()}}));
     }
     if parts.protect {
         found.push(json!({"code": "snapshots_protected", "params": {}}));
@@ -296,6 +304,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         parts.engine.resume().await;
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
+    let releases = tokio::spawn(Arc::clone(&parts.updates).run(Arc::clone(&parts.logs), stop.clone()));
     let mut server = None;
     if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
         let listener = UnixListener::bind(socket).map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?;
@@ -309,6 +318,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         gateway.stop().await;
     }
     let _ = scheduled.await;
+    let _ = releases.await;
     parts.engine.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {

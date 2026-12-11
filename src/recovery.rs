@@ -42,12 +42,34 @@ pub const BUNDLE_VERSION: u64 = 1;
 pub const BUNDLE_FILE: &str = "quickrest-config.json";
 /// What a sealed bundle is.
 pub const SEALED_FORMAT: &str = "quickrest-config-sealed";
-/// scrypt's cost (log2 of N) for the key of a sealed bundle; r 8, p 1 (32 MiB).
+/// scrypt's cost (log2 of N) for the key of a sealed document; r 8, p 1 (32 MiB).
 const SEAL_LOG_N: u8 = 15;
-/// The bytes of a sealed bundle's salt.
+/// The bytes of a sealed document's salt.
 const SALT_LEN: usize = 16;
-/// The additional data bound to every sealed bundle.
-const SEAL_AAD: &[u8] = b"quickrest-config-sealed/1";
+
+// ---------------------------
+//   Seal
+// ---------------------------
+/// A kind of sealed document: its format outside, the data bound to it, the format inside.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Seal {
+    /// The format of the sealed document.
+    pub format: &'static str,
+    /// The additional data bound to it: a document of one kind never opens as another.
+    pub aad: &'static [u8],
+    /// The format of the document inside.
+    pub inner: &'static str,
+    /// The version of both.
+    pub version: u64,
+}
+
+/// The configuration bundle saved in the repositories, sealed with the global key.
+pub const CONFIG_SEAL: Seal = Seal {
+    format: SEALED_FORMAT,
+    aad: b"quickrest-config-sealed/1",
+    inner: BUNDLE_FORMAT,
+    version: BUNDLE_VERSION,
+};
 
 // ---------------------------
 //   SealError
@@ -144,11 +166,11 @@ pub fn bundle(config: &Config, vault: &Vault, host: &str) -> Value {
 // ---------------------------
 //   seal_key
 // ---------------------------
-/// The AES-256 key of a sealed bundle: scrypt of the global key with salt. Blocking (~100 ms).
-fn seal_key(global_key: &str, salt: &[u8], log_n: u8) -> Result<LessSafeKey, SealError> {
+/// The AES-256 key of a sealed document: scrypt of the secret with salt. Blocking (~100 ms).
+fn seal_key(secret: &str, salt: &[u8], log_n: u8) -> Result<LessSafeKey, SealError> {
     let params = scrypt::Params::new(log_n, 8, 1).map_err(|_| SealError::Format)?;
     let mut key = [0u8; 32];
-    scrypt::scrypt(global_key.as_bytes(), salt, &params, &mut key).map_err(|_| SealError::Format)?;
+    scrypt::scrypt(secret.as_bytes(), salt, &params, &mut key).map_err(|_| SealError::Format)?;
     let unbound = UnboundKey::new(&AES_256_GCM, &key).map_err(|_| SealError::Format)?;
     Ok(LessSafeKey::new(unbound))
 }
@@ -158,19 +180,27 @@ fn seal_key(global_key: &str, salt: &[u8], log_n: u8) -> Result<LessSafeKey, Sea
 // ---------------------------
 /// A bundle sealed with the global key: a new salt and nonce each time. Blocking.
 pub fn seal(bundle: &Value, global_key: &str) -> Value {
+    seal_as(&CONFIG_SEAL, bundle, global_key)
+}
+
+// ---------------------------
+//   seal_as
+// ---------------------------
+/// A document sealed as kind with secret: a new salt and nonce each time. Blocking.
+pub fn seal_as(kind: &Seal, document: &Value, secret: &str) -> Value {
     let salt = random::bytes(SALT_LEN);
     let nonce_bytes = random::bytes(NONCE_LEN);
-    let mut data = bundle.to_string().into_bytes();
-    let sealed = seal_key(global_key, &salt, SEAL_LOG_N).and_then(|key| {
+    let mut data = document.to_string().into_bytes();
+    let sealed = seal_key(secret, &salt, SEAL_LOG_N).and_then(|key| {
         let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).map_err(|_| SealError::Format)?;
-        key.seal_in_place_append_tag(nonce, Aad::from(SEAL_AAD), &mut data)
+        key.seal_in_place_append_tag(nonce, Aad::from(kind.aad), &mut data)
             .map_err(|_| SealError::Format)
     });
     // The parameters are fixed and valid: sealing cannot fail.
     assert!(sealed.is_ok(), "sealing with fixed parameters");
     json!({
-        "format": SEALED_FORMAT,
-        "version": BUNDLE_VERSION,
+        "format": kind.format,
+        "version": kind.version,
         "kdf": {"name": "scrypt", "log_n": SEAL_LOG_N, "r": 8, "p": 1, "salt": hex::encode(&salt)},
         "nonce": hex::encode(&nonce_bytes),
         "data": STANDARD.encode(&data),
@@ -182,12 +212,20 @@ pub fn seal(bundle: &Value, global_key: &str) -> Value {
 // ---------------------------
 /// The bundle inside a sealed one (the bytes of its file), opened with the global key. Blocking.
 pub fn unseal(raw: &[u8], global_key: &str) -> Result<Value, SealError> {
+    unseal_as(&CONFIG_SEAL, raw, global_key)
+}
+
+// ---------------------------
+//   unseal_as
+// ---------------------------
+/// The document inside a sealed one of kind (the bytes of its file), opened with secret. Blocking.
+pub fn unseal_as(kind: &Seal, raw: &[u8], secret: &str) -> Result<Value, SealError> {
     /// A text field, else Format.
     fn text(field: &Value) -> Result<&str, SealError> {
         field.as_str().ok_or(SealError::Format)
     }
     let sealed: Value = serde_json::from_slice(raw).map_err(|_| SealError::Format)?;
-    if sealed["format"] != SEALED_FORMAT || sealed["version"] != BUNDLE_VERSION || sealed["kdf"]["name"] != "scrypt" {
+    if sealed["format"] != kind.format || sealed["version"] != kind.version || sealed["kdf"]["name"] != "scrypt" {
         return Err(SealError::Format);
     }
     let log_n = sealed["kdf"]["log_n"]
@@ -198,16 +236,16 @@ pub fn unseal(raw: &[u8], global_key: &str) -> Result<Value, SealError> {
     let salt = hex::decode(text(&sealed["kdf"]["salt"])?).map_err(|_| SealError::Format)?;
     let nonce_bytes = hex::decode(text(&sealed["nonce"])?).map_err(|_| SealError::Format)?;
     let mut data = STANDARD.decode(text(&sealed["data"])?).map_err(|_| SealError::Format)?;
-    let key = seal_key(global_key, &salt, log_n)?;
+    let key = seal_key(secret, &salt, log_n)?;
     let nonce = Nonce::try_assume_unique_for_key(&nonce_bytes).map_err(|_| SealError::Format)?;
     let plain = key
-        .open_in_place(nonce, Aad::from(SEAL_AAD), &mut data)
+        .open_in_place(nonce, Aad::from(kind.aad), &mut data)
         .map_err(|_| SealError::WrongKey)?;
-    let bundle: Value = serde_json::from_slice(plain).map_err(|_| SealError::Format)?;
-    if bundle["format"] != BUNDLE_FORMAT || bundle["version"] != BUNDLE_VERSION {
+    let document: Value = serde_json::from_slice(plain).map_err(|_| SealError::Format)?;
+    if document["format"] != kind.inner || document["version"] != kind.version {
         return Err(SealError::Format);
     }
-    Ok(bundle)
+    Ok(document)
 }
 
 // ---------------------------

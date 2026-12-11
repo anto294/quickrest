@@ -17,6 +17,7 @@
 //! lock could not be taken, 12 wrong password, 130 interrupted.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -181,6 +182,8 @@ pub struct Target {
     pub limit_upload: i64,
     /// KiB/s, 0 for none.
     pub limit_download: i64,
+    /// The pack size in MiB, 0 for restic's own.
+    pub pack_size: i64,
 }
 
 // ---------------------------
@@ -308,21 +311,25 @@ impl Restic {
         if target.limit_download > 0 {
             args.push(format!("--limit-download={}", target.limit_download));
         }
+        if target.pack_size > 0 {
+            args.push(format!("--pack-size={}", target.pack_size));
+        }
         args
     }
 
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
-        self.spawn_with(target, args, source, false)
+        self.spawn_with(target, args, source, false, Path::new("/"))
     }
 
-    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null).
+    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in folder dir.
     fn spawn_with(
         &self,
         target: &Target,
         args: &[String],
         source: Option<&Target>,
         input: bool,
+        dir: &Path,
     ) -> std::io::Result<(Running, Redactor)> {
         let mut secrets = target.secrets();
         if let Some(source) = source {
@@ -339,7 +346,7 @@ impl Restic {
             .envs(self.environment(target, source))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .current_dir("/");
+            .current_dir(dir);
         new_session(&mut command);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -410,7 +417,7 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut running, redact) = self
-            .spawn_with(target, args, None, true)
+            .spawn_with(target, args, None, true, Path::new("/"))
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         let mut stdin = running.child().stdin.take().expect("piped");
         // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
@@ -442,6 +449,23 @@ impl Restic {
             .spawn(target, args, source)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         self.run_spawned(running, redact, on_json, on_text, keep_stdout, cancel).await
+    }
+
+    /// Run restic in folder dir, like run (stdout not kept, no source): a backup of "." there
+    /// keeps what is inside dir at the top of the snapshot.
+    pub async fn run_in(
+        &self,
+        dir: &Path,
+        target: &Target,
+        args: &[String],
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (running, redact) = self
+            .spawn_with(target, args, None, false, dir)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        self.run_spawned(running, redact, on_json, on_text, false, cancel).await
     }
 
     /// Follow a restic started by spawn to its end: see run.
@@ -695,19 +719,21 @@ pub mod tests {
         to.options = vec!["sftp.args=-oBatchMode=yes".into()];
         to.limit_upload = 10;
         to.limit_download = 20;
+        to.pack_size = 64;
         assert_eq!(
             restic.global_args(&to, None),
             vec![
                 "--retry-lock=5m",
                 "--option=sftp.args=-oBatchMode=yes",
                 "--limit-upload=10",
-                "--limit-download=20"
+                "--limit-download=20",
+                "--pack-size=64"
             ]
         );
         // Through the engine, rclone repositories run its own rclone, never one on PATH.
         let engine = Restic::new("/opt/quickrest-engine", BTreeMap::new(), Arc::new(|_: &str| {})).engine();
         let cloud = target("rclone:box:repo");
-        assert_eq!(engine.global_args(&to, None).len(), 4);
+        assert_eq!(engine.global_args(&to, None).len(), 5);
         assert!(
             engine
                 .global_args(&to, Some(&cloud))
@@ -749,6 +775,21 @@ pub mod tests {
             .await
             .unwrap();
         assert_eq!(init.exit_code, EXIT_OK);
+        // No shell between QuickRest and restic: what a shell would run is only words.
+        let touched = dir.path().join("touched");
+        let file = touched.to_string_lossy().into_owned();
+        let words: Vec<String> = vec![
+            "snapshots".into(),
+            format!("x; touch {file}"),
+            "&&".into(),
+            "touch".into(),
+            file.clone(),
+            format!("$(touch {file})"),
+            format!("`touch {file}`"),
+            format!("| touch {file}"),
+        ];
+        restic.run(&repo, &words, None, None, None, false, &never).await.unwrap();
+        assert!(!touched.exists(), "a word ran as a command");
         let config = restic.json(&repo, &["cat", "config"], &never).await.unwrap();
         assert!(config.get("id").is_some());
         let source = dir.path().join("src");

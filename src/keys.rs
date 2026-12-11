@@ -76,6 +76,7 @@ async fn rotate(engine: &Arc<Engine>, repo_id: &str, new: &str) -> (bool, String
         }
         Err(SubmitError::Duplicate(_)) => (false, "busy".to_string()),
         Err(SubmitError::ShuttingDown) => (false, "shutting_down".to_string()),
+        Err(SubmitError::Held) => (false, "state_changing".to_string()),
         Err(SubmitError::Storage(_)) => (false, "internal_error".to_string()),
     }
 }

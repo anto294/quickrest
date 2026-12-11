@@ -3,6 +3,13 @@
 //! config.rs checks paths as written. Here, right before restic or a hook runs, the real path
 //! counts (links followed): a link placed inside a root must not lead a backup to /etc or a
 //! restore over /root. All blocking: call them with `spawn_blocking`.
+//!
+//! The local copies of the plans that back up a storage live in STAGING_DIR, one folder per
+//! plan named by its ID, root's, mode 0700. rclone deletes inside a copy what the remote no
+//! longer has, so a copy is only ever a real folder of its own: never a link, never a path
+//! the page chose. STAGING_DIR gets a marker file (STAGING_MARK) when quickrest first uses it,
+//! empty: a STAGING_DIR set by mistake to a folder holding other things (/srv, /home) is
+//! refused, and nothing in it is ever removed.
 
 use std::fs::{self, DirBuilder};
 use std::io;
@@ -18,6 +25,8 @@ use crate::text;
 const RESTORE_FOLDER_MAX: usize = 64;
 /// The folders a page may list in the path picker, at most.
 const BROWSE_LIMIT: usize = 2000;
+/// The file that marks STAGING_DIR as quickrest's.
+const STAGING_MARK: &str = ".quickrest-staging";
 
 // ---------------------------
 //   PathError
@@ -52,6 +61,89 @@ impl std::fmt::Display for PathError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}: {}", self.code, self.path)
     }
+}
+
+// ---------------------------
+//   staging_copy
+// ---------------------------
+/// The local copy of plan_id in staging (made, mode 0700): a real folder, never a link.
+pub fn staging_copy(staging: &Path, plan_id: &str) -> Result<PathBuf, PathError> {
+    let shown = staging.to_string_lossy();
+    if plan_id.is_empty() || !plan_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(PathError::new("staging_invalid", plan_id));
+    }
+    let real_folder = |path: &Path| fs::symlink_metadata(path).is_ok_and(|m| m.is_dir());
+    if !real_folder(staging) {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(staging)
+            .map_err(|_| PathError::new("staging_invalid", &shown))?;
+        if !real_folder(staging) {
+            return Err(PathError::new("staging_invalid", &shown));
+        }
+    }
+    let mark = staging.join(STAGING_MARK);
+    if fs::symlink_metadata(&mark).is_err() {
+        if !folder_is_empty(staging) {
+            return Err(PathError::new("staging_not_empty", &shown));
+        }
+        fs::write(&mark, "The local copies of quickrest: do not put anything else here.\n")
+            .map_err(|_| PathError::new("staging_invalid", &shown))?;
+    }
+    let copy = staging.join(plan_id);
+    match fs::symlink_metadata(&copy) {
+        Ok(meta) if meta.is_dir() => {}
+        Ok(_) => return Err(PathError::new("staging_invalid", &copy.to_string_lossy())),
+        Err(_) => DirBuilder::new()
+            .mode(0o700)
+            .create(&copy)
+            .map_err(|_| PathError::new("staging_invalid", &copy.to_string_lossy()))?,
+    }
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o700))
+        .map_err(|_| PathError::new("staging_invalid", &copy.to_string_lossy()))?;
+    Ok(copy)
+}
+
+// ---------------------------
+//   folder_is_empty
+// ---------------------------
+/// Whether a folder holds nothing (or cannot be read).
+pub fn folder_is_empty(path: &Path) -> bool {
+    fs::read_dir(path).map_or(true, |mut entries| entries.next().is_none())
+}
+
+// ---------------------------
+//   tidy_staging
+// ---------------------------
+/// Remove from staging the copy of each plan not in keep (gone, or back to folders of this
+/// machine), and the copy of drop; only folders named like a plan ID are touched. The names removed.
+pub fn tidy_staging(staging: &Path, keep: &[String], drop: Option<&str>) -> Vec<String> {
+    if fs::symlink_metadata(staging.join(STAGING_MARK)).is_err() {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(staging) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let plan_like = name.len() == 8 && name.chars().all(|c| c.is_ascii_alphanumeric());
+        if !plan_like || (keep.contains(&name) && drop != Some(name.as_str())) {
+            continue;
+        }
+        // remove_dir_all never follows a link inside the folder; a link in place of it is only unlinked.
+        let gone = match entry.file_type() {
+            Ok(kind) if kind.is_dir() => fs::remove_dir_all(entry.path()).is_ok(),
+            Ok(_) => fs::remove_file(entry.path()).is_ok(),
+            Err(_) => false,
+        };
+        if gone {
+            removed.push(name);
+        }
+    }
+    removed.sort();
+    removed
 }
 
 // ---------------------------
@@ -441,6 +533,46 @@ mod tests {
         assert_eq!(restore_target(&root, "x", &[]).unwrap_err().code, "restore_roots_unset");
         symlink("/", dir.path().join("link")).unwrap();
         assert_eq!(restore_target(&root, "link", &roots).unwrap_err().code, "restore_exists");
+    }
+
+    #[test]
+    fn staging_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let staging = dir.path().join("staging");
+        let copy = staging_copy(&staging, "pppp0000").unwrap();
+        assert_eq!(copy, staging.join("pppp0000"));
+        assert_eq!(fs::metadata(&copy).unwrap().permissions().mode() & 0o777, 0o700);
+        assert!(folder_is_empty(&copy));
+        fs::write(copy.join("a"), "x").unwrap();
+        assert_eq!(staging_copy(&staging, "pppp0000").unwrap(), copy);
+        assert!(!folder_is_empty(&copy));
+        for bad in ["", "../x", "a/b"] {
+            assert_eq!(staging_copy(&staging, bad).unwrap_err().code, "staging_invalid");
+        }
+        // A link in place of a copy is never followed: rclone would delete where it leads.
+        let elsewhere = dir.path().join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("keep"), "x").unwrap();
+        symlink(&elsewhere, staging.join("llll0000")).unwrap();
+        assert_eq!(staging_copy(&staging, "llll0000").unwrap_err().code, "staging_invalid");
+        symlink(&elsewhere, dir.path().join("linked")).unwrap();
+        assert_eq!(
+            staging_copy(&dir.path().join("linked"), "pppp0000").unwrap_err().code,
+            "staging_invalid"
+        );
+        staging_copy(&staging, "qqqq0000").unwrap();
+        fs::create_dir(staging.join("other")).unwrap();
+        let removed = tidy_staging(&staging, &["pppp0000".into(), "qqqq0000".into()], Some("qqqq0000"));
+        assert_eq!(removed, vec!["llll0000", "qqqq0000"]);
+        assert!(copy.join("a").exists() && staging.join("other").exists());
+        assert!(elsewhere.join("keep").exists());
+        assert!(tidy_staging(&dir.path().join("missing"), &[], None).is_empty());
+        // A folder of other things is never taken as STAGING_DIR, nor tidied.
+        let other = dir.path().join("srv");
+        fs::create_dir_all(other.join("abcd1234")).unwrap();
+        assert_eq!(staging_copy(&other, "pppp0000").unwrap_err().code, "staging_not_empty");
+        assert!(tidy_staging(&other, &[], None).is_empty());
+        assert!(other.join("abcd1234").exists());
     }
 
     #[test]

@@ -50,11 +50,12 @@ async fn main() -> ExitCode {
             let log: gateway::Log = Arc::new(|text: &str| println!("{text}"));
             gateway::run(&env, &log, stop).await
         }
+        ["update"] => quickrest::updates::run_update(&env, "apt-get").await,
         ["--version"] => {
             println!("quickrest {}", *VERSION);
             Ok(())
         }
-        _ => Err("usage: quickrest [gateway | --version]".to_string()),
+        _ => Err("usage: quickrest [gateway | update | --version]".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,

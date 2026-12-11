@@ -44,6 +44,12 @@ contents:
   - src: packaging/quickrest.service
     dst: /usr/lib/systemd/system/quickrest.service
     file_info: {mode: 0644}
+  - src: packaging/quickrest-update.path
+    dst: /usr/lib/systemd/system/quickrest-update.path
+    file_info: {mode: 0644}
+  - src: packaging/quickrest-update.service
+    dst: /usr/lib/systemd/system/quickrest-update.service
+    file_info: {mode: 0644}
   - src: packaging/logrotate
     dst: /etc/logrotate.d/quickrest
     type: config|noreplace

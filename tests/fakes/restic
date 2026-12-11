@@ -195,6 +195,66 @@ def main():
                 inner = "/" + str(entry.relative_to(folder / "data" / snap["id"]))
                 kind = "dir" if entry.is_dir() else "file"
                 out({"name": entry.name, "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
+    elif command == "diff":
+        # The changes from the first snapshot to the second, then the statistics.
+        first, second = find(data, pos[0]), find(data, pos[1])
+        if first is None or second is None:
+            print("Fatal: no matching ID found", file=sys.stderr)
+            sys.exit(1)
+
+        def files(snap):
+            root = folder / "data" / snap["id"]
+            return {"/" + str(e.relative_to(root)): e.read_bytes() for e in root.rglob("*") if e.is_file()}
+
+        old_files, new_files = files(first), files(second)
+        added = removed = 0
+        for path in sorted(set(old_files) | set(new_files)):
+            if path not in old_files:
+                modifier = "+"
+                added += len(new_files[path])
+            elif path not in new_files:
+                modifier = "-"
+                removed += len(old_files[path])
+            elif old_files[path] != new_files[path]:
+                modifier = "M"
+                added += len(new_files[path])
+            else:
+                continue
+            out({"message_type": "change", "path": path, "modifier": modifier})
+        out(
+            {
+                "message_type": "statistics",
+                "source_snapshot": first["id"],
+                "target_snapshot": second["id"],
+                "changed_files": sum(1 for p in old_files if p in new_files and old_files[p] != new_files[p]),
+                "added": {"files": len(set(new_files) - set(old_files)), "dirs": 0, "bytes": added},
+                "removed": {"files": len(set(old_files) - set(new_files)), "dirs": 0, "bytes": removed},
+            }
+        )
+    elif command == "find":
+        # Every file and folder that matches, per snapshot (those of --snapshot, or all): one
+        # JSON array. As restic: a pattern with a / matches the path, one without matches
+        # any folder of it, so every entry inside a matching folder is listed too.
+        import fnmatch
+        pattern = pos[0]
+        fold = "ignore-case" in opts
+        wanted = opts.get("snapshot", [])
+        answer = []
+        for snap in data["snapshots"]:
+            if wanted and not any(snap["id"].startswith(w) for w in wanted):
+                continue
+            root = folder / "data" / snap["id"]
+            matches = []
+            for entry in sorted(root.rglob("*")) if root.is_dir() else []:
+                inner = "/" + str(entry.relative_to(root))
+                names = [inner] if "/" in pattern else inner.strip("/").split("/")
+                fit = lambda name: fnmatch.fnmatchcase(name.lower() if fold else name, pattern.lower() if fold else pattern)
+                if any(fit(name) for name in names):
+                    kind = "dir" if entry.is_dir() else "file"
+                    matches.append({"path": inner, "type": kind, "size": entry.stat().st_size if kind == "file" else 0, "mtime": "2026-01-01T00:00:00Z"})
+            if matches:
+                answer.append({"matches": matches, "hits": len(matches), "snapshot": snap["id"]})
+        out(answer)
     elif command == "dump":
         snap = find(data, pos[0], opts.get("tag", []))
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")

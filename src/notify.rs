@@ -400,12 +400,8 @@ where
         path.push('?');
         path.push_str(query);
     }
-    let host = match url.port() {
-        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
-        None => url.host_str().unwrap_or_default().to_string(),
-    };
     let mut request = Request::post(path)
-        .header(HOST, host)
+        .header(HOST, host_header(url))
         .header(CONTENT_TYPE, content_type)
         .header("User-Agent", TITLE);
     for (name, value) in headers {
@@ -433,6 +429,97 @@ where
         return Err(NotifyError::failed(format!("HTTP {}", status.as_u16())));
     }
     Ok(())
+}
+
+// ---------------------------
+//   get_json
+// ---------------------------
+/// GET the JSON document at url (https, or http for a test), at most limit bytes, within NOTIFY_TIMEOUT.
+///
+/// For a fixed address of the program's own (a release's page): no address is refused,
+/// redirects are not followed, and an answer of 300 or more is a failure.
+pub async fn get_json(url: &str, limit: usize) -> Result<Value, NotifyError> {
+    let parsed = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
+    let where_ = where_of(&parsed);
+    match tokio::time::timeout(NOTIFY_TIMEOUT, fetch(&parsed, limit)).await {
+        Ok(Ok(value)) => Ok(value),
+        Ok(Err(err)) => Err(NotifyError {
+            text: format!("{where_}: {}", err.text),
+            code: err.code,
+        }),
+        Err(_) => Err(NotifyError::failed(format!(
+            "{where_}: no answer in {} s",
+            NOTIFY_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+// ---------------------------
+//   fetch
+// ---------------------------
+/// Connect to the URL's host, over TLS for https, send the GET and read the JSON answer.
+async fn fetch(url: &Url, limit: usize) -> Result<Value, NotifyError> {
+    let https = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return Err(NotifyError::failed("not an http or https address")),
+    };
+    let port = url.port_or_known_default().unwrap_or(if https { 443 } else { 80 });
+    let host = url.host_str().ok_or_else(|| NotifyError::failed("no host"))?.to_string();
+    let (stream, server_name) = connect(&host, port, |_| false).await?;
+    if https {
+        get_over(tls_over(stream, server_name).await?, url, limit).await
+    } else {
+        get_over(stream, url, limit).await
+    }
+}
+
+// ---------------------------
+//   get_over
+// ---------------------------
+/// Send the GET over a connection made and read its answer: JSON of at most limit bytes.
+async fn get_over<S>(stream: S, url: &Url, limit: usize) -> Result<Value, NotifyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
+    let driver = tokio::spawn(connection);
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let request = Request::get(path)
+        .header(HOST, host_header(url))
+        .header("User-Agent", TITLE)
+        .header("Accept", "application/json")
+        .body(Full::new(Bytes::new()))
+        .map_err(|_| NotifyError::failed("bad request"))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
+    let status = response.status();
+    let body = http_body_util::Limited::new(response.into_body(), limit).collect().await;
+    driver.abort();
+    if status.as_u16() >= 300 {
+        return Err(NotifyError::failed(format!("HTTP {}", status.as_u16())));
+    }
+    let body = body.map_err(|_| NotifyError::failed("the answer is too long"))?.to_bytes();
+    serde_json::from_slice(&body).map_err(|_| NotifyError::failed("the answer is not JSON"))
+}
+
+// ---------------------------
+//   host_header
+// ---------------------------
+/// The Host header of an address: its host, and its port when one is written.
+fn host_header(url: &Url) -> String {
+    match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_string(),
+    }
 }
 
 // ---------------------------
