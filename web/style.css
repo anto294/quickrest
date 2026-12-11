@@ -3375,6 +3375,25 @@ dialog.dialog::backdrop {
   padding: 0.9rem 1rem;
 }
 
+.source-how {
+  padding: 0.75rem 0.9rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+}
+
+.source-steps {
+  margin: 0.4rem 0 0.5rem;
+  padding-inline-start: 1.3rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.source-steps code {
+  overflow-wrap: anywhere;
+}
+
 .template-head {
   display: inline-flex;
   align-items: center;

@@ -486,6 +486,16 @@ async fn get_config(State(app): State<App>) -> Response {
     let parts = &app.parts;
     let roots = &parts.store.roots;
     data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
+    // Where the local copies of storage folders go, and the room there, for the plan editor.
+    data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
+        Some(path) => {
+            let folders = [("staging", path.clone())];
+            let disk = blocking(move || disk_space(&folders)).await.unwrap_or_default();
+            let room = disk.first();
+            json!({"path": path, "free": room.map(|d| d["free"].clone()), "total": room.map(|d| d["total"].clone())})
+        }
+        None => Value::Null,
+    };
     data["host"] = json!(parts.host);
     data["protect"] = json!(parts.protect);
     data["load_problems"] = serde_json::to_value(parts.store.load_problems()).unwrap_or_default();
@@ -1354,6 +1364,8 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(plan) => plan,
         Err(err) => return store_error(parts, err),
     };
+    // A plan back to folders of this machine needs its local copy no more.
+    parts.engine.tidy_copies(None).await;
     let repos: Vec<(String, String)> = parts
         .store
         .config()
@@ -1377,7 +1389,10 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
 /// Remove a plan; its snapshots stay.
 async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response {
     match app.parts.store.delete_plan(&id).await {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Ok(()) => {
+            app.parts.engine.tidy_copies(Some(&id)).await;
+            Json(json!({"ok": true})).into_response()
+        }
         Err(err) => store_error(&app.parts, err),
     }
 }
@@ -1754,6 +1769,9 @@ async fn get_system(State(app): State<App>) -> Response {
     let roots = &parts.store.roots;
     // Each folder once, under its first use: QuickRest's data, local repositories, restores.
     let mut folders = vec![("config", config_dir.clone())];
+    if let Some(staging) = parts.engine.staging() {
+        folders.push(("staging", staging.to_string_lossy().into_owned()));
+    }
     let uses = roots
         .repo
         .iter()
@@ -2669,6 +2687,8 @@ pub mod tests {
             dir.join("tmp"),
             protect,
         );
+        std::fs::create_dir_all(dir.join("staging")).unwrap();
+        engine.set_sources(Arc::clone(&store.rclone), dir.join("staging"));
         let notifier = Notifier::start(Arc::clone(&store), Arc::clone(&logs));
         let parts = Arc::new(Parts {
             rclone: Arc::clone(&store.rclone),
@@ -4058,6 +4078,8 @@ pub mod tests {
         assert_eq!(config["protect"], true);
         assert_eq!(config["host"], "testhost");
         assert!(config["roots"]["backup"].is_array());
+        assert!(config["staging"]["path"].as_str().unwrap().ends_with("/staging"));
+        assert!(config["staging"]["free"].as_u64().is_some());
         core.stop.cancel();
     }
 }

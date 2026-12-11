@@ -5,7 +5,7 @@
 // else is refused. restic reaches rclone backends by running this same binary as
 // "<engine> rclone serve restic --stdio" (its rclone.program option), so nothing is looked
 // up on PATH. Only the rclone commands quickrest uses are built in: no self-update, no
-// mount, no other server.
+// mount, no other server. sync brings a storage's folder into a plan's local copy.
 //
 // With QR_ARGS_STDIN=1 in its environment, "rclone" also takes arguments from stdin, each
 // ended by a NUL byte: a secret one never shows in the command line other users can read
@@ -30,6 +30,7 @@ import (
 	_ "github.com/rclone/rclone/cmd/serve"
 	_ "github.com/rclone/rclone/cmd/serve/restic"
 	_ "github.com/rclone/rclone/cmd/size"
+	_ "github.com/rclone/rclone/cmd/sync"
 	_ "github.com/rclone/rclone/cmd/version"
 )
 

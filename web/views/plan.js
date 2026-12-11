@@ -44,8 +44,12 @@ function planFacts(plan) {
   const whatNote = [
     excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
     plan.exclude_caches ? t("plan.caches_left_out") : null,
-    plan.one_file_system ? t("plan.one_file_system_short") : null,
+    plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
   ].filter(Boolean).join(" · ");
+  // A storage's folder is backed up through its local copy: the card says where that is.
+  const whatValue = plan.source
+    ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
+    : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
   const whereNote = plan.own_key ? t("plan.own_key") : t("plan.global_key_used");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
   const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
@@ -59,7 +63,7 @@ function planFacts(plan) {
   const sizeNote = [saved ? t("plan.size_saved_note", { saved, raw: bytes(board.uncompressed) }) : null, mode].filter(Boolean).join(" · ");
   const files = el("span");
   const grid = el("div", { class: "facts-grid" },
-    factCard(plan, "what", t("plan.what"), el("span", { class: "mono" }, plan.paths.join("\n") || "—"), [files, whatNote]),
+    factCard(plan, "what", t("plan.what"), whatValue, [files, whatNote]),
     factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),

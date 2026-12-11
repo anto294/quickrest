@@ -25,6 +25,13 @@
 //! Every path is checked again here, as real paths, before restic or a hook starts
 //! (paths.rs): the configuration may predate a change of the roots.
 //!
+//! A plan that backs up a folder of a storage first brings it into its local copy (phase
+//! "download": rclone sync, one way, rclone.rs), with a place of the source storage, then
+//! backs up that copy; a failed download is retried like a failed backup. A copy left empty
+//! fails the backup (source_empty): a wrong folder must not make empty snapshots that the
+//! retention would then keep in place of the good ones. With source_keep off the copy is
+//! removed after the backup, whatever its outcome.
+//!
 //! After the retention, the repository is measured (restic stats --mode raw-data, the index
 //! only): the size goes to the summary, and the page draws the use of each storage from it.
 //!
@@ -53,7 +60,7 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use nix::sys::signal::Signal;
@@ -64,13 +71,14 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePer
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, CONFIG_TAG, Plan, Repo};
-use crate::consts::{SOURCE_HOOK, SOURCE_RESTIC};
+use crate::consts::{SOURCE_HOOK, SOURCE_RCLONE, SOURCE_RESTIC};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
 use crate::paths;
 use crate::procs::{Line, LogBuffer, Running, lock, new_session, next_line, stop_child};
 use crate::random;
+use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
     EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
@@ -433,6 +441,8 @@ pub struct Engine {
     /// Taken by every submit until its operation is in `active`, and by hold to see none is
     /// on its way: a hold never misses an operation queued at the same moment.
     gate: RwLock<()>,
+    /// What brings a storage's folder into a plan's local copy: rclone, and STAGING_DIR.
+    sources: OnceLock<(Arc<Rclone>, PathBuf)>,
 }
 
 // ---------------------------
@@ -481,7 +491,40 @@ impl Engine {
             closing: AtomicBool::new(false),
             held: AtomicBool::new(false),
             gate: RwLock::new(()),
+            sources: OnceLock::new(),
         })
+    }
+
+    /// Let plans back up a folder of a storage: rclone downloads it into a copy in staging.
+    pub fn set_sources(&self, rclone: Arc<Rclone>, staging: PathBuf) {
+        let _ = self.sources.set((rclone, staging));
+    }
+
+    /// STAGING_DIR, where the local copies are; None when plans cannot back up a storage.
+    pub fn staging(&self) -> Option<&std::path::Path> {
+        self.sources.get().map(|(_, dir)| dir.as_path())
+    }
+
+    /// Remove the local copies no plan backs up into any more, and drop's (a plan deleted or changed).
+    pub async fn tidy_copies(&self, drop: Option<&str>) {
+        let Some(staging) = self.staging().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let keep: Vec<String> = self
+            .store
+            .config()
+            .plans
+            .iter()
+            .filter(|p| !p.source.is_empty())
+            .map(|p| p.id.clone())
+            .collect();
+        let drop = drop.map(str::to_string);
+        let removed = tokio::task::spawn_blocking(move || paths::tidy_staging(&staging, &keep, drop.as_deref()))
+            .await
+            .unwrap_or_default();
+        for name in removed {
+            self.logs.add(SOURCE_RCLONE, &format!("Removed the local copy of {name}"));
+        }
     }
 
     /// Call on_done with each operation that ended (the notifications).
@@ -921,11 +964,32 @@ impl Engine {
         on_json: Option<crate::restic::OnJson<'_>>,
         source: Option<&Target>,
     ) -> OpResult<i32> {
+        self.restic_in(op, None, target, args, on_json, source).await
+    }
+
+    /// restic, run in folder dir when given (a backup of a local copy, as ".").
+    async fn restic_in(
+        &self,
+        op: &Operation,
+        dir: Option<&std::path::Path>,
+        target: &Target,
+        args: &[String],
+        on_json: Option<crate::restic::OnJson<'_>>,
+        source: Option<&Target>,
+    ) -> OpResult<i32> {
         let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
-        let outcome = self
-            .restic
-            .run(target, args, on_json, Some(&mut on_text), source, false, &op.cancel)
-            .await?;
+        let outcome = match dir {
+            Some(dir) => {
+                self.restic
+                    .run_in(dir, target, args, on_json, Some(&mut on_text), &op.cancel)
+                    .await?
+            }
+            None => {
+                self.restic
+                    .run(target, args, on_json, Some(&mut on_text), source, false, &op.cancel)
+                    .await?
+            }
+        };
         if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
             return Err(OpError::Failed {
                 code: code_of(outcome.exit_code, "restic_failed"),
@@ -978,7 +1042,11 @@ impl Engine {
                 self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
             }
-            self.backup_with_retries(op, &plan, &repo, &target).await?;
+            let backed = self.backup_with_retries(op, &plan, &repo, &target).await;
+            if !plan.source.is_empty() && !plan.source_keep {
+                self.tidy_copies(Some(&plan.id)).await;
+            }
+            backed?;
             self.after_backup(op, &plan, &repo, &target).await
         }
         .await;
@@ -1063,11 +1131,16 @@ impl Engine {
     async fn backup_with_retries(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         loop {
             let attempt = async {
+                let copy = if plan.source.is_empty() {
+                    None
+                } else {
+                    Some(self.download(op, plan).await?)
+                };
                 let _slot = self.slot(BACKUP, &[&repo.storage], &op.cancel).await?;
                 let _shared = self.shared(&[&repo.id], &op.cancel).await?;
                 self.start(op);
                 op.phase("backup");
-                self.backup_once(op, plan, repo, target).await
+                self.backup_once(op, plan, repo, target, copy).await
             }
             .await;
             match attempt {
@@ -1110,12 +1183,118 @@ impl Engine {
         }
     }
 
-    /// One run of restic backup.
-    async fn backup_once(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
-        let (wanted, roots) = (plan.paths.clone(), self.store.roots.backup.clone());
-        let present = tokio::task::spawn_blocking(move || paths::check_sources(&wanted, &roots))
+    /// Bring the folder of the plan's source storage into its local copy: the folder restic backs up.
+    async fn download(&self, op: &Operation, plan: &Plan) -> OpResult<PathBuf> {
+        let (rclone, staging) = self
+            .sources
+            .get()
+            .cloned()
+            .ok_or_else(|| OpError::failed("staging_invalid", "no folder for local copies"))?;
+        let config = self.store.config();
+        let (Some(storage), Some(remote)) = (config.storage(&plan.source).cloned(), config.remote(&plan.source).cloned())
+        else {
+            return Err(OpError::failed("source_storage_invalid", &plan.source));
+        };
+        let id = plan.id.clone();
+        let copy = tokio::task::spawn_blocking(move || paths::staging_copy(&staging, &id))
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
+        let _slot = self.slot(BACKUP, &[&storage.id], &op.cancel).await?;
+        self.start(op);
+        op.phase("download");
+        self.log(
+            op,
+            &format!("Downloading {}:/{} into {}", storage.name, plan.source_path, copy.display()),
+            SOURCE_RCLONE,
+        );
+        let secrets: Vec<String> = self
+            .store
+            .vault()
+            .storage_secrets(&storage.id, &storage.secret_names)
+            .into_values()
+            .collect();
+        let redact = Redactor::new(secrets);
+        let mut last = Value::Null;
+        let mut on_stats = |stats: &Value| {
+            op.progress(download_progress(stats));
+            last = stats.clone();
+        };
+        let mut messages: u64 = 0;
+        let mut on_message = |text: &str| {
+            messages += 1;
+            if messages <= FILE_ERRORS_LOGGED {
+                self.log(op, text, SOURCE_RCLONE);
+            }
+        };
+        let outcome = rclone
+            .sync_into(
+                &remote,
+                &plan.source_path,
+                &copy,
+                storage.limit_download,
+                &redact,
+                &mut on_stats,
+                &mut on_message,
+                &op.cancel,
+            )
+            .await;
+        match outcome {
+            Ok(()) => {}
+            Err(err) if err.code == "cancelled" => return Err(OpError::Cancelled),
+            Err(err) => {
+                return Err(OpError::Failed {
+                    code: err.code.to_string(),
+                    text: err.text,
+                    retry: err.code != "rclone_missing",
+                });
+            }
+        }
+        let files = last.get("transfers").and_then(Value::as_u64).unwrap_or(0);
+        let size = last.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let deleted = last.get("deletes").and_then(Value::as_u64).unwrap_or(0);
+        op.summary(|s| {
+            s.insert("downloaded_files".into(), json!(files));
+            s.insert("downloaded_bytes".into(), json!(size));
+            s.insert("downloaded_deleted".into(), json!(deleted));
+        });
+        self.log(
+            op,
+            &format!("Downloaded {files} changed files ({size} bytes), {deleted} removed"),
+            SOURCE_RCLONE,
+        );
+        let checked = copy.clone();
+        if tokio::task::spawn_blocking(move || paths::folder_is_empty(&checked))
+            .await
+            .unwrap_or(true)
+        {
+            return Err(OpError::Failed {
+                code: "source_empty".into(),
+                text: format!("{}:/{} is empty", storage.name, plan.source_path),
+                retry: false,
+            });
+        }
+        Ok(copy)
+    }
+
+    /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage.
+    async fn backup_once(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        repo: &Repo,
+        target: &Target,
+        copy: Option<PathBuf>,
+    ) -> OpResult<()> {
+        // A local copy is backed up as "." from inside it: its content is at the top of the
+        // snapshot, as it is in the storage, whatever STAGING_DIR is.
+        let present = if copy.is_some() {
+            vec![".".to_string()]
+        } else {
+            let (wanted, roots) = (plan.paths.clone(), self.store.roots.backup.clone());
+            tokio::task::spawn_blocking(move || paths::check_sources(&wanted, &roots))
+                .await
+                .map_err(|err| OpError::failed("internal_error", &err.to_string()))??
+        };
         for missing in plan.paths.iter().filter(|p| !present.contains(p)) {
             self.log(op, &format!("Missing, left out: {missing}"), SOURCE_RESTIC);
         }
@@ -1157,8 +1336,10 @@ impl Engine {
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
-        let exit_code = self.restic(op, target, &args, Some(&mut on_json), None).await?;
-        let missing = plan.paths.len() - present.len();
+        let exit_code = self
+            .restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
+            .await?;
+        let missing = plan.paths.iter().filter(|p| !present.contains(p)).count();
         op.summary(|summary| {
             if file_errors > 0 {
                 summary.insert("file_errors".into(), json!(file_errors));
@@ -2018,6 +2199,33 @@ fn estimate(data: &Value, files: &str, bytes: &str) -> Option<Map<String, Value>
 }
 
 // ---------------------------
+//   download_progress
+// ---------------------------
+/// The progress of a download from rclone's statistics, in the fields of restic's.
+fn download_progress(stats: &Value) -> Map<String, Value> {
+    let number = |key: &str| stats.get(key).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
+    let mut progress = Map::new();
+    for (from, to) in [
+        ("transfers", "files_done"),
+        ("totalTransfers", "total_files"),
+        ("bytes", "bytes_done"),
+        ("totalBytes", "total_bytes"),
+        ("elapsedTime", "seconds_elapsed"),
+        ("eta", "seconds_remaining"),
+    ] {
+        if let Some(value) = number(from) {
+            progress.insert(to.into(), json!(value));
+        }
+    }
+    if let (Some(done), Some(total)) = (number("bytes"), number("totalBytes"))
+        && total > 0.0
+    {
+        progress.insert("percent_done".into(), json!((done / total).min(1.0)));
+    }
+    progress
+}
+
+// ---------------------------
 //   progress_of
 // ---------------------------
 /// The fields of a status line of restic the page shows.
@@ -2037,6 +2245,7 @@ fn progress_of(data: &Value) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rclone::tests::fake_rclone_reading;
     use crate::restic::tests::fake_restic;
     use crate::store::tests::{local_storage, plan_on, store_in};
     use std::os::unix::fs::PermissionsExt;
@@ -2129,6 +2338,115 @@ mod tests {
         let id = snapshots[0]["id"].as_str().unwrap().to_string();
         let chosen = run(&engine, FORGET, &repo, None, json!({"snapshots": [id]})).await;
         assert_eq!(chosen.row().summary.unwrap()["forgot"], 1);
+    }
+
+    /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
+    /// up; an empty copy fails; a copy not kept is removed after the backup.
+    #[tokio::test]
+    async fn backs_up_a_storage_folder_through_a_local_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let cloud = engine
+            .store
+            .save_storage(None, &json!({"name": "Cloud", "kind": "rclone", "rclone_type": "b2"}))
+            .await
+            .unwrap()
+            .id;
+        let remote = dir.path().join("remote");
+        std::fs::create_dir_all(remote.join("Photos/2024")).unwrap();
+        std::fs::create_dir_all(remote.join("Empty")).unwrap();
+        std::fs::write(remote.join("Photos/a.jpg"), "a").unwrap();
+        std::fs::write(remote.join("Photos/2024/b.jpg"), "bb").unwrap();
+        let staging = dir.path().join("staging");
+        // Without sources set, a plan of a storage cannot run.
+        let disk = local_storage(&engine.store, dir.path(), "disk2").await;
+        let plan = plan_on(
+            &engine.store,
+            dir.path(),
+            &disk,
+            "photos",
+            json!({"source": cloud, "source_path": "Photos", "retention": {"keep_last": 5}}),
+        )
+        .await;
+        assert!(plan.paths.is_empty());
+        let repo = engine.store.config().repo(&plan.id).unwrap().clone();
+        engine
+            .restic
+            .run(
+                &engine.store.target(&repo, None).unwrap(),
+                &["init".into()],
+                None,
+                None,
+                None,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("staging_invalid"));
+        engine.set_sources(Arc::new(fake_rclone_reading(dir.path(), &remote)), staging.clone());
+        assert_eq!(engine.staging(), Some(staging.as_path()));
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let summary = op.row().summary.unwrap();
+        assert_eq!(
+            (summary["downloaded_files"].clone(), summary["total_files_processed"].clone()),
+            (json!(2), json!(2))
+        );
+        let copy = staging.join(&plan.id);
+        assert_eq!(std::fs::read_to_string(copy.join("2024/b.jpg")).unwrap(), "bb");
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Downloading Cloud:/Photos into"), "{log}");
+        // restic backs up the copy from inside it: its content is at the top of the snapshot.
+        let snapshots = engine
+            .restic
+            .json(
+                &engine.store.target(&repo, None).unwrap(),
+                &["snapshots"],
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        let last = snapshots
+            .as_array()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|s| s["tags"][0] == json!(plan.tag()))
+            .unwrap();
+        assert_eq!(last["paths"], json!(["."]));
+        // The second run downloads only what changed.
+        std::fs::write(remote.join("Photos/c.jpg"), "c").unwrap();
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.row().summary.unwrap()["downloaded_files"], 1);
+        // An empty folder makes no snapshot: the retention would keep it in place of the good ones.
+        let mut document = serde_json::to_value(&plan).unwrap();
+        document["source_path"] = json!("Empty");
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("source_empty"));
+        assert_eq!(lock(&op.state).row.attempt, 1);
+        // A missing folder fails the download.
+        document["source_path"] = json!("Gone");
+        document["retries"] = json!(0);
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("download_failed"));
+        // A copy not kept is gone after the backup.
+        document["source_path"] = json!("Photos");
+        document["source_keep"] = json!(false);
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap()["downloaded_files"], 3);
+        assert!(!copy.exists());
+        // A plan deleted, or back to folders of this machine, leaves no copy behind.
+        std::fs::create_dir_all(&copy).unwrap();
+        engine.tidy_copies(None).await;
+        assert!(copy.exists());
+        engine.tidy_copies(Some(&plan.id)).await;
+        assert!(!copy.exists());
     }
 
     #[tokio::test]

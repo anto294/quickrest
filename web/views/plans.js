@@ -17,6 +17,7 @@ function planWhere(plan) {
 
 // What a plan backs up, short.
 function planWhat(plan) {
+  if (plan.source) return sourceText(plan);
   if (!plan.paths.length) return "—";
   return plan.paths.length > 2 ? `${plan.paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: plan.paths.length - 2 })}` : plan.paths.join(", ");
 }
@@ -96,7 +97,7 @@ const PLAN_STATES = ["failing", "late", "never", "ok", "manual", "off"];
 function planMatches(plan, filter) {
   const words = filter.text.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const storages = [plan.storage, ...plan.replicas.map((r) => r.storage)];
-  const haystack = [plan.name, ...plan.paths, ...storages.map((id) => (storageOf(id) || {}).name || id), plan.path, ...(plan.tags || [])].join("\n").toLowerCase();
+  const haystack = [plan.name, ...plan.paths, plan.source ? sourceText(plan) : "", ...storages.map((id) => (storageOf(id) || {}).name || id), plan.path, ...(plan.tags || [])].join("\n").toLowerCase();
   if (!words.every((w) => haystack.includes(w))) return false;
   if (filter.state && (boardPlan(plan.id).state || "never") !== filter.state) return false;
   if (filter.tag && !(plan.tags || []).includes(filter.tag)) return false;
@@ -245,7 +246,7 @@ function exportPlans() {
       board.state || "never",
       plan.enabled ? "yes" : "no",
       (plan.tags || []).join(" "),
-      plan.paths.join(" "),
+      plan.source ? sourceText(plan) : plan.paths.join(" "),
       (storageOf(plan.storage) || {}).name || plan.storage,
       plan.path,
       plan.replicas.map((r) => `${(storageOf(r.storage) || {}).name || r.storage}:${r.path}`).join(" "),

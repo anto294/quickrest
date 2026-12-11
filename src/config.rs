@@ -357,6 +357,23 @@ pub fn check_repo_path(path: &str) -> Result<String, &'static str> {
 }
 
 // ---------------------------
+//   check_source_path
+// ---------------------------
+/// A clean folder of an rclone storage to back up from: its parts joined with "/", "" for the
+/// top. Any printable name is allowed (folders of other people's systems are named freely),
+/// but no "." or ".." part, and at most MAX_PATH characters.
+pub fn check_source_path(path: &str) -> Result<String, &'static str> {
+    if path.chars().count() > MAX_PATH || !text::printable(path) {
+        return Err("source_path_invalid");
+    }
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.iter().any(|p| *p == "." || *p == "..") {
+        return Err("source_path_invalid");
+    }
+    Ok(parts.join("/"))
+}
+
+// ---------------------------
 //   nested
 // ---------------------------
 /// Whether two clean repository paths are the same folder or one is inside the other.
@@ -597,8 +614,16 @@ pub struct Plan {
     pub verify_schedule: String,
     /// A backup interrupted by a stop of quickrest is queued again at the next start.
     pub resume: bool,
-    /// What to back up.
+    /// What to back up (folders of this machine); empty when source is set.
     pub paths: Vec<String>,
+    /// The rclone storage the plan backs up from, empty for folders of this machine. A backup
+    /// first brings that folder into the plan's local copy (in STAGING_DIR), then backs up the copy.
+    pub source: String,
+    /// The folder inside that storage ("" for its top).
+    pub source_path: String,
+    /// Keep the local copy between backups, so only what changed is downloaded; false empties
+    /// it after each backup (less space, everything downloaded each time).
+    pub source_keep: bool,
     /// --exclude patterns.
     pub excludes: Vec<String>,
     /// --iexclude patterns.
@@ -1177,9 +1202,26 @@ pub fn plan_from_json(
             String::new()
         }
     };
+    let source = data.get("source").and_then(Value::as_str).unwrap_or_default().to_string();
+    let from_storage = !source.is_empty();
+    if from_storage && !storages.iter().any(|s| s.id == source && s.kind == "rclone") {
+        check.problem("source", "source_storage_invalid", Value::Null);
+    }
+    let source_path = if from_storage {
+        match check_source_path(data.get("source_path").and_then(Value::as_str).unwrap_or_default()) {
+            Ok(path) => path,
+            Err(code) => {
+                check.problem("source_path", code, Value::Null);
+                String::new()
+            }
+        }
+    } else {
+        String::new()
+    };
     let mut paths: Vec<String> = Vec::new();
-    let raw_paths = check.items("paths", MAX_PATHS);
-    if raw_paths.is_empty() {
+    // A plan backing up a storage has no folders of this machine: its paths are not read.
+    let raw_paths: &[Value] = if from_storage { &[] } else { check.items("paths", MAX_PATHS) };
+    if raw_paths.is_empty() && !from_storage {
         check.problem("paths", "required", Value::Null);
     }
     for raw in raw_paths {
@@ -1283,6 +1325,9 @@ pub fn plan_from_json(
         },
         resume: check.flag("resume", true),
         paths,
+        source,
+        source_path,
+        source_keep: check.flag("source_keep", true),
         excludes,
         iexcludes,
         exclude_caches: check.flag("exclude_caches", true),
@@ -1415,6 +1460,16 @@ fn check_overlaps(plan: &Plan, others: &[Plan], check: &mut Checker<'_>) {
             .any(|(_, s, p, _)| s == *storage && nested(p, path));
         if clash_own || clash_other {
             check.problem(&field, "repo_path_taken", Value::Null);
+        }
+    }
+    // Backing up a folder that holds a repository would copy the backups into themselves.
+    if !plan.source.is_empty() {
+        let holds = std::iter::once(plan)
+            .chain(others.iter().filter(|o| o.id != plan.id))
+            .flat_map(Plan::places)
+            .any(|(_, s, p, _)| s == plan.source && (plan.source_path.is_empty() || nested(p, &plan.source_path)));
+        if holds {
+            check.problem("source_path", "source_holds_repository", Value::Null);
         }
     }
 }
@@ -1930,6 +1985,67 @@ mod tests {
         assert_eq!(config.plans[0].check_subset, "");
         assert_eq!(problems[0].field, "plans.pppp0000.check_subset");
         assert_eq!(subset("half"), Err("format_invalid".to_string()));
+    }
+
+    /// A plan backing up a folder of an rclone storage: no paths of this machine, a clean
+    /// folder, never one that holds a repository.
+    #[test]
+    fn sources_on_a_storage() {
+        let cloud = storage_from_json(
+            &json!({"name": "Cloud", "kind": "rclone", "rclone_type": "b2"}),
+            "cccc0000",
+            None,
+        )
+        .unwrap();
+        let storages = vec![local("ssss0000"), cloud];
+        let read = |extra: Value| {
+            let mut data = json!({"name": "p", "storage": "ssss0000", "path": "a"});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            plan_from_json(&data, "pppp0000", Some(&roots(&["/data"], &[], &[])), &storages, &[], None)
+        };
+        let plan = read(json!({"source": "cccc0000", "source_path": "/Photos//2024 (Summer)/", "paths": ["/etc"]})).unwrap();
+        assert_eq!(plan.source_path, "Photos/2024 (Summer)");
+        assert!(plan.paths.is_empty() && plan.source_keep);
+        let plan = read(json!({"source": "cccc0000", "source_keep": false})).unwrap();
+        assert_eq!(plan.source_path, "");
+        assert!(!plan.source_keep);
+        let plan = read(json!({"paths": ["/data"]})).unwrap();
+        assert_eq!((plan.source.as_str(), plan.paths.len()), ("", 1));
+        assert_eq!(read(json!({})).unwrap_err()[0].field, "paths");
+        // Only an rclone storage is a source; a local one is a folder of this machine.
+        for (extra, code) in [
+            (json!({"source": "ssss0000"}), "source_storage_invalid"),
+            (json!({"source": "zzzz9999"}), "source_storage_invalid"),
+            (json!({"source": "cccc0000", "source_path": "a/../b"}), "source_path_invalid"),
+            (json!({"source": "cccc0000", "source_path": "a/\u{7}"}), "source_path_invalid"),
+            (json!({"source": "cccc0000", "source_path": "./a"}), "source_path_invalid"),
+        ] {
+            let problems = read(extra.clone()).unwrap_err();
+            assert_eq!(problems[0].code, code, "{extra}");
+        }
+        // The folder of a repository (its own replica, or another plan's) is never a source.
+        let other = plan_from_json(
+            &json!({"name": "o", "storage": "cccc0000", "path": "backups/o", "paths": ["/data"]}),
+            "oooo0000",
+            None,
+            &storages,
+            &[],
+            None,
+        )
+        .unwrap();
+        let with = |extra: Value| {
+            let mut data = json!({"name": "p", "storage": "ssss0000", "path": "a", "source": "cccc0000"});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            plan_from_json(&data, "pppp0000", None, &storages, std::slice::from_ref(&other), None)
+        };
+        for path in ["", "backups", "backups/o", "backups/o/data"] {
+            let problems = with(json!({"source_path": path})).unwrap_err();
+            assert_eq!(problems[0].code, "source_holds_repository", "{path}");
+        }
+        with(json!({"source_path": "backups/other"})).unwrap();
+        let problems =
+            with(json!({"source_path": "mine", "replicas": [{"storage": "cccc0000", "path": "mine/copy"}]})).unwrap_err();
+        assert_eq!(problems[0].code, "source_holds_repository");
     }
 
     /// The pack size: restic's own (0), or 4 to 128 MiB, carried to every repository of the plan.

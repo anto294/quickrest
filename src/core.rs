@@ -18,7 +18,7 @@ use crate::api::{self, Parts};
 use crate::config::Roots;
 use crate::consts::{
     CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_CONFIG,
-    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, TMP_DIR, VERSION, env_flag, env_text,
+    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag, env_text,
 };
 use crate::engine::Engine;
 use crate::history::History;
@@ -122,6 +122,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         folder(parent.to_path_buf(), logs);
     }
     let tmp = folder(config_dir.join(TMP_DIR), logs);
+    let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs);
     let host = match env_text(env, "BACKUP_HOST") {
         "" => nix::unistd::gethostname()
             .ok()
@@ -167,6 +168,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     ));
     let notifier = Notifier::start(Arc::clone(&store), Arc::clone(logs));
     let engine = Engine::new(Arc::clone(&store), Arc::clone(&restic), Arc::clone(logs), &host, tmp, protect);
+    engine.set_sources(Arc::clone(&rclone), staging);
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);

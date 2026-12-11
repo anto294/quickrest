@@ -1,6 +1,8 @@
 "use strict";
 
-// What a plan backs up, picked in a tree of the folders and files inside BACKUP_ROOTS.
+// What a plan backs up: folders of this machine, or a folder of a storage.
+//
+// Folders of this machine are picked in a tree of the folders and files inside BACKUP_ROOTS.
 // A ticked folder or file goes into the plan's paths; unticking something inside a ticked
 // folder adds its exact path to the excludes (a restic pattern anchored at "/", with the
 // pattern characters escaped). Patterns typed by hand stay as they are.
@@ -141,4 +143,73 @@ function sourceTree(draft, onchange) {
 function pathChips(paths, emptyText, onremove) {
   if (!paths.length) return el("p", { class: "muted small", text: emptyText });
   return el("ul", { class: "path-chips" }, paths.map((path) => el("li", {}, el("span", { class: "mono", text: path }), iconButton("close", t("action.remove"), () => onremove(path)))));
+}
+
+// ---------------------------
+//   A folder of a storage
+// ---------------------------
+
+// The rclone storages a plan may back up from (a cloud, a server).
+function sourceStorages() {
+  return STATE.config.storages.filter((s) => s.kind === "rclone");
+}
+
+// What a plan backs up from a storage, short: "Storage: /folder".
+function sourceText(plan) {
+  const storage = storageOf(plan.source);
+  return `${storage ? storage.name : plan.source}: /${plan.source_path || ""}`;
+}
+
+// The local copy of a plan's storage folder: STAGING_DIR/<plan ID>.
+function copyPath(draft) {
+  const staging = STATE.config.staging;
+  if (!staging) return "—";
+  return `${staging.path.replace(/\/$/, "")}/${draft.id || t("source.plan_id")}`;
+}
+
+// The part of the editor for a folder of a storage: which storage and folder, then how a
+// backup goes, in three steps, with the real place of the copy and the room there.
+function storageSourcePart(draft) {
+  const storages = sourceStorages();
+  if (!storages.length) {
+    return el("div", { class: "stack" },
+      banner("info", t("source.no_storage"), button(t("action.add_storage"), () => go("storages/new"), "secondary")));
+  }
+  const how = el("ol", { class: "source-steps" });
+  const drawHow = () => {
+    clear(how).append(
+      el("li", {}, el("span", { text: t("source.step_download", { from: sourceText(draft) }) }), " ", el("code", { class: "mono", text: copyPath(draft) })),
+      el("li", { text: t("source.step_backup") }),
+      el("li", { text: draft.source_keep ? t("source.step_next_kept") : t("source.step_next_dropped") }));
+  };
+  const pathInput = textInput(draft.source_path, { class: "mono", placeholder: "Photos", oninput: (e) => {
+    draft.source_path = e.target.value.trim();
+    drawHow();
+  } });
+  const storageSelect = select(storages.map((s) => [s.id, s.name]), draft.source, { onchange: (e) => {
+    draft.source = e.target.value;
+    drawHow();
+  } });
+  const browse = button(t("action.browse_storage"), () => pickStoragePath(draft.source, draft.source_path, (path) => {
+    draft.source_path = path;
+    pathInput.value = path;
+    drawHow();
+  }), "secondary small", "folder");
+  const staging = STATE.config.staging;
+  const room = staging && typeof staging.free === "number" ? t("source.space", { free: bytes(staging.free) }) : t("source.space_unknown");
+  const keep = shownOption(draft.source_keep) && toggle(t("source.keep"), draft.source_keep, t("source.keep_help"), (e) => {
+    draft.source_keep = e.target.checked;
+    drawHow();
+  });
+  drawHow();
+  return el("div", { class: "stack" },
+    el("div", { class: "grid-fields" },
+      named("source", field(t("source.storage_field"), storageSelect)),
+      named("source_path", field(t("source.path"), pathInput, t("source.path_help")))),
+    el("div", { class: "actions start" }, browse),
+    el("section", { class: "source-how" },
+      el("h4", { text: t("source.how_title") }),
+      how,
+      el("p", { class: "muted small", text: room })),
+    keep);
 }

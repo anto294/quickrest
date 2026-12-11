@@ -20,6 +20,9 @@ function newPlanDocument() {
     compression: "auto",
     pack_size: 0,
     paths: [],
+    source: "",
+    source_path: "",
+    source_keep: true,
     excludes: [],
     iexcludes: [],
     exclude_caches: true,
@@ -236,18 +239,49 @@ function planSections(draft, isNew) {
     drawChosen();
   };
   drawChosen();
-  const what = el("div", { class: "stack" },
-    named("name", field(t("plan.name"), name, t("plan.name_help"))),
+  // Where the files come from: folders of this machine, or a folder of a storage copied here
+  // first. Each keeps its own choices, so going from one to the other loses nothing. The
+  // choice is a property the document sent leaves out (not enumerable): the core reads source.
+  Object.defineProperty(draft, "from_storage", { value: Boolean(draft.source), writable: true, enumerable: false });
+  let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
+  const localPart = el("div", { class: "stack" },
     named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
     chosen,
+    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
+      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+  const storagePart = el("div");
+  const kinds = el("div", { class: "template-list mode-list source-kinds", role: "radiogroup", "aria-label": t("source.title") });
+  const drawKinds = () => {
+    const card = (fromStorage, iconName, key) => {
+      const on = draft.from_storage === fromStorage;
+      return el("button", { type: "button", role: "radio", "aria-checked": String(on), class: `template${on ? " on" : ""}`, onclick: () => {
+        if (draft.from_storage === fromStorage) return;
+        if (draft.source) lastSource = draft.source;
+        draft.from_storage = fromStorage;
+        draft.source = fromStorage ? lastSource : "";
+        drawKinds();
+      } },
+      el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`source.${key}`) })),
+      el("small", { class: "muted", text: t(`source.${key}_help`) }));
+    };
+    clear(kinds).append(card(false, "drive", "local"), card(true, "cloud", "storage"));
+    localPart.hidden = draft.from_storage;
+    storagePart.hidden = !draft.from_storage;
+    if (draft.from_storage && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
+  };
+  drawKinds();
+  const what = el("div", { class: "stack" },
+    named("name", field(t("plan.name"), name, t("plan.name_help"))),
+    el("h3", { text: t("source.title") }),
+    kinds,
+    localPart,
+    storagePart,
     more(t("plan.more_filters"), t("plan.more_filters_help"),
       named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
       named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
       named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
       toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
-      toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked))),
-    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
-      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+      toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked))));
 
   // Where.
   const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });
@@ -400,7 +434,7 @@ function planSections(draft, isNew) {
 // The section a problem's field belongs to.
 function sectionOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "what", paths: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] || "advanced";
 }
 
@@ -410,7 +444,8 @@ function stepProblems(key, draft) {
   const need = (ok, fieldName, code = "required") => ok || problems.push({ field: fieldName, code });
   if (key === "what") {
     need(draft.name.trim(), "name");
-    need(draft.paths.length, "paths", "paths_none");
+    if (draft.from_storage) need(draft.source, "source", "storage_none");
+    else need(draft.paths.length, "paths", "paths_none");
   } else if (key === "where") {
     need(draft.storage, "storage", "storage_none");
     need(draft.path.trim(), "path");
@@ -471,7 +506,7 @@ async function planEditorPage(view, template = "") {
   const saveRun = button(t("action.save_and_run"), () => finish(true), "", "play");
   const summary = () => facts([
     [t("plan.name"), draft.name || "—"],
-    [t("plan.what"), draft.paths.join(", ") || "—"],
+    [t("plan.what"), draft.source ? sourceText(draft) : draft.paths.join(", ") || "—"],
     draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
     [t("plan.where"), `${(storageOf(draft.storage) || {}).name || "—"} / ${draft.path || "—"}${draft.replicas.length ? ` ${t("plan.and_replicas", { count: draft.replicas.length })}` : ""}`],
     [t("plan.schedule"), draft.schedule ? describeSchedule(draft.schedule) : t("plan.manual")],

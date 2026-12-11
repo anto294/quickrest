@@ -17,6 +17,7 @@
 //! lock could not be taken, 12 wrong password, 130 interrupted.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::path::Path;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -318,16 +319,17 @@ impl Restic {
 
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
-        self.spawn_with(target, args, source, false)
+        self.spawn_with(target, args, source, false, Path::new("/"))
     }
 
-    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null).
+    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in folder dir.
     fn spawn_with(
         &self,
         target: &Target,
         args: &[String],
         source: Option<&Target>,
         input: bool,
+        dir: &Path,
     ) -> std::io::Result<(Running, Redactor)> {
         let mut secrets = target.secrets();
         if let Some(source) = source {
@@ -344,7 +346,7 @@ impl Restic {
             .envs(self.environment(target, source))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .current_dir("/");
+            .current_dir(dir);
         new_session(&mut command);
         if input {
             command.stdin(std::process::Stdio::piped());
@@ -415,7 +417,7 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut running, redact) = self
-            .spawn_with(target, args, None, true)
+            .spawn_with(target, args, None, true, Path::new("/"))
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         let mut stdin = running.child().stdin.take().expect("piped");
         // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
@@ -447,6 +449,23 @@ impl Restic {
             .spawn(target, args, source)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         self.run_spawned(running, redact, on_json, on_text, keep_stdout, cancel).await
+    }
+
+    /// Run restic in folder dir, like run (stdout not kept, no source): a backup of "." there
+    /// keeps what is inside dir at the top of the snapshot.
+    pub async fn run_in(
+        &self,
+        dir: &Path,
+        target: &Target,
+        args: &[String],
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (running, redact) = self
+            .spawn_with(target, args, None, false, dir)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        self.run_spawned(running, redact, on_json, on_text, false, cancel).await
     }
 
     /// Follow a restic started by spawn to its end: see run.

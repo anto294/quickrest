@@ -66,6 +66,8 @@ pub const HOOKS_DIR: &str = "hooks";
 pub const RCLONE_CONFIG: &str = "rclone/rclone.conf";
 /// Temporary files of the core (a new key on its way to restic).
 pub const TMP_DIR: &str = "tmp";
+/// The local copies of the storage folders plans back up, unless STAGING_DIR says otherwise.
+pub const STAGING_DIR: &str = "staging";
 /// The gateway's own folder in the configuration folder.
 pub const WEB_DIR: &str = "web";
 
