@@ -288,9 +288,13 @@ VIEWS.plans = async (view) => {
   const list = el("div", { class: "plan-list" });
   const count = el("span", { class: "muted small" });
   let bar = el("div");
-  // The chosen plans that no longer exist are let go; the bar follows the choice.
+  // The chosen plans that no longer exist, or that the filter hides, are let go: an action
+  // never reaches a plan not on screen. The bar follows the choice.
   const drawBar = () => {
-    for (const id of STATE.planChosen) if (!planOf(id)) STATE.planChosen.delete(id);
+    for (const id of STATE.planChosen) {
+      const plan = planOf(id);
+      if (!plan || !planMatches(plan, filter)) STATE.planChosen.delete(id);
+    }
     const fresh = chosenBar(draw);
     bar.replaceWith(fresh);
     bar = fresh;
