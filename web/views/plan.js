@@ -183,6 +183,16 @@ function repositoriesPane(pane, plan) {
   }
 }
 
+// Create a repository that went missing, once confirmed: never done unasked, the place may
+// be a disk not mounted.
+async function createRepo(repo) {
+  if (!(await confirmDialog(t("repo.create_title"), t("repo.create_text", { url: repo.url }), t("action.create_repo")))) return;
+  const answer = await api("POST", `/api/v1/repos/${repo.id}/test`, { create: true });
+  const ok = answer.ok && answer.data.state === "ok";
+  toast(ok ? t("repo.created") : errorText(answer.ok ? { error: answer.data.code } : answer.data), ok ? "ok" : "error");
+  await refresh();
+}
+
 // ---------------------------
 //   View
 // ---------------------------
@@ -209,6 +219,10 @@ async function planPage(view, id, tab) {
   const banners = document.getElementById("banners");
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
+  for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {
+    banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
+      button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus")));
+  }
   const charts = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));

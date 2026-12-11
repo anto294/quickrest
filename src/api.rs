@@ -536,12 +536,28 @@ async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value
 // ---------------------------
 //   test_repo
 // ---------------------------
-/// Test a repository now.
-async fn test_repo(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if app.parts.store.config().repo(&id).is_none() {
+/// Test a repository now; with {"create": true}, create it when there is none there (a
+/// repository that went missing is never created again unasked: it may be a disk not
+/// mounted). The creation is in the audit log.
+async fn test_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let Some(repo) = app.parts.store.config().repo(&id).cloned() else {
         return error(404, "not_found");
+    };
+    let create = if body.is_empty() {
+        false
+    } else {
+        match read_json(&body) {
+            Ok(data) => data.get("create").and_then(Value::as_bool).unwrap_or(false),
+            Err(response) => return response,
+        }
+    };
+    if create {
+        app.parts.logs.add(
+            SOURCE_AUDIT,
+            &format!("Repository {} created again if missing ({})", repo.name, repo.url),
+        );
     }
-    Json(test_and_record(&app.parts, &id, false).await).into_response()
+    Json(test_and_record(&app.parts, &id, create).await).into_response()
 }
 
 // ---------------------------
@@ -2822,6 +2838,15 @@ pub mod tests {
             .collect();
         assert!(audit.iter().any(|l| l.ends_with(&format!("history: #{backup}"))), "{audit:?}");
         assert!(audit.iter().any(|l| l.ends_with("and 5 more")), "{audit:?}");
+        // A repository gone is not created again by a test, only when asked.
+        std::fs::remove_dir_all(dir.path().join("repos/disk/p")).unwrap();
+        let test = format!("/api/v1/repos/{plan}/test");
+        let (_, _, body) = call(socket, "POST", &test, &[], "").await;
+        assert_eq!(parsed(&body)["code"], "repo_missing");
+        assert_eq!(call(socket, "POST", &test, &[], "{").await.0, 400);
+        let (_, _, body) = call(socket, "POST", &test, &[], &json!({"create": true}).to_string()).await;
+        assert_eq!(parsed(&body)["state"], "ok", "{body:?}");
+        assert!(dir.path().join("repos/disk/p/config").exists());
         core.stop.cancel();
     }
 
