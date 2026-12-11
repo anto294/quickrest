@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
-    HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH,
-    STATE_MAX_BODY, VERSION,
+    HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
+    STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
 use crate::dashboard;
@@ -1634,7 +1634,14 @@ async fn post_update_check(State(app): State<App>) -> Response {
 async fn post_update_install(State(app): State<App>) -> Response {
     match app.parts.updates.install().await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(code) => error(409, code),
+        Err((code, said)) => {
+            if !said.is_empty() {
+                app.parts
+                    .logs
+                    .add(SOURCE_QUICKREST, &format!("ERROR: the update cannot start: {said}"));
+            }
+            error(409, code)
+        }
     }
 }
 

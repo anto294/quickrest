@@ -281,31 +281,48 @@ impl Updates {
         }
     }
 
-    /// Start the update from the page: Err is a code for the page (error.<code>).
-    pub async fn install(&self) -> Result<(), &'static str> {
+    /// Start the update from the page: Err is a code for the page (error.<code>) and, when
+    /// the starter refused, what it said.
+    pub async fn install(&self) -> Result<(), (&'static str, String)> {
         if !self.from_ui {
-            return Err("update_not_allowed");
+            return Err(("update_not_allowed", String::new()));
         }
         if self.kind != "apt" {
-            return Err("update_not_here");
+            return Err(("update_not_here", String::new()));
         }
         if !Self::newer(self.found().as_ref()) {
-            return Err("update_none");
+            return Err(("update_none", String::new()));
         }
         let _ = std::fs::remove_file(self.config_dir.join(RESULT_FILE));
-        let status = Command::new(&self.starter[0])
+        let output = Command::new(&self.starter[0])
             .args(&self.starter[1..])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::piped())
+            .output()
             .await;
-        match status {
-            Ok(status) if status.success() => Ok(()),
-            // systemd-run refuses a unit of the same name: one is running.
-            Ok(_) => Err("update_running"),
-            Err(_) => Err("update_cannot_start"),
+        match output {
+            Ok(output) if output.status.success() => Ok(()),
+            Ok(output) => {
+                let said = String::from_utf8_lossy(&output.stderr)
+                    .trim()
+                    .chars()
+                    .take(500)
+                    .collect::<String>();
+                Err((starter_refusal(&said), said))
+            }
+            Err(err) => Err(("update_cannot_start", err.to_string())),
         }
+    }
+}
+
+/// The code of a refusal of systemd-run: a unit of the same name means an update runs;
+/// anything else (no D-Bus, no permission) means it cannot start here.
+fn starter_refusal(said: &str) -> &'static str {
+    if said.contains("already loaded") || said.contains("already exists") || said.contains("already active") {
+        "update_running"
+    } else {
+        "update_cannot_start"
     }
 }
 
@@ -476,17 +493,27 @@ mod tests {
         assert_eq!(status["newer"], true);
         assert_eq!(status["kind"], "other");
         assert_eq!(status["can_install"], false);
-        assert_eq!(up.install().await, Err("update_not_allowed"));
+        assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_not_allowed"));
 
         let up = updates(dir.path(), &url, true);
-        assert_eq!(up.install().await, Err("update_not_here"));
+        assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_not_here"));
         let up = up.with("apt", vec!["/bin/true".into()]);
         assert_eq!(up.status()["can_install"], true);
         assert_eq!(up.install().await, Ok(()));
-        let up = updates(dir.path(), &url, true).with("apt", vec!["/bin/false".into()]);
-        assert_eq!(up.install().await, Err("update_running"));
+        let code = |result: Result<(), (&'static str, String)>| result.map_err(|(code, _)| code);
+        let refuse = |said: &str| vec!["/bin/sh".into(), "-c".into(), format!("echo '{said}' >&2; exit 1")];
+        let up = updates(dir.path(), &url, true).with("apt", refuse("Failed to start transient service unit: Unit quickrest-update.service was already loaded or has a fragment file."));
+        assert_eq!(code(up.install().await), Err("update_running"));
+        let up = updates(dir.path(), &url, true).with("apt", refuse("Failed to connect to bus: Operation not permitted"));
+        assert_eq!(
+            up.install().await,
+            Err((
+                "update_cannot_start",
+                "Failed to connect to bus: Operation not permitted".into()
+            ))
+        );
         let up = updates(dir.path(), &url, true).with("apt", vec![dir.path().join("missing").to_string_lossy().into()]);
-        assert_eq!(up.install().await, Err("update_cannot_start"));
+        assert_eq!(code(up.install().await), Err("update_cannot_start"));
     }
 
     #[tokio::test]
@@ -496,7 +523,7 @@ mod tests {
         let up = updates(dir.path(), &server(200, body).await, true).with("apt", vec!["/bin/true".into()]);
         up.check_now().await.unwrap();
         assert_eq!(up.status()["newer"], false);
-        assert_eq!(up.install().await, Err("update_none"));
+        assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_none"));
     }
 
     #[tokio::test]
