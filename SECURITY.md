@@ -1,0 +1,26 @@
+# Security
+
+> [!WARNING]
+> quickrest is under heavy development and has not been audited. Do not use it to protect data you care about yet.
+
+## Reporting a vulnerability
+
+Please do not open a public issue for a vulnerability. Report it privately on GitHub: **Security → Report a vulnerability** in this repository.
+
+There are no releases yet, so fixes go to the `main` branch.
+
+## How quickrest is protected
+
+The core needs root to read and restore a whole system, so everything is built to keep the network away from root:
+
+- **Two processes.** The core runs as root and listens on no port, only on a Unix socket that the gateway's user alone can open; it checks that user's peer credentials on every connection. The gateway runs as the unprivileged user `quickrest` (`WEBUI_USER`), holds the port, TLS and the login, and forwards to the core only the requests of a logged-in user. It gets only the environment variables it needs and none of the secrets.
+- **The environment sets the limits, not the page.** `BACKUP_ROOTS`, `RESTORE_ROOTS` and `REPO_ROOTS` set what the core may read and write; unset means nothing. Paths are checked once cleaned and again as real paths, so a symbolic link cannot lead out of a root. A restore always writes into a new folder, never over existing files.
+- **No shell, ever.** restic and rclone are started with an argument list. Every value that reaches a command line, an environment or a file is checked first (repository URLs, rclone options, names, paths). rclone remotes may not use types or options that run a program or read a file of the host.
+- **Secrets are write-only.** The encryption keys, backend credentials and notification addresses are kept apart from the configuration (mode 0600), never sent back by the API (except an explicit key reveal, which needs the password), and passed to restic in its own environment, never on a command line.
+- **No open first start.** Until credentials exist, nothing answers but the setup page, and it needs the one-time code written in the log (a new one at every start).
+- **Login.** scrypt hashes, optional TOTP, HttpOnly SameSite=Strict session cookies. Wrong passwords are slowed down per address (10 in 15 minutes refuse the address for a while) and globally.
+- **Network.** Only private networks reach the port by default (`WEBUI_ALLOW`), and only LAN host names are answered (`WEBUI_HOSTS`), against DNS rebinding.
+- **Requests.** Every change needs a header other sites cannot send and a matching origin; cross-site fetches are refused.
+- **Headers.** A strict Content Security Policy (no inline script or style), no framing, no sniffing, no referrer, same-origin opener and resource policies, and no server version.
+- **Page.** Plain JavaScript without a build step and without `innerHTML` for anything that comes from the server.
+- **Code.** `unsafe` is denied except for a single `setsid` call; TLS uses rustls with post-quantum key exchange.
