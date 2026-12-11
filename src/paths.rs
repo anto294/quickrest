@@ -261,31 +261,42 @@ pub fn restore_target(root: &str, name: &str, roots: &[String]) -> Result<PathBu
 // ---------------------------
 //   browse
 // ---------------------------
-/// The subfolders of a folder inside BACKUP_ROOTS (or the roots themselves for ""), for the path picker.
+/// What is in a folder inside BACKUP_ROOTS (or the roots themselves for ""), for the plan's
+/// file browser: the names of its folders, and its files with their sizes.
 ///
-/// Only names of folders, never of files or what is in them.
+/// Never what is in a file. Folders and files together are at most BROWSE_LIMIT.
 pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
     if path.is_empty() {
         let folders: Vec<&String> = roots.iter().filter(|r| Path::new(r).is_dir()).collect();
-        return Ok(json!({"path": "", "folders": folders, "truncated": false}));
+        return Ok(json!({"path": "", "folders": folders, "files": [], "truncated": false}));
     }
     let clean = clean_path(path)
         .filter(|c| within(c, roots) && real_within(c, roots))
         .ok_or_else(|| PathError::new("path_outside_roots", path))?;
     let entries = fs::read_dir(&clean).map_err(|_| PathError::new("path_unreadable", path))?;
     let mut folders = Vec::new();
+    let mut files = Vec::new();
     let mut truncated = false;
     for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if folders.len() >= BROWSE_LIMIT {
-                truncated = true;
-                break;
-            }
-            folders.push(entry.file_name().to_string_lossy().into_owned());
+        if folders.len() + files.len() >= BROWSE_LIMIT {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A link is listed as a file: restic saves the link, not what it points to.
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folders.push(name),
+            Ok(_) => files.push((name, entry.metadata().map_or(0, |m| m.len()))),
+            Err(_) => {}
         }
     }
     folders.sort();
-    Ok(json!({"path": clean, "folders": folders, "truncated": truncated}))
+    files.sort();
+    let files: Vec<Value> = files
+        .into_iter()
+        .map(|(name, size)| json!({"name": name, "size": size}))
+        .collect();
+    Ok(json!({"path": clean, "folders": folders, "files": files, "truncated": truncated}))
 }
 
 // ---------------------------
@@ -433,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn browsing_lists_folders_only() {
+    fn browsing_lists_folders_and_files() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("b")).unwrap();
         fs::create_dir(dir.path().join("a")).unwrap();
@@ -442,6 +453,7 @@ mod tests {
         let root = roots[0].clone();
         assert_eq!(browse("", &roots).unwrap()["folders"], json!([root.clone()]));
         assert_eq!(browse(&root, &roots).unwrap()["folders"], json!(["a", "b"]));
+        assert_eq!(browse(&root, &roots).unwrap()["files"], json!([{"name": "file", "size": 0}]));
         assert_eq!(browse("/etc", &roots).unwrap_err().code, "path_outside_roots");
         assert_eq!(
             browse(&format!("{root}/missing"), &roots).unwrap_err().code,
