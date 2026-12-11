@@ -8,6 +8,10 @@
 //! day of the week are restricted (neither starts with `*`), a day that matches either one
 //! matches.
 //!
+//! Two additions, for the schedule picker: `L` in the day of the month is its last day (in a
+//! list too: `1,15,L`), and `day#n` in the day of the week is the n-th such day of the month
+//! (`mon#1` is the first Monday, n from 1 to 5).
+//!
 //! Times are local (the TZ of the container). A minute that does not exist on that day (the
 //! hour skipped when daylight saving time starts) never matches.
 
@@ -94,6 +98,10 @@ pub struct Cron {
     months: u16,
     /// Bit n set: day n of the week matches, Sunday 0.
     weekdays: u8,
+    /// The last day of the month matches (L).
+    last_day: bool,
+    /// For each day of the week (Sunday 0), bit n set: its n-th of the month matches (day#n).
+    nth: [u8; 7],
     /// Both the day of the month and the day of the week restricted: either one is enough.
     either_day: bool,
 }
@@ -107,8 +115,11 @@ impl Cron {
         if self.months & (1 << day.month()) == 0 {
             return false;
         }
-        let by_month_day = self.days & (1 << day.day()) != 0;
-        let by_weekday = self.weekdays & (1 << day.weekday().num_days_from_sunday()) != 0;
+        let last = self.last_day && (day + Duration::days(1)).month() != day.month();
+        let by_month_day = self.days & (1 << day.day()) != 0 || last;
+        let weekday = day.weekday().num_days_from_sunday() as usize;
+        let nth = self.nth[weekday] & (1 << day.day().div_ceil(7)) != 0;
+        let by_weekday = self.weekdays & (1 << weekday) != 0 || nth;
         if self.either_day {
             by_month_day || by_weekday
         } else {
@@ -292,8 +303,25 @@ fn parse_uncached(expression: &str) -> Result<Cron, CronError> {
         return Err(CronError::bare("cron_fields"));
     }
     let mut masks = [0u64; 5];
+    let (mut last_day, mut nth) = (false, [0u8; 7]);
     for (index, part) in parts.iter().enumerate() {
-        masks[index] = field_of(part, index)?;
+        let mut plain = Vec::new();
+        for item in part.split(',') {
+            if index == 2 && item.eq_ignore_ascii_case("l") {
+                last_day = true;
+            } else if let (4, Some((day, count))) = (index, item.split_once('#')) {
+                let day = value_of(day, 4)? % 7;
+                match count {
+                    "1" | "2" | "3" | "4" | "5" => nth[day as usize] |= 1 << count.parse::<u8>().unwrap_or(0),
+                    _ => return Err(CronError::value(4, item)),
+                }
+            } else {
+                plain.push(item);
+            }
+        }
+        if !plain.is_empty() {
+            masks[index] = field_of(&plain.join(","), index)?;
+        }
     }
     let cron = Cron {
         minutes: masks[0],
@@ -301,6 +329,8 @@ fn parse_uncached(expression: &str) -> Result<Cron, CronError> {
         days: u32::try_from(masks[2]).unwrap_or(0),
         months: u16::try_from(masks[3]).unwrap_or(0),
         weekdays: u8::try_from(masks[4]).unwrap_or(0),
+        last_day,
+        nth,
         either_day: !parts[2].starts_with('*') && !parts[4].starts_with('*'),
     };
     let start = NaiveDate::from_ymd_opt(2028, 1, 1).unwrap_or_default();
@@ -347,6 +377,28 @@ mod tests {
         assert_eq!(cron.previous(now), Some(at(2030, 5, 10, 3, 30)));
         assert_eq!(cron.previous(at(2030, 5, 10, 3, 30)), Some(at(2030, 5, 10, 3, 30)));
         assert_eq!(parse("0 0 29 2 *").unwrap().next(now), Some(at(2032, 2, 29, 0, 0)));
+    }
+
+    #[test]
+    fn last_days_and_nth_weekdays() {
+        let last = parse("0 22 L * *").unwrap();
+        assert!(last.matches(at(2030, 2, 28, 22, 0)));
+        assert!(!last.matches(at(2030, 2, 27, 22, 0)));
+        assert_eq!(last.next(at(2032, 2, 1, 0, 0)), Some(at(2032, 2, 29, 22, 0)));
+        let both = parse("0 1 1,15,l * *").unwrap();
+        assert!(both.matches(at(2030, 4, 30, 1, 0)) && both.matches(at(2030, 4, 15, 1, 0)));
+        assert!(!both.matches(at(2030, 4, 29, 1, 0)));
+        let first_monday = parse("30 6 * * mon#1").unwrap();
+        assert_eq!(first_monday.next(at(2030, 1, 7, 7, 0)), Some(at(2030, 2, 4, 6, 30)));
+        assert!(!first_monday.matches(at(2030, 1, 14, 6, 30)));
+        let fifth = parse("0 0 * * 5#5,sun").unwrap();
+        assert!(fifth.matches(at(2030, 1, 6, 0, 0)), "a Sunday");
+        assert!(fifth.matches(at(2030, 5, 31, 0, 0)), "the fifth Friday of May");
+        assert!(!fifth.matches(at(2030, 5, 24, 0, 0)));
+        assert_eq!(parse("0 0 * * mon#6").unwrap_err().code, "cron_value");
+        assert_eq!(parse("0 0 * * mon#").unwrap_err().code, "cron_value");
+        assert_eq!(parse("0 0 * * x#1").unwrap_err().code, "cron_value");
+        assert_eq!(parse("0 0 * L *").unwrap_err().code, "cron_value");
     }
 
     #[test]
