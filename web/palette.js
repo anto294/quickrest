@@ -22,7 +22,7 @@ function paletteEntries() {
   page(t("nav.plans"), "plans", "plans");
   page(t("nav.storages"), "storage", "storages");
   page(t("nav.activity"), "activity", "activity");
-  for (const [key, iconName] of [["general", "settings"], ["security", "security"], ["keys", "key"], ["backup", "restore"]]) {
+  for (const [key, iconName] of [["general", "settings"], ["security", "security"], ["keys", "key"], ["backup", "restore"], ["system", "server"]]) {
     page(`${t("nav.settings")} · ${t(`settings.tab_${key}`)}`, iconName, `settings/${key}`);
   }
   const action = (label, iconName, run) => entries.push({ label, hint: t("palette.action"), icon: iconName, run });

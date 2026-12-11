@@ -673,6 +673,74 @@ function bringBackFromRepository(pane) {
 }
 
 // ---------------------------
+//   System
+// ---------------------------
+
+// The share of a disk used above which it is a warning, and an error.
+const DISK_WARN = 0.8;
+const DISK_BAD = 0.92;
+
+// How long since a time, in days, hours and minutes.
+function uptime(started) {
+  const minutes = Math.max(0, Math.floor((Date.now() / 1000 - started) / 60));
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  return days ? t("system.uptime_days", { days, hours }) : t("system.uptime_hours", { hours, minutes: minutes % 60 });
+}
+
+// One filesystem: the folders on it, a bar of the space used, and the figures.
+function diskRow(disk) {
+  const used = disk.total ? (disk.total - disk.free) / disk.total : 0;
+  const tone = used >= DISK_BAD ? "bad" : used >= DISK_WARN ? "warn" : "ok";
+  const bar = el("div", { class: "meter", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(used * 100)), "aria-label": disk.paths.join(", ") },
+    el("i", { class: tone }));
+  bar.firstChild.style.width = `${Math.round(used * 100)}%`;
+  return el("div", { class: "disk" },
+    el("div", { class: "disk-head" },
+      el("span", { class: "mono small ellipsis", text: disk.paths.join(" · ") }),
+      el("span", { class: `num ${{ ok: "muted", warn: "warning", bad: "bad" }[tone]}`, text: t("system.disk_free", { free: bytes(disk.free), total: bytes(disk.total) }) })),
+    bar);
+}
+
+// The health of the install: programs, server, space, and what the start found.
+async function systemPane(pane) {
+  const answer = await api("GET", "/api/v1/system");
+  if (!answer.ok) {
+    pane.append(el("p", { class: "error", text: errorText(answer.data) }));
+    return;
+  }
+  const s = answer.data;
+  const missing = (name) => el("span", { class: "bad", text: t("system.missing", { name }) });
+  const problems = [
+    ...(s.broken ? [t("check.broken")] : []),
+    ...(s.checks || []).map((check) => t(`check.${check.code}`, check.params || {})),
+  ];
+  pane.append(el("div", { class: "stack" },
+    el("div", { class: "grid two" },
+      settingGroup("logs", t("system.programs"), facts([
+        ["QuickRest", s.version],
+        ["restic", s.restic || missing("restic")],
+        ["rclone", s.rclone || missing("rclone")],
+      ])),
+      settingGroup("server", t("system.server"), facts([
+        [t("settings.host"), s.host],
+        [t("system.zone"), s.zone && s.zone.offset ? zoneText() : "—"],
+        [t("system.uptime"), uptime(s.started)],
+        [t("system.root"), s.root ? t("value.yes") : el("span", { class: "warning", text: t("value.no") })],
+      ]))),
+    settingGroup("storage", t("system.space"), ...(s.disks.length ? s.disks.map(diskRow) : [el("p", { class: "muted", text: "—" })])),
+    el("div", { class: "grid two" },
+      settingGroup("history", t("system.data"), facts([
+        [t("system.config_dir"), el("span", { class: "mono", text: s.config_dir })],
+        [t("system.history_size"), s.history_size === null ? "—" : bytes(s.history_size)],
+      ])),
+      settingGroup(problems.length ? "warning" : "check", t("system.checks"),
+        problems.length
+          ? el("ul", { class: "plain-list" }, problems.map((text) => el("li", { class: "warning", text })))
+          : el("p", { class: "ok", text: t("system.checks_ok") })))));
+}
+
+// ---------------------------
 //   View
 // ---------------------------
 
@@ -684,5 +752,6 @@ VIEWS.settings = async (view) => {
     ["security", tab("security", "settings.tab_security"), securityPane],
     ["keys", tab("key", "settings.tab_keys"), keysPane],
     ["backup", tab("restore", "settings.tab_backup"), backupPane],
+    ["system", tab("server", "settings.tab_system"), systemPane],
   ], STATE.route.id === "bring-back" ? "backup" : STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
 };

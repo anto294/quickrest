@@ -3369,3 +3369,63 @@ dialog.dialog::backdrop {
 .template small {
   font-weight: 400;
 }
+
+/* ---------------------------
+   Settings, System: the space of each filesystem
+   --------------------------- */
+.disk {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 0.5rem 0;
+}
+
+.disk-head {
+  display: flex;
+  justify-content: space-between;
+  gap: 1rem;
+  min-width: 0;
+}
+
+.meter {
+  height: 0.5rem;
+  border-radius: 999px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.meter > i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ok);
+}
+
+.meter > i.warn {
+  background: var(--warn);
+}
+
+.meter > i.bad {
+  background: var(--danger);
+}
+
+.plain-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+}
+
+.setting-group > .facts,
+.setting-group > .disk,
+.setting-group > .plain-list,
+.setting-group > p {
+  margin: 0;
+  padding: 0.7rem 0.9rem;
+}
+
+.setting-group > .disk + .disk {
+  border-top: 1px solid var(--border);
+}

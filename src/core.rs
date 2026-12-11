@@ -183,6 +183,8 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         protect,
         checks: Vec::new(),
         updates,
+        config_dir: config_dir.clone(),
+        started: crate::history::now(),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);

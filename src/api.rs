@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -115,6 +116,10 @@ pub struct Parts {
     pub checks: Vec<Value>,
     /// The new releases.
     pub updates: Arc<Updates>,
+    /// CONFIG_DIR.
+    pub config_dir: PathBuf,
+    /// When the core started (seconds).
+    pub started: f64,
 }
 
 // ---------------------------
@@ -356,6 +361,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/state/copies", get(get_state_copies).post(post_state_copy))
         .route("/api/v1/state/copies/{name}", axum::routing::delete(delete_state_copy))
         .route("/api/v1/state/copies/{name}/restore", post(post_state_copy_restore))
+        .route("/api/v1/system", get(get_system))
         .route("/api/v1/update/check", post(post_update_check))
         .route("/api/v1/update/install", post(post_update_install))
         .route("/metrics", get(get_metrics))
@@ -1544,6 +1550,68 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
 }
 
 // ---------------------------
+//   disk_space
+// ---------------------------
+/// The space of the filesystems holding paths: one entry per filesystem, {paths, total, free}, in the order first met.
+fn disk_space(paths: &[String]) -> Vec<Value> {
+    let mut found: Vec<(u64, Vec<String>, u64, u64)> = Vec::new();
+    for path in paths {
+        let Ok(stat) = nix::sys::statvfs::statvfs(path.as_str()) else {
+            continue;
+        };
+        let id = stat.filesystem_id();
+        let size = stat.fragment_size();
+        let total = stat.blocks().saturating_mul(size);
+        let free = stat.blocks_available().saturating_mul(size);
+        match found.iter_mut().find(|(fs, ..)| *fs == id) {
+            Some(entry) => entry.1.push(path.clone()),
+            None => found.push((id, vec![path.clone()], total, free)),
+        }
+    }
+    found
+        .into_iter()
+        .map(|(_, paths, total, free)| json!({"paths": paths, "total": total, "free": free}))
+        .collect()
+}
+
+// ---------------------------
+//   get_system
+// ---------------------------
+/// The health of the install: the programs' versions, how long the core runs, the space
+/// of its folders' filesystems, the size of the history and the checks made at the start.
+async fn get_system(State(app): State<App>) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let (restic, rclone) = tokio::join!(parts.restic.version(), parts.rclone.version());
+    let config_dir = parts.config_dir.to_string_lossy().into_owned();
+    let roots = &parts.store.roots;
+    let mut folders = vec![config_dir.clone()];
+    for path in roots.repo.iter().chain(&roots.restore) {
+        if !folders.contains(path) {
+            folders.push(path.clone());
+        }
+    }
+    let disks = blocking(move || disk_space(&folders)).await.unwrap_or_default();
+    let history_size = std::fs::metadata(parts.config_dir.join(crate::consts::HISTORY_DB))
+        .map(|m| m.len())
+        .ok();
+    Json(json!({
+        "version": *VERSION,
+        "restic": restic.ok(),
+        "rclone": rclone.ok(),
+        "root": nix::unistd::geteuid().is_root(),
+        "host": parts.host,
+        "zone": cron::zone(),
+        "started": parts.started,
+        "config_dir": config_dir,
+        "history_size": history_size,
+        "disks": disks,
+        "checks": parts.checks,
+        "broken": parts.store.broken().is_some(),
+    }))
+    .into_response()
+}
+
+// ---------------------------
 //   post_update_check
 // ---------------------------
 /// Ask for the latest release now: the update state, or 502 update_check_failed.
@@ -2381,6 +2449,8 @@ pub mod tests {
                 FsPath::new("/usr/local/bin/quickrest"),
                 dir,
             ),
+            config_dir: dir.to_path_buf(),
+            started: history::now(),
         });
         let socket = dir.join("core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -2609,6 +2679,15 @@ pub mod tests {
         assert!(status["zone"]["offset"].is_string());
         assert_eq!(status["update"]["check"], true);
         assert_eq!(status["update"]["from_ui"], false);
+        // The health of the install.
+        let system = parsed(&call(socket, "GET", "/api/v1/system", &[], "").await.2);
+        assert_eq!(system["version"], json!(*VERSION));
+        assert_eq!(system["host"], "testhost");
+        assert!(system["history_size"].as_u64().is_some_and(|n| n > 0), "{system}");
+        let disk = &system["disks"][0];
+        assert!(disk["total"].as_u64().unwrap() >= disk["free"].as_u64().unwrap(), "{system}");
+        assert_eq!(disk["paths"][0], json!(dir.path().to_string_lossy()));
+        assert!(disk_space(&["/nonexistent/x".to_string()]).is_empty());
         // No release server here; installing needs the password again, then UPDATE_FROM_UI.
         assert_eq!(call(socket, "POST", "/api/v1/update/check", &[], "").await.0, 502);
         assert_eq!(call(socket, "POST", "/api/v1/update/install", &[], "").await.0, 403);
