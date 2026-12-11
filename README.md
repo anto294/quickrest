@@ -64,6 +64,11 @@ SOURCES
 sudo apt update && sudo apt install quickrest
 ```
 
+The repository is signed with a key used for nothing else, valid until 2031-12-10:
+`2269 7376 3BE7 B048 5CCC  4F7D 93A1 53B8 D27A 46D4`. The same public key is in this
+repository as `packaging/quickrest-apt.asc`; check the downloaded one with
+`gpg --show-keys /etc/apt/keyrings/quickrest.asc`.
+
 Update with `sudo apt upgrade`; remove with `sudo apt remove quickrest` (settings and data
 kept) or `sudo apt purge quickrest` (settings, data and the user removed too).
 
