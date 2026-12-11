@@ -7,7 +7,24 @@
 //   Operations
 // ---------------------------
 
-// The operations, a page at a time; the finished ones can be chosen and removed.
+// The operations loaded as a CSV file: one row each, for an audit or a spreadsheet.
+function exportOperations(ops) {
+  const iso = (seconds) => (seconds ? new Date(seconds * 1000).toISOString() : "");
+  const head = ["id", "kind", "plan", "repository", "trigger", "status", "queued", "started", "ended", "duration_s", "attempt", "files", "bytes_added", "snapshot", "error_code", "error"];
+  const rows = ops.map((op) => {
+    const s = op.summary || {};
+    return [
+      op.id, op.kind, op.plan ? planName(op.plan) : "", op.repo ? repoName(op.repo) : "", op.trigger || "", op.status,
+      iso(op.queued), iso(op.started), iso(op.ended),
+      op.started && op.ended ? Math.round(op.ended - op.started) : "",
+      op.attempt || "", s.total_files_processed ?? "", s.data_added ?? "", s.snapshot_id || "",
+      op.error_code || "", op.error || "",
+    ];
+  });
+  saveFile(csvText([head, ...rows]), datedName("quickrest-activity", "csv"), "text/csv");
+}
+
+// The operations, a page at a time; the finished ones can be chosen and removed, the ones loaded exported.
 async function operationsPane(pane) {
   const body = el("div");
   const more = button(t("action.load_more"), () => load(), "secondary");
@@ -19,7 +36,8 @@ async function operationsPane(pane) {
     draw();
   }, "secondary small danger", "trash");
   const chosen = el("span", { class: "muted small" });
-  const toolbar = el("div", { class: "actions start" }, removeChosen, chosen);
+  const exportAll = button(t("action.export_csv"), () => exportOperations(all), "secondary small", "download");
+  const toolbar = el("div", { class: "actions start" }, removeChosen, chosen, el("span", { class: "spacer" }), exportAll);
   const counted = () => {
     removeChosen.disabled = !selected.size;
     chosen.textContent = selected.size ? t("operation.chosen", { count: selected.size }) : "";

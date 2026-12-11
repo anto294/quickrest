@@ -8,7 +8,7 @@
 // ---------------------------
 
 // What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", sort: "name" } };
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set() };
 // The views: route name -> render(view).
 const VIEWS = {};
 
@@ -182,6 +182,38 @@ function problemText(problem) {
   const field = problem.field ? `${problem.field}: ` : "";
   const text = problem.params && problem.params.text ? ` (${problem.params.text})` : "";
   return `${field}${t(`error.${problem.code}`, problem.params || {})}${text}`;
+}
+
+// ---------------------------
+//   Files
+// ---------------------------
+
+// One cell of a CSV file: quoted, its quotes doubled; a text a spreadsheet would run as a
+// formula (=, +, -, @, tab, return at the start) gets a ' in front.
+function csvCell(value) {
+  let text = value === null || value === undefined ? "" : String(value);
+  if (/^[=+\-@\t\r]/.test(text) && !/^-?\d+(\.\d+)?$/.test(text)) text = `'${text}`;
+  return `"${text.replaceAll('"', '""')}"`;
+}
+
+// A CSV file of rows (arrays), lines ending in CRLF as spreadsheets expect.
+function csvText(rows) {
+  return rows.map((row) => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
+// Save text as a file named name, of the type given.
+function saveFile(text, name, type) {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const anchor = el("a", { href: url, download: name });
+  document.body.append(anchor);
+  anchor.click();
+  anchor.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// A file name with today's date: "<base>-YYYY-MM-DD.<extension>".
+function datedName(base, extension) {
+  return `${base}-${new Date().toISOString().slice(0, 10)}.${extension}`;
 }
 
 // ---------------------------

@@ -2070,8 +2070,9 @@ details > summary {
 }
 
 .plan-row {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(220px, 2.2fr) repeat(4, minmax(90px, 1fr)) auto auto;
+  grid-template-columns: auto minmax(220px, 2.2fr) repeat(4, minmax(90px, 1fr)) auto auto;
   align-items: center;
   gap: 1rem;
   background: var(--surface);
@@ -2091,6 +2092,40 @@ details > summary {
 
 .plan-row.paused {
   opacity: 0.7;
+}
+
+.plan-row.chosen {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 6%, var(--surface));
+}
+
+.plan-pick {
+  width: 1.05rem;
+  height: 1.05rem;
+  accent-color: var(--accent);
+}
+
+.tag {
+  display: inline-block;
+  padding: 0.05rem 0.5rem;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+.chosen-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid var(--accent);
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+  position: sticky;
+  top: 0.5rem;
+  z-index: 2;
 }
 
 .plan-main {
@@ -2988,6 +3023,13 @@ dialog.dialog::backdrop {
 
   .plan-main {
     grid-column: 1 / -1;
+    padding-inline-start: 1.8rem;
+  }
+
+  .plan-pick {
+    position: absolute;
+    top: 1.05rem;
+    left: 1rem;
   }
 
   .plan-actions {
