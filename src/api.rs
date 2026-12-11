@@ -1337,7 +1337,17 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
             let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
             last.insert(plan.id.clone(), (ended, good));
         }
-        Ok::<_, rusqlite::Error>(dashboard::summary(&config, &backups, &last, now, days))
+        let mut summary = dashboard::summary(&config, &backups, &last, now, days);
+        // The last size measured of each plan's repository, older than the range too.
+        for entry in summary["plans"].as_array_mut().into_iter().flatten() {
+            let id = entry["id"].as_str().unwrap_or_default().to_string();
+            let stats = history.get_meta(&format!("stats:{id}"))?;
+            entry["size"] = stats
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|s| s.get("total_size").cloned())
+                .unwrap_or(Value::Null);
+        }
+        Ok::<_, rusqlite::Error>(summary)
     })
     .await;
     match found {
@@ -2024,6 +2034,7 @@ pub mod tests {
         );
         assert_eq!(board["days"].as_array().unwrap().len(), 7);
         assert_eq!(board["plans"][0]["state"], "ok");
+        assert_eq!(board["plans"][0]["size"], 1234);
         assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
         assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
         #[allow(clippy::cast_possible_truncation)]

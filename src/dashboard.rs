@@ -3,6 +3,7 @@
 //! - the backups of each day (success, warning, failed, cancelled) and the success rate;
 //! - the use of each storage over time: for each day, the sum of the last size measured of
 //!   each plan's repository on it (engine.rs measures a repository after each backup);
+//! - for each plan, its last RECENT backups (status, when) for the page's run strip;
 //! - the state of each plan: ok, late (a scheduled run is overdue), failing (its last backup
 //!   failed), never (never backed up), manual (no schedule) or off (disabled);
 //! - the calendar: every scheduled run in a range of time, for every schedule.
@@ -25,6 +26,8 @@ pub const MAX_DAYS: i64 = 365;
 pub const CALENDAR_SPAN: i64 = 62 * 86400;
 /// The most runs the calendar lists.
 pub const CALENDAR_LIMIT: usize = 5000;
+/// The backups of a plan in its run strip.
+pub const RECENT: usize = 12;
 /// A scheduled run is overdue this long after it was due (a queue, a slow storage).
 pub const LATE_GRACE: i64 = 3 * 3600;
 
@@ -85,7 +88,16 @@ pub fn summary(
             .iter()
             .map(|plan| {
                 let (ended, good) = last.get(&plan.id).cloned().unwrap_or_default();
-                json!({"id": plan.id, "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now)})
+                let mine: Vec<&Record> = backups.iter().filter(|b| b.row.plan.as_deref() == Some(plan.id.as_str())).collect();
+                let recent: Vec<Value> = mine[mine.len().saturating_sub(RECENT)..]
+                    .iter()
+                    .map(|b| json!({"id": b.id, "status": b.row.status, "at": b.row.queued}))
+                    .collect();
+                json!({
+                    "id": plan.id,
+                    "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now),
+                    "recent": recent,
+                })
             })
             .collect::<Vec<_>>(),
     })
@@ -299,8 +311,10 @@ mod tests {
         assert_eq!(found["backups"], 4);
         assert!((found["success_rate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
         assert_eq!(found["sizes"][&disk], json!([100, 150, 170]));
-        assert_eq!(found["plans"][0], json!({"id": first.id, "state": "ok"}));
-        assert_eq!(found["plans"][1], json!({"id": second.id, "state": "never"}));
+        assert_eq!(found["plans"][0]["state"], "ok");
+        assert_eq!(found["plans"][0]["recent"].as_array().unwrap().len(), 4);
+        assert_eq!(found["plans"][0]["recent"][3]["status"], CANCELLED);
+        assert_eq!(found["plans"][1]["state"], "never");
         assert_eq!(summary(&config, &[], &BTreeMap::new(), now, 1)["success_rate"], Value::Null);
         // The calendar: the daily backup, and each plan's weekly restore test.
         #[allow(clippy::cast_possible_truncation)]
