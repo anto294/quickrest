@@ -97,6 +97,8 @@ pub const KEY: &str = "key";
 pub const RECOVERY: &str = "recovery";
 /// A restore test: a few files of the newest snapshot read back and compared.
 pub const VERIFY: &str = "verify";
+/// A command of the restic console (params "args", checked by console::check_command).
+pub const COMMAND: &str = "command";
 /// The kinds that take a place among max_concurrent.
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
@@ -691,6 +693,7 @@ impl Engine {
                 KEY => self.key(&op).await,
                 RECOVERY => self.recovery(&op).await,
                 VERIFY => self.verify(&op).await,
+                COMMAND => self.command(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
@@ -1460,6 +1463,41 @@ impl Engine {
         }
         if record {
             self.tested(&repo, true, "").await;
+        }
+        Ok(())
+    }
+
+    /// A command of the restic console on a repository, alone on it. The words are checked
+    /// again here, whoever queued them. Its output goes to the operation's log only (the
+    /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
+    async fn command(&self, op: &Operation) -> OpResult<()> {
+        let words: Vec<String> = lock(&op.params)
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let args = crate::console::check_command(&words).map_err(|code| OpError::failed(code, ""))?;
+        let (repo, target) = self.repo(&op.repo)?;
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
+        let mut on_text = |text: &str| {
+            let mut state = lock(&op.state);
+            if state.log.len() >= OP_LOG_LINES {
+                state.log.pop_front();
+            }
+            state.log.push_back(text.to_string());
+        };
+        let outcome = self
+            .restic
+            .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: false,
+            });
         }
         Ok(())
     }

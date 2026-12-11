@@ -3456,3 +3456,45 @@ dialog.dialog::backdrop {
 .setting-group > .disk + .disk {
   border-top: 1px solid var(--border);
 }
+
+/* ---------------------------
+   The restic console
+   --------------------------- */
+.console-output {
+  margin: 0;
+  min-height: 16rem;
+  max-height: 50vh;
+  overflow: auto;
+  padding: 0.8rem 0.9rem;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 0.8rem;
+  line-height: 1.45;
+  /* Tables of restic keep their columns: the pane scrolls sideways. */
+  white-space: pre;
+}
+
+.console-line.prompt {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.console-line.bad {
+  color: var(--danger);
+}
+
+.console-line.muted {
+  color: var(--muted);
+}
+
+.console-line-input {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.console-line-input input {
+  flex: 1;
+}

@@ -43,7 +43,9 @@ use crate::consts::{
 };
 use crate::cron;
 use crate::dashboard;
-use crate::engine::{BACKUP, CHECK, Engine, FORGET, Hold, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
+use crate::engine::{
+    BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY,
+};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
 use crate::paths::{self, browse, check_local_repo};
@@ -1383,17 +1385,38 @@ async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response
 // ---------------------------
 //   plan_operation
 // ---------------------------
-/// Run a plan's backup now, or its retention alone.
-async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, String)>) -> Response {
+/// Run a plan's backup now, its retention alone, or a command of the restic console
+/// ({args: [words], repo: one of the plan's repositories, its main one when left out}).
+async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, String)>, body: Bytes) -> Response {
     let kind = match op.as_str() {
         "run" => BACKUP,
         "forget" => FORGET,
+        "command" => COMMAND,
         _ => return error(404, "not_found"),
     };
-    let Some(plan) = app.parts.store.config().plan(&id).cloned() else {
+    let config = app.parts.store.config();
+    let Some(plan) = config.plan(&id).cloned() else {
         return error(404, "not_found");
     };
-    submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
+    if kind != COMMAND {
+        return submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await;
+    }
+    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+        return error(400, "invalid_json");
+    };
+    let repo = data.get("repo").and_then(Value::as_str).unwrap_or(&plan.id).to_string();
+    if !config.repos.iter().any(|r| r.id == repo && r.plan == plan.id) {
+        return error(404, "repo_unknown");
+    }
+    let words: Vec<String> = data
+        .get("args")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    match crate::console::check_command(&words) {
+        Ok(args) => submit(&app.parts, COMMAND, &repo, Some(&plan.id), json!({"args": args})).await,
+        Err(code) => error(400, code),
+    }
 }
 
 // ---------------------------
@@ -3361,6 +3384,63 @@ pub mod tests {
             .collect();
         assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
         assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
+        core.stop.cancel();
+    }
+
+    /// The restic console runs what is on its list on the plan's repositories, and refuses
+    /// the rest before anything is queued.
+    #[tokio::test]
+    async fn restic_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "P", "storage": storage, "path": "p", "paths": [data]}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        idle(&core).await;
+        let path = format!("/api/v1/plans/{plan}/command");
+        let command = |args: Value| json!({"args": args}).to_string();
+        let (status, _, body) = call(socket, "POST", &path, &[], &command(json!(["restic", "snapshots", "--json"]))).await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await;
+        let record = parsed(&body);
+        assert_eq!(record["kind"], "command", "{record}");
+        assert_eq!(record["status"], SUCCESS, "{record}");
+        assert_eq!(record["log"][1], "$ restic snapshots --json", "{record}");
+        assert_eq!(record["log"][2], "[]", "the output, in the log");
+        for (args, code) in [
+            (json!(["restore", "latest", "--target", "/"]), "command_not_allowed"),
+            (json!(["snapshots", "--password-command=sh"]), "flag_not_allowed"),
+            (json!(["snapshots", "-o", "rclone.program=/bin/sh"]), "flag_not_allowed"),
+            (json!(["cat", "masterkey"]), "argument_not_allowed"),
+            (json!([]), "command_empty"),
+        ] {
+            let (status, _, body) = call(socket, "POST", &path, &[], &command(args.clone())).await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (400, json!(code)), "{args}");
+        }
+        let elsewhere = json!({"args": ["snapshots"], "repo": "zzzz9999"}).to_string();
+        assert_eq!(call(socket, "POST", &path, &[], &elsewhere).await.0, 404);
+        assert_eq!(call(socket, "POST", &path, &[], "[").await.0, 400);
+        assert_eq!(
+            call(
+                socket,
+                "POST",
+                "/api/v1/plans/zzzz9999/command",
+                &[],
+                &command(json!(["version"]))
+            )
+            .await
+            .0,
+            404
+        );
         core.stop.cancel();
     }
 

@@ -322,6 +322,7 @@ async function planPage(view, id, tab) {
     menu(t("action.more"), [
       plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
       plan.forget ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
+      advancedMode() ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
       [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],

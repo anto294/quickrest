@@ -14,6 +14,7 @@ pub mod api;
 pub mod assets;
 pub mod auth;
 pub mod config;
+pub mod console;
 pub mod consts;
 pub mod core;
 pub mod cron;
