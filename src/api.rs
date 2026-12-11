@@ -544,6 +544,10 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
                     "repo_init_failed",
                 ));
             }
+            // Only a creation that happened is in the audit log.
+            parts
+                .logs
+                .add(SOURCE_AUDIT, &format!("Repository {} created ({})", repo.name, repo.url));
             // A new repository gets its recovery key at once; one that failed shows in the kit's state.
             let _ = parts.engine.submit(RECOVERY, &repo.id, None, "auto", Value::Null).await;
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
@@ -588,9 +592,9 @@ async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value
 /// repository that went missing is never created again unasked: it may be a disk not
 /// mounted). The creation is in the audit log.
 async fn test_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
-    let Some(repo) = app.parts.store.config().repo(&id).cloned() else {
+    if app.parts.store.config().repo(&id).is_none() {
         return error(404, "not_found");
-    };
+    }
     let create = if body.is_empty() {
         false
     } else {
@@ -599,12 +603,6 @@ async fn test_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) 
             Err(response) => return response,
         }
     };
-    if create {
-        app.parts.logs.add(
-            SOURCE_AUDIT,
-            &format!("Repository {} created again if missing ({})", repo.name, repo.url),
-        );
-    }
     Json(test_and_record(&app.parts, &id, create).await).into_response()
 }
 
@@ -3426,6 +3424,20 @@ pub mod tests {
         let (_, _, body) = call(socket, "POST", &test, &[], &json!({"create": true}).to_string()).await;
         assert_eq!(parsed(&body)["state"], "ok", "{body:?}");
         assert!(dir.path().join("repos/disk/p/config").exists());
+        // Asked again, nothing is created, and the audit says nothing was.
+        let created = || {
+            core.parts
+                .logs
+                .since(0)
+                .into_iter()
+                .filter(|l| l.source == SOURCE_AUDIT && l.text.starts_with("Repository "))
+                .count()
+        };
+        let before = created();
+        assert!(before >= 1);
+        let (_, _, body) = call(socket, "POST", &test, &[], &json!({"create": true}).to_string()).await;
+        assert_eq!(parsed(&body)["state"], "ok", "{body:?}");
+        assert_eq!(created(), before);
         core.stop.cancel();
     }
 
