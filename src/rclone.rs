@@ -12,6 +12,11 @@
 //!
 //! The sftp type always gets known_hosts_file (the known_hosts of quickrest's home): without
 //! it rclone accepts any host key. A host must be added there before its remote can work.
+//!
+//! A Jottacloud remote signs in with a single-use personal login token, which rclone takes
+//! only in its own setup: jottacloud_login runs that setup in a file of its own, with the
+//! token on stdin (never in a command line), and returns the OAuth token it got. Every
+//! Jottacloud section gets configVersion 1, the version of that sign-in.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -32,6 +37,14 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 pub const TOKEN: &str = "token";
 /// The output of rclone kept at most.
 const OUTPUT_LIMIT: u64 = 4 * 1024 * 1024;
+/// The page's option holding a Jottacloud personal login token: exchanged, never kept.
+pub const LOGIN_TOKEN: &str = "login_token";
+/// The rclone type that signs in with a login token.
+pub const JOTTACLOUD: &str = "jottacloud";
+/// The options a Jottacloud sign-in sets, kept from its section.
+const LOGIN_KEPT: [&str; 3] = [TOKEN, "tokenURL", "client_id"];
+/// The longest login token taken.
+const LOGIN_TOKEN_LIMIT: usize = 8192;
 
 // ---------------------------
 //   RcloneError
@@ -106,12 +119,23 @@ impl Rclone {
 
     /// Run rclone: its exit code, stdout and stderr.
     async fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(i32, String, String), RcloneError> {
+        self.run_with(args, stdin, &[]).await
+    }
+
+    /// Run rclone with more environment variables: its exit code, stdout and stderr.
+    async fn run_with(
+        &self,
+        args: &[&str],
+        stdin: Option<&[u8]>,
+        more_env: &[(&str, &str)],
+    ) -> Result<(i32, String, String), RcloneError> {
         let mut command = Command::new(&self.binary);
         command
             .args(&self.prefix)
             .args(args)
             .env_clear()
             .envs(self.env.clone())
+            .envs(more_env.iter().copied())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
@@ -186,6 +210,9 @@ impl Rclone {
             }
             if remote.kind == "sftp" {
                 section.insert("known_hosts_file".into(), self.known_hosts.to_string_lossy().into_owned());
+            }
+            if remote.kind == JOTTACLOUD {
+                section.insert("configVersion".into(), "1".into());
             }
             let _ = writeln!(text, "[{}]", remote.name);
             for (key, value) in section {
@@ -280,6 +307,55 @@ impl Rclone {
         let more = found.len() > limit;
         found.truncate(limit);
         Ok((found, more))
+    }
+
+    /// Sign in to Jottacloud with a personal login token: the options of the remote (TOKEN,
+    /// tokenURL, client_id). The token goes to rclone on stdin; the setup's file is removed.
+    pub async fn jottacloud_login(&self, login_token: &str) -> Result<BTreeMap<String, String>, RcloneError> {
+        let login_token = login_token.trim();
+        let valid = |c: char| c.is_ascii_alphanumeric() || "+/=_-".contains(c);
+        if login_token.is_empty() || login_token.len() > LOGIN_TOKEN_LIMIT || !login_token.chars().all(valid) {
+            return Err(RcloneError::new("not a login token", "login_token_invalid"));
+        }
+        let folder = self.conf.parent().map_or_else(|| PathBuf::from("/"), PathBuf::from);
+        let file = folder.join(format!("login-{}.conf", crate::random::token(16)));
+        let file_text = file.to_string_lossy().into_owned();
+        let answer = format!("config_login_token={login_token}\0");
+        let _ = tokio::fs::create_dir_all(&folder).await;
+        let ran = self
+            .run_with(
+                &[
+                    "config",
+                    "create",
+                    "quickrest-login",
+                    JOTTACLOUD,
+                    "config_type=standard",
+                    "--non-interactive",
+                    "--config",
+                    &file_text,
+                ],
+                Some(answer.as_bytes()),
+                &[("QR_ARGS_STDIN", "1")],
+            )
+            .await;
+        let read = tokio::fs::read_to_string(&file).await.unwrap_or_default();
+        let _ = tokio::fs::remove_file(&file).await;
+        let (code, _, err) = ran?;
+        let found: BTreeMap<String, String> = read
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .map(|(key, value)| (key.trim().to_string(), value.trim().to_string()))
+            .filter(|(key, value)| LOGIN_KEPT.contains(&key.as_str()) && !value.is_empty())
+            .collect();
+        if found.get(TOKEN).is_some_and(|t| t.starts_with('{')) {
+            return Ok(found);
+        }
+        let last = err
+            .trim()
+            .lines()
+            .last()
+            .map_or_else(|| format!("rclone exited with code {code}"), str::to_string);
+        Err(RcloneError::new(last, "login_failed"))
     }
 
     /// The version of rclone.
@@ -384,5 +460,37 @@ pub mod tests {
         );
         assert_eq!(absent.version().await.unwrap_err().code, "rclone_missing");
         assert_eq!(absent.obscure("x").await.unwrap_err().code, "rclone_missing");
+    }
+
+    #[tokio::test]
+    async fn signs_in_to_jottacloud_with_a_login_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let rclone = fake_rclone(dir.path());
+        let found = rclone.jottacloud_login(" Zm9vYmFy== ").await.unwrap();
+        assert_eq!(found["client_id"], "jottacli");
+        assert_eq!(found["tokenURL"], "https://id.example/token");
+        assert!(found[TOKEN].starts_with('{') && found[TOKEN].contains("Zm9vYmFy=="));
+        assert!(!found.contains_key("configVersion") && !found.contains_key("type"));
+        // The setup's own file is gone.
+        let left: Vec<_> = std::fs::read_dir(dir.path().join("rclone")).unwrap().flatten().collect();
+        assert!(left.is_empty(), "{left:?}");
+        let refused = rclone.jottacloud_login("bad-token").await.unwrap_err();
+        assert_eq!(refused.code, "login_failed");
+        assert!(refused.text.contains("invalid_grant"));
+        for wrong in ["", "has space", "x;rm", &"a".repeat(LOGIN_TOKEN_LIMIT + 1)] {
+            assert_eq!(rclone.jottacloud_login(wrong).await.unwrap_err().code, "login_token_invalid");
+        }
+        // Every Jottacloud section says which sign-in made it.
+        let mut remote = remote("aaaa2222", "jotta", JOTTACLOUD);
+        remote.secret_names = vec![TOKEN.into()];
+        let secrets = [(
+            "aaaa2222".to_string(),
+            [(TOKEN.to_string(), "{}".to_string())].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+        rclone.write(&[remote], &secrets, &BTreeSet::new()).await.unwrap();
+        let text = std::fs::read_to_string(&rclone.conf).unwrap();
+        assert!(text.contains("configVersion = 1\n"), "{text}");
     }
 }

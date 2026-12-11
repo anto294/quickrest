@@ -132,6 +132,24 @@ PRESETS = {
     "jottacloud": {"hard_delete": "true"},
 }
 
+# Options of quickrest's own, put before rclone's: {backend: [option]}. A Jottacloud
+# storage signs in with a single-use personal login token, which rclone can only take in
+# its interactive setup: the core exchanges it (rclone.rs) and keeps the OAuth token.
+LOGIN_TOKEN = "login_token"
+EXTRA_OPTIONS = {
+    "jottacloud": [
+        {
+            "name": LOGIN_TOKEN,
+            "help": "Personal login token, made at https://www.jottacloud.com/web/secure. Used once to sign in, then forgotten; set a new one to sign in again.",
+            "type": "string",
+            "secret": True,
+        }
+    ],
+}
+
+# Options the page shows among the advanced ones, since quickrest sets them itself.
+SET_BY_QUICKREST = {("jottacloud", "client_id"), ("jottacloud", "client_secret")}
+
 # Defaults rclone takes from the machine that runs this script (the current user): left
 # out, so the file is the same wherever it is built. At run time rclone runs as root.
 MACHINE_DEFAULTS = {("ftp", "user"), ("sftp", "user")}
@@ -186,7 +204,7 @@ def option_of(option, presets, kind):
     for key, flag in (("required", "Required"), ("advanced", "Advanced"), ("exclusive", "Exclusive")):
         if option.get(flag):
             found[key] = True
-    if option.get("Hide"):
+    if option.get("Hide") or (kind, option["Name"]) in SET_BY_QUICKREST:
         found["advanced"] = True
     if option["Name"] in presets:
         found["preset"] = presets[option["Name"]]
@@ -227,7 +245,8 @@ def main():
                 "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
                 "description": first_paragraph(backend["Description"]),
                 "category": category,
-                "options": [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
+                "options": EXTRA_OPTIONS.get(kind, [])
+                + [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
             }
         )
     providers.sort(key=lambda p: p["type"])

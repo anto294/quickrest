@@ -4,6 +4,16 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-11
+
+### Added
+
+- Each install can have a name (Settings, General): shown under QuickRest in the page and in the tab's title, and in front of every notification and email ("[Office] …"), to tell several installs apart.
+
+### Fixed
+
+- Jottacloud storages work: the page takes a personal login token, which the core exchanges with rclone (the token on stdin, never in a command line) for the OAuth token, and rclone.conf gets the `configVersion` rclone requires. Before, the page pointed to `rclone authorize`, which Jottacloud does not support.
+
 ## [0.1.0] - 2026-12-11
 
 First release, under heavy development: its first real installations are its test against real restic repositories. Keep an independent backup until a restore has been tried.
@@ -51,5 +61,6 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.1.1...HEAD
+[0.1.1]: https://github.com/anto294/quickrest/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anto294/quickrest/releases/tag/v0.1.0

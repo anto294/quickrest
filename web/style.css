@@ -478,6 +478,22 @@ body.app.nav-collapsed {
   padding: 0.2rem 0.5rem;
 }
 
+.brand-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  line-height: 1.15;
+}
+
+.brand .instance {
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 #nav {
   display: flex;
   flex-direction: column;

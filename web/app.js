@@ -24,8 +24,24 @@ const POLL_MS = 4000;
 // Read the configuration.
 async function loadConfig() {
   const answer = await api("GET", "/api/v1/config");
-  if (answer.ok) STATE.config = answer.data;
+  if (answer.ok) {
+    STATE.config = answer.data;
+    showInstance();
+  }
   return answer.ok;
+}
+
+// The name of this install, if it has one.
+function instanceName() {
+  return (STATE.config && STATE.config.settings && STATE.config.settings.instance_name) || "";
+}
+
+// Show the instance's name under the product's, and in the tab's title.
+function showInstance() {
+  const node = document.getElementById("instance");
+  node.textContent = instanceName();
+  node.hidden = !instanceName();
+  document.title = `${document.getElementById("title").textContent || "QuickRest"} · ${instanceName() || "QuickRest"}`;
 }
 
 // Read the status (operations, plans' last runs, kit, checks).
@@ -122,7 +138,7 @@ function go(path) {
 // Set the title, the crumb and the actions of the top bar.
 function setHeader(title, crumb = null, ...actions) {
   document.getElementById("title").textContent = title;
-  document.title = `${title} · QuickRest`;
+  document.title = `${title} · ${instanceName() || "QuickRest"}`;
   const crumbNode = clear(document.getElementById("crumb"));
   if (crumb) crumbNode.append(link(`#/${crumb[0]}`, crumb[1]));
   clear(document.getElementById("actions")).append(...actions);

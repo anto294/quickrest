@@ -45,6 +45,7 @@ use crate::keys::{self, KeyChangeError};
 use crate::paths::{self, browse, check_local_repo};
 use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
+use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery;
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::store::{Store, StoreError};
@@ -1034,6 +1035,10 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(data) => data,
         Err(response) => return response,
     };
+    let data = match sign_in(&app.parts, data).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
     let storage = match app.parts.store.save_storage(id, &data).await {
         Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
@@ -1041,6 +1046,51 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
     let tested = test_storage_now(&app.parts, &storage.id).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
     (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
+}
+
+// ---------------------------
+//   sign_in
+// ---------------------------
+/// A Jottacloud storage sent with a personal login token: the token exchanged for the OAuth
+/// token rclone needs, which goes into its secrets (client_id into its options). The login
+/// token itself is never kept, for any storage.
+async fn sign_in(parts: &Parts, mut data: Value) -> Result<Value, Response> {
+    let jottacloud = data.get("kind").and_then(Value::as_str) == Some("rclone")
+        && data.get("rclone_type").and_then(Value::as_str) == Some(JOTTACLOUD);
+    let login = data
+        .get_mut("secrets")
+        .and_then(Value::as_object_mut)
+        .and_then(|secrets| secrets.remove(LOGIN_TOKEN));
+    let login = match login {
+        Some(Value::String(login)) if jottacloud && !login.trim().is_empty() => login,
+        _ => return Ok(data),
+    };
+    match parts.store.rclone.jottacloud_login(&login).await {
+        Ok(found) => {
+            for (key, value) in found {
+                let place = if key == "client_id" { "options" } else { "secrets" };
+                if !data.get(place).is_some_and(Value::is_object) {
+                    data[place] = json!({});
+                }
+                data[place][key] = Value::String(value);
+            }
+            parts
+                .logs
+                .add(SOURCE_RCLONE, "Jottacloud: signed in with a personal login token");
+            Ok(data)
+        }
+        Err(err) => {
+            let text = Redactor::new([login.as_str()]).apply(&err.text);
+            parts
+                .logs
+                .add(SOURCE_RCLONE, &format!("ERROR: Jottacloud sign-in failed: {text}"));
+            Err(error_with(
+                400,
+                err.code,
+                &json!([{"field": format!("secrets.{LOGIN_TOKEN}"), "code": err.code, "params": {}}]),
+            ))
+        }
+    }
 }
 
 // ---------------------------
@@ -2667,6 +2717,37 @@ pub mod tests {
         assert_eq!(
             (listing["folders"].clone(), listing["repo"].clone()),
             (json!([]), json!(false))
+        );
+        // Jottacloud: the login token is exchanged, never kept; a refused one saves nothing.
+        let jotta = |token: &str| {
+            json!({"name": "Jotta", "kind": "rclone", "rclone_type": "jottacloud", "options": {"hard_delete": "true"},
+                "secrets": {"login_token": token}})
+            .to_string()
+        };
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &jotta("bad-token")).await;
+        let body = parsed(&body);
+        assert_eq!((status, body["error"].clone()), (400, json!("login_failed")), "{body}");
+        assert_eq!(body["problems"][0]["field"], "secrets.login_token");
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &jotta("Zm9vYmFy")).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let body = parsed(&body);
+        let jotta_id = body["storage"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["storage"]["options"]["client_id"], "jottacli");
+        let names = body["storage"]["secret_names"].clone();
+        assert!(
+            names.as_array().unwrap().contains(&json!("token")) && !names.to_string().contains("login"),
+            "{names}"
+        );
+        let conf = std::fs::read_to_string(&core.parts.store.rclone.conf).unwrap();
+        assert!(
+            conf.contains("at-Zm9vYmFy") && conf.contains("configVersion = 1") && !conf.contains("login_token"),
+            "{conf}"
+        );
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/v1/storages/{jotta_id}"), &[], "")
+                .await
+                .0,
+            200
         );
         let document = json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "bad.example.com", "user": "u"}});
         let (_, _, body) = call(

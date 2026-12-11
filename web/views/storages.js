@@ -162,7 +162,9 @@ function storageForm(kind, existing, onsaved) {
         return;
       }
       const all = optionsFor(backend, provider);
-      if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
+      // A login token (Jottacloud) signs in from the page; other OAuth services need rclone authorize.
+      if (all.some((o) => o.name === "login_token")) optionsBox.append(banner("info", t("storage.login_token_help")));
+      else if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
       const basic = all.filter((o) => !o.advanced);
       const advanced = all.filter((o) => o.advanced);
       const add = (option, box) => {
