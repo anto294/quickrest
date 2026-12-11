@@ -349,6 +349,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/plans", post(save_new_plan))
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
+        .route("/api/v1/plans/{plan}/command/write", post(plan_write_command))
         .route("/api/v1/operations", get(get_operations))
         .route("/api/v1/operations/remove", post(post_remove_operations))
         .route("/api/v1/operations/{op}", get(get_operation))
@@ -1402,21 +1403,42 @@ async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response
 // ---------------------------
 /// Run a plan's backup now, its retention alone, or a command of the restic console
 /// ({args: [words], repo: one of the plan's repositories, its main one when left out}).
+/// A console command that changes the repository is refused here: it goes to
+/// plan_write_command, behind the password.
 async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, String)>, body: Bytes) -> Response {
     let kind = match op.as_str() {
         "run" => BACKUP,
         "forget" => FORGET,
-        "command" => COMMAND,
+        "command" => return console_command(&app, &id, &body, false).await,
         _ => return error(404, "not_found"),
     };
-    let config = app.parts.store.config();
-    let Some(plan) = config.plan(&id).cloned() else {
+    let Some(plan) = app.parts.store.config().plan(&id).cloned() else {
         return error(404, "not_found");
     };
-    if kind != COMMAND {
-        return submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await;
-    }
-    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+    submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
+}
+
+// ---------------------------
+//   plan_write_command
+// ---------------------------
+/// A command of the restic console that may change the repository (tag, forget, prune,
+/// repair): its path is in REAUTH_PATHS, so the password (and code) were checked just now.
+async fn plan_write_command(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    console_command(&app, &id, &body, true).await
+}
+
+// ---------------------------
+//   console_command
+// ---------------------------
+/// Queue a command of the restic console on one of the plan's repositories, when
+/// console::check_command lets it through; one that changes the repository only when
+/// reauthenticated, and written to the audit log.
+async fn console_command(app: &App, id: &str, body: &[u8], reauthenticated: bool) -> Response {
+    let config = app.parts.store.config();
+    let Some(plan) = config.plan(id).cloned() else {
+        return error(404, "not_found");
+    };
+    let Ok(data) = serde_json::from_slice::<Value>(body) else {
         return error(400, "invalid_json");
     };
     let repo = data.get("repo").and_then(Value::as_str).unwrap_or(&plan.id).to_string();
@@ -1429,7 +1451,16 @@ async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
         .unwrap_or_default();
     match crate::console::check_command(&words) {
-        Ok(args) => submit(&app.parts, COMMAND, &repo, Some(&plan.id), json!({"args": args})).await,
+        Ok((_, true)) if !reauthenticated => error(403, "reauth_required"),
+        Ok((args, writes)) => {
+            if writes {
+                // Debug quoting: a word cannot add a line of its own to the log.
+                app.parts
+                    .logs
+                    .add(SOURCE_AUDIT, &format!("Console on {repo}: restic {args:?}"));
+            }
+            submit(&app.parts, COMMAND, &repo, Some(&plan.id), json!({"args": args})).await
+        }
         Err(code) => error(400, code),
     }
 }
@@ -3448,6 +3479,33 @@ pub mod tests {
             let (status, _, body) = call(socket, "POST", &path, &[], &command(args.clone())).await;
             assert_eq!((status, parsed(&body)["error"].clone()), (400, json!(code)), "{args}");
         }
+        // What changes the repository: only on the write path, behind the password.
+        let tag = command(json!(["tag", "--add", "kept", "latest"]));
+        let (status, _, body) = call(socket, "POST", &path, &[], &tag).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        let write = format!("{path}/write");
+        let (status, _, body) = call(socket, "POST", &write, &[], &tag).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        let reauth = [(HEADER_REAUTH, "1")];
+        let (status, _, body) = call(socket, "POST", &write, &reauth, &tag).await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        idle(&core).await;
+        let (status, _, body) = call(socket, "POST", &write, &reauth, &command(json!(["key", "passwd"]))).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("argument_not_allowed")));
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            audit
+                .iter()
+                .any(|l| l.contains(r#"restic ["tag", "--add", "kept", "latest"]"#)),
+            "{audit:?}"
+        );
         let elsewhere = json!({"args": ["snapshots"], "repo": "zzzz9999"}).to_string();
         assert_eq!(call(socket, "POST", &path, &[], &elsewhere).await.0, 404);
         assert_eq!(call(socket, "POST", &path, &[], "[").await.0, 400);

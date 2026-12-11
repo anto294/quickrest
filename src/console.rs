@@ -2,10 +2,13 @@
 //! repositories as an operation, its output in the operation's log.
 //!
 //! The core runs as root, so the console is no shell and no free restic: the words come as
-//! a list (never through a shell), and each must be on a closed list. The subcommands are
-//! those that only read the repository, plus `unlock` (stale locks only); no flag that
+//! a list (never through a shell), and each must be on a closed list. Most subcommands only
+//! read the repository, plus `unlock` (stale locks only). A few change it (`tag`, `forget`,
+//! `prune`, `repair index|snapshots`): check_command says so, and the API runs those only
+//! on a request whose password (and one-time code) the gateway checked again. No flag that
 //! starts a program (`--password-command`, `-o rclone.program=...`), names another
-//! repository or key, or writes to the host (`restore`, `dump`, `mount`, `backup`) can get
+//! repository or key, writes to the host (`restore`, `dump`, `mount`, `backup`,
+//! `repair packs`), changes a key, or is marked unsafe by restic (`--unsafe-*`) can get
 //! through. The repository, its password and its options are QuickRest's, as for every
 //! other operation.
 
@@ -44,6 +47,7 @@ const COMMANDS: &[Command] = &[
         ],
         pick: true,
         first: None,
+        writes: false,
     },
     Command {
         name: "ls",
@@ -57,6 +61,7 @@ const COMMANDS: &[Command] = &[
         ],
         pick: true,
         first: None,
+        writes: false,
     },
     Command {
         name: "find",
@@ -79,54 +84,137 @@ const COMMANDS: &[Command] = &[
         ],
         pick: true,
         first: None,
+        writes: false,
     },
     Command {
         name: "diff",
         flags: &[("--metadata", false)],
         pick: false,
         first: None,
+        writes: false,
     },
     Command {
         name: "stats",
         flags: &[("--mode", true)],
         pick: true,
         first: None,
+        writes: false,
     },
     Command {
         name: "check",
         flags: &[("--read-data", false), ("--read-data-subset", true), ("--with-cache", false)],
         pick: false,
         first: None,
+        writes: false,
     },
     Command {
         name: "list",
         flags: &[],
         pick: false,
         first: Some(&["blobs", "packs", "index", "snapshots", "keys", "locks"]),
+        writes: false,
     },
     Command {
         name: "cat",
         flags: &[],
         pick: false,
         first: Some(&["config", "snapshot"]),
+        writes: false,
     },
     Command {
         name: "key",
         flags: &[],
         pick: false,
         first: Some(&["list"]),
+        writes: false,
     },
     Command {
         name: "unlock",
         flags: &[],
         pick: false,
         first: None,
+        writes: false,
+    },
+    Command {
+        name: "tag",
+        flags: &[("--add", true), ("--remove", true), ("--set", true)],
+        pick: true,
+        first: None,
+        writes: true,
+    },
+    Command {
+        name: "forget",
+        flags: &[
+            ("--keep-last", true),
+            ("-l", true),
+            ("--keep-hourly", true),
+            ("-H", true),
+            ("--keep-daily", true),
+            ("-d", true),
+            ("--keep-weekly", true),
+            ("-w", true),
+            ("--keep-monthly", true),
+            ("-m", true),
+            ("--keep-yearly", true),
+            ("-y", true),
+            ("--keep-within", true),
+            ("--keep-within-hourly", true),
+            ("--keep-within-daily", true),
+            ("--keep-within-weekly", true),
+            ("--keep-within-monthly", true),
+            ("--keep-within-yearly", true),
+            ("--keep-tag", true),
+            ("--compact", false),
+            ("-c", false),
+            ("--group-by", true),
+            ("-g", true),
+            ("--dry-run", false),
+            ("-n", false),
+            ("--prune", false),
+            ("--max-unused", true),
+            ("--max-repack-size", true),
+            ("--repack-cacheable-only", false),
+            ("--repack-uncompressed", false),
+            ("--repack-smaller-than", true),
+        ],
+        pick: true,
+        first: None,
+        writes: true,
+    },
+    Command {
+        name: "prune",
+        flags: &[
+            ("--dry-run", false),
+            ("-n", false),
+            ("--max-unused", true),
+            ("--max-repack-size", true),
+            ("--repack-cacheable-only", false),
+            ("--repack-uncompressed", false),
+            ("--repack-smaller-than", true),
+        ],
+        pick: false,
+        first: None,
+        writes: true,
+    },
+    Command {
+        name: "repair",
+        flags: &[
+            ("--read-all-packs", false),
+            ("--dry-run", false),
+            ("-n", false),
+            ("--forget", false),
+        ],
+        pick: false,
+        // Not "packs": it writes the packs it saves into the folder it runs in.
+        first: Some(&["index", "snapshots"]),
+        writes: true,
     },
     Command {
         name: "version",
         flags: &[],
         pick: false,
         first: None,
+        writes: false,
     },
 ];
 
@@ -143,6 +231,8 @@ struct Command {
     pick: bool,
     /// The words its first argument may be, when they are a closed set.
     first: Option<&'static [&'static str]>,
+    /// Whether it changes the repository (run only after the password is checked again).
+    writes: bool,
 }
 
 // ---------------------------
@@ -157,14 +247,14 @@ pub fn names() -> Vec<&'static str> {
 // ---------------------------
 //   check_command
 // ---------------------------
-/// The words of a restic command, when the console may run them; else the code of why not.
-/// "restic" in front is dropped. A flag's value goes after "=" or as the next word; after
+/// The words of a restic command, when the console may run them, and whether it changes
+/// the repository; else the code of why not. "restic" in front is dropped. A flag's value goes after "=" or as the next word; after
 /// "--" every word is an argument.
 ///
 /// # Errors
 /// `command_empty`, `command_too_long`, `command_not_allowed` (the subcommand),
 /// `flag_not_allowed` or `argument_not_allowed`.
-pub fn check_command(words: &[String]) -> Result<Vec<String>, &'static str> {
+pub fn check_command(words: &[String]) -> Result<(Vec<String>, bool), &'static str> {
     let words: Vec<&String> = words.iter().skip_while(|w| w.as_str() == "restic").collect();
     if words.is_empty() {
         return Err("command_empty");
@@ -223,7 +313,7 @@ pub fn check_command(words: &[String]) -> Result<Vec<String>, &'static str> {
             _ => return Err("argument_not_allowed"),
         }
     }
-    Ok(words.into_iter().cloned().collect())
+    Ok((words.into_iter().cloned().collect(), command.writes))
 }
 
 // ---------------------------
@@ -258,14 +348,31 @@ mod tests {
             "unlock",
             "version",
         ] {
-            assert!(check_command(&words(line)).is_ok(), "{line}");
+            assert_eq!(check_command(&words(line)).map(|(_, writes)| writes), Ok(false), "{line}");
         }
-        assert_eq!(check_command(&words("restic snapshots -q")).unwrap(), ["snapshots", "-q"]);
+        assert_eq!(check_command(&words("restic snapshots -q")).unwrap().0, ["snapshots", "-q"]);
         // A value given as the next word may look like a flag: it is only a value.
         assert!(check_command(&words("snapshots --host -o")).is_ok());
     }
 
-    /// Nothing that writes, starts a program, names another repository or key, or is
+    /// What changes the repository goes through too, marked as such.
+    #[test]
+    fn writing_commands_are_marked() {
+        for line in [
+            "tag --add keep abc123",
+            "tag --set a,b --host nas",
+            "forget abc123 def456",
+            "forget --keep-last 3 --prune -n",
+            "forget -H 24 --keep-within=1y --group-by host --tag daily",
+            "prune --max-unused=10% --dry-run",
+            "repair index --read-all-packs",
+            "repair snapshots --forget -n",
+        ] {
+            assert_eq!(check_command(&words(line)).map(|(_, writes)| writes), Ok(true), "{line}");
+        }
+    }
+
+    /// Nothing that writes to the host, starts a program, names another repository or key, or is
     /// not on the list.
     #[test]
     fn everything_else_is_refused() {
@@ -276,8 +383,14 @@ mod tests {
             ("dump latest /etc/shadow", "command_not_allowed"),
             ("backup /etc", "command_not_allowed"),
             ("mount /mnt", "command_not_allowed"),
-            ("forget --keep-last 1", "command_not_allowed"),
-            ("prune", "command_not_allowed"),
+            ("forget --unsafe-allow-remove-all", "flag_not_allowed"),
+            ("prune --unsafe-recover-no-free-space x", "flag_not_allowed"),
+            ("repair packs abc", "argument_not_allowed"),
+            ("repair", "argument_not_allowed"),
+            ("tag --add x -o rclone.program=sh", "flag_not_allowed"),
+            ("key remove abc", "argument_not_allowed"),
+            ("rebuild-index", "command_not_allowed"),
+            ("rewrite --exclude x", "command_not_allowed"),
             ("self-update", "command_not_allowed"),
             ("init", "command_not_allowed"),
             ("SNAPSHOTS", "command_not_allowed"),

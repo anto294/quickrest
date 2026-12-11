@@ -1500,7 +1500,7 @@ async fn reauthenticate(gateway: &Gateway, headers: &HeaderMap, address: &str) -
         Ok(Ok(true)) => None,
         Ok(Ok(false)) => {
             gateway.failed_login(address);
-            gateway.event(address, "Wrong password or code for a key operation");
+            gateway.event(address, "Wrong password or code for a protected operation");
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             Some(error(403, "reauth_wrong"))
         }
@@ -2020,6 +2020,20 @@ mod tests {
         assert_eq!(
             (status, serde_json::from_str::<Value>(&body).unwrap()["key"].clone()),
             (200, json!("global-key-123"))
+        );
+        // So do the console's commands that change a repository.
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                "/api/v1/plans/abcd1234/command/write",
+                &[cookie, FETCH],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
         );
         // An escaped key path never gets past the check by being decoded later.
         assert_eq!(

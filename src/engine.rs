@@ -1657,7 +1657,7 @@ impl Engine {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
             .unwrap_or_default();
-        let args = crate::console::check_command(&words).map_err(|code| OpError::failed(code, ""))?;
+        let (args, _) = crate::console::check_command(&words).map_err(|code| OpError::failed(code, ""))?;
         let (repo, target) = self.repo(&op.repo)?;
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);

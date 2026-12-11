@@ -2,8 +2,10 @@
 
 // The restic console of a plan (advanced mode): a command typed on a line, run on one of the
 // plan's repositories as an operation, its output shown as it comes. Only what the core lets
-// through runs (src/console.rs): commands that read the repository, and unlock. No shell:
-// the line is split into words here, and the words are sent as a list.
+// through runs (src/console.rs): commands that read the repository, unlock, and a few that
+// change it (tag, forget, prune, repair), these after the password (and one-time code) is
+// entered again, each time. No shell: the line is split into words here, and the words
+// are sent as a list.
 
 // ---------------------------
 //   Settings
@@ -109,6 +111,52 @@ function resticConsole(plan) {
     running = null;
     busy(false);
   };
+  // A command that changes the repository: the password (and code) asked under the line,
+  // then the command sent again to the path the gateway checks them on. Never kept.
+  const confirm = el("div", { class: "console-confirm stack" });
+  confirm.hidden = true;
+  const ask = (words) => {
+    const box = reauthBox();
+    const problem = el("p", { class: "error", role: "alert" });
+    const go_ = button(t("console.confirm_run"), async () => {
+      go_.disabled = true;
+      const answer = await api("POST", `/api/v1/plans/${plan.id}/command/write`, { repo: repoSelect.value, args: words }, box.headers());
+      go_.disabled = false;
+      if (!answer.ok && ["reauth_wrong", "reauth_required", "too_many_attempts"].includes(answer.data.error)) {
+        problem.textContent = errorText(answer.data);
+        return;
+      }
+      clear(confirm).hidden = true;
+      started(answer);
+    }, "danger", "key");
+    const back_ = button(t("action.cancel"), () => {
+      clear(confirm).hidden = true;
+      write(t("console.not_run"), "muted");
+      busy(false);
+    }, "secondary");
+    box.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        go_.click();
+      }
+    });
+    clear(confirm).append(banner("warning", t("console.writes")), box, problem, el("div", { class: "actions" }, back_, go_));
+    confirm.hidden = false;
+    // Nothing runs yet: the stop button of the line has nothing to stop.
+    stop.hidden = true;
+    box.querySelector("input").focus();
+  };
+  // The answer to a command sent: follow the operation, or say why it did not start.
+  const started = (answer) => {
+    if (!answer.ok) {
+      write(errorText(answer.data), "bad");
+      busy(false);
+      return;
+    }
+    running = answer.data.id;
+    shown = 0;
+    follow();
+  };
   const start = async () => {
     const words = consoleWords(input.value.trim());
     if (words === null) {
@@ -122,14 +170,8 @@ function resticConsole(plan) {
     input.value = "";
     busy(true);
     const answer = await api("POST", `/api/v1/plans/${plan.id}/command`, { repo: repoSelect.value, args: words });
-    if (!answer.ok) {
-      write(errorText(answer.data), "bad");
-      busy(false);
-      return;
-    }
-    running = answer.data.id;
-    shown = 0;
-    follow();
+    if (!answer.ok && answer.data.error === "reauth_required") ask(words);
+    else started(answer);
   };
   const cancel = async () => {
     if (running) await api("POST", `/api/v1/operations/${running}/cancel`);
@@ -153,6 +195,7 @@ function resticConsole(plan) {
     repos.length > 1 ? field(t("console.repository"), repoSelect) : null,
     output,
     el("div", { class: "console-line-input" }, el("span", { class: "mono muted", text: "restic" }), input, run, stop),
+    confirm,
     el("p", { class: "muted small", text: t("console.help") }));
   // Closing stops following; a running command goes on, in Activity.
   openDialog(t("console.title", { name: plan.name }), body, () => clearTimeout(timer));
