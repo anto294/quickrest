@@ -1,0 +1,556 @@
+//! Send a notification to ntfy, Gotify, Discord, Slack or any service that takes a JSON POST, and health check pings.
+//!
+//! The address and the format come from the settings (the vault's notify_url,
+//! notify_format); the health check address of a plan gets a ping at the start, the end and
+//! on failure of each backup. One POST per message, with a short timeout: alerts are rare,
+//! and a dead server must not hold anything up. Redirects are never followed (the message
+//! would go wherever the server says), and no proxy variable of the environment is read.
+//!
+//! The POST comes from the server's network, as root's process: it is never sent to the
+//! server itself (loopback), to link-local addresses (169.254.0.0/16, the metadata service
+//! of a cloud; fe80::/10), to unspecified or multicast ones, nor to IPv4 addresses mapped on
+//! these (forbidden_ip). The check is made on the address the connection itself uses (each
+//! resolved address is checked, then connected to as it is), so a DNS server that answers
+//! differently the second time cannot slip past it. Private networks stay allowed: ntfy and
+//! Gotify often run on the LAN.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use base64::Engine as _;
+use bytes::Bytes;
+use http_body_util::{BodyExt, Full};
+use hyper::Request;
+use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
+use hyper_util::rt::TokioIo;
+use percent_encoding::percent_decode_str;
+use rustls_pki_types::ServerName;
+use serde_json::{Value, json};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
+use url::{Host, Url};
+
+/// The whole notification (connection, TLS, answer) takes at most this long.
+pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The title of every message.
+const TITLE: &str = "quickrest";
+/// The code of a notification that could not be delivered.
+pub const NOTIFY_FAILED: &str = "notify_failed";
+/// The code of a notification to a forbidden address.
+pub const NOTIFY_FORBIDDEN: &str = "notify_address_forbidden";
+/// The longest text a health check ping carries.
+const PING_TEXT: usize = 10_000;
+
+// ---------------------------
+//   NotifyError
+// ---------------------------
+/// The notification could not be delivered; code says why, for the page (error.<code>).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NotifyError {
+    /// A short reason for the log: never a token of the address.
+    pub text: String,
+    /// The page's code.
+    pub code: &'static str,
+}
+
+// ---------------------------
+//   NotifyError impl
+// ---------------------------
+impl NotifyError {
+    /// A failure to deliver.
+    fn failed(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            code: NOTIFY_FAILED,
+        }
+    }
+
+    /// A forbidden address.
+    fn forbidden(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            code: NOTIFY_FORBIDDEN,
+        }
+    }
+}
+
+// ---------------------------
+//   NotifyError Display
+// ---------------------------
+impl std::fmt::Display for NotifyError {
+    /// The reason.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+// ---------------------------
+//   forbidden_ip
+// ---------------------------
+/// Whether a notification may never go to ip: loopback, link-local, unspecified (0.0.0.0/8) or multicast; IPv4 mapped too.
+pub fn forbidden_ip(ip: IpAddr) -> bool {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(IpAddr::V6(v6), IpAddr::V4),
+        v4 @ IpAddr::V4(_) => v4,
+    };
+    match ip {
+        IpAddr::V4(v4) => v4.is_loopback() || v4.is_link_local() || v4.is_multicast() || v4.octets()[0] == 0,
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() || v6.is_unicast_link_local(),
+    }
+}
+
+// ---------------------------
+//   literal_ip
+// ---------------------------
+/// The IP address a host of a URL is written as (without an IPv6 zone), or None for a name.
+///
+/// The old ways to write IPv4 that the C library still takes (127.1, 2130706433, 0x7f.1)
+/// count too.
+pub fn literal_ip(host: &str) -> Option<IpAddr> {
+    let bare = host.trim_start_matches('[').trim_end_matches(']');
+    let bare = bare.split('%').next().unwrap_or(bare);
+    if let Ok(ip) = bare.parse::<IpAddr>() {
+        return Some(ip);
+    }
+    if !bare.starts_with(|c: char| c.is_ascii_digit())
+        || !bare
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == 'x' || c == 'X' || c == '.')
+    {
+        return None;
+    }
+    inet_aton(bare).map(IpAddr::V4)
+}
+
+// ---------------------------
+//   inet_aton
+// ---------------------------
+/// IPv4 as inet_aton(3) reads it: one to four parts, each decimal, octal (leading 0) or hex (0x).
+fn inet_aton(text: &str) -> Option<Ipv4Addr> {
+    let parts: Vec<&str> = text.split('.').collect();
+    if parts.is_empty() || parts.len() > 4 {
+        return None;
+    }
+    let mut values = Vec::with_capacity(parts.len());
+    for part in &parts {
+        let value = if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+            if hex.is_empty() {
+                0
+            } else {
+                u64::from_str_radix(hex, 16).ok()?
+            }
+        } else if part.len() > 1 && part.starts_with('0') {
+            u64::from_str_radix(&part[1..], 8).ok()?
+        } else {
+            part.parse::<u64>().ok()?
+        };
+        values.push(value);
+    }
+    let last = *values.last()?;
+    let mut address: u64 = 0;
+    for (index, value) in values[..values.len() - 1].iter().enumerate() {
+        if *value > 255 {
+            return None;
+        }
+        address |= value << (24 - 8 * index);
+    }
+    let room = 32 - 8 * (values.len() - 1);
+    if room < 64 && last >= (1u64 << room) {
+        return None;
+    }
+    Some(Ipv4Addr::from(u32::try_from(address | last).ok()?))
+}
+
+// ---------------------------
+//   forbidden_host
+// ---------------------------
+/// Whether a host of a URL is known to be forbidden without a lookup: a forbidden_ip literal, or localhost.
+pub fn forbidden_host(host: &str) -> bool {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host == "localhost" || host.ends_with(".localhost") {
+        return true;
+    }
+    literal_ip(&host).is_some_and(forbidden_ip)
+}
+
+// ---------------------------
+//   send
+// ---------------------------
+/// Send message to url in the format fmt ("ntfy", "gotify", "discord", "slack" or "json").
+///
+/// ntfy: the text as the body, with Title, Priority and Tags headers. gotify: JSON with
+/// title, message and priority (the token goes in the URL). discord: JSON with content (a
+/// webhook of a channel), mentioning nobody; slack: JSON with text. json: JSON with title,
+/// message and level ("alert" or "ok"), for webhooks.
+pub async fn send(url: &str, fmt: &str, message: &str, urgent: bool) -> Result<(), NotifyError> {
+    let (body, content_type, headers): (Vec<u8>, &str, Vec<(&str, &str)>) = match fmt {
+        "ntfy" => (
+            message.as_bytes().to_vec(),
+            "text/plain; charset=utf-8",
+            vec![
+                ("Title", TITLE),
+                ("Priority", if urgent { "high" } else { "default" }),
+                ("Tags", if urgent { "warning" } else { "white_check_mark" }),
+            ],
+        ),
+        "gotify" => (
+            json_bytes(&json!({"title": TITLE, "message": message, "priority": if urgent { 8 } else { 4 }})),
+            "application/json",
+            vec![],
+        ),
+        "discord" => {
+            let content: String = format!("**{TITLE}**: {message}").chars().take(2000).collect();
+            (
+                json_bytes(&json!({"content": content, "allowed_mentions": {"parse": []}})),
+                "application/json",
+                vec![],
+            )
+        }
+        "slack" => (
+            json_bytes(&json!({"text": format!("{TITLE}: {message}")})),
+            "application/json",
+            vec![],
+        ),
+        _ => (
+            json_bytes(&json!({"title": TITLE, "message": message, "level": if urgent { "alert" } else { "ok" }})),
+            "application/json",
+            vec![],
+        ),
+    };
+    post(url, body, content_type, &headers, forbidden_ip).await
+}
+
+// ---------------------------
+//   ping
+// ---------------------------
+/// Ping a health check address: url/start at the start, url at success, url/fail at a failure.
+///
+/// The format of healthchecks.io (and of the services that copy it): the body may carry the
+/// last lines of the log, shown with the ping.
+pub async fn ping(url: &str, event: &str, message: &str) -> Result<(), NotifyError> {
+    let base = url.trim_end_matches('/');
+    let target = match event {
+        "start" => format!("{base}/start"),
+        "fail" => format!("{base}/fail"),
+        _ => base.to_string(),
+    };
+    let skip = message.chars().count().saturating_sub(PING_TEXT);
+    let text: String = message.chars().skip(skip).collect();
+    post(&target, text.into_bytes(), "text/plain; charset=utf-8", &[], forbidden_ip).await
+}
+
+// ---------------------------
+//   json_bytes
+// ---------------------------
+/// A JSON document as bytes.
+fn json_bytes(value: &Value) -> Vec<u8> {
+    serde_json::to_vec(value).unwrap_or_default()
+}
+
+// ---------------------------
+//   post
+// ---------------------------
+/// POST body to url within NOTIFY_TIMEOUT, to an address forbidden does not refuse; an answer of 300 or more is a failure.
+async fn post(
+    url: &str,
+    body: Vec<u8>,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    forbidden: fn(IpAddr) -> bool,
+) -> Result<(), NotifyError> {
+    let parsed = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
+    let where_ = where_of(&parsed);
+    match tokio::time::timeout(NOTIFY_TIMEOUT, deliver(&parsed, body, content_type, headers, forbidden)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(err)) => Err(NotifyError {
+            text: format!("{where_}: {}", err.text),
+            code: err.code,
+        }),
+        Err(_) => Err(NotifyError::failed(format!(
+            "{where_}: no answer in {} s",
+            NOTIFY_TIMEOUT.as_secs()
+        ))),
+    }
+}
+
+// ---------------------------
+//   deliver
+// ---------------------------
+/// Connect to an address of the URL's host that forbidden allows, over TLS for https, and send the POST.
+async fn deliver(
+    url: &Url,
+    body: Vec<u8>,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    forbidden: fn(IpAddr) -> bool,
+) -> Result<(), NotifyError> {
+    let https = match url.scheme() {
+        "https" => true,
+        "http" => false,
+        _ => return Err(NotifyError::failed("not an http or https address")),
+    };
+    let port = url.port_or_known_default().unwrap_or(if https { 443 } else { 80 });
+    let (addresses, server_name) = match url.host() {
+        Some(Host::Ipv4(ip)) => (vec![SocketAddr::new(IpAddr::V4(ip), port)], ServerName::from(IpAddr::V4(ip))),
+        Some(Host::Ipv6(ip)) => (vec![SocketAddr::new(IpAddr::V6(ip), port)], ServerName::from(IpAddr::V6(ip))),
+        Some(Host::Domain(name)) => {
+            // localhost is the server itself, whatever the resolver says.
+            if forbidden_host(name) && forbidden(IpAddr::V4(Ipv4Addr::LOCALHOST)) {
+                return Err(NotifyError::forbidden(
+                    "a forbidden address (the server itself, or link-local)",
+                ));
+            }
+            let found = tokio::net::lookup_host((name, port))
+                .await
+                .map_err(|_| NotifyError::failed("cannot resolve the name"))?;
+            let server_name = ServerName::try_from(name.to_string()).map_err(|_| NotifyError::failed("not a host name"))?;
+            (found.collect(), server_name)
+        }
+        None => return Err(NotifyError::failed("no host")),
+    };
+    let allowed: Vec<SocketAddr> = addresses.iter().copied().filter(|a| !forbidden(a.ip())).collect();
+    if allowed.is_empty() {
+        return Err(NotifyError::forbidden(
+            "it is (or resolves only to) the server itself, or link-local",
+        ));
+    }
+    let mut last_error = String::from("cannot connect");
+    for address in allowed {
+        match TcpStream::connect(address).await {
+            Ok(stream) => {
+                if !https {
+                    return exchange(stream, url, body, content_type, headers).await;
+                }
+                let connector = tokio_rustls::TlsConnector::from(Arc::clone(&TLS_CONFIG));
+                let tls = connector
+                    .connect(server_name.clone(), stream)
+                    .await
+                    .map_err(|err| NotifyError::failed(format!("TLS: {err}")))?;
+                return exchange(tls, url, body, content_type, headers).await;
+            }
+            Err(err) => last_error = format!("cannot connect: {err}"),
+        }
+    }
+    Err(NotifyError::failed(last_error))
+}
+
+/// The TLS client settings: the system's certificate authorities.
+static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("the provider supports the default versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Arc::new(config)
+});
+
+// ---------------------------
+//   exchange
+// ---------------------------
+/// Send the POST over a connection made, and check the status of the answer.
+async fn exchange<S>(
+    stream: S,
+    url: &Url,
+    body: Vec<u8>,
+    content_type: &str,
+    headers: &[(&str, &str)],
+) -> Result<(), NotifyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (mut sender, connection) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
+    let driver = tokio::spawn(connection);
+    let mut path = url.path().to_string();
+    if let Some(query) = url.query() {
+        path.push('?');
+        path.push_str(query);
+    }
+    let host = match url.port() {
+        Some(port) => format!("{}:{port}", url.host_str().unwrap_or_default()),
+        None => url.host_str().unwrap_or_default().to_string(),
+    };
+    let mut request = Request::post(path)
+        .header(HOST, host)
+        .header(CONTENT_TYPE, content_type)
+        .header("User-Agent", TITLE);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    if !url.username().is_empty() {
+        let user = percent_decode_str(url.username()).decode_utf8_lossy();
+        let password = percent_decode_str(url.password().unwrap_or_default()).decode_utf8_lossy();
+        let token = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        let value = HeaderValue::from_str(&format!("Basic {token}")).map_err(|_| NotifyError::failed("bad credentials"))?;
+        request = request.header(AUTHORIZATION, value);
+    }
+    let request = request
+        .body(Full::new(Bytes::from(body)))
+        .map_err(|_| NotifyError::failed("bad request"))?;
+    let response = sender
+        .send_request(request)
+        .await
+        .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
+    let status = response.status();
+    // Read (and drop) a short answer, so the server is not cut off mid-write.
+    let _ = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect()).await;
+    driver.abort();
+    if status.as_u16() >= 300 {
+        return Err(NotifyError::failed(format!("HTTP {}", status.as_u16())));
+    }
+    Ok(())
+}
+
+// ---------------------------
+//   where_of
+// ---------------------------
+/// The host and port of an address, for the log: never its user, password, path or query (tokens live there).
+fn where_of(url: &Url) -> String {
+    let host = match url.host() {
+        Some(Host::Ipv6(ip)) => format!("[{ip}]"),
+        Some(host) => host.to_string(),
+        None => "?".to_string(),
+    };
+    match url.port() {
+        Some(port) => format!("{host}:{port}"),
+        None => host,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn forbidden_addresses() {
+        for host in [
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f.1",
+            "0.0.0.0",
+            "169.254.169.254",
+            "[::1]",
+            "::ffff:127.0.0.1",
+            "fe80::1",
+            "localhost",
+            "a.localhost.",
+            "224.0.0.1",
+            "017700000001",
+        ] {
+            assert!(forbidden_host(host), "{host}");
+        }
+        for host in ["192.168.1.10", "10.0.0.1", "ntfy.sh", "8.8.8.8", "2001:db8::1", "1.2.3.256"] {
+            assert!(!forbidden_host(host), "{host}");
+        }
+        assert_eq!(literal_ip("10.1"), Some(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert_eq!(literal_ip("ntfy.sh"), None);
+        assert_eq!(literal_ip("1.2.3.4.5"), None);
+    }
+
+    #[test]
+    fn where_never_shows_secrets() {
+        let url = Url::parse("https://user:pass@ntfy.example:8443/topic?token=x").unwrap();
+        assert_eq!(where_of(&url), "ntfy.example:8443");
+        assert_eq!(where_of(&Url::parse("http://[2001:db8::1]/x").unwrap()), "[2001:db8::1]");
+    }
+
+    /// Serve one request on a local port: (port, a receiver of the request's head and body).
+    async fn one_shot(status: u16) -> (u16, tokio::sync::oneshot::Receiver<String>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut buffer = vec![0u8; 65536];
+            let mut seen = Vec::new();
+            loop {
+                let n = stream.read(&mut buffer).await.unwrap();
+                seen.extend_from_slice(&buffer[..n]);
+                let text = String::from_utf8_lossy(&seen).to_string();
+                if let Some(head_end) = text.find("\r\n\r\n") {
+                    let length: usize = text
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length: ")
+                                .map(|v| v.trim().parse().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if seen.len() >= head_end + 4 + length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let answer = format!("HTTP/1.1 {status} X\r\ncontent-length: 0\r\n\r\n");
+            stream.write_all(answer.as_bytes()).await.unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&seen).to_string());
+        });
+        (port, rx)
+    }
+
+    #[tokio::test]
+    async fn delivers_each_format() {
+        for (fmt, expected) in [
+            ("ntfy", "priority: high"),
+            ("gotify", "\"priority\":8"),
+            ("discord", "allowed_mentions"),
+            ("slack", "\"text\":\"quickrest: hello\""),
+            ("json", "\"level\":\"alert\""),
+        ] {
+            let (port, seen) = one_shot(200).await;
+            let url = format!("http://u%40x:p@127.0.0.1:{port}/topic?k=v");
+            let (body, kind, headers): (Vec<u8>, &str, Vec<(&str, &str)>) = match fmt {
+                "ntfy" => (b"hello".to_vec(), "text/plain", vec![("Priority", "high")]),
+                "gotify" => (json_bytes(&json!({"priority": 8})), "application/json", vec![]),
+                "discord" => (json_bytes(&json!({"allowed_mentions": {}})), "application/json", vec![]),
+                "slack" => (json_bytes(&json!({"text": "quickrest: hello"})), "application/json", vec![]),
+                _ => (json_bytes(&json!({"level": "alert"})), "application/json", vec![]),
+            };
+            post(&url, body, kind, &headers, |_| false).await.unwrap();
+            let request = seen.await.unwrap().to_ascii_lowercase();
+            assert!(request.starts_with("post /topic?k=v http/1.1"), "{request}");
+            assert!(request.contains(expected), "{fmt}: {request}");
+            assert!(
+                request.contains("authorization: basic dub4onA=".to_ascii_lowercase().as_str()),
+                "{request}"
+            );
+        }
+        let (port, _seen) = one_shot(500).await;
+        let err = post(&format!("http://127.0.0.1:{port}/"), Vec::new(), "text/plain", &[], |_| false)
+            .await
+            .unwrap_err();
+        assert!(err.text.ends_with("HTTP 500"), "{}", err.text);
+        let err = post("http://127.0.0.1:1/", Vec::new(), "text/plain", &[], |_| false)
+            .await
+            .unwrap_err();
+        assert!(err.text.contains("cannot connect"), "{}", err.text);
+        let err = post("https://127.0.0.1:1/", Vec::new(), "text/plain", &[], |_| false)
+            .await
+            .unwrap_err();
+        assert!(err.text.contains("cannot connect"), "{}", err.text);
+    }
+
+    #[tokio::test]
+    async fn refused_without_connecting() {
+        let err = send("http://127.0.0.1:9/x", "ntfy", "hi", false).await.unwrap_err();
+        assert_eq!(err.code, NOTIFY_FORBIDDEN);
+        let err = send("http://localhost:9/x", "json", "hi", true).await.unwrap_err();
+        assert_eq!(err.code, NOTIFY_FORBIDDEN);
+        let err = ping("ftp://example.com/x", "start", "").await.unwrap_err();
+        assert_eq!(err.code, NOTIFY_FAILED);
+        let err = ping("not a url", "fail", "").await.unwrap_err();
+        assert_eq!(err.code, NOTIFY_FAILED);
+    }
+}

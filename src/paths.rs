@@ -1,0 +1,355 @@
+//! Checks of the host's paths at run time, as root: real paths within the roots, the hooks, restore targets.
+//!
+//! config.rs checks paths as written. Here, right before restic or a hook runs, the real path
+//! counts (links followed): a link placed inside a root must not lead a backup to /etc or a
+//! restore over /root. All blocking: call them with `spawn_blocking`.
+
+use std::fs::{self, DirBuilder};
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::config::{HOOK_NAME, clean_path, within};
+use crate::text;
+
+/// A restore folder's name is at most this long.
+const RESTORE_FOLDER_MAX: usize = 64;
+/// The folders a page may list in the path picker, at most.
+const BROWSE_LIMIT: usize = 2000;
+
+// ---------------------------
+//   PathError
+// ---------------------------
+/// A path that may not be used; code is error.<code> of the page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathError {
+    /// The page's code.
+    pub code: &'static str,
+    /// The path, for the log.
+    pub path: String,
+}
+
+// ---------------------------
+//   PathError impl
+// ---------------------------
+impl PathError {
+    /// An error about path.
+    fn new(code: &'static str, path: &str) -> Self {
+        Self {
+            code,
+            path: path.to_string(),
+        }
+    }
+}
+
+// ---------------------------
+//   PathError Display
+// ---------------------------
+impl std::fmt::Display for PathError {
+    /// The code and the path.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.path)
+    }
+}
+
+// ---------------------------
+//   realpath
+// ---------------------------
+/// The real path of path: links followed for the part that exists, the missing rest as written.
+pub fn realpath(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut current = path.to_path_buf();
+    loop {
+        if let Ok(real) = fs::canonicalize(&current) {
+            return missing.iter().rev().fold(real, |acc: PathBuf, part| acc.join(part));
+        }
+        match (current.file_name().map(std::ffi::OsStr::to_os_string), current.parent()) {
+            (Some(name), Some(parent)) => {
+                missing.push(name);
+                current = parent.to_path_buf();
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
+// ---------------------------
+//   real_within
+// ---------------------------
+/// Whether the real path of path is inside one of the real roots.
+pub fn real_within(path: &str, roots: &[String]) -> bool {
+    let real = realpath(Path::new(path));
+    let real_roots: Vec<String> = roots
+        .iter()
+        .map(|r| realpath(Path::new(r)).to_string_lossy().into_owned())
+        .collect();
+    within(&real.to_string_lossy(), &real_roots)
+}
+
+// ---------------------------
+//   check_sources
+// ---------------------------
+/// The paths of a plan that may be read now; an error for one outside the roots.
+///
+/// A path that does not exist is left out (restic would fail the whole backup on it); the
+/// caller reports them. None existing is an error.
+pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, PathError> {
+    if roots.is_empty() {
+        return Err(PathError::new("backup_roots_unset", ""));
+    }
+    let mut present = Vec::new();
+    for path in paths {
+        if clean_path(path).as_deref() != Some(path.as_str()) || !within(path, roots) || !real_within(path, roots) {
+            return Err(PathError::new("path_outside_roots", path));
+        }
+        if fs::symlink_metadata(path).is_ok() {
+            present.push(path.clone());
+        }
+    }
+    if present.is_empty() {
+        return Err(PathError::new("paths_missing", ""));
+    }
+    Ok(present)
+}
+
+// ---------------------------
+//   check_local_repo
+// ---------------------------
+/// For a local repository, check that its real path is inside REPO_ROOTS; other backends pass.
+pub fn check_local_repo(url: &str, roots: &[String]) -> Result<(), PathError> {
+    if !url.starts_with('/') {
+        return Ok(());
+    }
+    if roots.is_empty() {
+        return Err(PathError::new("repo_roots_unset", url));
+    }
+    if clean_path(url).as_deref() != Some(url) || !within(url, roots) || !real_within(url, roots) {
+        return Err(PathError::new("repo_outside_roots", url));
+    }
+    Ok(())
+}
+
+// ---------------------------
+//   list_hooks
+// ---------------------------
+/// The names of the programs in HOOKS_DIR that hook() accepts, sorted.
+pub fn list_hooks(folder: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(folder) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok()?.file_name().into_string().ok())
+        .filter(|n| hook(folder, n).is_ok())
+        .collect();
+    names.sort();
+    names
+}
+
+// ---------------------------
+//   hook
+// ---------------------------
+/// The path of a hook program, after checking it may be run as root.
+///
+/// Hooks are placed by the administrator on the host: the page only picks one by name and
+/// can never write one. The program and its folder must be root's and writable by root only,
+/// the program a regular executable file (not a link), so no other user of the host can put
+/// code there. When the core does not run as root (tests), the owner must be the current user.
+pub fn hook(folder: &Path, name: &str) -> Result<PathBuf, PathError> {
+    if !HOOK_NAME.is_match(name) {
+        return Err(PathError::new("hook_unknown", name));
+    }
+    let owner = nix::unistd::geteuid().as_raw();
+    let path = folder.join(name);
+    let (Ok(folder_info), Ok(info)) = (fs::symlink_metadata(folder), fs::symlink_metadata(&path)) else {
+        return Err(PathError::new("hook_unknown", name));
+    };
+    for item in [&folder_info, &info] {
+        if item.uid() != owner || item.permissions().mode() & 0o022 != 0 {
+            return Err(PathError::new("hook_unsafe", name));
+        }
+    }
+    if !folder_info.is_dir() || !info.is_file() || info.permissions().mode() & 0o100 == 0 {
+        return Err(PathError::new("hook_unknown", name));
+    }
+    Ok(path)
+}
+
+// ---------------------------
+//   restore_target
+// ---------------------------
+/// Make the new, empty folder a restore writes into: root/name, root one of RESTORE_ROOTS.
+///
+/// Never an existing folder, so a restore never writes over a file; the folder is made by
+/// mkdir (fails if the name exists, a link too) and checked again after, so a link swapped in
+/// meanwhile is caught. The root itself must not be a link that leaves the roots.
+pub fn restore_target(root: &str, name: &str, roots: &[String]) -> Result<PathBuf, PathError> {
+    if roots.is_empty() {
+        return Err(PathError::new("restore_roots_unset", ""));
+    }
+    if !roots.iter().any(|r| r == root) {
+        return Err(PathError::new("restore_outside_roots", root));
+    }
+    if name.is_empty()
+        || name.chars().count() > RESTORE_FOLDER_MAX
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || !text::printable(name)
+    {
+        return Err(PathError::new("restore_name_invalid", name));
+    }
+    if !real_within(root, roots) {
+        return Err(PathError::new("restore_outside_roots", root));
+    }
+    let target = Path::new(root).join(name);
+    let shown = target.to_string_lossy().into_owned();
+    match DirBuilder::new().mode(0o700).create(&target) {
+        Ok(()) => {}
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => return Err(PathError::new("restore_exists", &shown)),
+        Err(_) => return Err(PathError::new("restore_cannot_create", &shown)),
+    }
+    let is_dir = fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir());
+    if !is_dir || !real_within(&shown, roots) {
+        return Err(PathError::new("restore_outside_roots", &shown));
+    }
+    Ok(target)
+}
+
+// ---------------------------
+//   browse
+// ---------------------------
+/// The subfolders of a folder inside BACKUP_ROOTS (or the roots themselves for ""), for the path picker.
+///
+/// Only names of folders, never of files or what is in them.
+pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
+    if path.is_empty() {
+        let folders: Vec<&String> = roots.iter().filter(|r| Path::new(r).is_dir()).collect();
+        return Ok(json!({"path": "", "folders": folders, "truncated": false}));
+    }
+    let clean = clean_path(path)
+        .filter(|c| within(c, roots) && real_within(c, roots))
+        .ok_or_else(|| PathError::new("path_outside_roots", path))?;
+    let entries = fs::read_dir(&clean).map_err(|_| PathError::new("path_unreadable", path))?;
+    let mut folders = Vec::new();
+    let mut truncated = false;
+    for entry in entries.flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            if folders.len() >= BROWSE_LIMIT {
+                truncated = true;
+                break;
+            }
+            folders.push(entry.file_name().to_string_lossy().into_owned());
+        }
+    }
+    folders.sort();
+    Ok(json!({"path": clean, "folders": folders, "truncated": truncated}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    /// A folder as a root list.
+    fn roots_of(path: &Path) -> Vec<String> {
+        vec![path.to_string_lossy().into_owned()]
+    }
+
+    #[test]
+    fn sources_follow_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("data");
+        fs::create_dir_all(root.join("docs")).unwrap();
+        symlink("/etc", root.join("escape")).unwrap();
+        let roots = roots_of(&root);
+        let docs = root.join("docs").to_string_lossy().into_owned();
+        let missing = root.join("missing").to_string_lossy().into_owned();
+        assert_eq!(
+            check_sources(&[docs.clone(), missing.clone()], &roots).unwrap(),
+            vec![docs.clone()]
+        );
+        assert_eq!(check_sources(&[missing], &roots).unwrap_err().code, "paths_missing");
+        let escape = root.join("escape").to_string_lossy().into_owned();
+        assert_eq!(check_sources(&[escape], &roots).unwrap_err().code, "path_outside_roots");
+        assert_eq!(check_sources(&[docs], &[]).unwrap_err().code, "backup_roots_unset");
+        assert_eq!(
+            check_sources(&["/etc".to_string()], &roots).unwrap_err().code,
+            "path_outside_roots"
+        );
+    }
+
+    #[test]
+    fn local_repositories() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_of(dir.path());
+        let inside = dir.path().join("repo").to_string_lossy().into_owned();
+        assert!(check_local_repo(&inside, &roots).is_ok());
+        assert!(check_local_repo("sftp:host:/x", &[]).is_ok());
+        assert_eq!(check_local_repo(&inside, &[]).unwrap_err().code, "repo_roots_unset");
+        assert_eq!(check_local_repo("/elsewhere", &roots).unwrap_err().code, "repo_outside_roots");
+        symlink("/", dir.path().join("up")).unwrap();
+        let through = dir.path().join("up/tmp").to_string_lossy().into_owned();
+        assert_eq!(check_local_repo(&through, &roots).unwrap_err().code, "repo_outside_roots");
+    }
+
+    #[test]
+    fn hooks_must_be_safe() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("hooks");
+        fs::create_dir(&folder).unwrap();
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o755)).unwrap();
+        let program = folder.join("ok.sh");
+        fs::write(&program, "#!/bin/sh\n").unwrap();
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(folder.join("plain"), "").unwrap();
+        fs::set_permissions(folder.join("plain"), fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(folder.join("open.sh"), "").unwrap();
+        fs::set_permissions(folder.join("open.sh"), fs::Permissions::from_mode(0o777)).unwrap();
+        symlink(&program, folder.join("link.sh")).unwrap();
+        assert_eq!(list_hooks(&folder), vec!["ok.sh"]);
+        assert_eq!(hook(&folder, "ok.sh").unwrap(), program);
+        assert_eq!(hook(&folder, "open.sh").unwrap_err().code, "hook_unsafe");
+        assert_eq!(hook(&folder, "plain").unwrap_err().code, "hook_unknown");
+        assert_eq!(hook(&folder, "../x").unwrap_err().code, "hook_unknown");
+        assert_eq!(hook(&folder, "missing").unwrap_err().code, "hook_unknown");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(hook(&folder, "ok.sh").unwrap_err().code, "hook_unsafe");
+        assert!(list_hooks(&dir.path().join("none")).is_empty());
+    }
+
+    #[test]
+    fn restore_targets_are_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_string_lossy().into_owned();
+        let roots = vec![root.clone()];
+        let target = restore_target(&root, "first", &roots).unwrap();
+        assert!(target.is_dir());
+        assert_eq!(restore_target(&root, "first", &roots).unwrap_err().code, "restore_exists");
+        assert_eq!(restore_target(&root, "a/b", &roots).unwrap_err().code, "restore_name_invalid");
+        assert_eq!(restore_target(&root, "..", &roots).unwrap_err().code, "restore_name_invalid");
+        assert_eq!(restore_target("/tmp", "x", &roots).unwrap_err().code, "restore_outside_roots");
+        assert_eq!(restore_target(&root, "x", &[]).unwrap_err().code, "restore_roots_unset");
+        symlink("/", dir.path().join("link")).unwrap();
+        assert_eq!(restore_target(&root, "link", &roots).unwrap_err().code, "restore_exists");
+    }
+
+    #[test]
+    fn browsing_lists_folders_only() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir(dir.path().join("b")).unwrap();
+        fs::create_dir(dir.path().join("a")).unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        let roots = roots_of(dir.path());
+        let root = roots[0].clone();
+        assert_eq!(browse("", &roots).unwrap()["folders"], json!([root.clone()]));
+        assert_eq!(browse(&root, &roots).unwrap()["folders"], json!(["a", "b"]));
+        assert_eq!(browse("/etc", &roots).unwrap_err().code, "path_outside_roots");
+        assert_eq!(
+            browse(&format!("{root}/missing"), &roots).unwrap_err().code,
+            "path_unreadable"
+        );
+        assert_eq!(realpath(Path::new("/nonexistent/x/y")), PathBuf::from("/nonexistent/x/y"));
+    }
+}

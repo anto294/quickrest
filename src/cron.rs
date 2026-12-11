@@ -1,0 +1,365 @@
+//! Cron expressions for the schedules (backups, prune, check).
+//!
+//! The five fields of crontab(5): minute, hour, day of month, month, day of week. Each takes
+//! `*`, a number, a range `a-b`, a step `*/n`, `a-b/n` or `a/n`, and lists of those joined by
+//! commas; months and days of the week also take their English names (`jan`, `mon`), and
+//! Sunday is 0 or 7. The macros `@hourly`, `@daily` (`@midnight`), `@weekly`, `@monthly` and
+//! `@yearly` (`@annually`) work too. As in Vixie cron, when both the day of the month and the
+//! day of the week are restricted (neither starts with `*`), a day that matches either one
+//! matches.
+//!
+//! Times are local (the TZ of the container). A minute that does not exist on that day (the
+//! hour skipped when daylight saving time starts) never matches.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
+use serde_json::{Map, Value, json};
+
+/// The macros and what they stand for.
+const MACROS: [(&str, &str); 7] = [
+    ("@yearly", "0 0 1 1 *"),
+    ("@annually", "0 0 1 1 *"),
+    ("@monthly", "0 0 1 * *"),
+    ("@weekly", "0 0 * * 0"),
+    ("@daily", "0 0 * * *"),
+    ("@midnight", "0 0 * * *"),
+    ("@hourly", "0 * * * *"),
+];
+/// The names of the months, from January.
+const MONTHS: [&str; 12] = [
+    "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+];
+/// The names of the days of the week, from Sunday.
+const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+/// The names of the fields, for the errors.
+const FIELD_NAMES: [&str; 5] = ["minute", "hour", "day", "month", "weekday"];
+/// (low, high) of each field.
+const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+/// An expression longer than this is refused.
+const MAX_LENGTH: usize = 200;
+/// How far to look for the next or previous run: 5 years covers every leap day.
+const SEARCH_DAYS: i64 = 5 * 366;
+/// Expressions parsed lately: the scheduler parses every schedule each minute.
+const CACHE_SIZE: usize = 64;
+
+// ---------------------------
+//   CronError
+// ---------------------------
+/// An expression that is not valid: code is error.<code> of the page, params its placeholders.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CronError {
+    /// The code the page translates.
+    pub code: &'static str,
+    /// The values of its placeholders.
+    pub params: Map<String, Value>,
+}
+
+// ---------------------------
+//   CronError impl
+// ---------------------------
+impl CronError {
+    /// An error without parameters.
+    fn bare(code: &'static str) -> Self {
+        Self {
+            code,
+            params: Map::new(),
+        }
+    }
+
+    /// An error about one value of a field.
+    fn value(index: usize, value: &str) -> Self {
+        let params = json!({"field": FIELD_NAMES[index], "value": value});
+        Self {
+            code: "cron_value",
+            params: params.as_object().cloned().unwrap_or_default(),
+        }
+    }
+}
+
+// ---------------------------
+//   Cron
+// ---------------------------
+/// A parsed expression: the values each field matches, as bit masks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cron {
+    /// Bit n set: minute n matches.
+    minutes: u64,
+    /// Bit n set: hour n matches.
+    hours: u32,
+    /// Bit n set: day n of the month matches.
+    days: u32,
+    /// Bit n set: month n matches.
+    months: u16,
+    /// Bit n set: day n of the week matches, Sunday 0.
+    weekdays: u8,
+    /// Both the day of the month and the day of the week restricted: either one is enough.
+    either_day: bool,
+}
+
+// ---------------------------
+//   Cron impl
+// ---------------------------
+impl Cron {
+    /// Whether some minute of this day may match.
+    pub fn matches_day(&self, day: NaiveDate) -> bool {
+        if self.months & (1 << day.month()) == 0 {
+            return false;
+        }
+        let by_month_day = self.days & (1 << day.day()) != 0;
+        let by_weekday = self.weekdays & (1 << day.weekday().num_days_from_sunday()) != 0;
+        if self.either_day {
+            by_month_day || by_weekday
+        } else {
+            by_month_day && by_weekday
+        }
+    }
+
+    /// Whether the minute of this timestamp matches, in local time.
+    pub fn matches(&self, now: i64) -> bool {
+        let Some(local) = Local.timestamp_opt(now, 0).earliest() else {
+            return false;
+        };
+        self.minutes & (1 << local.minute()) != 0
+            && self.hours & (1 << local.hour()) != 0
+            && self.matches_day(local.date_naive())
+    }
+
+    /// The timestamps of the matching minutes of a day that matches, in order (or in reverse).
+    fn runs_of(&self, day: NaiveDate, reverse: bool) -> Vec<i64> {
+        let mut runs = Vec::new();
+        for hour in (0..24).filter(|h| self.hours & (1 << h) != 0) {
+            for minute in (0..60).filter(|m| self.minutes & (1 << m) != 0) {
+                let Some(naive) = day.and_hms_opt(hour, minute, 0) else {
+                    continue;
+                };
+                // A minute skipped by daylight saving time has no local time at all.
+                if let Some(stamp) = Local.from_local_datetime(&naive).earliest() {
+                    runs.push(stamp.timestamp());
+                }
+            }
+        }
+        if reverse {
+            runs.reverse();
+        }
+        runs
+    }
+
+    /// The first matching minute strictly after this timestamp, or None within SEARCH_DAYS.
+    pub fn next(&self, after: i64) -> Option<i64> {
+        let mut day = Local.timestamp_opt(after, 0).earliest()?.date_naive();
+        for _ in 0..SEARCH_DAYS {
+            if self.matches_day(day) {
+                if let Some(stamp) = self.runs_of(day, false).into_iter().find(|s| *s > after) {
+                    return Some(stamp);
+                }
+            }
+            day += Duration::days(1);
+        }
+        None
+    }
+
+    /// The last matching minute at or before this timestamp, or None within SEARCH_DAYS.
+    pub fn previous(&self, at: i64) -> Option<i64> {
+        let mut day = Local.timestamp_opt(at, 0).earliest()?.date_naive();
+        for _ in 0..SEARCH_DAYS {
+            if self.matches_day(day) {
+                if let Some(stamp) = self.runs_of(day, true).into_iter().find(|s| *s <= at) {
+                    return Some(stamp);
+                }
+            }
+            day -= Duration::days(1);
+        }
+        None
+    }
+}
+
+// ---------------------------
+//   value_of
+// ---------------------------
+/// One number or name of a field.
+fn value_of(text: &str, index: usize) -> Result<u32, CronError> {
+    let (low, high) = RANGES[index];
+    let lowered = text.to_ascii_lowercase();
+    let names: &[&str] = match index {
+        3 => &MONTHS,
+        4 => &DAYS,
+        _ => &[],
+    };
+    if let Some(position) = names.iter().position(|n| *n == lowered) {
+        let offset = u32::from(index == 3);
+        return Ok(u32::try_from(position).unwrap_or(0) + offset);
+    }
+    if text.is_empty() || text.len() > 4 || !text.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(CronError::value(index, text));
+    }
+    let number: u32 = text.parse().map_err(|_| CronError::value(index, text))?;
+    if !(low..=high).contains(&number) {
+        let params = json!({"field": FIELD_NAMES[index], "value": text, "min": low, "max": high});
+        return Err(CronError {
+            code: "cron_range",
+            params: params.as_object().cloned().unwrap_or_default(),
+        });
+    }
+    Ok(number)
+}
+
+// ---------------------------
+//   field_of
+// ---------------------------
+/// The values one field matches, as a bit mask.
+fn field_of(text: &str, index: usize) -> Result<u64, CronError> {
+    let (low, high) = RANGES[index];
+    let mut values = 0u64;
+    for part in text.split(',') {
+        let (base, step) = match part.split_once('/') {
+            Some((base, step_text)) => {
+                let valid = !step_text.is_empty() && step_text.len() <= 4 && step_text.bytes().all(|b| b.is_ascii_digit());
+                let step: u32 = if valid { step_text.parse().unwrap_or(0) } else { 0 };
+                if step == 0 {
+                    return Err(CronError::value(index, part));
+                }
+                (base, Some(step))
+            }
+            None => (part, None),
+        };
+        let (start, end) = if base == "*" {
+            (low, high)
+        } else if let Some((first, last)) = base.split_once('-') {
+            let (start, end) = (value_of(first, index)?, value_of(last, index)?);
+            if start > end {
+                return Err(CronError::value(index, part));
+            }
+            (start, end)
+        } else {
+            let start = value_of(base, index)?;
+            // "5/15" means from 5 to the end, every 15.
+            (start, if step.is_some() { high } else { start })
+        };
+        let mut value = start;
+        while value <= end {
+            values |= 1 << value;
+            value += step.unwrap_or(1);
+        }
+    }
+    if index == 4 && values & (1 << 7) != 0 {
+        values = (values & !(1 << 7)) | 1;
+    }
+    Ok(values)
+}
+
+/// The expressions parsed lately, and what came of them.
+static CACHE: LazyLock<Mutex<HashMap<String, Result<Cron, CronError>>>> = LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// ---------------------------
+//   parse
+// ---------------------------
+/// Parse an expression; cached, since the scheduler parses the settings every minute.
+pub fn parse(expression: &str) -> Result<Cron, CronError> {
+    if let Some(found) = CACHE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(expression)
+    {
+        return found.clone();
+    }
+    let result = parse_uncached(expression);
+    let mut cache = CACHE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if cache.len() >= CACHE_SIZE {
+        cache.clear();
+    }
+    cache.insert(expression.to_string(), result.clone());
+    result
+}
+
+// ---------------------------
+//   parse_uncached
+// ---------------------------
+/// Parse an expression.
+fn parse_uncached(expression: &str) -> Result<Cron, CronError> {
+    let text = expression.split_whitespace().collect::<Vec<_>>().join(" ");
+    if text.len() > MAX_LENGTH {
+        return Err(CronError::bare("cron_fields"));
+    }
+    let lowered = text.to_ascii_lowercase();
+    let text = MACROS
+        .iter()
+        .find(|(name, _)| *name == lowered)
+        .map_or(text.as_str(), |(_, value)| value);
+    let parts: Vec<&str> = text.split(' ').collect();
+    if parts.len() != 5 {
+        return Err(CronError::bare("cron_fields"));
+    }
+    let mut masks = [0u64; 5];
+    for (index, part) in parts.iter().enumerate() {
+        masks[index] = field_of(part, index)?;
+    }
+    let cron = Cron {
+        minutes: masks[0],
+        hours: u32::try_from(masks[1]).unwrap_or(0),
+        days: u32::try_from(masks[2]).unwrap_or(0),
+        months: u16::try_from(masks[3]).unwrap_or(0),
+        weekdays: u8::try_from(masks[4]).unwrap_or(0),
+        either_day: !parts[2].starts_with('*') && !parts[4].starts_with('*'),
+    };
+    let start = NaiveDate::from_ymd_opt(2028, 1, 1).unwrap_or_default();
+    if !(0..SEARCH_DAYS).any(|n| cron.matches_day(start + Duration::days(n))) {
+        return Err(CronError::bare("cron_never"));
+    }
+    Ok(cron)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A local timestamp.
+    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
+        Local.with_ymd_and_hms(y, mo, d, h, mi, 0).earliest().unwrap().timestamp()
+    }
+
+    #[test]
+    fn fields_and_macros() {
+        let cron = parse("*/15 2 * * mon-fri").unwrap();
+        assert!(cron.matches(at(2030, 1, 7, 2, 30)));
+        assert!(!cron.matches(at(2030, 1, 6, 2, 30)));
+        assert!(!cron.matches(at(2030, 1, 7, 2, 31)));
+        assert_eq!(parse("@daily").unwrap(), parse("0 0 * * *").unwrap());
+        assert_eq!(parse("0 0 * * 7").unwrap(), parse("0 0 * * sun").unwrap());
+        assert!(parse("5/20 * * jan *").unwrap().matches(at(2030, 1, 1, 0, 45)));
+        assert!(parse("1,2 3-4/1 * * *").unwrap().matches(at(2030, 1, 1, 4, 2)));
+    }
+
+    #[test]
+    fn either_day() {
+        let cron = parse("0 0 1 * mon").unwrap();
+        assert!(cron.matches(at(2030, 1, 7, 0, 0)));
+        assert!(cron.matches(at(2030, 2, 1, 0, 0)));
+        assert!(!cron.matches(at(2030, 2, 2, 0, 0)));
+    }
+
+    #[test]
+    fn next_and_previous() {
+        let cron = parse("30 3 * * *").unwrap();
+        let now = at(2030, 5, 10, 12, 0);
+        assert_eq!(cron.next(now), Some(at(2030, 5, 11, 3, 30)));
+        assert_eq!(cron.previous(now), Some(at(2030, 5, 10, 3, 30)));
+        assert_eq!(cron.previous(at(2030, 5, 10, 3, 30)), Some(at(2030, 5, 10, 3, 30)));
+        assert_eq!(parse("0 0 29 2 *").unwrap().next(now), Some(at(2032, 2, 29, 0, 0)));
+    }
+
+    #[test]
+    fn errors() {
+        assert_eq!(parse("* * *").unwrap_err().code, "cron_fields");
+        assert_eq!(parse("61 * * * *").unwrap_err().code, "cron_range");
+        assert_eq!(parse("x * * * *").unwrap_err().code, "cron_value");
+        assert_eq!(parse("*/0 * * * *").unwrap_err().code, "cron_value");
+        assert_eq!(parse("5-1 * * * *").unwrap_err().code, "cron_value");
+        assert_eq!(parse("0 0 31 2 *").unwrap_err().code, "cron_never");
+        assert_eq!(parse(&"1 ".repeat(150)).unwrap_err().code, "cron_fields");
+        assert_eq!(parse("²  * * * *").unwrap_err().code, "cron_value");
+        // Cached: the same answer again.
+        assert_eq!(parse("61 * * * *").unwrap_err().code, "cron_range");
+    }
+}

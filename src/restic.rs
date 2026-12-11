@@ -1,0 +1,653 @@
+//! Run restic: the only place a restic command line and its environment are built.
+//!
+//! Every run gets an environment made from scratch (base_env, then the repository's own
+//! variables, names of config::BACKEND_ENV only), never the core's. The repository and its
+//! password go in RESTIC_REPOSITORY and RESTIC_PASSWORD, never on the command line (other
+//! users of the host see command lines in /proc; only root reads a root process's
+//! environment). Values from the user only ever come after "--" or as "--flag=value" in one
+//! argument, so none is read as an option. No shell is involved.
+//!
+//! restic speaks JSON with --json: backup and restore send status lines (progress), error
+//! lines (an unreadable file) and a summary line, handed to the caller one by one. Everything
+//! restic writes is passed through Redactor first, so a password or a key in an error message
+//! never reaches the log, the history or the page.
+//!
+//! Exit codes of restic (0.17 and later): 0 done, 1 failed, 3 a backup that could not read
+//! every file (the snapshot exists, incomplete), 10 no repository at that address, 11 the
+//! lock could not be taken, 12 wrong password, 130 interrupted.
+
+use std::collections::{BTreeMap, VecDeque};
+use std::sync::{Arc, LazyLock};
+use std::time::Duration;
+
+use nix::sys::signal::Signal;
+use regex::Regex;
+use serde_json::Value;
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+use crate::procs::{Line, Running, new_session, next_line};
+
+/// Done.
+pub const EXIT_OK: i32 = 0;
+/// A backup that could not read every file: the snapshot exists, incomplete.
+pub const EXIT_INCOMPLETE: i32 = 3;
+/// No repository at that address.
+pub const EXIT_NO_REPO: i32 = 10;
+/// The lock could not be taken.
+pub const EXIT_LOCKED: i32 = 11;
+/// Wrong password.
+pub const EXIT_WRONG_PASSWORD: i32 = 12;
+/// How long restic waits for a lock held by another run before it gives up.
+const RETRY_LOCK: &str = "5m";
+/// The lines of stderr kept for the error message and the history.
+const STDERR_LINES: usize = 40;
+/// One line of restic is at most this long (ls of a file with a very long name).
+pub const LINE_LIMIT: usize = 1024 * 1024;
+/// The answers read whole (snapshots, stats, cat config) are at most this large.
+const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
+/// What a secret becomes in any text.
+const REDACTED: &str = "***";
+
+/// A snapshot ID as restic writes it (short or long), or "latest".
+static SNAPSHOT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^(?:[0-9a-f]{8,64}|latest)$").expect("a valid pattern"));
+/// user:password@ in an address restic prints back (rest:https://user:pass@host/).
+static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/@\s]+@").expect("a valid pattern"));
+
+// ---------------------------
+//   code_of
+// ---------------------------
+/// The page's code for an exit code of restic.
+pub fn code_of(exit_code: i32, default: &str) -> String {
+    match exit_code {
+        EXIT_NO_REPO => "repo_missing",
+        EXIT_LOCKED => "repo_locked",
+        EXIT_WRONG_PASSWORD => "repo_wrong_password",
+        _ => default,
+    }
+    .to_string()
+}
+
+// ---------------------------
+//   ResticError
+// ---------------------------
+/// restic failed; code is error.<code> of the page, text the (redacted) last lines restic wrote.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResticError {
+    /// The last lines of restic, redacted.
+    pub text: String,
+    /// Its exit code, when it ran.
+    pub exit_code: Option<i32>,
+    /// The page's code.
+    pub code: String,
+}
+
+// ---------------------------
+//   ResticError impl
+// ---------------------------
+impl ResticError {
+    /// An error of a run that exited with exit_code.
+    pub fn exited(text: &str, exit_code: i32, default: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            exit_code: Some(exit_code),
+            code: code_of(exit_code, default),
+        }
+    }
+
+    /// An error without an exit code.
+    pub fn new(text: &str, code: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            exit_code: None,
+            code: code.to_string(),
+        }
+    }
+
+    /// The run was cancelled.
+    pub fn cancelled() -> Self {
+        Self::new("cancelled", "cancelled")
+    }
+
+    /// Whether the run was cancelled.
+    pub fn is_cancelled(&self) -> bool {
+        self.code == "cancelled"
+    }
+}
+
+// ---------------------------
+//   ResticError Display
+// ---------------------------
+impl std::fmt::Display for ResticError {
+    /// The text.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+// ---------------------------
+//   Redactor
+// ---------------------------
+/// Hide the secrets of a run in any text: each value given, and the user and password of an address.
+#[derive(Debug, Clone, Default)]
+pub struct Redactor {
+    /// The values, longest first, so one that holds another is hidden whole.
+    secrets: Vec<String>,
+}
+
+// ---------------------------
+//   Redactor impl
+// ---------------------------
+impl Redactor {
+    /// Hide these values; those under 4 characters stay (a region "eu" is no secret, and would blank every line).
+    pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(secrets: I) -> Self {
+        let mut list: Vec<String> = secrets
+            .into_iter()
+            .map(|s| s.as_ref().to_string())
+            .filter(|s| s.chars().count() >= 4)
+            .collect();
+        list.sort_by_key(|s| std::cmp::Reverse(s.len()));
+        list.dedup();
+        Self { secrets: list }
+    }
+
+    /// The text with the secrets replaced.
+    pub fn apply(&self, text: &str) -> String {
+        let mut out = text.to_string();
+        for secret in &self.secrets {
+            out = out.replace(secret.as_str(), REDACTED);
+        }
+        USERINFO.replace_all(&out, format!("://{REDACTED}@").as_str()).into_owned()
+    }
+}
+
+// ---------------------------
+//   Target
+// ---------------------------
+/// How to reach one repository: its address, password, backend variables and the options of its backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Target {
+    /// RESTIC_REPOSITORY.
+    pub url: String,
+    /// RESTIC_PASSWORD.
+    pub password: String,
+    /// The backend variables.
+    pub env: BTreeMap<String, String>,
+    /// Extra "-o" options (sftp's ssh arguments), made by config::backend_options.
+    pub options: Vec<String>,
+    /// KiB/s, 0 for none.
+    pub limit_upload: i64,
+    /// KiB/s, 0 for none.
+    pub limit_download: i64,
+}
+
+// ---------------------------
+//   Target impl
+// ---------------------------
+impl Target {
+    /// The values a log must never show.
+    pub fn secrets(&self) -> Vec<String> {
+        std::iter::once(self.password.clone())
+            .chain(self.env.values().cloned())
+            .collect()
+    }
+}
+
+// ---------------------------
+//   Outcome
+// ---------------------------
+/// The end of a run: its exit code, stdout when kept, and the last lines of stderr, redacted.
+#[derive(Debug, Clone, Default)]
+pub struct Outcome {
+    /// restic's exit code (-1 when killed by a signal).
+    pub exit_code: i32,
+    /// stdout, when kept.
+    pub stdout: Vec<u8>,
+    /// The last STDERR_LINES lines of stderr.
+    pub stderr: Vec<String>,
+}
+
+// ---------------------------
+//   Outcome impl
+// ---------------------------
+impl Outcome {
+    /// The last lines of stderr, for an error message.
+    pub fn error_text(&self) -> String {
+        let start = self.stderr.len().saturating_sub(10);
+        let text = self.stderr[start..].join("\n");
+        if text.is_empty() {
+            format!("restic exited with code {}", self.exit_code)
+        } else {
+            text
+        }
+    }
+}
+
+/// Called with each line restic writes that is not a JSON object (redacted).
+pub type OnText<'a> = &'a mut (dyn FnMut(&str) + Send);
+/// Called with each JSON object restic writes on stdout.
+pub type OnJson<'a> = &'a mut (dyn FnMut(&Value) + Send);
+
+// ---------------------------
+//   Restic
+// ---------------------------
+/// Build and run restic commands for the core.
+pub struct Restic {
+    /// The program.
+    pub binary: String,
+    /// PATH, HOME, RESTIC_CACHE_DIR, RCLONE_CONFIG, TZ, LANG, TMPDIR: the start of every run's environment.
+    pub base_env: BTreeMap<String, String>,
+    /// Where each command line goes (redacted).
+    log: Arc<dyn Fn(&str) + Send + Sync>,
+}
+
+// ---------------------------
+//   Restic impl
+// ---------------------------
+impl Restic {
+    /// Run binary with base_env; each command line is logged with log.
+    pub fn new(binary: &str, base_env: BTreeMap<String, String>, log: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        Self {
+            binary: binary.to_string(),
+            base_env,
+            log,
+        }
+    }
+
+    /// The environment of a run on target (and, for copy, from source).
+    pub fn environment(&self, target: &Target, source: Option<&Target>) -> BTreeMap<String, String> {
+        let mut env = self.base_env.clone();
+        env.extend(target.env.clone());
+        env.insert("RESTIC_REPOSITORY".into(), target.url.clone());
+        env.insert("RESTIC_PASSWORD".into(), target.password.clone());
+        if let Some(source) = source {
+            env.extend(source.env.clone());
+            env.insert("RESTIC_FROM_REPOSITORY".into(), source.url.clone());
+            env.insert("RESTIC_FROM_PASSWORD".into(), source.password.clone());
+        }
+        env
+    }
+
+    /// The options every command on target takes.
+    pub fn global_args(target: &Target) -> Vec<String> {
+        let mut args = vec![format!("--retry-lock={RETRY_LOCK}")];
+        args.extend(target.options.iter().map(|o| format!("--option={o}")));
+        if target.limit_upload > 0 {
+            args.push(format!("--limit-upload={}", target.limit_upload));
+        }
+        if target.limit_download > 0 {
+            args.push(format!("--limit-download={}", target.limit_download));
+        }
+        args
+    }
+
+    /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
+    pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
+        let mut secrets = target.secrets();
+        if let Some(source) = source {
+            secrets.extend(source.secrets());
+        }
+        let redact = Redactor::new(secrets);
+        let mut command_line = Self::global_args(target);
+        command_line.extend(args.iter().cloned());
+        (self.log)(&redact.apply(&format!("restic {}", command_line.join(" "))));
+        let mut command = Command::new(&self.binary);
+        command
+            .args(&command_line)
+            .env_clear()
+            .envs(self.environment(target, source))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .current_dir("/");
+        new_session(&mut command);
+        Ok((Running::new(command.spawn()?), redact))
+    }
+
+    /// Run restic to its end. Each JSON object of stdout goes to on_json, any other line (redacted) to on_text.
+    ///
+    /// With keep_stdout, stdout is kept whole (at most OUTPUT_LIMIT) instead. A cancel stops
+    /// restic (SIGINT: it removes its lock) and gives ResticError::cancelled.
+    // The parts of a run of restic: all needed, none worth a struct.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn run(
+        &self,
+        target: &Target,
+        args: &[String],
+        mut on_json: Option<OnJson<'_>>,
+        mut on_text: Option<OnText<'_>>,
+        source: Option<&Target>,
+        keep_stdout: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut running, redact) = self
+            .spawn(target, args, source)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
+        let errors_redact = redact.clone();
+        let errors = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr);
+            while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
+                if let Line::Text(text) = line {
+                    if lines_tx.send(errors_redact.apply(&text)).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+        let mut kept: VecDeque<String> = VecDeque::with_capacity(STDERR_LINES);
+        let mut keep = |text: String, on_text: &mut Option<OnText<'_>>| {
+            if let Some(callback) = on_text.as_mut() {
+                callback(&text);
+            }
+            if kept.len() >= STDERR_LINES {
+                kept.pop_front();
+            }
+            kept.push_back(text);
+        };
+        let mut output = Vec::new();
+        let mut reader = BufReader::new(stdout);
+        let mut stdout_open = true;
+        let mut stderr_open = true;
+        let mut too_large = false;
+        while stdout_open || stderr_open {
+            tokio::select! {
+                () = cancel.cancelled() => {
+                    running.stop(Signal::SIGINT).await;
+                    errors.abort();
+                    return Err(ResticError::cancelled());
+                }
+                line = lines_rx.recv(), if stderr_open => match line {
+                    Some(text) => keep(text, &mut on_text),
+                    None => stderr_open = false,
+                },
+                read = read_part(&mut reader, keep_stdout, &mut output), if stdout_open => match read {
+                    Ok(Some(Line::Text(text))) if !keep_stdout => dispatch(&redact.apply(&text), on_json.as_mut(), on_text.as_mut()),
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => stdout_open = false,
+                },
+            }
+            if output.len() as u64 > OUTPUT_LIMIT {
+                too_large = true;
+                break;
+            }
+        }
+        if too_large {
+            running.stop(Signal::SIGINT).await;
+            errors.abort();
+            return Err(ResticError::new(
+                "the answer of restic is too large",
+                "restic_output_too_large",
+            ));
+        }
+        let status = tokio::select! {
+            status = running.wait() => status.map_err(|err| ResticError::new(&err.to_string(), "restic_failed"))?,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGINT).await;
+                return Err(ResticError::cancelled());
+            }
+        };
+        Ok(Outcome {
+            exit_code: status.code().unwrap_or(-1),
+            stdout: output,
+            stderr: kept.into_iter().collect(),
+        })
+    }
+
+    /// Run a command with --json whose whole answer is one JSON document, and return it.
+    pub async fn json(&self, target: &Target, args: &[&str], cancel: &CancellationToken) -> Result<Value, ResticError> {
+        let mut full = vec!["--json".to_string()];
+        full.extend(args.iter().map(|a| (*a).to_string()));
+        let outcome = self.run(target, &full, None, None, None, true, cancel).await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(ResticError::exited(&outcome.error_text(), outcome.exit_code, "restic_failed"));
+        }
+        if outcome.stdout.iter().all(u8::is_ascii_whitespace) {
+            return Ok(Value::Null);
+        }
+        serde_json::from_slice(&outcome.stdout)
+            .map_err(|_| ResticError::new("restic did not answer JSON", "restic_bad_output"))
+    }
+
+    /// The version restic reports.
+    pub async fn version(&self) -> Result<String, ResticError> {
+        let mut command = Command::new(&self.binary);
+        command
+            .arg("version")
+            .env_clear()
+            .envs(self.base_env.clone())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        new_session(&mut command);
+        let mut running = Running::new(
+            command
+                .spawn()
+                .map_err(|err| ResticError::new(&err.to_string(), "restic_missing"))?,
+        );
+        let mut out = Vec::new();
+        let mut stdout = running.child().stdout.take().expect("piped").take(65536);
+        let read = tokio::time::timeout(Duration::from_secs(30), async {
+            let _ = stdout.read_to_end(&mut out).await;
+            running.wait().await
+        })
+        .await;
+        let Ok(Ok(status)) = read else {
+            return Err(ResticError::new("restic version did not answer", "restic_missing"));
+        };
+        let text = String::from_utf8_lossy(&out);
+        let found = Regex::new(r"restic (\d+\.\d+\.\d+)")
+            .expect("a valid pattern")
+            .captures(&text)
+            .map(|c| c[1].to_string());
+        match found {
+            Some(version) if status.success() => Ok(version),
+            _ => Err(ResticError::new("restic version failed", "restic_missing")),
+        }
+    }
+}
+
+// ---------------------------
+//   read_part
+// ---------------------------
+/// The next line of stdout, or (keeping it whole) the next chunk appended to output.
+async fn read_part<R: tokio::io::AsyncBufRead + Unpin>(
+    reader: &mut R,
+    whole: bool,
+    output: &mut Vec<u8>,
+) -> std::io::Result<Option<Line>> {
+    if !whole {
+        return next_line(reader, LINE_LIMIT).await;
+    }
+    let mut chunk = vec![0u8; 64 * 1024];
+    let n = reader.read(&mut chunk).await?;
+    if n == 0 {
+        return Ok(None);
+    }
+    output.extend_from_slice(&chunk[..n]);
+    Ok(Some(Line::TooLong))
+}
+
+// ---------------------------
+//   dispatch
+// ---------------------------
+/// Hand one line of stdout to on_json when it is a JSON object, else to on_text.
+fn dispatch(line: &str, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
+    if let Some(callback) = on_json {
+        if line.starts_with('{') {
+            if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
+                callback(&value);
+                return;
+            }
+        }
+    }
+    if let Some(callback) = on_text {
+        if !line.is_empty() {
+            callback(line);
+        }
+    }
+}
+
+// ---------------------------
+//   snapshot_id
+// ---------------------------
+/// A snapshot ID checked against SNAPSHOT_ID.
+pub fn snapshot_id(value: Option<&str>) -> Option<String> {
+    value.filter(|v| SNAPSHOT_ID.is_match(v)).map(str::to_string)
+}
+
+#[cfg(test)]
+pub mod tests {
+    //! Tests, and the helpers other modules' tests use to run the fake restic.
+    use super::*;
+    use std::path::PathBuf;
+
+    /// The fake restic of the tests.
+    pub fn fake() -> String {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fakes/restic")
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    /// A Restic running the fake with a state folder, and its log lines.
+    pub fn fake_restic(state: &std::path::Path) -> (Restic, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&lines);
+        let env: BTreeMap<String, String> = [
+            ("PATH".to_string(), std::env::var("PATH").unwrap_or_default()),
+            ("FAKE_RESTIC_STATE".to_string(), state.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .collect();
+        (
+            Restic::new(
+                &fake(),
+                env,
+                Arc::new(move |t: &str| seen.lock().unwrap().push(t.to_string())),
+            ),
+            lines,
+        )
+    }
+
+    /// A target of a local repository with a password.
+    pub fn target(url: &str) -> Target {
+        Target {
+            url: url.into(),
+            password: "secret-password".into(),
+            ..Target::default()
+        }
+    }
+
+    #[test]
+    fn redaction() {
+        let redact = Redactor::new(["secret-password", "eu", "secret"]);
+        assert_eq!(
+            redact.apply("bad secret-password and secret at rest:https://u:p@host/"),
+            "bad *** and *** at rest:https://***@host/"
+        );
+        assert_eq!(code_of(12, "x"), "repo_wrong_password");
+        assert_eq!(code_of(1, "x"), "x");
+        assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
+        assert_eq!(snapshot_id(Some("abc")), None);
+        assert_eq!(snapshot_id(Some("--x")), None);
+    }
+
+    #[test]
+    fn command_lines_and_environment() {
+        let restic = Restic::new(
+            "restic",
+            [("PATH".to_string(), "/bin".to_string())].into_iter().collect(),
+            Arc::new(|_: &str| {}),
+        );
+        let mut to = target("/r");
+        to.options = vec!["sftp.args=-oBatchMode=yes".into()];
+        to.limit_upload = 10;
+        to.limit_download = 20;
+        assert_eq!(
+            Restic::global_args(&to),
+            vec![
+                "--retry-lock=5m",
+                "--option=sftp.args=-oBatchMode=yes",
+                "--limit-upload=10",
+                "--limit-download=20"
+            ]
+        );
+        let from = Target {
+            url: "/s".into(),
+            password: "p2".into(),
+            env: [("A".to_string(), "1".to_string())].into_iter().collect(),
+            ..Target::default()
+        };
+        let env = restic.environment(&to, Some(&from));
+        assert_eq!(env["RESTIC_REPOSITORY"], "/r");
+        assert_eq!(env["RESTIC_FROM_PASSWORD"], "p2");
+        assert_eq!(env["A"], "1");
+        assert_eq!(env["PATH"], "/bin");
+        let outcome = Outcome {
+            exit_code: 1,
+            ..Outcome::default()
+        };
+        assert_eq!(outcome.error_text(), "restic exited with code 1");
+    }
+
+    #[tokio::test]
+    async fn runs_the_fake() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, log) = fake_restic(dir.path());
+        let repo = target(&dir.path().join("repo").to_string_lossy());
+        let never = CancellationToken::new();
+        assert_eq!(restic.version().await.unwrap(), "0.18.0");
+        let missing = restic
+            .run(&repo, &["cat".into(), "config".into()], None, None, None, true, &never)
+            .await
+            .unwrap();
+        assert_eq!(missing.exit_code, EXIT_NO_REPO);
+        let init = restic
+            .run(&repo, &["init".into()], None, None, None, false, &never)
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, EXIT_OK);
+        let config = restic.json(&repo, &["cat", "config"], &never).await.unwrap();
+        assert!(config.get("id").is_some());
+        let source = dir.path().join("src");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("a.txt"), "hello").unwrap();
+        let mut objects = Vec::new();
+        let mut texts = Vec::new();
+        let mut on_json = |v: &Value| objects.push(v.clone());
+        let mut on_text = |t: &str| texts.push(t.to_string());
+        let args = vec![
+            "backup".to_string(),
+            "--json".into(),
+            "--".into(),
+            source.to_string_lossy().into_owned(),
+        ];
+        let outcome = restic
+            .run(&repo, &args, Some(&mut on_json), Some(&mut on_text), None, false, &never)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, EXIT_OK);
+        assert!(objects.iter().any(|o| o["message_type"] == "summary"));
+        assert!(log.lock().unwrap().iter().all(|l| !l.contains("secret-password")));
+        let wrong = Target {
+            password: "wrong-password".into(),
+            ..repo.clone()
+        };
+        let err = restic.json(&wrong, &["snapshots"], &never).await.unwrap_err();
+        assert_eq!(err.code, "repo_wrong_password");
+        assert!(!err.text.contains("wrong-password"), "{}", err.text);
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = restic.json(&repo, &["snapshots"], &cancel).await.unwrap_err();
+        assert!(err.is_cancelled());
+        let absent = Restic::new("/nonexistent/restic", BTreeMap::new(), Arc::new(|_: &str| {}));
+        assert_eq!(
+            absent.json(&repo, &["snapshots"], &never).await.unwrap_err().code,
+            "restic_missing"
+        );
+        assert_eq!(absent.version().await.unwrap_err().code, "restic_missing");
+    }
+}

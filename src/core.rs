@@ -1,0 +1,367 @@
+//! The core, run as root: the configuration, the scheduler, the operations (restic and rclone) and the API on a Unix socket.
+//!
+//! It starts the gateway (`quickrest gateway`) as WEBUI_USER, which holds the port and the
+//! login and passes the requests it lets through to that socket (privsep.rs). Without a
+//! usable WEBUI_USER there is no gateway and no socket: the core only runs the scheduled
+//! backups.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+use tokio::net::UnixListener;
+use tokio_util::sync::CancellationToken;
+
+use crate::alerts::Notifier;
+use crate::api::{self, Parts};
+use crate::config::Roots;
+use crate::consts::{
+    CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_BIN, RCLONE_CONFIG, RESTIC_BIN,
+    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, TMP_DIR, VERSION, env_flag, env_text,
+};
+use crate::engine::Engine;
+use crate::history::History;
+use crate::privsep::{self, SOCKET_FILE, WebUser};
+use crate::procs::{Daemon, LogBuffer};
+use crate::rclone::Rclone;
+use crate::restic::Restic;
+use crate::scheduler::Scheduler;
+use crate::store::Store;
+use crate::vault::Vault;
+
+/// The oldest restic quickrest works with.
+pub const MIN_RESTIC: (u32, u32) = (0, 17);
+
+// ---------------------------
+//   Core
+// ---------------------------
+/// What main() runs: the parts of the API, where it listens, and the gateway in front of it.
+pub struct Core {
+    /// What the handlers use.
+    pub parts: Arc<Parts>,
+    /// The scheduled operations.
+    pub scheduler: Arc<Scheduler>,
+    /// The socket; None when WEBUI_USER cannot be used.
+    pub socket: Option<PathBuf>,
+    /// The gateway's user.
+    pub user: Option<WebUser>,
+    /// The gateway.
+    pub gateway: Option<Daemon>,
+    /// The configuration folder.
+    pub config_dir: PathBuf,
+}
+
+// ---------------------------
+//   folder
+// ---------------------------
+/// Make a folder of root's, mode 0700, if it is missing; a failure is logged (the operations will report it).
+fn folder(path: PathBuf, logs: &LogBuffer) -> PathBuf {
+    use std::os::unix::fs::DirBuilderExt;
+    if let Err(err) = std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&path) {
+        logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot make {}: {err}", path.display()));
+    }
+    path
+}
+
+/// A path of env, or the default under config_dir.
+fn path_of(env: &Env, name: &str, default: PathBuf) -> PathBuf {
+    match env_text(env, name) {
+        "" => default,
+        text => PathBuf::from(text),
+    }
+}
+
+// ---------------------------
+//   build
+// ---------------------------
+/// Build the core and its gateway from the environment; program runs the gateway (the binary itself).
+pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
+    let config_dir = path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
+    let config_dir = folder(config_dir, logs);
+    let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
+    privsep::tighten_config(&config_dir, &log);
+    let roots = Roots::from_env(env);
+    let protect = env_flag(env, "PROTECT_SNAPSHOTS", false);
+    let cache = folder(path_of(env, "CACHE_DIR", config_dir.join(CACHE_DIR)), logs);
+    let home = folder(path_of(env, "RESTIC_HOME", config_dir.join(HOME_DIR)), logs);
+    folder(home.join(".ssh"), logs);
+    let hooks_dir = path_of(env, "HOOKS_DIR", config_dir.join(HOOKS_DIR));
+    let rclone_conf = config_dir.join(RCLONE_CONFIG);
+    if let Some(parent) = rclone_conf.parent() {
+        folder(parent.to_path_buf(), logs);
+    }
+    let tmp = folder(config_dir.join(TMP_DIR), logs);
+    let host = match env_text(env, "BACKUP_HOST") {
+        "" => nix::unistd::gethostname()
+            .ok()
+            .and_then(|h| h.into_string().ok())
+            .unwrap_or_else(|| "quickrest".into()),
+        text => text.to_string(),
+    };
+    let mut base_env = BTreeMap::new();
+    base_env.insert(
+        "PATH".to_string(),
+        env.get("PATH")
+            .cloned()
+            .unwrap_or_else(|| "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
+    );
+    base_env.insert("HOME".into(), home.to_string_lossy().into_owned());
+    base_env.insert("RESTIC_CACHE_DIR".into(), cache.to_string_lossy().into_owned());
+    base_env.insert("RCLONE_CONFIG".into(), rclone_conf.to_string_lossy().into_owned());
+    base_env.insert("LANG".into(), "C.UTF-8".into());
+    base_env.insert("TMPDIR".into(), tmp.to_string_lossy().into_owned());
+    if let Some(tz) = env.get("TZ").filter(|t| !t.is_empty()) {
+        base_env.insert("TZ".into(), tz.clone());
+    }
+    let restic_log = Arc::clone(logs);
+    let restic_bin = match env_text(env, "RESTIC_BIN") {
+        "" => RESTIC_BIN,
+        text => text,
+    };
+    let restic = Arc::new(Restic::new(
+        restic_bin,
+        base_env.clone(),
+        Arc::new(move |text: &str| restic_log.add(SOURCE_RESTIC, text)),
+    ));
+    let rclone_bin = match env_text(env, "RCLONE_BIN") {
+        "" => RCLONE_BIN,
+        text => text,
+    };
+    let rclone = Arc::new(Rclone::new(rclone_bin, base_env, rclone_conf, home.join(".ssh/known_hosts")));
+    let history =
+        Arc::new(History::open(&config_dir.join(HISTORY_DB)).map_err(|err| format!("cannot open {HISTORY_DB}: {err}"))?);
+    let store = Arc::new(Store::new(
+        &config_dir.join(CONFIG_FILE),
+        Vault::new(&config_dir.join(SECRETS_FILE)),
+        roots,
+        hooks_dir,
+        Arc::clone(&history),
+        Arc::clone(&rclone),
+    ));
+    let notifier = Notifier::start(Arc::clone(&store), Arc::clone(logs));
+    let engine = Engine::new(Arc::clone(&store), Arc::clone(&restic), Arc::clone(logs), &host, tmp, protect);
+    let done = Arc::clone(&notifier);
+    engine.set_on_done(Box::new(move |op| done.done(op)));
+    let scheduler = Scheduler::new(Arc::clone(&engine), None);
+    let parts = Arc::new(Parts {
+        store,
+        engine,
+        restic,
+        rclone,
+        history,
+        logs: Arc::clone(logs),
+        notifier,
+        host,
+        protect,
+        checks: Vec::new(),
+    });
+
+    let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
+    let web_dir = user.as_ref().and_then(|u| privsep::prepare_web_dir(&config_dir, u, &log));
+    if web_dir.is_none() {
+        user = None;
+    }
+    let (mut socket, mut gateway) = (None, None);
+    if let (Some(user), Some(web_dir)) = (&user, &web_dir) {
+        let (cert, key) = privsep::given_tls(&config_dir, user, env_text(env, "TLS_CERT"), env_text(env, "TLS_KEY"), &log);
+        let path = privsep::socket_dir(user)
+            .map_err(|err| format!("cannot make the socket's folder: {err}"))?
+            .join(SOCKET_FILE);
+        let gateway_env: Vec<(String, String)> = privsep::gateway_env(env, &path, web_dir, &cert, &key).into_iter().collect();
+        let ids = user.uid.zip(user.gid);
+        gateway = Some(Daemon::new(
+            SOURCE_GATEWAY,
+            program.to_path_buf(),
+            vec!["gateway".into()],
+            gateway_env,
+            ids,
+            Arc::clone(logs),
+        ));
+        socket = Some(path);
+    }
+    Ok(Core {
+        parts,
+        scheduler,
+        socket,
+        user,
+        gateway,
+        config_dir,
+    })
+}
+
+// ---------------------------
+//   startup_checks
+// ---------------------------
+/// What the host lacks, as banners of the page: each {code, params}, translated as check.<code>.
+pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
+    let mut found = Vec::new();
+    if !nix::unistd::geteuid().is_root() {
+        found.push(json!({"code": "not_root", "params": {}}));
+    }
+    match parts.restic.version().await {
+        Ok(version) => {
+            let numbers: Vec<u32> = version.split('.').take(2).filter_map(|n| n.parse().ok()).collect();
+            if numbers.len() == 2 && (numbers[0], numbers[1]) < MIN_RESTIC {
+                found.push(json!({"code": "restic_old", "params": {"version": version}}));
+            }
+        }
+        Err(_) => found.push(json!({"code": "restic_missing", "params": {}})),
+    }
+    let config = parts.store.config();
+    if (!config.remotes.is_empty() || config.repos.iter().any(|r| r.url.starts_with("rclone:")))
+        && parts.rclone.version().await.is_err()
+    {
+        found.push(json!({"code": "rclone_missing", "params": {}}));
+    }
+    let roots = &parts.store.roots;
+    for (name, value) in [("BACKUP_ROOTS", &roots.backup), ("RESTORE_ROOTS", &roots.restore)] {
+        if value.is_empty() {
+            found.push(json!({"code": "roots_unset", "params": {"name": name}}));
+        }
+    }
+    if let Some(text) = parts.store.broken() {
+        found.push(json!({"code": "config_broken", "params": {"text": text}}));
+    }
+    if !parts.store.load_problems.is_empty() {
+        found.push(json!({"code": "config_problems", "params": {"count": parts.store.load_problems.len()}}));
+    }
+    if parts.protect {
+        found.push(json!({"code": "snapshots_protected", "params": {}}));
+    }
+    found
+}
+
+// ---------------------------
+//   serve
+// ---------------------------
+/// Serve the core on its socket and run the gateway and the scheduler until stop; then stop the operations and clean up.
+pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String> {
+    let logs = Arc::clone(&core.parts.logs);
+    match &core.user {
+        None => logs.add(
+            SOURCE_QUICKREST,
+            &format!(
+                "ERROR: quickrest {}: no usable WEBUI_USER, or {} is open to it: no web UI",
+                *VERSION,
+                core.config_dir.display()
+            ),
+        ),
+        Some(user) => logs.add(
+            SOURCE_QUICKREST,
+            &format!("quickrest {}: core started, the gateway runs as {}", *VERSION, user.name),
+        ),
+    }
+    let checks = startup_checks(&core.parts).await;
+    for check in &checks {
+        logs.add(
+            SOURCE_QUICKREST,
+            &format!("WARNING: {} {}", check["code"].as_str().unwrap_or_default(), check["params"]),
+        );
+    }
+    if let Some(parts) = Arc::get_mut(&mut core.parts) {
+        parts.checks = checks;
+    }
+    let parts = Arc::clone(&core.parts);
+    if parts.store.broken().is_none() {
+        if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
+            logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot write rclone.conf: {}", err.code));
+        }
+    }
+    let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
+    let mut server = None;
+    if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
+        let listener = UnixListener::bind(socket).map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?;
+        privsep::secure_socket(socket, user).map_err(|err| format!("cannot secure {}: {err}", socket.display()))?;
+        let (router, audit) = api::router(Arc::clone(&parts), Some(user.peers()));
+        server = Some((tokio::spawn(api::serve(listener, router, stop.clone())), audit));
+        gateway.start();
+    }
+    stop.cancelled().await;
+    if let Some(gateway) = &core.gateway {
+        gateway.stop().await;
+    }
+    let _ = scheduled.await;
+    parts.engine.stop().await;
+    parts.notifier.stop().await;
+    if let Some((task, audit)) = server {
+        let _ = task.await;
+        audit.flush();
+    }
+    if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::restic::tests::fake;
+
+    #[tokio::test]
+    async fn builds_serves_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config");
+        let env: Env = [
+            ("CONFIG_DIR", config.to_str().unwrap()),
+            ("RESTIC_BIN", fake().as_str()),
+            ("RCLONE_BIN", "/nonexistent/rclone"),
+            ("PROTECT_SNAPSHOTS", "1"),
+            ("BACKUP_HOST", "box"),
+            ("TZ", "UTC"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+        let logs = LogBuffer::new(500, false);
+        // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
+        let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
+        assert_eq!(core.parts.host, "box");
+        let socket = core.socket.clone().unwrap();
+        assert!(config.join("web").is_dir());
+        let codes: Vec<String> = startup_checks(&core.parts)
+            .await
+            .iter()
+            .map(|c| c["code"].as_str().unwrap().to_string())
+            .collect();
+        assert!(codes.contains(&"roots_unset".to_string()));
+        assert!(codes.contains(&"snapshots_protected".to_string()));
+        assert!(!codes.contains(&"restic_missing".to_string()));
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(serve(core, stop.clone()));
+        for _ in 0..100 {
+            if socket.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let (status, _, body) = api::tests::call(&socket, "GET", "/api/status", &[], "").await;
+        assert_eq!(status, 200);
+        let status: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(status["protect"], true);
+        stop.cancel();
+        tokio::time::timeout(std::time::Duration::from_secs(20), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(!socket.exists());
+        let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
+        // Missing restic is reported.
+        let mut env = env;
+        env.insert("RESTIC_BIN".into(), "/nonexistent/restic".into());
+        env.insert("CONFIG_DIR".into(), dir.path().join("other").to_string_lossy().into_owned());
+        let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
+        let codes: Vec<String> = startup_checks(&core.parts)
+            .await
+            .iter()
+            .map(|c| c["code"].as_str().unwrap().to_string())
+            .collect();
+        assert!(codes.contains(&"restic_missing".to_string()));
+        if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
+            std::fs::remove_dir_all(folder).unwrap();
+        }
+    }
+}

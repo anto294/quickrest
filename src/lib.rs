@@ -1,0 +1,37 @@
+//! quickrest: a secure web UI for restic backups.
+//!
+//! One binary, two processes. The core (run as root) holds the configuration, the secrets,
+//! the scheduler and the operations (restic and rclone), and answers a JSON API on a Unix
+//! socket only. The gateway (`quickrest gateway`, started by the core as WEBUI_USER) holds
+//! everything the network reaches: the port, TLS, the login and the static files, and passes
+//! the requests it let through to the core.
+
+// Tests name related values alike (repo, repos) and check emptiness as they read best.
+#![cfg_attr(test, allow(clippy::similar_names, clippy::assert_is_empty))]
+
+pub mod alerts;
+pub mod api;
+pub mod assets;
+pub mod auth;
+pub mod config;
+pub mod consts;
+pub mod core;
+pub mod cron;
+pub mod engine;
+pub mod gateway;
+pub mod history;
+pub mod keys;
+pub mod notify;
+pub mod paths;
+pub mod privsep;
+pub mod procs;
+pub mod random;
+pub mod rclone;
+pub mod restic;
+pub mod scheduler;
+pub mod storage;
+pub mod store;
+pub mod text;
+pub mod tls;
+pub mod totp;
+pub mod vault;

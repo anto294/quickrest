@@ -1,0 +1,370 @@
+//! Start the scheduled operations: each plan's backup, each repository's prune and check, the hourly housekeeping.
+//!
+//! Every minute (on the minute, local time, as cron), each schedule whose cron expression
+//! matches that minute queues its operation. A minute the loop missed (a busy or suspended
+//! host) is caught up, up to CATCH_UP minutes back. When a schedule queues, the time is kept
+//! in history.db's meta ("ran:<key>"), so after a stop a plan with run_missed makes the run
+//! it missed, once, if it was due within MISSED_WINDOW.
+//!
+//! The first time a schedule is seen nothing is made up: its time starts now.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::consts::SOURCE_SCHEDULER;
+use crate::cron;
+use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError};
+
+/// The minutes caught up after the loop fell behind.
+pub const CATCH_UP: i64 = 10;
+/// A missed run is made at the start only if it was due within this many seconds.
+pub const MISSED_WINDOW: i64 = 24 * 3600;
+/// Seconds between two purges of the history.
+pub const HOUSEKEEPING_PERIOD: i64 = 3600;
+
+/// The wall clock, in seconds (tests replace it).
+pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
+
+// ---------------------------
+//   Schedule
+// ---------------------------
+/// One active schedule.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    /// The meta key: plan:<id>, prune:<id>, check:<id>.
+    pub key: String,
+    /// The cron expression.
+    pub cron: String,
+    /// backup, prune or check.
+    pub kind: &'static str,
+    /// The repository it runs on.
+    pub repo: String,
+    /// The plan, for a backup.
+    pub plan: Option<String>,
+    /// Whether a run missed while stopped is made at the start.
+    pub run_missed: bool,
+}
+
+// ---------------------------
+//   Scheduler
+// ---------------------------
+/// The minute loop.
+pub struct Scheduler {
+    /// Where operations are queued.
+    engine: Arc<Engine>,
+    /// The wall clock.
+    clock: Clock,
+    /// When the history was last purged.
+    last_purge: AtomicI64,
+}
+
+// ---------------------------
+//   Scheduler impl
+// ---------------------------
+impl Scheduler {
+    /// A scheduler queueing into engine; clock is the wall clock.
+    pub fn new(engine: Arc<Engine>, clock: Option<Clock>) -> Arc<Self> {
+        let clock = clock.unwrap_or_else(|| Arc::new(crate::history::now));
+        Arc::new(Self {
+            engine,
+            clock,
+            last_purge: AtomicI64::new(0),
+        })
+    }
+
+    /// The current time, in whole seconds.
+    fn now(&self) -> i64 {
+        // A wall clock in seconds fits an i64 for billions of years.
+        #[allow(clippy::cast_possible_truncation)]
+        let now = (self.clock)().floor() as i64;
+        now
+    }
+
+    /// Every active schedule.
+    pub fn schedules(&self) -> Vec<Schedule> {
+        let config = self.engine.store.config();
+        let mut result = Vec::new();
+        for plan in config.plans.iter().filter(|p| p.enabled && !p.schedule.is_empty()) {
+            result.push(Schedule {
+                key: format!("plan:{}", plan.id),
+                cron: plan.schedule.clone(),
+                kind: BACKUP,
+                repo: plan.repo.clone(),
+                plan: Some(plan.id.clone()),
+                run_missed: plan.run_missed,
+            });
+        }
+        for repo in &config.repos {
+            for (kind, expression) in [(PRUNE, &repo.prune_schedule), (CHECK, &repo.check_schedule)] {
+                if !expression.is_empty() {
+                    result.push(Schedule {
+                        key: format!("{kind}:{}", repo.id),
+                        cron: expression.clone(),
+                        kind,
+                        repo: repo.id.clone(),
+                        plan: None,
+                        run_missed: false,
+                    });
+                }
+            }
+        }
+        result
+    }
+
+    /// Log a line of the scheduler.
+    fn log(&self, text: &str) {
+        self.engine.logs.add(SOURCE_SCHEDULER, text);
+    }
+
+    /// Read a meta value off the event loop.
+    async fn get_meta(&self, key: String) -> Option<String> {
+        let history = Arc::clone(&self.engine.history);
+        tokio::task::spawn_blocking(move || history.get_meta(&key))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+    }
+
+    /// Write a meta value off the event loop; a failure is logged.
+    async fn set_meta(&self, key: String, value: String) {
+        let history = Arc::clone(&self.engine.history);
+        let saved = tokio::task::spawn_blocking(move || history.set_meta(&key, &value)).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.log("Cannot record a scheduled run");
+        }
+    }
+
+    /// Queue a scheduled operation and record when; an operation already queued or running is not doubled.
+    async fn queue(&self, schedule: &Schedule, trigger: &str, at: i64) {
+        self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
+        let key = &schedule.key;
+        match self
+            .engine
+            .submit(schedule.kind, &schedule.repo, schedule.plan.as_deref(), trigger, Value::Null)
+            .await
+        {
+            Ok(op) => self.log(&format!("{key}: queued #{} ({trigger})", op.id)),
+            Err(SubmitError::Duplicate(op)) => self.log(&format!(
+                "{key}: #{} is still queued or running, this run is skipped",
+                op["id"]
+            )),
+            Err(SubmitError::ShuttingDown) => self.log(&format!("{key}: not queued (shutting_down)")),
+            Err(SubmitError::Storage(err)) => self.log(&format!("{key}: not queued ({err})")),
+        }
+    }
+
+    /// At the start: queue the runs missed while stopped (plans with run_missed), once each.
+    pub async fn missed(&self) {
+        let now = self.now();
+        for schedule in self.schedules() {
+            let Some(last) = self.get_meta(format!("ran:{}", schedule.key)).await else {
+                self.set_meta(format!("ran:{}", schedule.key), now.to_string()).await;
+                continue;
+            };
+            // Older versions kept a float.
+            let Ok(last) = last.parse::<f64>() else { continue };
+            let Ok(cron) = cron::parse(&schedule.cron) else { continue };
+            if let Some(due) = cron.previous(now) {
+                #[allow(clippy::cast_precision_loss)]
+                let due_after_last = due as f64 > last;
+                if schedule.run_missed && due_after_last && now - due < MISSED_WINDOW {
+                    self.queue(&schedule, "missed", now).await;
+                }
+            }
+        }
+    }
+
+    /// Queue what is due at minute (a timestamp on the minute), and purge the history hourly.
+    pub async fn tick(&self, minute: i64) {
+        for schedule in self.schedules() {
+            if cron::parse(&schedule.cron).is_ok_and(|c| c.matches(minute)) {
+                self.queue(&schedule, "schedule", minute).await;
+            }
+        }
+        if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
+            self.last_purge.store(minute, Ordering::SeqCst);
+            let history = Arc::clone(&self.engine.history);
+            #[allow(clippy::cast_precision_loss)]
+            let now = minute as f64;
+            let gone = tokio::task::spawn_blocking(move || history.purge(now)).await;
+            match gone {
+                Ok(Ok(0)) => {}
+                Ok(Ok(gone)) => self.log(&format!("History: {gone} old operations removed")),
+                _ => self.log("ERROR: cannot purge the history"),
+            }
+        }
+    }
+
+    /// The minutes to tick after sleeping from last to now_minute: at most CATCH_UP of them.
+    pub fn due_minutes(last: i64, now_minute: i64) -> Vec<i64> {
+        let minutes = (now_minute - last) / 60;
+        ((minutes - CATCH_UP).max(0) + 1..=minutes)
+            .map(|step| last + step * 60)
+            .collect()
+    }
+
+    /// Run the loop until stop is cancelled.
+    pub async fn run(self: Arc<Self>, stop: CancellationToken) {
+        tokio::select! {
+            () = self.missed() => {}
+            () = stop.cancelled() => return,
+        }
+        let mut last = self.now() / 60 * 60;
+        loop {
+            #[allow(clippy::cast_precision_loss)]
+            let wait = ((last + 60) as f64 - (self.clock)() + 0.2).max(0.5);
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
+                () = stop.cancelled() => return,
+            }
+            let now_minute = self.now() / 60 * 60;
+            for minute in Self::due_minutes(last, now_minute) {
+                tokio::select! {
+                    () = self.tick(minute) => {}
+                    () = stop.cancelled() => return,
+                }
+            }
+            last = last.max(now_minute);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::procs::LogBuffer;
+    use crate::restic::tests::fake_restic;
+    use crate::store::tests::store_in;
+    use chrono::{Local, TimeZone};
+    use serde_json::json;
+    use std::sync::Mutex;
+
+    /// An engine with one repository, a plan scheduled at 03:00 with run_missed, and a prune at 04:30.
+    async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
+        let store = Arc::new(store_in(dir));
+        store.set_global_key("global-key-123").await.unwrap();
+        let url = dir.join("repos/main").to_string_lossy().into_owned();
+        let (repo, change) = store
+            .check_repo(None, &json!({"name": "Main", "url": url, "prune_schedule": "30 4 * * *"}))
+            .unwrap();
+        store.commit_repo(repo.clone(), change).await.unwrap();
+        let data = dir.join("data").to_string_lossy().into_owned();
+        let plan = store
+            .save_plan(
+                None,
+                &json!({"name": "Data", "repo": repo.id, "paths": [data], "schedule": "0 3 * * *", "run_missed": true}),
+            )
+            .await
+            .unwrap();
+        let (restic, _) = fake_restic(dir);
+        let engine = Engine::new(
+            store,
+            Arc::new(restic),
+            LogBuffer::new(1000, false),
+            "h",
+            dir.join("tmp"),
+            false,
+        );
+        (engine, repo.id, plan.id)
+    }
+
+    /// A local time of today as a timestamp.
+    fn at(hour: u32, minute: u32) -> i64 {
+        let day = Local::now().date_naive();
+        Local
+            .from_local_datetime(&day.and_hms_opt(hour, minute, 0).unwrap())
+            .earliest()
+            .unwrap()
+            .timestamp()
+    }
+
+    /// A clock that tests move.
+    fn clock(start: i64) -> (Clock, Arc<Mutex<i64>>) {
+        let now = Arc::new(Mutex::new(start));
+        let read = Arc::clone(&now);
+        #[allow(clippy::cast_precision_loss)]
+        let clock: Clock = Arc::new(move || *read.lock().unwrap() as f64);
+        (clock, now)
+    }
+
+    #[tokio::test]
+    async fn lists_and_ticks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let (clock, _) = clock(at(3, 0));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        let schedules = scheduler.schedules();
+        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules[0].key, format!("plan:{plan}"));
+        assert_eq!(schedules[1].key, format!("prune:{repo}"));
+        scheduler.tick(at(3, 1)).await;
+        assert_eq!(engine.active_count(), 0);
+        scheduler.tick(at(3, 0)).await;
+        scheduler.tick(at(3, 0)).await;
+        let ops = engine.status();
+        assert_eq!(ops.len(), 1, "the second tick is skipped while the first is queued");
+        assert_eq!(ops[0]["trigger"], "schedule");
+        assert_eq!(
+            engine.history.get_meta(&format!("ran:plan:{plan}")).unwrap(),
+            Some(at(3, 0).to_string())
+        );
+        engine.stop().await;
+        let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(logs.iter().any(|l| l.contains("still queued or running")), "{logs:?}");
+        scheduler.tick(at(4, 30)).await;
+        assert!(engine.logs.since(0).iter().any(|l| l.text.contains("shutting_down")));
+    }
+
+    #[tokio::test]
+    async fn makes_a_missed_run_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let (clock, now) = clock(at(2, 0));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        // First seen: nothing made up.
+        scheduler.missed().await;
+        assert_eq!(engine.active_count(), 0);
+        // Stopped over 03:00, back at 05:00: the run is made once.
+        *now.lock().unwrap() = at(5, 0);
+        scheduler.missed().await;
+        let ops = engine.status();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["trigger"], "missed");
+        assert_eq!(ops[0]["plan"], plan);
+        engine.stop().await;
+        // Recorded: no second run.
+        let before = engine.history.list(None, None, None, 100).unwrap().len();
+        scheduler.missed().await;
+        assert_eq!(engine.history.list(None, None, None, 100).unwrap().len(), before);
+        // A broken value is ignored.
+        engine.history.set_meta(&format!("ran:plan:{plan}"), "x").unwrap();
+        scheduler.missed().await;
+    }
+
+    #[test]
+    fn catches_up_ten_minutes_at_most() {
+        assert_eq!(Scheduler::due_minutes(600, 660), vec![660]);
+        assert_eq!(Scheduler::due_minutes(600, 600), Vec::<i64>::new());
+        let many = Scheduler::due_minutes(0, 60 * 100);
+        assert_eq!(many.len(), 10);
+        assert_eq!(many[0], 60 * 91);
+        assert_eq!(*many.last().unwrap(), 6000);
+    }
+
+    #[tokio::test]
+    async fn runs_and_stops() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let scheduler = Scheduler::new(Arc::clone(&engine), None);
+        let stop = CancellationToken::new();
+        let task = tokio::spawn(Arc::clone(&scheduler).run(stop.clone()));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        stop.cancel();
+        tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    }
+}

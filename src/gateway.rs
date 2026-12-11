@@ -1,0 +1,2169 @@
+//! The gateway: the only part of the web UI that the network reaches, run without privileges.
+//!
+//! The core runs as root, since it reads every file it backs up and writes the files it
+//! restores. It only listens on a Unix socket that this gateway can open. The gateway,
+//! started by the core as WEBUI_USER (`quickrest gateway`), holds everything a client
+//! reaches before logging in:
+//!
+//! - the port, plain HTTP and HTTPS (tls.rs), and WEBUI_ALLOW, the networks allowed to
+//!   connect (private ones by default);
+//! - the login: sessions, the second factor (one-time codes, totp.rs), HTTP Basic
+//!   credentials for scripts, the metrics token, the limit on wrong passwords, and the
+//!   credentials themselves (auth.rs, in /config/web, which only this user can read);
+//! - the first setup: without credentials nothing but the setup page answers, and creating
+//!   them needs a one-time code that the gateway writes in the log of the container, so
+//!   that only someone who can read that log can claim a new installation;
+//! - FORCE_HTTPS, the security headers, the CSRF check and the static files (embedded).
+//!
+//! What it lets through goes to the core with the user and the client address
+//! (HEADER_USER, HEADER_CLIENT); forward() builds the headers for the core from scratch
+//! (FORWARD_HEADERS only), so a client cannot send its own. A bug before the login can
+//! therefore reach this process only, which cannot read the files of the host, the
+//! repository keys or the rest of /config.
+
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv6Addr};
+use std::path::PathBuf;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{any, get, post};
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use ipnet::IpNet;
+use regex::Regex;
+use serde_json::{Value, json};
+use tokio::sync::Semaphore;
+
+use crate::api::error;
+use crate::assets;
+use crate::auth::{AuthError, AuthStore, SESSION_COOKIE, SESSION_LIFETIME};
+use crate::consts::{
+    CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, VERSION, WEB_DIR_ENV, env_flag, env_text,
+};
+use crate::procs::lock;
+use crate::random;
+use crate::tls::ClientInfo;
+use crate::totp;
+
+/// The header a change of the page carries ("fetch"): a page of another site cannot send it without a preflight.
+pub const CSRF_HEADER: &str = "x-requested-with";
+/// A wrong password waits this long before its answer.
+pub const AUTH_FAILURE_DELAY: Duration = Duration::from_secs(1);
+/// Reachable without a login: the login page and what it loads, and /healthz.
+pub const PUBLIC_PATHS: &[&str] = &[
+    "/healthz",
+    "/login",
+    "/api/login",
+    "/api/setup",
+    "/api/auth",
+    "/static/style.css",
+    "/static/login.js",
+    "/static/i18n.js",
+    "/static/icons.js",
+    "/static/https.js",
+    "/static/logo.svg",
+    "/static/favicon.svg",
+    "/static/icon-512.png",
+    "/static/manifest.webmanifest",
+];
+/// Reachable without a login: the translations.
+pub const PUBLIC_PREFIXES: &[&str] = &["/static/i18n/"];
+/// Wrong passwords (or setup codes) of one address within LOGIN_WINDOW before it is refused.
+pub const LOGIN_MAX_FAILURES: usize = 10;
+/// The window of the counts of wrong passwords.
+pub const LOGIN_WINDOW: Duration = Duration::from_secs(900);
+/// Addresses (and /64s) remembered at most.
+pub const LOGIN_MAX_ADDRESSES: usize = 10_000;
+/// Wrong passwords of all clients within LOGIN_WINDOW before the checks of clients that failed slow down.
+pub const LOGIN_MAX_GLOBAL: usize = 100;
+/// The first delay of a slowed check, in seconds.
+pub const LOGIN_SLOW_BASE: f64 = 2.0;
+/// The delay doubles every this many failures past the global limit.
+pub const LOGIN_SLOW_STEP: usize = 25;
+/// The longest delay of a check, in seconds.
+pub const LOGIN_SLOW_MAX: f64 = 30.0;
+/// How many global failures are remembered: enough for the delay to reach its maximum.
+pub const LOGIN_GLOBAL_KEEP: usize = 1000;
+/// Sec-Fetch-Site values of a request sent by a page of another site: never served by the API.
+pub const FOREIGN_SITES: &[&str] = &["same-site", "cross-site"];
+/// What plain HTTP still serves with FORCE_HTTPS.
+pub const HTTP_PATHS: &[&str] = &["/healthz", "/static/https.js", "/static/style.css"];
+/// The networks allowed by default: loopback, private, link-local, carrier-grade NAT (VPNs) and unique local IPv6.
+pub const DEFAULT_ALLOW: &[&str] = &[
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+];
+/// The host names a browser may use without WEBUI_HOSTS: names of the LAN and of the usual routers and VPNs.
+///
+/// An Internet name can be pointed at the server by anyone (DNS rebinding): a page of theirs
+/// would then talk to the web UI from the browser of someone on the LAN.
+pub const LOCAL_SUFFIXES: &[&str] = &[
+    ".local",
+    ".lan",
+    ".home.arpa",
+    ".internal",
+    ".localdomain",
+    ".fritz.box",
+    ".home",
+    ".ts.net",
+];
+/// A Host header: a name or an IPv6 address in brackets, then maybe a port.
+static HOST: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:\[(?P<v6>[0-9A-Fa-f:.]+)\]|(?P<name>[A-Za-z0-9.-]{1,253}))(?::[0-9]{1,5})?$").expect("valid")
+});
+/// The period of the cap on refusal lines.
+pub const REFUSED_LOG_PERIOD: Duration = Duration::from_secs(3600);
+/// Lines about refused addresses and host names in all, per REFUSED_LOG_PERIOD.
+pub const REFUSED_LOG_MAX: usize = 20;
+/// The endpoints the gateway answers itself.
+pub const GATEWAY_API: &[&str] = &[
+    "/api/login",
+    "/api/logout",
+    "/api/setup",
+    "/api/auth",
+    "/api/auth/totp",
+    "/api/auth/totp/confirm",
+    "/api/auth/totp/disable",
+];
+/// The core must start answering, and keep sending, within this.
+pub const CORE_TIMEOUT: Duration = Duration::from_secs(120);
+/// The largest request body.
+pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
+/// A request body must come whole within this.
+pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
+/// The key endpoints of the core: the request carries the password (and a code) in REAUTH_PASSWORD and REAUTH_CODE.
+static REAUTH_PATHS: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:/api/key(?:/reveal)?|/api/repos/[a-z0-9]{8}/key)$").expect("valid"));
+/// The password of a key request.
+pub const REAUTH_PASSWORD: &str = "x-reauth-password";
+/// The one-time code of a key request.
+pub const REAUTH_CODE: &str = "x-reauth-code";
+/// Headers passed from the client to the core.
+pub const FORWARD_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::ACCEPT];
+/// Headers passed from the core back to the client.
+pub const RETURN_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::CONTENT_DISPOSITION, header::CACHE_CONTROL];
+/// The content security policy of every answer: no inline script or style, nothing from elsewhere.
+pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
+     connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+/// The browser features the page never uses.
+pub const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), \
+     payment=(), usb=(), serial=(), bluetooth=(), hid=(), midi=(), interest-cohort=()";
+
+/// Where the gateway logs.
+pub type Log = Arc<dyn Fn(&str) + Send + Sync>;
+
+// ---------------------------
+//   LimiterState
+// ---------------------------
+/// The counts of a LoginLimiter.
+#[derive(Default)]
+struct LimiterState {
+    /// The failures of each client.
+    failures: HashMap<String, Vec<Instant>>,
+    /// The failures of each IPv6 /64, which only slow its addresses down.
+    networks: HashMap<String, Vec<Instant>>,
+    /// The failures of all clients.
+    global: VecDeque<Instant>,
+    /// The clients with a password check waiting or running.
+    busy: Vec<String>,
+}
+
+// ---------------------------
+//   LoginLimiter
+// ---------------------------
+/// Count the wrong passwords of each address, IPv6 /64 and of all of them.
+///
+/// An address past its limit is refused; a /64 past it, or all clients past the global
+/// limit, are slowed down only. The scrypt checks already run one at a time; this stops one
+/// client from guessing for hours, and from keeping the checks busy for everyone else,
+/// without letting a neighbour of the same /64 lock the owner out. Behind a reverse proxy
+/// every client has the address of the proxy.
+pub struct LoginLimiter {
+    /// Failures of one client before it is refused.
+    max: usize,
+    /// Failures of all clients before the checks slow down.
+    max_global: usize,
+    /// How long a failure counts.
+    window: Duration,
+    /// The counts.
+    state: Mutex<LimiterState>,
+}
+
+// ---------------------------
+//   LoginLimiter impl
+// ---------------------------
+impl LoginLimiter {
+    /// Allow max wrong passwords per client, and max_global in all, within window.
+    pub fn new(max: usize, window: Duration, max_global: usize) -> Self {
+        Self {
+            max,
+            max_global,
+            window,
+            state: Mutex::new(LimiterState::default()),
+        }
+    }
+
+    /// The client an address belongs to: the address written one way (an IPv4 address mapped in IPv6 is the IPv4 one).
+    pub fn client(address: &str) -> String {
+        address
+            .parse::<IpAddr>()
+            .map_or_else(|_| address.to_string(), |ip| crate::tls::canonical(ip).to_string())
+    }
+
+    /// The IPv6 /64 of an address, or None (IPv4, IPv4-mapped, a name).
+    pub fn network(address: &str) -> Option<String> {
+        match address.parse::<IpAddr>().ok().map(crate::tls::canonical)? {
+            IpAddr::V6(v6) => {
+                let net = ipnet::Ipv6Net::new(v6, 64).ok()?.trunc();
+                Some(net.to_string())
+            }
+            IpAddr::V4(_) => None,
+        }
+    }
+
+    /// The failures of key in table within the window (an empty entry is dropped).
+    fn recent(table: &mut HashMap<String, Vec<Instant>>, key: &str, window: Duration, now: Instant) -> usize {
+        let Some(times) = table.get_mut(key) else { return 0 };
+        times.retain(|t| now.duration_since(*t) < window);
+        let count = times.len();
+        if count == 0 {
+            table.remove(key);
+        }
+        count
+    }
+
+    /// The failures of all clients within the window.
+    fn recent_global(state: &mut LimiterState, window: Duration, now: Instant) -> usize {
+        while state.global.front().is_some_and(|t| now.duration_since(*t) >= window) {
+            state.global.pop_front();
+        }
+        while state.global.len() > LOGIN_GLOBAL_KEEP {
+            state.global.pop_front();
+        }
+        state.global.len()
+    }
+
+    /// Start a password check of the client of address; false when it is blocked or has one under way.
+    pub fn begin(&self, address: &str) -> bool {
+        let key = Self::client(address);
+        if self.blocked(address) {
+            return false;
+        }
+        let mut state = lock(&self.state);
+        if state.busy.contains(&key) {
+            return false;
+        }
+        state.busy.push(key);
+        true
+    }
+
+    /// The password check of the client of address is over.
+    pub fn end(&self, address: &str) {
+        let key = Self::client(address);
+        lock(&self.state).busy.retain(|k| *k != key);
+    }
+
+    /// Whether the client of address sent too many wrong passwords lately.
+    pub fn blocked(&self, address: &str) -> bool {
+        let mut state = lock(&self.state);
+        Self::recent(&mut state.failures, &Self::client(address), self.window, Instant::now()) >= self.max
+    }
+
+    /// How long the next password check of address waits: the longer of the global and the /64 delay.
+    ///
+    /// Global: none below the global limit or for a client without failures; past it, the
+    /// delay doubles every LOGIN_SLOW_STEP failures, from LOGIN_SLOW_BASE to LOGIN_SLOW_MAX
+    /// seconds. When the table of clients is full, a client it does not hold may have failed
+    /// too: it waits like one that did. /64: once its addresses sent max wrong passwords,
+    /// every address of it waits LOGIN_SLOW_BASE, doubled for every max more.
+    pub fn delay(&self, address: &str) -> Duration {
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        let mut wait: f64 = 0.0;
+        let slow = |steps: usize| LOGIN_SLOW_MAX.min(LOGIN_SLOW_BASE * 2f64.powi(i32::try_from(steps.min(30)).unwrap_or(30)));
+        if let Some(network) = Self::network(address) {
+            let count = Self::recent(&mut state.networks, &network, self.window, now);
+            if count >= self.max {
+                wait = wait.max(slow((count - self.max) / self.max));
+            }
+        }
+        let global = Self::recent_global(&mut state, self.window, now);
+        let mine = Self::recent(&mut state.failures, &Self::client(address), self.window, now);
+        if global >= self.max_global && (mine > 0 || state.failures.len() >= LOGIN_MAX_ADDRESSES) {
+            wait = wait.max(slow((global - self.max_global) / LOGIN_SLOW_STEP));
+        }
+        Duration::from_secs_f64(wait)
+    }
+
+    /// Count a wrong password of address; true when it is the one that starts slowing down the checks.
+    pub fn failed(&self, address: &str) -> bool {
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        state.global.push_back(now);
+        let stopped = Self::recent_global(&mut state, self.window, now) == self.max_global;
+        if let Some(network) = Self::network(address) {
+            self.count(&mut state.networks, &network, now);
+        }
+        self.count(&mut state.failures, &Self::client(address), now);
+        stopped
+    }
+
+    /// Add a failure of key to table, unless the table is full of recent failures (the global count still holds it).
+    fn count(&self, table: &mut HashMap<String, Vec<Instant>>, key: &str, now: Instant) {
+        if !table.contains_key(key) && table.len() >= LOGIN_MAX_ADDRESSES {
+            let keys: Vec<String> = table.keys().cloned().collect();
+            for other in keys {
+                Self::recent(table, &other, self.window, now);
+            }
+            if table.len() >= LOGIN_MAX_ADDRESSES {
+                return;
+            }
+        }
+        table.entry(key.to_string()).or_default().push(now);
+    }
+
+    /// Forget the failures of address after a right password; not those of its /64, which may hold a guesser.
+    pub fn succeeded(&self, address: &str) {
+        lock(&self.state).failures.remove(&Self::client(address));
+    }
+}
+
+// ---------------------------
+//   RefusalLog
+// ---------------------------
+/// The lines about refused addresses and host names, at most REFUSED_LOG_MAX per REFUSED_LOG_PERIOD in all.
+///
+/// Each address or name is logged once an hour already; random names or the addresses of
+/// an IPv6 /64 would still give a line per request and push the audit out of the log. Past
+/// the cap the lines are counted, and the count is logged with the first line of the next
+/// period.
+pub struct RefusalLog {
+    /// Where the lines go.
+    log: Log,
+    /// (start of the period, lines written, lines skipped).
+    state: Mutex<(Option<Instant>, usize, usize)>,
+}
+
+// ---------------------------
+//   RefusalLog impl
+// ---------------------------
+impl RefusalLog {
+    /// Write the lines through log.
+    pub fn new(log: Log) -> Self {
+        Self {
+            log,
+            state: Mutex::new((None, 0, 0)),
+        }
+    }
+
+    /// Log one refusal, or count it when the period's lines are used up.
+    pub fn write(&self, text: &str) {
+        let now = Instant::now();
+        let mut state = lock(&self.state);
+        if state.0.is_none_or(|start| now.duration_since(start) >= REFUSED_LOG_PERIOD) {
+            if state.2 > 0 {
+                (self.log)(&format!("{} more refused requests were not logged in the last hour", state.2));
+            }
+            *state = (Some(now), 0, 0);
+        }
+        if state.1 >= REFUSED_LOG_MAX {
+            state.2 += 1;
+            return;
+        }
+        state.1 += 1;
+        (self.log)(text);
+        if state.1 == REFUSED_LOG_MAX {
+            (self.log)(&format!(
+                "{REFUSED_LOG_MAX} refusals logged this hour: the next ones are counted, not logged"
+            ));
+        }
+    }
+}
+
+// ---------------------------
+//   SetupCode
+// ---------------------------
+/// The one-time code that creating the first credentials needs, while there are none.
+///
+/// It is made at the start of the gateway and written to its log only: the port may be
+/// reached by anyone on the network, the log only by whoever runs the container. It ends
+/// when the credentials are set.
+pub struct SetupCode {
+    /// The code, in groups of four hex digits; None once used.
+    code: Mutex<Option<String>>,
+}
+
+// ---------------------------
+//   SetupCode impl
+// ---------------------------
+impl SetupCode {
+    /// A code of 16 hex digits (64 bits), in groups of four.
+    pub fn new() -> Self {
+        let raw = hex::encode(random::bytes(8));
+        let groups: Vec<&str> = (0..4).map(|i| &raw[i * 4..i * 4 + 4]).collect();
+        Self {
+            code: Mutex::new(Some(groups.join("-"))),
+        }
+    }
+
+    /// The code, for the log.
+    pub fn code(&self) -> Option<String> {
+        lock(&self.code).clone()
+    }
+
+    /// Whether the code given is this one (dashes, spaces and case do not matter). Constant time.
+    pub fn check(&self, given: &str) -> bool {
+        let Some(code) = lock(&self.code).clone() else { return false };
+        let clean: String = given.to_lowercase().chars().filter(char::is_ascii_hexdigit).collect();
+        let wanted = code.replace('-', "");
+        subtle::ConstantTimeEq::ct_eq(clean.as_bytes(), wanted.as_bytes()).into()
+    }
+
+    /// The credentials are set: the code is over.
+    pub fn used(&self) {
+        lock(&self.code).take();
+    }
+}
+
+// ---------------------------
+//   SetupCode Default
+// ---------------------------
+impl Default for SetupCode {
+    /// A new code.
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ---------------------------
+//   parse_allow
+// ---------------------------
+/// The networks of WEBUI_ALLOW (CIDRs or addresses, by commas or spaces); empty means DEFAULT_ALLOW.
+///
+/// "private" stands for DEFAULT_ALLOW, so "private 2a02:…::/64" adds a network to them;
+/// "all" is every address. An error names a value that is not a network.
+pub fn parse_allow(text: &str) -> Result<Vec<IpNet>, String> {
+    let replaced = text.replace(',', " ");
+    let mut items: Vec<&str> = replaced.split_whitespace().collect();
+    if items.is_empty() {
+        items.push("private");
+    }
+    let mut networks = Vec::new();
+    for item in items {
+        match item.to_lowercase().as_str() {
+            "all" => networks.extend(["0.0.0.0/0", "::/0"].iter().filter_map(|n| n.parse::<IpNet>().ok())),
+            "private" => networks.extend(DEFAULT_ALLOW.iter().filter_map(|n| n.parse::<IpNet>().ok())),
+            _ => {
+                let net = item
+                    .parse::<IpNet>()
+                    .map(|n| n.trunc())
+                    .or_else(|_| item.parse::<IpAddr>().map(IpNet::from))
+                    .map_err(|_| format!("{item:?} is not a network"))?;
+                networks.push(net);
+            }
+        }
+    }
+    Ok(networks)
+}
+
+// ---------------------------
+//   allowed
+// ---------------------------
+/// Whether a client address is loopback or in one of the networks.
+pub fn allowed(addr: IpAddr, networks: &[IpNet]) -> bool {
+    let addr = crate::tls::canonical(addr);
+    // The machine itself always: the health check of the container comes from 127.0.0.1.
+    addr.is_loopback() || networks.iter().any(|net| net.contains(&addr))
+}
+
+// ---------------------------
+//   refused_hint
+// ---------------------------
+/// What to add to WEBUI_ALLOW for a refused address that may well be on the LAN: a global IPv6 one.
+///
+/// A LAN with IPv6 gives its hosts global addresses too, and a browser prefers them when
+/// the server's name has an AAAA record. They cannot be allowed by default (they are
+/// Internet addresses), so the log names the /64 to allow.
+pub fn refused_hint(addr: IpAddr) -> String {
+    match crate::tls::canonical(addr) {
+        // Global unicast: 2000::/3.
+        IpAddr::V6(v6) if (v6.segments()[0] & 0xe000) == 0x2000 => {
+            let net = ipnet::Ipv6Net::new(v6, 64).map(|n| n.trunc().to_string()).unwrap_or_default();
+            format!(" (a global IPv6 address: if it is your LAN's, set WEBUI_ALLOW=private {net})")
+        }
+        _ => String::new(),
+    }
+}
+
+// ---------------------------
+//   parse_hosts
+// ---------------------------
+/// The host names of WEBUI_HOSTS (by commas or spaces), lower case; "*.example.com" stands for its subdomains.
+///
+/// None ("any") turns the check off. An error names a value that is not a host name.
+pub fn parse_hosts(text: &str) -> Result<Option<Vec<String>>, String> {
+    let mut names = Vec::new();
+    for item in text.replace(',', " ").split_whitespace() {
+        let word = item.to_lowercase().trim_end_matches('.').to_string();
+        if word == "any" {
+            return Ok(None);
+        }
+        let bare = word.strip_prefix("*.").unwrap_or(&word);
+        let is_name = HOST.captures(bare).is_some_and(|c| c.name("name").is_some()) && !bare.contains(':');
+        if !is_name {
+            return Err(format!("{item:?} is not a host name"));
+        }
+        names.push(word);
+    }
+    Ok(Some(names))
+}
+
+// ---------------------------
+//   host_of
+// ---------------------------
+/// The host name or address of a Host header, lower case and without the port; None when it is not one.
+pub fn host_of(header: &str) -> Option<String> {
+    let found = HOST.captures(header.trim())?;
+    if let Some(v6) = found.name("v6") {
+        return v6.as_str().parse::<Ipv6Addr>().ok().map(|a| a.to_string());
+    }
+    let name = found.name("name")?.as_str().to_lowercase();
+    let name = name.trim_end_matches('.');
+    (!name.is_empty()).then(|| name.to_string())
+}
+
+// ---------------------------
+//   host_allowed
+// ---------------------------
+/// Whether a browser may use this host name: an IP address, a name of the LAN, or one of WEBUI_HOSTS.
+pub fn host_allowed(host: &str, names: Option<&[String]>) -> bool {
+    let Some(names) = names else { return true };
+    if host.parse::<IpAddr>().is_ok()
+        || host == "localhost"
+        || !host.contains('.')
+        || LOCAL_SUFFIXES.iter().any(|s| host.ends_with(s))
+    {
+        return true;
+    }
+    names
+        .iter()
+        .any(|name| host == name || name.strip_prefix('*').is_some_and(|suffix| host.ends_with(suffix)))
+}
+
+// ---------------------------
+//   Gateway
+// ---------------------------
+/// The state of the gateway.
+pub struct Gateway {
+    /// The credentials and sessions.
+    pub auth: Arc<AuthStore>,
+    /// The counts of wrong passwords.
+    pub logins: LoginLimiter,
+    /// The first setup's code.
+    pub setup: SetupCode,
+    /// One password check at a time.
+    password_checks: Semaphore,
+    /// The slowed checks wait one after the other.
+    slow_checks: tokio::sync::Mutex<()>,
+    /// FORCE_HTTPS (off when HTTPS failed).
+    pub force_https: bool,
+    /// WEBUI_ALLOW.
+    pub allow: Vec<IpNet>,
+    /// WEBUI_HOSTS; None: any.
+    pub hosts: Option<Vec<String>>,
+    /// The socket of the core.
+    pub core: PathBuf,
+    /// Where the gateway logs.
+    log: Log,
+    /// When each refused address was last logged.
+    refused: Mutex<HashMap<IpAddr, Instant>>,
+    /// When each refused host name was last logged.
+    refused_hosts: Mutex<HashMap<String, Instant>>,
+    /// The cap on refusal lines.
+    refusal_log: RefusalLog,
+}
+
+/// A client with a password check under way, or blocked.
+#[derive(Debug)]
+struct TooManyAttempts;
+
+// ---------------------------
+//   Busy
+// ---------------------------
+/// The mark of a password check under way: removed when dropped.
+struct Busy<'a> {
+    /// The limiter.
+    logins: &'a LoginLimiter,
+    /// The client.
+    address: String,
+}
+
+// ---------------------------
+//   Busy Drop
+// ---------------------------
+impl Drop for Busy<'_> {
+    /// The check is over.
+    fn drop(&mut self) {
+        self.logins.end(&self.address);
+    }
+}
+
+// ---------------------------
+//   remember
+// ---------------------------
+/// Whether key was not logged within REFUSED_LOG_PERIOD (and mark it logged now).
+fn remember<K: std::hash::Hash + Eq>(table: &Mutex<HashMap<K, Instant>>, key: K) -> bool {
+    let now = Instant::now();
+    let mut table = lock(table);
+    if table.get(&key).is_some_and(|at| now.duration_since(*at) < REFUSED_LOG_PERIOD) {
+        return false;
+    }
+    if table.len() > LOGIN_MAX_ADDRESSES {
+        table.clear();
+    }
+    table.insert(key, now);
+    true
+}
+
+// ---------------------------
+//   Gateway impl
+// ---------------------------
+impl Gateway {
+    /// A gateway around the core's socket.
+    pub fn new(
+        auth: AuthStore,
+        core: PathBuf,
+        log: Log,
+        force_https: bool,
+        allow: Vec<IpNet>,
+        hosts: Option<Vec<String>>,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            auth: Arc::new(auth),
+            logins: LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW, LOGIN_MAX_GLOBAL),
+            setup: SetupCode::new(),
+            password_checks: Semaphore::new(1),
+            slow_checks: tokio::sync::Mutex::new(()),
+            force_https,
+            allow,
+            hosts,
+            core,
+            refusal_log: RefusalLog::new(Arc::clone(&log)),
+            log,
+            refused: Mutex::new(HashMap::new()),
+            refused_hosts: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Whether a client address is in WEBUI_ALLOW (or loopback); a refused one is logged once an hour.
+    pub fn admit_address(&self, addr: IpAddr) -> bool {
+        if allowed(addr, &self.allow) {
+            return true;
+        }
+        let addr = crate::tls::canonical(addr);
+        if remember(&self.refused, addr) {
+            self.refusal_log
+                .write(&format!("Refused {addr}: not in WEBUI_ALLOW{}", refused_hint(addr)));
+        }
+        false
+    }
+
+    /// Log a security event, with the client address.
+    fn event(&self, address: &str, text: &str) {
+        (self.log)(&format!("{text} (from {address})"));
+    }
+
+    /// Count a wrong password (or setup code) of address, and log when it starts slowing down the checks.
+    fn failed_login(&self, address: &str) {
+        if self.logins.failed(address) {
+            (self.log)(&format!(
+                "{LOGIN_MAX_GLOBAL} wrong passwords in {} minutes from all clients: the logins of clients that sent a wrong one are slowed down (open sessions go on)",
+                LOGIN_WINDOW.as_secs() / 60
+            ));
+        }
+    }
+
+    /// Run a password check or change for the client of address off the event loop, one at a time.
+    ///
+    /// Each scrypt hash takes 16 MiB: one at a time keeps a burst of wrong logins from
+    /// pushing the container past its memory limit, and slows guessing. A client has at
+    /// most one check waiting or running: a burst of parallel guesses would otherwise all
+    /// pass the limit before the first failure is counted. The limit is checked again once
+    /// it is this check's turn.
+    async fn password_work<T: Send + 'static>(
+        &self,
+        address: &str,
+        work: impl FnOnce() -> T + Send + 'static,
+    ) -> Result<T, TooManyAttempts> {
+        if !self.logins.begin(address) {
+            return Err(TooManyAttempts);
+        }
+        let _busy = Busy {
+            logins: &self.logins,
+            address: address.to_string(),
+        };
+        let wait = self.logins.delay(address);
+        if !wait.is_zero() {
+            // Past the global limit: the slowed checks wait one after the other, outside the
+            // queue of the checks, so a client without failures goes first.
+            let _slow = self.slow_checks.lock().await;
+            tokio::time::sleep(wait).await;
+        }
+        let _turn = self.password_checks.acquire().await.map_err(|_| TooManyAttempts)?;
+        if self.logins.blocked(address) {
+            return Err(TooManyAttempts);
+        }
+        tokio::task::spawn_blocking(work).await.map_err(|_| TooManyAttempts)
+    }
+
+    /// A new session cookie for the client.
+    fn session_cookie(&self, secure: bool) -> HeaderValue {
+        let token = self.auth.new_session();
+        let secure = if secure { "; Secure" } else { "" };
+        HeaderValue::from_str(&format!(
+            "{SESSION_COOKIE}={token}; Max-Age={}; Path=/; HttpOnly; SameSite=Strict{secure}",
+            SESSION_LIFETIME.as_secs()
+        ))
+        .unwrap_or_else(|_| HeaderValue::from_static(""))
+    }
+}
+
+// ---------------------------
+//   cookie
+// ---------------------------
+/// The session cookie of a request.
+fn cookie(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .find_map(|pair| {
+            pair.trim()
+                .strip_prefix(SESSION_COOKIE)
+                .and_then(|rest| rest.strip_prefix('='))
+                .map(str::to_string)
+        })
+}
+
+/// The client of a request.
+fn client_of(request: &Request) -> ClientInfo {
+    request.extensions().get::<ClientInfo>().copied().unwrap_or(ClientInfo {
+        addr: IpAddr::V6(Ipv6Addr::UNSPECIFIED),
+        secure: false,
+    })
+}
+
+/// Whether the browser reached the web UI over HTTPS, directly or through a reverse proxy (X-Forwarded-Proto).
+///
+/// Trusting the proxy's header only decides whether the session cookie is marked Secure
+/// and whether FORCE_HTTPS lets the request in: a client that fakes it gets a cookie its
+/// own browser does not send back over HTTP.
+fn is_https(request: &Request) -> bool {
+    let forwarded = request
+        .headers()
+        .get("x-forwarded-proto")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    client_of(request).secure
+        || forwarded
+            .split(',')
+            .next()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"))
+}
+
+/// A header's value as text.
+fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
+    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default()
+}
+
+/// A plain answer.
+fn plain(status: u16, text: &'static str) -> Response {
+    (StatusCode::from_u16(status).unwrap_or(StatusCode::BAD_REQUEST), text).into_response()
+}
+
+/// A redirect to a path of this server.
+fn found(path: &'static str) -> Response {
+    (StatusCode::FOUND, [(header::LOCATION, path)]).into_response()
+}
+
+/// Whether a path is the API or the metrics (programs, not pages).
+fn is_program(path: &str) -> bool {
+    path.starts_with("/api/") || path == "/metrics"
+}
+
+// ---------------------------
+//   network_filter
+// ---------------------------
+/// Answer only the addresses of WEBUI_ALLOW: the listener already closes the others at accept; this is the same rule again.
+async fn network_filter(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
+    if gateway.admit_address(client_of(&request).addr) {
+        next.run(request).await
+    } else {
+        plain(403, "Forbidden")
+    }
+}
+
+// ---------------------------
+//   host_check
+// ---------------------------
+/// Answer only the host names of host_allowed: a bare 403 for others (logged once an hour per name), 400 without one.
+///
+/// Against DNS rebinding: a page of a site whose name was pointed at the server reaches it
+/// from the browser with that name in the Host header. /healthz answers whatever the name.
+async fn host_check(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
+    if request.uri().path() == "/healthz" {
+        return next.run(request).await;
+    }
+    let Some(host) = host_of(header_text(request.headers(), "host")) else {
+        return plain(400, "Bad Request");
+    };
+    if host_allowed(&host, gateway.hosts.as_deref()) {
+        return next.run(request).await;
+    }
+    let short: String = host.chars().take(100).collect();
+    if remember(&gateway.refused_hosts, host) {
+        gateway.refusal_log.write(&format!(
+            "Refused the host name {short:?}: not a name of the LAN (if it is yours, set WEBUI_HOSTS={short})"
+        ));
+    }
+    plain(403, "Forbidden")
+}
+
+// ---------------------------
+//   security_headers
+// ---------------------------
+/// Forbid framing, inline scripts, content sniffing and cross-origin use on every answer.
+async fn security_headers(request: Request, next: Next) -> Response {
+    let program = is_program(request.uri().path());
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    let defaults: [(HeaderName, &'static str); 8] = [
+        (header::CONTENT_SECURITY_POLICY, CONTENT_SECURITY_POLICY),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_FRAME_OPTIONS, "DENY"),
+        (HeaderName::from_static("cross-origin-opener-policy"), "same-origin"),
+        (HeaderName::from_static("cross-origin-resource-policy"), "same-origin"),
+        (HeaderName::from_static("permissions-policy"), PERMISSIONS_POLICY),
+        // Pages and static files are kept but asked for every time (a cheap 304): after an
+        // update the browser must not run the old script.
+        (header::CACHE_CONTROL, if program { "no-store" } else { "no-cache" }),
+    ];
+    for (name, value) in defaults {
+        headers.entry(name).or_insert(HeaderValue::from_static(value));
+    }
+    // No name or version of the server software for a scanner.
+    headers.insert(header::SERVER, HeaderValue::from_static("quickrest"));
+    response
+}
+
+// ---------------------------
+//   https_only
+// ---------------------------
+/// With FORCE_HTTPS, keep everything but HTTP_PATHS off plain HTTP.
+///
+/// A page gets https.html, whose script sends the browser to the same address over HTTPS,
+/// built from the browser's own location: the server never builds a redirect from the
+/// Host header, which the client sets. The API and /metrics answer 403 https_required. No
+/// Strict-Transport-Security: with a self-signed certificate it would turn the warning a
+/// browser lets you pass into an error it does not.
+async fn https_only(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
+    let path = request.uri().path();
+    if !gateway.force_https || is_https(&request) || HTTP_PATHS.contains(&path) {
+        return next.run(request).await;
+    }
+    if is_program(path) || request.method() != Method::GET {
+        return error(403, "https_required");
+    }
+    let mut response = asset("https.html", None);
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    response
+}
+
+// ---------------------------
+//   authentication
+// ---------------------------
+/// Let a request through with a session or Basic credentials; without credentials, only the setup.
+///
+/// A path with a "." or ".." part (also written %2e) gets a 404: the public paths are
+/// matched as written, so /static/i18n/../app.js would pass as a translation.
+async fn authentication(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
+    let path = request.uri().path().to_string();
+    let decoded = percent_encoding::percent_decode_str(&path).decode_utf8_lossy().into_owned();
+    if [&path, &decoded]
+        .iter()
+        .any(|p| p.split('/').any(|part| part == "." || part == "..") || p.contains('\\'))
+    {
+        return error(404, "not_found");
+    }
+    if PUBLIC_PATHS.contains(&path.as_str()) || PUBLIC_PREFIXES.iter().any(|p| path.starts_with(p)) {
+        return next.run(request).await;
+    }
+    let auth = &gateway.auth;
+    if !auth.enabled() {
+        // First start: nothing but the setup page until the credentials are made.
+        return if is_program(&path) {
+            error(401, "setup_required")
+        } else {
+            found("/login")
+        };
+    }
+    if auth.session_valid(cookie(request.headers()).as_deref()) {
+        return next.run(request).await;
+    }
+    let authorization = header_text(request.headers(), "authorization").to_string();
+    if path == "/metrics" && request.method() == Method::GET && auth.check_metrics_token(&authorization) {
+        return next.run(request).await;
+    }
+    if authorization.starts_with("Basic ") {
+        let address = client_of(&request).addr.to_string();
+        if gateway.logins.blocked(&address) {
+            return error(429, "too_many_attempts");
+        }
+        let checker = Arc::clone(auth);
+        match gateway
+            .password_work(&address, move || checker.check_basic(&authorization))
+            .await
+        {
+            Err(TooManyAttempts) => return error(429, "too_many_attempts"),
+            Ok(true) => {
+                gateway.logins.succeeded(&address);
+                return next.run(request).await;
+            }
+            Ok(false) => {
+                gateway.failed_login(&address);
+                gateway.event(&address, "Wrong HTTP Basic credentials");
+                tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            }
+        }
+    }
+    // Programs (the API, a Prometheus scraper) get 401; a browser goes to the login page.
+    if is_program(&path) {
+        error(401, "unauthorized")
+    } else {
+        found("/login")
+    }
+}
+
+// ---------------------------
+//   csrf
+// ---------------------------
+/// Refuse a change that a page of another site could have sent.
+///
+/// A change needs the X-Requested-With header, which a page of another site cannot send
+/// without a CORS preflight (never accepted here), and, when the browser sends one, an
+/// Origin that matches the host. The API and /metrics also refuse any request, a GET too,
+/// that the browser marks as sent by another site (Sec-Fetch-Site same-site or cross-site):
+/// SameSite=Strict counts sites, not ports, so a page of another app of the server could
+/// otherwise start a backup with a GET it may embed.
+async fn csrf(request: Request, next: Next) -> Response {
+    let headers = request.headers();
+    if is_program(request.uri().path()) && FOREIGN_SITES.contains(&header_text(headers, "sec-fetch-site")) {
+        return error(403, "csrf");
+    }
+    if [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method()) {
+        return next.run(request).await;
+    }
+    if header_text(headers, CSRF_HEADER) != "fetch" {
+        return error(403, "csrf");
+    }
+    if let Some(origin) = headers.get(header::ORIGIN) {
+        let netloc = origin
+            .to_str()
+            .ok()
+            .and_then(|o| o.split_once("://"))
+            .map(|(_, rest)| rest)
+            .unwrap_or_default();
+        if !netloc.eq_ignore_ascii_case(header_text(headers, "host")) {
+            return error(403, "csrf");
+        }
+    }
+    next.run(request).await
+}
+
+// ---------------------------
+//   content_type
+// ---------------------------
+/// The media type of an embedded file, by its extension.
+fn content_type(name: &str) -> &'static str {
+    match name.rsplit('.').next().unwrap_or_default() {
+        "html" => "text/html; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
+        "css" => "text/css; charset=utf-8",
+        "json" => "application/json",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "webmanifest" => "application/manifest+json",
+        _ => "application/octet-stream",
+    }
+}
+
+// ---------------------------
+//   asset
+// ---------------------------
+/// An embedded file, or 304 when the browser has it (If-None-Match), or 404.
+fn asset(name: &str, if_none_match: Option<&HeaderValue>) -> Response {
+    let Some((bytes, tag)) = assets::get(name) else {
+        return error(404, "not_found");
+    };
+    if if_none_match
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.split(',').any(|t| t.trim() == tag))
+    {
+        return (StatusCode::NOT_MODIFIED, [(header::ETAG, tag)]).into_response();
+    }
+    ([(header::CONTENT_TYPE, content_type(name)), (header::ETAG, tag)], bytes).into_response()
+}
+
+// ---------------------------
+//   static_file
+// ---------------------------
+/// Serve a file of /static/ from the embedded ones.
+async fn static_file(request: Request) -> Response {
+    let name = request.uri().path().trim_start_matches("/static/");
+    asset(name, request.headers().get(header::IF_NONE_MATCH))
+}
+
+// ---------------------------
+//   index
+// ---------------------------
+/// Serve the page.
+async fn index(request: Request) -> Response {
+    asset("index.html", request.headers().get(header::IF_NONE_MATCH))
+}
+
+// ---------------------------
+//   login_page
+// ---------------------------
+/// Serve the login page (also the first setup), or the main page with a session.
+async fn login_page(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if gateway.auth.enabled() && gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+        return found("/");
+    }
+    asset("login.html", request.headers().get(header::IF_NONE_MATCH))
+}
+
+// ---------------------------
+//   core_request
+// ---------------------------
+/// Send one request to the core over its socket: the answer, with its body still coming.
+async fn core_request(
+    socket: &std::path::Path,
+    request: hyper::Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
+    let stream = tokio::net::UnixStream::connect(socket).await.map_err(|err| err.to_string())?;
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|err| err.to_string())?;
+    tokio::spawn(connection);
+    tokio::time::timeout(CORE_TIMEOUT, sender.send_request(request))
+        .await
+        .map_err(|_| "timeout".to_string())?
+        .map_err(|err| err.to_string())
+}
+
+// ---------------------------
+//   healthz
+// ---------------------------
+/// Answer the health check of Docker: ok when the core answers too. No login.
+async fn healthz(State(gateway): State<Arc<Gateway>>) -> Response {
+    let request = hyper::Request::builder()
+        .uri("/healthz")
+        .header(header::HOST, "core")
+        .body(Full::new(Bytes::new()));
+    let healthy = match request {
+        Ok(request) => {
+            matches!(tokio::time::timeout(Duration::from_secs(10), core_request(&gateway.core, request)).await, Ok(Ok(r)) if r.status() == StatusCode::OK)
+        }
+        Err(_) => false,
+    };
+    if healthy {
+        plain(200, "ok")
+    } else {
+        plain(503, "core not answering")
+    }
+}
+
+// ---------------------------
+//   read_body
+// ---------------------------
+/// The body of a request: at most CLIENT_MAX_SIZE, whole within BODY_TIMEOUT.
+async fn read_body(body: Body) -> Result<Bytes, Response> {
+    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, CLIENT_MAX_SIZE)).await {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(_)) => Err(error(413, "too_large")),
+        Err(_) => Err(error(408, "timeout")),
+    }
+}
+
+// ---------------------------
+//   read_object
+// ---------------------------
+/// The JSON object of a request body, or the answer to give.
+async fn read_object(body: Body) -> Result<serde_json::Map<String, Value>, Response> {
+    let bytes = read_body(body).await?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(map)) => Ok(map),
+        Ok(_) => Err(error(400, "invalid_document")),
+        Err(_) => Err(error(400, "invalid_json")),
+    }
+}
+
+/// A text field of a JSON object: Some("") when missing and default_empty, None when not a string.
+fn field<'a>(data: &'a serde_json::Map<String, Value>, name: &str, default_empty: bool) -> Option<&'a str> {
+    match data.get(name) {
+        None if default_empty => Some(""),
+        Some(Value::String(text)) => Some(text),
+        _ => None,
+    }
+}
+
+/// A JSON answer that opens a new session.
+fn with_session(gateway: &Gateway, body: Value, secure: bool) -> Response {
+    let mut response = axum::Json(body).into_response();
+    response
+        .headers_mut()
+        .append(header::SET_COOKIE, gateway.session_cookie(secure));
+    response
+}
+
+// ---------------------------
+//   post_login
+// ---------------------------
+/// Check the credentials and open a session.
+async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let (Some(username), Some(password), Some(code)) = (
+        field(&data, "username", false),
+        field(&data, "password", false),
+        field(&data, "code", true),
+    ) else {
+        return error(400, "invalid_document");
+    };
+    if gateway.logins.blocked(&address) {
+        return error(429, "too_many_attempts");
+    }
+    let (auth, user, pass, code) = (
+        Arc::clone(&gateway.auth),
+        username.to_string(),
+        password.to_string(),
+        code.to_string(),
+    );
+    // The code is checked (and used up) only after a right password: a wrong guess of the
+    // password must not burn the owner's current code.
+    let checked = gateway
+        .password_work(&address, move || -> std::io::Result<bool> {
+            if !auth.check(&user, &pass) {
+                return Ok(false);
+            }
+            if auth.totp_enabled() {
+                auth.check_code(&code)
+            } else {
+                Ok(true)
+            }
+        })
+        .await;
+    match checked {
+        Err(TooManyAttempts) => error(429, "too_many_attempts"),
+        Ok(Err(err)) => save_failed(&gateway, &err),
+        Ok(Ok(false)) => {
+            gateway.failed_login(&address);
+            let shown: String = username.chars().take(64).collect();
+            gateway.event(&address, &format!("Wrong login for {shown:?}"));
+            tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            error(401, "wrong_credentials")
+        }
+        Ok(Ok(true)) => {
+            gateway.logins.succeeded(&address);
+            gateway.event(&address, &format!("Login of {}", gateway.auth.username()));
+            with_session(&gateway, json!({"ok": true}), secure)
+        }
+    }
+}
+
+// ---------------------------
+//   post_logout
+// ---------------------------
+/// Close the session.
+async fn post_logout(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    gateway.auth.end_session(cookie(request.headers()).as_deref());
+    let mut response = axum::Json(json!({"ok": true})).into_response();
+    response.headers_mut().append(
+        header::SET_COOKIE,
+        HeaderValue::from_static("qr_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict"),
+    );
+    response
+}
+
+// ---------------------------
+//   get_auth
+// ---------------------------
+/// Whether credentials exist (else the setup is needed), where they come from, and the username for a session.
+async fn get_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let mut status = gateway.auth.status();
+    if !gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+        // Before the login, nothing about the account.
+        status["username"] = json!("");
+    }
+    axum::Json(status).into_response()
+}
+
+/// The answer of a failed write of the credentials.
+fn save_failed(gateway: &Gateway, err: &std::io::Error) -> Response {
+    (gateway.log)(&format!("ERROR: cannot save the credentials: {err}"));
+    error(500, "save_failed")
+}
+
+// ---------------------------
+//   post_setup
+// ---------------------------
+/// Create the first credentials with the setup code from the log, and log in.
+async fn post_setup(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if gateway.auth.enabled() {
+        return error(409, "already_set_up");
+    }
+    let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let (Some(code), Some(username), Some(password)) = (
+        field(&data, "code", false),
+        field(&data, "username", false),
+        field(&data, "password", false),
+    ) else {
+        return error(400, "invalid_document");
+    };
+    if gateway.logins.blocked(&address) {
+        return error(429, "too_many_attempts");
+    }
+    if !gateway.setup.check(code) {
+        gateway.failed_login(&address);
+        gateway.event(&address, "Wrong setup code");
+        tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+        return error(401, "wrong_setup_code");
+    }
+    let (auth, user, pass) = (Arc::clone(&gateway.auth), username.to_string(), password.to_string());
+    match gateway
+        .password_work(&address, move || auth.set_credentials(&user, &pass, ""))
+        .await
+    {
+        Err(TooManyAttempts) => error(429, "too_many_attempts"),
+        Ok(Err(AuthError::Code(code))) => error(400, code),
+        Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
+        Ok(Ok(_)) => {
+            gateway.auth.end_all_sessions();
+            gateway.logins.succeeded(&address);
+            gateway.setup.used();
+            gateway.event(
+                &address,
+                &format!("First setup done: credentials of {} created", gateway.auth.username()),
+            );
+            with_session(&gateway, gateway.auth.status(), secure)
+        }
+    }
+}
+
+// ---------------------------
+//   put_auth
+// ---------------------------
+/// Change the username and password (with a session). Every session ends; the caller gets a new one.
+async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if !gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+        return error(401, "unauthorized");
+    }
+    let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let (Some(username), Some(password), Some(current)) = (
+        field(&data, "username", true),
+        field(&data, "password", true),
+        field(&data, "current", true),
+    ) else {
+        return error(400, "invalid_document");
+    };
+    // The current password is a password check like a login: a stolen session must not guess it freely.
+    if gateway.logins.blocked(&address) {
+        return error(429, "too_many_attempts");
+    }
+    let (auth, user, pass, current) = (
+        Arc::clone(&gateway.auth),
+        username.to_string(),
+        password.to_string(),
+        current.to_string(),
+    );
+    match gateway
+        .password_work(&address, move || auth.set_credentials(&user, &pass, &current))
+        .await
+    {
+        Err(TooManyAttempts) => error(429, "too_many_attempts"),
+        Ok(Err(AuthError::Code(code))) => {
+            if code == "wrong_password" {
+                gateway.failed_login(&address);
+                gateway.event(&address, "Wrong current password when changing the credentials");
+                tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            }
+            error(400, code)
+        }
+        Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
+        Ok(Ok(_)) => {
+            gateway.auth.end_all_sessions();
+            gateway.event(
+                &address,
+                &format!(
+                    "Credentials changed, now for {}; every other session ended",
+                    gateway.auth.username()
+                ),
+            );
+            with_session(&gateway, gateway.auth.status(), secure)
+        }
+    }
+}
+
+/// The JSON object of a request that needs a session, with the client; or the answer to give.
+async fn session_object(
+    gateway: &Gateway,
+    request: Request,
+) -> Result<(serde_json::Map<String, Value>, String, bool), Response> {
+    if !gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+        return Err(error(401, "unauthorized"));
+    }
+    let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
+    Ok((read_object(request.into_body()).await?, address, secure))
+}
+
+// ---------------------------
+//   post_totp
+// ---------------------------
+/// Make a secret for the second factor and show it (with a session); it is in force only once confirmed.
+async fn post_totp(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if let Err(response) = session_object(&gateway, request).await {
+        return response;
+    }
+    match gateway.auth.begin_totp() {
+        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &gateway.auth.username(), "quickrest"), "secret": secret}))
+            .into_response(),
+        Err(AuthError::Code(code)) => error(409, code),
+        Err(AuthError::Io(err)) => save_failed(&gateway, &err),
+    }
+}
+
+// ---------------------------
+//   totp_change
+// ---------------------------
+/// Confirm (on) or disable the second factor with the current password and a code; every other session ends.
+async fn totp_change(gateway: Arc<Gateway>, request: Request, on: bool) -> Response {
+    let (data, address, secure) = match session_object(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let (Some(current), Some(code)) = (field(&data, "current", false), field(&data, "code", false)) else {
+        return error(400, "invalid_document");
+    };
+    if gateway.logins.blocked(&address) {
+        return error(429, "too_many_attempts");
+    }
+    let (auth, current, code) = (Arc::clone(&gateway.auth), current.to_string(), code.to_string());
+    let work = move || {
+        if on {
+            auth.confirm_totp(&current, &code)
+        } else {
+            auth.disable_totp(&current, &code)
+        }
+    };
+    match gateway.password_work(&address, work).await {
+        Err(TooManyAttempts) => error(429, "too_many_attempts"),
+        Ok(Err(AuthError::Code(code))) => {
+            if code == "wrong_password" || code == "wrong_code" {
+                gateway.failed_login(&address);
+                let what = if code == "wrong_password" { "password" } else { "code" };
+                gateway.event(&address, &format!("Wrong {what} when changing the second factor"));
+                tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            }
+            error(400, code)
+        }
+        Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
+        Ok(Ok(recovery)) => {
+            gateway.auth.end_all_sessions();
+            let done = if on {
+                "Second factor turned on"
+            } else {
+                "Second factor turned off"
+            };
+            gateway.event(&address, &format!("{done}; every other session ended"));
+            let mut body = gateway.auth.status();
+            if on {
+                body["recovery"] = json!(recovery);
+            }
+            with_session(&gateway, body, secure)
+        }
+    }
+}
+
+// ---------------------------
+//   post_totp_confirm
+// ---------------------------
+/// Turn the second factor on; the answer holds the recovery codes, shown this once.
+async fn post_totp_confirm(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    totp_change(gateway, request, true).await
+}
+
+// ---------------------------
+//   post_totp_disable
+// ---------------------------
+/// Turn the second factor off.
+async fn post_totp_disable(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    totp_change(gateway, request, false).await
+}
+
+// ---------------------------
+//   reauthenticate
+// ---------------------------
+/// Check the password (and code) sent with a key request; None when right, else the answer to give.
+///
+/// Counted like a login: wrong ones go to the limiter, and slow down.
+async fn reauthenticate(gateway: &Gateway, headers: &HeaderMap, address: &str) -> Option<Response> {
+    let password = header_text(headers, REAUTH_PASSWORD).to_string();
+    let code = header_text(headers, REAUTH_CODE).to_string();
+    if password.is_empty() {
+        return Some(error(403, "reauth_required"));
+    }
+    if gateway.logins.blocked(address) {
+        return Some(error(429, "too_many_attempts"));
+    }
+    let auth = Arc::clone(&gateway.auth);
+    let checked = gateway
+        .password_work(address, move || {
+            if !auth.check(&auth.username(), &password) {
+                return Ok(false);
+            }
+            if auth.totp_enabled() {
+                auth.check_code(&code)
+            } else {
+                Ok(true)
+            }
+        })
+        .await;
+    match checked {
+        Err(TooManyAttempts) => Some(error(429, "too_many_attempts")),
+        Ok(Err(err)) => Some(save_failed(gateway, &err)),
+        Ok(Ok(true)) => None,
+        Ok(Ok(false)) => {
+            gateway.failed_login(address);
+            gateway.event(address, "Wrong password or code for a key operation");
+            tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            Some(error(403, "reauth_wrong"))
+        }
+    }
+}
+
+// ---------------------------
+//   forward
+// ---------------------------
+/// Pass a request that got through the login to the core, with who sent it, and its answer back.
+///
+/// No limit on the whole answer (a download of a large file takes as long as it takes), but
+/// the core must start answering, and keep sending, within CORE_TIMEOUT. An answer that
+/// breaks halfway breaks the connection: the browser must see a broken download, never a
+/// complete-looking one.
+async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let path = request.uri().path().to_string();
+    if !is_program(&path) {
+        return error(404, "not_found");
+    }
+    if GATEWAY_API.contains(&path.as_str()) {
+        // The gateway's own endpoints, with a method they do not take: never the core's.
+        return error(405, "method_not_allowed");
+    }
+    let address = client_of(&request).addr.to_string();
+    let (head, body) = request.into_parts();
+    let mut outgoing = hyper::Request::builder()
+        .method(head.method.clone())
+        .uri(head.uri.path_and_query().map_or("/", |p| p.as_str()))
+        .header(header::HOST, "core");
+    for name in FORWARD_HEADERS {
+        if let Some(value) = head.headers.get(name) {
+            outgoing = outgoing.header(name, value);
+        }
+    }
+    outgoing = outgoing.header(
+        HEADER_USER,
+        HeaderValue::from_str(&gateway.auth.username()).unwrap_or_else(|_| HeaderValue::from_static("?")),
+    );
+    outgoing = outgoing.header(HEADER_CLIENT, address.as_str());
+    if REAUTH_PATHS.is_match(&path) {
+        if let Some(refused) = reauthenticate(&gateway, &head.headers, &address).await {
+            return refused;
+        }
+        outgoing = outgoing.header(HEADER_REAUTH, "1");
+    }
+    let body = match read_body(body).await {
+        Ok(body) => body,
+        Err(response) => return response,
+    };
+    let Ok(outgoing) = outgoing.body(Full::new(body)) else {
+        return error(400, "bad_request");
+    };
+    let answer = match core_request(&gateway.core, outgoing).await {
+        Ok(answer) => answer,
+        Err(err) => {
+            // Not the path: it comes from the client, and must not write lines of its own in the log.
+            (gateway.log)(&format!("The core did not answer a request: {err}"));
+            return error(502, "core_unavailable");
+        }
+    };
+    let (parts, incoming) = answer.into_parts();
+    let stream = futures_util::stream::unfold(Some(incoming), |state| async move {
+        let mut incoming = state?;
+        loop {
+            return match tokio::time::timeout(CORE_TIMEOUT, incoming.frame()).await {
+                Ok(Some(Ok(frame))) => match frame.into_data() {
+                    Ok(data) => Some((Ok::<Bytes, std::io::Error>(data), Some(incoming))),
+                    Err(_) => continue,
+                },
+                Ok(None) => None,
+                Ok(Some(Err(err))) => Some((Err(std::io::Error::other(err)), None)),
+                Err(_) => Some((Err(std::io::Error::other("the core stopped sending")), None)),
+            };
+        }
+    });
+    let mut response = Response::new(Body::from_stream(stream));
+    *response.status_mut() = parts.status;
+    for name in RETURN_HEADERS {
+        if let Some(value) = parts.headers.get(name) {
+            response.headers_mut().insert(name, value.clone());
+        }
+    }
+    response
+}
+
+// ---------------------------
+//   router
+// ---------------------------
+/// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS, login, CSRF).
+pub fn router(gateway: &Arc<Gateway>) -> Router {
+    Router::new()
+        .route("/", get(index))
+        .route("/login", get(login_page))
+        .route("/healthz", get(healthz))
+        .route("/api/login", post(post_login))
+        .route("/api/logout", post(post_logout))
+        .route("/api/setup", post(post_setup))
+        .route("/api/auth", get(get_auth).put(put_auth))
+        .route("/api/auth/totp", post(post_totp))
+        .route("/api/auth/totp/confirm", post(post_totp_confirm))
+        .route("/api/auth/totp/disable", post(post_totp_disable))
+        .route("/static/{*path}", get(static_file))
+        .fallback(any(forward))
+        .layer(middleware::from_fn(csrf))
+        .layer(middleware::from_fn_with_state(Arc::clone(gateway), authentication))
+        .layer(middleware::from_fn_with_state(Arc::clone(gateway), https_only))
+        .layer(middleware::from_fn(security_headers))
+        .layer(middleware::from_fn_with_state(Arc::clone(gateway), host_check))
+        .layer(middleware::from_fn_with_state(Arc::clone(gateway), network_filter))
+        .with_state(Arc::clone(gateway))
+}
+
+// ---------------------------
+//   Built
+// ---------------------------
+/// The gateway as its environment asks for it.
+pub struct Built {
+    /// The state.
+    pub gateway: Arc<Gateway>,
+    /// Where to listen.
+    pub host: String,
+    /// The port.
+    pub port: u16,
+    /// The TLS configuration, when HTTPS is on.
+    pub tls: Option<Arc<rustls::ServerConfig>>,
+}
+
+// ---------------------------
+//   build
+// ---------------------------
+/// Build the gateway from its environment (as the core gives it).
+///
+/// A WEBUI_ALLOW that is not valid falls back to the private networks, and a certificate
+/// that cannot be read or made leaves HTTPS (and the move to it) off: either way with an
+/// error in the log, never a port open wider.
+pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
+    let socket = PathBuf::from(env_text(env, CORE_SOCKET_ENV));
+    let web_dir = PathBuf::from(env_text(env, WEB_DIR_ENV));
+    if socket.as_os_str().is_empty() || web_dir.as_os_str().is_empty() {
+        return Err(format!(
+            "{CORE_SOCKET_ENV} and {WEB_DIR_ENV} must be set: the gateway is started by the core"
+        ));
+    }
+    let port = match env_text(env, "WEBUI_PORT") {
+        "" => DEFAULT_PORT,
+        text => text
+            .parse::<u16>()
+            .map_err(|_| format!("WEBUI_PORT {text:?} is not a port"))?,
+    };
+    let host = match env_text(env, "WEBUI_HOST") {
+        "" => "0.0.0.0".to_string(),
+        text => text.to_string(),
+    };
+    let allow = parse_allow(env_text(env, "WEBUI_ALLOW")).unwrap_or_else(|err| {
+        log(&format!(
+            "ERROR: WEBUI_ALLOW is not valid ({err}); only the private networks are allowed"
+        ));
+        parse_allow("").unwrap_or_default()
+    });
+    let hosts = parse_hosts(env_text(env, "WEBUI_HOSTS")).unwrap_or_else(|err| {
+        log(&format!(
+            "ERROR: WEBUI_HOSTS is not valid ({err}); only the names of the LAN are allowed"
+        ));
+        Some(Vec::new())
+    });
+    let (tls, tls_error) = if env_flag(env, "ENABLE_TLS", true) {
+        match crate::tls::server_config(&web_dir, env_text(env, "TLS_CERT").trim(), env_text(env, "TLS_KEY").trim()) {
+            Ok(config) => (Some(config), String::new()),
+            Err(err) => (None, err),
+        }
+    } else {
+        (None, String::new())
+    };
+    // Moving browsers to an HTTPS that failed would lock everyone out.
+    let force_https = env_flag(env, "FORCE_HTTPS", false) && tls.is_some();
+    let auth = AuthStore::new(&web_dir, env);
+    if env_flag(env, "WEBUI_RESET_2FA", false) {
+        match auth.reset_totp() {
+            Ok(true) => log("WARNING: WEBUI_RESET_2FA is set: the second factor was removed. Unset it, and turn it on again"),
+            Ok(false) => {}
+            Err(err) => log(&format!("ERROR: WEBUI_RESET_2FA: cannot remove the second factor: {err}")),
+        }
+    }
+    if auth.metrics_token_short {
+        log("ERROR: METRICS_TOKEN is shorter than 24 characters: it is ignored");
+    }
+    let gateway = Gateway::new(auth, socket, Arc::clone(log), force_https, allow, hosts);
+    let scheme = if tls.is_some() { "HTTPS and HTTP" } else { "HTTP" };
+    let moved = if force_https { ", HTTP moved to HTTPS" } else { "" };
+    log(&format!(
+        "quickrest {}: listening on port {port} ({scheme}{moved}) as uid {}",
+        *VERSION,
+        nix::unistd::getuid()
+    ));
+    let networks: Vec<String> = gateway.allow.iter().map(ToString::to_string).collect();
+    log(&format!("Allowed networks: {}", networks.join(", ")));
+    if !tls_error.is_empty() {
+        log(&format!("ERROR: HTTPS is off: {tls_error}"));
+    }
+    if !gateway.auth.enabled() {
+        log(&format!(
+            "FIRST SETUP: no username and password are set. Open the web UI and enter this setup code: {} (a new one at every start)",
+            gateway.setup.code().unwrap_or_default()
+        ));
+    }
+    Ok(Built {
+        gateway,
+        host,
+        port,
+        tls,
+    })
+}
+
+// ---------------------------
+//   run
+// ---------------------------
+/// Run the gateway as started by the core until stop: the socket of the core and the web folder come in env.
+pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken) -> Result<(), String> {
+    let built = build(env, log)?;
+    let listener = tokio::net::TcpListener::bind((built.host.as_str(), built.port))
+        .await
+        .map_err(|err| format!("cannot listen on {}:{}: {err}", built.host, built.port))?;
+    let admitting = Arc::clone(&built.gateway);
+    let admit: crate::tls::Admit = Arc::new(move |addr| admitting.admit_address(addr));
+    crate::tls::serve(listener, built.tls, admit, router(&built.gateway), stop).await;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::tests::{Core, start};
+    use tower::ServiceExt;
+
+    /// A gateway in front of a test core, its log, and the core.
+    async fn setup(dir: &std::path::Path, env: &[(&str, &str)]) -> (Arc<Gateway>, Router, Arc<Mutex<Vec<String>>>, Core) {
+        let core = start(&dir.join("core"), None, false).await;
+        let web = dir.join("web");
+        std::fs::create_dir_all(&web).unwrap();
+        let mut environment: Env = env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        environment.insert(CORE_SOCKET_ENV.into(), core.socket.to_string_lossy().into_owned());
+        environment.insert(WEB_DIR_ENV.into(), web.to_string_lossy().into_owned());
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let log: Log = Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string()));
+        let built = build(&environment, &log).unwrap();
+        let router = router(&built.gateway);
+        (built.gateway, router, lines, core)
+    }
+
+    /// An answer: (status, headers, body).
+    async fn send(
+        router: &Router,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &str,
+        from: &str,
+    ) -> (u16, HeaderMap, String) {
+        let mut request = axum::http::Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", "nas.local");
+        for (name, value) in headers {
+            request = request.header(*name, *value);
+        }
+        let mut request = request.body(Body::from(body.to_string())).unwrap();
+        request.extensions_mut().insert(ClientInfo {
+            addr: from.parse().unwrap(),
+            secure: false,
+        });
+        let response = router.clone().oneshot(request).await.unwrap();
+        let status = response.status().as_u16();
+        let headers = response.headers().clone();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap_or_default();
+        (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    }
+
+    /// The session cookie of a Set-Cookie header.
+    fn session_of(headers: &HeaderMap) -> String {
+        let value = headers[header::SET_COOKIE].to_str().unwrap();
+        value.split(';').next().unwrap().to_string()
+    }
+
+    const FETCH: (&str, &str) = (CSRF_HEADER, "fetch");
+    const LAN: &str = "192.168.1.5";
+
+    #[test]
+    fn networks_and_hosts() {
+        let private = parse_allow("").unwrap();
+        assert_eq!(private.len(), DEFAULT_ALLOW.len());
+        assert_eq!(parse_allow("private, 2a02:1::5/64").unwrap().len(), DEFAULT_ALLOW.len() + 1);
+        assert_eq!(parse_allow("all").unwrap().len(), 2);
+        assert_eq!(parse_allow("10.1.2.3").unwrap()[0].to_string(), "10.1.2.3/32");
+        assert!(parse_allow("nope").is_err());
+        assert!(allowed("192.168.1.1".parse().unwrap(), &private));
+        assert!(allowed("::ffff:10.0.0.1".parse().unwrap(), &private));
+        assert!(allowed("127.0.0.1".parse().unwrap(), &[]));
+        assert!(!allowed("8.8.8.8".parse().unwrap(), &private));
+        assert!(refused_hint("2a02:1:2:3::5".parse().unwrap()).contains("2a02:1:2:3::/64"));
+        assert_eq!(refused_hint("8.8.8.8".parse().unwrap()), "");
+        assert_eq!(parse_hosts("").unwrap(), Some(vec![]));
+        assert_eq!(parse_hosts("any").unwrap(), None);
+        assert_eq!(
+            parse_hosts("NAS.example.com., *.x.org").unwrap(),
+            Some(vec!["nas.example.com".into(), "*.x.org".into()])
+        );
+        assert!(parse_hosts("a/b").is_err());
+        assert_eq!(host_of("NAS.local:8080").as_deref(), Some("nas.local"));
+        assert_eq!(host_of("[::1]:80").as_deref(), Some("::1"));
+        assert_eq!(host_of("[zz]").as_deref(), None);
+        assert_eq!(host_of("a b"), None);
+        let names = vec!["nas.example.com".to_string(), "*.x.org".to_string()];
+        assert!(host_allowed("10.0.0.1", Some(&names)));
+        assert!(host_allowed("nas", Some(&names)));
+        assert!(host_allowed("box.fritz.box", Some(&names)));
+        assert!(host_allowed("nas.example.com", Some(&names)));
+        assert!(host_allowed("a.x.org", Some(&names)));
+        assert!(!host_allowed("evil.com", Some(&names)));
+        assert!(host_allowed("evil.com", None));
+    }
+
+    #[test]
+    fn limits_wrong_passwords() {
+        let limiter = LoginLimiter::new(3, Duration::from_secs(60), 8);
+        assert!(limiter.begin("10.0.0.1"));
+        assert!(!limiter.begin("::ffff:10.0.0.1"), "one check at a time per client");
+        limiter.end("10.0.0.1");
+        for _ in 0..3 {
+            limiter.failed("10.0.0.1");
+        }
+        assert!(limiter.blocked("10.0.0.1"));
+        assert!(!limiter.begin("10.0.0.1"));
+        limiter.succeeded("10.0.0.1");
+        assert!(!limiter.blocked("10.0.0.1"));
+        // A /64 is slowed down, never refused.
+        for i in 0..3 {
+            limiter.failed(&format!("2a02::{i}"));
+        }
+        assert!(!limiter.blocked("2a02::9"));
+        assert_eq!(limiter.delay("2a02::9"), Duration::from_secs(2));
+        // Past the global limit, only clients that failed are slowed.
+        assert!(!limiter.failed("10.0.0.2"));
+        assert!(limiter.failed("10.0.0.3"));
+        assert!(limiter.delay("10.0.0.3") > Duration::ZERO);
+        assert_eq!(limiter.delay("10.0.0.9"), Duration::ZERO);
+        assert_eq!(LoginLimiter::network("10.0.0.1"), None);
+        assert_eq!(LoginLimiter::client("name"), "name");
+    }
+
+    #[test]
+    fn setup_codes_and_refusals() {
+        let setup = SetupCode::default();
+        let code = setup.code().unwrap();
+        assert_eq!(code.len(), 19);
+        assert!(setup.check(&code.to_uppercase().replace('-', " ")));
+        assert!(!setup.check("0000"));
+        setup.used();
+        assert!(!setup.check(&code));
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let refusals = RefusalLog::new(Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string())));
+        for i in 0..30 {
+            refusals.write(&format!("r{i}"));
+        }
+        assert_eq!(lines.lock().unwrap().len(), REFUSED_LOG_MAX + 1);
+    }
+
+    #[tokio::test]
+    async fn first_setup_login_and_forward() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, router, lines, core) = setup(dir.path(), &[]).await;
+        let code = gateway.setup.code().unwrap();
+        assert!(lines.lock().unwrap().iter().any(|l| l.contains(&code)));
+        // Before the setup: only the setup.
+        assert_eq!(send(&router, "GET", "/api/status", &[], "", LAN).await.0, 401);
+        assert_eq!(send(&router, "GET", "/", &[], "", LAN).await.0, 302);
+        assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.2, "ok");
+        assert_eq!(
+            send(&router, "POST", "/api/setup", &[], "{}", LAN).await.0,
+            403,
+            "no CSRF header"
+        );
+        let (status, _, _) = send(
+            &router,
+            "POST",
+            "/api/setup",
+            &[FETCH],
+            &json!({"code": "1234", "username": "ann", "password": "a-long-password"}).to_string(),
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 401);
+        assert_eq!(
+            send(&router, "POST", "/api/setup", &[FETCH], "{\"code\": 1}", LAN).await.0,
+            400
+        );
+        let (status, headers, _) = send(
+            &router,
+            "POST",
+            "/api/setup",
+            &[FETCH],
+            &json!({"code": code, "username": "ann", "password": "a-long-password"}).to_string(),
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let session = session_of(&headers);
+        assert_eq!(send(&router, "POST", "/api/setup", &[FETCH], "{}", LAN).await.0, 409);
+        // A session reaches the core, with the user and client set by the gateway.
+        let cookie = ("cookie", session.as_str());
+        let (status, headers, body) = send(&router, "GET", "/api/status", &[cookie, (HEADER_USER, "mallory")], "", LAN).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+        assert_eq!(headers[header::SERVER], "quickrest");
+        assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(
+            send(
+                &router,
+                "PUT",
+                "/api/settings",
+                &[cookie, FETCH],
+                "{\"max_concurrent\": 2}",
+                LAN
+            )
+            .await
+            .0,
+            200
+        );
+        let audit: Vec<String> = core.parts.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(
+            audit.iter().any(|l| l.contains("by \"ann\" from \"192.168.1.5\"")),
+            "{audit:?}"
+        );
+        // Login, logout, wrong passwords.
+        let login = |password: &str| json!({"username": "ann", "password": password}).to_string();
+        let (status, headers, _) = send(&router, "POST", "/api/login", &[FETCH], &login("a-long-password"), LAN).await;
+        assert_eq!(status, 200);
+        assert!(
+            headers[header::SET_COOKIE]
+                .to_str()
+                .unwrap()
+                .contains("HttpOnly; SameSite=Strict")
+        );
+        assert_eq!(
+            send(&router, "POST", "/api/login", &[FETCH], &login("wrong"), LAN).await.0,
+            401
+        );
+        assert_eq!(send(&router, "POST", "/api/login", &[FETCH], "[]", LAN).await.0, 400);
+        assert_eq!(send(&router, "POST", "/api/login", &[FETCH], "{", LAN).await.0, 400);
+        let (_, auth_status, body) = send(&router, "GET", "/api/auth", &[], "", LAN).await;
+        assert!(auth_status.contains_key(header::CONTENT_SECURITY_POLICY));
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["username"], "");
+        let (_, _, body) = send(&router, "GET", "/api/auth", &[cookie], "", LAN).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["username"], "ann");
+        // Basic credentials, for scripts.
+        let basic = format!(
+            "Basic {}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "ann:a-long-password")
+        );
+        assert_eq!(
+            send(&router, "GET", "/api/status", &[("authorization", &basic)], "", LAN)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            send(&router, "GET", "/api/status", &[("authorization", "Basic eDp5")], "", LAN)
+                .await
+                .0,
+            401
+        );
+        // Key endpoints need the password again.
+        assert_eq!(
+            send(&router, "POST", "/api/key/reveal", &[cookie, FETCH], "{}", LAN).await.0,
+            403
+        );
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                "/api/key/reveal",
+                &[cookie, FETCH, (REAUTH_PASSWORD, "nope")],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        let (status, _, body) = send(
+            &router,
+            "POST",
+            "/api/key/reveal",
+            &[cookie, FETCH, (REAUTH_PASSWORD, "a-long-password")],
+            "{}",
+            LAN,
+        )
+        .await;
+        assert_eq!(
+            (status, serde_json::from_str::<Value>(&body).unwrap()["key"].clone()),
+            (200, json!("global-key-123"))
+        );
+        // CSRF.
+        assert_eq!(send(&router, "PUT", "/api/settings", &[cookie], "{}", LAN).await.0, 403);
+        assert_eq!(
+            send(
+                &router,
+                "PUT",
+                "/api/settings",
+                &[cookie, FETCH, ("origin", "http://evil.com")],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            send(
+                &router,
+                "PUT",
+                "/api/settings",
+                &[cookie, FETCH, ("origin", "http://nas.local")],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            200
+        );
+        assert_eq!(
+            send(
+                &router,
+                "GET",
+                "/api/status",
+                &[cookie, ("sec-fetch-site", "cross-site")],
+                "",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        // Paths and methods.
+        assert_eq!(send(&router, "GET", "/static/i18n/../x.js", &[], "", LAN).await.0, 404);
+        assert_eq!(send(&router, "GET", "/static/i18n/%2e%2e/x.js", &[], "", LAN).await.0, 404);
+        assert_eq!(send(&router, "GET", "/other", &[cookie], "", LAN).await.0, 404);
+        assert_eq!(send(&router, "DELETE", "/api/login", &[cookie, FETCH], "", LAN).await.0, 405);
+        let (status, headers, _) = send(&router, "GET", "/static/i18n/en.json", &[], "", LAN).await;
+        assert_eq!(status, 200);
+        let tag = headers[header::ETAG].to_str().unwrap().to_string();
+        assert_eq!(
+            send(&router, "GET", "/static/i18n/en.json", &[("if-none-match", &tag)], "", LAN)
+                .await
+                .0,
+            304
+        );
+        assert_eq!(send(&router, "GET", "/login", &[cookie], "", LAN).await.0, 302);
+        // Networks and host names.
+        assert_eq!(send(&router, "GET", "/healthz", &[], "", "8.8.8.8").await.0, 403);
+        let mut request = axum::http::Request::builder()
+            .uri("/login")
+            .header("host", "evil.com")
+            .body(Body::empty())
+            .unwrap();
+        request.extensions_mut().insert(ClientInfo {
+            addr: LAN.parse().unwrap(),
+            secure: false,
+        });
+        assert_eq!(router.clone().oneshot(request).await.unwrap().status(), 403);
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("Refused the host name \"evil.com\""))
+        );
+        // Change the credentials: every session ends, the caller gets a new one.
+        let change = json!({"username": "bob", "password": "another-password", "current": "wrong"}).to_string();
+        assert_eq!(send(&router, "PUT", "/api/auth", &[cookie, FETCH], &change, LAN).await.0, 400);
+        let change = json!({"username": "bob", "password": "another-password", "current": "a-long-password"}).to_string();
+        let (status, headers, _) = send(&router, "PUT", "/api/auth", &[cookie, FETCH], &change, LAN).await;
+        assert_eq!(status, 200);
+        assert_eq!(send(&router, "GET", "/api/status", &[cookie], "", LAN).await.0, 401);
+        let session = session_of(&headers);
+        let cookie = ("cookie", session.as_str());
+        // The second factor.
+        let (status, _, body) = send(&router, "POST", "/api/auth/totp", &[cookie, FETCH], "{}", LAN).await;
+        assert_eq!(status, 200);
+        let secret = serde_json::from_str::<Value>(&body).unwrap()["secret"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let now_code = totp::code_at(&secret, totp::now() / totp::STEP).unwrap();
+        let confirm = json!({"current": "another-password", "code": now_code}).to_string();
+        let (status, headers, body) = send(&router, "POST", "/api/auth/totp/confirm", &[cookie, FETCH], &confirm, LAN).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["recovery"]
+                .as_array()
+                .unwrap()
+                .len(),
+            totp::RECOVERY_CODES
+        );
+        let session = session_of(&headers);
+        let cookie = ("cookie", session.as_str());
+        let (status, _, _) = send(
+            &router,
+            "POST",
+            "/api/auth/totp/disable",
+            &[cookie, FETCH],
+            &json!({"current": "another-password", "code": "000000"}).to_string(),
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 400);
+        assert_eq!(
+            send(&router, "POST", "/api/auth/totp/disable", &[cookie, FETCH], "{}", LAN)
+                .await
+                .0,
+            400
+        );
+        assert_eq!(send(&router, "POST", "/api/auth/totp", &[FETCH], "{}", LAN).await.0, 401);
+        assert_eq!(send(&router, "POST", "/api/logout", &[cookie, FETCH], "", LAN).await.0, 200);
+        assert_eq!(send(&router, "GET", "/api/status", &[cookie], "", LAN).await.0, 401);
+        core.stop.cancel();
+        // The core gone: 502, and an unhealthy check.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        std::fs::remove_file(&core.socket).unwrap();
+        assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 503);
+    }
+
+    #[tokio::test]
+    async fn https_only_and_bad_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, router, lines, core) = setup(
+            dir.path(),
+            &[
+                ("FORCE_HTTPS", "1"),
+                ("WEBUI_ALLOW", "nope"),
+                ("WEBUI_HOSTS", "a/b"),
+                ("METRICS_TOKEN", "short"),
+                ("WEBUI_RESET_2FA", "1"),
+            ],
+        )
+        .await;
+        assert!(gateway.force_https);
+        let logged = lines.lock().unwrap().join("\n");
+        assert!(logged.contains("WEBUI_ALLOW is not valid"));
+        assert!(logged.contains("WEBUI_HOSTS is not valid"));
+        assert!(logged.contains("METRICS_TOKEN is shorter"));
+        assert_eq!(
+            send(&router, "GET", "/api/status", &[], "", LAN).await.2,
+            "{\"error\":\"https_required\",\"problems\":[]}"
+        );
+        let (status, headers, _) = send(&router, "GET", "/login", &[], "", LAN).await;
+        assert_eq!((status, headers[header::CACHE_CONTROL].to_str().unwrap()), (200, "no-store"));
+        let (status, _, _) = send(&router, "GET", "/login", &[("x-forwarded-proto", "https")], "", LAN).await;
+        assert_eq!(status, 200);
+        assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 200);
+        core.stop.cancel();
+        // Missing environment, bad port, a half TLS pair.
+        let log: Log = Arc::new(|_: &str| {});
+        assert!(build(&Env::new(), &log).is_err());
+        let mut env: Env = [
+            (CORE_SOCKET_ENV, "/s"),
+            (WEB_DIR_ENV, dir.path().to_str().unwrap()),
+            ("WEBUI_PORT", "x"),
+        ]
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+        .collect();
+        assert!(build(&env, &log).is_err());
+        env.insert("WEBUI_PORT".into(), "8080".into());
+        env.insert("TLS_CERT".into(), "/c".into());
+        env.insert("ENABLE_TLS".into(), "1".into());
+        let built = build(&env, &log).unwrap();
+        assert!(built.tls.is_none());
+        assert_eq!((built.host.as_str(), built.port), ("0.0.0.0", 8080));
+        // run listens until stopped; a port in use is an error.
+        env.insert("WEBUI_HOST".into(), "127.0.0.1".into());
+        env.insert("WEBUI_PORT".into(), "0".into());
+        let stop = tokio_util::sync::CancellationToken::new();
+        stop.cancel();
+        run(&env, &log, stop).await.unwrap();
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        env.insert("WEBUI_PORT".into(), taken.local_addr().unwrap().port().to_string());
+        assert!(run(&env, &log, tokio_util::sync::CancellationToken::new()).await.is_err());
+    }
+}
