@@ -231,6 +231,7 @@ impl Store {
             options: Vec::new(),
             limit_upload: repo.limit_upload,
             limit_download: repo.limit_download,
+            pack_size: repo.pack_size,
         })
     }
 

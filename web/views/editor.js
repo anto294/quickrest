@@ -18,6 +18,7 @@ function newPlanDocument() {
     path: "",
     own_key: false,
     compression: "auto",
+    pack_size: 0,
     paths: [],
     excludes: [],
     iexcludes: [],
@@ -350,6 +351,10 @@ function planSections(draft, isNew) {
   const delays = [...new Set([1, 5, 10, 15, 30, 60, 120, 240, draft.retry_delay])].sort((a, b) => a - b).map((n) => [n, minutes(n)]);
   const retryDelay = select(delays, draft.retry_delay, { onchange: (e) => (draft.retry_delay = Number(e.target.value)) });
   const delayField = named("retry_delay", field(t("plan.retry_delay"), retryDelay));
+  // The pack size of the repository: restic's own (0), or a size of its range, in MiB.
+  const packSizes = [...new Set([0, 32, 64, 128, draft.pack_size || 0])].sort((a, b) => a - b)
+    .map((n) => [n, n ? `${n} MiB` : t("plan.pack_size_default")]);
+  const packSize = select(packSizes, draft.pack_size || 0, { onchange: (e) => (draft.pack_size = Number(e.target.value)) });
   delayField.hidden = !draft.retries;
   const advanced = el("div", { class: "stack" },
     toggle(t("plan.enabled"), draft.enabled, t("plan.enabled_help"), (e) => (draft.enabled = e.target.checked)),
@@ -361,6 +366,8 @@ function planSections(draft, isNew) {
         delayField.hidden = !draft.retries;
       } }))),
       delayField),
+    Object.assign(more(t("plan.section_repository"), t("plan.repository_help"),
+      named("pack_size", field(t("plan.pack_size"), packSize, t("plan.pack_size_help")))), { open: Boolean(draft.pack_size) }),
     more(t("plan.section_monitor"), t("plan.monitor_help"),
       named("healthcheck_url", field(t("plan.healthcheck_url"), health, t("plan.healthcheck_help"), true))),
     more(t("plan.section_hooks"), t("plan.hooks_help"),

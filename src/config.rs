@@ -107,6 +107,9 @@ const MAX_URL: usize = 1024;
 pub const MAX_SECRET: usize = 4096;
 /// The largest upload or download limit (KiB/s).
 const MAX_RATE: i64 = 10_000_000;
+/// The pack sizes restic accepts, in MiB (0 leaves restic's own, 16).
+const PACK_SIZE_MIN: i64 = 4;
+const PACK_SIZE_MAX: i64 = 128;
 /// Replicas of a plan, at most.
 const MAX_REPLICAS: usize = 5;
 /// The longest value of a plain rclone option.
@@ -510,6 +513,8 @@ pub struct Repo {
     pub env_names: Vec<String>,
     /// auto, off or max.
     pub compression: String,
+    /// The pack size restic aims at, in MiB; 0 for restic's own.
+    pub pack_size: i64,
     /// Cron expressions (local time), empty for never.
     pub prune_schedule: String,
     /// When to check it.
@@ -578,6 +583,9 @@ pub struct Plan {
     pub own_key: bool,
     /// auto, off or max.
     pub compression: String,
+    /// The pack size of its repositories, in MiB (PACK_SIZE_MIN to PACK_SIZE_MAX); 0 for
+    /// restic's own. Larger packs mean fewer files, which suits cloud storages.
+    pub pack_size: i64,
     /// When to prune its repositories (cron, local time), empty for never.
     pub prune_schedule: String,
     /// When to check them.
@@ -802,6 +810,7 @@ impl Config {
                     own_key,
                     env_names: storage.env_names(),
                     compression: plan.compression.clone(),
+                    pack_size: plan.pack_size,
                     prune_schedule: plan.prune_schedule.clone(),
                     check_schedule: plan.check_schedule.clone(),
                     check_subset: plan.check_subset.clone(),
@@ -1262,6 +1271,7 @@ pub fn plan_from_json(
         path,
         own_key: check.flag("own_key", false),
         compression: check.choice("compression", "auto", COMPRESSION),
+        pack_size: pack_size_of(&mut check),
         prune_schedule: check.cron("prune_schedule"),
         check_schedule: check.cron("check_schedule"),
         check_subset: subset_of(&mut check),
@@ -1326,6 +1336,22 @@ fn subset_fits(subset: &str) -> bool {
     }
 }
 
+// ---------------------------
+//   pack_size_of
+// ---------------------------
+/// The plan's pack_size: 0, or PACK_SIZE_MIN to PACK_SIZE_MAX MiB.
+fn pack_size_of(check: &mut Checker<'_>) -> i64 {
+    let size = check.number("pack_size", 0, 0, PACK_SIZE_MAX);
+    if size != 0 && size < PACK_SIZE_MIN {
+        check.problem(
+            "pack_size",
+            "number_range",
+            json!({"min": PACK_SIZE_MIN, "max": PACK_SIZE_MAX}),
+        );
+        return 0;
+    }
+    size
+}
 // ---------------------------
 //   replica_of
 // ---------------------------
@@ -1904,6 +1930,38 @@ mod tests {
         assert_eq!(config.plans[0].check_subset, "");
         assert_eq!(problems[0].field, "plans.pppp0000.check_subset");
         assert_eq!(subset("half"), Err("format_invalid".to_string()));
+    }
+
+    /// The pack size: restic's own (0), or 4 to 128 MiB, carried to every repository of the plan.
+    #[test]
+    fn pack_sizes() {
+        let pack = |value: Value| {
+            plan_from_json(
+                &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "pack_size": value}),
+                "pppp0000",
+                None,
+                &[local("ssss0000")],
+                &[],
+                None,
+            )
+            .map(|p| p.pack_size)
+            .map_err(|problems| (problems[0].field.clone(), problems[0].code.clone()))
+        };
+        for good in [0, 4, 64, 128] {
+            assert_eq!(pack(json!(good)), Ok(good), "{good}");
+        }
+        for wrong in [json!(1), json!(3), json!(129), json!(-1), json!("16")] {
+            assert_eq!(
+                pack(wrong.clone()),
+                Err(("pack_size".into(), "number_range".into())),
+                "{wrong}"
+            );
+        }
+        let (config, _) = from_json(&json!({
+            "storages": [{"id": "ssss0000", "name": "s", "kind": "local", "location": "/repos"}],
+            "plans": [{"id": "pppp0000", "name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "pack_size": 32}],
+        }));
+        assert_eq!(config.repos[0].pack_size, 32);
     }
 
     #[test]

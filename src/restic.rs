@@ -181,6 +181,8 @@ pub struct Target {
     pub limit_upload: i64,
     /// KiB/s, 0 for none.
     pub limit_download: i64,
+    /// The pack size in MiB, 0 for restic's own.
+    pub pack_size: i64,
 }
 
 // ---------------------------
@@ -307,6 +309,9 @@ impl Restic {
         }
         if target.limit_download > 0 {
             args.push(format!("--limit-download={}", target.limit_download));
+        }
+        if target.pack_size > 0 {
+            args.push(format!("--pack-size={}", target.pack_size));
         }
         args
     }
@@ -695,19 +700,21 @@ pub mod tests {
         to.options = vec!["sftp.args=-oBatchMode=yes".into()];
         to.limit_upload = 10;
         to.limit_download = 20;
+        to.pack_size = 64;
         assert_eq!(
             restic.global_args(&to, None),
             vec![
                 "--retry-lock=5m",
                 "--option=sftp.args=-oBatchMode=yes",
                 "--limit-upload=10",
-                "--limit-download=20"
+                "--limit-download=20",
+                "--pack-size=64"
             ]
         );
         // Through the engine, rclone repositories run its own rclone, never one on PATH.
         let engine = Restic::new("/opt/quickrest-engine", BTreeMap::new(), Arc::new(|_: &str| {})).engine();
         let cloud = target("rclone:box:repo");
-        assert_eq!(engine.global_args(&to, None).len(), 4);
+        assert_eq!(engine.global_args(&to, None).len(), 5);
         assert!(
             engine
                 .global_args(&to, Some(&cloud))

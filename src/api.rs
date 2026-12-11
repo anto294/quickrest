@@ -2090,6 +2090,7 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
         options: Vec::new(),
         limit_upload: storage.limit_upload,
         limit_download: storage.limit_download,
+        pack_size: 0,
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {

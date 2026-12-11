@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Plans, Advanced, Repository: the pack size restic aims at (its own 16 MiB, or 4 to 128 MiB), for every repository of the plan and every command on it (`--pack-size`); larger packs suit cloud storages.
 - Retention: Forever is a choice next to the presets (nothing is ever removed), with when it fits: an archive, or an append-only storage (REST server `--append-only`, Object Lock), where prune must be turned off too. It replaces the "Remove old snapshots" switch.
 - Basic and advanced mode: the first time in, the page asks how much to show; basic keeps the essentials (what, where, when, how long) and leaves maintenance, retries, hooks, tags, storage limits and options, custom and cron schedules, several plans at once, the log, CSV exports and the System tab at their values, out of sight; advanced shows everything. Changed in Settings, General; saved on the server for every browser. An option set to something other than its default always shows.
 - A plan's summary shows its size, what compression saves and the compression mode.
