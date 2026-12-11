@@ -48,3 +48,29 @@ A future dashboard will drive many quickrest nodes. To keep that possible withou
 - **Machine access.** A dashboard will not use browser sessions: it will get its own revocable tokens (or client certificates), still behind the network and host filters and still through the gateway, never to the core directly.
 
 None of this machine access is implemented yet.
+
+## restic and rclone built from source, in a separate engine process
+
+Users should install quickrest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside quickrest; their notices go into the third-party licenses file. They are written in Go and quickrest in Rust: both go into one Go program (only one Go runtime fits in a process), in which restic uses rclone without starting a second process.
+
+That program runs as a child process of the core, not linked into it. Inside the core, which runs as root, a crash of restic, one of its `os.Exit` calls or the Go runtime's signal handling would stop or confuse quickrest itself; a child process can also be cancelled cleanly by stopping it.
+
+## Storages, and one restic repository per plan
+
+A plan chooses a storage and a path inside it, and that path is its own restic repository. Plans do not share repositories: retention, checks, keys, locks and restores of one plan never touch another, and a plan can be moved or removed alone. Native restic backends and rclone backends are both "storages", set up in one guided flow.
+
+## Concurrency limits per storage and global
+
+Storages differ: a local disk takes several backups at once, a small S3 bucket or a slow link only one. Each storage has its own maximum of plans at once, and the node has a global one; a plan starts only when both have room. Operations of the same plan never run together, so restic's locks never fight.
+
+## Interactive schedules
+
+Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.
+
+## Recovery first
+
+Losing the key means losing every backup. The first start has you save a recovery kit, quickrest keeps an encrypted copy of its configuration on every storage, and each repository can carry a separate recovery key.
+
+## Signed releases, no automatic updates
+
+A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.
