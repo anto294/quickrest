@@ -253,8 +253,9 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     if let Some(text) = parts.store.broken() {
         found.push(json!({"code": "config_broken", "params": {"text": text}}));
     }
-    if !parts.store.load_problems.is_empty() {
-        found.push(json!({"code": "config_problems", "params": {"count": parts.store.load_problems.len()}}));
+    let problems = parts.store.load_problems();
+    if !problems.is_empty() {
+        found.push(json!({"code": "config_problems", "params": {"count": problems.len()}}));
     }
     if parts.protect {
         found.push(json!({"code": "snapshots_protected", "params": {}}));

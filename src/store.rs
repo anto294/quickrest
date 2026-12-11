@@ -102,6 +102,8 @@ struct State {
     vault: Vault,
     /// Why config.json cannot be read, when it cannot.
     error: Option<String>,
+    /// What was dropped from config.json when it was read (none once the state is replaced).
+    load_problems: Vec<Problem>,
 }
 
 // ---------------------------
@@ -123,8 +125,6 @@ pub struct Store {
     state: RwLock<State>,
     /// One change at a time.
     save_lock: tokio::sync::Mutex<()>,
-    /// What was dropped from config.json when it was read.
-    pub load_problems: Vec<Problem>,
 }
 
 // ---------------------------
@@ -169,9 +169,9 @@ impl Store {
                 config: Arc::new(config),
                 vault,
                 error,
+                load_problems,
             }),
             save_lock: tokio::sync::Mutex::new(()),
-            load_problems,
         }
     }
 
@@ -193,6 +193,11 @@ impl Store {
     /// A copy of the vault in force.
     pub fn vault(&self) -> Vault {
         self.read().vault.clone()
+    }
+
+    /// What was dropped from config.json when it was read.
+    pub fn load_problems(&self) -> Vec<Problem> {
+        self.read().load_problems.clone()
     }
 
     /// Why nothing can be saved, or None.
@@ -609,6 +614,8 @@ impl Store {
             }
             return Err(err);
         }
+        // What was dropped when config.json was read is no longer in force.
+        self.write().load_problems.clear();
         Ok(summary)
     }
 
@@ -1304,7 +1311,10 @@ pub mod tests {
         std::fs::write(dir.path().join("config.json"), r#"{"storages": [{"id": "bad"}]}"#).unwrap();
         let store = store_in(dir.path());
         assert!(store.broken().is_none());
-        assert_eq!(store.load_problems.len(), 1);
+        assert_eq!(store.load_problems().len(), 1);
+        // Once the state is replaced, what was dropped at the start is no longer in force.
+        store.replace_state(&store.state_document("h", "manual")).await.unwrap();
+        assert!(store.load_problems().is_empty());
     }
 
     #[tokio::test]

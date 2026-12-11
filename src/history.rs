@@ -338,6 +338,18 @@ impl History {
         Ok(())
     }
 
+    /// Whether the database at path is a whole history (read only): what restore_from
+    /// needs, checked before anything is replaced.
+    pub fn check_file(path: &Path) -> rusqlite::Result<()> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let state: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
+        if state != "ok" {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        db.query_row("SELECT count(*) FROM operations", [], |row| row.get::<_, i64>(0))?;
+        Ok(())
+    }
+
     /// Replace the database by a copy made with copy_to. What the copy had queued or running
     /// is marked interrupted: it is not running now. Blocking.
     pub fn restore_from(&self, path: &Path) -> rusqlite::Result<()> {

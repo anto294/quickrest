@@ -435,7 +435,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "version": *VERSION,
         "operations": parts.engine.status(),
         "plans": plans,
-        "checks": parts.checks,
+        "checks": checks_now(&parts),
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
         "recovery_kit": recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host),
@@ -444,6 +444,23 @@ async fn get_status(State(app): State<App>) -> Response {
         "update": parts.updates.status(),
     }))
     .into_response()
+}
+
+/// The checks made at the start that still hold: a configuration mended since (an import,
+/// a copy brought back) no longer shows as broken.
+fn checks_now(parts: &Parts) -> Vec<Value> {
+    let broken = parts.store.broken().is_some();
+    let problems = !parts.store.load_problems().is_empty();
+    parts
+        .checks
+        .iter()
+        .filter(|check| match check["code"].as_str() {
+            Some("config_broken") => broken,
+            Some("config_problems") => problems,
+            _ => true,
+        })
+        .cloned()
+        .collect()
 }
 
 // ---------------------------
@@ -460,7 +477,7 @@ async fn get_config(State(app): State<App>) -> Response {
     data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
     data["host"] = json!(parts.host);
     data["protect"] = json!(parts.protect);
-    data["load_problems"] = serde_json::to_value(&parts.store.load_problems).unwrap_or_default();
+    data["load_problems"] = serde_json::to_value(parts.store.load_problems()).unwrap_or_default();
     Json(data).into_response()
 }
 
@@ -1611,7 +1628,7 @@ async fn get_system(State(app): State<App>) -> Response {
         "config_dir": config_dir,
         "history_size": history_size,
         "disks": disks,
-        "checks": parts.checks,
+        "checks": checks_now(&parts),
         "broken": parts.store.broken().is_some(),
     }))
     .into_response()
@@ -1979,6 +1996,7 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
     };
     match parts.store.restore_bundle(&bundle, &key, &own_keys).await {
         Ok(summary) => {
+            parts.engine.resize();
             parts.logs.add(
                 SOURCE_AUDIT,
                 &format!("Configuration restored from {} ({path})", storage.name),
@@ -2110,6 +2128,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
     };
     match parts.store.replace_state(&document).await {
         Ok(mut summary) => {
+            parts.engine.resize();
             let host = document["host"].as_str().unwrap_or("?");
             parts.logs.add(
                 SOURCE_AUDIT,
@@ -2204,6 +2223,26 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
     if with_history && history_file.is_none() {
         return error(409, "copy_has_no_history");
     }
+    // The history is taken aside and checked first: a copy removed meanwhile, or a
+    // database that does not open, stops the restore before anything is replaced.
+    let taken = match history_file.filter(|_| with_history) {
+        Some(file) => {
+            let dir = copies.dir().to_path_buf();
+            match blocking(move || {
+                let taken = tempfile::Builder::new().prefix(".restore-").suffix(".db").tempfile_in(&dir)?;
+                std::fs::copy(&file, taken.path())?;
+                History::check_file(taken.path()).map_err(std::io::Error::other)?;
+                Ok::<_, std::io::Error>(taken)
+            })
+            .await
+            {
+                Ok(Ok(taken)) => Some(taken),
+                Ok(Err(_)) => return error(409, "copy_history_invalid"),
+                Err(response) => return response,
+            }
+        }
+        None => None,
+    };
     let before = match copy_before(&parts, "before-restore", "cannot copy the state before the restore").await {
         Ok(before) => before,
         Err(response) => return response,
@@ -2212,14 +2251,19 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
         Ok(summary) => summary,
         Err(err) => return store_error(&parts, err),
     };
-    if let Some(file) = history_file.filter(|_| with_history) {
+    parts.engine.resize();
+    if let Some(taken) = taken {
         let history = Arc::clone(&parts.history);
-        match blocking(move || history.restore_from(&file)).await {
+        match blocking(move || history.restore_from(taken.path())).await {
             Ok(Ok(())) => {}
             Ok(Err(err)) => {
+                // The state is the copy's already: say so, with what failed.
                 parts.logs.add(
                     SOURCE_AUDIT,
-                    &format!("ERROR: the history of copy {name} cannot come back: {err}"),
+                    &format!(
+                        "State brought back from copy {name}, but not its history: {err}; {}",
+                        before_text(before.as_ref())
+                    ),
                 );
                 return error(500, "history_restore_failed");
             }
@@ -3331,8 +3375,13 @@ pub mod tests {
         let (status, _, body) = call(socket, "POST", &restore(&before), &reauth, &with_history).await;
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert_eq!(core.parts.store.config().plans.len(), 2);
-        // Without its history, a copy cannot bring one back; without asking, it does not need one.
+        // A history that does not open stops the restore before anything changes.
         let copies = Copies::new(&core.parts.store.dir());
+        std::fs::write(copies.history_path(&manual).unwrap(), "not a database").unwrap();
+        let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_history_invalid")));
+        assert_eq!(core.parts.store.config().plans.len(), 2);
+        // Without its history, a copy cannot bring one back; without asking, it does not need one.
         std::fs::remove_file(copies.history_path(&manual).unwrap()).unwrap();
         let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_has_no_history")));
