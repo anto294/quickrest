@@ -27,6 +27,8 @@ use crate::store::StoreError;
 pub const GENERATED_LENGTH: usize = 32;
 /// The shortest key accepted from the page.
 pub const MIN_KEY_LENGTH: usize = 12;
+/// The phrase to type to change a global key that is already set (every repository on it changes).
+pub const CHANGE_PHRASE: &str = "CHANGE THE GLOBAL KEY";
 
 // ---------------------------
 //   KeyChangeError

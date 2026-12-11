@@ -1419,6 +1419,11 @@ async fn post_key(State(app): State<App>, body: Bytes) -> Response {
     if data.get("new").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return error(400, "key_too_short");
     }
+    // Changing a global key that exists touches every repository on it: the phrase must be typed.
+    let changing = !app.parts.store.vault().global_password().is_empty();
+    if changing && data.get("confirm").and_then(Value::as_str) != Some(keys::CHANGE_PHRASE) {
+        return error(400, "confirm_phrase");
+    }
     match keys::change_global(&app.parts.engine, given).await {
         Ok(mut report) => {
             if report["generated"] == true {
@@ -2619,12 +2624,17 @@ pub mod tests {
             400
         );
         // The global key: the repository has its own, so none moves.
-        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{}").await;
+        let generate = json!({"confirm": keys::CHANGE_PHRASE}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &generate).await;
         let body = parsed(&body);
         assert_eq!(body["repos"], json!([]));
         assert_eq!(body["key"].as_str().unwrap().len(), keys::GENERATED_LENGTH);
         assert_eq!(call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": 5}").await.0, 400);
-        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
+        // Once set, changing it needs the phrase typed.
+        let (status, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("confirm_phrase")));
+        let change = json!({"new": "a-given-key-12", "confirm": keys::CHANGE_PHRASE}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &change).await;
         assert!(parsed(&body).get("key").is_none());
         // Protected snapshots.
         assert_eq!(
