@@ -15,6 +15,8 @@ PREFIX=/opt/quickrest
 ETC=/etc/quickrest
 DATA=/var/lib/quickrest
 UNIT=/etc/systemd/system/quickrest.service
+LOGROTATE=/etc/logrotate.d/quickrest
+LOGS=/var/log/quickrest
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 say() { printf '%s\n' "$*"; }
@@ -32,7 +34,7 @@ packaged() {
 
 uninstall() {
     systemctl disable --now quickrest.service 2>/dev/null || true
-    rm -f "$UNIT"
+    rm -f "$UNIT" "$LOGROTATE"
     systemctl daemon-reload
     rm -rf "$PREFIX"
     say "Removed $PREFIX and the service."
@@ -50,9 +52,9 @@ case "${1:-}" in
     --purge)
         packaged && die "quickrest is installed as a package: remove it with the package manager"
         uninstall
-        rm -rf "$ETC" "$DATA"
+        rm -rf "$ETC" "$DATA" "$LOGS"
         userdel quickrest 2>/dev/null || true
-        say "Removed $ETC, $DATA and the user quickrest. The repositories are untouched."
+        say "Removed $ETC, $DATA, $LOGS and the user quickrest. The repositories are untouched."
         exit 0
         ;;
     "" | --no-start) ;;
@@ -60,7 +62,7 @@ case "${1:-}" in
 esac
 
 packaged && die "quickrest is installed as a package: update it with the package manager"
-for file in quickrest quickrest-engine quickrest.service env.example first-start; do
+for file in quickrest quickrest-engine quickrest.service env.example first-start logrotate; do
     [ -f "$HERE/$file" ] || die "no $file next to install.sh: run it from the extracted release"
 done
 "$HERE/quickrest" --version >/dev/null 2>&1 || die "this build does not run on this machine ($(uname -m))"
@@ -90,6 +92,12 @@ install -d -m 0755 "$ETC"
 [ -f "$ETC/env" ] || install -m 0600 "$HERE/env.example" "$ETC/env"
 chmod 0600 "$ETC/env"
 install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
+# The log: root writes, the log readers' group (adm) reads, logrotate archives.
+install -d -m 0750 "$LOGS"
+getent group adm >/dev/null && chgrp adm "$LOGS"
+install -d -m 0755 /etc/logrotate.d
+install -m 0644 "$HERE/logrotate" "$LOGROTATE.new"
+mv -f "$LOGROTATE.new" "$LOGROTATE"
 # The packages' unit, with this layout's paths.
 sed -e "s|/usr/bin/quickrest|$PREFIX/bin/quickrest|" \
     -e "s|/usr/libexec/quickrest/quickrest-engine|$PREFIX/libexec/quickrest-engine|" \

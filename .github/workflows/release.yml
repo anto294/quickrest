@@ -61,7 +61,7 @@ jobs:
           cp "target/$TARGET/release/quickrest" target/engine/quickrest-engine "dist/$name/"
           cp LICENSE README.md SECURITY.md CHANGELOG.md "dist/$name/"
           cp packaging/install.sh packaging/quickrest.service packaging/env.example \
-            packaging/first-start "dist/$name/"
+            packaging/first-start packaging/logrotate "dist/$name/"
           cp -r target/engine/licenses "dist/$name/engine-licenses"
           # Same bytes for the same sources: fixed owner, order and times.
           tar --sort=name --owner=0 --group=0 --numeric-owner \

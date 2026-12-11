@@ -126,6 +126,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `ENABLE_TLS` | `true` | HTTPS with `TLS_CERT` / `TLS_KEY` or a self-signed certificate |
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
+| `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
 | `ENGINE_BIN` | `quickrest-engine` next to `quickrest` | The engine: restic with rclone built in (absolute path, root's) |
 

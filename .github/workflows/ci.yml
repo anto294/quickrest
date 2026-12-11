@@ -127,6 +127,8 @@ jobs:
           id quickrest
           test "$(stat -c %a /etc/quickrest/env)" = 600
           systemctl is-enabled quickrest.service
+          test "$(stat -c '%a %G' /var/log/quickrest)" = "750 adm"
+          sudo logrotate --debug /etc/logrotate.d/quickrest
           sudo apt-get install -y --reinstall "./$deb"
           sudo apt-get purge -y quickrest
           ! id quickrest

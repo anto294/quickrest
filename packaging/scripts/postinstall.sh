@@ -10,6 +10,9 @@ if ! getent passwd quickrest >/dev/null; then
 fi
 chmod 0600 /etc/quickrest/env
 install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
+# The log: root writes, the log readers' group (adm) reads, logrotate archives.
+install -d -m 0750 /var/log/quickrest
+getent group adm >/dev/null && chgrp adm /var/log/quickrest
 
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload

@@ -7,7 +7,7 @@ if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
 fi
 if [ "${1:-}" = "purge" ]; then
-    rm -rf /etc/quickrest /var/lib/quickrest
+    rm -rf /etc/quickrest /var/lib/quickrest /var/log/quickrest
     userdel quickrest 2>/dev/null || true
 fi
 exit 0

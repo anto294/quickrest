@@ -8,6 +8,7 @@ Wants=network-online.target
 Type=simple
 Environment=CONFIG_DIR=/var/lib/quickrest
 Environment=ENGINE_BIN=/usr/libexec/quickrest/quickrest-engine
+Environment=LOG_FILE=/var/log/quickrest/quickrest.log
 # Values in this file win over the ones above.
 EnvironmentFile=-/etc/quickrest/env
 ExecStart=/usr/bin/quickrest
