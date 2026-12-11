@@ -4,7 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-First public commit, under heavy development: not tested against real restic repositories yet, not for production use.
+## [0.1.0] - 2026-12-11
+
+First release, under heavy development: its first real installations are its test against real restic repositories. Keep an independent backup until a restore has been tried.
 
 ### Added
 
@@ -48,3 +50,6 @@ First public commit, under heavy development: not tested against real restic rep
 - Tags starting with `qr-` are reserved; "latest" in a restore, a listing or a download is the plan's newest snapshot.
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
+
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/anto294/quickrest/releases/tag/v0.1.0

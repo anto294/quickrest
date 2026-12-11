@@ -42,7 +42,7 @@ What the core may read and write is set by the environment, never by the web UI:
 
 ## Install
 
-No release is published yet: these are the ways a release will install. Every release
+These are the ways to install a release. Every release
 carries static binaries for x86_64 and aarch64 (restic and rclone built in), their
 checksums and build provenance (`gh attestation verify <file> --repo anto294/quickrest`).
 Each way creates the `quickrest` user, installs the systemd service, keeps the settings in
