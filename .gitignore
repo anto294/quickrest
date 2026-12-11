@@ -1,0 +1,7 @@
+# Rust builds
+target/
+
+# A local run of quickrest
+config/
+
+.claude/settings.local.json
