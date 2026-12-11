@@ -52,8 +52,12 @@
         <h1 id="title"></h1>
       </div>
       <div class="topbar-actions" id="actions"></div>
+      <button type="button" class="icon-only ghost alerts-button" id="alerts-button" data-icon="bell" popovertarget="alerts" hidden><span class="alerts-count" id="alerts-count"></span></button>
     </header>
-    <div id="banners"></div>
+    <div class="alerts" id="alerts" popover>
+      <h2 class="alerts-title" data-i18n="alerts.title"></h2>
+      <div id="banners"></div>
+    </div>
     <main id="view" tabindex="-1"></main>
   </div>
   <div class="scrim" id="scrim" hidden></div>

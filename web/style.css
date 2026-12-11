@@ -727,16 +727,78 @@ button.menu {
   display: none;
 }
 
+/* What needs attention: a bell with a count, its list in a popover under it. */
+.alerts-button {
+  position: relative;
+}
+
+.alerts-count {
+  position: absolute;
+  top: -0.25rem;
+  right: -0.25rem;
+  min-width: 1.15rem;
+  height: 1.15rem;
+  padding: 0 0.3rem;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 700;
+  background: var(--accent);
+  color: var(--accent-text);
+}
+
+.alerts-button.warning .alerts-count {
+  background: var(--warn);
+  color: #1a1200;
+}
+
+.alerts-button.error .alerts-count {
+  background: var(--danger);
+  color: #fff;
+}
+
+.alerts[popover] {
+  position: fixed;
+  inset: 4.6rem 1.5rem auto auto;
+  margin: 0;
+  width: min(30rem, calc(100vw - 2rem));
+  max-height: min(75vh, 42rem);
+  overflow: auto;
+  padding: 1rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: var(--shadow);
+}
+
+.alerts::backdrop {
+  background: transparent;
+}
+
+.alerts-title {
+  font-size: 1rem;
+  margin: 0 0 0.7rem;
+}
+
 #banners {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
-  padding: 0 2rem;
-  max-width: 1320px;
 }
 
-#banners:empty {
-  display: none;
+#banners .banner {
+  flex-wrap: wrap;
+  align-items: flex-start;
+}
+
+#banners .banner > p {
+  flex: 1 1 14rem;
+}
+
+#banners .banner-actions {
+  margin-inline-start: auto;
 }
 
 #view {
@@ -2963,8 +3025,7 @@ dialog.dialog::backdrop {
   }
 
   .topbar,
-  #view,
-  #banners {
+  #view {
     padding-inline: 1rem;
   }
 
