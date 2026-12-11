@@ -52,6 +52,40 @@ function kindTile(kind, storage = null) {
 }
 
 // ---------------------------
+//   Fit and tried
+// ---------------------------
+
+// The grades, best first.
+const GRADES = ["A", "B", "C", "D"];
+
+// How fit a kind is for backups and whether it was tried here: {grade, reason, note, tested}.
+function supportOf(type) {
+  const s = STATE.support || { grades: {}, reasons: {}, notes: {}, tested: {} };
+  const grade = s.grades[type] || "";
+  return { grade, reason: s.reasons[grade] || "", note: s.notes[type] || "", tested: s.tested[type] || null };
+}
+
+// The grade of a kind and, only when it was tried end to end, a mark saying so.
+function supportBadges(type) {
+  const s = supportOf(type);
+  if (!s.grade) return null;
+  const testedText = s.tested ? t("support.tested_on", { date: day(Date.parse(s.tested.date) / 1000), what: s.tested.what.join(", ") }) : "";
+  return el("span", { class: "support" },
+    el("span", { class: `grade grade-${s.grade}`, title: `${t("support.grade", { grade: s.grade })}: ${s.reason}${s.note ? `\n${s.note}` : ""}`, text: s.grade }),
+    s.tested ? el("span", { class: "tested ok", title: testedText }, icon("check"), t("support.tested")) : null);
+}
+
+// What the grade and the tests of a kind mean, in a line or two under its name.
+function supportText(type) {
+  const s = supportOf(type);
+  if (!s.grade) return null;
+  return el("p", { class: "muted small support-text" },
+    supportBadges(type), " ",
+    `${s.reason}${s.note ? ` ${s.note}` : ""} `,
+    s.tested ? t("support.tested_on", { date: day(Date.parse(s.tested.date) / 1000), what: s.tested.what.join(", ") }) : t("support.untested_help"));
+}
+
+// ---------------------------
 //   Options of a backend
 // ---------------------------
 
@@ -133,7 +167,7 @@ function storageForm(kind, existing, onsaved) {
   const errorBox = el("p", { class: "error", role: "alert" });
   const controls = {};
   const secretControls = {};
-  root.append(el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: kind.name }), el("p", { class: "muted small", text: kind.description || "" }))));
+  root.append(el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: kind.name }), el("p", { class: "muted small", text: kind.description || "" }), supportText(kind.type))));
   root.append(named("name", field(t("storage.name"), name, t("storage.name_help"))));
   let location = null;
   let providerSelect = null;
@@ -261,9 +295,14 @@ function kindGrid(onpick) {
   const draw = () => {
     const wanted = search.value.trim().toLowerCase();
     clear(grid);
-    const shown = all.filter((k) => (category === "all" || k.category === category) && (!wanted || `${k.name} ${k.type} ${k.description || ""}`.toLowerCase().includes(wanted)));
+    const rank = (k) => (GRADES.indexOf(supportOf(k.type).grade) + 5) % 5;
+    const shown = all
+      .filter((k) => (category === "all" || k.category === category) && (!wanted || `${k.name} ${k.type} ${k.description || ""}`.toLowerCase().includes(wanted)))
+      .map((k, i) => [k, i])
+      .sort(([a, i], [b, j]) => rank(a) - rank(b) || i - j)
+      .map(([k]) => k);
     for (const kind of shown) {
-      grid.append(el("button", { type: "button", class: "kind", onclick: () => onpick(kind) }, kindTile(kind), el("span", { class: "kind-name", text: kind.name }), el("small", { class: "muted", text: kind.type })));
+      grid.append(el("button", { type: "button", class: "kind", onclick: () => onpick(kind) }, kindTile(kind), el("span", { class: "kind-name", text: kind.name }), el("small", { class: "muted", text: kind.type }), supportBadges(kind.type)));
     }
     if (!shown.length) grid.append(el("p", { class: "muted", text: t("storage.no_match") }));
   };
@@ -273,7 +312,8 @@ function kindGrid(onpick) {
     draw();
   });
   draw();
-  return el("div", { class: "stack" }, search, groups, grid);
+  const legend = el("p", { class: "muted small", text: t("support.legend") });
+  return el("div", { class: "stack" }, search, groups, legend, grid);
 }
 
 // After a save: the test's outcome, and the next steps.
@@ -283,7 +323,7 @@ function savedStep(answer) {
   const ok = tested.state === "ok";
   const kind = kindOf({ ...storage });
   return el("div", { class: "stack" },
-    el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
+    el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }), supportText(kind.type))),
     ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`) })),
     el("div", { class: "actions" },
       ok ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),

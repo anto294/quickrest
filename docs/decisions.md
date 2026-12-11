@@ -133,6 +133,10 @@ A file to take away: the state sealed with a passphrase chosen at export (AES-25
 
 Neither holds the login nor the TLS certificate: they belong to the install, and a file brought in must not change who can log in. Export, import and restore ask for the password again, like every key, and are in the audit log; import and restore are refused while an operation is queued or running. The import is the one request whose body may be larger than 64 KiB (8 MiB), read only after the password was checked.
 
+## A storage kind's grade is a judgement; "tested" is only what was tried
+
+rclone offers some fifty backends, and they are not equal under restic: object storage and a server of one's own are made for it, a consumer drive throttles many small files or caps a day's upload, and some are download sites or experimental. `web/support.json` gives each kind a grade from A to D with the reason, and a note where a limit is known; the grid offers the best first. Apart from it, `tested` lists only the kinds tried end to end with quickrest (when, and what: backup, restore, check…), so the page never presents a grade as a test. A test fails when a backend of `providers.json` has no grade.
+
 ## CSV exports are made in the page, and never run as formulas
 
 The plans and the operations export to CSV from what the page already holds: no new endpoint, nothing the API does not already give. A spreadsheet runs a cell starting with `=`, `+`, `-` or `@` as a formula, and a plan name, a path or an error message comes from someone who may not be the one opening the file: such a cell gets a `'` in front (a plain negative number stays a number). Several plans at once are changed one request at a time, each in the audit log as if made by hand.
