@@ -91,7 +91,7 @@ them mounted into the container.
 
 ## Building from source
 
-You need Rust 1.85 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
+You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
 
 ```bash
 git clone https://github.com/anto294/quickrest.git

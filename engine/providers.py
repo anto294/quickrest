@@ -132,6 +132,10 @@ PRESETS = {
     "jottacloud": {"hard_delete": "true"},
 }
 
+# Defaults rclone takes from the machine that runs this script (the current user): left
+# out, so the file is the same wherever it is built. At run time rclone runs as root.
+MACHINE_DEFAULTS = {("ftp", "user"), ("sftp", "user")}
+
 # Longest help text kept.
 HELP_LIMIT = 280
 
@@ -170,14 +174,14 @@ def secret(option):
 # ---------------------------
 #   option_of
 # ---------------------------
-def option_of(option, presets):
-    """The page's description of an option; presets are the backend's PRESETS."""
+def option_of(option, presets, kind):
+    """The page's description of an option of a backend (kind); presets are its PRESETS."""
     found = {
         "name": option["Name"],
         "help": first_paragraph(option.get("Help")),
         "type": option.get("Type") or "string",
     }
-    if option.get("DefaultStr"):
+    if option.get("DefaultStr") and (kind, option["Name"]) not in MACHINE_DEFAULTS:
         found["default"] = option["DefaultStr"]
     for key, flag in (("required", "Required"), ("advanced", "Advanced"), ("exclusive", "Exclusive")):
         if option.get(flag):
@@ -223,7 +227,7 @@ def main():
                 "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
                 "description": first_paragraph(backend["Description"]),
                 "category": category,
-                "options": [option_of(o, PRESETS.get(kind, {})) for o in backend["Options"] if not denied(o)],
+                "options": [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
             }
         )
     providers.sort(key=lambda p: p["type"])

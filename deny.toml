@@ -7,7 +7,10 @@ all-features = true
 # Every RustSec advisory fails the check, unmaintained crates and yanked versions too.
 version = 2
 yanked = "deny"
-ignore = []
+ignore = [
+    # chrono is unmaintained (no known vulnerability): to be replaced with jiff.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; moving to jiff" },
+]
 
 [licenses]
 version = 2

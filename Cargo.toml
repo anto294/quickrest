@@ -3,7 +3,7 @@ name = "quickrest"
 # The release workflow sets the real version from the tag.
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "A secure web UI for restic backups: plans, schedules, retention, replicas, rclone remotes, browsing and restoring snapshots"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/anto294/quickrest"
