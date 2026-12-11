@@ -728,6 +728,12 @@ impl Store {
     /// repository with its own key takes it from "password" (the plan's) or
     /// "replicas.N.password". The caller then tests (and creates) the repositories.
     pub async fn save_plan(&self, id: Option<&str>, data: &Value) -> Result<Plan, StoreError> {
+        self.save_plan_as(id, data, true).await
+    }
+
+    /// Add or change a plan as save_plan does; a change that may remove snapshots the plan
+    /// kept (config::removes_more) only when reauthenticated, else reauth_required.
+    pub async fn save_plan_as(&self, id: Option<&str>, data: &Value, reauthenticated: bool) -> Result<Plan, StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
         let vault = self.vault();
@@ -766,6 +772,9 @@ impl Store {
             Some(plan) if problems.is_empty() => plan,
             _ => return Err(StoreError::problems(problems)),
         };
+        if !reauthenticated && old.as_ref().is_some_and(|old| config::removes_more(old, &plan)) {
+            return Err(StoreError::Invalid(403, "reauth_required", Vec::new()));
+        }
         let mut next = (*config).clone();
         match next.plans.iter_mut().find(|p| p.id == plan.id) {
             Some(slot) => *slot = plan.clone(),

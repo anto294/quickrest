@@ -138,10 +138,17 @@ async function snapshotsPane(pane, plan) {
     }
     const chosen = new Set();
     const protect = STATE.status && STATE.status.protect;
-    const forget = button(t("action.forget_chosen"), async () => {
+    // Deleting snapshots asks for the password (and the code) again, each time.
+    const forget = button(t("action.forget_chosen"), () => {
       if (!chosen.size) return;
-      if (!(await confirmDialog(t("snapshot.forget_title"), t("snapshot.forget_text", { count: chosen.size }), t("action.forget"), true))) return;
-      await queue(`/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] });
+      withReauth(t("snapshot.forget_title"), t("snapshot.forget_text", { count: chosen.size }), t("action.delete"), async (headers) => {
+        const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
+        if (!answer.ok) return errorText(answer.data);
+        closeDialog();
+        toast(t("message.queued", { id: answer.data.id }), "ok");
+        await loadStatus();
+        return "";
+      });
     }, "danger small", "trash");
     forget.disabled = true;
     // Two snapshots chosen: compare the older with the newer.

@@ -1412,25 +1412,28 @@ async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Respo
 // ---------------------------
 /// Add a plan.
 async fn save_new_plan(State(app): State<App>, body: Bytes) -> Response {
-    write_plan(&app, None, &body).await
+    write_plan(&app, None, &body, false).await
 }
 
 // ---------------------------
 //   save_plan
 // ---------------------------
 /// Change a plan.
-async fn save_plan(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+/// A change that may remove snapshots the plan kept needs the password again: the gateway
+/// checks one sent with any request and says so in HEADER_REAUTH.
+async fn save_plan(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     if !ID.is_match(&id) {
         return error(404, "not_found");
     }
-    write_plan(&app, Some(&id), &body).await
+    let reauthenticated = headers.get(HEADER_REAUTH).is_some_and(|v| v == "1");
+    write_plan(&app, Some(&id), &body, reauthenticated).await
 }
 
 // ---------------------------
 //   write_plan
 // ---------------------------
 /// Add or change a plan, then test its repositories: a new one (or one at a new address) is created when there is none.
-async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
+async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: bool) -> Response {
     let parts = &app.parts;
     let data = match read_json(body) {
         Ok(data) => data,
@@ -1443,7 +1446,7 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         .iter()
         .map(|r| (r.id.clone(), r.url.clone()))
         .collect();
-    let plan = match parts.store.save_plan(id, &data).await {
+    let plan = match parts.store.save_plan_as(id, &data, reauthenticated).await {
         Ok(plan) => plan,
         Err(err) => return store_error(parts, err),
     };
@@ -3170,6 +3173,27 @@ pub mod tests {
             .0,
             200
         );
+        // A retention that removes more needs the password again; one that keeps more does not.
+        let retention = |last: i64| {
+            json!({"name": "Data", "storage": storage, "path": "main", "paths": [data],
+                   "retention": {"keep_last": last, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0, "keep_yearly": 0}})
+            .to_string()
+        };
+        let path = format!("/api/v1/plans/{plan}");
+        // Only the last ones, where the default also kept days, weeks and months: removes more.
+        assert_eq!(call(socket, "PUT", &path, &[], &retention(50)).await.0, 403);
+        assert_eq!(
+            call(socket, "PUT", &path, &[(HEADER_REAUTH, "1")], &retention(50)).await.0,
+            200
+        );
+        let (status, _, body) = call(socket, "PUT", &path, &[], &retention(3)).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        assert_eq!(core.parts.store.config().plan(&plan).unwrap().retention.keep_last, 50);
+        assert_eq!(
+            call(socket, "PUT", &path, &[(HEADER_REAUTH, "1")], &retention(3)).await.0,
+            200
+        );
+        assert_eq!(call(socket, "PUT", &path, &[], &retention(4)).await.0, 200);
         // Status and metrics.
         let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
         assert_eq!(status["plans"][0]["last"]["status"], SUCCESS);
@@ -3515,7 +3539,7 @@ pub mod tests {
                 socket,
                 "POST",
                 &format!("/api/v1/repos/{id}/snapshots/forget"),
-                &[],
+                &[(HEADER_REAUTH, "1")],
                 &forget(json!(["latest"]))
             )
             .await
@@ -3527,7 +3551,7 @@ pub mod tests {
                 socket,
                 "POST",
                 &format!("/api/v1/repos/{id}/snapshots/forget"),
-                &[],
+                &[(HEADER_REAUTH, "1")],
                 &forget(json!([]))
             )
             .await
@@ -3539,7 +3563,7 @@ pub mod tests {
                 socket,
                 "POST",
                 &format!("/api/v1/repos/{id}/snapshots/forget"),
-                &[],
+                &[(HEADER_REAUTH, "1")],
                 &forget(json!([snapshot]))
             )
             .await
@@ -3548,11 +3572,27 @@ pub mod tests {
         );
         idle(&core).await;
         assert_eq!(
-            call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/forget", &[], "{}")
-                .await
-                .0,
+            call(
+                socket,
+                "POST",
+                "/api/v1/repos/zzzz9999/snapshots/forget",
+                &[(HEADER_REAUTH, "1")],
+                "{}"
+            )
+            .await
+            .0,
             404
         );
+        // Deleting snapshots needs the password again.
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[],
+            &forget(json!([snapshot])),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
         // Delete: plan first (a storage in use cannot go).
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);
@@ -4235,13 +4275,9 @@ pub mod tests {
         let change = json!({"new": "a-given-key-12", "confirm": keys::CHANGE_PHRASE}).to_string();
         let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &change).await;
         assert!(parsed(&body).get("key").is_none());
-        // Protected snapshots.
-        assert_eq!(
-            call(socket, "POST", &format!("/api/v1/repos/{id}/snapshots/forget"), &[], "{}")
-                .await
-                .0,
-            403
-        );
+        // Protected snapshots: not even with the password.
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/snapshots/forget"), &reauth, "{}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("snapshots_protected")));
         // An rclone storage: tested through its remote, named by the storage id.
         let document =
             json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "example.com", "user": "u"}});

@@ -628,6 +628,7 @@
   "plan.pick_path": "Choose a folder in the storage",
   "plan.prune_help": "Frees the space of removed snapshots. It locks the repository: best when no backup runs.",
   "plan.prune_schedule": "Prune",
+  "plan.reauth_retention": "This change may remove snapshots the plan keeps now (the retention removes more, or is turned on). Enter the password to save it.",
   "plan.recent_runs": "Latest backups",
   "plan.replica": "Copy",
   "plan.replicas": "Copies (3-2-1)",

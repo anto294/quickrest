@@ -466,9 +466,43 @@ function planDocument(draft) {
   return documentToSend;
 }
 
-// Save a draft: the answer, with the problems shown next to their fields in root.
+// The password (and code) asked under errorBox, for a change that may remove snapshots
+// the plan kept: the headers, or null when cancelled. wrong: why the last try was refused.
+function askReauthUnder(errorBox, wrong) {
+  return new Promise((resolve) => {
+    const box = reauthBox();
+    const panel = el("div", { class: "stack" },
+      banner("warning", t("plan.reauth_retention")),
+      box,
+      wrong ? el("p", { class: "error", role: "alert", text: wrong }) : null);
+    const finish = (value) => {
+      panel.remove();
+      resolve(value);
+    };
+    const go_ = button(t("action.save"), () => finish(box.headers()), "danger", "key");
+    box.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        go_.click();
+      }
+    });
+    panel.append(el("div", { class: "actions" }, button(t("action.cancel"), () => finish(null), "secondary"), go_));
+    errorBox.textContent = "";
+    errorBox.after(panel);
+    box.querySelector("input").focus();
+  });
+}
+
+// Save a draft: the answer, with the problems shown next to their fields in root. A
+// change that may remove more snapshots asks for the password, then is sent again.
 async function savePlan(draft, id, root, errorBox) {
-  const answer = await api(id ? "PUT" : "POST", id ? `/api/v1/plans/${id}` : "/api/v1/plans", planDocument(draft));
+  const send = (headers = {}) => api(id ? "PUT" : "POST", id ? `/api/v1/plans/${id}` : "/api/v1/plans", planDocument(draft), headers);
+  let answer = await send();
+  while (!answer.ok && ["reauth_required", "reauth_wrong"].includes(answer.data.error)) {
+    const headers = await askReauthUnder(errorBox, answer.data.error === "reauth_wrong" ? errorText(answer.data) : "");
+    if (!headers) break;
+    answer = await send(headers);
+  }
   if (!answer.ok) {
     showProblems(root, answer.data, errorBox);
     return answer;

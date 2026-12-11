@@ -1483,6 +1483,57 @@ fn check_overlaps(plan: &Plan, others: &[Plan], check: &mut Checker<'_>) {
 }
 
 // ---------------------------
+//   removes_more
+// ---------------------------
+/// Whether a plan changed from before to after may remove snapshots before would have
+/// kept: forget turned on, or a rule of the retention made shorter (a keep count lower,
+/// 0 for a rule dropped; keep_within shorter or dropped). Saving such a change asks for
+/// the password again, as removing snapshots by hand does.
+#[must_use]
+pub fn removes_more(before: &Plan, after: &Plan) -> bool {
+    if !after.forget {
+        return false;
+    }
+    if !before.forget {
+        return true;
+    }
+    let (old, new) = (&before.retention, &after.retention);
+    let counts = [
+        (old.keep_last, new.keep_last),
+        (old.keep_hourly, new.keep_hourly),
+        (old.keep_daily, new.keep_daily),
+        (old.keep_weekly, new.keep_weekly),
+        (old.keep_monthly, new.keep_monthly),
+        (old.keep_yearly, new.keep_yearly),
+    ];
+    counts.iter().any(|(old, new)| new < old) || within_hours(&new.keep_within) < within_hours(&old.keep_within)
+}
+
+// ---------------------------
+//   within_hours
+// ---------------------------
+/// The hours of a keep_within ("1y2m3d4h"; a year 365 days, a month 30): 0 when empty.
+fn within_hours(within: &str) -> u64 {
+    let mut hours = 0;
+    let mut number = 0;
+    for c in within.chars() {
+        if let Some(digit) = c.to_digit(10) {
+            number = number * 10 + u64::from(digit);
+        } else {
+            let unit = match c {
+                'y' => 365 * 24,
+                'm' => 30 * 24,
+                'd' => 24,
+                _ => 1,
+            };
+            hours += number * unit;
+            number = 0;
+        }
+    }
+    hours
+}
+
+// ---------------------------
 //   retention_of
 // ---------------------------
 /// The retention of a plan's document; its problems go to parent.
@@ -2078,6 +2129,44 @@ mod tests {
             ("replicas.0.path", "repo_in_source")
         );
         later("mine", "photos2").unwrap();
+    }
+
+    /// A change that may remove snapshots the plan kept: forget on, a rule shorter or dropped.
+    #[test]
+    fn changes_that_remove_more() {
+        let plan = |forget: bool, last: i64, within: &str| {
+            plan_from_json(
+                &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "forget": forget,
+                        "retention": {"keep_last": last, "keep_within": within}}),
+                "pppp0000",
+                None,
+                &[local("ssss0000")],
+                &[],
+                None,
+            )
+            .unwrap()
+        };
+        for (before, after) in [
+            (plan(false, 5, ""), plan(true, 5, "")),
+            (plan(true, 5, ""), plan(true, 4, "")),
+            (plan(true, 5, ""), plan(true, 0, "")),
+            (plan(true, 5, "1y"), plan(true, 5, "11m")),
+            (plan(true, 5, "2d"), plan(true, 5, "")),
+        ] {
+            assert!(removes_more(&before, &after), "{before:?} {after:?}");
+        }
+        for (before, after) in [
+            (plan(true, 5, ""), plan(false, 1, "")),
+            (plan(false, 5, ""), plan(false, 1, "")),
+            (plan(true, 5, ""), plan(true, 6, "")),
+            (plan(true, 5, "11m"), plan(true, 5, "1y")),
+            (plan(true, 5, "1y"), plan(true, 5, "1y")),
+            (plan(true, 5, ""), plan(true, 5, "1d")),
+        ] {
+            assert!(!removes_more(&before, &after), "{before:?} {after:?}");
+        }
+        assert_eq!(within_hours("1y2m3d4h"), 365 * 24 + 60 * 24 + 3 * 24 + 4);
+        assert_eq!(within_hours(""), 0);
     }
 
     /// The pack size: restic's own (0), or 4 to 128 MiB, carried to every repository of the plan.

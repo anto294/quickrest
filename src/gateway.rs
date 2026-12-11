@@ -1546,7 +1546,9 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         HeaderValue::from_str(&gateway.auth.username()).unwrap_or_else(|_| HeaderValue::from_static("?")),
     );
     outgoing = outgoing.header(HEADER_CLIENT, address.as_str());
-    if REAUTH_PATHS.is_match(&path) {
+    // The key paths always need the password again; any other request may bring it (a
+    // plan's change that removes more snapshots, which the core asks it for).
+    if REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) {
         if let Some(refused) = reauthenticate(&gateway, &head.headers, &address).await {
             return refused;
         }
@@ -2021,7 +2023,35 @@ mod tests {
             (status, serde_json::from_str::<Value>(&body).unwrap()["key"].clone()),
             (200, json!("global-key-123"))
         );
-        // So do the console's commands that change a repository.
+        // Any request may bring the password: it is checked then too (a plan's change that
+        // removes more snapshots), and a wrong one never reaches the core.
+        assert_eq!(
+            send(
+                &router,
+                "PUT",
+                "/api/v1/plans/abcd1234",
+                &[cookie, FETCH, (REAUTH_PASSWORD, "nope")],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
+        // So do the console's commands that change a repository, and deleting snapshots.
+        assert_eq!(
+            send(
+                &router,
+                "POST",
+                "/api/v1/repos/abcd1234/snapshots/forget",
+                &[cookie, FETCH],
+                "{}",
+                LAN
+            )
+            .await
+            .0,
+            403
+        );
         assert_eq!(
             send(
                 &router,
