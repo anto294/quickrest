@@ -1521,6 +1521,11 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     if !is_program(&path) {
         return error(404, "not_found");
     }
+    // No path of the API holds an escaped character; one that does could hide a key path
+    // from REAUTH_PATHS and still reach it once the router decodes it.
+    if path.contains('%') {
+        return error(400, "bad_request");
+    }
     if GATEWAY_API.contains(&path.as_str()) {
         // The gateway's own endpoints, with a method they do not take: never the core's.
         return error(405, "method_not_allowed");
@@ -2015,6 +2020,13 @@ mod tests {
         assert_eq!(
             (status, serde_json::from_str::<Value>(&body).unwrap()["key"].clone()),
             (200, json!("global-key-123"))
+        );
+        // An escaped key path never gets past the check by being decoded later.
+        assert_eq!(
+            send(&router, "POST", "/api/v1/%6Bey/reveal", &[cookie, FETCH], "{}", LAN)
+                .await
+                .0,
+            400
         );
         // CSRF.
         assert_eq!(send(&router, "PUT", "/api/v1/settings", &[cookie], "{}", LAN).await.0, 403);

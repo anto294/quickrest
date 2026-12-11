@@ -277,6 +277,11 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
         return error(403, "forbidden");
     }
     let path = request.uri().path().to_string();
+    // The router decodes the path, REAUTH_PATHS does not: an escaped character could hide
+    // a key path from the check. No path of the API holds one.
+    if path.contains('%') {
+        return error(400, "bad_request");
+    }
     if REAUTH_PATHS.is_match(&path) && request.headers().get(HEADER_REAUTH).is_none_or(|v| v != "1") {
         return error(403, "reauth_required");
     }
@@ -2501,6 +2506,15 @@ pub mod tests {
         assert_eq!(call(&core.socket, "GET", "/healthz", &[], "").await.2, b"ok");
         let (status, _, body) = call(&core.socket, "POST", "/api/v1/key/reveal", &[], "{}").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        let (status, _, body) = call(
+            &core.socket,
+            "POST",
+            "/api/v1/state/copies/%73tate-20261211T001500Z/restore",
+            &[],
+            "{}",
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("bad_request")));
         let (status, _, body) = call(
             &core.socket,
             "POST",

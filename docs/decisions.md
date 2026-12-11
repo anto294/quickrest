@@ -131,7 +131,7 @@ Copies on the machine: on a schedule (every night at 00:15 by default, the newes
 
 A file to take away: the state sealed with a passphrase chosen at export (AES-256-GCM, its key derived with scrypt, bound to its own kind so that it never opens as the configuration of the repositories, nor the reverse). Not with the global key: the file holds the global key. The passphrase is asked twice, is as long as a key at least, and is never saved. The file holds the OAuth tokens as rclone keeps them in `rclone.conf`, which it refreshes, not the older ones of the vault. It does not hold the history.
 
-Neither holds the login nor the TLS certificate: they belong to the install, and a file brought in must not change who can log in. Export, import and restore ask for the password again, like every key, and are in the audit log; import and restore are refused while an operation is queued or running. The import is the one request whose body may be larger than 64 KiB (8 MiB), read only after the password was checked.
+Neither holds the login nor the TLS certificate: they belong to the install, and a file brought in must not change who can log in. Export, import and restore ask for the password again, like every key, and are in the audit log; import and restore are refused while an operation is queued or running. The import is the one request whose body may be larger than 64 KiB (8 MiB), read only after the password was checked. The paths that need the password again are matched before the router decodes them, so a path of the API with an escaped character (`%`) is refused outright by the gateway and by the core: none is ever needed, and one could otherwise hide a key path from the check.
 
 ## A storage kind's grade is a judgement; "tested" is only what was tried
 
