@@ -231,6 +231,24 @@ def main():
                 "removed": {"files": len(set(old_files) - set(new_files)), "dirs": 0, "bytes": removed},
             }
         )
+    elif command == "find":
+        # Every file and folder whose name (or path, with a /) matches, per snapshot: one JSON array.
+        import fnmatch
+        pattern = pos[0]
+        fold = "ignore-case" in opts
+        answer = []
+        for snap in data["snapshots"]:
+            root = folder / "data" / snap["id"]
+            matches = []
+            for entry in sorted(root.rglob("*")) if root.is_dir() else []:
+                inner = "/" + str(entry.relative_to(root))
+                name = inner if "/" in pattern else entry.name
+                if fnmatch.fnmatchcase(name.lower() if fold else name, pattern.lower() if fold else pattern):
+                    kind = "dir" if entry.is_dir() else "file"
+                    matches.append({"path": inner, "type": kind, "size": entry.stat().st_size if kind == "file" else 0, "mtime": "2026-01-01T00:00:00Z"})
+            if matches:
+                answer.append({"matches": matches, "hits": len(matches), "snapshot": snap["id"]})
+        out(answer)
     elif command == "dump":
         snap = find(data, pos[0], opts.get("tag", []))
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")

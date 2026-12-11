@@ -133,6 +133,10 @@ A file to take away: the state sealed with a passphrase chosen at export (AES-25
 
 Neither holds the login nor the TLS certificate: they belong to the install, and a file brought in must not change who can log in. Export, import and restore ask for the password again, like every key, and are in the audit log; import and restore are refused while an operation is queued or running. The import is the one request whose body may be larger than 64 KiB (8 MiB), read only after the password was checked.
 
+## Finding a lost file searches every snapshot with restic find
+
+Someone who lost a file knows its name, not the snapshot it is in. `restic find --ignore-case` searches every snapshot of the plan's repository at once; a part of a name becomes `*part*`, a glob is kept, and a pattern starting with `-` is refused (it would read as an option, though it comes after `--`). The answer is one JSON document, read whole within restic's output limit and cut at 5000 matches. The page groups the matches by path, and the snapshots that keep the same file (the same time to the second and size: restic may store a time a few nanoseconds apart) into one version, so a file kept unchanged by sixty backups is one line. A restore goes into a new folder under `RESTORE_ROOTS`, as every restore does: never over the file in place.
+
 ## Signed releases; an update only when a person starts it, and only where apt checks it
 
 A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM, and quickrest never updates itself unasked.

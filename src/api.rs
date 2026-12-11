@@ -63,6 +63,8 @@ static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expec
 pub const AUDIT_REPEAT: Duration = Duration::from_secs(60);
 /// A listing of a snapshot folder gives at most this many entries.
 pub const LS_LIMIT: usize = 5000;
+/// The longest search for a file name.
+const FIND_PATTERN_MAX: usize = 200;
 /// A restore of more paths than this at once is refused.
 pub const RESTORE_MAX_PATHS: usize = 100;
 /// Removing more operations than this at once is refused.
@@ -324,6 +326,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
         .route("/api/v1/repos/{repo}/ls", get(get_ls))
         .route("/api/v1/repos/{repo}/diff", get(get_diff))
+        .route("/api/v1/repos/{repo}/find", get(get_find))
         .route("/api/v1/repos/{repo}/download", get(get_download))
         .route("/api/v1/repos/{repo}/restore", post(post_restore))
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
@@ -1474,6 +1477,73 @@ async fn post_notify_test(State(app): State<App>) -> Response {
 }
 
 // ---------------------------
+//   find_pattern
+// ---------------------------
+/// The pattern restic find gets for what was typed: a name part becomes *part*, a glob stays; None when unusable.
+fn find_pattern(typed: &str) -> Option<String> {
+    let typed = typed.trim();
+    if typed.is_empty()
+        || typed.chars().count() > FIND_PATTERN_MAX
+        || typed.starts_with('-')
+        || typed.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(if typed.contains(['*', '?', '[']) {
+        typed.to_string()
+    } else {
+        format!("*{typed}*")
+    })
+}
+
+// ---------------------------
+//   get_find
+// ---------------------------
+/// The files and folders whose name matches pattern (any case) in every snapshot of a repository, at most LS_LIMIT.
+///
+/// Each one: {path, type, size, mtime, snapshot}; the configuration's own snapshots are
+/// left out by the page, which knows the snapshots.
+async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let parts = &app.parts;
+    let target = match repo_target(parts, &id).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let Some(pattern) = find_pattern(self::query(&query, "pattern")) else {
+        return error(400, "pattern_invalid");
+    };
+    let data = {
+        let _shared = parts.engine.repo_lock(&id).read_owned().await;
+        parts
+            .restic
+            .json(&target, &["find", "--ignore-case", "--", &pattern], &CancellationToken::new())
+            .await
+    };
+    let data = match data {
+        Ok(data) => data,
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let mut found = Vec::new();
+    let mut truncated = false;
+    'snapshots: for snapshot in data.as_array().into_iter().flatten() {
+        for item in snapshot.get("matches").and_then(Value::as_array).into_iter().flatten() {
+            if found.len() >= LS_LIMIT {
+                truncated = true;
+                break 'snapshots;
+            }
+            found.push(json!({
+                "path": item.get("path"),
+                "type": item.get("type"),
+                "size": item.get("size"),
+                "mtime": item.get("mtime"),
+                "snapshot": snapshot.get("snapshot"),
+            }));
+        }
+    }
+    Json(json!({"found": found, "truncated": truncated})).into_response()
+}
+
+// ---------------------------
 //   post_update_check
 // ---------------------------
 /// Ask for the latest release now: the update state, or 502 update_check_failed.
@@ -2620,6 +2690,34 @@ pub mod tests {
                     .await
                     .0,
                 400
+            );
+        }
+        // Finding a file by a part of its name, in any case, or by a glob.
+        let found = parsed(
+            &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=G.TX"), &[], "")
+                .await
+                .2,
+        );
+        assert_eq!(
+            found["found"],
+            json!([{"path": format!("{data}/g.txt"), "type": "file", "size": 4, "mtime": "2026-01-01T00:00:00Z", "snapshot": newest}])
+        );
+        let found = parsed(
+            &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=*.txt"), &[], "")
+                .await
+                .2,
+        );
+        assert_eq!(
+            (found["found"].as_array().unwrap().len(), found["truncated"].clone()),
+            (3, json!(false))
+        );
+        for pattern in ["", "-x", "%0A", &"a".repeat(201)] {
+            assert_eq!(
+                call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern={pattern}"), &[], "")
+                    .await
+                    .0,
+                400,
+                "{pattern}"
             );
         }
         let file = format!("{data}/f.txt");

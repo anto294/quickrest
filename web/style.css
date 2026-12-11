@@ -3110,3 +3110,86 @@ dialog.dialog::backdrop {
 .list td.pick {
   inline-size: 2rem;
 }
+
+/* ---------------------------
+   The lost file
+   --------------------------- */
+.find {
+  width: min(48rem, 86vw);
+}
+
+.find-form {
+  display: grid;
+  grid-template-columns: minmax(10rem, 14rem) 1fr auto;
+  gap: 0.8rem;
+  align-items: start;
+}
+
+.find-form > button {
+  margin-top: 1.55rem;
+}
+
+.find-results {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  max-height: 55vh;
+  overflow: auto;
+}
+
+.find-list,
+.find-versions {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.find-item {
+  padding: 0.7rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.find-path {
+  display: flex;
+  align-items: baseline;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.find-path .mono {
+  overflow-wrap: anywhere;
+}
+
+.find-versions li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  padding: 0.35rem 0 0.35rem 1.6rem;
+}
+
+.find-version-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.find-versions .row-actions {
+  display: flex;
+  gap: 0.4rem;
+}
+
+@media (max-width: 760px) {
+  .find-form {
+    grid-template-columns: 1fr;
+  }
+
+  .find-form > button {
+    margin-top: 0;
+  }
+
+  .find-versions li {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}

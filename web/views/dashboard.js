@@ -349,7 +349,9 @@ function plansCard(board) {
 // ---------------------------
 
 VIEWS.dashboard = async (view) => {
-  setHeader(t("nav.dashboard"), null, button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
+  setHeader(t("nav.dashboard"), null,
+    STATE.config.plans.length ? button(t("action.find_file"), () => findFile(), "secondary", "search") : null,
+    button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
   document.getElementById("banners").append(...attentionBanners());
   const board = STATE.board || { days: [], plans: [], sizes: {} };
   const plans = STATE.config.plans;

@@ -143,7 +143,7 @@ function setHeader(title, crumb = null, ...actions) {
   document.title = `${title} · ${instanceName() || "QuickRest"}`;
   const crumbNode = clear(document.getElementById("crumb"));
   if (crumb) crumbNode.append(link(`#/${crumb[0]}`, crumb[1]));
-  clear(document.getElementById("actions")).append(...actions);
+  clear(document.getElementById("actions")).append(...actions.filter(Boolean));
 }
 
 // Draw the sidebar, with the count of running operations next to Activity.

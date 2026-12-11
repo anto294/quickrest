@@ -193,6 +193,26 @@ async function showDiff(repo, older, newer) {
     truncated ? el("p", { class: "warning small", text: t("snapshot.diff_truncated") }) : null));
 }
 
+// Restore what paths() gives of a snapshot into a new folder under a RESTORE_ROOTS: the
+// folder, its name, and the button; done() runs once the restore is queued.
+function restoreBox(repo, snap, paths, done = closeDialog) {
+  const roots = STATE.config.roots.restore;
+  const rootSelect = select(roots.map((r) => [r, r]), roots[0]);
+  const nameInput = textInput(`restore-${snap.short_id}`);
+  const error = el("p", { class: "error", role: "alert" });
+  return el("div", { class: "restore-box" },
+    el("h3", { text: t("restore.title") }),
+    roots.length
+      ? el("div", { class: "grid-fields" }, field(t("restore.root"), rootSelect), field(t("restore.name"), nameInput, t("restore.help")))
+      : el("p", { class: "muted", text: t("check.roots_unset", { name: "RESTORE_ROOTS" }) }),
+    error,
+    roots.length ? el("div", { class: "actions" }, button(t("action.restore"), async () => {
+      const result = await queue(`/api/v1/repos/${repo}/restore`, { snapshot: snap.id, paths: paths(), root: rootSelect.value, name: nameInput.value });
+      if (result.ok) done();
+      else error.textContent = errorText(result.data);
+    }, "", "restore")) : null);
+}
+
 // One folder of a snapshot in the dialog: open folders, download files or folders, restore what is chosen.
 async function browseSnapshot(repo, plan, snap, path) {
   const answer = await api("GET", `/api/v1/repos/${repo}/ls?snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(path)}`);
@@ -212,22 +232,7 @@ async function browseSnapshot(repo, plan, snap, path) {
     el("td", { text: entry.type === "dir" ? "" : bytes(entry.size) }),
     el("td", { class: "small muted", text: entry.mtime ? new Date(entry.mtime).toLocaleString(I18N.locale, { dateStyle: "short", timeStyle: "short" }) : "" }),
     el("td", { class: "row-actions" }, entry.type === "dir" ? [download(entry, "zip"), " ", download(entry, "tar")] : download(entry, ""))));
-  const roots = STATE.config.roots.restore;
-  const rootSelect = select(roots.map((r) => [r, r]), roots[0]);
-  const nameInput = textInput(`restore-${snap.short_id}`);
-  const error = el("p", { class: "error", role: "alert" });
-  const restore = el("div", { class: "restore-box" },
-    el("h3", { text: t("restore.title") }),
-    roots.length
-      ? el("div", { class: "grid-fields" }, field(t("restore.root"), rootSelect), field(t("restore.name"), nameInput, t("restore.help")))
-      : el("p", { class: "muted", text: t("check.roots_unset", { name: "RESTORE_ROOTS" }) }),
-    error,
-    roots.length ? el("div", { class: "actions" }, button(t("action.restore"), async () => {
-      const paths = chosen.size ? [...chosen] : [path];
-      const result = await queue(`/api/v1/repos/${repo}/restore`, { snapshot: snap.id, paths, root: rootSelect.value, name: nameInput.value });
-      if (result.ok) closeDialog();
-      else error.textContent = errorText(result.data);
-    }, "", "restore")) : null);
+  const restore = restoreBox(repo, snap, () => (chosen.size ? [...chosen] : [path]));
   const crumbs = el("nav", { class: "path-crumbs" }, button("/", () => browseSnapshot(repo, plan, snap, "/"), "link"));
   let walked = "";
   for (const part of path.split("/").filter(Boolean)) {
@@ -301,6 +306,7 @@ async function planPage(view, id, tab) {
   setHeader(plan.name, ["plans", t("nav.plans")],
     button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play"),
     button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
+    button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
     menu(t("action.more"), [
       plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
       [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)],
