@@ -40,6 +40,13 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.arch }}-unknown-linux-musl
+      - name: Check that the tag is the crate's version
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          crate=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          [ "$TAG" = "v$crate" ] || { echo "tag $TAG, but Cargo.toml says $crate"; exit 1; }
       - name: Install the musl C toolchain
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
       - name: Test
