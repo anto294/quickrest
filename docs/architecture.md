@@ -33,7 +33,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
-| `updates.rs` | The latest release: the daily check, and the update from the page (`quickrest update`, APT installs, `UPDATE_FROM_UI`) |
+| `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
 
@@ -71,7 +71,8 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `config.json` | root | Settings, storages, plans: no secret (version 2) |
 | `secrets.json` | root | Repository keys, storage credentials, notification addresses |
 | `history.db` | root | Operations |
-| `backups/` | root | Copies of the state (`state-<UTC time>.json`, configuration and secrets) and of `history.db` next to each |
+| `backups/` | root | Copies of the state (`state-<UTC time>.json`, configuration and secrets), with a copy of `history.db` next to those made by hand or before a change |
+| `update-request`, `update-result.json` | root | An update asked from the page (seen by `quickrest-update.path`), and how it went |
 | `rclone/rclone.conf` | root | Written from the rclone storages: one remote per storage, named by its id |
 | `cache/`, `home/`, `hooks/`, `tmp/` | root | restic cache, home of restic/rclone/ssh, hook programs, temporary files |
 | `web/` | gateway | Credentials (scrypt), sessions secret, TLS certificate |

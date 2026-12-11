@@ -1,15 +1,15 @@
 # quickrest
 
 > [!CAUTION]
-> # 🚧 UNDER HEAVY DEVELOPMENT: DO NOT USE IT FOR YOUR BACKUPS YET 🚧
+> # 🚧 EARLY DEVELOPMENT: KEEP ANOTHER COPY OF WHAT MATTERS 🚧
 >
-> **quickrest is in an early development phase.** It has **not been tested against a real restic repository yet**, there is **no release**, and the configuration, the API and the files it writes **will change without notice and without migration**.
+> **quickrest is young (0.1.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [docs/storages.md](docs/storages.md)), by few people. The configuration, the API and the files it writes **may still change between releases**.
 >
-> - Do **not** point it at a repository that holds backups you care about.
+> - Keep another backup of anything you cannot afford to lose, made by other means.
 > - Do **not** expose it to a network you do not fully trust.
-> - Expect bugs, missing features and breaking changes on every commit.
+> - Expect bugs, missing features and breaking changes between releases.
 >
-> Feedback and bug reports are welcome; production use is not, for now.
+> Feedback and bug reports are welcome.
 
 [![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
 [![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
@@ -17,7 +17,7 @@
 
 A secure web UI for [restic](https://restic.net) backups, with [rclone](https://rclone.org) remotes configured from the same page. One static Rust binary, built security first: when convenience and safety disagree, safety wins.
 
-## Goals
+## What it does
 
 The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 
@@ -29,7 +29,7 @@ The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 - **Backups resumed** after a restart, rotating checks and automatic restore tests.
 - **API first**: everything the page does goes through a versioned JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
 
-Much of this is not built yet: today's code is the first, simpler version.
+Most of this is in place; the multi-node dashboard and the rest still to come are in the roadmap.
 
 ## How it is built
 
@@ -69,7 +69,8 @@ The repository is signed with a key used for nothing else, valid until 2031-12-1
 repository as `packaging/quickrest-apt.asc`; check the downloaded one with
 `gpg --show-keys /etc/apt/keyrings/quickrest.asc`.
 
-Update with `sudo apt upgrade`; remove with `sudo apt remove quickrest` (settings and data
+Update with `sudo apt upgrade`, or from the page once `UPDATE_FROM_UI=true` is in
+`/etc/quickrest/env` (the package's `quickrest-update.path` runs it); remove with `sudo apt remove quickrest` (settings and data
 kept) or `sudo apt purge quickrest` (settings, data and the user removed too).
 
 ### Other distributions
@@ -114,7 +115,8 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `CONFIG_DIR` | `/config` | Configuration, secrets, history, cache |
+| `CONFIG_DIR` | `/config` (`/var/lib/quickrest` in the packages) | Configuration, secrets, history, cache, copies of the state |
+| `HOOKS_DIR` | `hooks/` in `CONFIG_DIR` | Programs a plan may run before or after a backup (root's, not writable by others) |
 | `BACKUP_ROOTS` | none | Folders a plan may back up (`:` or spaces between them) |
 | `RESTORE_ROOTS` | none | Folders a restore may write into |
 | `REPO_ROOTS` | none | Folders a local storage may be in |
