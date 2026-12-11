@@ -34,9 +34,21 @@ function storageWhere(storage) {
   return o.endpoint || o.host || o.url || o.region || o.provider || storage.rclone_type;
 }
 
-// The tile of a kind.
-function kindTile(kind) {
-  return kind.icon ? el("span", { class: "monogram native", "aria-hidden": "true" }, icon(kind.icon)) : monogram(kind.name, kind.type);
+// The logo of a kind, or of the service of an S3 storage (web/brands.json), if there is one.
+function brandOf(kind, storage) {
+  const brands = STATE.brands || { backends: {}, s3: {} };
+  const provider = storage && storage.options && storage.options.provider;
+  return (kind.type === "s3" && provider && brands.s3[provider]) || brands.backends[kind.type] || null;
+}
+
+// The tile of a kind: its logo, its own icon, or a monogram.
+function kindTile(kind, storage = null) {
+  if (kind.icon) return el("span", { class: "monogram native", "aria-hidden": "true" }, icon(kind.icon));
+  const brand = brandOf(kind, storage);
+  if (!brand) return monogram(kind.name, kind.type);
+  const node = el("span", { class: `monogram brand ink-${brand.ink}`, "aria-hidden": "true" }, brandMark(brand.path));
+  node.style.setProperty("--brand", `#${brand.hex}`);
+  return node;
 }
 
 // ---------------------------
@@ -269,7 +281,7 @@ function savedStep(answer) {
   const ok = tested.state === "ok";
   const kind = kindOf({ ...storage });
   return el("div", { class: "stack" },
-    el("div", { class: "kind-head" }, kindTile(kind), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
+    el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
     ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`) })),
     el("div", { class: "actions" },
       ok ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
@@ -342,7 +354,7 @@ VIEWS.storages = async (view) => {
       const kind = kindOf(storage);
       const used = [...(sizes[storage.id] || [])].reverse().find((v) => typeof v === "number");
       return el("article", { class: "card storage" },
-        el("div", { class: "storage-head" }, kindTile(kind), el("div", { class: "grow" }, el("strong", { text: storage.name }), el("p", { class: "muted small", text: kind.name })), dot(storage.tested)),
+        el("div", { class: "storage-head" }, kindTile(kind, storage), el("div", { class: "grow" }, el("strong", { text: storage.name }), el("p", { class: "muted small", text: kind.name })), dot(storage.tested)),
         el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
         facts([[t("storage.plans"), number(storage.plans)], [t("storage.used"), bytes(used)], [t("storage.max_concurrent"), number(storage.max_concurrent)]]),
         el("div", { class: "actions" },

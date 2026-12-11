@@ -31,6 +31,7 @@ First public commit, under heavy development: not tested against real restic rep
 - The sidebar folds to icons only (remembered in the browser); the theme, language and logout sit in one compact row.
 - Packaging: `install.sh` (install, update, uninstall, purge) and `get.sh` for any host with systemd, `.deb`, `.rpm` and Arch packages, a container image, and a signed APT repository for Ubuntu 24.04 and 26.04, all from the same static binaries of a release; a hardened systemd unit and `/etc/quickrest/env`.
 - A new Jottacloud storage deletes files for good (`hard_delete` on), since its trash still counts against the quota; `providers.py` gives such presets to the page.
+- Providers show their official logos (18 backends, 21 S3 services) from a pinned Simple Icons release (CC0-1.0), written by `engine/brands.py` into `web/brands.json`; an S3 storage shows the logo of its service, and the rest keep their monograms.
 - The plan list can be searched (name, folders, storages), filtered by state and storage, and ordered by name, state, last backup, next run or size.
 - Settings are compact rows in groups with icons; notifications (a web service or email) are set in the side panel, and the login form asks for the one-time code only when the second factor is on.
 

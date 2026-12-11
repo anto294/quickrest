@@ -52,11 +52,12 @@ async function loadAuth() {
   return answer.ok;
 }
 
-// The rclone providers (web/providers.json), read once.
+// The rclone providers (web/providers.json) and their logos (web/brands.json), read once.
 async function loadProviders() {
   if (STATE.providers) return STATE.providers;
-  const response = await fetch("/static/providers.json");
-  STATE.providers = response.ok ? (await response.json()).providers : [];
+  const [providers, brands] = await Promise.all([fetch("/static/providers.json"), fetch("/static/brands.json")]);
+  STATE.brands = brands.ok ? await brands.json() : { backends: {}, s3: {} };
+  STATE.providers = providers.ok ? (await providers.json()).providers : [];
   return STATE.providers;
 }
 

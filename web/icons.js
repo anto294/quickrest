@@ -76,6 +76,20 @@ function icon(name, extraClass = "") {
   return node;
 }
 
+// A brand's logo: one filled path on the 24×24 grid of web/brands.json.
+function brandMark(d) {
+  const NS = "http://www.w3.org/2000/svg";
+  const node = document.createElementNS(NS, "svg");
+  node.setAttribute("viewBox", "0 0 24 24");
+  node.setAttribute("class", "brand-mark");
+  node.setAttribute("aria-hidden", "true");
+  node.setAttribute("focusable", "false");
+  const path = document.createElementNS(NS, "path");
+  path.setAttribute("d", d);
+  node.append(path);
+  return node;
+}
+
 // Put the icon named by data-icon in front of the text of every such element.
 function applyIcons(root) {
   for (const node of root.querySelectorAll("[data-icon]")) {

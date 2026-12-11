@@ -69,7 +69,7 @@ The guided storage setup offers every backend rclone has, built from rclone's ow
 
 Left out: backends that wrap another remote or read the local disk (alias, union, crypt, local...), read-only ones, and every option that runs a program (`ssh`, `*_command`), names a local file or folder (`*_file`, `*_dir`, `*_path`) or turns a security check off (`no_check_certificate`, insecure ciphers). The file is checked into the repository, so an engine update shows every new backend and option in a diff, and the CI fails when it no longer matches the engine.
 
-Providers are shown with a monogram and a colour, not their logos: logos are trademarks of their owners, and an embedded copy of each would only grow the binary.
+Providers are shown with their own logos where an openly licensed copy exists: `engine/brands.py` takes them from a pinned, checksummed release of Simple Icons (CC0-1.0, one path per brand in its official colour) and writes `web/brands.json`, about 45 KiB. rclone itself ships no provider logos. An S3 storage shows the logo of the service its `provider` option names. Every other provider keeps a monogram on a colour of its name: no logo is drawn by hand or copied from a source without a licence. The logos stay trademarks of their owners and only name the service.
 
 ## Concurrency limits per storage and global
 
