@@ -54,6 +54,9 @@ pub const UPDATE_PATH_UNIT: &str = "/usr/lib/systemd/system/quickrest-update.pat
 pub const REQUEST_FILE: &str = "update-request";
 /// An update still "running" after this long (seconds) is taken as lost.
 const RUN_LOST_AFTER: f64 = 1_800.0;
+/// A request still there after this long was never taken (the path unit takes it at
+/// once; the page gives up waiting after 10 minutes): it is asked again, not refused.
+const REQUEST_LOST_AFTER: std::time::Duration = std::time::Duration::from_secs(600);
 /// How the update went, in CONFIG_DIR.
 pub const RESULT_FILE: &str = "update-result.json";
 /// The address of a release's page starts so.
@@ -312,7 +315,8 @@ impl Updates {
 }
 
 /// Write the request the path unit waits for (blocking), unless an update is asked or
-/// running already.
+/// running already. A request left from before, never taken (the path unit was off), is
+/// written again.
 fn request_update(dir: &Path, path_unit: &Path) -> Result<(), (&'static str, String)> {
     if !path_unit.exists() {
         return Err(("update_cannot_start", format!("{} is not installed", path_unit.display())));
@@ -325,11 +329,20 @@ fn request_update(dir: &Path, path_unit: &Path) -> Result<(), (&'static str, Str
     if running {
         return Err(("update_running", String::new()));
     }
+    let path = dir.join(REQUEST_FILE);
+    let never_taken = std::fs::symlink_metadata(&path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|at| at.elapsed().ok())
+        .is_some_and(|age| age > REQUEST_LOST_AFTER);
+    if never_taken {
+        let _ = std::fs::remove_file(&path);
+    }
     let request = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
-        .open(dir.join(REQUEST_FILE));
+        .open(&path);
     match request {
         Ok(_) => {
             let _ = std::fs::remove_file(dir.join(RESULT_FILE));
@@ -536,6 +549,22 @@ mod tests {
         assert_eq!(up.install().await, Ok(()));
         assert!(dir.path().join(REQUEST_FILE).exists());
         assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_running"));
+        // A request never taken (the path unit was off) is asked again, not refused for ever.
+        let old = std::time::SystemTime::now() - REQUEST_LOST_AFTER - std::time::Duration::from_secs(1);
+        std::fs::File::options()
+            .write(true)
+            .open(dir.path().join(REQUEST_FILE))
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        assert_eq!(up.install().await, Ok(()));
+        let age = std::fs::metadata(dir.path().join(REQUEST_FILE))
+            .unwrap()
+            .modified()
+            .unwrap()
+            .elapsed()
+            .unwrap();
+        assert!(age < REQUEST_LOST_AFTER);
         std::fs::remove_file(dir.path().join(REQUEST_FILE)).unwrap();
         // One running (and not lost) is not asked for again.
         let running = json!({"time": history::now(), "running": true}).to_string();

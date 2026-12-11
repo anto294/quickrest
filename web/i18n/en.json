@@ -1063,7 +1063,7 @@
   "update.running": "Installing the new release. The page reloads by itself when it is in; you may need to log in again.",
   "update.running_title": "Updating",
   "update.title": "Update to QuickRest {version}",
-  "update.too_long": "No new version answered yet. See the log on the server: journalctl -u quickrest-update",
+  "update.too_long": "No new version answered yet. See the log on the server: journalctl -u quickrest-update. If nothing ran there at all, the unit that starts updates may be off: sudo systemctl enable --now quickrest-update.path",
   "update.up_to_date": "Up to date: checked {time}.",
   "value.no": "No",
   "value.off": "Off",
