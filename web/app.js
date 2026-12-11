@@ -305,6 +305,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("menu").setAttribute("aria-expanded", String(open));
   });
   watchAlerts();
+  watchPaletteKey();
+  document.getElementById("search-button").addEventListener("click", openPalette);
   setCollapsed(savedCollapsed());
   document.getElementById("collapse").addEventListener("click", () => {
     const collapsed = !document.body.classList.contains("nav-collapsed");

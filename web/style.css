@@ -3112,8 +3112,70 @@ dialog.dialog::backdrop {
 }
 
 /* ---------------------------
-   The lost file
+   Search: the palette (Ctrl+K) and the lost file
    --------------------------- */
+.search-button {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  color: var(--muted);
+  border: 1px solid var(--border);
+}
+
+.search-button kbd,
+.palette-keys kbd {
+  font: inherit;
+  font-size: 0.72rem;
+  padding: 0.05rem 0.35rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.palette {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  width: min(36rem, 80vw);
+}
+
+.palette-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  max-height: 50vh;
+  overflow: auto;
+}
+
+.palette-list li {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-small);
+  cursor: pointer;
+}
+
+.palette-list li.on {
+  background: var(--surface-2);
+}
+
+.palette-list li.on > .icon {
+  color: var(--accent);
+}
+
+.palette-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.palette-list li.palette-empty {
+  cursor: default;
+}
+
 .find {
   width: min(48rem, 86vw);
 }
@@ -3180,6 +3242,11 @@ dialog.dialog::backdrop {
 }
 
 @media (max-width: 760px) {
+  .search-label,
+  .search-button kbd {
+    display: none;
+  }
+
   .find-form {
     grid-template-columns: 1fr;
   }
