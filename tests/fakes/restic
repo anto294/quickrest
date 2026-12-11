@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""A fake restic for the tests: the commands and JSON quickrest uses, on a folder (RESTIC_REPOSITORY, a local path).
+
+The repository is a folder with repo.json ({password, snapshots}) and the
+backed up files under data/<snapshot>/<path>. Environment knobs for the
+tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
+(a file each command line and its environment names are appended to).
+"""
+
+import json
+import os
+import secrets
+import shutil
+import sys
+import time
+from pathlib import Path
+
+
+def out(data):
+    print(json.dumps(data), flush=True)
+
+
+def load(url, password):
+    folder = Path(url)
+    meta = folder / "repo.json"
+    if not meta.exists():
+        print(f"Fatal: repository does not exist: unable to open config file: stat {folder}/config: no such file or directory", file=sys.stderr)
+        sys.exit(10)
+    data = json.loads(meta.read_text())
+    if data["password"] != password:
+        print("Fatal: wrong password or no key found", file=sys.stderr)
+        sys.exit(12)
+    return folder, data
+
+
+def save(folder, data):
+    (folder / "repo.json").write_text(json.dumps(data))
+
+
+def options(args):
+    """Split --name=value options from positional arguments (everything after -- is positional)."""
+    opts, pos = {}, []
+    rest = False
+    for arg in args:
+        if rest:
+            pos.append(arg)
+        elif arg == "--":
+            rest = True
+        elif arg.startswith("--"):
+            name, _, value = arg[2:].partition("=")
+            opts.setdefault(name, []).append(value)
+        else:
+            pos.append(arg)
+    return opts, pos
+
+
+def find(data, ident):
+    if ident == "latest":
+        return data["snapshots"][-1] if data["snapshots"] else None
+    return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
+
+
+def main():
+    args = sys.argv[1:]
+    while args and args[0].startswith("--"):
+        args = args[1:]
+    command = args[0] if args else ""
+    if os.environ.get("FAKE_RESTIC_LOG"):
+        with open(os.environ["FAKE_RESTIC_LOG"], "a") as handle:
+            names = sorted(k for k in os.environ if k.startswith(("RESTIC_", "AWS_", "B2_", "RCLONE_")))
+            handle.write(json.dumps({"argv": sys.argv[1:], "env": names}) + "\n")
+    if command == "version":
+        print("restic 0.18.0 compiled with go1.24 on linux/amd64")
+        return
+    if os.environ.get("FAKE_RESTIC_FAIL") == command:
+        print(f"Fatal: {command} failed on purpose", file=sys.stderr)
+        sys.exit(1)
+    url = os.environ.get("RESTIC_REPOSITORY", "")
+    password = os.environ.get("RESTIC_PASSWORD", "")
+    rest = args[1:]
+    opts, pos = options(rest)
+    if command == "init":
+        folder = Path(url)
+        if (folder / "repo.json").exists():
+            print("Fatal: config file already exists", file=sys.stderr)
+            sys.exit(1)
+        folder.mkdir(parents=True, exist_ok=True)
+        save(folder, {"password": password, "snapshots": []})
+        print(f"created restic repository 1234abcd at {url}")
+        return
+    if command == "key" and rest and rest[0] == "passwd":
+        folder, data = load(url, password)
+        data["password"] = Path(opts["new-password-file"][0]).read_text()
+        save(folder, data)
+        print("saved new password")
+        return
+    folder, data = load(url, password)
+    if command == "cat":
+        out({"version": 2, "id": "1234abcd"})
+    elif command == "backup":
+        snap = {
+            "id": secrets.token_hex(32),
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S.000000000+00:00", time.gmtime()),
+            "hostname": opts.get("host", ["?"])[0],
+            "paths": pos,
+            "tags": opts.get("tag", []),
+        }
+        snap["short_id"] = snap["id"][:8]
+        target = folder / "data" / snap["id"]
+        files, size, errors = 0, 0, 0
+        out({"message_type": "status", "percent_done": 0, "total_files": 0, "files_done": 0, "total_bytes": 0, "bytes_done": 0})
+        for source in pos:
+            for root, _dirs, names in os.walk(source):
+                for name in names:
+                    path = Path(root) / name
+                    try:
+                        content = path.read_bytes()
+                    except OSError as err:
+                        errors += 1
+                        out({"message_type": "error", "error": {"message": str(err)}, "during": "archival", "item": str(path)})
+                        continue
+                    dest = target / str(path).lstrip("/")
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    dest.write_bytes(content)
+                    files += 1
+                    size += len(content)
+            if os.path.isfile(source):
+                dest = target / source.lstrip("/")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(source, dest)
+                files += 1
+        data["snapshots"].append(snap)
+        save(folder, data)
+        out({"message_type": "status", "percent_done": 1, "total_files": files, "files_done": files, "total_bytes": size, "bytes_done": size})
+        out(
+            {
+                "message_type": "summary",
+                "files_new": files,
+                "files_changed": 0,
+                "files_unmodified": 0,
+                "data_added": size,
+                "total_files_processed": files,
+                "total_bytes_processed": size,
+                "total_duration": 0.1,
+                "snapshot_id": snap["id"],
+            }
+        )
+        if errors:
+            sys.exit(3)
+    elif command == "snapshots":
+        out(data["snapshots"])
+    elif command == "ls":
+        snap = find(data, pos[0])
+        if snap is None:
+            print("Fatal: no matching ID found", file=sys.stderr)
+            sys.exit(1)
+        base = folder / "data" / snap["id"] / pos[1].lstrip("/")
+        out({**snap, "struct_type": "snapshot"})
+        if base.is_dir():
+            for entry in sorted(base.iterdir()):
+                inner = "/" + str(entry.relative_to(folder / "data" / snap["id"]))
+                kind = "dir" if entry.is_dir() else "file"
+                out({"name": entry.name, "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
+    elif command == "dump":
+        snap = find(data, pos[0])
+        source = folder / "data" / snap["id"] / pos[1].lstrip("/")
+        if "archive" in opts:
+            sys.stdout.buffer.write(b"ARCHIVE:" + opts["archive"][0].encode())
+        else:
+            sys.stdout.buffer.write(source.read_bytes())
+    elif command == "restore":
+        snap = find(data, pos[0])
+        target = Path(opts["target"][0])
+        base = folder / "data" / snap["id"]
+        includes = opts.get("include", [])
+        restored = 0
+        for root, _dirs, names in os.walk(base):
+            for name in names:
+                path = Path(root) / name
+                inner = "/" + str(path.relative_to(base))
+                if includes and not any(inner == i or inner.startswith(i.rstrip("/") + "/") for i in includes):
+                    continue
+                dest = target / inner.lstrip("/")
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(path, dest)
+                restored += 1
+        out({"message_type": "summary", "files_restored": restored, "total_files": restored})
+    elif command == "forget":
+        if pos:
+            data["snapshots"] = [s for s in data["snapshots"] if not any(s["id"].startswith(p) for p in pos)]
+            save(folder, data)
+            return
+        tags = opts.get("tag", [])
+        mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        keep_last = int(opts.get("keep-last", ["0"])[0] or 0)
+        keep = mine[-keep_last:] if keep_last else mine
+        remove = [s for s in mine if s not in keep]
+        data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
+        save(folder, data)
+        out([{"tags": None, "host": "", "paths": None, "keep": keep, "remove": remove or None, "reasons": []}])
+    elif command == "copy":
+        source_folder, source = load(os.environ["RESTIC_FROM_REPOSITORY"], os.environ.get("RESTIC_FROM_PASSWORD", ""))
+        tags = opts.get("tag", [])
+        have = {s["id"] for s in data["snapshots"]}
+        for snap in source["snapshots"]:
+            if all(t in snap["tags"] for t in tags) and snap["id"] not in have:
+                data["snapshots"].append(snap)
+                shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
+                print(f"snapshot {snap['id'][:8]} copied")
+        save(folder, data)
+    elif command == "stats":
+        out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
+    elif command in ("prune", "check", "unlock"):
+        print(f"{command} done")
+    else:
+        print(f"Fatal: unknown command {command}", file=sys.stderr)
+        sys.exit(1)
+
+
+main()
