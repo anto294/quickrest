@@ -1623,6 +1623,7 @@ async fn get_system(State(app): State<App>) -> Response {
 async fn post_update_check(State(app): State<App>) -> Response {
     match app.parts.updates.check_now().await {
         Ok(()) => Json(app.parts.updates.status()).into_response(),
+        Err(text) if text == crate::updates::CHECK_OFF => error(409, "update_check_off"),
         Err(_) => error(502, "update_check_failed"),
     }
 }

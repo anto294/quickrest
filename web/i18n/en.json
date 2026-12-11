@@ -293,6 +293,7 @@
   "error.unknown": "Something went wrong.",
   "error.update_cannot_start": "Cannot start the update (systemd-run is needed).",
   "error.update_check_failed": "Cannot reach the release server.",
+  "error.update_check_off": "Checking for updates is off (UPDATE_CHECK=false).",
   "error.update_none": "There is no newer release.",
   "error.update_not_allowed": "Updating from the page is off: set UPDATE_FROM_UI=true in /etc/quickrest/env.",
   "error.update_not_here": "This install cannot be updated from the page: only an install from the APT repository can.",

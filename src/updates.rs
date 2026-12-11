@@ -127,6 +127,9 @@ fn release_of(answer: &Value) -> Option<Value> {
 // ---------------------------
 //   Updates
 // ---------------------------
+/// What check_now says when UPDATE_CHECK=false: nothing was asked.
+pub const CHECK_OFF: &str = "UPDATE_CHECK is off";
+
 /// The releases: the check, what it found, and the install from the page.
 pub struct Updates {
     /// UPDATE_CHECK.
@@ -228,6 +231,9 @@ impl Updates {
 
     /// Ask for the latest release now and keep what it says; Err is the reason, kept for the page too.
     pub async fn check_now(&self) -> Result<(), String> {
+        if !self.check {
+            return Err(CHECK_OFF.into());
+        }
         let result = match notify::get_json(&self.url, ANSWER_LIMIT).await {
             Ok(answer) => release_of(&answer).ok_or_else(|| "the answer does not name a release".to_string()),
             Err(err) => Err(err.text),
@@ -514,6 +520,20 @@ mod tests {
         );
         let up = updates(dir.path(), &url, true).with("apt", vec![dir.path().join("missing").to_string_lossy().into()]);
         assert_eq!(code(up.install().await), Err("update_cannot_start"));
+    }
+
+    #[tokio::test]
+    async fn no_check_when_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = Arc::new(History::open(&dir.path().join("h.db")).unwrap());
+        // An address nothing answers on: a request would fail differently.
+        let env: Env = [("UPDATE_URL", "http://127.0.0.1:9/latest"), ("UPDATE_CHECK", "false")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let up = Updates::new(&env, history, Path::new("/usr/local/bin/quickrest"), dir.path());
+        assert_eq!(up.check_now().await, Err(CHECK_OFF.to_string()));
+        assert_eq!(up.status()["failure"], Value::Null);
     }
 
     #[tokio::test]

@@ -127,6 +127,6 @@ function updateRow() {
     if (!answer.ok) toast(errorText(answer.data), "error");
     await refresh();
   }, "secondary small", "refresh");
-  const actions = el("div", { class: "inline-fields" }, check, u.newer && latest ? updateActions(u) : null);
+  const actions = el("div", { class: "inline-fields" }, u.check ? check : null, u.newer && latest ? updateActions(u) : null);
   return settingRow(t("settings.version", { version: u.current || (STATE.status && STATE.status.version) || "" }), line, actions);
 }
