@@ -1301,18 +1301,22 @@ pub fn plan_from_json(
 /// with n at most m, a rotating slice */m, or "" for none.
 fn subset_of(check: &mut Checker<'_>) -> String {
     let subset = check.pattern("check_subset", &SUBSET);
-    let fits = if let Some(percent) = subset.strip_suffix('%') {
+    if subset_fits(&subset) {
+        subset
+    } else {
+        check.problem("check_subset", "subset_invalid", Value::Null);
+        String::new()
+    }
+}
+
+/// Whether a subset of the SUBSET form is in range: 0 < percent <= 100, n <= m.
+fn subset_fits(subset: &str) -> bool {
+    if let Some(percent) = subset.strip_suffix('%') {
         percent.parse::<f64>().is_ok_and(|p| p > 0.0 && p <= 100.0)
     } else if let Some((n, m)) = subset.split_once('/').filter(|(n, _)| *n != "*") {
         matches!((n.parse::<u32>(), m.parse::<u32>()), (Ok(n), Ok(m)) if n <= m)
     } else {
         true
-    };
-    if fits {
-        subset
-    } else {
-        check.problem("check_subset", "subset_invalid", Value::Null);
-        String::new()
     }
 }
 
@@ -1542,6 +1546,22 @@ pub fn from_json(data: &Value) -> (Config, Vec<Problem>) {
             problems.push(Problem::new("plans", "id_invalid", Value::Null));
             continue;
         };
+        // Older versions saved subsets out of range ("150%", "13/12"): the check then reads
+        // no data until it is set again, and the plan stays rather than vanish over one field.
+        let mut item = item.clone();
+        if let Some(fields) = item.as_object_mut()
+            && fields
+                .get("check_subset")
+                .and_then(Value::as_str)
+                .is_some_and(|s| SUBSET.is_match(s) && !subset_fits(s))
+        {
+            fields.insert("check_subset".into(), Value::String(String::new()));
+            problems.push(Problem::new(
+                &format!("plans.{id}.check_subset"),
+                "subset_invalid",
+                Value::Null,
+            ));
+        }
         match plan_from_json(&item, id, None, &storages, &plans, None) {
             Ok(plan) => plans.push(plan),
             Err(found) => problems.extend(found.into_iter().map(|p| p.prefixed(&format!("plans.{id}.")))),
@@ -1868,6 +1888,14 @@ mod tests {
         for wrong in ["0%", "0.0%", "100.5%", "150%", "13/12"] {
             assert_eq!(subset(wrong), Err("subset_invalid".to_string()), "{wrong}");
         }
+        // A config.json of an older version keeps its plan, without the subset.
+        let (config, problems) = from_json(&json!({
+            "storages": [{"id": "ssss0000", "name": "s", "kind": "local", "location": "/repos"}],
+            "plans": [{"id": "pppp0000", "name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "check_subset": "150%"}],
+        }));
+        assert_eq!(config.plans.len(), 1, "{problems:?}");
+        assert_eq!(config.plans[0].check_subset, "");
+        assert_eq!(problems[0].field, "plans.pppp0000.check_subset");
         assert_eq!(subset("half"), Err("format_invalid".to_string()));
     }
 
