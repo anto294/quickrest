@@ -42,14 +42,16 @@ What the core may read and write is set by the environment, never by the web UI:
 
 ## Building from source
 
-There is no package and no image yet. You need Rust 1.85 or newer, and restic and rclone on the `PATH`:
+There is no package and no image yet. You need Rust 1.85 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
 
 ```bash
 git clone https://github.com/anto294/quickrest.git
 cd quickrest
 cargo build --release
+engine/build.sh
+sudo install -o root -g root -m 0755 target/release/quickrest target/engine/quickrest-engine /usr/local/bin/
 sudo useradd --system --no-create-home quickrest
-sudo CONFIG_DIR=/var/lib/quickrest BACKUP_ROOTS=/home RESTORE_ROOTS=/srv/restore ./target/release/quickrest
+sudo CONFIG_DIR=/var/lib/quickrest BACKUP_ROOTS=/home RESTORE_ROOTS=/srv/restore /usr/local/bin/quickrest
 ```
 
 The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<host>:28470`, accept the self-signed certificate, type the code and choose a username and a password.
@@ -71,7 +73,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
-| `RESTIC_BIN` / `RCLONE_BIN` | `restic` / `rclone` | Programs to run |
+| `ENGINE_BIN` | `quickrest-engine` next to `quickrest` | The engine: restic with rclone built in (absolute path, root's) |
 
 ## Development
 
@@ -81,7 +83,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The tests use fake `restic` and `rclone` programs (`tests/fakes/`), so they need neither.
+The tests use a fake engine (`tests/fakes/`), so they need no Go. To run one test against the real engine too: `engine/build.sh && QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine`.
 
 ## Reporting a vulnerability
 

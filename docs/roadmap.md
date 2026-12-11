@@ -4,7 +4,7 @@
 
 ## 1. Foundations
 
-- **restic and rclone built from source into one engine.** A single Go program, built by our CI from pinned sources (`go mod verify`, source hashes, reproducible build), runs restic with rclone in the same process (no second process for rclone backends). It ships inside quickrest and runs as a separate child process of the core, never inside it.
+- **restic and rclone built from source into one engine.** A single Go program, built by our CI from pinned sources (`go mod verify`, source hashes, reproducible build), runs restic, and rclone as a second process of the same binary. It ships inside quickrest and runs as a separate child process of the core, never inside it.
 - **New data model:**
   - A **storage** is where backups go: a native restic backend (local, SFTP, REST server, S3, B2, Azure, Google Cloud Storage, Swift) or any rclone backend. Storages replace separate repositories and rclone remotes.
   - Each **plan has its own restic repository**: a storage plus a path inside it (for example `nas/Documents`).

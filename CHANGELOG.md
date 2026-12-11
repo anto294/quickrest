@@ -20,3 +20,4 @@ First public commit, under heavy development: not tested against real restic rep
 
 - Storages (local, REST, rclone) replace repositories and remotes: each plan has its own repository, a storage and a path in it; replicas are more repositories on any storage. `config.json` is now version 2. The web UI still speaks the old API until its rewrite.
 - A limit of operations at once per storage, next to the global one.
+- restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.

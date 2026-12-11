@@ -38,6 +38,10 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 - **Repositories are derived** from the plans (id of the plan, or of the replica), never written on their own. Two repositories can never be the same place, nor one inside another.
 - A repository uses the global key, or its own key, chosen when it is added; only a key change moves it from one to the other.
 
+## Engine (`engine/`)
+
+restic with rclone built in, one Go binary (`quickrest-engine`) built from pinned sources by `engine/build.sh`: `quickrest-engine restic …` and `quickrest-engine rclone …`. The core starts it as a child process for every restic or rclone run, never links it. See [decisions.md](decisions.md).
+
 ## Web UI (`web/`)
 
 Plain JavaScript modules, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages). Texts come from `web/i18n/en.json`; only English is shipped for now.

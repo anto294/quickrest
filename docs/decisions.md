@@ -51,7 +51,11 @@ None of this machine access is implemented yet.
 
 ## restic and rclone built from source, in a separate engine process
 
-Users should install quickrest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside quickrest; their notices go into the third-party licenses file. They are written in Go and quickrest in Rust: both go into one Go program (only one Go runtime fits in a process), in which restic uses rclone without starting a second process.
+Users should install quickrest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside quickrest; their notices go into the third-party licenses file. They are written in Go and quickrest in Rust: both go into one Go program, the engine (only one Go runtime fits in a process). The engine is restic's own command with rclone's packages added: restic's internal packages cannot be imported from outside its module, so the build adds one file to restic's source tree instead of patching it. The first argument picks the program (`restic` or `rclone`).
+
+restic reaches rclone backends the way it always does, by starting `rclone serve restic --stdio` and talking to it over a pipe; its `rclone.program` option points it at the engine itself (`<engine> rclone`). That is a second process of the same binary, not an rclone found on the `PATH`, and it keeps restic's code untouched. Only the rclone commands quickrest uses are built in: no `selfupdate` (it would replace the engine with a downloaded binary), no mount, no other server.
+
+The build (`engine/build.sh`) checks restic's source archive against a pinned hash and every Go module against the committed `go.sum` and the Go checksum database, uses a pinned Go toolchain, and is reproducible: two builds give the same bytes. The core runs the engine only if it and its folder are root's and writable by root only, the same rule as for hook programs.
 
 That program runs as a child process of the core, not linked into it. Inside the core, which runs as root, a crash of restic, one of its `os.Exit` calls or the Go runtime's signal handling would stop or confuse quickrest itself; a child process can also be cancelled cleanly by stopping it.
 
