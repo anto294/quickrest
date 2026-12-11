@@ -175,13 +175,16 @@ function operationsTable(ops, selected = null, onselect = null) {
 // The days a restore test counts as recent, for the line under the status.
 const TESTED_RECENTLY_DAYS = 8;
 
-// The status of everything in one band: green when every plan is on time, amber when one
-// is late, red when one is failing; with the facts that back it and three figures.
+// The status of everything in one band: red when a plan is failing; amber when one is
+// late, has no backup yet or is paused, or when the state of the plans could not be read;
+// green only when every plan backs up on time. With the facts that back it and three figures.
 function statusHero(board) {
   const plans = STATE.config.plans;
   const states = (board.plans || []).map((p) => p.state);
   const count = (state) => states.filter((s) => s === state).length;
-  const level = count("failing") ? "bad" : count("late") ? "warn" : "ok";
+  const unknown = plans.length > 0 && states.length < plans.length;
+  const why = count("failing") ? "bad" : count("late") ? "warn" : count("never") ? "never" : count("off") ? "off" : unknown ? "unknown" : "ok";
+  const level = why === "bad" || why === "ok" ? why : "warn";
   const statusPlans = (STATE.status && STATE.status.plans) || [];
   const lastEnded = Math.max(0, ...statusPlans.map((p) => (p.last_good && p.last_good.ended) || 0));
   const since = Date.now() / 1000 - TESTED_RECENTLY_DAYS * 86400;
@@ -196,7 +199,7 @@ function statusHero(board) {
   const stat = (label, value) => el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value }));
   return el("section", { class: `hero ${level}` },
     el("span", { class: "hero-icon" }, icon(level === "ok" ? "shield" : level === "warn" ? "warning" : "error")),
-    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${level}`) }), el("p", { text: line })),
+    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), el("p", { text: line })),
     el("div", { class: "hero-stats" },
       stat(t("dashboard.stat_success"), percent(board.success_rate)),
       stat(t("dashboard.stat_protected"), bytes(protectedBytes)),
