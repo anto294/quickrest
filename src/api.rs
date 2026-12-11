@@ -1690,30 +1690,32 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
 // ---------------------------
 //   disk_space
 // ---------------------------
-/// The space of the filesystems holding paths: one entry per device, {paths, total, free}, in the order first met.
-fn disk_space(paths: &[String]) -> Vec<Value> {
-    let mut found: Vec<(u64, Vec<String>, u64, u64)> = Vec::new();
-    for path in paths {
+/// The space of the filesystems holding folders, each (use, path): one entry per device,
+/// {folders: [{use, path}], total, free}, in the order first met.
+fn disk_space(folders: &[(&'static str, String)]) -> Vec<Value> {
+    let mut found: Vec<(u64, Vec<Value>, u64, u64)> = Vec::new();
+    for (purpose, path) in folders {
         let Ok(stat) = nix::sys::statvfs::statvfs(path.as_str()) else {
             continue;
         };
         // The device of the folder tells mounts apart; f_fsid does not on every filesystem
         // (0 on some FUSE, NFS and overlay mounts), which would merge distinct disks.
-        let Ok(meta) = std::fs::metadata(path) else {
+        let Ok(meta) = std::fs::metadata(path.as_str()) else {
             continue;
         };
         let id = std::os::unix::fs::MetadataExt::dev(&meta);
         let size = stat.fragment_size();
         let total = stat.blocks().saturating_mul(size);
         let free = stat.blocks_available().saturating_mul(size);
+        let folder = json!({"use": purpose, "path": path});
         match found.iter_mut().find(|(fs, ..)| *fs == id) {
-            Some(entry) => entry.1.push(path.clone()),
-            None => found.push((id, vec![path.clone()], total, free)),
+            Some(entry) => entry.1.push(folder),
+            None => found.push((id, vec![folder], total, free)),
         }
     }
     found
         .into_iter()
-        .map(|(_, paths, total, free)| json!({"paths": paths, "total": total, "free": free}))
+        .map(|(_, folders, total, free)| json!({"folders": folders, "total": total, "free": free}))
         .collect()
 }
 
@@ -1727,10 +1729,16 @@ async fn get_system(State(app): State<App>) -> Response {
     let (restic, rclone) = tokio::join!(parts.restic.version(), parts.rclone.version());
     let config_dir = parts.config_dir.to_string_lossy().into_owned();
     let roots = &parts.store.roots;
-    let mut folders = vec![config_dir.clone()];
-    for path in roots.repo.iter().chain(&roots.restore) {
-        if !folders.contains(path) {
-            folders.push(path.clone());
+    // Each folder once, under its first use: QuickRest's data, local repositories, restores.
+    let mut folders = vec![("config", config_dir.clone())];
+    let uses = roots
+        .repo
+        .iter()
+        .map(|p| ("repo", p))
+        .chain(roots.restore.iter().map(|p| ("restore", p)));
+    for (purpose, path) in uses {
+        if !folders.iter().any(|(_, known)| known == path) {
+            folders.push((purpose, path.clone()));
         }
     }
     let history_file = parts.config_dir.join(crate::consts::HISTORY_DB);
@@ -2931,13 +2939,19 @@ pub mod tests {
         assert!(system["history_size"].as_u64().is_some_and(|n| n > 0), "{system}");
         let disk = &system["disks"][0];
         assert!(disk["total"].as_u64().unwrap() >= disk["free"].as_u64().unwrap(), "{system}");
-        assert_eq!(disk["paths"][0], json!(dir.path().to_string_lossy()));
-        assert!(disk_space(&["/nonexistent/x".to_string()]).is_empty());
+        assert_eq!(
+            disk["folders"][0],
+            json!({"use": "config", "path": dir.path().to_string_lossy()})
+        );
+        assert!(disk_space(&[("config", "/nonexistent/x".to_string())]).is_empty());
         // Two folders of one filesystem are one disk; /proc is another.
         let here = dir.path().to_string_lossy().into_owned();
         let sub = dir.path().join("repos").to_string_lossy().into_owned();
-        let disks = disk_space(&[here.clone(), sub.clone(), "/proc".into()]);
-        assert_eq!(disks[0]["paths"], json!([here, sub]));
+        let disks = disk_space(&[("config", here.clone()), ("repo", sub.clone()), ("restore", "/proc".into())]);
+        assert_eq!(
+            disks[0]["folders"],
+            json!([{"use": "config", "path": here}, {"use": "repo", "path": sub}])
+        );
         assert_eq!(disks.len(), 2, "{disks:?}");
         // No release server here; installing needs the password again, then UPDATE_FROM_UI.
         assert_eq!(call(socket, "POST", "/api/v1/update/check", &[], "").await.0, 502);

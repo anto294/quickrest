@@ -3426,6 +3426,14 @@ dialog.dialog::backdrop {
   padding: 0.7rem 0.9rem;
 }
 
+.disk-folders {
+  gap: 0.15rem;
+}
+
+.disk-folders .mono {
+  overflow-wrap: anywhere;
+}
+
 .setting-group > .disk + .disk {
   border-top: 1px solid var(--border);
 }

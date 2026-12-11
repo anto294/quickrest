@@ -533,10 +533,15 @@ function importState(file) {
   });
 }
 
+// How many plans and storages, in words that agree with the numbers.
+function stateCounts(plans, storages) {
+  return { plans: t("count.plans", { count: plans }), storages: t("count.storages", { count: storages }) };
+}
+
 // Say what came back, then show it.
 async function stateBroughtBack(result) {
   const said = result.before ? "selfbackup.brought_back" : "selfbackup.brought_back_broken";
-  toast(t(said, { plans: result.plans, storages: result.storages, before: result.before }), "ok");
+  toast(t(said, { ...stateCounts(result.plans, result.storages), before: result.before }), "ok");
   for (const problem of result.problems || []) toast(problemText(problem), "warning");
   await refresh();
 }
@@ -576,7 +581,7 @@ function copiesTable(copies, redraw) {
     el("tbody", {}, copies.map((copy) => el("tr", {},
       el("td", { title: when(copy.created), text: copy.error ? copy.name : relative(copy.created) }),
       el("td", { text: copy.error ? t(`error.${copy.error}`) : t(`selfbackup.reason_${copy.reason}`) }),
-      el("td", { class: "small", text: copy.error ? "—" : t("selfbackup.copy_counts", { plans: copy.plans, storages: copy.storages }) + (copy.history ? ` · ${t("selfbackup.copy_history")}` : "") }),
+      el("td", { class: "small", text: copy.error ? "—" : t("selfbackup.copy_counts", stateCounts(copy.plans, copy.storages)) + (copy.history ? ` · ${t("selfbackup.copy_history")}` : "") }),
       el("td", { text: bytes(copy.size) }),
       el("td", { class: "row-actions" },
         copy.error ? null : button(t("action.restore_copy"), () => restoreCopy(copy), "secondary small", "restore"),
@@ -584,25 +589,23 @@ function copiesTable(copies, redraw) {
         iconButton("trash", t("action.delete"), () => removeCopy(copy, redraw), "ghost danger"))))));
 }
 
-// quickrest's own state: copies on this machine, a file to take away or bring in, and a
-// configuration brought back from a repository on a new install.
-async function backupPane(pane) {
+// The schedule of the copies in words: when, and how many are kept.
+function copiesText(settings) {
+  const keep = settings.state_copies ?? 14;
+  if (!keep) return t("selfbackup.auto_off");
+  return t("selfbackup.auto_text", { when: describeSchedule(settings.state_copy_schedule ?? "15 0 * * *"), count: keep });
+}
+
+// Change when copies are made and how many are kept, in a dialog; done() runs once saved.
+function copiesDialog(done) {
   const s = STATE.config.settings;
-  const list = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
-  const where = el("p", { class: "muted small mono" });
-  const redraw = async () => {
-    const answer = await api("GET", "/api/v1/state/copies");
-    if (!answer.ok) {
-      clear(list).append(el("p", { class: "error", text: errorText(answer.data) }));
-      return;
-    }
-    where.textContent = t("selfbackup.copies_where", { dir: answer.data.dir });
-    clear(list).append(copiesTable(answer.data.copies, redraw));
-  };
-  const root = el("div", { class: "stack" });
-  const error = el("p", { class: "error", role: "alert" });
   const schedule = schedulePicker(s.state_copy_schedule ?? "15 0 * * *", false);
   const keep = numberInput(s.state_copies ?? 14, 0, 365);
+  const error = el("p", { class: "error", role: "alert" });
+  const body = el("div", { class: "stack" },
+    named("state_copy_schedule", field(t("selfbackup.copies_schedule"), schedule, t("selfbackup.copies_schedule_help"))),
+    named("state_copies", field(t("selfbackup.copies_keep"), keep, t("selfbackup.copies_keep_help"))),
+    error);
   const save = button(t("action.save"), async () => {
     // An empty box is not 0 (no copies at all): it must be said in a number.
     if (keep.value.trim() === "") {
@@ -610,8 +613,34 @@ async function backupPane(pane) {
       keep.focus();
       return;
     }
-    if (await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, root, error)) toast(t("message.saved"), "ok");
-  }, "secondary small", "check");
+    save.disabled = true;
+    const saved = await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, body, error);
+    save.disabled = false;
+    if (!saved) return;
+    closeDialog();
+    toast(t("message.saved"), "ok");
+    done();
+  }, "", "check");
+  body.append(el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), save));
+  openDialog(t("selfbackup.auto_title"), body);
+}
+
+// QuickRest's own state: copies on this machine, a file to take away or bring in, and a
+// configuration brought back from a repository on a new install.
+async function backupPane(pane) {
+  const list = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  const where = el("p", { class: "muted small" });
+  const redraw = async () => {
+    const answer = await api("GET", "/api/v1/state/copies");
+    if (!answer.ok) {
+      clear(list).append(el("p", { class: "error", text: errorText(answer.data) }));
+      return;
+    }
+    clear(where).append(t("selfbackup.copies_where"), " ", el("span", { class: "mono", text: answer.data.dir }));
+    clear(list).append(copiesTable(answer.data.copies, redraw));
+  };
+  const auto = el("small", { class: "muted", text: copiesText(STATE.config.settings) });
+  const change = button(t("action.change"), () => copiesDialog(() => (auto.textContent = copiesText(STATE.config.settings))), "secondary small", "calendar");
   const copyNow = button(t("action.copy_now"), async () => {
     copyNow.disabled = true;
     const answer = await api("POST", "/api/v1/state/copies");
@@ -619,26 +648,28 @@ async function backupPane(pane) {
     if (answer.ok) toast(t("selfbackup.copied"), "ok");
     else toast(errorText(answer.data), "error");
     await redraw();
-  }, "small", "copy");
-  const file = el("input", { type: "file", accept: "application/json,.json" });
-  const bringIn = button(t("action.import_state"), () => importState(file.files[0]), "secondary small", "upload");
-  bringIn.disabled = true;
-  file.addEventListener("change", () => (bringIn.disabled = !file.files.length));
+  }, "secondary small", "copy");
+  // The browser's own file box is not shown: the button opens it, and choosing a file goes on.
+  const file = el("input", { type: "file", accept: "application/json,.json", hidden: "" });
+  file.addEventListener("change", () => {
+    if (file.files.length) importState(file.files[0]);
+    file.value = "";
+  });
+  const bringIn = button(t("action.import_state"), () => file.click(), "secondary small", "upload");
   const repository = el("div", { class: "stack" });
   bringBackFromRepository(repository);
-  root.append(
+  const automatic = el("div", { class: "setting-row" },
+    el("div", { class: "setting-text" }, el("span", { class: "setting-label", text: t("selfbackup.auto_title") }), auto),
+    el("div", { class: "setting-control" }, inline(change, copyNow)));
+  pane.append(el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("selfbackup.help") }),
-    settingGroup("history", t("selfbackup.copies_title"),
-      settingRow(t("selfbackup.copies_schedule"), t("selfbackup.copies_schedule_help"), schedule, "state_copy_schedule"),
-      settingRow(t("selfbackup.copies_keep"), t("selfbackup.copies_keep_help"), inline(keep, save), "state_copies"),
-      el("div", { class: "setting-block stack" }, el("div", { class: "actions start" }, copyNow), list, where)),
-    settingGroup("download", t("selfbackup.export_title"),
-      settingRow(t("selfbackup.export_title"), t("selfbackup.export_help"), button(t("action.export_state"), () => exportState(), "secondary small", "download"))),
-    settingGroup("upload", t("selfbackup.import_title"),
-      settingRow(t("selfbackup.import_file"), t("selfbackup.import_help"), inline(file, bringIn))),
-    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository)),
-    error);
-  pane.append(root);
+    settingGroup("backup", t("selfbackup.copies_title"),
+      automatic,
+      el("div", { class: "setting-block stack" }, list, where)),
+    settingGroup("file", t("selfbackup.file_title"),
+      settingRow(t("selfbackup.export_title"), t("selfbackup.export_help"), button(t("action.export_state"), () => exportState(), "secondary small", "download")),
+      settingRow(t("selfbackup.import_title"), t("selfbackup.import_help"), [bringIn, file])),
+    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository))));
   await redraw();
 }
 
@@ -672,7 +703,7 @@ function bringBackFromRepository(pane) {
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
     const result = answer.data;
-    toast(t("bring_back.done", { plans: result.plans, storages: result.storages }), "ok");
+    toast(t("bring_back.done", stateCounts(result.plans, result.storages)), "ok");
     if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.join(", ") }), "warning");
     for (const problem of result.problems || []) toast(problemText(problem), "warning");
     await refresh();
@@ -695,24 +726,28 @@ function uptime(started) {
   const minutes = Math.max(0, Math.floor((Date.now() / 1000 - started) / 60));
   const days = Math.floor(minutes / 1440);
   const hours = Math.floor((minutes % 1440) / 60);
-  return days ? t("system.uptime_days", { days, hours }) : t("system.uptime_hours", { hours, minutes: minutes % 60 });
+  if (days) return t("system.uptime_days", { days, hours });
+  return hours ? t("system.uptime_hours", { hours, minutes: minutes % 60 }) : t("system.uptime_minutes", { minutes });
 }
 
-// One filesystem: the folders on it, a bar of the space used, and the figures.
+// One filesystem: what is on it, a bar of the space used, the figures, then its folders.
 function diskRow(disk) {
   const used = disk.total ? (disk.total - disk.free) / disk.total : 0;
   const tone = used >= DISK_BAD ? "bad" : used >= DISK_WARN ? "warn" : "ok";
-  const bar = el("div", { class: "meter", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(used * 100)), "aria-label": disk.paths.join(", ") },
+  const bar = el("div", { class: "meter", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(used * 100)), "aria-label": disk.folders.map((folder) => folder.path).join(", ") },
     el("i", { class: tone }));
   bar.firstChild.style.width = `${Math.round(used * 100)}%`;
+  const uses = [...new Set(disk.folders.map((folder) => t(`system.use_${folder.use}`)))];
   return el("div", { class: "disk" },
     el("div", { class: "disk-head" },
-      el("span", { class: "mono small ellipsis", text: disk.paths.join(" · ") }),
+      el("strong", { text: uses.join(" · ") }),
       el("span", { class: `num ${{ ok: "muted", warn: "warning", bad: "bad" }[tone]}`, text: t("system.disk_free", { free: bytes(disk.free), total: bytes(disk.total) }) })),
-    bar);
+    bar,
+    el("ul", { class: "plain-list disk-folders" }, disk.folders.map((folder) =>
+      el("li", { class: "small" }, el("span", { class: "muted", text: t(`system.use_${folder.use}`) }), " ", el("span", { class: "mono", text: folder.path })))));
 }
 
-// The health of the install: programs, server, space, and what the start found.
+// The health of the install: what needs a look first, then programs, server and space.
 async function systemPane(pane) {
   const answer = await api("GET", "/api/v1/system");
   if (!answer.ok) {
@@ -726,6 +761,9 @@ async function systemPane(pane) {
     ...(s.checks || []).map((check) => t(`check.${check.code}`, check.params || {})),
   ];
   pane.append(el("div", { class: "stack" },
+    problems.length
+      ? banner("warning", problems.join("\n"))
+      : banner("info", t("system.checks_ok")),
     el("div", { class: "grid two" },
       settingGroup("logs", t("system.programs"), facts([
         ["QuickRest", s.version],
@@ -737,17 +775,9 @@ async function systemPane(pane) {
         [t("system.zone"), s.zone && s.zone.offset ? zoneText() : "—"],
         [t("system.uptime"), uptime(s.started)],
         [t("system.root"), s.root ? t("value.yes") : el("span", { class: "warning", text: t("value.no") })],
-      ]))),
-    settingGroup("storage", t("system.space"), ...(s.disks.length ? s.disks.map(diskRow) : [el("p", { class: "muted", text: "—" })])),
-    el("div", { class: "grid two" },
-      settingGroup("history", t("system.data"), facts([
-        [t("system.config_dir"), el("span", { class: "mono", text: s.config_dir })],
         [t("system.history_size"), s.history_size === null ? "—" : bytes(s.history_size)],
-      ])),
-      settingGroup(problems.length ? "warning" : "check", t("system.checks"),
-        problems.length
-          ? el("ul", { class: "plain-list" }, problems.map((text) => el("li", { class: "warning", text })))
-          : el("p", { class: "ok", text: t("system.checks_ok") })))));
+      ]))),
+    settingGroup("storage", t("system.space"), ...(s.disks.length ? s.disks.map(diskRow) : [el("p", { class: "muted", text: "—" })]))));
 }
 
 // ---------------------------
