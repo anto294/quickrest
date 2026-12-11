@@ -67,7 +67,8 @@ pub fn document(config: &Config, vault: &Vault, host: &str, reason: &str) -> Val
         "version": STATE_VERSION,
         "host": host,
         "quickrest": *VERSION,
-        "created": history::now(),
+        // Whole seconds: a fraction would not come back exactly from its JSON.
+        "created": history::now().round(),
         "reason": reason,
         "config": config.to_json(),
         "secrets": vault.export(),
