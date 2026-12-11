@@ -2374,12 +2374,17 @@ fn passphrase_of(data: &Value) -> Result<String, Response> {
 /// A copy of the state of now, made for reason; None when the state cannot be read (an
 /// empty state is not worth a copy: the unreadable files are kept aside by the restore).
 /// A failure is in the audit log as failure.
-async fn copy_before(parts: &Arc<Parts>, reason: &'static str, failure: &'static str) -> Result<Option<String>, Response> {
+async fn copy_before(
+    parts: &Arc<Parts>,
+    reason: &'static str,
+    failure: &'static str,
+    spare: Option<String>,
+) -> Result<Option<String>, Response> {
     if parts.store.broken().is_some() {
         return Ok(None);
     }
     let (store, history, host) = (Arc::clone(&parts.store), Arc::clone(&parts.history), parts.host.clone());
-    match blocking(move || selfbackup::copy_state(&store, &history, &host, reason, None)).await? {
+    match blocking(move || selfbackup::copy_state(&store, &history, &host, reason, None, spare.as_deref())).await? {
         Ok((name, _)) => Ok(Some(name)),
         Err(err) => {
             parts.logs.add(SOURCE_AUDIT, &format!("ERROR: {failure}: {err}"));
@@ -2468,7 +2473,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
     if let Err(code) = selfbackup::read_document(&document) {
         return error(409, code);
     }
-    let before = match copy_before(&parts, "before-import", "cannot copy the state before the import").await {
+    let before = match copy_before(&parts, "before-import", "cannot copy the state before the import", None).await {
         Ok(name) => name,
         Err(response) => return response,
     };
@@ -2514,7 +2519,7 @@ async fn post_state_copy(State(app): State<App>) -> Response {
     if parts.engine.is_held() {
         return error(409, "state_changing");
     }
-    match copy_before(&parts, "manual", "cannot copy the state").await {
+    match copy_before(&parts, "manual", "cannot copy the state", None).await {
         Ok(Some(name)) => {
             parts.logs.add(SOURCE_AUDIT, &format!("State copied: {name}"));
             (StatusCode::CREATED, Json(json!({"name": name}))).into_response()
@@ -2594,7 +2599,14 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
         }
         None => None,
     };
-    let before = match copy_before(&parts, "before-restore", "cannot copy the state before the restore").await {
+    let before = match copy_before(
+        &parts,
+        "before-restore",
+        "cannot copy the state before the restore",
+        Some(name.clone()),
+    )
+    .await
+    {
         Ok(before) => before,
         Err(response) => return response,
     };

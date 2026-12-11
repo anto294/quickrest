@@ -253,17 +253,24 @@ impl Copies {
 
     /// Keep the newest keep scheduled copies and the newest BEFORE_KEPT made before a change,
     /// remove the older ones: how many went. The copies made by hand stay until removed by
-    /// hand; 0 keeps every copy.
-    pub fn prune(&self, keep: usize) -> io::Result<usize> {
+    /// hand; 0 keeps every copy. spare is never removed, nor counted (the copy being
+    /// brought back).
+    pub fn prune(&self, keep: usize, spare: Option<&str>) -> io::Result<usize> {
         if keep == 0 {
             return Ok(0);
         }
         let mut gone = 0;
-        let scheduled: Vec<Value> = self.list().into_iter().filter(|e| e["reason"] == "schedule").collect();
+        let scheduled: Vec<Value> = self
+            .list()
+            .into_iter()
+            .filter(|e| e["reason"] == "schedule")
+            .filter(|e| spare.is_none_or(|name| e["name"] != name))
+            .collect();
         let before: Vec<Value> = self
             .list()
             .into_iter()
             .filter(|e| e["reason"].as_str().is_some_and(|r| r.starts_with("before-")))
+            .filter(|e| spare.is_none_or(|name| e["name"] != name))
             .collect();
         for entry in scheduled.iter().skip(keep).chain(before.iter().skip(BEFORE_KEPT)) {
             if let Some(name) = entry["name"].as_str()
@@ -280,13 +287,15 @@ impl Copies {
 //   copy_state
 // ---------------------------
 /// Make a copy of the state of store (and of history) for reason, then keep the newest
-/// keep copies when keep is given: the copy's name and how many older ones went.
+/// keep copies when keep is given: the copy's name and how many older ones went. spare
+/// (the copy being brought back) is never removed.
 pub fn copy_state(
     store: &Store,
     history: &History,
     host: &str,
     reason: &str,
     keep: Option<usize>,
+    spare: Option<&str>,
 ) -> io::Result<(String, usize)> {
     let copies = Copies::new(&store.dir());
     // The history can be large: the nightly copies leave it out, those made by hand or
@@ -294,8 +303,8 @@ pub fn copy_state(
     let history = (reason != "schedule").then_some(history);
     let name = copies.make(&store.state_document(host, reason), history)?;
     let gone = match keep {
-        Some(keep) => copies.prune(keep)?,
-        None if reason.starts_with("before-") => copies.prune(usize::MAX)?,
+        Some(keep) => copies.prune(keep, spare)?,
+        None if reason.starts_with("before-") => copies.prune(usize::MAX, spare)?,
         None => 0,
     };
     Ok((name, gone))
@@ -356,22 +365,31 @@ mod tests {
         fs::write(copies.dir().join("state-20200101T000000Z.json"), "{").unwrap();
         assert_eq!(copies.list()[2]["error"], "state_invalid");
         assert!(!copies.remove("../config").unwrap());
-        assert_eq!(copies.prune(0).unwrap(), 0);
-        assert_eq!(copies.prune(1).unwrap(), 0, "copies by hand stay");
+        assert_eq!(copies.prune(0, None).unwrap(), 0);
+        assert_eq!(copies.prune(1, None).unwrap(), 0, "copies by hand stay");
         assert!(copies.remove("state-20200101T000000Z").unwrap());
         let scheduled = super::document(&store.config(), &store.vault(), "host", "schedule");
         copies.make(&scheduled, Some(&history)).unwrap();
         copies.make(&scheduled, Some(&history)).unwrap();
-        assert_eq!(copies.prune(1).unwrap(), 1);
+        assert_eq!(copies.prune(1, None).unwrap(), 1);
         assert_eq!(copies.list().len(), 3);
         // The copies made before a change: the newest BEFORE_KEPT stay.
         let before = super::document(&store.config(), &store.vault(), "host", "before-import");
         for _ in 0..=BEFORE_KEPT {
             copies.make(&before, None).unwrap();
         }
-        assert_eq!(copies.prune(usize::MAX).unwrap(), 1);
+        assert_eq!(copies.prune(usize::MAX, None).unwrap(), 1);
         let kept = copies.list().into_iter().filter(|c| c["reason"] == "before-import").count();
         assert_eq!(kept, BEFORE_KEPT);
+        // The copy being brought back stays, even when it is the oldest one past the count.
+        let oldest = copies.list().into_iter().rfind(|c| c["reason"] == "before-import").unwrap()["name"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        copies.make(&before, None).unwrap();
+        assert_eq!(copies.prune(usize::MAX, Some(&oldest)).unwrap(), 0);
+        assert!(copies.list().iter().any(|c| c["name"] == oldest.as_str()));
+        assert_eq!(copies.prune(usize::MAX, None).unwrap(), 1);
         assert!(
             copies
                 .list()
