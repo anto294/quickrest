@@ -40,6 +40,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A plan whose check subset an older version allowed ("150%") stays, without the subset, instead of being dropped at start.
 - An update from the page no longer needs D-Bus nor polkit: the core writes a request that the package's new `quickrest-update.path` turns into `quickrest-update.service`, which checks `UPDATE_FROM_UI` again. With `UPDATE_CHECK=false` nothing is asked of GitHub, not even by hand.
 - Bulk actions on plans reach only the plans on screen; copies made in the same second are kept newest first.
+- Finding a lost file lists the entries whose own name matches, not every file inside a matching folder; it reads 10 snapshots at a time, newest first, and stops at its limit or after 90 seconds, saying so, instead of failing on a large repository.
+- A copy's history is checked before anything is restored; a restore over a broken install that fails leaves it marked broken; the state of a broken install cannot be exported; no scheduled copy is made while the state is being replaced; two copies of the same second never share a name.
+- After an import or a restore, its number of operations at once applies at once, and the warnings about a configuration that could not be read go away.
+- The status the page polls, and the System page, no longer wait on the history database on the event loop: a copy of the history could stall the whole API.
+- The dashboard is green only when every plan backs up on time: plans never backed up, paused, or a dashboard that did not load turn it amber.
+- Removing a copy of the state asks for the password again. A repository's creation is in the audit log only when it happened. The System page tells disks apart by device.
+- The palette's "Find a file" works on the new-plan page, and Ctrl+K no longer replaces an open dialog. An empty count of copies kept is refused, not saved as 0. An update that found nothing newer in the APT repository says so.
 
 ## [0.1.1] - 2026-12-11
 
