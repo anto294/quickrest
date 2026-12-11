@@ -81,17 +81,15 @@ async function runFind(planId, typed, results, search) {
   if (!typed.trim()) return;
   search.disabled = true;
   clear(results).append(el("p", { class: "muted", text: t("find.searching") }));
-  const [snaps, answer] = await Promise.all([
-    api("GET", `/api/v1/repos/${planId}/snapshots`),
-    api("GET", `/api/v1/repos/${planId}/find?pattern=${encodeURIComponent(typed.trim())}`),
-  ]);
+  // The answer has the snapshots its matches are in, read with the search.
+  const answer = await api("GET", `/api/v1/repos/${planId}/find?pattern=${encodeURIComponent(typed.trim())}`);
   search.disabled = false;
   clear(results);
-  if (!snaps.ok || !answer.ok) {
-    results.append(el("p", { class: "error", text: errorText((snaps.ok ? answer : snaps).data) }));
+  if (!answer.ok) {
+    results.append(el("p", { class: "error", text: errorText(answer.data) }));
     return;
   }
-  const groups = findGroups(answer.data.found, snaps.data.snapshots);
+  const groups = findGroups(answer.data.found, answer.data.snapshots);
   if (!groups.length) {
     results.append(el("p", { class: "muted", text: t("find.none") }));
     return;

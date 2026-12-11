@@ -115,7 +115,7 @@ async function snapshotsPane(pane, plan) {
   // fresh: read the list from the repository again (and its size), not the one kept.
   const load = async (fresh = false) => {
     clear(body).append(el("p", { class: "muted", text: t(fresh ? "snapshot.reading" : "message.loading") }));
-    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots${fresh ? "?refresh=1" : ""}`);
+    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots?meta=1${fresh ? "&refresh=1" : ""}`);
     clear(body);
     if (!answer.ok) {
       body.append(el("p", { class: "error", text: errorText(answer.data) }));

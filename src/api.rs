@@ -689,10 +689,11 @@ fn repo_plan(parts: &Parts, id: &str) -> String {
 // ---------------------------
 //   get_snapshots
 // ---------------------------
-/// The snapshots of a repository, newest first: {"snapshots": [...], "at": when they were
-/// read from it, "cached": whether this is the list kept in history.db}. The list is kept
-/// until an operation may change it, or SNAPSHOT_LIST_MAX_AGE (for what changes it from
-/// outside); "?refresh=1" reads it from the repository again.
+/// The snapshots of a repository, newest first, as a list. With "?meta=1":
+/// {"snapshots": [...], "at": when they were read from it, "cached": whether this is the
+/// list kept in history.db}. The list is kept until an operation may change it, or
+/// SNAPSHOT_LIST_MAX_AGE (for what changes it from outside); "?refresh=1" reads it from
+/// the repository again.
 async fn get_snapshots(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -703,14 +704,22 @@ async fn get_snapshots(
         Ok(target) => target,
         Err(response) => return response,
     };
+    let meta = self::query(&query, "meta") == "1";
+    // The list alone, or with when it was read and whether it is the kept one.
+    let answer = |mut list: Value, cached: bool| {
+        if !meta {
+            return Json(list["snapshots"].take()).into_response();
+        }
+        list["cached"] = json!(cached);
+        Json(list).into_response()
+    };
     if self::query(&query, "refresh") != "1"
-        && let Some(mut kept) = parts.engine.cached_snapshot_list(&id).await
+        && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
         && kept["at"]
             .as_f64()
             .is_some_and(|at| history::now() - at < SNAPSHOT_LIST_MAX_AGE.as_secs_f64())
     {
-        kept["cached"] = json!(true);
-        return Json(kept).into_response();
+        return answer(kept, true);
     }
     let generation = parts.engine.snapshot_list_generation();
     let at = history::now();
@@ -734,33 +743,38 @@ async fn get_snapshots(
                 .and_then(Value::as_array)
                 .is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG))
         })
-        .map(|item| {
-            let tags: Vec<&str> = item
-                .get("tags")
-                .and_then(Value::as_array)
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .collect();
-            let plan = tags.iter().find_map(|t| t.strip_prefix(PLAN_TAG_PREFIX));
-            json!({
-                "id": item.get("id"),
-                "short_id": item.get("short_id"),
-                "time": item.get("time"),
-                "host": item.get("hostname"),
-                "paths": item.get("paths").cloned().unwrap_or_else(|| json!([])),
-                "tags": tags.iter().filter(|t| !t.starts_with(PLAN_TAG_PREFIX)).collect::<Vec<_>>(),
-                "plan": plan,
-                "summary": item.get("summary"),
-            })
-        })
+        .map(snapshot_view)
         .collect();
     snapshots.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
     let list = json!({"snapshots": snapshots, "at": at});
     parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
-    let mut answer = list;
-    answer["cached"] = json!(false);
-    Json(answer).into_response()
+    answer(list, false)
+}
+
+// ---------------------------
+//   snapshot_view
+// ---------------------------
+/// A snapshot as restic lists it, as the page shows it: the plan it belongs to (its tag)
+/// apart from its other tags.
+fn snapshot_view(item: &Value) -> Value {
+    let tags: Vec<&str> = item
+        .get("tags")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let plan = tags.iter().find_map(|t| t.strip_prefix(PLAN_TAG_PREFIX));
+    json!({
+        "id": item.get("id"),
+        "short_id": item.get("short_id"),
+        "time": item.get("time"),
+        "host": item.get("hostname"),
+        "paths": item.get("paths").cloned().unwrap_or_else(|| json!([])),
+        "tags": tags.iter().filter(|t| !t.starts_with(PLAN_TAG_PREFIX)).collect::<Vec<_>>(),
+        "plan": plan,
+        "summary": item.get("summary"),
+    })
 }
 
 // ---------------------------
@@ -1775,6 +1789,10 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
         };
         answers.sort_by_key(|answer| rank(answer));
         for snapshot in answers {
+            // Its full ID, as the list gives it, whichever form restic answered with.
+            let Some(full) = rank(snapshot).map(|at| batch[at].1.clone()) else {
+                continue;
+            };
             for item in snapshot.get("matches").and_then(Value::as_array).into_iter().flatten() {
                 let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
                 if own_name && !name_matches(&pattern, path.rsplit('/').next().unwrap_or(path)) {
@@ -1789,12 +1807,25 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
                     "type": item.get("type"),
                     "size": item.get("size"),
                     "mtime": item.get("mtime"),
-                    "snapshot": snapshot.get("snapshot"),
+                    "snapshot": full,
                 }));
             }
         }
     }
-    Json(json!({"found": found, "truncated": truncated})).into_response()
+    // The snapshots the matches are in, newest first, as the list of snapshots gives them:
+    // read now, with the search, never an older kept list that would miss the newest.
+    let mut seen: Vec<&str> = found.iter().filter_map(|f| f["snapshot"].as_str()).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let mut matched: Vec<Value> = listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| s["id"].as_str().is_some_and(|id| seen.binary_search(&id).is_ok()))
+        .map(snapshot_view)
+        .collect();
+    matched.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
+    Json(json!({"found": found, "snapshots": matched, "truncated": truncated})).into_response()
 }
 
 // ---------------------------
@@ -3082,19 +3113,29 @@ pub mod tests {
         );
         assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
         // Snapshots, listing, download, restore.
-        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
         let listed = parsed(&body);
         assert_eq!(listed["cached"], false, "read from the repository the first time");
         let snapshots = &listed["snapshots"];
         assert_eq!(snapshots[0]["plan"], plan);
         // Then kept, until an operation may change it, or asked again.
-        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
         assert_eq!(
             (parsed(&body)["cached"].clone(), parsed(&body)["at"].clone()),
             (json!(true), listed["at"].clone())
         );
-        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+        let (_, _, body) = call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{id}/snapshots?meta=1&refresh=1"),
+            &[],
+            "",
+        )
+        .await;
         assert_eq!(parsed(&body)["cached"], false);
+        // Without meta, the list as it always was: v1 stays as it is for other clients.
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        assert_eq!(&parsed(&body), snapshots);
         let snapshot = snapshots[0]["id"].as_str().unwrap().to_string();
         let (status, _, body) = call(
             socket,
@@ -3132,7 +3173,11 @@ pub mod tests {
         );
         idle(&core).await;
         // The backup dropped the kept list: the new snapshot is in it.
-        let listed = parsed(&call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await.2);
+        let listed = parsed(
+            &call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "")
+                .await
+                .2,
+        );
         assert_eq!(listed["cached"], false);
         let newest = listed["snapshots"][0]["id"].as_str().unwrap().to_string();
         assert_ne!(newest, snapshot);
@@ -3173,6 +3218,12 @@ pub mod tests {
             found["found"],
             json!([{"path": format!("{data}/g.txt"), "type": "file", "size": 4, "mtime": "2026-01-01T00:00:00Z", "snapshot": newest}])
         );
+        // With the snapshots the matches are in, read with the search.
+        assert_eq!(found["snapshots"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            (found["snapshots"][0]["id"].as_str(), found["snapshots"][0]["plan"].as_str()),
+            (Some(newest.as_str()), Some(plan.as_str()))
+        );
         let found = parsed(
             &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=*.txt"), &[], "")
                 .await
@@ -3182,6 +3233,8 @@ pub mod tests {
             (found["found"].as_array().unwrap().len(), found["truncated"].clone()),
             (3, json!(false))
         );
+        assert_eq!(found["snapshots"].as_array().unwrap().len(), 2);
+        assert!(found["snapshots"][0]["time"].as_str() > found["snapshots"][1]["time"].as_str());
         // A folder whose name matches does not bring every file inside it along.
         let found = parsed(
             &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=dat"), &[], "")
@@ -3891,7 +3944,7 @@ pub mod tests {
         assert_eq!(parsed(&body)["plans"][0]["verified"]["files"], 1);
         // The page sees only the plan's snapshots.
         let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{plan}/snapshots"), &[], "").await;
-        assert_eq!(parsed(&body)["snapshots"].as_array().unwrap().len(), 2);
+        assert_eq!(parsed(&body).as_array().unwrap().len(), 2);
         // Not on an install with plans.
         let restore = |storage: &str, path: &str, key: &str| json!({"storage": storage, "path": path, "key": key}).to_string();
         let (status, _, body) = call(
