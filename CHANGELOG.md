@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.
+
 ## [0.1.1] - 2026-12-11
 
 ### Added

@@ -139,12 +139,22 @@ function planTools(draw, count) {
 //   Rows
 // ---------------------------
 
-// One plan as a row of the list.
+// A click on a row opens the plan, unless it lands on one of the row's own controls
+// or ends a text selection. The keyboard reaches the plan through the name's link.
+function openFromRow(plan) {
+  return (e) => {
+    if (e.button !== 0 || e.target.closest("a, button, input, select, [role=menu]")) return;
+    if (String(window.getSelection())) return;
+    go(`plans/${plan.id}`);
+  };
+}
+
+// One plan as a row of the list; the whole row opens the plan.
 function planRow(plan) {
   const info = statusPlan(plan.id);
   const board = boardPlan(plan.id);
   const schedule = plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual");
-  return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}` },
+  return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}`, onclick: openFromRow(plan) },
     el("div", { class: "plan-main" },
       el("div", { class: "plan-title" }, link(`#/plans/${plan.id}`, el("strong", { text: plan.name })), stateChip(plan.id),
         plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null),
