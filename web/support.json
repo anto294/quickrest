@@ -93,6 +93,12 @@
         "find",
         "diff"
       ]
+    },
+    "jottacloud": {
+      "date": "2026-12-11",
+      "what": [
+        "backup"
+      ]
     }
   }
 }
