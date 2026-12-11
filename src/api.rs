@@ -73,8 +73,12 @@ pub const LS_LIMIT: usize = 5000;
 const FIND_PATTERN_MAX: usize = 200;
 /// The snapshots one restic find reads, newest first: a search stops once it has enough.
 const FIND_BATCH: usize = 10;
-/// How long a search may take in all, under the gateway's own limit (CORE_TIMEOUT).
+/// How long a search may take in all, from its request on, under the gateway's own
+/// limit (CORE_TIMEOUT).
 const FIND_TIME: Duration = Duration::from_secs(90);
+/// How long a read of the page waits for a repository held alone (a prune, a check, a
+/// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
+const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
 /// A restore of more paths than this at once is refused.
 pub const RESTORE_MAX_PATHS: usize = 100;
 /// Removing more operations than this at once is refused.
@@ -661,6 +665,17 @@ async fn repo_operation(State(app): State<App>, Path((id, op)): Path<(String, St
 }
 
 // ---------------------------
+//   read_repo
+// ---------------------------
+/// Share a repository with the other reads, waiting at most READ_WAIT for an operation
+/// that holds it alone; else repo_busy, rather than the gateway's timeout.
+async fn read_repo(parts: &Parts, id: &str) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
+    tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
+        .await
+        .map_err(|_| error(409, "repo_busy"))
+}
+
+// ---------------------------
 //   repo_target
 // ---------------------------
 /// The ID and target of a repository, or an error answer.
@@ -724,7 +739,10 @@ async fn get_snapshots(
     let generation = parts.engine.snapshot_list_generation();
     let at = history::now();
     let data = {
-        let _shared = parts.engine.repo_lock(&id).read_owned().await;
+        let _shared = match read_repo(parts, &id).await {
+            Ok(shared) => shared,
+            Err(busy) => return busy,
+        };
         parts.restic.json(&target, &["snapshots"], &CancellationToken::new()).await
     };
     let data = match data {
@@ -829,7 +847,10 @@ async fn get_ls(State(app): State<App>, Path(id): Path<String>, Query(query): Qu
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".into(), snapshot, path.clone()]);
     let result = {
-        let _shared = parts.engine.repo_lock(&id).read_owned().await;
+        let _shared = match read_repo(parts, &id).await {
+            Ok(shared) => shared,
+            Err(busy) => return busy,
+        };
         parts
             .restic
             .run(
@@ -891,7 +912,10 @@ async fn get_diff(State(app): State<App>, Path(id): Path<String>, Query(query): 
     };
     let args = ["diff".to_string(), "--json".into(), "--".into(), from, to];
     let result = {
-        let _shared = parts.engine.repo_lock(&id).read_owned().await;
+        let _shared = match read_repo(parts, &id).await {
+            Ok(shared) => shared,
+            Err(busy) => return busy,
+        };
         parts
             .restic
             .run(
@@ -968,7 +992,10 @@ async fn get_download(
     }
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot, path.clone()]);
-    let shared = parts.engine.repo_lock(&id).read_owned().await;
+    let shared = match read_repo(parts, &id).await {
+        Ok(shared) => shared,
+        Err(busy) => return busy,
+    };
     let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {
         return error(502, "restic_missing");
     };
@@ -1742,11 +1769,20 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
     let Some(pattern) = find_pattern(self::query(&query, "pattern")) else {
         return error(400, "pattern_invalid");
     };
-    let _shared = parts.engine.repo_lock(&id).read_owned().await;
+    // The whole search keeps to FIND_TIME, the wait for the repository and its list included.
+    let deadline = tokio::time::Instant::now() + FIND_TIME;
+    let _shared = match read_repo(parts, &id).await {
+        Ok(shared) => shared,
+        Err(busy) => return busy,
+    };
     let cancel = CancellationToken::new();
-    let listed = match parts.restic.json(&target, &["snapshots"], &cancel).await {
-        Ok(listed) => listed,
-        Err(err) => return restic_error(&err.code, &err.text),
+    let listed = match tokio::time::timeout_at(deadline, parts.restic.json(&target, &["snapshots"], &cancel)).await {
+        Ok(Ok(listed)) => listed,
+        Ok(Err(err)) => return restic_error(&err.code, &err.text),
+        Err(_) => {
+            cancel.cancel();
+            return Json(json!({"found": [], "snapshots": [], "truncated": true})).into_response();
+        }
     };
     let mut snapshots: Vec<(String, String)> = listed
         .as_array()
@@ -1757,7 +1793,6 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
         .collect();
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
     let own_name = !pattern.contains('/');
-    let deadline = tokio::time::Instant::now() + FIND_TIME;
     let mut found = Vec::new();
     let mut truncated = false;
     'batches: for batch in snapshots.chunks(FIND_BATCH) {
@@ -3382,6 +3417,15 @@ pub mod tests {
         idle(&core).await;
         let lock = core.parts.engine.repo_lock(&id);
         let held = lock.write_owned().await;
+        // Held alone: a read of the page says so, rather than waiting past the gateway.
+        for path in [
+            format!("/api/v1/repos/{id}/snapshots?refresh=1"),
+            format!("/api/v1/repos/{id}/find?pattern=x"),
+            format!("/api/v1/repos/{id}/ls?snapshot=latest&path=/"),
+        ] {
+            let (status, _, body) = call(socket, "GET", &path, &[], "").await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("repo_busy")), "{path}");
+        }
         assert_eq!(
             call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await.0,
             202
