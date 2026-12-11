@@ -212,16 +212,3 @@ jobs:
           subject-name: ghcr.io/${{ github.repository }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
-
-  apt:
-    name: APT repository
-    # Final releases only: a pre-release never reaches the APT repository.
-    if: ${{ !contains(github.ref_name, '-') }}
-    needs: publish
-    permissions:
-      contents: read
-      pages: write
-      id-token: write
-    uses: ./.github/workflows/apt.yml
-    secrets:
-      APT_SIGNING_KEY: ${{ secrets.APT_SIGNING_KEY }}

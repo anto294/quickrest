@@ -1,16 +1,14 @@
 # The APT repository on GitHub Pages, for Ubuntu 24.04 (noble) and 26.04 (resolute):
-# rebuilt from the .deb of the last releases by the release workflow after each final
-# release (a release made with the workflow token starts no other workflow), and
+# rebuilt from the .deb of the last releases when a release is published (by hand, from
+# the draft the release workflow opens: a person's action, so it starts this workflow), and
 # signed with the repository's own key (secret APT_SIGNING_KEY, an armored private key
 # without passphrase used for nothing else; its public half is served as quickrest.asc).
 # The packages hold static binaries, so both suites share one pool.
 name: APT repository
 
 on:
-  workflow_call:
-    secrets:
-      APT_SIGNING_KEY:
-        required: true
+  release:
+    types: [published]
   workflow_dispatch:
 
 permissions:
