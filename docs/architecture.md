@@ -23,10 +23,10 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `config.rs` | The configuration and the only place its values are checked |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation |
+| `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans |
-| `history.rs` | History of the operations (SQLite) |
+| `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |

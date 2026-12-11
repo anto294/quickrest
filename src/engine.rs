@@ -27,6 +27,13 @@
 //!
 //! A cancel (the page, or the core stopping) stops restic with SIGINT, so it removes its lock;
 //! the failure hook and the fail ping still run.
+//!
+//! While an operation runs, its progress (with the phase, and for a backup an estimate of the
+//! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
+//! resume() queues again, before anything else, each backup a stop interrupted, when its plan
+//! has resume on (trigger "resume"). restic does not upload again what the interrupted run
+//! already indexed in the repository. A backup interrupted MAX_RESUMES times in a row is not
+//! queued again: a backup that brings the host down must not do it at every start.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::io::Write as _;
@@ -79,6 +86,16 @@ const CANCELLED_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 const OP_LOG_LINES: usize = history::LOG_LINES;
 /// Errors restic reports for single files during a backup: at most this many reach the log.
 const FILE_ERRORS_LOGGED: u64 = 50;
+/// How often the progress of a running operation is saved in history.db.
+#[cfg(not(test))]
+const PROGRESS_SAVE: Duration = Duration::from_secs(5);
+/// How often the progress of a running operation is saved in history.db (short, for the tests).
+#[cfg(test)]
+const PROGRESS_SAVE: Duration = Duration::from_millis(100);
+/// A backup interrupted this many times in a row is not queued again.
+const MAX_RESUMES: u64 = 3;
+/// The trigger of a backup queued again after a stop.
+pub const RESUME: &str = "resume";
 /// Characters of a path inside a snapshot that restic's --include would read as a pattern.
 const PATTERN_CHARS: &[char] = &['*', '?', '[', ']', '\\'];
 /// The fields of a status line of restic the page shows.
@@ -218,6 +235,10 @@ struct OpState {
     row: OpRow,
     /// The last status line of restic.
     progress: Map<String, Value>,
+    /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
+    phase: String,
+    /// Fields shown with every progress (a backup's estimate).
+    extra: Map<String, Value>,
     /// What it did so far.
     summary: Map<String, Value>,
     /// Its log.
@@ -233,6 +254,16 @@ impl OpState {
         let mut row = self.row.clone();
         row.summary = (!self.summary.is_empty()).then(|| Value::Object(self.summary.clone()));
         row
+    }
+
+    /// The progress, with the phase and the extra fields.
+    fn full_progress(&self) -> Map<String, Value> {
+        let mut progress = self.extra.clone();
+        progress.extend(self.progress.clone());
+        if !self.phase.is_empty() {
+            progress.insert("phase".into(), json!(self.phase));
+        }
+        progress
     }
 }
 
@@ -268,7 +299,7 @@ impl Operation {
         let state = lock(&self.state);
         let mut value = serde_json::to_value(state.full_row()).unwrap_or_default();
         value["id"] = json!(self.id);
-        value["progress"] = Value::Object(state.progress.clone());
+        value["progress"] = Value::Object(state.full_progress());
         value
     }
 
@@ -308,6 +339,15 @@ impl Operation {
     /// Set the progress.
     fn progress(&self, progress: Map<String, Value>) {
         lock(&self.state).progress = progress;
+    }
+
+    /// Set the phase; the progress of the one before is dropped.
+    fn phase(&self, phase: &str) {
+        let mut state = lock(&self.state);
+        if state.phase != phase {
+            phase.clone_into(&mut state.phase);
+            state.progress = Map::new();
+        }
     }
 
     /// End with a warning (the first reason is kept).
@@ -465,6 +505,8 @@ impl Engine {
             state: Mutex::new(OpState {
                 row,
                 progress: Map::new(),
+                phase: String::new(),
+                extra: Map::new(),
                 summary: Map::new(),
                 log: VecDeque::new(),
             }),
@@ -517,19 +559,83 @@ impl Engine {
         self.logs.add(source, &format!("#{} {text}", op.id));
     }
 
-    /// Run an operation to its end, and record it.
+    /// Queue again each backup a stop interrupted, for plans with resume on; call once, at the start.
+    pub async fn resume(self: &Arc<Self>) {
+        let history = Arc::clone(&self.history);
+        let interrupted = tokio::task::spawn_blocking(move || history.take_interrupted())
+            .await
+            .unwrap_or_default();
+        let config = self.store.config();
+        for old in interrupted.iter().filter(|r| r.row.kind == BACKUP) {
+            let Some(plan) = old.row.plan.as_deref().and_then(|id| config.plan(id)) else {
+                continue;
+            };
+            if !plan.resume {
+                continue;
+            }
+            let resumes = old
+                .row
+                .summary
+                .as_ref()
+                .and_then(|s| s.get("resumes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                + 1;
+            if resumes > MAX_RESUMES {
+                self.logs.add(
+                    SOURCE_RESTIC,
+                    &format!("#{} interrupted {MAX_RESUMES} times in a row: not queued again", old.id),
+                );
+                continue;
+            }
+            let mut params = json!({"resumes": resumes, "resumed_from": old.id});
+            if let Some(estimate) = old.progress.as_ref().and_then(estimate_of_progress) {
+                params["estimate"] = Value::Object(estimate);
+            }
+            match self.submit(BACKUP, &plan.id, Some(&plan.id), RESUME, params).await {
+                Ok(op) => self
+                    .logs
+                    .add(SOURCE_RESTIC, &format!("#{} queued again as #{}", old.id, op.id)),
+                Err(err) => self
+                    .logs
+                    .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
+            }
+        }
+    }
+
+    /// Run an operation to its end, saving its progress every PROGRESS_SAVE, and record it.
     async fn run(self: Arc<Self>, op: Arc<Operation>) {
-        let result = match op.kind.as_str() {
-            BACKUP => self.backup(&op).await,
-            FORGET => self.forget_op(&op).await,
-            PRUNE => self.simple(&op, PRUNE, &["prune"], true).await,
-            CHECK => self.check(&op).await,
-            RESTORE => self.restore(&op).await,
-            UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
-            STATS => self.stats(&op).await,
-            KEY => self.key(&op).await,
-            other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
+        let work = async {
+            match op.kind.as_str() {
+                BACKUP => self.backup(&op).await,
+                FORGET => self.forget_op(&op).await,
+                PRUNE => self.simple(&op, PRUNE, &["prune"], true).await,
+                CHECK => self.check(&op).await,
+                RESTORE => self.restore(&op).await,
+                UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
+                STATS => self.stats(&op).await,
+                KEY => self.key(&op).await,
+                other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
+            }
         };
+        tokio::pin!(work);
+        let mut save = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_SAVE, PROGRESS_SAVE);
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                _ = save.tick() => self.save_progress(&op).await,
+            }
+        };
+        if result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst) {
+            // Stopped with the core: left queued or running in history.db, with its progress,
+            // so the next start sees it interrupted (and resume() may queue it again).
+            self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);
+            *lock(&op.params) = Value::Null;
+            lock(&self.active).remove(&op.id);
+            self.record_interrupted(&op).await;
+            let _ = op.done.send(true);
+            return;
+        }
         {
             let mut state = lock(&op.state);
             match &result {
@@ -548,6 +654,8 @@ impl Engine {
             }
             state.row.ended = Some(history::now());
             state.progress = Map::new();
+            state.phase.clear();
+            state.extra = Map::new();
         }
         match &result {
             Err(OpError::Cancelled) => self.log(&op, "Cancelled", SOURCE_RESTIC),
@@ -574,6 +682,45 @@ impl Engine {
         let saved = tokio::task::spawn_blocking(move || history.update(id, &row, Some(&log))).await;
         if !matches!(saved, Ok(Ok(()))) {
             self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot record the operation"));
+        }
+    }
+
+    /// Save an operation a stop interrupted as it is, with its log and progress; a failure is logged, never raised.
+    async fn record_interrupted(&self, op: &Operation) {
+        let history = Arc::clone(&self.history);
+        let (row, log, progress) = {
+            let state = lock(&op.state);
+            (
+                state.full_row(),
+                state.log.iter().cloned().collect::<Vec<_>>(),
+                Value::Object(state.full_progress()),
+            )
+        };
+        let id = op.id;
+        let saved = tokio::task::spawn_blocking(move || {
+            history.update(id, &row, Some(&log))?;
+            history.save_progress(id, &row, &progress)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot record the operation"));
+        }
+    }
+
+    /// Save the row and progress of a running operation; a failure is logged, never raised.
+    async fn save_progress(&self, op: &Operation) {
+        let (row, progress) = {
+            let state = lock(&op.state);
+            if state.row.status != RUNNING {
+                return;
+            }
+            (state.full_row(), Value::Object(state.full_progress()))
+        };
+        let history = Arc::clone(&self.history);
+        let id = op.id;
+        let saved = tokio::task::spawn_blocking(move || history.save_progress(id, &row, &progress)).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot save the progress"));
         }
     }
 
@@ -723,11 +870,13 @@ impl Engine {
             return Err(OpError::failed("plan_invalid", &text.join("; ")));
         }
         let (repo, target) = self.repo(&plan.id)?;
+        self.prepare_backup(op, &plan).await;
         let health = self.store.vault().healthcheck_url(&plan.id).to_string();
         self.ping(op, &health, "start", "").await;
         let result = async {
             if !plan.hooks.before.is_empty() {
                 self.start(op);
+                op.phase("before_hook");
                 self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
             }
@@ -738,6 +887,7 @@ impl Engine {
         let log = || lock(&op.state).log.iter().cloned().collect::<Vec<_>>().join("\n");
         if let Err(err) = result {
             if !plan.hooks.failure.is_empty() {
+                op.phase("failure_hook");
                 // After a cancel the hook still runs, briefly, with a token of its own.
                 let limit = if err == OpError::Cancelled {
                     CANCELLED_HOOK_TIMEOUT
@@ -761,12 +911,54 @@ impl Engine {
             return Err(err);
         }
         if !plan.hooks.after.is_empty() {
+            op.phase("after_hook");
             self.hook(op, &plan, &repo, &plan.hooks.after, "after", "", &op.cancel, HOOK_TIMEOUT)
                 .await?;
         }
         let event = if op.status() == WARNING { "fail" } else { "success" };
         self.ping(op, &health, event, &log()).await;
         Ok(())
+    }
+
+    /// Before a backup: note a resumed one in its log and summary, and set the estimate of the
+    /// totals (from the interrupted run's scan, else from the last backup that ended).
+    async fn prepare_backup(&self, op: &Operation, plan: &Plan) {
+        let (resumes, resumed_from, estimate) = {
+            let params = lock(&op.params);
+            (
+                params.get("resumes").and_then(Value::as_u64),
+                params.get("resumed_from").and_then(Value::as_i64),
+                params.get("estimate").and_then(Value::as_object).cloned(),
+            )
+        };
+        if let (Some(resumes), Some(from)) = (resumes, resumed_from) {
+            op.summary(|s| {
+                s.insert("resumes".into(), json!(resumes));
+                s.insert("resumed_from".into(), json!(from));
+            });
+            self.log(
+                op,
+                &format!("Resuming the backup #{from}, interrupted by a stop"),
+                SOURCE_RESTIC,
+            );
+        }
+        let estimate = if estimate.is_some() {
+            estimate
+        } else {
+            let history = Arc::clone(&self.history);
+            let id = plan.id.clone();
+            tokio::task::spawn_blocking(move || history.last(BACKUP, Some(&id), None, &[SUCCESS, WARNING]))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|r| r.row.summary)
+                .as_ref()
+                .and_then(estimate_of_summary)
+        };
+        if let Some(estimate) = estimate {
+            lock(&op.state).extra = estimate;
+        }
     }
 
     /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass.
@@ -776,6 +968,7 @@ impl Engine {
                 let _slot = self.slot(BACKUP, &[&repo.storage], &op.cancel).await?;
                 let _shared = self.shared(&[&repo.id], &op.cancel).await?;
                 self.start(op);
+                op.phase("backup");
                 self.backup_once(op, plan, repo, target).await
             }
             .await;
@@ -863,7 +1056,7 @@ impl Engine {
                     self.log(op, &format!("Cannot read {item}: {message}"), SOURCE_RESTIC);
                 }
             }
-            Some("summary") => op.summary(|summary| *summary = pick(data, SUMMARY_KEYS)),
+            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
         let exit_code = self.restic(op, target, &args, Some(&mut on_json), None).await?;
@@ -892,6 +1085,7 @@ impl Engine {
         let forget = plan.forget && !self.protect_snapshots;
         if forget {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            op.phase("retention");
             let removed = self.forget(op, plan, target).await?;
             op.summary(|s| {
                 s.insert("forgot".into(), json!(removed));
@@ -914,6 +1108,7 @@ impl Engine {
                         let names: Vec<&str> = conflict.iter().map(|n| n.as_str()).collect();
                         return Err(OpError::failed("replica_env_conflict", &names.join(", ")));
                     }
+                    op.phase("replicas");
                     self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
                     self.restic(
                         op,
@@ -1299,6 +1494,44 @@ fn pick(data: &Value, keys: &[&str]) -> Map<String, Value> {
 }
 
 // ---------------------------
+//   estimate_of_summary
+// ---------------------------
+/// The estimate of a backup's totals from the summary of the last one that ended.
+fn estimate_of_summary(summary: &Value) -> Option<Map<String, Value>> {
+    estimate(summary, "total_files_processed", "total_bytes_processed")
+}
+
+// ---------------------------
+//   estimate_of_progress
+// ---------------------------
+/// The estimate of a backup's totals from the progress an interrupted one saved (its scan's
+/// totals so far, or its own estimate when its scan had not counted anything).
+fn estimate_of_progress(progress: &Value) -> Option<Map<String, Value>> {
+    let scanned = estimate(progress, "total_files", "total_bytes");
+    let earlier = estimate(progress, "estimate_files", "estimate_bytes");
+    let size = |e: &Option<Map<String, Value>>| {
+        e.as_ref()
+            .and_then(|e| e.get("estimate_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    if size(&scanned) >= size(&earlier) { scanned } else { earlier }
+}
+
+// ---------------------------
+//   estimate
+// ---------------------------
+/// {estimate_files, estimate_bytes} from two numeric fields of data, when both are there.
+fn estimate(data: &Value, files: &str, bytes: &str) -> Option<Map<String, Value>> {
+    let files = data.get(files).and_then(Value::as_u64)?;
+    let bytes = data.get(bytes).and_then(Value::as_u64)?;
+    let mut estimate = Map::new();
+    estimate.insert("estimate_files".into(), json!(files));
+    estimate.insert("estimate_bytes".into(), json!(bytes));
+    Some(estimate)
+}
+
+// ---------------------------
 //   progress_of
 // ---------------------------
 /// The fields of a status line of restic the page shows.
@@ -1615,6 +1848,148 @@ mod tests {
         let op = run(&protected, BACKUP, &repo, Some(&plan), Value::Null).await;
         assert_eq!(op.status(), SUCCESS);
         assert!(op.row().summary.unwrap().get("forgot").is_none());
+    }
+
+    #[tokio::test]
+    async fn interrupted_backups_resume() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        // A first backup gives the estimate.
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        // A before hook that waits while a flag exists: the backup is stopped inside it.
+        let hooks = dir.path().join("hooks");
+        std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let flag = dir.path().join("hold");
+        std::fs::write(&flag, "").unwrap();
+        let script = hooks.join("wait.sh");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh
+while [ -e {} ]; do sleep 0.05; done
+",
+                flag.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["hooks"] = json!({"before": "wait.sh"});
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = engine
+            .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap();
+        let saved = loop {
+            let record = engine.history.get(op.id).unwrap().unwrap();
+            if record.progress.as_ref().is_some_and(|p| p["phase"] == "before_hook") {
+                break record;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        assert_eq!(saved.row.status, RUNNING);
+        assert_eq!(saved.progress.unwrap()["estimate_files"], 1);
+        assert_eq!(op.public()["progress"]["estimate_bytes"], 5);
+        engine.stop().await;
+        let left = engine.history.get(op.id).unwrap().unwrap();
+        assert_eq!(left.row.status, RUNNING);
+        assert!(left.log.unwrap().iter().any(|l| l.contains("Interrupted by a stop")));
+        std::fs::remove_file(&flag).unwrap();
+        drop(store);
+        drop(engine);
+        // The next start: queued again first, as a resume.
+        let restart = |dir: &std::path::Path| {
+            let store = Arc::new(store_in(dir));
+            let (restic, _) = fake_restic(dir);
+            Engine::new(
+                store,
+                Arc::new(restic),
+                LogBuffer::new(1000, false),
+                "testhost",
+                dir.join("tmp"),
+                false,
+            )
+        };
+        let engine = restart(dir.path());
+        engine.resume().await;
+        let ops = engine.status();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["trigger"], RESUME);
+        let resumed = engine.active(ops[0]["id"].as_i64().unwrap()).unwrap();
+        resumed.finished().await;
+        assert_eq!(resumed.status(), SUCCESS, "{:?}", resumed.with_log());
+        let summary = resumed.row().summary.unwrap();
+        assert_eq!(summary["resumes"], 1);
+        assert_eq!(summary["resumed_from"], op.id);
+        let old = engine.history.get(op.id).unwrap().unwrap();
+        assert_eq!(old.row.status, history::INTERRUPTED);
+        assert_eq!(old.progress.unwrap()["phase"], "before_hook");
+        assert!(engine.history.get(resumed.id).unwrap().unwrap().progress.is_none());
+        // A second resume() finds nothing.
+        engine.resume().await;
+        assert_eq!(engine.active_count(), 0);
+        // Interrupted MAX_RESUMES times already, or of a plan with resume off: not queued again.
+        let interrupted = |summary: Value| {
+            let row = OpRow {
+                kind: BACKUP.into(),
+                plan: Some(plan.clone()),
+                repo: Some(repo.clone()),
+                trigger: RESUME.into(),
+                status: RUNNING.into(),
+                queued: history::now(),
+                attempt: 1,
+                summary: Some(summary),
+                ..OpRow::default()
+            };
+            let id = engine.history.add(&row).unwrap();
+            engine.history.update(id, &row, None).unwrap();
+        };
+        interrupted(json!({"resumes": MAX_RESUMES}));
+        let engine = {
+            drop(engine);
+            restart(dir.path())
+        };
+        engine.resume().await;
+        assert_eq!(engine.active_count(), 0);
+        assert!(engine.logs.since(0).iter().any(|l| l.text.contains("not queued again")));
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["resume"] = json!(false);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let row = OpRow {
+            kind: BACKUP.into(),
+            plan: Some(plan.clone()),
+            repo: Some(repo.clone()),
+            trigger: "manual".into(),
+            status: QUEUED.into(),
+            queued: history::now(),
+            attempt: 1,
+            ..OpRow::default()
+        };
+        engine.history.add(&row).unwrap();
+        let engine = {
+            drop(engine);
+            restart(dir.path())
+        };
+        engine.resume().await;
+        assert_eq!(engine.active_count(), 0);
+    }
+
+    #[test]
+    fn estimates() {
+        let summary = json!({"total_files_processed": 4, "total_bytes_processed": 90});
+        assert_eq!(
+            Value::Object(estimate_of_summary(&summary).unwrap()),
+            json!({"estimate_files": 4, "estimate_bytes": 90})
+        );
+        assert!(estimate_of_summary(&json!({"total_files_processed": 4})).is_none());
+        // A scan that went further than the last estimate wins; one that did not, loses.
+        let further = json!({"total_files": 9, "total_bytes": 200, "estimate_files": 4, "estimate_bytes": 90});
+        assert_eq!(estimate_of_progress(&further).unwrap()["estimate_bytes"], 200);
+        let early = json!({"total_files": 1, "total_bytes": 10, "estimate_files": 4, "estimate_bytes": 90});
+        assert_eq!(estimate_of_progress(&early).unwrap()["estimate_bytes"], 90);
+        assert!(estimate_of_progress(&json!({})).is_none());
     }
 
     #[test]

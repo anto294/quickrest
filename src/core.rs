@@ -292,6 +292,8 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
             logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot write rclone.conf: {}", err.code));
         }
+        // Before the scheduler: the interrupted backups take the first places.
+        parts.engine.resume().await;
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
     let mut server = None;

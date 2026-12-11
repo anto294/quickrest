@@ -1,7 +1,8 @@
 //! The history of the operations (backups, forgets, prunes, checks, copies, restores) in SQLite.
 //!
-//! history.db, WAL. One row per operation, with its summary (JSON), its error and the last
-//! LOG_LINES lines of its log. The meta table keeps small values: when each schedule last ran
+//! history.db, WAL. One row per operation, with its summary (JSON), its error, the last
+//! LOG_LINES lines of its log and, while it runs, its last progress (saved every few seconds,
+//! so an operation a stop interrupted still shows how far it got). The meta table keeps small values: when each schedule last ran
 //! (for the runs missed while quickrest was stopped), the last statistics of each repository
 //! and the test state of each repository and remote.
 //!
@@ -58,14 +59,16 @@ CREATE TABLE IF NOT EXISTS operations (
     summary TEXT,
     error TEXT,
     error_code TEXT,
-    log TEXT
+    log TEXT,
+    progress TEXT
 );
 CREATE INDEX IF NOT EXISTS operations_plan ON operations (plan, id);
 CREATE INDEX IF NOT EXISTS operations_repo ON operations (repo, id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
 /// The columns of a row, without the log.
-const COLUMNS: &str = "id, kind, plan, repo, trigger, status, queued, started, ended, attempt, summary, error, error_code";
+const COLUMNS: &str =
+    "id, kind, plan, repo, trigger, status, queued, started, ended, attempt, summary, error, error_code, progress";
 
 // ---------------------------
 //   now
@@ -118,6 +121,9 @@ pub struct Record {
     /// The fields.
     #[serde(flatten)]
     pub row: OpRow,
+    /// The last progress saved, while it ran (or when a stop interrupted it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Value>,
     /// The log, only when one operation is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<Vec<String>>,
@@ -130,23 +136,48 @@ pub struct Record {
 pub struct History {
     /// The database, used by one thread at a time.
     db: Mutex<Connection>,
+    /// The operations queued or running when quickrest last stopped, until taken.
+    interrupted: Mutex<Vec<Record>>,
 }
 
 // ---------------------------
 //   History impl
 // ---------------------------
 impl History {
-    /// Open (or create) the database, and mark what a stop interrupted.
+    /// Open (or create) the database, and mark what a stop interrupted (kept for take_interrupted).
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
         let db = Connection::open(path)?;
         db.pragma_update(None, "journal_mode", "WAL")?;
         db.pragma_update(None, "synchronous", "NORMAL")?;
         db.execute_batch(SCHEMA)?;
+        let has_progress: bool = db.query_row(
+            "SELECT COUNT(*) > 0 FROM pragma_table_info('operations') WHERE name = 'progress'",
+            [],
+            |row| row.get(0),
+        )?;
+        if !has_progress {
+            db.execute_batch("ALTER TABLE operations ADD COLUMN progress TEXT")?;
+        }
+        let interrupted = {
+            let mut statement = db.prepare(&format!(
+                "SELECT {COLUMNS} FROM operations WHERE status IN (?1, ?2) ORDER BY id"
+            ))?;
+            let rows = statement.query_map(params![QUEUED, RUNNING], record)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
         db.execute(
             "UPDATE operations SET status = ?1, ended = COALESCE(ended, ?2) WHERE status IN (?3, ?4)",
             params![INTERRUPTED, now(), QUEUED, RUNNING],
         )?;
-        Ok(Self { db: Mutex::new(db) })
+        Ok(Self {
+            db: Mutex::new(db),
+            interrupted: Mutex::new(interrupted),
+        })
+    }
+
+    /// The operations a stop interrupted (as they were then), once: later calls get none.
+    pub fn take_interrupted(&self) -> Vec<Record> {
+        std::mem::take(&mut *self.interrupted.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The connection.
@@ -164,7 +195,8 @@ impl History {
         Ok(db.last_insert_rowid())
     }
 
-    /// Save the state of an operation; the log, when given, keeps its last LOG_LINES lines.
+    /// Save the state of an operation; the log, when given, keeps its last LOG_LINES lines. An
+    /// ended one loses its progress.
     pub fn update(&self, id: i64, row: &OpRow, log: Option<&[String]>) -> rusqlite::Result<()> {
         let summary = row.summary.as_ref().map(Value::to_string);
         let db = self.db();
@@ -172,6 +204,9 @@ impl History {
             "UPDATE operations SET status = ?1, started = ?2, ended = ?3, attempt = ?4, summary = ?5, error = ?6, error_code = ?7 WHERE id = ?8",
             params![row.status, row.started, row.ended, row.attempt, summary, row.error, row.error_code, id],
         )?;
+        if DONE.contains(&row.status.as_str()) {
+            db.execute("UPDATE operations SET progress = NULL WHERE id = ?1", params![id])?;
+        }
         if let Some(log) = log {
             let start = log.len().saturating_sub(LOG_LINES);
             db.execute(
@@ -179,6 +214,16 @@ impl History {
                 params![log[start..].join("\n"), id],
             )?;
         }
+        Ok(())
+    }
+
+    /// Save the state of a running operation with its progress.
+    pub fn save_progress(&self, id: i64, row: &OpRow, progress: &Value) -> rusqlite::Result<()> {
+        self.update(id, row, None)?;
+        self.db().execute(
+            "UPDATE operations SET progress = ?1 WHERE id = ?2",
+            params![progress.to_string(), id],
+        )?;
         Ok(())
     }
 
@@ -220,7 +265,7 @@ impl History {
             params![id],
             |row| {
                 let mut found = record(row)?;
-                let log: Option<String> = row.get(13)?;
+                let log: Option<String> = row.get(14)?;
                 found.log = Some(
                     log.filter(|l| !l.is_empty())
                         .map_or_else(Vec::new, |l| l.split('\n').map(str::to_string).collect()),
@@ -290,9 +335,10 @@ impl History {
 // ---------------------------
 //   record
 // ---------------------------
-/// A row of COLUMNS as a Record, with its summary decoded.
+/// A row of COLUMNS as a Record, with its summary and progress decoded.
 fn record(row: &Row<'_>) -> rusqlite::Result<Record> {
     let summary: Option<String> = row.get(10)?;
+    let progress: Option<String> = row.get(13)?;
     Ok(Record {
         id: row.get(0)?,
         row: OpRow {
@@ -309,6 +355,7 @@ fn record(row: &Row<'_>) -> rusqlite::Result<Record> {
             error: row.get(11)?,
             error_code: row.get(12)?,
         },
+        progress: progress.and_then(|p| serde_json::from_str(&p).ok()),
         log: None,
     })
 }
@@ -360,6 +407,42 @@ mod tests {
         let reopened = History::open(&dir.path().join("h.db")).unwrap();
         assert_eq!(reopened.get(second).unwrap().unwrap().row.status, INTERRUPTED);
         assert!(reopened.get(second).unwrap().unwrap().log.unwrap().is_empty());
+    }
+
+    #[test]
+    fn progress_and_interrupted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("h.db");
+        // A database from before the progress column gains it.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(&SCHEMA.replace(",\n    progress TEXT", ""))
+            .unwrap();
+        let history = History::open(&path).unwrap();
+        assert!(history.take_interrupted().is_empty());
+        let running = history.add(&row("backup", "p1", RUNNING)).unwrap();
+        history
+            .save_progress(running, &row("backup", "p1", RUNNING), &json!({"phase": "backup"}))
+            .unwrap();
+        assert_eq!(
+            history.get(running).unwrap().unwrap().progress,
+            Some(json!({"phase": "backup"}))
+        );
+        let ended = history.add(&row("check", "", RUNNING)).unwrap();
+        history.save_progress(ended, &row("check", "", RUNNING), &json!({})).unwrap();
+        history.update(ended, &row("check", "", SUCCESS), None).unwrap();
+        assert!(history.get(ended).unwrap().unwrap().progress.is_none());
+        drop(history);
+        let reopened = History::open(&path).unwrap();
+        let interrupted = reopened.take_interrupted();
+        assert_eq!(interrupted.len(), 1);
+        assert_eq!(interrupted[0].id, running);
+        assert_eq!(interrupted[0].row.status, RUNNING);
+        assert_eq!(interrupted[0].progress, Some(json!({"phase": "backup"})));
+        assert!(reopened.take_interrupted().is_empty());
+        let now_row = reopened.get(running).unwrap().unwrap();
+        assert_eq!(now_row.row.status, INTERRUPTED);
+        assert_eq!(serde_json::to_value(&now_row).unwrap()["progress"]["phase"], "backup");
     }
 
     #[test]

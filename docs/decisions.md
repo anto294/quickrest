@@ -67,6 +67,12 @@ A plan chooses a storage and a path inside it, and that path is its own restic r
 
 Storages differ: a local disk takes several backups at once, a small S3 bucket or a slow link only one. Each storage has its own maximum of plans at once, and the node has a global one; a plan starts only when both have room. Operations of the same plan never run together, so restic's locks never fight.
 
+## Interrupted backups resume, at most three times
+
+A long first backup can take days, and a host restarts in the meantime. The progress of every running operation is saved in history.db every 5 seconds; a stop of quickrest leaves its operations there as they were, and the next start queues each interrupted backup again before the scheduler runs (plans with `resume`, on by default). restic itself does not upload again what the interrupted run had already indexed, so a resume costs a new scan, not a new upload. A backup interrupted three times in a row is not queued again: one that brings the host down (memory, a crash) must not do it at every start.
+
+While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
+
 ## Interactive schedules
 
 Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.
