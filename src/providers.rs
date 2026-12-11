@@ -185,19 +185,16 @@ mod tests {
     }
 
     #[test]
-    fn every_kind_has_a_grade() {
-        let (bytes, _) = assets::get("support.json").expect("support.json is embedded");
-        let support: serde_json::Value = serde_json::from_slice(bytes).expect("support.json is valid");
-        let grades = support["grades"].as_object().unwrap();
+    fn every_kind_has_a_grade_in_the_docs() {
+        let doc = include_str!("../docs/storages.md");
+        let (_, doc) = doc.split_once("## Every kind").expect("docs/storages.md lists every kind");
         for kind in kinds().into_iter().chain(["local", "rest"]) {
-            let grade = grades.get(kind).and_then(serde_json::Value::as_str);
+            let row = doc
+                .lines()
+                .find(|line| line.contains(&format!("(`{kind}`) |")))
+                .unwrap_or_else(|| panic!("{kind} is not in docs/storages.md"));
+            let grade = row.split('|').nth(2).map(str::trim);
             assert!(matches!(grade, Some("A" | "B" | "C" | "D")), "{kind} has no grade");
-        }
-        for (kind, _) in support["tested"].as_object().unwrap() {
-            assert!(grades.contains_key(kind), "{kind} is tested but unknown");
-        }
-        for grade in ["A", "B", "C", "D"] {
-            assert!(support["reasons"][grade].is_string(), "{grade} has no reason");
         }
     }
 }

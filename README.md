@@ -22,7 +22,7 @@ A secure web UI for [restic](https://restic.net) backups, with [rclone](https://
 The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 
 - **Install and go:** restic and rclone are built from source and shipped inside quickrest (`.deb`, `.rpm`, Arch, tarball, Docker).
-- **Storages** (local, SFTP, REST server, S3, B2, Azure, Google Cloud Storage, Swift and every rclone backend) set up with a guided flow. A **green dot** marks what was tested successfully, so what was never checked stands out.
+- **Storages** (local, SFTP, REST server, S3, B2, Azure, Google Cloud Storage, Swift and every rclone backend) set up with a guided flow. A **green dot** marks what was tested successfully, so what was never checked stands out. [docs/storages.md](docs/storages.md) says how fit each kind is for backups and which were tried end to end.
 - **Plans** in clear steps: each plan has **its own restic repository** on a storage of your choice, with interactive schedules for backups, prune and checks, visual retention and optional replicas (3-2-1).
 - **Concurrency limits** per storage and for the whole node.
 - **One global encryption key**, which any plan can replace with its own, and a **recovery kit** to save at first start.

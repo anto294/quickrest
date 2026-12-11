@@ -15,7 +15,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Settings, System: the versions of QuickRest, restic and rclone, the host, time zone and uptime, whether it runs as root, the space of each filesystem quickrest writes to (configuration, repositories, restores), the size of the history, and what the checks at the start found.
 - A new plan can start from a template: home folders, server settings, services and apps, Docker volumes, each with its folders (those `BACKUP_ROOTS` allows), filters, schedule and retention; a template whose folders are not allowed says which it needs.
 - Plans, several at once: tick plans in the list to back them up, pause or resume them together; filter the list by tag, and a plan's tags show on its row.
-- Each kind of storage shows how fit it is for backups, from A (made for it) to D (not advised), with why, and a mark when it was tried end to end with QuickRest; the best are offered first.
+- docs/storages.md: how fit each kind of storage is for backups, from A (made for it) to D (not advised), with why, and which kinds were tried end to end with QuickRest. The open protocols (S3, SFTP, FTP, SMB, WebDAV) show a plain icon instead of a monogram.
 - Activity, Log: show one source only, the audit of every change first, and export what is shown to CSV.
 - Export to CSV: the plans (state, what, where, schedule, retention, last and next run, size, last restore test) and the operations of Activity. A cell a spreadsheet would run as a formula is written as text.
 - What changed between two snapshots: a "Changes" link on each snapshot compares it with the one before, and any two can be compared; the files added, changed and removed, the bytes, and each path, a file to download.

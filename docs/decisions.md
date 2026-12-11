@@ -135,7 +135,7 @@ Neither holds the login nor the TLS certificate: they belong to the install, and
 
 ## A storage kind's grade is a judgement; "tested" is only what was tried
 
-rclone offers some fifty backends, and they are not equal under restic: object storage and a server of one's own are made for it, a consumer drive throttles many small files or caps a day's upload, and some are download sites or experimental. `web/support.json` gives each kind a grade from A to D with the reason, and a note where a limit is known; the grid offers the best first. Apart from it, `tested` lists only the kinds tried end to end with quickrest (when, and what: backup, restore, check…), so the page never presents a grade as a test. A test fails when a backend of `providers.json` has no grade.
+rclone offers some fifty backends, and they are not equal under restic: object storage and a server of one's own are made for it, a consumer drive throttles many small files or caps a day's upload, and some are download sites or experimental. `docs/storages.md` gives each kind a grade from A to D with the reason, and a note where a limit is known. Apart from it, a table lists only the kinds tried end to end with quickrest (when, and what: backup, restore, check…), so a grade is never presented as a test. Both stay in the documentation, not in the page: the grid offers every kind alike, and a judgement written once does not age silently in the interface. A test fails when a backend of `providers.json` has no grade there.
 
 ## CSV exports are made in the page, and never run as formulas
 

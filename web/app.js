@@ -70,13 +70,11 @@ async function loadAuth() {
   return answer.ok;
 }
 
-// The rclone providers (web/providers.json), their logos (web/brands.json) and how fit and
-// tried each kind is (web/support.json), read once.
+// The rclone providers (web/providers.json) and their logos (web/brands.json), read once.
 async function loadProviders() {
   if (STATE.providers) return STATE.providers;
-  const [providers, brands, support] = await Promise.all([fetch("/static/providers.json"), fetch("/static/brands.json"), fetch("/static/support.json")]);
+  const [providers, brands] = await Promise.all([fetch("/static/providers.json"), fetch("/static/brands.json")]);
   STATE.brands = brands.ok ? await brands.json() : { backends: {}, s3: {} };
-  STATE.support = support.ok ? await support.json() : { grades: {}, reasons: {}, notes: {}, tested: {} };
   STATE.providers = providers.ok ? (await providers.json()).providers : [];
   return STATE.providers;
 }
