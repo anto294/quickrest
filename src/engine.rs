@@ -588,6 +588,11 @@ impl Engine {
         })
     }
 
+    /// Whether a hold is in force: the state is being replaced.
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
     /// Cancel a queued or running operation and wait for its end; whether there was one.
     pub async fn cancel(&self, id: i64) -> bool {
         let Some(op) = self.active(id) else {
@@ -2236,12 +2241,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (engine, repo, plan) = setup(dir.path()).await;
         let hold = engine.hold().await.expect("nothing runs");
+        assert!(engine.is_held());
         assert!(engine.hold().await.is_none(), "one hold at a time");
         assert!(matches!(
             engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null).await,
             Err(SubmitError::Held)
         ));
         drop(hold);
+        assert!(!engine.is_held());
         let op = engine
             .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))
             .await

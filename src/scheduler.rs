@@ -217,6 +217,11 @@ impl Scheduler {
             self.log(&format!("ERROR: no copy of the state while it cannot be read: {broken}"));
             return Err("config_broken".into());
         }
+        // An import or a restore is replacing the state: a copy now could catch half of it.
+        if self.engine.is_held() {
+            self.log("No copy of the state now: it is being replaced");
+            return Err("state_changing".into());
+        }
         let settings = self.engine.store.config().settings.clone();
         let (store, history, host) = (
             Arc::clone(&self.engine.store),
@@ -437,6 +442,21 @@ mod tests {
         let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(logs.iter().any(|l| l.contains("older removed")), "{logs:?}");
         assert!(logs.iter().any(|l| l.contains("cannot copy the state")), "{logs:?}");
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn no_copy_while_the_state_is_replaced() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let (clock, _) = clock(at(0, 15));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        let hold = engine.hold().await.unwrap();
+        scheduler.tick(at(0, 15)).await;
+        assert!(crate::selfbackup::Copies::new(dir.path()).list().is_empty());
+        drop(hold);
+        scheduler.tick(at(0, 15)).await;
+        assert_eq!(crate::selfbackup::Copies::new(dir.path()).list().len(), 1);
         engine.stop().await;
     }
 
