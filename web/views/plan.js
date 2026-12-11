@@ -321,7 +321,7 @@ async function planPage(view, id, tab) {
     button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
     menu(t("action.more"), [
       plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
-      [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)],
+      plan.forget ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
       [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],

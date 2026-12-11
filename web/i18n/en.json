@@ -270,6 +270,7 @@
   "error.restore_roots_unset": "RESTORE_ROOTS is not set.",
   "error.restore_test_failed": "The restore test failed.",
   "error.retention_empty": "The retention keeps nothing: set at least one value.",
+  "error.retention_forever": "This plan keeps every snapshot forever: there is no retention to apply.",
   "error.save_failed": "The change could not be saved.",
   "error.secret_invalid": "Not a valid secret (at most {limit} characters).",
   "error.setup_required": "The setup is not done.",

@@ -1431,6 +1431,10 @@ impl Engine {
             .plan(op.plan.as_deref().unwrap_or_default())
             .cloned()
             .ok_or_else(|| OpError::failed("plan_unknown", ""))?;
+        // A plan kept forever has counts saved for a change of mind, never to be applied.
+        if !plan.forget {
+            return Err(OpError::failed("retention_forever", ""));
+        }
         if plan.retention.empty() {
             return Err(OpError::failed("retention_empty", ""));
         }
@@ -2316,6 +2320,20 @@ mod tests {
             engine.submit(PRUNE, &repo, None, "manual", Value::Null).await,
             Err(SubmitError::ShuttingDown)
         ));
+    }
+
+    /// A plan kept forever refuses its retention run by hand: the counts it keeps for a
+    /// change of mind are never applied.
+    #[tokio::test]
+    async fn a_plan_kept_forever_is_never_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let disk = engine.store.config().storages[0].id.clone();
+        let extra =
+            json!({"forget": false, "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}});
+        let plan = plan_on(&engine.store, dir.path(), &disk, "forever", extra).await;
+        let op = run(&engine, FORGET, &plan.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("retention_forever"));
     }
 
     #[tokio::test]

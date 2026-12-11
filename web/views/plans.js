@@ -71,7 +71,8 @@ function menu(label, items) {
     }
   }, "ghost");
   toggleButton.setAttribute("aria-haspopup", "menu");
-  for (const [text, iconName, action, cls] of items) {
+  // An item left out is null.
+  for (const [text, iconName, action, cls] of items.filter(Boolean)) {
     list.append(el("button", { type: "button", role: "menuitem", class: cls || "", onclick: (e) => {
       e.stopPropagation();
       list.hidden = true;

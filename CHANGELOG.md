@@ -36,6 +36,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- "Apply the retention now" on a plan that removes no snapshot ran restic forget with the counts saved for it, removing snapshots; it is now refused (`retention_forever`) and no longer offered.
 - Security: a path of the API with an escaped character (`%`) is refused by the gateway and the core; one could reach a key endpoint without the password asked again.
 - No copy of the state is made while `config.json` or `secrets.json` cannot be read: the copies of the empty state pushed the good ones out. An import or a restore now mends such an install, keeping the unreadable files as `config.json.broken` and `secrets.json.broken`.
 - An import or a restore holds every new operation until it is done, so no scheduled backup starts on a state or a history being replaced.
