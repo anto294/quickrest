@@ -601,6 +601,12 @@ async function backupPane(pane) {
   const schedule = schedulePicker(s.state_copy_schedule ?? "15 0 * * *", false);
   const keep = numberInput(s.state_copies ?? 14, 0, 365);
   const save = button(t("action.save"), async () => {
+    // An empty box is not 0 (no copies at all): it must be said in a number.
+    if (keep.value.trim() === "") {
+      error.textContent = `${t("selfbackup.copies_keep")}: ${t("error.required")}`;
+      keep.focus();
+      return;
+    }
     if (await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, root, error)) toast(t("message.saved"), "ok");
   }, "secondary small", "check");
   const copyNow = button(t("action.copy_now"), async () => {
