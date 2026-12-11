@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-11
+
 ### Added
 
 - Deleting snapshots on a plan's page, and saving a plan whose retention may remove more than before, ask for the password (and the one-time code when it is on) again, as the console's commands that change a repository do.
@@ -113,6 +115,7 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/anto294/quickrest/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anto294/quickrest/releases/tag/v0.1.0
