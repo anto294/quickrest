@@ -43,6 +43,51 @@ function newPlanDocument() {
   };
 }
 
+// The templates a new plan can start from: [key, icon, what changes in the new document].
+// Each one's paths are kept only where BACKUP_ROOTS allows them.
+const PLAN_TEMPLATES = [
+  ["home", "folder", { paths: ["/home"], excludes: ["**/.cache", "**/node_modules", "**/.local/share/Trash", "**/*.tmp"], schedule: "0 2 * * *", retention: RETENTION_PRESETS[1][1] }],
+  ["settings", "settings", { paths: ["/etc", "/root"], excludes: [], schedule: "30 2 * * *", retention: RETENTION_PRESETS[2][1] }],
+  ["services", "server", { paths: ["/srv", "/opt"], excludes: ["**/cache", "**/*.tmp"], schedule: "0 3 * * *", retention: RETENTION_PRESETS[1][1] }],
+  ["docker", "storage", { paths: ["/var/lib/docker/volumes"], excludes: [], schedule: "0 3 * * *", retention: RETENTION_PRESETS[1][1] }],
+];
+
+// Whether BACKUP_ROOTS lets a plan back up path: it is a root or inside one.
+function allowedPath(path) {
+  return STATE.config.roots.backup.some((root) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));
+}
+
+// A new plan's document from a template: its name, the paths BACKUP_ROOTS allows, its filters, schedule and retention.
+function templateDocument(key) {
+  const draft = newPlanDocument();
+  const found = PLAN_TEMPLATES.find(([k]) => k === key);
+  if (!found) return draft;
+  const values = found[2];
+  draft.name = t(`template.${key}`);
+  draft.path = pathOfName(draft.name);
+  draft.paths = values.paths.filter(allowedPath);
+  draft.excludes = [...values.excludes];
+  draft.schedule = values.schedule;
+  draft.retention = { ...values.retention };
+  return draft;
+}
+
+// The templates to start from, as small cards: one not allowed by BACKUP_ROOTS says which folder it needs.
+function templatePicker(chosen, pick) {
+  const cards = PLAN_TEMPLATES.map(([key, iconName, values]) => {
+    const allowed = values.paths.filter(allowedPath);
+    const node = el("button", { type: "button", class: `template${chosen === key ? " on" : ""}`, disabled: !allowed.length, onclick: () => pick(key) },
+      el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`template.${key}`) })),
+      el("small", { class: "muted", text: allowed.length ? t(`template.${key}_help`) : t("template.not_allowed", { paths: values.paths.join(", ") }) }));
+    if (!allowed.length) node.title = t("template.not_allowed", { paths: values.paths.join(", ") });
+    return node;
+  });
+  cards.push(el("button", { type: "button", class: `template${chosen ? "" : " on"}`, onclick: () => pick("") },
+    el("span", { class: "template-head" }, icon("plus"), el("strong", { text: t("template.blank") })),
+    el("small", { class: "muted", text: t("template.blank_help") })));
+  return el("section", { class: "templates", "aria-label": t("template.title") }, el("h2", { class: "templates-title", text: t("template.title") }), el("div", { class: "template-list" }, cards));
+}
+
 // A random key for a repository: 32 letters and digits from the browser's random source.
 function randomKey() {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
@@ -387,9 +432,16 @@ async function savePlan(draft, id, root, errorBox) {
 // ---------------------------
 
 // The page of a new plan: one step at a time, then a summary.
-async function planEditorPage(view) {
+async function planEditorPage(view, template = "") {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
-  const draft = newPlanDocument();
+  const draft = templateDocument(template);
+  // The templates, over the first step only.
+  const picker = STATE.config.roots.backup.length
+    ? templatePicker(template, (key) => {
+      clear(view);
+      planEditorPage(view, key);
+    })
+    : null;
   const sections = planSections(draft, true);
   const steps = [...sections, ["summary", t("plan.step_summary"), el("div")]];
   let current = 0;
@@ -429,7 +481,7 @@ async function planEditorPage(view) {
     current = Math.max(0, Math.min(steps.length - 1, index));
     clear(rail);
     steps.forEach(([key, label], i) => rail.append(el("li", { class: i === current ? "on" : i < current ? "done" : "" }, button(label, () => show(i), "link"))));
-    clear(body).append(el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
+    clear(body).append(current === 0 ? picker : null, el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
     back.hidden = current === 0;
     next.hidden = current === steps.length - 1;
     save.hidden = saveRun.hidden = current !== steps.length - 1;

@@ -3302,3 +3302,70 @@ dialog.dialog::backdrop {
     align-items: flex-start;
   }
 }
+
+/* ---------------------------
+   New plan: the templates to start from
+   --------------------------- */
+.templates {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  padding-bottom: 1rem;
+  margin-bottom: 0.4rem;
+  border-bottom: 1px solid var(--border);
+}
+
+.templates-title {
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.template-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(11rem, 100%), 1fr));
+  gap: 0.6rem;
+}
+
+.template {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0.3rem;
+  min-height: 0;
+  padding: 0.65rem 0.8rem;
+  background: var(--surface-2);
+  color: var(--text);
+  border: 1px solid var(--border);
+  text-align: start;
+  white-space: normal;
+}
+
+.template:hover:not(:disabled) {
+  border-color: var(--muted);
+}
+
+.template.on {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+.template:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.template-head {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.template-head .icon {
+  color: var(--accent);
+}
+
+.template small {
+  font-weight: 400;
+}

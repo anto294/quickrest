@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Finished operations can be removed from the history (Activity, several at once, or from an operation's details); queued or running ones never. Each removal is in the audit log.
 - Find a lost file: type a part of its name (or a pattern such as `*.pdf`) and every version the plan's backups hold is listed, one per change, with the backups that keep it; download it, or restore it into a new folder. From the dashboard, a plan's page and the search.
 - Search everything with Ctrl+K (⌘K) or the search button: pages, plans, storages and the common actions (back up a plan now, find a file, new plan, add a storage).
+- A new plan can start from a template: home folders, server settings, services and apps, Docker volumes, each with its folders (those `BACKUP_ROOTS` allows), filters, schedule and retention; a template whose folders are not allowed says which it needs.
 - Plans, several at once: tick plans in the list to back them up, pause or resume them together; filter the list by tag, and a plan's tags show on its row.
 - Export to CSV: the plans (state, what, where, schedule, retention, last and next run, size, last restore test) and the operations of Activity. A cell a spreadsheet would run as a formula is written as text.
 - What changed between two snapshots: a "Changes" link on each snapshot compares it with the one before, and any two can be compared; the files added, changed and removed, the bytes, and each path, a file to download.
