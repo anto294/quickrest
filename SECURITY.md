@@ -23,4 +23,5 @@ The core needs root to read and restore a whole system, so everything is built t
 - **Requests.** Every change needs a header other sites cannot send and a matching origin; cross-site fetches are refused.
 - **Headers.** A strict Content Security Policy (no inline script or style), no framing, no sniffing, no referrer, same-origin opener and resource policies, and no server version.
 - **Page.** Plain JavaScript without a build step and without `innerHTML` for anything that comes from the server.
+- **Supply chain.** Every GitHub Action is pinned to a full commit; CodeQL, OpenSSF Scorecard, a dependency review on every pull request, `cargo-deny` (advisories, licenses, sources: crates.io only) on every change and a daily audit of the Rust crates and of the engine's Go modules (`govulncheck`). Releases are built in GitHub Actions, reproducible, with SHA256SUMS, SBOMs (CycloneDX for the crates, SPDX for the engine) and a signed build provenance: `gh attestation verify <file> --repo anto294/quickrest`.
 - **Code.** `unsafe` is denied except for a single `setsid` call; TLS uses rustls with post-quantum key exchange.

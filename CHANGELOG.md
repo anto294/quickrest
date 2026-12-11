@@ -26,6 +26,8 @@ First public commit, under heavy development: not tested against real restic rep
 
 ### Changed
 
+- GitHub workflows for an audited supply chain: pinned actions, CodeQL, Scorecard, dependency review, `cargo-deny` (`deny.toml`), coverage, the oldest supported Rust, checks of the page scripts, a daily audit, workflow lint, and a release workflow that signs static x86_64 and aarch64 builds with their SBOMs.
+
 - `GET /api/v1/browse` lists the files of a folder too, with their sizes, for the plan's file tree.
 - The login asks for the one-time code only after a right password, when the second factor is on (`code_required`); a wrong code answers `wrong_code`.
 

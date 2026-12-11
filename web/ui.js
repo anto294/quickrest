@@ -1,6 +1,6 @@
 "use strict";
 
-// The building blocks of the page: DOM nodes (never innerHTML with what the server
+// The building blocks of the page: DOM nodes (never HTML parsed from what the server
 // sends), the API, formats, toasts, the dialog and the side panel, form fields and charts.
 
 // ---------------------------
