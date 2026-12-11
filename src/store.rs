@@ -100,6 +100,8 @@ struct State {
     config: Arc<Config>,
     /// The secrets.
     vault: Vault,
+    /// Why config.json cannot be read, when it cannot.
+    error: Option<String>,
 }
 
 // ---------------------------
@@ -121,8 +123,6 @@ pub struct Store {
     state: RwLock<State>,
     /// One change at a time.
     save_lock: tokio::sync::Mutex<()>,
-    /// Why config.json cannot be read, when it cannot.
-    error: Option<String>,
     /// What was dropped from config.json when it was read.
     pub load_problems: Vec<Problem>,
 }
@@ -168,9 +168,9 @@ impl Store {
             state: RwLock::new(State {
                 config: Arc::new(config),
                 vault,
+                error,
             }),
             save_lock: tokio::sync::Mutex::new(()),
-            error,
             load_problems,
         }
     }
@@ -197,7 +197,8 @@ impl Store {
 
     /// Why nothing can be saved, or None.
     pub fn broken(&self) -> Option<String> {
-        self.error.clone().or_else(|| self.read().vault.error.clone())
+        let state = self.read();
+        state.error.clone().or_else(|| state.vault.error.clone())
     }
 
     /// The hook programs present now (blocking).
@@ -580,6 +581,18 @@ impl Store {
             replace: Some(secrets),
             ..Change::default()
         };
+        // A broken install is what a copy is for: both files are replaced whole, so what
+        // could not be read stops mattering. It is kept aside first, never lost.
+        if self.broken().is_some() {
+            let files = [self.path.clone(), self.read().vault.path().to_path_buf()];
+            tokio::task::spawn_blocking(move || keep_aside(&files))
+                .await
+                .map_err(|err| StoreError::Io(io::Error::other(err)))?
+                .map_err(StoreError::Io)?;
+            let mut state = self.write();
+            state.error = None;
+            state.vault.error = None;
+        }
         self.save(restored, change, Some(tokens)).await?;
         Ok(summary)
     }
@@ -880,6 +893,22 @@ fn plan_keys(plan: &Plan, old: Option<&Plan>, data: &Value, vault: &Vault) -> (B
         }
     }
     (keys, problems)
+}
+
+// ---------------------------
+//   keep_aside
+// ---------------------------
+/// Copy each file that exists to <name>.broken (blocking), so a restore over a broken
+/// install never destroys what someone may still want to read by hand.
+fn keep_aside(files: &[PathBuf]) -> io::Result<()> {
+    for file in files {
+        if file.exists() {
+            let mut aside = file.as_os_str().to_owned();
+            aside.push(".broken");
+            std::fs::copy(file, PathBuf::from(aside))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1261,5 +1290,26 @@ pub mod tests {
         let store = store_in(dir.path());
         assert!(store.broken().is_none());
         assert_eq!(store.load_problems.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_copy_mends_a_broken_install_and_keeps_the_broken_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let good = store_in(dir.path());
+        good.set_global_key("k").await.unwrap();
+        let copy = good.state_document("host", "manual");
+        drop(good);
+        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+        let store = store_in(dir.path());
+        assert!(store.broken().is_some());
+        store.replace_state(&copy).await.unwrap();
+        assert!(store.broken().is_none());
+        assert_eq!(store.vault().global_password(), "k");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.json.broken")).unwrap(),
+            "{nope"
+        );
+        assert!(dir.path().join("secrets.json.broken").exists());
+        assert!(store_in(dir.path()).broken().is_none());
     }
 }

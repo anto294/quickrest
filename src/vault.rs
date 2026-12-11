@@ -306,6 +306,11 @@ impl Vault {
         copy
     }
 
+    /// secrets.json.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// Apply a change and save it. Blocking.
     pub fn apply(&mut self, change: &Change) -> Result<(), VaultError> {
         if let Some(error) = &self.error {
