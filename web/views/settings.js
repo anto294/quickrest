@@ -535,7 +535,8 @@ function importState(file) {
 
 // Say what came back, then show it.
 async function stateBroughtBack(result) {
-  toast(t("selfbackup.brought_back", { plans: result.plans, storages: result.storages, before: result.before }), "ok");
+  const said = result.before ? "selfbackup.brought_back" : "selfbackup.brought_back_broken";
+  toast(t(said, { plans: result.plans, storages: result.storages, before: result.before }), "ok");
   for (const problem of result.problems || []) toast(problemText(problem), "warning");
   await refresh();
 }

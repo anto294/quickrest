@@ -211,6 +211,11 @@ impl Scheduler {
 
     /// Make a copy of quickrest's own state, and keep only the newest of them; logged.
     pub async fn copy_state(&self, reason: &str) -> Result<String, String> {
+        // A broken install runs on an empty state: its copy would push the good ones out.
+        if let Some(broken) = self.engine.store.broken() {
+            self.log(&format!("ERROR: no copy of the state while it cannot be read: {broken}"));
+            return Err("config_broken".into());
+        }
         let settings = self.engine.store.config().settings.clone();
         let (store, history, host) = (
             Arc::clone(&self.engine.store),
@@ -431,6 +436,30 @@ mod tests {
         let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(logs.iter().any(|l| l.contains("older removed")), "{logs:?}");
         assert!(logs.iter().any(|l| l.contains("cannot copy the state")), "{logs:?}");
+        engine.stop().await;
+    }
+
+    #[tokio::test]
+    async fn no_copy_of_a_state_that_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+        let (restic, _) = fake_restic(dir.path());
+        let engine = Engine::new(
+            Arc::new(store_in(dir.path())),
+            Arc::new(restic),
+            LogBuffer::new(1000, false),
+            "h",
+            dir.path().join("tmp"),
+            false,
+        );
+        assert!(engine.store.broken().is_some());
+        let (clock, _) = clock(at(0, 15));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        scheduler.tick(at(0, 15)).await;
+        assert!(scheduler.copy_state("manual").await.is_err());
+        assert!(crate::selfbackup::Copies::new(dir.path()).list().is_empty());
+        let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(logs.iter().any(|l| l.contains("no copy of the state")), "{logs:?}");
         engine.stop().await;
     }
 

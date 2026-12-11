@@ -758,6 +758,7 @@
   "security.totp_scan": "Add this secret to an authenticator app, then enter a code it shows.",
   "security.username": "Username",
   "selfbackup.brought_back": "Done: {plans} plans, {storages} storages. The state from before is in copy {before}.",
+  "selfbackup.brought_back_broken": "Done: {plans} plans, {storages} storages. The files that could not be read are kept as config.json.broken and secrets.json.broken.",
   "selfbackup.copied": "Copy made.",
   "selfbackup.copies_keep": "Copies kept",
   "selfbackup.copies_keep_help": "The newest scheduled copies; older ones are removed. Copies made by hand or before a change stay until you remove them. 0 makes none.",

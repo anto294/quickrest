@@ -2001,18 +2001,29 @@ fn passphrase_of(data: &Value) -> Result<String, Response> {
     }
 }
 
-/// Copy the state before it is replaced, for reason; the answer when the copy fails.
-async fn copy_before(parts: &Arc<Parts>, reason: &'static str) -> Result<String, Response> {
+/// A copy of the state of now, made for reason; None when the state cannot be read (an
+/// empty state is not worth a copy: the unreadable files are kept aside by the restore).
+/// A failure is in the audit log as failure.
+async fn copy_before(parts: &Arc<Parts>, reason: &'static str, failure: &'static str) -> Result<Option<String>, Response> {
+    if parts.store.broken().is_some() {
+        return Ok(None);
+    }
     let (store, history, host) = (Arc::clone(&parts.store), Arc::clone(&parts.history), parts.host.clone());
     match blocking(move || selfbackup::copy_state(&store, &history, &host, reason, None)).await? {
-        Ok((name, _)) => Ok(name),
+        Ok((name, _)) => Ok(Some(name)),
         Err(err) => {
-            parts
-                .logs
-                .add(SOURCE_AUDIT, &format!("ERROR: cannot copy the state first: {err}"));
+            parts.logs.add(SOURCE_AUDIT, &format!("ERROR: {failure}: {err}"));
             Err(error(500, "state_copy_failed"))
         }
     }
+}
+
+/// Where the state before a change is: its copy, or the files kept aside.
+fn before_text(before: Option<&String>) -> String {
+    before.map_or_else(
+        || "the files that could not be read are kept as config.json.broken and secrets.json.broken".to_string(),
+        |name| format!("the state before it is in copy {name}"),
+    )
 }
 
 // ---------------------------
@@ -2082,7 +2093,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
     if let Err(code) = selfbackup::read_document(&document) {
         return error(409, code);
     }
-    let before = match copy_before(&parts, "before-import").await {
+    let before = match copy_before(&parts, "before-import", "cannot copy the state before the import").await {
         Ok(name) => name,
         Err(response) => return response,
     };
@@ -2091,7 +2102,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
             let host = document["host"].as_str().unwrap_or("?");
             parts.logs.add(
                 SOURCE_AUDIT,
-                &format!("State imported (made on {host}); the state before it is in copy {before}"),
+                &format!("State imported (made on {host}); {}", before_text(before.as_ref())),
             );
             summary["before"] = json!(before);
             Json(summary).into_response()
@@ -2119,11 +2130,15 @@ async fn get_state_copies(State(app): State<App>) -> Response {
 /// Make a copy of the state now.
 async fn post_state_copy(State(app): State<App>) -> Response {
     let parts = Arc::clone(&app.parts);
-    match copy_before(&parts, "manual").await {
-        Ok(name) => {
+    if parts.store.broken().is_some() {
+        return error(409, "config_broken");
+    }
+    match copy_before(&parts, "manual", "cannot copy the state").await {
+        Ok(Some(name)) => {
             parts.logs.add(SOURCE_AUDIT, &format!("State copied: {name}"));
             (StatusCode::CREATED, Json(json!({"name": name}))).into_response()
         }
+        Ok(None) => error(409, "config_broken"),
         Err(response) => response,
     }
 }
@@ -2177,7 +2192,7 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
     if with_history && history_file.is_none() {
         return error(409, "copy_has_no_history");
     }
-    let before = match copy_before(&parts, "before-restore").await {
+    let before = match copy_before(&parts, "before-restore", "cannot copy the state before the restore").await {
         Ok(before) => before,
         Err(response) => return response,
     };
@@ -2202,7 +2217,10 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
     let history_note = if with_history { " with its history" } else { "" };
     parts.logs.add(
         SOURCE_AUDIT,
-        &format!("State brought back from copy {name}{history_note}; the state before it is in copy {before}"),
+        &format!(
+            "State brought back from copy {name}{history_note}; {}",
+            before_text(before.as_ref())
+        ),
     );
     summary["before"] = json!(before);
     Json(summary).into_response()
