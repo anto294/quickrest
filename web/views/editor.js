@@ -475,8 +475,11 @@ function askReauthUnder(errorBox, wrong) {
       banner("warning", t("plan.reauth_retention")),
       box,
       wrong ? el("p", { class: "error", role: "alert", text: wrong }) : null);
+    // The form's own buttons step aside meanwhile: the panel's are the ones to use.
+    let aside = null;
     const finish = (value) => {
       panel.remove();
+      if (aside) aside.hidden = false;
       resolve(value);
     };
     const go_ = button(t("action.save"), () => finish(box.headers()), "danger", "key");
@@ -489,6 +492,11 @@ function askReauthUnder(errorBox, wrong) {
     panel.append(el("div", { class: "actions" }, button(t("action.cancel"), () => finish(null), "secondary"), go_));
     errorBox.textContent = "";
     errorBox.after(panel);
+    const next = panel.nextElementSibling;
+    if (next && next.classList.contains("actions")) {
+      aside = next;
+      aside.hidden = true;
+    }
     box.querySelector("input").focus();
   });
 }
