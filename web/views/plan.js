@@ -21,12 +21,24 @@ function planFacts(plan) {
     [t("plan.where"), el("span", {}, planWhere(plan), plan.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null)],
     [t("plan.schedule"), plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short")],
     [t("plan.next"), info.next ? `${when(info.next)} (${relative(info.next)})` : "—"],
+    [t("plan.size"), sizeText(plan)],
     [t("plan.retention"), describeRetention(plan.retention, plan.forget)],
     [t("plan.checks"), [plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null, plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null].filter(Boolean).join(" · ") || t("plan.no_checks")],
     [t("plan.last"), info.last ? el("span", {}, statusBadge(info.last.status), " ", when(info.last.ended)) : t("plan.never_run")],
     [t("plan.last_good"), info.last_good ? when(info.last_good.ended) : "—"],
     [t("plan.restorable"), el("span", { class: verified ? "ok" : "muted" }, verified ? icon("shield") : null, verifiedText)],
   ]);
+}
+
+// The last size measured of a plan's repository, what compression saves on it and the
+// compression mode the plan asks for.
+function sizeText(plan) {
+  const board = boardPlan(plan.id);
+  const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
+  if (!board.size) return el("span", {}, t("plan.size_unknown"), el("span", { class: "small muted", text: ` · ${mode}` }));
+  const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
+  const text = saved > 0 ? t("plan.size_saved", { size: bytes(board.size), saved, raw: bytes(board.uncompressed) }) : bytes(board.size);
+  return el("span", {}, text, el("span", { class: "small muted", text: ` · ${mode}` }));
 }
 
 // The charts of a plan's backups: repository size and data added per backup.

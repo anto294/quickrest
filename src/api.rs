@@ -1456,14 +1456,16 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
             last.insert(plan.id.clone(), (ended, good));
         }
         let mut summary = dashboard::summary(&config, &backups, &last, now, days);
-        // The last size measured of each plan's repository, older than the range too.
+        // The last size measured of each plan's repository, older than the range too, and
+        // what it would take without compression.
         for entry in summary["plans"].as_array_mut().into_iter().flatten() {
             let id = entry["id"].as_str().unwrap_or_default().to_string();
-            let stats = history.get_meta(&format!("stats:{id}"))?;
-            entry["size"] = stats
+            let stats = history
+                .get_meta(&format!("stats:{id}"))?
                 .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-                .and_then(|s| s.get("total_size").cloned())
                 .unwrap_or(Value::Null);
+            entry["size"] = stats.get("total_size").cloned().unwrap_or(Value::Null);
+            entry["uncompressed"] = stats.get("total_uncompressed_size").cloned().unwrap_or(Value::Null);
         }
         Ok::<_, rusqlite::Error>(summary)
     })
@@ -2385,7 +2387,10 @@ pub mod tests {
         );
         assert_eq!(board["days"].as_array().unwrap().len(), 7);
         assert_eq!(board["plans"][0]["state"], "ok");
-        assert_eq!(board["plans"][0]["size"], 1234);
+        assert_eq!(
+            (board["plans"][0]["size"].clone(), board["plans"][0]["uncompressed"].clone()),
+            (json!(1234), json!(2000))
+        );
         assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
         assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
         #[allow(clippy::cast_possible_truncation)]
