@@ -148,6 +148,9 @@ pub struct Updates {
     starter: Vec<String>,
     /// The last check's failure, until one works.
     failure: Mutex<Option<String>>,
+    /// What the last check that worked found (kept in the history too): the page asks every
+    /// few seconds, and must not wait on the database.
+    found: Mutex<Option<Value>>,
 }
 
 // ---------------------------
@@ -166,6 +169,11 @@ impl Updates {
             program.to_string_lossy().into_owned(),
             "update".into(),
         ];
+        let found = history
+            .get_meta(META_KEY)
+            .ok()
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok());
         Arc::new(Self {
             check: env_flag(env, "UPDATE_CHECK", true),
             from_ui: env_flag(env, "UPDATE_FROM_UI", false),
@@ -178,6 +186,7 @@ impl Updates {
             config_dir: config_dir.to_path_buf(),
             starter,
             failure: Mutex::new(None),
+            found: Mutex::new(found),
         })
     }
 
@@ -190,11 +199,7 @@ impl Updates {
 
     /// What was found by the last check that worked: {version, url, published, checked}.
     fn found(&self) -> Option<Value> {
-        self.history
-            .get_meta(META_KEY)
-            .ok()
-            .flatten()
-            .and_then(|text| serde_json::from_str(&text).ok())
+        self.found.lock().expect("not poisoned").clone()
     }
 
     /// Whether the latest release found is newer than this program.
@@ -212,7 +217,7 @@ impl Updates {
             .unwrap_or(Value::Null)
     }
 
-    /// The state for the page.
+    /// The state for the page (blocking: reads how the last update went).
     pub fn status(&self) -> Value {
         let found = self.found();
         let newer = Self::newer(found.as_ref());
@@ -248,8 +253,11 @@ impl Updates {
         *self.failure.lock().expect("not poisoned") = None;
         let mut kept = release;
         kept["checked"] = json!(history::now());
-        self.history
-            .set_meta(META_KEY, &kept.to_string())
+        *self.found.lock().expect("not poisoned") = Some(kept.clone());
+        let history = Arc::clone(&self.history);
+        tokio::task::spawn_blocking(move || history.set_meta(META_KEY, &kept.to_string()))
+            .await
+            .map_err(|err| err.to_string())?
             .map_err(|err| format!("cannot keep it: {err}"))
     }
 
@@ -578,9 +586,12 @@ mod tests {
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("999.0.0 is out")), "{lines:?}");
 
+        // What was found is read at the start: a check is due again.
+        History::open(&dir.path().join("h.db"))
+            .unwrap()
+            .set_meta(META_KEY, "{}")
+            .unwrap();
         let up = updates(dir.path(), &server(500, "{}".into()).await, false);
-        let history = Arc::clone(&up.history);
-        history.set_meta(META_KEY, "{}").unwrap();
         let stop = CancellationToken::new();
         let task = tokio::spawn(Arc::clone(&up).run(Arc::clone(&logs), stop.clone()));
         while up.failure.lock().unwrap().is_none() {

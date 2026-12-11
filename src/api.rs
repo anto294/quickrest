@@ -406,8 +406,11 @@ async fn get_status(State(app): State<App>) -> Response {
     let config = parts.store.config();
     let history = Arc::clone(&parts.history);
     let now = history::now();
-    let plans = blocking(move || {
-        config
+    // Everything that reads a file or the history waits off the event loop: a copy of the
+    // history (VACUUM INTO) can hold the database for seconds.
+    let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());
+    let reads = blocking(move || {
+        let plans = config
             .plans
             .iter()
             .map(|plan| {
@@ -425,10 +428,12 @@ async fn get_status(State(app): State<App>) -> Response {
                     .and_then(|v| serde_json::from_str::<Value>(&v).ok());
                 json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified})
             })
-            .collect::<Vec<_>>()
+            .collect::<Vec<_>>();
+        let kit = recovery::state(&store.config(), &store.vault(), &host);
+        (plans, kit, cron::zone(), updates.status())
     })
     .await;
-    let Ok(plans) = plans else {
+    let Ok((plans, kit, zone, update)) = reads else {
         return error(500, "internal_error");
     };
     Json(json!({
@@ -438,10 +443,10 @@ async fn get_status(State(app): State<App>) -> Response {
         "checks": checks_now(&parts),
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
-        "recovery_kit": recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host),
+        "recovery_kit": kit,
         "log_seq": parts.logs.last_seq(),
-        "zone": cron::zone(),
-        "update": parts.updates.status(),
+        "zone": zone,
+        "update": update,
     }))
     .into_response()
 }
@@ -1613,17 +1618,20 @@ async fn get_system(State(app): State<App>) -> Response {
             folders.push(path.clone());
         }
     }
-    let disks = blocking(move || disk_space(&folders)).await.unwrap_or_default();
-    let history_size = std::fs::metadata(parts.config_dir.join(crate::consts::HISTORY_DB))
-        .map(|m| m.len())
-        .ok();
+    let history_file = parts.config_dir.join(crate::consts::HISTORY_DB);
+    let (disks, history_size, zone) = blocking(move || {
+        let size = std::fs::metadata(history_file).map(|m| m.len()).ok();
+        (disk_space(&folders), size, cron::zone())
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({
         "version": *VERSION,
         "restic": restic.ok(),
         "rclone": rclone.ok(),
         "root": nix::unistd::geteuid().is_root(),
         "host": parts.host,
-        "zone": cron::zone(),
+        "zone": zone,
         "started": parts.started,
         "config_dir": config_dir,
         "history_size": history_size,
