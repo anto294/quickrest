@@ -38,7 +38,7 @@ use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK};
+use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
 use crate::paths::{browse, check_local_repo};
@@ -373,7 +373,12 @@ async fn get_status(State(app): State<App>) -> Response {
                 let next = (plan.enabled && !plan.schedule.is_empty())
                     .then(|| cron::parse(&plan.schedule).ok().and_then(|c| c.next(now as i64)))
                     .flatten();
-                json!({"id": plan.id, "last": last, "last_good": good, "next": next})
+                let verified = history
+                    .get_meta(&format!("verified:{}", plan.id))
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified})
             })
             .collect::<Vec<_>>()
     })
@@ -542,6 +547,7 @@ async fn repo_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "unlock" => UNLOCK,
         "stats" => STATS,
         "recovery" => RECOVERY,
+        "verify" => VERIFY,
         _ => return error(404, "not_found"),
     };
     if app.parts.store.config().repo(&id).is_none() {
@@ -2261,6 +2267,12 @@ pub mod tests {
             .filter(|s| s["tags"].as_array().unwrap().contains(&json!(CONFIG_TAG)))
             .collect();
         assert_eq!(saved.len(), 1);
+        // A restore test of the plan's newest snapshot shows in the status.
+        let (status, _, _) = call(socket, "POST", &format!("/api/v1/repos/{plan}/verify"), &[], "").await;
+        assert_eq!(status, 202);
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(parsed(&body)["plans"][0]["verified"]["files"], 1);
         // The page sees only the plan's snapshots.
         let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{plan}/snapshots"), &[], "").await;
         assert_eq!(parsed(&body).as_array().unwrap().len(), 2);

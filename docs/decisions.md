@@ -73,6 +73,10 @@ A long first backup can take days, and a host restarts in the meantime. The prog
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 
+## Restore tests read back, never write
+
+`restic check` proves the repository is sound; it does not prove a file comes back as it was. Every week by default (`verify_schedule`), each repository of a plan reads back five files chosen at random in the plan's newest snapshot with `restic dump`, hashing them as they come: nothing is written to disk, so a test cannot fill it or overwrite anything. restic checks every piece it reads; quickrest checks the size against the snapshot and, when the source file has not changed since (same size, same time to the nanosecond), its SHA-256 against the source's. A source is read only if it is a regular file inside the backup roots, as a real path. The page shows when each plan was last verified.
+
 ## Interactive schedules
 
 Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.

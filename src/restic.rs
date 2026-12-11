@@ -347,6 +347,60 @@ impl Restic {
         Ok((Running::new(command.spawn()?), redact))
     }
 
+    /// restic dump of one file of a snapshot, read as it comes: its size and SHA-256. Nothing
+    /// is kept; restic checks every piece it reads against the repository's own hashes.
+    pub async fn dump_hash(
+        &self,
+        target: &Target,
+        args: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<(u64, [u8; 32]), ResticError> {
+        use sha2::{Digest, Sha256};
+        let (mut running, redact) = self
+            .spawn(target, args, None)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let mut stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let errors = tokio::spawn(async move {
+            let mut text = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut text).await;
+            text
+        });
+        let mut hasher = Sha256::new();
+        let mut size: u64 = 0;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = tokio::select! {
+                read = stdout.read(&mut buffer) => read,
+                () = cancel.cancelled() => {
+                    running.stop(Signal::SIGINT).await;
+                    errors.abort();
+                    return Err(ResticError::cancelled());
+                }
+            };
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    hasher.update(&buffer[..count]);
+                    size += count as u64;
+                }
+            }
+        }
+        let status = tokio::select! {
+            status = running.wait() => status.map_err(|err| ResticError::new(&err.to_string(), "restic_failed"))?,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGINT).await;
+                return Err(ResticError::cancelled());
+            }
+        };
+        let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
+        let code = status.code().unwrap_or(-1);
+        if code != EXIT_OK {
+            return Err(ResticError::exited(&text, code, "restore_test_failed"));
+        }
+        Ok((size, hasher.finalize().into()))
+    }
+
     /// Run restic with input on its stdin (backup --stdin), its stdout kept: like run.
     pub async fn run_input(
         &self,
@@ -782,6 +836,31 @@ pub mod tests {
             assert_eq!((outcome.exit_code, summaries), (EXIT_OK, 1), "{url}: {:?}", outcome.stderr);
             let snapshots = restic.json(&to, &["snapshots"], &cancel).await.unwrap();
             assert_eq!(snapshots.as_array().unwrap().len(), 1, "{url}");
+            // A restore test compares restic's time of a file with the file's own.
+            let ls = ["ls".to_string(), "--json".into(), "latest".into()];
+            let listed = restic.run(&to, &ls, None, None, None, true, &cancel).await.unwrap();
+            let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+            let node: Value = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|n| n["name"] == "f.txt")
+                .unwrap();
+            let recorded = chrono::DateTime::parse_from_rfc3339(node["mtime"].as_str().unwrap()).unwrap();
+            let actual: chrono::DateTime<chrono::Utc> =
+                std::fs::metadata(data.join("f.txt")).unwrap().modified().unwrap().into();
+            assert_eq!(recorded, actual, "{url}");
+            let dump = [
+                "dump".to_string(),
+                "--".into(),
+                "latest".into(),
+                node["path"].as_str().unwrap().to_string(),
+            ];
+            let (size, hash) = restic.dump_hash(&to, &dump, &cancel).await.unwrap();
+            assert_eq!(size, 7);
+            assert_eq!(
+                hex::encode(hash),
+                "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73"
+            );
             // What the configuration's snapshots need: stdin, a tag filter, dump, forget by tag.
             let args: Vec<String> = ["backup", "--stdin", "--stdin-filename=c.json", "--tag=qr-config"]
                 .map(str::to_string)

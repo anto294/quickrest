@@ -115,6 +115,18 @@ pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, 
 }
 
 // ---------------------------
+//   readable_source
+// ---------------------------
+/// Whether path is a regular file (not a link) inside the backup roots, as a real path: one a
+/// restore test may read to compare with what restic gives back.
+pub fn readable_source(path: &str, roots: &[String]) -> bool {
+    clean_path(path).as_deref() == Some(path)
+        && within(path, roots)
+        && real_within(path, roots)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+// ---------------------------
 //   check_local_repo
 // ---------------------------
 /// For a local repository, check that its real path is inside REPO_ROOTS; other backends pass.

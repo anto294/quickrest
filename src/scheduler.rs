@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError};
+use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
 
 /// The minutes caught up after the loop fell behind.
 pub const CATCH_UP: i64 = 10;
@@ -99,7 +99,11 @@ impl Scheduler {
             });
         }
         for repo in &config.repos {
-            for (kind, expression) in [(PRUNE, &repo.prune_schedule), (CHECK, &repo.check_schedule)] {
+            for (kind, expression) in [
+                (PRUNE, &repo.prune_schedule),
+                (CHECK, &repo.check_schedule),
+                (VERIFY, &repo.verify_schedule),
+            ] {
                 if !expression.is_empty() {
                     result.push(Schedule {
                         key: format!("{kind}:{}", repo.id),
@@ -295,9 +299,15 @@ mod tests {
         let (clock, _) = clock(at(3, 0));
         let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
         let schedules = scheduler.schedules();
-        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules.len(), 3);
         assert_eq!(schedules[0].key, format!("plan:{plan}"));
         assert_eq!(schedules[1].key, format!("prune:{repo}"));
+        assert_eq!(schedules[2].key, format!("verify:{repo}"), "restore tests are on by default");
+        let store = Arc::clone(&engine.store);
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["verify_schedule"] = json!("");
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        assert_eq!(scheduler.schedules().len(), 2);
         scheduler.tick(at(3, 1)).await;
         assert_eq!(engine.active_count(), 0);
         scheduler.tick(at(3, 0)).await;

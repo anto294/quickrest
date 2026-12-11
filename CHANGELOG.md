@@ -23,6 +23,7 @@ First public commit, under heavy development: not tested against real restic rep
 - Storages (local, REST, rclone) replace repositories and remotes: each plan has its own repository, a storage and a path in it; replicas are more repositories on any storage. `config.json` is now version 2. The web UI still speaks the old API until its rewrite.
 - A limit of operations at once per storage, next to the global one.
 - The progress of a running operation (phase, totals, an estimate from the scan before) is saved every 5 seconds. A backup interrupted by a stop or a crash is queued again first at the next start (`resume`, per plan, on by default; at most three times in a row).
+- Restore tests: weekly by default (`verify_schedule`), a few random files of the newest snapshot are read back and compared with their unchanged sources; the status shows when each plan was last verified.
 - Tags starting with `qr-` are reserved; "latest" in a restore, a listing or a download is the plan's newest snapshot.
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.

@@ -33,6 +33,12 @@
 //! the last one saved there (history.db's meta "config_saved:<repo>"); the last CONFIG_KEEP are
 //! kept. A failure is a warning: the backup itself is there.
 //!
+//! A restore test (verify) reads back VERIFY_FILES files chosen at random in the plan's newest
+//! snapshot of a repository (restic dump, hashed as it comes, nothing written): restic checks
+//! each piece against the repository, the size must be the one in the snapshot and, when the
+//! source file did not change since (same size and time), its SHA-256 the source's. The
+//! outcome goes to history.db's meta "verified:<repo>".
+//!
 //! While an operation runs, its progress (with the phase, and for a backup an estimate of the
 //! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
 //! resume() queues again, before anything else, each backup a stop interrupted, when its plan
@@ -86,8 +92,14 @@ pub const STATS: &str = "stats";
 pub const KEY: &str = "key";
 /// A recovery key added to a repository that has none.
 pub const RECOVERY: &str = "recovery";
+/// A restore test: a few files of the newest snapshot read back and compared.
+pub const VERIFY: &str = "verify";
 /// The kinds that take a place among max_concurrent.
-const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK];
+const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
+/// The files a restore test reads back.
+const VERIFY_FILES: usize = 5;
+/// A file larger than this is not chosen by a restore test.
+const VERIFY_MAX_SIZE: u64 = 256 * 1024 * 1024;
 /// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// A failure hook run after a cancel gets this long.
@@ -628,6 +640,7 @@ impl Engine {
                 STATS => self.stats(&op).await,
                 KEY => self.key(&op).await,
                 RECOVERY => self.recovery(&op).await,
+                VERIFY => self.verify(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
@@ -1487,6 +1500,117 @@ impl Engine {
         result.map(|_| ())
     }
 
+    /// A restore test of the plan's newest snapshot in a repository: see the module's notes.
+    async fn verify(&self, op: &Operation) -> OpResult<()> {
+        let (repo, target) = self.repo(&op.repo)?;
+        let _slot = self.slot(VERIFY, &[&repo.storage], &op.cancel).await?;
+        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        self.start(op);
+        let tag = format!("--tag={}{}", config::PLAN_TAG_PREFIX, repo.plan);
+        let found = self
+            .restic
+            .json(&target, &["snapshots", &tag, "--latest=1"], &op.cancel)
+            .await?;
+        let Some(snapshot) = found
+            .as_array()
+            .and_then(|l| l.last())
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Err(OpError::failed("no_snapshot", ""));
+        };
+        // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling).
+        let mut seen: u64 = 0;
+        let mut chosen: Vec<Value> = Vec::new();
+        let mut on_json = |node: &Value| {
+            let size = node.get("size").and_then(Value::as_u64).unwrap_or(0);
+            if node.get("type").and_then(Value::as_str) != Some("file") || size > VERIFY_MAX_SIZE {
+                return;
+            }
+            seen += 1;
+            if chosen.len() < VERIFY_FILES {
+                chosen.push(node.clone());
+            } else {
+                let pick = u64::from_le_bytes(random::bytes(8).try_into().unwrap_or_default()) % seen;
+                if let Some(slot) = usize::try_from(pick).ok().and_then(|i| chosen.get_mut(i)) {
+                    *slot = node.clone();
+                }
+            }
+        };
+        let args = vec!["ls".to_string(), "--json".into(), "--".into(), snapshot.clone()];
+        let listed = self
+            .restic
+            .run(&target, &args, Some(&mut on_json), None, None, false, &op.cancel)
+            .await?;
+        if listed.exit_code != EXIT_OK {
+            return Err(OpError::failed(
+                &code_of(listed.exit_code, "restore_test_failed"),
+                &listed.error_text(),
+            ));
+        }
+        let roots = self.store.roots.backup.clone();
+        let mut compared = 0;
+        for (index, node) in chosen.iter().enumerate() {
+            let path = node.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+            let size = node.get("size").and_then(Value::as_u64).unwrap_or(0);
+            op.progress(
+                json!({"files_done": index, "total_files": chosen.len(), "current": path})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            let args = vec!["dump".to_string(), "--".into(), snapshot.clone(), path.clone()];
+            let (read, hash) = self.restic.dump_hash(&target, &args, &op.cancel).await?;
+            if read != size {
+                return Err(OpError::failed(
+                    "restore_mismatch",
+                    &format!("{path}: {read} bytes read back, {size} in the snapshot"),
+                ));
+            }
+            let mtime = node.get("mtime").and_then(Value::as_str).unwrap_or_default().to_string();
+            let source = (path.clone(), roots.clone());
+            let live = tokio::task::spawn_blocking(move || unchanged_source_hash(&source.0, &source.1, size, &mtime))
+                .await
+                .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+            if let Some(live) = live {
+                if live != hash {
+                    return Err(OpError::failed(
+                        "restore_mismatch",
+                        &format!("{path}: what was read back differs from the unchanged source"),
+                    ));
+                }
+                compared += 1;
+            }
+        }
+        let outcome = json!({
+            "time": history::now(),
+            "snapshot": snapshot,
+            "files": chosen.len(),
+            "compared": compared,
+        });
+        let summary = outcome.clone();
+        op.summary(|s| {
+            s.extend(summary.as_object().cloned().unwrap_or_default());
+        });
+        self.log(
+            op,
+            &format!(
+                "Restore test: {} files read back, {compared} compared with their source",
+                chosen.len()
+            ),
+            SOURCE_RESTIC,
+        );
+        let history = Arc::clone(&self.history);
+        let key = format!("verified:{}", repo.id);
+        let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &outcome.to_string())).await;
+        if !matches!(stored, Ok(Ok(()))) {
+            self.logs
+                .add(SOURCE_RESTIC, &format!("#{} cannot record the restore test", op.id));
+        }
+        Ok(())
+    }
+
     /// Add a recovery key to a repository that has none (restic key add), then save it in the
     /// vault. A key added whose save failed is a random one nobody knows: it opens nothing.
     async fn recovery(&self, op: &Operation) -> OpResult<()> {
@@ -1669,6 +1793,36 @@ fn pick(data: &Value, keys: &[&str]) -> Map<String, Value> {
     keys.iter()
         .filter_map(|k| data.get(*k).map(|v| ((*k).to_string(), v.clone())))
         .collect()
+}
+
+// ---------------------------
+//   unchanged_source_hash
+// ---------------------------
+/// The SHA-256 of a source file that a restore test may read and that did not change since the
+/// snapshot (the same size, and the time restic recorded); None otherwise. Blocking.
+fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    if !paths::readable_source(path, roots) {
+        return None;
+    }
+    let recorded = chrono::DateTime::parse_from_rfc3339(mtime).ok()?;
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    let modified: chrono::DateTime<chrono::Utc> = metadata.modified().ok()?.into();
+    if metadata.len() != size || modified != recorded {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().into())
 }
 
 // ---------------------------
@@ -2179,6 +2333,72 @@ while [ -e {} ]; do sleep 0.05; done
         engine.store.save_plan(Some(&plan), &document).await.unwrap();
         let op = run(&engine, CHECK, &repo, None, Value::Null).await;
         assert!(op.row().summary.is_none());
+    }
+
+    #[tokio::test]
+    async fn restore_tests_read_back_and_compare() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        // Nothing to test before the first backup.
+        let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("no_snapshot"));
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let summary = op.row().summary.unwrap();
+        assert_eq!((summary["files"].clone(), summary["compared"].clone()), (json!(1), json!(1)));
+        let recorded: Value =
+            serde_json::from_str(&engine.history.get_meta(&format!("verified:{repo}")).unwrap().unwrap()).unwrap();
+        assert_eq!(recorded["files"], 1);
+        // The source changed since: read back, not compared.
+        let source = dir.path().join("data/docs/a.txt");
+        std::fs::write(&source, "HELLO").unwrap();
+        let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap()["compared"], 0);
+        // What the repository gives back differs from the unchanged source: a failure.
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS);
+        let stored = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+            .unwrap()
+            .map(|e| e.unwrap().path().join(source.strip_prefix("/").unwrap()))
+            .find(|p| p.exists() && std::fs::read_to_string(p).unwrap() == "HELLO")
+            .unwrap();
+        let times = std::fs::metadata(&stored).unwrap().modified().unwrap();
+        std::fs::write(&stored, "HELLx").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&stored)
+            .unwrap()
+            .set_modified(times)
+            .unwrap();
+        let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"), "{:?}", op.with_log());
+    }
+
+    #[test]
+    fn sources_compared_only_when_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = vec![dir.path().join("data").to_string_lossy().into_owned()];
+        std::fs::create_dir(dir.path().join("data")).unwrap();
+        let file = dir.path().join("data/f");
+        std::fs::write(&file, "abc").unwrap();
+        let modified: chrono::DateTime<chrono::Utc> = std::fs::metadata(&file).unwrap().modified().unwrap().into();
+        let stamp = modified.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
+        let path = file.to_string_lossy().into_owned();
+        let hash = unchanged_source_hash(&path, &roots, 3, &stamp).unwrap();
+        assert_eq!(
+            hex::encode(hash),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        assert!(unchanged_source_hash(&path, &roots, 4, &stamp).is_none());
+        assert!(unchanged_source_hash(&path, &roots, 3, "2001-01-01T00:00:00Z").is_none());
+        assert!(unchanged_source_hash(&path, &roots, 3, "yesterday").is_none());
+        assert!(unchanged_source_hash(&path, &["/elsewhere".to_string()], 3, &stamp).is_none());
+        let link = dir.path().join("data/link");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(unchanged_source_hash(&link.to_string_lossy(), &roots, 3, &stamp).is_none());
     }
 
     #[test]

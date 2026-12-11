@@ -97,6 +97,8 @@ const MAX_RCLONE_VALUE: usize = 1024;
 pub const MAX_RCLONE_SECRET: usize = 16384;
 /// What every plan's snapshots are tagged with, so forget and copy touch only them.
 pub const PLAN_TAG_PREFIX: &str = "qr-plan-";
+/// When a plan tests a restore, unless it says otherwise.
+pub const DEFAULT_VERIFY_SCHEDULE: &str = "@weekly";
 /// The tags quickrest sets itself start with this: a plan cannot add one.
 pub const RESERVED_TAG_PREFIX: &str = "qr-";
 /// The tag of the snapshots that hold quickrest's configuration (recovery.rs).
@@ -551,6 +553,8 @@ pub struct Repo {
     /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
     /// next of m slices each time, so the whole data over m checks).
     pub check_subset: String,
+    /// When to test a restore of a few files of the newest snapshot (cron), empty for never.
+    pub verify_schedule: String,
     /// KiB/s, 0 for no limit (the storage's).
     pub limit_upload: i64,
     /// KiB/s, 0 for no limit (the storage's).
@@ -617,6 +621,8 @@ pub struct Plan {
     /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
     /// next of m slices each time, so the whole data over m checks).
     pub check_subset: String,
+    /// When to test a restore of a few files of the newest snapshot (cron), empty for never.
+    pub verify_schedule: String,
     /// A backup interrupted by a stop of quickrest is queued again at the next start.
     pub resume: bool,
     /// What to back up.
@@ -800,6 +806,7 @@ impl Config {
                     prune_schedule: plan.prune_schedule.clone(),
                     check_schedule: plan.check_schedule.clone(),
                     check_subset: plan.check_subset.clone(),
+                    verify_schedule: plan.verify_schedule.clone(),
                     limit_upload: storage.limit_upload,
                     limit_download: storage.limit_download,
                 });
@@ -1272,6 +1279,12 @@ pub fn plan_from_json(
         prune_schedule: check.cron("prune_schedule"),
         check_schedule: check.cron("check_schedule"),
         check_subset: check.pattern("check_subset", &SUBSET),
+        // Restore tests run weekly unless the plan says otherwise ("" turns them off).
+        verify_schedule: if data.contains_key("verify_schedule") {
+            check.cron("verify_schedule")
+        } else {
+            DEFAULT_VERIFY_SCHEDULE.to_string()
+        },
         resume: check.flag("resume", true),
         paths,
         excludes,
@@ -1674,6 +1687,7 @@ mod tests {
         assert_eq!(plan.paths, vec!["/data/docs"]);
         assert_eq!(plan.tag(), "qr-plan-pppp0000");
         assert!(plan.resume);
+        assert_eq!(plan.verify_schedule, DEFAULT_VERIFY_SCHEDULE);
         assert_eq!(
             plan.retention.args(),
             vec![
