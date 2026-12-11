@@ -157,6 +157,23 @@ impl Cron {
         runs
     }
 
+    /// The matching minutes from from to to (timestamps, both included), in order, at most limit.
+    pub fn runs_between(&self, from: i64, to: i64, limit: usize) -> Vec<i64> {
+        let (Some(start), Some(end)) = (Local.timestamp_opt(from, 0).earliest(), Local.timestamp_opt(to, 0).earliest()) else {
+            return Vec::new();
+        };
+        let (mut day, last) = (start.date_naive(), end.date_naive());
+        let mut runs = Vec::new();
+        while day <= last && runs.len() < limit {
+            if self.matches_day(day) {
+                runs.extend(self.runs_of(day, false).into_iter().filter(|s| (from..=to).contains(s)));
+            }
+            day += Duration::days(1);
+        }
+        runs.truncate(limit);
+        runs
+    }
+
     /// The first matching minute strictly after this timestamp, or None within SEARCH_DAYS.
     pub fn next(&self, after: i64) -> Option<i64> {
         let mut day = Local.timestamp_opt(after, 0).earliest()?.date_naive();
@@ -377,6 +394,24 @@ mod tests {
         assert_eq!(cron.previous(now), Some(at(2030, 5, 10, 3, 30)));
         assert_eq!(cron.previous(at(2030, 5, 10, 3, 30)), Some(at(2030, 5, 10, 3, 30)));
         assert_eq!(parse("0 0 29 2 *").unwrap().next(now), Some(at(2032, 2, 29, 0, 0)));
+    }
+
+    #[test]
+    fn runs_in_a_range() {
+        let cron = parse("0 */6 * * *").unwrap();
+        let runs = cron.runs_between(at(2030, 5, 10, 5, 0), at(2030, 5, 11, 6, 0), 100);
+        assert_eq!(
+            runs,
+            vec![
+                at(2030, 5, 10, 6, 0),
+                at(2030, 5, 10, 12, 0),
+                at(2030, 5, 10, 18, 0),
+                at(2030, 5, 11, 0, 0),
+                at(2030, 5, 11, 6, 0)
+            ]
+        );
+        assert_eq!(cron.runs_between(at(2030, 5, 10, 5, 0), at(2030, 5, 20, 0, 0), 3).len(), 3);
+        assert!(cron.runs_between(at(2030, 5, 11, 0, 0), at(2030, 5, 10, 0, 0), 3).is_empty());
     }
 
     #[test]

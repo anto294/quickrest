@@ -28,6 +28,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans |
+| `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `paths.rs` | Paths checked against the roots, as real paths |

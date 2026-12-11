@@ -20,6 +20,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::Config;
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
@@ -55,6 +56,46 @@ pub struct Schedule {
     pub run_missed: bool,
     /// The longest random delay of a scheduled run, in seconds.
     pub delay: i64,
+}
+
+// ---------------------------
+//   schedules_of
+// ---------------------------
+/// Every active schedule of a configuration: the backups of the plans first, so that in a
+/// minute they are queued before the prune, check and restore test of the same plan.
+pub fn schedules_of(config: &Config) -> Vec<Schedule> {
+    let mut result = Vec::new();
+    for plan in config.plans.iter().filter(|p| p.enabled && !p.schedule.is_empty()) {
+        result.push(Schedule {
+            key: format!("plan:{}", plan.id),
+            cron: plan.schedule.clone(),
+            kind: BACKUP,
+            repo: plan.id.clone(),
+            plan: Some(plan.id.clone()),
+            run_missed: plan.run_missed,
+            delay: plan.start_delay * 60,
+        });
+    }
+    for repo in &config.repos {
+        for (kind, expression) in [
+            (PRUNE, &repo.prune_schedule),
+            (CHECK, &repo.check_schedule),
+            (VERIFY, &repo.verify_schedule),
+        ] {
+            if !expression.is_empty() {
+                result.push(Schedule {
+                    key: format!("{kind}:{}", repo.id),
+                    cron: expression.clone(),
+                    kind,
+                    repo: repo.id.clone(),
+                    plan: None,
+                    run_missed: false,
+                    delay: 0,
+                });
+            }
+        }
+    }
+    result
 }
 
 // ---------------------------
@@ -94,39 +135,7 @@ impl Scheduler {
 
     /// Every active schedule.
     pub fn schedules(&self) -> Vec<Schedule> {
-        let config = self.engine.store.config();
-        let mut result = Vec::new();
-        for plan in config.plans.iter().filter(|p| p.enabled && !p.schedule.is_empty()) {
-            result.push(Schedule {
-                key: format!("plan:{}", plan.id),
-                cron: plan.schedule.clone(),
-                kind: BACKUP,
-                repo: plan.id.clone(),
-                plan: Some(plan.id.clone()),
-                run_missed: plan.run_missed,
-                delay: plan.start_delay * 60,
-            });
-        }
-        for repo in &config.repos {
-            for (kind, expression) in [
-                (PRUNE, &repo.prune_schedule),
-                (CHECK, &repo.check_schedule),
-                (VERIFY, &repo.verify_schedule),
-            ] {
-                if !expression.is_empty() {
-                    result.push(Schedule {
-                        key: format!("{kind}:{}", repo.id),
-                        cron: expression.clone(),
-                        kind,
-                        repo: repo.id.clone(),
-                        plan: None,
-                        run_missed: false,
-                        delay: 0,
-                    });
-                }
-            }
-        }
-        result
+        schedules_of(&self.engine.store.config())
     }
 
     /// Log a line of the scheduler.

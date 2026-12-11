@@ -257,6 +257,21 @@ impl History {
         rows.collect()
     }
 
+    /// The ended operations of a kind queued since a time, oldest first, at most limit.
+    pub fn ended_since(&self, kind: &str, since: f64, limit: i64) -> rusqlite::Result<Vec<Record>> {
+        let marks = vec!["?"; DONE.len()].join(", ");
+        let sql = format!(
+            "SELECT {COLUMNS} FROM operations WHERE kind = ? AND queued >= ? AND status IN ({marks}) ORDER BY id LIMIT ?"
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![kind.to_string().into(), since.into()];
+        values.extend(DONE.iter().map(|s| rusqlite::types::Value::from((*s).to_string())));
+        values.push(limit.max(1).into());
+        let db = self.db();
+        let mut statement = db.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), record)?;
+        rows.collect()
+    }
+
     /// One operation with its log.
     pub fn get(&self, id: i64) -> rusqlite::Result<Option<Record>> {
         let db = self.db();

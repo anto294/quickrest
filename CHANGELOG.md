@@ -21,6 +21,7 @@ First public commit, under heavy development: not tested against real restic rep
 - `start_delay` of a plan: a scheduled backup waits a random time, up to that many minutes, so plans scheduled at the same minute do not all start at once.
 - Cron expressions take `L` (the last day of the month) and `day#n` (the n-th such day of the month, `mon#1` for the first Monday).
 - Each backup measures its repository afterwards (`repo_size` in its summary), for the use of each storage over time.
+- `GET /api/v1/dashboard` (backups per day, success rate, use of each storage over time, state of each plan: ok, late, failing, never, manual, off) and `GET /api/v1/calendar` (every scheduled run in a range).
 - English web UI.
 
 ### Changed

@@ -17,6 +17,7 @@ pub mod config;
 pub mod consts;
 pub mod core;
 pub mod cron;
+pub mod dashboard;
 pub mod engine;
 pub mod gateway;
 pub mod history;

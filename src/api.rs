@@ -38,6 +38,7 @@ use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
 use crate::cron;
+use crate::dashboard;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
@@ -67,6 +68,10 @@ pub const FORGET_MAX: usize = 200;
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// The largest request body.
 pub const MAX_BODY: usize = 256 * 1024;
+/// Most backups the dashboard reads.
+const DASHBOARD_ROWS: i64 = 50_000;
+/// The latest timestamp the calendar takes (year 9999).
+const MAX_STAMP: i64 = 253_402_300_799;
 /// Most entries a storage's folder listing reads.
 const FOLDER_LIMIT: usize = 2000;
 /// The size of a piece of a download.
@@ -321,6 +326,8 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/logs", get(get_logs))
         .route("/api/v1/notify/test", post(post_notify_test))
         .route("/api/v1/cron", get(get_cron))
+        .route("/api/v1/dashboard", get(get_dashboard))
+        .route("/api/v1/calendar", get(get_calendar))
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
         .route("/api/v1/key/reveal", post(post_key_reveal))
@@ -1306,6 +1313,65 @@ async fn get_cron(Query(query): Query<HashMap<String, String>>) -> Response {
 }
 
 // ---------------------------
+//   get_dashboard
+// ---------------------------
+/// The dashboard over the last days (1 to dashboard::MAX_DAYS, 30 by default).
+async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let days = match self::query(&query, "days") {
+        "" => 30,
+        text => match text.parse::<i64>() {
+            Ok(days) if (1..=dashboard::MAX_DAYS).contains(&days) => days,
+            _ => return error(400, "days_invalid"),
+        },
+    };
+    let config = app.parts.store.config();
+    let history = Arc::clone(&app.parts.history);
+    let now = history::now();
+    let found = blocking(move || {
+        #[allow(clippy::cast_precision_loss)]
+        let since = now - (days * 86400) as f64;
+        let backups = history.ended_since(BACKUP, since, DASHBOARD_ROWS)?;
+        let mut last = BTreeMap::new();
+        for plan in &config.plans {
+            let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
+            let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
+            last.insert(plan.id.clone(), (ended, good));
+        }
+        Ok::<_, rusqlite::Error>(dashboard::summary(&config, &backups, &last, now, days))
+    })
+    .await;
+    match found {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err(_)) => error(500, "internal_error"),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
+//   get_calendar
+// ---------------------------
+/// The scheduled runs from from to to (timestamps; at most dashboard::CALENDAR_SPAN apart).
+async fn get_calendar(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let stamp = |name: &str| {
+        self::query(&query, name)
+            .parse::<i64>()
+            .ok()
+            .filter(|t| (0..=MAX_STAMP).contains(t))
+    };
+    let (Some(from), Some(to)) = (stamp("from"), stamp("to")) else {
+        return error(400, "range_invalid");
+    };
+    if to < from {
+        return error(400, "range_invalid");
+    }
+    let config = app.parts.store.config();
+    match blocking(move || dashboard::calendar(&config, from, to)).await {
+        Ok(found) => Json(found).into_response(),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
 //   get_browse
 // ---------------------------
 /// The subfolders of a folder inside BACKUP_ROOTS, for the path picker.
@@ -1950,6 +2016,36 @@ pub mod tests {
             .map(|o| o["kind"].clone())
             .collect();
         assert_eq!(kinds, [json!("backup"), json!("recovery")]);
+        // The dashboard and the calendar.
+        let board = parsed(&call(socket, "GET", "/api/v1/dashboard?days=7", &[], "").await.2);
+        assert_eq!(
+            (board["backups"].clone(), board["success_rate"].clone()),
+            (json!(1), json!(1.0))
+        );
+        assert_eq!(board["days"].as_array().unwrap().len(), 7);
+        assert_eq!(board["plans"][0]["state"], "ok");
+        assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
+        assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
+        #[allow(clippy::cast_possible_truncation)]
+        let now = history::now() as i64;
+        let (status, _, body) = call(
+            socket,
+            "GET",
+            &format!("/api/v1/calendar?from={now}&to={}", now + 86400),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(
+            parsed(&body)["runs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["kind"] == "backup" && r["plan"] == json!(plan))
+        );
+        assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5&to=4", &[], "").await.0, 400);
         assert_eq!(call(socket, "GET", "/api/v1/operations?before=x", &[], "").await.0, 400);
         assert_eq!(call(socket, "GET", "/api/v1/operations/x", &[], "").await.0, 400);
         assert_eq!(call(socket, "GET", "/api/v1/operations/999", &[], "").await.0, 404);

@@ -1,0 +1,322 @@
+//! What the page's dashboard and calendar show, computed from the configuration and the history.
+//!
+//! - the backups of each day (success, warning, failed, cancelled) and the success rate;
+//! - the use of each storage over time: for each day, the sum of the last size measured of
+//!   each plan's repository on it (engine.rs measures a repository after each backup);
+//! - the state of each plan: ok, late (a scheduled run is overdue), failing (its last backup
+//!   failed), never (never backed up), manual (no schedule) or off (disabled);
+//! - the calendar: every scheduled run in a range of time, for every schedule.
+//!
+//! Pure functions of their inputs, so the API only reads the history and the clock.
+
+use std::collections::BTreeMap;
+
+use chrono::{Local, TimeZone};
+use serde_json::{Value, json};
+
+use crate::config::Config;
+use crate::cron;
+use crate::history::{CANCELLED, FAILED, Record, SUCCESS, WARNING};
+use crate::scheduler::schedules_of;
+
+/// The most days the dashboard looks back.
+pub const MAX_DAYS: i64 = 365;
+/// The longest range of the calendar, in seconds.
+pub const CALENDAR_SPAN: i64 = 62 * 86400;
+/// The most runs the calendar lists.
+pub const CALENDAR_LIMIT: usize = 5000;
+/// A scheduled run is overdue this long after it was due (a queue, a slow storage).
+pub const LATE_GRACE: i64 = 3 * 3600;
+
+// ---------------------------
+//   day_of
+// ---------------------------
+/// The local date of a timestamp, as "YYYY-MM-DD".
+fn day_of(stamp: f64) -> String {
+    // A timestamp in seconds fits an i64.
+    #[allow(clippy::cast_possible_truncation)]
+    Local
+        .timestamp_opt(stamp.floor() as i64, 0)
+        .earliest()
+        .map(|t| t.format("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+// ---------------------------
+//   summary
+// ---------------------------
+/// The dashboard over the last days, from the backups queued in them (oldest first) and,
+/// for each plan, its last ended backup and last good one.
+pub fn summary(
+    config: &Config,
+    backups: &[Record],
+    last: &BTreeMap<String, (Option<Record>, Option<Record>)>,
+    now: f64,
+    days: i64,
+) -> Value {
+    let mut per_day: BTreeMap<String, BTreeMap<&str, u64>> = BTreeMap::new();
+    for step in (0..days).rev() {
+        #[allow(clippy::cast_precision_loss)]
+        per_day.insert(day_of(now - (step * 86400) as f64), BTreeMap::new());
+    }
+    let (mut good, mut counted) = (0u64, 0u64);
+    for backup in backups {
+        let status = backup.row.status.as_str();
+        if let Some(counts) = per_day.get_mut(&day_of(backup.row.queued)) {
+            *counts.entry(status_key(status)).or_default() += 1;
+        }
+        if status != CANCELLED {
+            counted += 1;
+            good += u64::from(status == SUCCESS || status == WARNING);
+        }
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let rate = (counted > 0).then(|| good as f64 / counted as f64);
+    json!({
+        "days": per_day
+            .iter()
+            .map(|(day, counts)| json!({"day": day, "counts": counts}))
+            .collect::<Vec<_>>(),
+        "success_rate": rate,
+        "backups": counted,
+        "sizes": sizes(config, backups, &per_day.keys().cloned().collect::<Vec<_>>()),
+        "plans": config
+            .plans
+            .iter()
+            .map(|plan| {
+                let (ended, good) = last.get(&plan.id).cloned().unwrap_or_default();
+                json!({"id": plan.id, "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now)})
+            })
+            .collect::<Vec<_>>(),
+    })
+}
+
+// ---------------------------
+//   status_key
+// ---------------------------
+/// The key a status is counted under.
+fn status_key(status: &str) -> &'static str {
+    match status {
+        SUCCESS => "success",
+        WARNING => "warning",
+        FAILED => "failed",
+        _ => "cancelled",
+    }
+}
+
+// ---------------------------
+//   sizes
+// ---------------------------
+/// For each storage, its use at the end of each day: the sum of the last size measured of
+/// each plan's repository on it (none before its first measure).
+fn sizes(config: &Config, backups: &[Record], days: &[String]) -> Value {
+    // plan -> (day, size) in order.
+    let mut measured: BTreeMap<&str, Vec<(String, u64)>> = BTreeMap::new();
+    for backup in backups {
+        let size = backup
+            .row
+            .summary
+            .as_ref()
+            .and_then(|s| s.get("repo_size"))
+            .and_then(Value::as_u64);
+        if let (Some(plan), Some(size)) = (backup.row.plan.as_deref(), size) {
+            measured
+                .entry(plan)
+                .or_default()
+                .push((day_of(backup.row.ended.unwrap_or(backup.row.queued)), size));
+        }
+    }
+    let mut result = serde_json::Map::new();
+    for storage in &config.storages {
+        let plans: Vec<&str> = config
+            .plans
+            .iter()
+            .filter(|p| p.storage == storage.id)
+            .map(|p| p.id.as_str())
+            .collect();
+        let points: Vec<Value> = days
+            .iter()
+            .map(|day| {
+                let known: Vec<u64> = plans
+                    .iter()
+                    .filter_map(|plan| {
+                        measured
+                            .get(plan)
+                            .and_then(|m| m.iter().filter(|(d, _)| d <= day).max_by_key(|(d, _)| d.clone()))
+                            .map(|(_, size)| *size)
+                    })
+                    .collect();
+                if known.is_empty() {
+                    Value::Null
+                } else {
+                    json!(known.iter().sum::<u64>())
+                }
+            })
+            .collect();
+        result.insert(storage.id.clone(), Value::Array(points));
+    }
+    Value::Object(result)
+}
+
+// ---------------------------
+//   plan_state
+// ---------------------------
+/// off (disabled), failing (its last backup failed), never (never backed up), manual (no
+/// schedule), late (a scheduled run is overdue by LATE_GRACE) or ok.
+fn plan_state(schedule: &str, enabled: bool, ended: Option<&Record>, good: Option<&Record>, now: f64) -> &'static str {
+    if !enabled {
+        return "off";
+    }
+    if ended.is_some_and(|r| r.row.status == FAILED) {
+        return "failing";
+    }
+    if ended.is_none() {
+        return "never";
+    }
+    if schedule.is_empty() {
+        return "manual";
+    }
+    // A wall clock in seconds fits an i64.
+    #[allow(clippy::cast_possible_truncation)]
+    let due = cron::parse(schedule).ok().and_then(|c| c.previous(now as i64 - LATE_GRACE));
+    #[allow(clippy::cast_precision_loss)]
+    let late = due.is_some_and(|due| good.is_none_or(|g| g.row.queued < due as f64));
+    if late { "late" } else { "ok" }
+}
+
+// ---------------------------
+//   calendar
+// ---------------------------
+/// Every scheduled run from from to to (seconds, at most CALENDAR_SPAN apart), at most
+/// CALENDAR_LIMIT: {at, kind, plan, repo}, in order of time.
+pub fn calendar(config: &Config, from: i64, to: i64) -> Value {
+    let to = to.min(from + CALENDAR_SPAN);
+    let mut runs: Vec<(i64, Value)> = Vec::new();
+    for schedule in schedules_of(config) {
+        let Ok(cron) = cron::parse(&schedule.cron) else { continue };
+        let plan = schedule
+            .plan
+            .clone()
+            .or_else(|| config.repo(&schedule.repo).map(|r| r.plan.clone()));
+        for at in cron.runs_between(from, to, CALENDAR_LIMIT + 1) {
+            runs.push((
+                at,
+                json!({"at": at, "kind": schedule.kind, "plan": plan, "repo": schedule.repo}),
+            ));
+        }
+    }
+    runs.sort_by_key(|(at, _)| *at);
+    let truncated = runs.len() > CALENDAR_LIMIT;
+    runs.truncate(CALENDAR_LIMIT);
+    json!({"from": from, "to": to, "runs": runs.into_iter().map(|(_, run)| run).collect::<Vec<_>>(), "truncated": truncated})
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::history::OpRow;
+    use crate::store::tests::{local_storage, plan_on, store_in};
+
+    /// A local time as a timestamp.
+    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> f64 {
+        #[allow(clippy::cast_precision_loss)]
+        let stamp = Local.with_ymd_and_hms(y, mo, d, h, mi, 0).earliest().unwrap().timestamp() as f64;
+        stamp
+    }
+
+    /// An ended backup of a plan.
+    fn backup(plan: &str, status: &str, queued: f64, size: Option<u64>) -> Record {
+        Record {
+            id: 1,
+            row: OpRow {
+                kind: "backup".into(),
+                plan: Some(plan.into()),
+                repo: Some(plan.into()),
+                status: status.into(),
+                queued,
+                ended: Some(queued + 60.0),
+                summary: size.map(|s| json!({"repo_size": s})),
+                ..OpRow::default()
+            },
+            progress: None,
+            log: None,
+        }
+    }
+
+    #[test]
+    fn states_of_plans() {
+        let now = at(2030, 5, 10, 12, 0);
+        let ok = backup("p", SUCCESS, at(2030, 5, 10, 3, 0), None);
+        let old = backup("p", SUCCESS, at(2030, 5, 8, 3, 0), None);
+        let failed = backup("p", FAILED, at(2030, 5, 10, 3, 0), None);
+        let daily = "0 3 * * *";
+        assert_eq!(plan_state(daily, false, Some(&ok), Some(&ok), now), "off");
+        assert_eq!(plan_state(daily, true, Some(&failed), Some(&old), now), "failing");
+        assert_eq!(plan_state(daily, true, None, None, now), "never");
+        assert_eq!(plan_state("", true, Some(&old), Some(&old), now), "manual");
+        assert_eq!(plan_state(daily, true, Some(&ok), Some(&ok), now), "ok");
+        assert_eq!(plan_state(daily, true, Some(&old), Some(&old), now), "late");
+        let cancelled = backup("p", CANCELLED, at(2030, 5, 10, 3, 0), None);
+        assert_eq!(plan_state(daily, true, Some(&cancelled), None, now), "late");
+        // Due at 03:00, still within the grace at 05:00: yesterday's run is enough.
+        let yesterday = backup("p", SUCCESS, at(2030, 5, 9, 3, 0), None);
+        assert_eq!(
+            plan_state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 5, 0)),
+            "ok"
+        );
+        assert_eq!(
+            plan_state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 6, 1)),
+            "late"
+        );
+    }
+
+    #[tokio::test]
+    async fn days_rate_sizes_and_calendar() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.set_global_key("global-key-123").await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let first = plan_on(&store, dir.path(), &disk, "one", json!({"schedule": "0 3 * * *"})).await;
+        let second = plan_on(&store, dir.path(), &disk, "two", json!({"schedule": ""})).await;
+        let config = store.config();
+        let now = at(2030, 5, 10, 12, 0);
+        let backups = vec![
+            backup(&first.id, SUCCESS, at(2030, 5, 8, 3, 0), Some(100)),
+            backup(&first.id, FAILED, at(2030, 5, 9, 3, 0), None),
+            backup(&second.id, WARNING, at(2030, 5, 9, 9, 0), Some(50)),
+            backup(&first.id, SUCCESS, at(2030, 5, 10, 3, 0), Some(120)),
+            backup(&first.id, CANCELLED, at(2030, 5, 10, 4, 0), None),
+        ];
+        let mut last = BTreeMap::new();
+        last.insert(first.id.clone(), (Some(backups[4].clone()), Some(backups[3].clone())));
+        let found = summary(&config, &backups, &last, now, 3);
+        let days = found["days"].as_array().unwrap();
+        assert_eq!(days.len(), 3);
+        assert_eq!(days[0], json!({"day": "2030-05-08", "counts": {"success": 1}}));
+        assert_eq!(days[1]["counts"], json!({"failed": 1, "warning": 1}));
+        assert_eq!(days[2]["counts"], json!({"success": 1, "cancelled": 1}));
+        // 3 good of 4 counted (the cancel is not).
+        assert_eq!(found["backups"], 4);
+        assert!((found["success_rate"].as_f64().unwrap() - 0.75).abs() < 1e-9);
+        assert_eq!(found["sizes"][&disk], json!([100, 150, 170]));
+        assert_eq!(found["plans"][0], json!({"id": first.id, "state": "ok"}));
+        assert_eq!(found["plans"][1], json!({"id": second.id, "state": "never"}));
+        assert_eq!(summary(&config, &[], &BTreeMap::new(), now, 1)["success_rate"], Value::Null);
+        // The calendar: the daily backup, and each plan's weekly restore test.
+        #[allow(clippy::cast_possible_truncation)]
+        let from = at(2030, 5, 6, 0, 0) as i64;
+        let week = calendar(&config, from, from + 7 * 86400 - 1);
+        let runs = week["runs"].as_array().unwrap();
+        assert_eq!(runs.iter().filter(|r| r["kind"] == "backup").count(), 7);
+        assert_eq!(runs.iter().filter(|r| r["kind"] == "verify").count(), 2);
+        assert!(runs.windows(2).all(|w| w[0]["at"].as_i64() <= w[1]["at"].as_i64()));
+        assert_eq!(runs[0]["plan"], json!(first.id));
+        assert!(runs.iter().any(|r| r["kind"] == "verify" && r["plan"] == json!(second.id)));
+        assert_eq!(calendar(&config, from, from + 400 * 86400)["to"], json!(from + CALENDAR_SPAN));
+        let every_minute = plan_on(&store, dir.path(), &disk, "three", json!({"schedule": "* * * * *"})).await;
+        let crowded = calendar(&store.config(), from, from + 10 * 86400);
+        assert_eq!(crowded["truncated"], true);
+        assert_eq!(crowded["runs"].as_array().unwrap().len(), CALENDAR_LIMIT);
+        assert!(!every_minute.id.is_empty());
+    }
+}
