@@ -20,7 +20,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -135,10 +135,30 @@ impl Copies {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
         let stamp = chrono::Utc::now().format("state-%Y%m%dT%H%M%SZ").to_string();
-        let name = (0..1000)
+        // A name is taken by creating its .lock (create_new): two copies of the same second
+        // never pick the same one, and each removes only files it made.
+        let (name, lock) = (0..1000)
             .map(|n| if n == 0 { stamp.clone() } else { format!("{stamp}-{n}") })
-            .find(|name| !self.dir.join(format!("{name}.json")).exists() && !self.dir.join(format!("{name}.db")).exists())
+            .find_map(|name| {
+                let taken = self.dir.join(format!("{name}.json")).exists() || self.dir.join(format!("{name}.db")).exists();
+                let lock = self.dir.join(format!("{name}.lock"));
+                (!taken
+                    && fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .open(&lock)
+                        .is_ok())
+                .then_some((name, lock))
+            })
             .ok_or_else(|| io::Error::new(io::ErrorKind::AlreadyExists, "too many copies this second"))?;
+        let made = self.fill(&name, document, history);
+        let _ = fs::remove_file(&lock);
+        made.map(|()| name)
+    }
+
+    /// Write the copy name taken by make: its history, then its state; on failure, neither.
+    fn fill(&self, name: &str, document: &Value, history: &History) -> io::Result<()> {
         let db = self.dir.join(format!("{name}.db"));
         let copied = history
             .copy_to(&db)
@@ -153,7 +173,7 @@ impl Copies {
             let _ = fs::remove_file(&db);
             return Err(err);
         }
-        Ok(name)
+        Ok(())
     }
 
     /// The copies, newest first: name, when, why, by which version, size in bytes, whether
@@ -337,6 +357,23 @@ mod tests {
 
     /// Only a state document is read; a sealed state opens with its passphrase only, and
     /// never as the configuration of the repositories.
+    #[test]
+    fn a_name_taken_is_never_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("history.db")).unwrap();
+        let copies = Copies::new(&dir.path().join("backups"));
+        // Every name of this second (and the next, if it ticks) is being made elsewhere.
+        fs::create_dir_all(copies.dir()).unwrap();
+        for second in 0..2 {
+            let stamp = (chrono::Utc::now() + chrono::Duration::seconds(second)).format("state-%Y%m%dT%H%M%SZ");
+            fs::write(copies.dir().join(format!("{stamp}.lock")), "").unwrap();
+        }
+        let name = copies.make(&json!({}), &history).unwrap();
+        assert!(name.ends_with("-1"), "{name}");
+        assert!(!copies.dir().join(format!("{name}.lock")).exists());
+        assert!(copies.history_path(&name).is_some());
+    }
+
     #[test]
     fn copies_of_one_second_in_order() {
         let mut names = [
