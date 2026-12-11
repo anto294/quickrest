@@ -414,6 +414,7 @@ button.secondary.danger {
 button.link {
   background: none;
   color: var(--accent);
+  min-height: 0;
   padding: 0.1rem 0.2rem;
   font-weight: 500;
 }
@@ -434,11 +435,18 @@ button.ghost.danger:hover {
 
 button.small,
 a.button.small {
+  min-height: 2rem;
   padding: 0.3rem 0.6rem;
   font-size: 0.82rem;
 }
 
+button.link.small {
+  min-height: 0;
+  padding: 0.1rem 0.2rem;
+}
+
 button.icon-only {
+  min-height: 0;
   padding: 0.35rem;
   border-radius: 8px;
 }
@@ -1772,6 +1780,62 @@ details > summary {
   fill: none;
   stroke-width: 2;
   vector-effect: non-scaling-stroke;
+}
+
+/* ---------------------------
+   Plan page: the line under the title, the facts in cards
+   --------------------------- */
+.plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.8rem;
+}
+
+.plan-head .spacer {
+  flex: 1;
+}
+
+.facts-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr));
+  gap: 1rem;
+}
+
+.card.fact {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  padding: 1rem 1.2rem;
+}
+
+.fact-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 0.5rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.fact-head button.link {
+  text-transform: none;
+  letter-spacing: 0;
+  padding: 0;
+}
+
+.fact-value {
+  font-size: 1.05rem;
+  font-weight: 650;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.fact-value .mono {
+  font-size: 0.92rem;
 }
 
 /* ---------------------------

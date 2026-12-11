@@ -460,8 +460,8 @@ async function planEditorPage(view) {
 //   Side panel (existing plan)
 // ---------------------------
 
-// Edit a plan in the side panel, its sections as tabs.
-function editPlanPanel(plan) {
+// Edit a plan in the side panel, its sections as tabs, open on the section asked for.
+function editPlanPanel(plan, section = "what") {
   const draft = JSON.parse(JSON.stringify(plan));
   const sections = planSections(draft, false);
   const errorBox = el("p", { class: "error", role: "alert" });
@@ -489,5 +489,5 @@ function editPlanPanel(plan) {
   chooser.show = show;
   holder.append(...sections.map(([, , node]) => node));
   openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save)));
-  show("what");
+  show(section);
 }

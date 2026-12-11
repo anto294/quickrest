@@ -16,6 +16,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - A new look, light and dark: calmer colours, larger type for titles and figures, figures that line up.
 - The dashboard tells the state at a glance: a band green, amber or red with the facts behind it (plans on time, last backup, restore tests of the week) and three figures (success over 90 days, data protected, next run); a square a day for each plan over 90 days, the worst backup of the day; the next 24 hours on a line, in the server's time zone; each storage with its size, a line of its days and how fast it grows; a table of the plans with their last runs, last restore test and size.
+- A plan's page: its state, whether a restore was verified and its last runs under the title; what it backs up and where, when, how long it keeps it, its maintenance and size in cards, each with a link that opens the editor on that section; what the repository takes, stored and without compression, and what each backup added.
 - A plan's maintenance is one compact row per task (prune, check, restore test): its schedule in words, the picker on demand.
 - A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.
 - A plan's page shows what the plan is doing now, above its summary: its queued and running operations (backups, and checks, prunes or restore tests of its repositories) with their progress and the file being read.

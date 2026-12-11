@@ -1,55 +1,86 @@
 "use strict";
 
-// A plan's page: what it backs up and where, when, how long it keeps it and whether a
-// restore was verified; its size over time; its snapshots (browse, download, restore,
-// forget), its runs and its repositories (test, check, prune, restore test, key).
+// A plan's page: its state, whether a restore was verified and its last runs; what it is
+// doing now; what it backs up and where, when, how long it keeps it, its maintenance and
+// size, each with a way to change it; its size over time and what each backup added; its
+// snapshots (browse, download, restore, forget), its runs and its repositories (test,
+// check, prune, restore test, key).
 
 // ---------------------------
 //   Summary
 // ---------------------------
 
-// The facts of a plan.
-function planFacts(plan) {
+// The line under the title: the plan's state, whether a restore was verified, its last
+// backups.
+function planHead(plan) {
   const info = statusPlan(plan.id);
   const verified = info.verified;
-  // Only a restore test that passed is recorded: { time, files, compared }.
-  const verifiedText = verified
-    ? t("plan.verified_on", { time: when(verified.time), files: verified.files })
-    : plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off");
-  return facts([
-    [t("plan.what"), el("span", { class: "mono small" }, plan.paths.join("\n"))],
-    [t("plan.where"), el("span", {}, planWhere(plan), plan.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null)],
-    [t("plan.schedule"), plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short")],
-    [t("plan.next"), info.next ? `${when(info.next)} (${relative(info.next)})` : "—"],
-    [t("plan.size"), sizeText(plan)],
-    [t("plan.retention"), describeRetention(plan.retention, plan.forget)],
-    [t("plan.checks"), [plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null, plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null].filter(Boolean).join(" · ") || t("plan.no_checks")],
-    [t("plan.last"), info.last ? el("span", {}, statusBadge(info.last.status), " ", when(info.last.ended)) : t("plan.never_run")],
-    [t("plan.last_good"), info.last_good ? when(info.last_good.ended) : "—"],
-    [t("plan.restorable"), el("span", { class: verified ? "ok" : "muted" }, verified ? icon("shield") : null, verifiedText)],
-  ]);
+  const last = info.last_good;
+  return el("div", { class: "plan-head" },
+    stateChip(plan.id),
+    verified
+      ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), files: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
+      : el("span", { class: "state never", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
+    el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
+    el("span", { class: "spacer" }),
+    runStrip(boardPlan(plan.id).recent));
 }
 
-// The last size measured of a plan's repository, what compression saves on it and the
-// compression mode the plan asks for.
-function sizeText(plan) {
+// One fact of a plan in a card: what it is, its value and a note, and a link to change it
+// in the editor's section.
+function factCard(plan, section, label, value, note) {
+  return el("section", { class: "card fact" },
+    el("div", { class: "fact-head" }, el("span", { text: label }), section ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
+    el("div", { class: "fact-value" }, value),
+    note ? el("div", { class: "muted small fact-note" }, note) : null);
+}
+
+// The facts of a plan: what, where, when, how long it keeps it, its maintenance and size.
+function planFacts(plan) {
+  const info = statusPlan(plan.id);
   const board = boardPlan(plan.id);
-  const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
-  if (!board.size) return el("span", {}, t("plan.size_unknown"), el("span", { class: "small muted", text: ` · ${mode}` }));
+  const excludes = (plan.excludes || []).length + (plan.iexcludes || []).length;
+  const whatNote = [
+    excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
+    plan.exclude_caches ? t("plan.caches_left_out") : null,
+    plan.one_file_system ? t("plan.one_file_system_short") : null,
+  ].filter(Boolean).join(" · ");
+  const whereNote = plan.own_key ? t("plan.own_key") : t("plan.global_key_used");
+  const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
+  const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
+  const checks = [
+    plan.verify_schedule ? `${t("kind.verify")}: ${describeSchedule(plan.verify_schedule)}` : null,
+    plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null,
+    plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null,
+  ].filter(Boolean);
   const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
-  const text = saved > 0 ? t("plan.size_saved", { size: bytes(board.size), saved, raw: bytes(board.uncompressed) }) : bytes(board.size);
-  return el("span", {}, text, el("span", { class: "small muted", text: ` · ${mode}` }));
+  const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
+  const sizeNote = [saved ? t("plan.size_saved_note", { saved, raw: bytes(board.uncompressed) }) : null, mode].filter(Boolean).join(" · ");
+  return el("div", { class: "facts-grid" },
+    factCard(plan, "what", t("plan.what"), el("span", { class: "mono" }, plan.paths.join("\n") || "—"), whatNote),
+    factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
+    factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
+    factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
+    factCard(plan, "checks", t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
+    factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
 }
 
-// The charts of a plan's backups: repository size and data added per backup.
+// The charts of a plan's backups: what the repository takes, stored and without
+// compression, and what each backup added.
 function planCharts(ops) {
   const backups = ops.filter((o) => o.kind === "backup" && o.summary && ["success", "warning"].includes(o.status)).reverse();
-  if (!backups.length) return el("p", { class: "muted", text: t("chart.no_data") });
+  if (!backups.length) return [card(t("plan.repo_size"), null, el("p", { class: "muted", text: t("chart.no_data") }))];
   const labels = backups.map((o) => day(o.ended || o.queued));
-  const size = lines(labels, [{ label: t("plan.repo_size"), values: backups.map((o) => o.summary.repo_size ?? null) }], t("plan.repo_size"));
-  const added = stackedBars(backups.map((o) => ({ label: when(o.ended), parts: { added: Math.max(1, Math.round((o.summary.data_added || 0) / 1048576)) } })), [["added", t("plan.data_added_mib"), "fill-accent"]], t("plan.data_added_mib"));
-  return el("div", { class: "grid two" }, el("div", {}, el("h3", { text: t("plan.repo_size") }), size), el("div", {}, el("h3", { text: t("plan.data_added_mib") }), added));
+  const size = lines(labels, [
+    { label: t("plan.size_stored"), values: backups.map((o) => o.summary.repo_size ?? null) },
+    { label: t("plan.size_raw"), values: backups.map((o) => o.summary.repo_uncompressed ?? null) },
+  ], t("plan.repo_size"));
+  const added = stackedBars(backups.slice(-ADDED_SHOWN).map((o) => ({ label: when(o.ended), parts: { added: Math.max(1, Math.round((o.summary.data_added || 0) / 1048576)) } })), [["added", t("plan.data_added_mib"), "fill-accent"]], t("plan.data_added_mib"));
+  return [card(t("plan.repo_size"), null, size), card(t("plan.data_added_title"), null, added)];
 }
+
+// The backups the chart of what each one added shows.
+const ADDED_SHOWN = 30;
 
 // ---------------------------
 //   Snapshots
@@ -235,15 +266,14 @@ async function planPage(view, id, tab) {
     banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
       button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus")));
   }
-  const charts = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  const charts = el("div", { class: "grid two" }, card(null, null, el("p", { class: "muted", text: t("message.loading") })));
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
-  view.append(runningCard((op) => op.plan === plan.id || repos.has(op.repo)));
-  view.append(el("div", { class: "grid two" }, card(t("plan.summary"), stateChip(plan.id), planFacts(plan)), card(t("plan.history"), runStrip(boardPlan(plan.id).recent), charts)));
+  view.append(planHead(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), planFacts(plan), charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);
-  clear(charts).append(ops.ok ? planCharts(ops.data) : el("p", { class: "error", text: errorText(ops.data) }));
+  clear(charts).append(...(ops.ok ? planCharts(ops.data) : [card(null, null, el("p", { class: "error", text: errorText(ops.data) }))]));
   panes.append(tabs([
     ["snapshots", t("plan.tab_snapshots"), (pane) => snapshotsPane(pane, plan)],
     ["runs", t("plan.tab_runs"), (pane) => pane.append(ops.ok ? operationsTable(ops.data.slice(0, 50)) : el("p", { class: "error", text: errorText(ops.data) }))],
