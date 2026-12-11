@@ -26,7 +26,8 @@ function paletteEntries() {
     page(`${t("nav.settings")} · ${t(`settings.tab_${key}`)}`, iconName, `settings/${key}`);
   }
   const action = (label, iconName, run) => entries.push({ label, hint: t("palette.action"), icon: iconName, run });
-  action(t("action.find_file"), "search", () => findFile(STATE.route.name === "plans" ? STATE.route.id : null));
+  // On a plan's page the search starts on that plan (never on "new" or a plan gone).
+  action(t("action.find_file"), "search", () => findFile(STATE.route.name === "plans" && planOf(STATE.route.id) ? STATE.route.id : null));
   action(t("action.new_plan"), "plus", () => go("plans/new"));
   action(t("action.add_storage"), "plus", () => go("storages/new"));
   if (STATE.config.settings.global_key_set && STATE.config.repos.length) action(t("action.save_kit"), "shield", () => showRecoveryKit());
@@ -110,10 +111,12 @@ function openPalette() {
   input.focus();
 }
 
-// Ctrl+K (⌘K) opens the palette from anywhere.
+// Ctrl+K (⌘K) opens the palette from anywhere, except over a dialog already open: the
+// palette would take the dialog's place, and what was typed in it would be lost.
 function watchPaletteKey() {
   document.addEventListener("keydown", (event) => {
     if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "k") {
+      if (document.getElementById("dialog").open) return;
       event.preventDefault();
       openPalette();
     }
