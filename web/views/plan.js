@@ -36,6 +36,7 @@ function factCard(plan, section, label, value, note) {
 }
 
 // The facts of a plan: what, where, when, how long it keeps it, its maintenance and size.
+// The grid's files node says how many files the last backup held, once the runs are read.
 function planFacts(plan) {
   const info = statusPlan(plan.id);
   const board = boardPlan(plan.id);
@@ -56,13 +57,24 @@ function planFacts(plan) {
   const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
   const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
   const sizeNote = [saved ? t("plan.size_saved_note", { saved, raw: bytes(board.uncompressed) }) : null, mode].filter(Boolean).join(" · ");
-  return el("div", { class: "facts-grid" },
-    factCard(plan, "what", t("plan.what"), el("span", { class: "mono" }, plan.paths.join("\n") || "—"), whatNote),
+  const files = el("span");
+  const grid = el("div", { class: "facts-grid" },
+    factCard(plan, "what", t("plan.what"), el("span", { class: "mono" }, plan.paths.join("\n") || "—"), [files, whatNote]),
     factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
     factCard(plan, "checks", t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
     factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
+  grid.files = files;
+  return grid;
+}
+
+// How many files the last backup that ended held, from the plan's runs (newest first).
+function lastFiles(ops) {
+  const last = ops.find((o) => o.kind === "backup" && ["success", "warning"].includes(o.status) && o.summary && typeof o.summary.total_files_processed === "number");
+  if (!last) return "";
+  const count = last.summary.total_files_processed;
+  return `${t("plan.files_count", { count, n: number(count) })} · `;
 }
 
 // The charts of a plan's backups: what the repository takes, stored and without
@@ -324,11 +336,13 @@ async function planPage(view, id, tab) {
   const charts = el("div", { class: "grid two" }, card(null, null, el("p", { class: "muted", text: t("message.loading") })));
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
-  view.append(planHead(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), planFacts(plan), charts);
+  const facts = planFacts(plan);
+  view.append(planHead(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);
   clear(charts).append(...(ops.ok ? planCharts(ops.data) : [card(null, null, el("p", { class: "error", text: errorText(ops.data) }))]));
+  if (ops.ok) facts.files.textContent = lastFiles(ops.data);
   panes.append(tabs([
     ["snapshots", t("plan.tab_snapshots"), (pane) => snapshotsPane(pane, plan)],
     ["runs", t("plan.tab_runs"), (pane) => pane.append(ops.ok ? operationsTable(ops.data.slice(0, 50)) : el("p", { class: "error", text: errorText(ops.data) }))],

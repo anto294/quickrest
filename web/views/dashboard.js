@@ -58,6 +58,14 @@ function operationRow(op) {
     const total = progress.total_bytes || progress.estimate_bytes;
     details.push(total ? `${bytes(progress.bytes_done)} / ${bytes(total)}${progress.total_bytes ? "" : " ≈"}` : bytes(progress.bytes_done));
   }
+  // Files done of the total: the scan's count, or the last backup's while the scan goes on.
+  const filesDone = progress.files_done ?? progress.files_restored;
+  if (typeof filesDone === "number") {
+    const total = progress.total_files || progress.estimate_files;
+    details.push(total
+      ? t("operation.files_of", { done: number(filesDone), total: number(total) }) + (progress.total_files ? "" : " ≈")
+      : t("operation.files_done", { count: filesDone, done: number(filesDone) }));
+  }
   if (progress.seconds_remaining) details.push(t("operation.remaining", { time: duration(progress.seconds_remaining) }));
   if (progress.starts_at) details.push(t("operation.starts_at", { time: when(progress.starts_at) }));
   if (progress.retry_at) details.push(t("operation.retry_at", { time: when(progress.retry_at) }));
