@@ -28,14 +28,19 @@
 <body class="app">
   <a class="skip" href="#view" data-i18n="nav.skip"></a>
   <aside class="sidebar" id="sidebar">
-    <a class="brand" href="#/">
-      <img src="/static/logo.svg" alt="" width="32" height="32">
-      <span>QuickRest</span>
-    </a>
+    <div class="sidebar-head">
+      <a class="brand" href="#/">
+        <img src="/static/logo.svg" alt="" width="32" height="32">
+        <span>QuickRest</span>
+      </a>
+      <button type="button" class="icon-only ghost collapse" id="collapse" data-icon="chevron" aria-controls="sidebar" aria-expanded="true"></button>
+    </div>
     <nav id="nav" aria-label="QuickRest"></nav>
     <div class="sidebar-foot">
-      <div class="lang"></div>
-      <button type="button" class="nav-item" id="logout" data-icon="logout"><span data-i18n="action.logout"></span></button>
+      <div class="sidebar-prefs">
+        <div class="lang"></div>
+        <button type="button" class="icon-only ghost" id="logout" data-icon="logout"></button>
+      </div>
       <span class="version" id="version"></span>
     </div>
   </aside>

@@ -12,6 +12,8 @@
 // STATE and VIEWS are in ui.js: the views, loaded before this file, fill VIEWS.
 // The sidebar: [route, icon].
 const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["settings", "settings"]];
+// Where the browser keeps whether the sidebar shows icons only.
+const COLLAPSED_KEY = "nav-collapsed";
 // How often the status is read again.
 const POLL_MS = 4000;
 
@@ -124,10 +126,29 @@ function drawNav() {
   const running = ((STATE.status && STATE.status.operations) || []).filter((o) => o.status === "running").length;
   for (const [name, iconName] of NAV) {
     const current = STATE.route.name === name;
-    const item = el("a", { href: `#/${name}`, class: `nav-item${current ? " on" : ""}`, "aria-current": current ? "page" : null }, icon(iconName), el("span", { text: t(`nav.${name}`) }));
+    const item = el("a", { href: `#/${name}`, class: `nav-item${current ? " on" : ""}`, title: t(`nav.${name}`), "aria-current": current ? "page" : null }, icon(iconName), el("span", { text: t(`nav.${name}`) }));
     if (name === "activity" && running) item.append(el("b", { class: "count", text: running, title: t("status.running_count", { count: running }) }));
     nav.append(item);
   }
+}
+
+// Whether this browser keeps the sidebar to icons only.
+function savedCollapsed() {
+  try {
+    return localStorage.getItem(COLLAPSED_KEY) === "1";
+  } catch {
+    return false;
+  }
+}
+
+// Show the sidebar with icons only (collapsed) or with names.
+function setCollapsed(collapsed) {
+  document.body.classList.toggle("nav-collapsed", collapsed);
+  const button = document.getElementById("collapse");
+  const label = t(collapsed ? "nav.expand" : "nav.collapse");
+  button.title = label;
+  button.setAttribute("aria-label", label);
+  button.setAttribute("aria-expanded", String(!collapsed));
 }
 
 // Draw the view of the route.
@@ -170,7 +191,7 @@ async function tick() {
 document.addEventListener("DOMContentLoaded", async () => {
   await loadI18n();
   applyIcons(document);
-  for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"]]) {
+  for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
     const node = document.getElementById(id);
     node.title = t(label);
     node.setAttribute("aria-label", t(label));
@@ -183,6 +204,16 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("menu").addEventListener("click", () => {
     const open = document.body.classList.toggle("nav-open");
     document.getElementById("menu").setAttribute("aria-expanded", String(open));
+  });
+  setCollapsed(savedCollapsed());
+  document.getElementById("collapse").addEventListener("click", () => {
+    const collapsed = !document.body.classList.contains("nav-collapsed");
+    setCollapsed(collapsed);
+    try {
+      localStorage.setItem(COLLAPSED_KEY, collapsed ? "1" : "");
+    } catch {
+      // Nothing to keep it in: it lasts for this page.
+    }
   });
   document.getElementById("scrim").addEventListener("click", () => document.body.classList.remove("nav-open"));
   document.getElementById("logout").addEventListener("click", async () => {
