@@ -66,6 +66,10 @@ pub const AUDIT_REPEAT: Duration = Duration::from_secs(60);
 pub const LS_LIMIT: usize = 5000;
 /// The longest search for a file name.
 const FIND_PATTERN_MAX: usize = 200;
+/// The snapshots one restic find reads, newest first: a search stops once it has enough.
+const FIND_BATCH: usize = 10;
+/// How long a search may take in all, under the gateway's own limit (CORE_TIMEOUT).
+const FIND_TIME: Duration = Duration::from_secs(90);
 /// A restore of more paths than this at once is refused.
 pub const RESTORE_MAX_PATHS: usize = 100;
 /// Removing more operations than this at once is refused.
@@ -1531,12 +1535,82 @@ fn find_pattern(typed: &str) -> Option<String> {
 }
 
 // ---------------------------
+//   name_matches
+// ---------------------------
+/// Whether name matches a glob (* ? [set] [!set]), in any case: restic's pattern on one name.
+///
+/// One pass with a single point to go back to (the last *): time in O(pattern × name),
+/// whatever the pattern, so no search can be made to spin.
+fn name_matches(pattern: &str, name: &str) -> bool {
+    /// The length of the item at the start of p, and whether it takes c (one char).
+    fn item(p: &[char], c: char) -> (usize, bool) {
+        match p[0] {
+            '?' => (1, true),
+            '[' => {
+                let Some(end) = p.iter().skip(2).position(|x| *x == ']').map(|at| at + 2) else {
+                    return (1, c == '[');
+                };
+                let (negated, set) = match p[1] {
+                    '!' | '^' => (true, &p[2..end]),
+                    _ => (false, &p[1..end]),
+                };
+                let mut hit = false;
+                let mut k = 0;
+                while k < set.len() {
+                    if k + 2 < set.len() && set[k + 1] == '-' {
+                        hit |= (set[k]..=set[k + 2]).contains(&c);
+                        k += 3;
+                    } else {
+                        hit |= set[k] == c;
+                        k += 1;
+                    }
+                }
+                (end + 1, hit != negated)
+            }
+            x => (1, x == c),
+        }
+    }
+    let p: Vec<char> = pattern.to_lowercase().chars().collect();
+    let n: Vec<char> = name.to_lowercase().chars().collect();
+    let (mut pi, mut ni) = (0, 0);
+    let mut back: Option<(usize, usize)> = None;
+    while ni < n.len() {
+        if pi < p.len() && p[pi] == '*' {
+            pi += 1;
+            back = Some((pi, ni));
+            continue;
+        }
+        if pi < p.len() {
+            let (len, takes) = item(&p[pi..], n[ni]);
+            if takes {
+                pi += len;
+                ni += 1;
+                continue;
+            }
+        }
+        match back {
+            Some((star_p, star_n)) => {
+                pi = star_p;
+                ni = star_n + 1;
+                back = Some((star_p, star_n + 1));
+            }
+            None => return false,
+        }
+    }
+    p[pi..].iter().all(|c| *c == '*')
+}
+
+// ---------------------------
 //   get_find
 // ---------------------------
-/// The files and folders whose name matches pattern (any case) in every snapshot of a repository, at most LS_LIMIT.
+/// The files and folders whose name matches pattern (any case) in the snapshots of a
+/// repository, newest first, at most LS_LIMIT; truncated when the search stopped early.
 ///
-/// Each one: {path, type, size, mtime, snapshot}; the configuration's own snapshots are
-/// left out by the page, which knows the snapshots.
+/// restic find is asked FIND_BATCH snapshots at a time, so a broad pattern stops once it
+/// has enough (or after FIND_TIME) instead of reading every snapshot. restic also matches
+/// a pattern without / against every folder of a path (all of ~/Documents for "doc"):
+/// only the entries whose own name matches are kept. Each: {path, type, size, mtime,
+/// snapshot}; the configuration's own snapshots are left out.
 async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
     let parts = &app.parts;
     let target = match repo_target(parts, &id).await {
@@ -1546,32 +1620,70 @@ async fn get_find(State(app): State<App>, Path(id): Path<String>, Query(query): 
     let Some(pattern) = find_pattern(self::query(&query, "pattern")) else {
         return error(400, "pattern_invalid");
     };
-    let data = {
-        let _shared = parts.engine.repo_lock(&id).read_owned().await;
-        parts
-            .restic
-            .json(&target, &["find", "--ignore-case", "--", &pattern], &CancellationToken::new())
-            .await
-    };
-    let data = match data {
-        Ok(data) => data,
+    let _shared = parts.engine.repo_lock(&id).read_owned().await;
+    let cancel = CancellationToken::new();
+    let listed = match parts.restic.json(&target, &["snapshots"], &cancel).await {
+        Ok(listed) => listed,
         Err(err) => return restic_error(&err.code, &err.text),
     };
+    let mut snapshots: Vec<(String, String)> = listed
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|s| !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG)))
+        .filter_map(|s| Some((s["time"].as_str()?.to_string(), s["id"].as_str()?.to_string())))
+        .collect();
+    snapshots.sort_unstable_by(|a, b| b.cmp(a));
+    let own_name = !pattern.contains('/');
+    let deadline = tokio::time::Instant::now() + FIND_TIME;
     let mut found = Vec::new();
     let mut truncated = false;
-    'snapshots: for snapshot in data.as_array().into_iter().flatten() {
-        for item in snapshot.get("matches").and_then(Value::as_array).into_iter().flatten() {
-            if found.len() >= LS_LIMIT {
+    'batches: for batch in snapshots.chunks(FIND_BATCH) {
+        let mut args = vec!["find".to_string(), "--ignore-case".to_string()];
+        args.extend(batch.iter().map(|(_, id)| format!("--snapshot={id}")));
+        args.extend(["--".to_string(), pattern.clone()]);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let data = match tokio::time::timeout_at(deadline, parts.restic.json(&target, &args, &cancel)).await {
+            Ok(Ok(data)) => data,
+            // Too many matches in these snapshots, or no time left: what was found so far.
+            Ok(Err(err)) if err.code == "restic_output_too_large" => {
                 truncated = true;
-                break 'snapshots;
+                break;
             }
-            found.push(json!({
-                "path": item.get("path"),
-                "type": item.get("type"),
-                "size": item.get("size"),
-                "mtime": item.get("mtime"),
-                "snapshot": snapshot.get("snapshot"),
-            }));
+            Ok(Err(err)) => return restic_error(&err.code, &err.text),
+            Err(_) => {
+                cancel.cancel();
+                truncated = true;
+                break;
+            }
+        };
+        // restic answers per snapshot, in its own order: newest first, as the batch is.
+        let mut answers: Vec<&Value> = data.as_array().into_iter().flatten().collect();
+        let rank = |answer: &Value| {
+            let id = answer["snapshot"].as_str().unwrap_or_default();
+            batch
+                .iter()
+                .position(|(_, full)| full.starts_with(id) || id.starts_with(full.as_str()))
+        };
+        answers.sort_by_key(|answer| rank(answer));
+        for snapshot in answers {
+            for item in snapshot.get("matches").and_then(Value::as_array).into_iter().flatten() {
+                let path = item.get("path").and_then(Value::as_str).unwrap_or_default();
+                if own_name && !name_matches(&pattern, path.rsplit('/').next().unwrap_or(path)) {
+                    continue;
+                }
+                if found.len() >= LS_LIMIT {
+                    truncated = true;
+                    break 'batches;
+                }
+                found.push(json!({
+                    "path": item.get("path"),
+                    "type": item.get("type"),
+                    "size": item.get("size"),
+                    "mtime": item.get("mtime"),
+                    "snapshot": snapshot.get("snapshot"),
+                }));
+            }
         }
     }
     Json(json!({"found": found, "truncated": truncated})).into_response()
@@ -2582,6 +2694,34 @@ pub mod tests {
         assert_eq!(download_name("/", "zip"), "snapshot.zip");
     }
 
+    #[test]
+    fn names_and_globs() {
+        for (pattern, name) in [
+            ("*doc*", "My Docs.txt"),
+            ("*.JPG", "a.jpg"),
+            ("?.txt", "a.txt"),
+            ("[a-c]x", "Bx"),
+            ("[!a]x", "bx"),
+            ("[", "["),
+        ] {
+            assert!(name_matches(pattern, name), "{pattern} {name}");
+        }
+        for (pattern, name) in [
+            ("*doc*", "a.txt"),
+            ("?.txt", "ab.txt"),
+            ("[a-c]x", "dx"),
+            ("[!a]x", "ax"),
+            ("*.jpg", "a.jpg.bak"),
+        ] {
+            assert!(!name_matches(pattern, name), "{pattern} {name}");
+        }
+        // Many stars against a long name that never matches: at once.
+        let started = Instant::now();
+        assert!(!name_matches(&format!("{}b", "*a".repeat(90)), &"a".repeat(200)));
+        assert!(name_matches(&"*a".repeat(90), &"a".repeat(200)));
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
     #[tokio::test]
     async fn guards_the_socket() {
         let dir = tempfile::tempdir().unwrap();
@@ -2891,6 +3031,16 @@ pub mod tests {
         assert_eq!(
             (found["found"].as_array().unwrap().len(), found["truncated"].clone()),
             (3, json!(false))
+        );
+        // A folder whose name matches does not bring every file inside it along.
+        let found = parsed(
+            &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=dat"), &[], "")
+                .await
+                .2,
+        );
+        assert!(
+            found["found"].as_array().unwrap().iter().all(|f| f["type"] == "dir"),
+            "{found}"
         );
         for pattern in ["", "-x", "%0A", &"a".repeat(201)] {
             assert_eq!(

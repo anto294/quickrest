@@ -232,18 +232,24 @@ def main():
             }
         )
     elif command == "find":
-        # Every file and folder whose name (or path, with a /) matches, per snapshot: one JSON array.
+        # Every file and folder that matches, per snapshot (those of --snapshot, or all): one
+        # JSON array. As restic: a pattern with a / matches the path, one without matches
+        # any folder of it, so every entry inside a matching folder is listed too.
         import fnmatch
         pattern = pos[0]
         fold = "ignore-case" in opts
+        wanted = opts.get("snapshot", [])
         answer = []
         for snap in data["snapshots"]:
+            if wanted and not any(snap["id"].startswith(w) for w in wanted):
+                continue
             root = folder / "data" / snap["id"]
             matches = []
             for entry in sorted(root.rglob("*")) if root.is_dir() else []:
                 inner = "/" + str(entry.relative_to(root))
-                name = inner if "/" in pattern else entry.name
-                if fnmatch.fnmatchcase(name.lower() if fold else name, pattern.lower() if fold else pattern):
+                names = [inner] if "/" in pattern else inner.strip("/").split("/")
+                fit = lambda name: fnmatch.fnmatchcase(name.lower() if fold else name, pattern.lower() if fold else pattern)
+                if any(fit(name) for name in names):
                     kind = "dir" if entry.is_dir() else "file"
                     matches.append({"path": inner, "type": kind, "size": entry.stat().st_size if kind == "file" else 0, "mtime": "2026-01-01T00:00:00Z"})
             if matches:
