@@ -299,7 +299,9 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
       } }), t("schedule.cron_help"), true));
     }
   };
-  const list = [["daily", t("schedule.mode_daily")], ["weekly", t("schedule.mode_weekly")], ["monthly", t("schedule.mode_monthly")], ["custom", t("schedule.mode_custom")], ["cron", t("schedule.mode_cron")]];
+  // Basic mode offers custom and cron only to a schedule that already is one.
+  const list = [["daily", t("schedule.mode_daily")], ["weekly", t("schedule.mode_weekly")], ["monthly", t("schedule.mode_monthly")], ["custom", t("schedule.mode_custom")], ["cron", t("schedule.mode_cron")]]
+    .filter(([mode]) => !["custom", "cron"].includes(mode) || shownOption(state.mode !== mode));
   if (allowOff) list.unshift(["off", t("schedule.mode_off")]);
   modes.append(segmented(list, state.mode, (mode) => {
     state = mode === "cron" ? { mode: "cron", cron: scheduleCron(state) || defaults.cron.cron } : { ...defaults[mode] };

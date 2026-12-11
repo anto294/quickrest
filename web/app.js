@@ -328,4 +328,31 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);
+  if (STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
 });
+
+// ---------------------------
+//   Mode
+// ---------------------------
+
+// The first time in, choose how much the page shows: basic or advanced. Saved on the
+// server for every browser; changed later in Settings, General. Closing without a choice
+// asks again next time, and shows every option meanwhile.
+function chooseMode() {
+  const pick = async (mode) => {
+    const error = el("p", { class: "error", role: "alert" });
+    if (!(await saveSettings({ ui_mode: mode }, body, error))) {
+      body.append(error);
+      return;
+    }
+    closeDialog();
+  };
+  const choice = (mode, iconName) => el("button", { type: "button", class: "template", onclick: () => pick(mode) },
+    el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`mode.${mode}`) })),
+    el("small", { class: "muted", text: t(`mode.${mode}_help`) }));
+  const body = el("div", { class: "stack" },
+    el("p", { text: t("mode.intro") }),
+    el("div", { class: "template-list mode-list" }, choice("basic", "check"), choice("advanced", "settings")),
+    el("p", { class: "muted small", text: t("mode.later") }));
+  openDialog(t("mode.choose_title"), body);
+}

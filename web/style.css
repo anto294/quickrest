@@ -2090,6 +2090,17 @@ details > summary {
   border-color: var(--muted);
 }
 
+/* Basic mode: no box to choose the plan, so no column for it (small screens stack anyway). */
+@media (min-width: 1101px) {
+  .plan-row.no-pick {
+    grid-template-columns: minmax(220px, 2.2fr) repeat(4, minmax(90px, 1fr)) auto auto;
+  }
+}
+
+.plan-row.no-pick .plan-main {
+  padding-inline-start: 0;
+}
+
 .plan-row.paused {
   opacity: 0.7;
 }
@@ -3354,6 +3365,14 @@ dialog.dialog::backdrop {
 .template:disabled {
   opacity: 0.55;
   cursor: not-allowed;
+}
+
+.mode-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr));
+}
+
+.mode-list .template {
+  padding: 0.9rem 1rem;
 }
 
 .template-head {

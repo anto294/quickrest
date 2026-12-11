@@ -235,7 +235,7 @@ async function saveSettings(changes, root, error) {
     instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
-    state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14,
+    state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
     ...changes,
   };
   const answer = await api("PUT", "/api/v1/settings", body);
@@ -352,16 +352,22 @@ function generalPane(pane) {
     if (await saveSettings({ instance_name: instance.value.trim() }, root, error)) toast(t("message.saved"), "ok");
   };
   instance.addEventListener("change", saveName);
-  root.append(
+  const mode = select([["basic", t("mode.basic")], ["advanced", t("mode.advanced")]], advancedMode() ? "advanced" : "basic", { onchange: async (e) => {
+    if (await saveSettings({ ui_mode: e.target.value }, root, error)) toast(t("message.saved"), "ok");
+  } });
+  const advanced = advancedMode();
+  // A part of advanced mode is false in basic mode: left out.
+  root.append(...[
     settingGroup("server", t("settings.instance"),
-      settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name")),
-    settingGroup("activity", t("settings.operations"),
+      settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name"),
+      settingRow(t("mode.title"), t("mode.help"), mode, "ui_mode")),
+    advanced && settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
     settingGroup("bell", t("settings.notifications"),
       settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
     settingGroup("download", t("settings.updates"), updateRow()),
     error,
-    more(t("settings.environment"), t("help.environment"),
+    advanced && more(t("settings.environment"), t("help.environment"),
       facts([
         ["BACKUP_ROOTS", roots.backup.join(", ") || "—"],
         ["RESTORE_ROOTS", roots.restore.join(", ") || "—"],
@@ -370,7 +376,8 @@ function generalPane(pane) {
         ["PROTECT_SNAPSHOTS", STATE.config.protect ? t("value.on") : t("value.off")],
         ["UPDATE_CHECK", updateState().check ? t("value.on") : t("value.off")],
         ["UPDATE_FROM_UI", updateState().from_ui ? t("value.on") : t("value.off")],
-      ])));
+      ])),
+  ].filter(Boolean));
   pane.append(root);
 }
 
@@ -792,6 +799,7 @@ VIEWS.settings = async (view) => {
     ["security", tab("security", "settings.tab_security"), securityPane],
     ["keys", tab("key", "settings.tab_keys"), keysPane],
     ["backup", tab("restore", "settings.tab_backup"), backupPane],
-    ["system", tab("server", "settings.tab_system"), systemPane],
-  ], STATE.route.id === "bring-back" ? "backup" : STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
+    // The health of the install is of advanced mode.
+    advancedMode() ? ["system", tab("server", "settings.tab_system"), systemPane] : null,
+  ].filter(Boolean), STATE.route.id === "bring-back" ? "backup" : STATE.route.id === "system" && !advancedMode() ? "general" : STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
 };

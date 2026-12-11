@@ -68,6 +68,8 @@ const MAX_STATE_COPIES: i64 = 365;
 const MAX_EMAIL: usize = 254;
 /// When to notify.
 const NOTIFY_ON: &[&str] = &["failure", "always", "never"];
+/// The modes of the page ("" until one is chosen).
+const UI_MODES: &[&str] = &["", "basic", "advanced"];
 /// The languages of the notifications (those of the page).
 // English only for now: the other translations come later.
 pub const LANGUAGES: &[&str] = &["en"];
@@ -702,6 +704,9 @@ pub struct Settings {
     pub state_copy_schedule: String,
     /// How many of those copies are kept; 0 makes none.
     pub state_copies: i64,
+    /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
+    /// "advanced" (every option), or "" until chosen at the first login.
+    pub ui_mode: String,
 }
 
 // ---------------------------
@@ -725,6 +730,7 @@ impl Default for Settings {
             email_to: Vec::new(),
             state_copy_schedule: STATE_COPY_SCHEDULE.into(),
             state_copies: STATE_COPIES,
+            ui_mode: String::new(),
         }
     }
 }
@@ -1442,6 +1448,7 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
             STATE_COPY_SCHEDULE.into()
         },
         state_copies: check.number("state_copies", STATE_COPIES, 0, MAX_STATE_COPIES),
+        ui_mode: check.choice("ui_mode", "", UI_MODES),
     };
     if !settings.email_host.is_empty()
         && (!HOST.is_match(&settings.email_host) || notify::forbidden_host(&settings.email_host))
@@ -1914,6 +1921,10 @@ mod tests {
         let wrong = settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366})).unwrap_err();
         let fields: Vec<&str> = wrong.iter().map(|p| p.field.as_str()).collect();
         assert_eq!(fields, ["state_copy_schedule", "state_copies"]);
+        assert_eq!(settings.ui_mode, "");
+        assert_eq!(settings_from_json(&json!({"ui_mode": "basic"})).unwrap().ui_mode, "basic");
+        let problems = settings_from_json(&json!({"ui_mode": "expert"})).unwrap_err();
+        assert_eq!(problems[0].field, "ui_mode");
         let named = settings_from_json(&json!({"instance_name": "  TrueNAS office  "})).unwrap();
         assert_eq!(named.instance_name, "TrueNAS office");
         for wrong in [json!("x".repeat(61)), json!("a\nb"), json!(5)] {

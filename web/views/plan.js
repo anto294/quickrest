@@ -63,7 +63,7 @@ function planFacts(plan) {
     factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
-    factCard(plan, "checks", t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
+    factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
     factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
   grid.files = files;
   return grid;

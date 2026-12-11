@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Basic and advanced mode: the first time in, the page asks how much to show; basic keeps the essentials (what, where, when, how long) and leaves maintenance, retries, hooks, tags, storage limits and options, custom and cron schedules, several plans at once, the log, CSV exports and the System tab at their values, out of sight; advanced shows everything. Changed in Settings, General; saved on the server for every browser. An option set to something other than its default always shows.
 - A plan's summary shows its size, what compression saves and the compression mode.
 - Settings, Backup and restore: quickrest's own state (every plan, storage, setting and key) is copied every night into its folder, the newest 14 kept; a copy is made before every import or restore (the newest 5 kept), and a manual one can be made at any time (kept until removed); these two also hold the history. When copies are made and how many are kept is one line, changed in a dialog. A copy can be restored, with or without its history. The whole state can be exported to a file sealed with a passphrase and imported here or on another install (Move to another install). The login and the TLS certificate are never in them. Bringing a configuration back from a repository moved to this tab.
 - Plans: a check can read a percentage of the data of your choice (above 0, at most 100); the core refuses a percentage or a slice that makes no sense.

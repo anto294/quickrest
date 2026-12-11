@@ -12,6 +12,18 @@ const STATE = { config: null, status: null, auth: null, board: null, providers: 
 // The views: route name -> render(view).
 const VIEWS = {};
 
+// Whether the page shows every option. Basic mode shows the essentials and leaves the rest
+// at its defaults; advanced shows it all. Until a mode is chosen, every option shows.
+function advancedMode() {
+  return ((STATE.config && STATE.config.settings) || {}).ui_mode !== "basic";
+}
+
+// Whether an option is shown: always in advanced mode; in basic mode only when its value
+// is not the default (so a value set earlier is never hidden from the one who edits it).
+function shownOption(isDefault) {
+  return advancedMode() || !isDefault;
+}
+
 // ---------------------------
 //   DOM
 // ---------------------------

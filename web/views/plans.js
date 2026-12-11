@@ -134,7 +134,7 @@ function planTools(draw, count) {
     ? select([["", t("plan.all_storages")], ...STATE.config.storages.map((s) => [s.id, s.name])], filter.storage, { onchange: set("storage"), "aria-label": t("plan.filter_storage") })
     : null;
   const tags = planTags();
-  const tagSelect = tags.length
+  const tagSelect = tags.length && advancedMode()
     ? select([["", t("plan.all_tags")], ...tags.map((tag) => [tag, tag])], filter.tag, { onchange: set("tag"), "aria-label": t("plan.filter_tag") })
     : null;
   const sort = select(PLAN_SORTS.map(([k, label]) => [k, t(label)]), filter.sort, { onchange: set("sort"), "aria-label": t("plan.sort") });
@@ -165,8 +165,9 @@ function planRow(plan) {
   const board = boardPlan(plan.id);
   const schedule = plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual");
   const chosen = STATE.planChosen.has(plan.id);
-  return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}${chosen ? " chosen" : ""}`, onclick: openFromRow(plan) },
-    el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
+  // Choosing several plans at once is of advanced mode.
+  return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}${chosen ? " chosen" : ""}${advancedMode() ? "" : " no-pick"}`, onclick: openFromRow(plan) },
+    advancedMode() && el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
       if (e.target.checked) STATE.planChosen.add(plan.id);
       else STATE.planChosen.delete(plan.id);
       e.target.closest(".plan-row").classList.toggle("chosen", e.target.checked);
@@ -276,7 +277,7 @@ VIEWS.plans = async (view) => {
   }
   const plans = STATE.config.plans;
   setHeader(t("nav.plans"), null,
-    plans.length ? button(t("action.export_csv"), exportPlans, "secondary", "download") : null,
+    plans.length && advancedMode() ? button(t("action.export_csv"), exportPlans, "secondary", "download") : null,
     button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
   if (!plans.length) {
     view.append(card(null, null, STATE.config.storages.length

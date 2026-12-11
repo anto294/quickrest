@@ -192,7 +192,8 @@ function storageForm(kind, existing, onsaved) {
         });
         const usedAdvanced = advanced.some((o) => (storage.options || {})[o.name] !== undefined || (storage.secret_set || []).includes(o.name));
         details.open = usedAdvanced;
-        optionsBox.append(details);
+        // Basic mode leaves the advanced options at their defaults, unless some are set.
+        if (shownOption(!usedAdvanced)) optionsBox.append(details);
       }
     };
     if (providerOption) {
@@ -209,11 +210,13 @@ function storageForm(kind, existing, onsaved) {
   const concurrent = numberInput(storage.max_concurrent, 1, 64);
   const up = numberInput(storage.limit_upload, 0, 10000000);
   const down = numberInput(storage.limit_download, 0, 10000000);
-  root.append(el("details", { class: "advanced" }, el("summary", { text: t("storage.limits") }),
+  // Basic mode keeps the limits as they are (the fields still send them), unless a speed is capped.
+  const limits = el("details", { class: "advanced" }, el("summary", { text: t("storage.limits") }),
     el("div", { class: "grid-fields" },
       named("max_concurrent", field(t("storage.max_concurrent"), concurrent, t("storage.max_concurrent_help"))),
       named("limit_upload", field(t("storage.limit_upload"), up, t("storage.limit_help"))),
-      named("limit_download", field(t("storage.limit_download"), down, t("storage.limit_help"))))));
+      named("limit_download", field(t("storage.limit_download"), down, t("storage.limit_help")))));
+  if (shownOption(!storage.limit_upload && !storage.limit_download)) root.append(limits);
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = {
       name: name.value.trim(),

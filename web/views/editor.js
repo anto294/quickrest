@@ -306,7 +306,7 @@ function planSections(draft, isNew) {
       draft.path = path;
       pathInput.value = path;
     }), "secondary small", "folder")),
-    named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
+    shownOption(draft.compression === "auto") && named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
     keyBox,
     el("h3", { text: t("plan.replicas") }),
     el("p", { class: "muted small", text: t("plan.replicas_help") }),
@@ -319,7 +319,7 @@ function planSections(draft, isNew) {
     named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
     toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
     toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
-    named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
+    shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
 
   // Retention.
   const editor = retentionEditor(draft.retention);
@@ -370,6 +370,16 @@ function planSections(draft, isNew) {
     more(t("plan.tags"), t("plan.tags_more_help"),
       named("tags", field(t("plan.tags"), tags, t("plan.tags_help")))));
 
+  // Basic mode keeps maintenance and the advanced part as they are, and says where they are.
+  if (!advancedMode()) {
+    retention.append(el("p", { class: "muted small", text: t("mode.more_in_advanced") }));
+    return [
+      ["what", t("plan.step_what"), what],
+      ["where", t("plan.step_where"), where],
+      ["when", t("plan.step_when"), when_],
+      ["retention", t("plan.step_retention"), retention],
+    ];
+  }
   return [
     ["what", t("plan.step_what"), what],
     ["where", t("plan.step_where"), where],
@@ -525,7 +535,7 @@ function editPlanPanel(plan, section = "what") {
     save.disabled = false;
     if (!answer.ok) {
       const first = (answer.data.problems || [])[0];
-      if (first) chooser.show(sectionOf(first.field));
+      if (first && sections.some(([k]) => k === sectionOf(first.field))) chooser.show(sectionOf(first.field));
       return;
     }
     closePanel();
@@ -541,5 +551,6 @@ function editPlanPanel(plan, section = "what") {
   chooser.show = show;
   holder.append(...sections.map(([, , node]) => node));
   openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save)));
-  show(section);
+  // A section basic mode leaves out opens on the first one.
+  show(sections.some(([k]) => k === section) ? section : "what");
 }

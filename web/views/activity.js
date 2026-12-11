@@ -42,13 +42,15 @@ async function operationsPane(pane) {
   }, "secondary small danger", "trash");
   const chosen = el("span", { class: "muted small" });
   const exportAll = button(t("action.export_csv"), () => exportOperations(all), "secondary small", "download");
+  // Removing from the history and the CSV are of advanced mode.
   const toolbar = el("div", { class: "actions start" }, removeChosen, chosen, el("span", { class: "spacer" }), exportAll);
+  toolbar.hidden = !advancedMode();
   const counted = () => {
     removeChosen.disabled = !selected.size;
     chosen.textContent = selected.size ? t("operation.chosen", { count: selected.size }) : "";
   };
   const draw = () => {
-    clear(body).append(operationsTable(all, selected, counted));
+    clear(body).append(operationsTable(all, advancedMode() ? selected : null, counted));
     counted();
   };
   let before = 0;
@@ -203,6 +205,6 @@ VIEWS.activity = async (view) => {
   view.append(card(null, null, tabs([
     ["operations", t("activity.operations"), operationsPane],
     ["calendar", t("activity.calendar"), calendarPane],
-    ["log", t("activity.log"), logPane],
-  ], STATE.route.id || "operations", (key) => history.replaceState(null, "", `#/activity/${key}`))));
+    advancedMode() ? ["log", t("activity.log"), logPane] : null,
+  ].filter(Boolean), STATE.route.id === "log" && !advancedMode() ? "operations" : STATE.route.id || "operations", (key) => history.replaceState(null, "", `#/activity/${key}`))));
 };
