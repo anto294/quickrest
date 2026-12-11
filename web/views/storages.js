@@ -41,10 +41,14 @@ function brandOf(kind, storage) {
   return (kind.type === "s3" && provider && brands.s3[provider]) || brands.backends[kind.type] || null;
 }
 
-// The tile of a kind: its logo, its own icon, or a monogram.
+// The open protocols, which no brand owns: a plain icon of what they are stands for them.
+const PROTOCOL_ICONS = { s3: "bucket", sftp: "server", ftp: "server", smb: "drive", webdav: "cloud" };
+
+// The tile of a kind: its own icon, its logo, the icon of its protocol, or a monogram.
 function kindTile(kind, storage = null) {
   if (kind.icon) return el("span", { class: "monogram native", "aria-hidden": "true" }, icon(kind.icon));
   const brand = brandOf(kind, storage);
+  if (!brand && PROTOCOL_ICONS[kind.type]) return el("span", { class: "monogram native", "aria-hidden": "true" }, icon(PROTOCOL_ICONS[kind.type]));
   if (!brand) return monogram(kind.name, kind.type);
   const node = el("span", { class: `monogram brand ink-${brand.ink}`, "aria-hidden": "true" }, brandMark(brand.path));
   node.style.setProperty("--brand", `#${brand.hex}`);
