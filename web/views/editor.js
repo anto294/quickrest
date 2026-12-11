@@ -96,6 +96,51 @@ function pickStoragePath(storage, start, onpick) {
 //   Sections
 // ---------------------------
 
+// One maintenance task: its name, its schedule in words and a button that opens the
+// picker; extra controls of the task (what a check reads) below. name is its field.
+function maintenanceTask(name, title, help, expression, onchange, extra = null) {
+  const words = el("span", { class: "muted", text: describeSchedule(expression) });
+  const picker = schedulePicker(expression, true, (cron) => {
+    words.textContent = describeSchedule(cron);
+    onchange(cron);
+  });
+  const body = el("div", { class: "task-body" }, picker);
+  body.hidden = true;
+  const change = button(t("action.change"), () => {
+    body.hidden = !body.hidden;
+    change.setAttribute("aria-expanded", String(!body.hidden));
+  }, "secondary small", "calendar");
+  change.setAttribute("aria-expanded", "false");
+  return named(name, el("section", { class: "task" },
+    el("div", { class: "task-head" },
+      el("div", { class: "task-text" }, el("strong", { text: title }), words, el("small", { class: "muted", text: help })),
+      change),
+    body,
+    el("small", { class: "field-error", role: "alert" }),
+    extra));
+}
+
+// The presets of how much data a check reads: [value, label key, parameters].
+const CHECK_SUBSETS = [["", "plan.check_structure"], ["*/12", "plan.check_rotating", { n: 12 }], ["*/4", "plan.check_rotating", { n: 4 }], ["10%", "plan.check_percent", { n: 10 }], ["100%", "plan.check_all"]];
+
+// How much data each check reads: a preset, or a percentage typed by hand.
+function checkSubsetField(draft) {
+  const options = CHECK_SUBSETS.map(([value, key, params]) => [value, t(key, params || {})]);
+  const preset = options.some(([v]) => v === draft.check_subset);
+  const ownPercent = !preset && /%$/.test(draft.check_subset);
+  if (!preset && !ownPercent) options.push([draft.check_subset, draft.check_subset]);
+  options.push(["custom", t("plan.check_custom")]);
+  const percent = numberInput(ownPercent ? parseFloat(draft.check_subset) : 5, 0.1, 100, { step: "any", "aria-label": t("plan.check_custom_percent") });
+  const percentBox = el("span", { class: "percent-field" }, percent, el("span", { text: "%" }));
+  percentBox.hidden = !ownPercent;
+  const choice = select(options, ownPercent ? "custom" : draft.check_subset, { onchange: (e) => {
+    percentBox.hidden = e.target.value !== "custom";
+    draft.check_subset = e.target.value === "custom" ? `${percent.value}%` : e.target.value;
+  } });
+  percent.addEventListener("input", () => (draft.check_subset = `${percent.value}%`));
+  return named("check_subset", field(t("plan.check_subset"), el("div", { class: "subset-fields" }, choice, percentBox), t("plan.check_subset_help")));
+}
+
 // The sections of the editor for a draft document (changed in place); isNew offers what only a new plan may set.
 function planSections(draft, isNew) {
   const storages = STATE.config.storages.map((s) => [s.id, `${s.name}${s.tested && s.tested.state === "ok" ? " ✓" : ""}`]);
@@ -244,20 +289,12 @@ function planSections(draft, isNew) {
     named("retention", el("div", {}, el("small", { class: "field-error", role: "alert" }))),
     retentionBox);
 
-  // Checks.
-  const subsets = [["", t("plan.check_structure")], ["*/12", t("plan.check_rotating", { n: 12 })], ["*/4", t("plan.check_rotating", { n: 4 })], ["10%", t("plan.check_percent", { n: 10 })], ["100%", t("plan.check_all")]];
-  if (!subsets.some(([v]) => v === draft.check_subset)) subsets.push([draft.check_subset, draft.check_subset]);
+  // Maintenance: one compact row per task, its schedule in words; its picker opens on demand.
   const checks = el("div", { class: "stack" },
-    el("h3", { text: t("plan.prune_schedule") }),
-    el("p", { class: "muted small", text: t("plan.prune_help") }),
-    named("prune_schedule", el("div", {}, schedulePicker(draft.prune_schedule, true, (cron) => (draft.prune_schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
-    el("h3", { text: t("plan.check_schedule") }),
-    el("p", { class: "muted small", text: t("plan.check_help") }),
-    named("check_schedule", el("div", {}, schedulePicker(draft.check_schedule, true, (cron) => (draft.check_schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
-    named("check_subset", field(t("plan.check_subset"), select(subsets, draft.check_subset, { onchange: (e) => (draft.check_subset = e.target.value) }), t("plan.check_subset_help"))),
-    el("h3", { text: t("plan.verify_schedule") }),
-    el("p", { class: "muted small", text: t("plan.verify_help") }),
-    named("verify_schedule", el("div", {}, schedulePicker(draft.verify_schedule, true, (cron) => (draft.verify_schedule = cron)), el("small", { class: "field-error", role: "alert" }))));
+    el("p", { class: "muted small", text: t("plan.maintenance_help") }),
+    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron)),
+    maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft)),
+    maintenanceTask("verify_schedule", t("plan.verify_schedule"), t("plan.verify_help"), draft.verify_schedule, (cron) => (draft.verify_schedule = cron)));
 
   // Advanced: what most plans keep as it is, each part with what it does; the rarer
   // ones folded.

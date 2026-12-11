@@ -2137,6 +2137,59 @@ details.more > summary .more-title {
   padding: 0.65rem 0.9rem;
 }
 
+.task {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 0.7rem 0.9rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.task-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+
+.task-text {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+  min-width: 0;
+}
+
+.subset-fields {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+}
+
+.subset-fields select {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.percent-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.percent-field input {
+  inline-size: 6rem;
+}
+
+.percent-field[hidden] {
+  display: none;
+}
+
+.task-body {
+  border-top: 1px solid var(--border);
+  padding-top: 0.7rem;
+}
+
 .setting-block {
   padding: 0.65rem 0.9rem;
   border-top: 1px solid var(--border);

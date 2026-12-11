@@ -7,9 +7,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - Settings, Backup and restore: quickrest's own state (every plan, storage, setting and key) is copied every night into its folder with its history, the newest 14 kept; a copy is made before every import or restore, and stays until removed by hand. A copy can be restored, with or without its history. The whole state can be exported to a file sealed with a passphrase and imported here or on another install. The login and the TLS certificate are never in them. Bringing a configuration back from a repository moved to this tab.
+- Plans: a check can read a percentage of the data of your choice (above 0, at most 100); the core refuses a percentage or a slice that makes no sense.
 
 ### Changed
 
+- A plan's maintenance is one compact row per task (prune, check, restore test): its schedule in words, the picker on demand.
 - A click anywhere on a plan's row opens the plan; its buttons and menu still do their own thing.
 - A plan's page shows what the plan is doing now, above its summary: its queued and running operations (backups, and checks, prunes or restore tests of its repositories) with their progress and the file being read.
 

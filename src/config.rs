@@ -1258,7 +1258,7 @@ pub fn plan_from_json(
         compression: check.choice("compression", "auto", COMPRESSION),
         prune_schedule: check.cron("prune_schedule"),
         check_schedule: check.cron("check_schedule"),
-        check_subset: check.pattern("check_subset", &SUBSET),
+        check_subset: subset_of(&mut check),
         // Restore tests run weekly unless the plan says otherwise ("" turns them off).
         verify_schedule: if data.contains_key("verify_schedule") {
             check.cron("verify_schedule")
@@ -1291,6 +1291,28 @@ pub fn plan_from_json(
         Ok(plan)
     } else {
         Err(check.problems)
+    }
+}
+
+// ---------------------------
+//   subset_of
+// ---------------------------
+/// The part of the data a check reads: a percentage above 0 and at most 100, a slice n/m
+/// with n at most m, a rotating slice */m, or "" for none.
+fn subset_of(check: &mut Checker<'_>) -> String {
+    let subset = check.pattern("check_subset", &SUBSET);
+    let fits = if let Some(percent) = subset.strip_suffix('%') {
+        percent.parse::<f64>().is_ok_and(|p| p > 0.0 && p <= 100.0)
+    } else if let Some((n, m)) = subset.split_once('/').filter(|(n, _)| *n != "*") {
+        matches!((n.parse::<u32>(), m.parse::<u32>()), (Ok(n), Ok(m)) if n <= m)
+    } else {
+        true
+    };
+    if fits {
+        subset
+    } else {
+        check.problem("check_subset", "subset_invalid", Value::Null);
+        String::new()
     }
 }
 
@@ -1824,6 +1846,29 @@ mod tests {
         .unwrap();
         assert_eq!(kept.replicas[0].id, "rrrr1111", "a replica keeps its ID");
         assert_ne!(kept.replicas[1].id, "rrrr1111", "a repeated ID is replaced");
+    }
+
+    #[test]
+    fn check_subsets() {
+        let subset = |value: &str| {
+            plan_from_json(
+                &json!({"name": "x", "storage": "ssss0000", "path": "a", "paths": ["/data"], "check_subset": value}),
+                "pppp0000",
+                None,
+                &[local("ssss0000")],
+                &[],
+                None,
+            )
+            .map(|p| p.check_subset)
+            .map_err(|problems| problems[0].code.clone())
+        };
+        for good in ["", "2.5%", "100%", "1/12", "12/12", "*/4"] {
+            assert_eq!(subset(good), Ok(good.to_string()), "{good}");
+        }
+        for wrong in ["0%", "0.0%", "100.5%", "150%", "13/12"] {
+            assert_eq!(subset(wrong), Err("subset_invalid".to_string()), "{wrong}");
+        }
+        assert_eq!(subset("half"), Err("format_invalid".to_string()));
     }
 
     #[test]
