@@ -1759,6 +1759,9 @@ impl Engine {
             return Err(OpError::failed("snapshots_protected", ""));
         }
         let (repo, target) = self.repo(&op.repo)?;
+        // A prune or a check typed here keeps to the storage's places, as a queued one does.
+        let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
+        let _slot = self.slot(heavy, &[&repo.storage], &op.cancel).await?;
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);

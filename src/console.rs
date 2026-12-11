@@ -317,6 +317,20 @@ pub fn check_command(words: &[String]) -> Result<(Vec<String>, bool), &'static s
 }
 
 // ---------------------------
+//   is_heavy
+// ---------------------------
+/// Whether a command check_command let through reads or rewrites much of the repository,
+/// as a scheduled prune or check does: it then waits for a place on its storage, as those do.
+#[must_use]
+pub fn is_heavy(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("prune" | "check" | "repair") => true,
+        Some("forget") => args.iter().any(|a| a == "--prune"),
+        _ => false,
+    }
+}
+
+// ---------------------------
 //   Tests
 // ---------------------------
 #[cfg(test)]
@@ -431,5 +445,16 @@ mod tests {
         assert_eq!(check_command(&["ls".into(), String::new()]), Err("command_too_long"));
         assert_eq!(check_command(&["ls".into(), "a\nb".into()]), Err("argument_not_allowed"));
         assert!(names().contains(&"snapshots"));
+        for (line, heavy) in [
+            ("prune", true),
+            ("check --read-data", true),
+            ("repair index", true),
+            ("forget abc --prune", true),
+            ("forget abc", false),
+            ("snapshots", false),
+            ("tag --add x latest", false),
+        ] {
+            assert_eq!(is_heavy(&check_command(&words(line)).unwrap().0), heavy, "{line}");
+        }
     }
 }
