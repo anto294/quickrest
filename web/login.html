@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>quickrest</title>
+  <title>QuickRest</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <meta name="theme-color" content="#0b1528">
@@ -18,7 +18,7 @@
     <form id="login" class="card login" novalidate>
       <div class="brand">
         <img src="/static/logo.svg" alt="" width="96" height="96">
-        <h1>quickrest</h1>
+        <h1>QuickRest</h1>
       </div>
       <p id="plain-http" class="warning small" hidden><span data-i18n="login.plain_http"></span> <a id="plain-http-link" data-i18n="login.use_https"></a></p>
       <div id="setup-intro" hidden>
@@ -28,13 +28,13 @@
       <label class="field" id="setup-code-field" hidden><span data-i18n="setup.code"></span>
         <input type="text" name="code" autocomplete="one-time-code" spellcheck="false" autocapitalize="off">
         <small class="muted" data-i18n="setup.code_help"></small></label>
-      <label class="field"><span data-i18n="security.username"></span>
+      <label class="field" id="username-field"><span data-i18n="security.username"></span>
         <input type="text" name="username" autocomplete="username" spellcheck="false" required autofocus></label>
-      <label class="field"><span data-i18n="security.password"></span>
+      <label class="field" id="password-field"><span data-i18n="security.password"></span>
         <input type="password" name="password" autocomplete="current-password" required></label>
-      <label class="field" id="code-field"><span data-i18n="security.code"></span>
+      <label class="field" id="code-field" hidden><span data-i18n="security.code"></span>
         <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" spellcheck="false">
-        <small class="muted" data-i18n="help.code_if_2fa"></small></label>
+        <small class="muted" data-i18n="login.code_help"></small></label>
       <label class="field" id="setup-confirm-field" hidden><span data-i18n="setup.confirm"></span>
         <input type="password" name="confirm" autocomplete="new-password"></label>
       <p class="error" id="login-error" role="alert"></p>

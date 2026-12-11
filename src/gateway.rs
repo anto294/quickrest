@@ -1172,35 +1172,63 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
         code.to_string(),
     );
     // The code is checked (and used up) only after a right password: a wrong guess of the
-    // password must not burn the owner's current code.
+    // password must not burn the owner's current code. A right password with the second
+    // factor on and no code yet asks for the code: the page shows its field only then.
     let checked = gateway
-        .password_work(&address, move || -> std::io::Result<bool> {
+        .password_work(&address, move || -> std::io::Result<Login> {
             if !auth.check(&user, &pass) {
-                return Ok(false);
+                return Ok(Login::Wrong);
             }
-            if auth.totp_enabled() {
-                auth.check_code(&code)
+            if !auth.totp_enabled() {
+                return Ok(Login::Right);
+            }
+            if code.trim().is_empty() {
+                return Ok(Login::CodeRequired);
+            }
+            Ok(if auth.check_code(&code)? {
+                Login::Right
             } else {
-                Ok(true)
-            }
+                Login::WrongCode
+            })
         })
         .await;
     match checked {
         Err(TooManyAttempts) => error(429, "too_many_attempts"),
         Ok(Err(err)) => save_failed(&gateway, &err),
-        Ok(Ok(false)) => {
+        Ok(Ok(Login::CodeRequired)) => error(401, "code_required"),
+        Ok(Ok(wrong @ (Login::Wrong | Login::WrongCode))) => {
             gateway.failed_login(&address);
             let shown: String = username.chars().take(64).collect();
             gateway.event(&address, &format!("Wrong login for {shown:?}"));
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
-            error(401, "wrong_credentials")
+            error(
+                401,
+                if wrong == Login::WrongCode {
+                    "wrong_code"
+                } else {
+                    "wrong_credentials"
+                },
+            )
         }
-        Ok(Ok(true)) => {
+        Ok(Ok(Login::Right)) => {
             gateway.logins.succeeded(&address);
             gateway.event(&address, &format!("Login of {}", gateway.auth.username()));
             with_session(&gateway, json!({"ok": true}), secure)
         }
     }
+}
+
+/// What a login attempt gave.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Login {
+    /// Wrong username or password.
+    Wrong,
+    /// Right password, the second factor is on and no code came: ask for it.
+    CodeRequired,
+    /// Right password, wrong one-time code.
+    WrongCode,
+    /// Everything right.
+    Right,
 }
 
 // ---------------------------
@@ -2092,6 +2120,24 @@ mod tests {
                 .unwrap()
                 .len(),
             totp::RECOVERY_CODES
+        );
+        // With the second factor on, the code is asked only after a right password.
+        let two = |code: &str| json!({"username": "bob", "password": "another-password", "code": code}).to_string();
+        let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two(""), LAN).await;
+        assert_eq!(
+            (status, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()),
+            (401, json!("code_required"))
+        );
+        let wrong = json!({"username": "bob", "password": "nope", "code": ""}).to_string();
+        let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &wrong, LAN).await;
+        assert_eq!(
+            (status, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()),
+            (401, json!("wrong_credentials"))
+        );
+        let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two("000000"), LAN).await;
+        assert_eq!(
+            (status, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()),
+            (401, json!("wrong_code"))
         );
         let session = session_of(&headers);
         let cookie = ("cookie", session.as_str());

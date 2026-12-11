@@ -16,7 +16,6 @@ function showSetup(form) {
   document.getElementById("setup-intro").hidden = false;
   document.getElementById("setup-code-field").hidden = false;
   document.getElementById("setup-confirm-field").hidden = false;
-  document.getElementById("code-field").hidden = true;
   form.code.required = true;
   form.confirm.required = true;
   form.password.autocomplete = "new-password";
@@ -25,6 +24,16 @@ function showSetup(form) {
   button.dataset.i18n = "setup.create";
   button.textContent = t("setup.create");
   form.code.focus();
+}
+
+// The password was right and the second factor is on: hide username and password (kept
+// in the form for the next try) and ask for the one-time code.
+function askCode(form) {
+  document.getElementById("username-field").hidden = true;
+  document.getElementById("password-field").hidden = true;
+  document.getElementById("code-field").hidden = false;
+  form.otp.required = true;
+  form.otp.focus();
 }
 
 // Over plain HTTP the password and the session cookie cross the network in clear text.
@@ -67,6 +76,10 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
       const data = await response.json().catch(() => ({}));
+      if (data.error === "code_required") {
+        askCode(form);
+        return;
+      }
       error.textContent = t(`error.${data.error || "unknown"}`);
     } catch {
       error.textContent = t("error.network");
