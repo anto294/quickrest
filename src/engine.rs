@@ -557,6 +557,19 @@ impl Engine {
         .await;
     }
 
+    /// Drop every cached snapshot list: after the state or the history were replaced, a
+    /// repository ID may now be another repository, and a history brought back holds
+    /// the lists of its own day.
+    pub async fn drop_all_snapshot_lists(&self) {
+        let (history, lists) = (Arc::clone(&self.history), Arc::clone(&self.lists));
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut count = lock(&lists);
+            *count += 1;
+            let _ = history.delete_meta_prefix(&snapshot_list_key(""));
+        })
+        .await;
+    }
+
     /// The repositories an operation may have changed the snapshots of: none for one that
     /// only reads; else its own and the others of its plan (a backup copies to replicas).
     fn changed_repos(&self, op: &Operation) -> Vec<String> {
@@ -844,6 +857,11 @@ impl Engine {
             // Stopped with the core: left queued or running in history.db, with its progress,
             // so the next start sees it interrupted (and resume() may queue it again).
             self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);
+            // It may have changed them before it was stopped (a backup in its replicas).
+            let changed = self.changed_repos(&op);
+            if !changed.is_empty() {
+                self.drop_snapshot_lists(changed).await;
+            }
             *lock(&op.params) = Value::Null;
             lock(&self.active).remove(&op.id);
             self.record_interrupted(&op).await;
@@ -2460,6 +2478,20 @@ mod tests {
         // Something else in meta is no list.
         engine.history.set_meta(&snapshot_list_key(&repo), "{\"at\": 1}").unwrap();
         assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+        // After the state is replaced, every list goes, and nothing else of meta.
+        let list = json!({"snapshots": [], "at": 1.0});
+        for id in [repo.as_str(), "other000"] {
+            engine
+                .keep_snapshot_list(id, engine.snapshot_list_generation(), list.clone())
+                .await;
+        }
+        engine.history.set_meta("stats:x", "{}").unwrap();
+        let before = engine.snapshot_list_generation();
+        engine.drop_all_snapshot_lists().await;
+        assert!(engine.snapshot_list_generation() > before);
+        assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+        assert_eq!(engine.cached_snapshot_list("other000").await, None);
+        assert_eq!(engine.history.get_meta("stats:x").unwrap().as_deref(), Some("{}"));
     }
 
     #[tokio::test]

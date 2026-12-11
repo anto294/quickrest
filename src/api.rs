@@ -623,7 +623,12 @@ async fn test_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) 
             Err(response) => return response,
         }
     };
-    Json(test_and_record(&app.parts, &id, create).await).into_response()
+    let tested = test_and_record(&app.parts, &id, create).await;
+    if create {
+        // A repository made now, where one went missing: not the list of the one before.
+        app.parts.engine.drop_snapshot_lists(vec![id]).await;
+    }
+    Json(tested).into_response()
 }
 
 // ---------------------------
@@ -1260,6 +1265,17 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
     };
+    // Its repositories may now be somewhere else (a new location, other options).
+    let repos: Vec<String> = app
+        .parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .filter(|r| r.storage == storage.id)
+        .map(|r| r.id.clone())
+        .collect();
+    app.parts.engine.drop_snapshot_lists(repos).await;
     let tested = test_storage_now(&app.parts, &storage.id).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
     (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
@@ -2459,6 +2475,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
     match parts.store.replace_state(&document).await {
         Ok(mut summary) => {
             parts.engine.resize();
+            parts.engine.drop_all_snapshot_lists().await;
             let host = document["host"].as_str().unwrap_or("?");
             parts.logs.add(
                 SOURCE_AUDIT,
@@ -2582,10 +2599,12 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
         Err(err) => return store_error(&parts, err),
     };
     parts.engine.resize();
+    parts.engine.drop_all_snapshot_lists().await;
     if let Some(taken) = taken {
         let history = Arc::clone(&parts.history);
         match blocking(move || history.restore_from(taken.path())).await {
-            Ok(Ok(())) => {}
+            // The history brought back holds the lists kept on its day.
+            Ok(Ok(())) => parts.engine.drop_all_snapshot_lists().await,
             Ok(Err(err)) => {
                 // The state is the copy's already: say so, with what failed.
                 parts.logs.add(

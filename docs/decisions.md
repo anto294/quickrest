@@ -196,7 +196,7 @@ restic backs up the copy as `.` from inside it, so the snapshot holds the folder
 
 Listing a repository's snapshots means reading every snapshot file on its storage: on a cloud storage it takes seconds, and the Snapshots tab and Find a file asked for it each time. The list is now kept in history.db (meta `snapshots:<repo>`, with when it was read), and read again only when it may be wrong:
 
-- after each operation that may change it, whatever its outcome: a backup (its plan's repositories, since it copies to the replicas), a forget, a console command that writes; and when a plan is saved (a repository may now be somewhere else) or removed;
+- after each operation that may change it, whatever its outcome, even one stopped with QuickRest: a backup (its plan's repositories, since it copies to the replicas), a forget, a console command that writes; when a plan or a storage is saved (a repository may now be somewhere else), a plan removed, a repository created where one went missing; and all of them when the state is imported or a copy of it brought back (with its history or not: a history brought back holds the lists of its own day);
 - after 6 hours, for what changes it from outside QuickRest: another machine on the same repository, restic by hand;
 - when asked, with Read again on the Snapshots tab, which also measures the repository's size again (a stats operation), so the page agrees with the repository again.
 

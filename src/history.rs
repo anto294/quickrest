@@ -331,6 +331,14 @@ impl History {
         Ok(())
     }
 
+    /// Remove every meta value whose key starts with prefix.
+    pub fn delete_meta_prefix(&self, prefix: &str) -> rusqlite::Result<()> {
+        let length = i64::try_from(prefix.chars().count()).unwrap_or(i64::MAX);
+        self.db()
+            .execute("DELETE FROM meta WHERE substr(key, 1, ?2) = ?1", params![prefix, length])?;
+        Ok(())
+    }
+
     /// Remove a meta value (none is fine).
     pub fn delete_meta(&self, key: &str) -> rusqlite::Result<()> {
         self.db().execute("DELETE FROM meta WHERE key = ?1", params![key])?;
