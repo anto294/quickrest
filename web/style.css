@@ -692,7 +692,7 @@ body.app.nav-collapsed {
   align-items: center;
   gap: 0.8rem;
   padding: 1.4rem 2rem 0.6rem;
-  max-width: 1320px;
+  max-width: 1600px;
 }
 
 .topbar-title {
@@ -806,7 +806,7 @@ button.menu {
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
-  max-width: 1320px;
+  max-width: 1600px;
   outline: none;
 }
 
@@ -1808,29 +1808,40 @@ details > summary {
   min-width: 0;
 }
 
-.storage-cards {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(16rem, 100%), 1fr));
-  gap: 1.5rem;
-}
-
-.storage-card {
+.storage-rows {
   display: flex;
   flex-direction: column;
-  gap: 0.4rem;
+}
+
+.storage-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(4rem, 8rem) auto;
+  align-items: center;
+  gap: 1rem;
+  padding: 0.7rem 0.4rem;
+  border-top: 1px solid var(--border);
   color: var(--text);
   text-decoration: none;
 }
 
-.storage-card:hover {
-  border-color: var(--muted);
+.storage-row:first-child {
+  border-top: 0;
 }
 
-.storage-card-head {
+.storage-row:hover {
+  background: var(--surface-2);
+}
+
+.storage-row-name,
+.storage-row-size {
   display: flex;
-  justify-content: space-between;
-  align-items: baseline;
-  gap: 0.5rem;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.storage-row-size {
+  align-items: flex-end;
+  text-align: end;
 }
 
 .spark {

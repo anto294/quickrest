@@ -284,10 +284,10 @@ const NEXT_SHOWN = 6;
 //   Storages
 // ---------------------------
 
-// A card for each storage: the space its plans use, a line of the days and how fast it grows.
-function storageCards(board) {
+// The storages in one card: a row each, its size, a line of the last days and how fast it grows.
+function storagesCard(board) {
   const days = board.days || [];
-  return el("div", { class: "storage-cards" }, STATE.config.storages.map((storage) => {
+  const rows = STATE.config.storages.map((storage) => {
     const values = (board.sizes || {})[storage.id] || [];
     const known = values.map((v, i) => [i, v]).filter(([, v]) => typeof v === "number");
     const last = known.length ? known[known.length - 1][1] : null;
@@ -298,13 +298,14 @@ function storageCards(board) {
       const monthly = ((v1 - v0) / Math.max(1, i1 - i0)) * 30;
       trend = Math.abs(monthly) < 1048576 ? t("dashboard.storage_flat") : t(monthly > 0 ? "dashboard.storage_grows" : "dashboard.storage_shrinks", { size: bytes(Math.abs(monthly)) });
     } else if (last !== null) trend = t("dashboard.storage_one");
-    return el("a", { class: "card storage-card", href: `#/storages/${storage.id}` },
-      el("div", { class: "storage-card-head" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: storage.kind === "rclone" ? storage.rclone_type : storage.kind })),
-      el("span", { class: "tile-value", text: last === null ? "—" : bytes(last) }),
+    return el("a", { class: "storage-row", href: `#/storages/${storage.id}` },
+      el("span", { class: "storage-row-name" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: storage.kind === "rclone" ? storage.rclone_type : storage.kind })),
       spark(values, days.length),
-      el("span", { class: "muted small", text: trend }));
-  }));
+      el("span", { class: "storage-row-size" }, el("strong", { class: "num", text: last === null ? "—" : bytes(last) }), el("span", { class: "muted small", text: trend })));
+  });
+  return card(t("nav.storages"), link("#/storages", t("action.see_all")), el("div", { class: "storage-rows" }, rows));
 }
+
 
 // A small line of values (null where unknown), with no axes.
 function spark(values, length) {
@@ -370,10 +371,10 @@ VIEWS.dashboard = async (view) => {
   if (plans.length) view.append(statusHero(board));
   view.append(runningCard((op) => Boolean(op)));
   view.append(el("div", { class: "grid two" }, daysCard(board), nextCard()));
-  if (STATE.config.storages.length) view.append(storageCards(board));
   if (plans.length) view.append(plansCard(board));
   const recent = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
-  view.append(card(t("dashboard.recent"), link("#/activity", t("action.see_all")), recent));
+  const recentCard = card(t("dashboard.recent"), link("#/activity", t("action.see_all")), recent);
+  view.append(STATE.config.storages.length ? el("div", { class: "grid two" }, storagesCard(board), recentCard) : recentCard);
   const answer = await api("GET", "/api/v1/operations?limit=8");
   clear(recent).append(answer.ok ? operationsTable(answer.data) : el("p", { class: "error", text: errorText(answer.data) }));
 };
