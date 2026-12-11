@@ -8,7 +8,7 @@
 // ---------------------------
 
 // What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, board: null, providers: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false };
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false };
 // The views: route name -> render(view).
 const VIEWS = {};
 

@@ -45,6 +45,13 @@ async function loadBoard() {
   return answer.ok;
 }
 
+// Read the login: user name, where it comes from, whether the second factor is on.
+async function loadAuth() {
+  const answer = await api("GET", "/api/v1/auth");
+  if (answer.ok) STATE.auth = answer.data;
+  return answer.ok;
+}
+
 // The rclone providers (web/providers.json), read once.
 async function loadProviders() {
   if (STATE.providers) return STATE.providers;
@@ -164,7 +171,7 @@ async function render() {
 
 // Read everything again and redraw.
 async function refresh() {
-  await Promise.all([loadConfig(), loadStatus(), loadBoard()]);
+  await Promise.all([loadConfig(), loadStatus(), loadBoard(), loadAuth()]);
   if (busy()) STATE.stale = true;
   else await render();
 }

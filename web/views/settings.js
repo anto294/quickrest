@@ -1,21 +1,58 @@
 "use strict";
 
-// Settings: the general ones (operations at once, notifications), the login (password,
-// two-factor), the keys (the global key, the recovery kit) and bringing a configuration
-// back from a storage on a new install. Everything that shows or changes a key asks for
-// the password (and code) again: the gateway checks them before the core sees the request.
+// Settings, in tabs with icons: general (operations at once, notifications, the
+// environment), the login (password, second factor), the keys (the global key, the
+// recovery kit) and bringing a configuration back on a new install. Each setting is one
+// row: what it is on the left, its control on the right; notifications open in the side
+// panel. Everything that shows or changes a key asks for the password (and the code, when
+// the second factor is on) again: the gateway checks them before the core sees the request.
+
+// ---------------------------
+//   Constants
+// ---------------------------
+
+// The notification services: [format, label].
+const NOTIFY_SERVICES = [["ntfy", "ntfy"], ["gotify", "Gotify"], ["discord", "Discord"], ["slack", "Slack"], ["json", "Webhook (JSON)"], ["email", "Email"]];
+// Seconds to read the warning before the global key can be changed.
+const KEY_CHANGE_WAIT = 10;
+// The phrase the core wants typed to change a global key that is set (keys.rs CHANGE_PHRASE).
+const KEY_CHANGE_PHRASE = "CHANGE THE GLOBAL KEY";
+
+// ---------------------------
+//   Layout
+// ---------------------------
+
+// One setting: its name and what it does, then its control.
+function settingRow(label, help, control, name = "") {
+  const row = el("div", { class: "setting-row" },
+    el("div", { class: "setting-text" }, el("span", { class: "setting-label", text: label }), help ? el("small", { class: "muted", text: help }) : null),
+    el("div", { class: "setting-control" }, control, el("small", { class: "field-error", role: "alert" })));
+  if (name) row.dataset.field = name;
+  return row;
+}
+
+// A group of settings under a title with an icon.
+function settingGroup(iconName, title, ...rows) {
+  return el("section", { class: "setting-group" }, el("h3", {}, icon(iconName), el("span", { text: title })), ...rows);
+}
+
+// Controls side by side.
+function inline(...nodes) {
+  return el("div", { class: "inline-fields" }, ...nodes);
+}
 
 // ---------------------------
 //   Re-authentication
 // ---------------------------
 
-// The password and code fields the key endpoints need; headers() gives them as headers.
+// The password field, and the code field when the second factor is on; headers() gives them.
 function reauthBox() {
   const password = el("input", { type: "password", autocomplete: "current-password" });
   const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
+  const totp = Boolean(STATE.auth && STATE.auth.totp);
   const box = el("div", { class: "grid-fields reauth" },
     field(t("security.current_password"), password),
-    field(t("security.code"), code, t("help.code_if_2fa")));
+    totp ? field(t("security.code"), code) : null);
   box.headers = () => ({ "X-Reauth-Password": password.value, "X-Reauth-Code": code.value.trim() });
   return box;
 }
@@ -83,6 +120,55 @@ function repoKeyDialog(repo) {
     el("div", { class: "actions" }, reveal, el("span", { class: "spacer" }), change)));
 }
 
+// Set the global key the first time, or change it: then a warning to read, the phrase to
+// type and a wait before the button works, besides the password.
+function globalKeyDialog() {
+  const set = STATE.config.settings.global_key_set;
+  const newKey = textInput("", { class: "mono", placeholder: t("key.generated_if_empty"), autocomplete: "off" });
+  const phrase = textInput("", { class: "mono", autocomplete: "off", spellcheck: "false", placeholder: KEY_CHANGE_PHRASE });
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  let left = set ? KEY_CHANGE_WAIT : 0;
+  const caption = el("span");
+  const label = () => (left > 0 ? t("key.wait", { seconds: left }) : set ? t("action.change_key") : t("action.set_key"));
+  const confirm = el("button", { type: "button", class: set ? "danger" : "" }, icon("key"), caption);
+  // The button works once the wait is over and the phrase matches.
+  const ready = () => {
+    confirm.disabled = left > 0 || (set && phrase.value.trim() !== KEY_CHANGE_PHRASE);
+    caption.textContent = label();
+  };
+  confirm.addEventListener("click", async () => {
+    const body = newKey.value ? { new: newKey.value } : {};
+    if (set) body.confirm = phrase.value.trim();
+    confirm.disabled = true;
+    const answer = await api("POST", "/api/v1/key", body, box.headers());
+    ready();
+    if (!answer.ok) {
+      error.textContent = errorText(answer.data);
+      return;
+    }
+    const failed = (answer.data.repos || []).filter((r) => !r.ok);
+    if (failed.length) toast(t("key.some_kept", { names: failed.map((r) => repoName(r.repo)).join(", ") }), "warning");
+    await refresh();
+    if (answer.data.key) showKey(answer.data.key);
+    else closeDialog();
+  });
+  phrase.addEventListener("input", ready);
+  const timer = setInterval(() => {
+    left = Math.max(0, left - 1);
+    ready();
+    if (!left) clearInterval(timer);
+  }, 1000);
+  ready();
+  openDialog(t("key.global_title"), el("div", { class: "stack" },
+    set ? banner("error", t("key.change_danger")) : el("p", { class: "muted", text: t("help.global_key_first") }),
+    field(set ? t("key.new_global") : t("key.first_global"), newKey, t("help.key_new"), true),
+    set ? field(t("key.type_phrase", { phrase: KEY_CHANGE_PHRASE }), phrase, "", true) : null,
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), confirm)), () => clearInterval(timer));
+  newKey.focus();
+}
+
 // ---------------------------
 //   Recovery kit
 // ---------------------------
@@ -91,8 +177,7 @@ function repoKeyDialog(repo) {
 function kitDownload(kit) {
   const blob = new Blob([`${JSON.stringify(kit, null, 2)}\n`], { type: "application/json" });
   const stamp = new Date().toISOString().slice(0, 10);
-  const anchor = el("a", { href: URL.createObjectURL(blob), download: `quickrest-recovery-kit-${kit.host}-${stamp}.json`, class: "button secondary" }, icon("download"), t("action.download_kit"));
-  return anchor;
+  return el("a", { href: URL.createObjectURL(blob), download: `quickrest-recovery-kit-${kit.host}-${stamp}.json`, class: "button secondary" }, icon("download"), t("action.download_kit"));
 }
 
 // Show the recovery kit (after the password), and confirm it was saved.
@@ -137,74 +222,169 @@ function showRecoveryKit() {
 }
 
 // ---------------------------
+//   Notifications
+// ---------------------------
+
+// Save settings: the whole document, so that nothing falls back to its default.
+async function saveSettings(changes, root, error) {
+  const s = STATE.config.settings;
+  const body = {
+    max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
+    email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
+    email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
+    ...changes,
+  };
+  const answer = await api("PUT", "/api/v1/settings", body);
+  if (!answer.ok) {
+    showProblems(root, answer.data, error);
+    return false;
+  }
+  error.textContent = "";
+  for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
+  await refresh();
+  return true;
+}
+
+// Where notifications go now, in a few words.
+function notifySummary() {
+  const s = STATE.config.settings;
+  if (s.notify_on === "never") return t("settings.notify_on_never");
+  const service = (NOTIFY_SERVICES.find(([f]) => f === s.notify_format) || [, s.notify_format])[1];
+  const ready = s.notify_format === "email" ? s.email_host && (s.email_to || []).length : s.notify_set;
+  if (!ready) return t("settings.notify_none");
+  const where = s.notify_format === "email" ? (s.email_to || []).join(", ") : service;
+  return `${where} · ${t(`settings.notify_on_${s.notify_on}`)}`;
+}
+
+// The notification settings, in the side panel: a service and its address, or an email
+// server; when; a test.
+function notifyPanel() {
+  const s = STATE.config.settings;
+  let format = s.notify_format;
+  const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
+  const url = secretInput(s.notify_set);
+  const host = textInput(s.email_host || "", { placeholder: "smtp.example.com", spellcheck: "false" });
+  const port = numberInput(s.email_port || 465, 1, 65535);
+  let security = s.email_security || "tls";
+  const user = textInput(s.email_user || "", { autocomplete: "off", spellcheck: "false" });
+  const password = secretInput(s.email_password_set);
+  const from = textInput(s.email_from || "", { type: "email", placeholder: "backup@example.com", spellcheck: "false" });
+  const to = listInput(s.email_to || [], { placeholder: "me@example.com", rows: 2 });
+  const details = el("div", { class: "stack" });
+  const error = el("p", { class: "error", role: "alert" });
+  const root = el("div", { class: "stack" });
+  // The fields of the service chosen.
+  const draw = () => {
+    clear(details);
+    if (format === "email") {
+      details.append(
+        named("email_host", field(t("settings.email_host"), host, t("settings.email_host_help"))),
+        named("email_port", field(t("settings.email_port"), port)),
+        named("email_security", field(t("settings.email_security"), segmented([["tls", t("settings.email_tls")], ["starttls", t("settings.email_starttls")]], security, (value) => {
+          // The usual port of each, unless another was typed.
+          if (["465", "587", ""].includes(port.value)) port.value = value === "tls" ? "465" : "587";
+          security = value;
+          draw();
+        }), t(`settings.email_security_${security}_help`))),
+        el("div", { class: "grid-fields" },
+          named("email_user", field(t("settings.email_user"), user, t("settings.email_user_help"))),
+          named("email_password", field(t("security.password"), password, t("help.secret_keep")))),
+        named("email_from", field(t("settings.email_from"), from)),
+        named("email_to", field(t("settings.email_to"), to, t("settings.email_to_help"), true)));
+    } else {
+      details.append(named("notify_url", field(t("settings.notify_url"), url, t(`settings.notify_url_help_${format}`), true)));
+    }
+  };
+  draw();
+  const save = async () => {
+    const changes = { notify_format: format, notify_on: on.value };
+    if (format === "email") {
+      Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
+      if (password.value) changes.email_password = password.value;
+    } else if (url.value) {
+      changes.notify_url = url.value;
+    }
+    return saveSettings(changes, root, error);
+  };
+  root.append(
+    named("notify_format", field(t("settings.notify_format"), select(NOTIFY_SERVICES, format, { onchange: (e) => {
+      format = e.target.value;
+      draw();
+    } }))),
+    details,
+    named("notify_on", field(t("settings.notify_on"), on)),
+    error,
+    el("div", { class: "actions" },
+      button(t("action.notify_test"), async () => {
+        if (!(await save())) return;
+        const answer = await api("POST", "/api/v1/notify/test");
+        toast(answer.ok ? t("message.notify_sent") : errorText(answer.data), answer.ok ? "ok" : "error");
+      }, "secondary", "bell"),
+      button(t("action.save"), async () => {
+        if (!(await save())) return;
+        toast(t("message.saved"), "ok");
+        closePanel();
+      }, "", "check")));
+  openPanel(t("settings.notifications"), root);
+}
+
+// ---------------------------
 //   Tabs
 // ---------------------------
 
-// The general settings: operations at once, notifications, and the environment.
+// General: operations at once, notifications; what the environment sets, folded.
 function generalPane(pane) {
   const s = STATE.config.settings;
-  const concurrent = numberInput(s.max_concurrent, 1, 64);
-  const format = select(["ntfy", "gotify", "json", "discord", "slack"].map((x) => [x, x]), s.notify_format);
-  const url = secretInput(s.notify_set);
-  const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
-  const root = el("div", { class: "stack" });
-  const error = el("p", { class: "error", role: "alert" });
-  const save = button(t("action.save"), async () => {
-    const body = { max_concurrent: Number(concurrent.value) || 1, notify_format: format.value, notify_on: on.value, notify_language: s.notify_language };
-    if (url.value) body.notify_url = url.value;
-    const answer = await api("PUT", "/api/v1/settings", body);
-    if (!answer.ok) {
-      showProblems(root, answer.data, error);
-      return;
-    }
-    error.textContent = "";
-    toast(t("message.saved"), "ok");
-    await refresh();
-  }, "", "check");
   const roots = STATE.config.roots;
+  const counts = [...new Set([1, 2, 3, 4, 6, 8, 12, 16, s.max_concurrent])].sort((a, b) => a - b).map((n) => [n, String(n)]);
+  const error = el("p", { class: "error", role: "alert" });
+  const root = el("div", { class: "stack" });
+  const concurrent = select(counts, s.max_concurrent, { onchange: async (e) => {
+    if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error)) toast(t("message.saved"), "ok");
+  } });
   root.append(
-    el("h3", { text: t("settings.operations") }),
-    named("max_concurrent", field(t("settings.max_concurrent"), concurrent, t("settings.max_concurrent_help"))),
-    el("h3", { text: t("settings.notifications") }),
-    el("div", { class: "grid-fields" },
-      named("notify_format", field(t("settings.notify_format"), format)),
-      named("notify_on", field(t("settings.notify_on"), on))),
-    named("notify_url", field(t("settings.notify_url"), url, t("help.secret_keep"), true)),
+    settingGroup("activity", t("settings.operations"),
+      settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
+    settingGroup("bell", t("settings.notifications"),
+      settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
     error,
-    el("div", { class: "actions" }, button(t("action.notify_test"), async () => {
-      const answer = await api("POST", "/api/v1/notify/test");
-      toast(answer.ok ? t("message.notify_sent") : errorText(answer.data), answer.ok ? "ok" : "error");
-    }, "secondary", "bell"), save),
-    el("h3", { text: t("settings.environment") }),
-    el("p", { class: "muted small", text: t("help.environment") }),
-    facts([
-      ["BACKUP_ROOTS", roots.backup.join(", ") || "—"],
-      ["RESTORE_ROOTS", roots.restore.join(", ") || "—"],
-      ["REPO_ROOTS", roots.repo.join(", ") || "—"],
-      [t("settings.host"), STATE.config.host],
-      ["PROTECT_SNAPSHOTS", STATE.config.protect ? t("value.on") : t("value.off")],
-    ]));
+    more(t("settings.environment"), t("help.environment"),
+      facts([
+        ["BACKUP_ROOTS", roots.backup.join(", ") || "—"],
+        ["RESTORE_ROOTS", roots.restore.join(", ") || "—"],
+        ["REPO_ROOTS", roots.repo.join(", ") || "—"],
+        [t("settings.host"), STATE.config.host],
+        ["PROTECT_SNAPSHOTS", STATE.config.protect ? t("value.on") : t("value.off")],
+      ])));
   pane.append(root);
 }
 
-// The login: user name and password, and two-factor codes.
-async function securityPane(pane) {
-  const auth = (await api("GET", "/api/v1/auth")).data || {};
-  const username = textInput(auth.username || "", { autocomplete: "username" });
-  const password = el("input", { type: "password", autocomplete: "new-password" });
-  const current = el("input", { type: "password", autocomplete: "current-password" });
-  const error = el("p", { class: "error", role: "alert" });
-  const credentials = auth.source === "environment"
-    ? el("p", { class: "muted", text: t("security.from_env") })
-    : el("div", { class: "stack" },
-      el("div", { class: "grid-fields" }, field(t("security.username"), username), field(t("security.new_password"), password), field(t("security.current_password"), current)),
+// The login: user name and password, and the second factor.
+function securityPane(pane) {
+  const auth = STATE.auth || {};
+  // Change the user name or the password, in a dialog.
+  const credentialsDialog = () => {
+    const username = textInput(auth.username || "", { autocomplete: "username" });
+    const password = el("input", { type: "password", autocomplete: "new-password" });
+    const current = el("input", { type: "password", autocomplete: "current-password" });
+    const error = el("p", { class: "error", role: "alert" });
+    openDialog(t("security.credentials"), el("div", { class: "stack" },
+      field(t("security.username"), username),
+      field(t("security.new_password"), password, t("security.new_password_help")),
+      field(t("security.current_password"), current),
       error,
-      el("div", { class: "actions" }, button(t("action.save"), async () => {
+      el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
         const answer = await api("PUT", "/api/v1/auth", { username: username.value, password: password.value, current: current.value });
-        error.textContent = answer.ok ? "" : errorText(answer.data);
-        if (answer.ok) toast(t("message.saved"), "ok");
-      }, "", "check")));
-  const totp = el("div", { class: "stack" });
+        if (!answer.ok) {
+          error.textContent = errorText(answer.data);
+          return;
+        }
+        toast(t("message.saved"), "ok");
+        closeDialog();
+        await refresh();
+      }, "", "check"))));
+  };
+  // Turn the second factor on (enable) or off: the password and a code of it.
   const confirmBox = (enable) => {
     const pass = el("input", { type: "password", autocomplete: "current-password" });
     const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
@@ -220,14 +400,18 @@ async function securityPane(pane) {
         }
         if (answer.data.recovery) {
           openDialog(t("security.recovery"), el("div", { class: "stack" }, banner("warning", t("security.recovery_help")), el("pre", { class: "log", text: answer.data.recovery.join("\n") })));
-        } else closeDialog();
-        render();
+        } else {
+          closeDialog();
+        }
+        await refresh();
       }, enable ? "" : "danger")));
   };
-  if (auth.totp) {
-    totp.append(el("p", { class: "ok" }, icon("shield"), t("security.totp_on")), confirmBox(false));
-  } else {
-    totp.append(el("p", { class: "muted", text: t("security.totp_off") }), el("div", { class: "actions start" }, button(t("action.totp_begin"), async () => {
+  const totpState = auth.totp
+    ? el("span", { class: "state ok" }, icon("shield"), t("security.totp_on_short"))
+    : el("span", { class: "state late", text: t("security.totp_off_short") });
+  const totpAction = auth.totp
+    ? button(t("action.totp_off"), () => openDialog(t("security.totp"), confirmBox(false)), "secondary small")
+    : button(t("action.totp_begin"), async () => {
       const answer = await api("POST", "/api/v1/auth/totp", {});
       if (!answer.ok) {
         toast(errorText(answer.data), "error");
@@ -238,43 +422,36 @@ async function securityPane(pane) {
         el("input", { type: "text", readonly: true, value: answer.data.secret, class: "key-shown mono" }),
         el("p", { class: "small muted mono", text: answer.data.uri }),
         confirmBox(true)));
-    }, "", "shield")));
-  }
-  pane.append(el("h3", { text: t("security.credentials") }), credentials, el("h3", { text: t("security.totp") }), totp);
+    }, "small", "shield");
+  const login = auth.source === "environment"
+    ? settingRow(t("security.credentials"), t("security.from_env"), el("span", { class: "mono", text: auth.username || "" }))
+    : settingRow(t("security.credentials"), t("security.credentials_help"), inline(el("span", { class: "mono", text: auth.username || "" }), button(t("action.change"), credentialsDialog, "secondary small", "edit")));
+  pane.append(el("div", { class: "stack" },
+    settingGroup("key", t("security.credentials"), login),
+    settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction)))));
 }
 
 // The keys: the global key and the recovery kit.
 function keysPane(pane) {
   const set = STATE.config.settings.global_key_set;
   const kit = (STATE.status && STATE.status.recovery_kit) || {};
-  const newKey = textInput("", { class: "mono", placeholder: t("key.generated_if_empty") });
-  pane.append(
-    el("h3", { text: t("key.global_title") }),
-    el("p", { class: "muted small", text: set ? t("help.key_global") : t("help.global_key_first") }),
-    field(set ? t("key.new_global") : t("key.first_global"), newKey, t("help.key_new"), true),
-    el("div", { class: "actions start" },
-      button(set ? t("action.change_key") : t("action.set_key"), () => withReauth(t("key.global_title"), set ? t("key.change_text") : "", set ? t("action.change_key") : t("action.set_key"), async (headers) => {
-        const answer = await api("POST", "/api/v1/key", newKey.value ? { new: newKey.value } : {}, headers);
-        if (!answer.ok) return errorText(answer.data);
-        const failed = (answer.data.repos || []).filter((r) => !r.ok);
-        if (failed.length) toast(t("key.some_kept", { names: failed.map((r) => repoName(r.repo)).join(", ") }), "warning");
-        newKey.value = "";
-        await refresh();
-        if (answer.data.key) showKey(answer.data.key);
-        else closeDialog();
-        return "";
-      }), "", "key"),
-      set ? button(t("action.reveal_key"), () => withReauth(t("key.global_title"), "", t("action.reveal_key"), async (headers) => {
-        const answer = await api("POST", "/api/v1/key/reveal", {}, headers);
-        if (!answer.ok) return errorText(answer.data);
-        showKey(answer.data.key);
-        return "";
-      }), "secondary", "eye") : null),
-    el("h3", { text: t("kit.title") }),
-    el("p", { class: "muted small", text: t("kit.help") }),
-    el("p", {}, el("span", { class: `state ${kit.state === "saved" ? "ok" : "late"}`, text: t(`kit.state_${kit.state || "unsaved"}`) })),
-    (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "",
-    el("div", { class: "actions start" }, button(t("action.show_kit"), showRecoveryKit, set ? "" : "secondary", "shield")));
+  const keyState = set
+    ? el("span", { class: "state ok" }, icon("check"), t("key.set"))
+    : el("span", { class: "state late", text: t("key.not_set") });
+  const reveal = set ? button(t("action.reveal_key"), () => withReauth(t("key.global_title"), "", t("action.reveal_key"), async (headers) => {
+    const answer = await api("POST", "/api/v1/key/reveal", {}, headers);
+    if (!answer.ok) return errorText(answer.data);
+    showKey(answer.data.key);
+    return "";
+  }), "secondary small", "eye") : null;
+  const change = button(set ? t("action.change_key") : t("action.set_key"), globalKeyDialog, set ? "secondary small" : "small", "key");
+  const kitState = el("span", { class: `state ${kit.state === "saved" ? "ok" : "late"}`, text: t(`kit.state_${kit.state || "unsaved"}`) });
+  pane.append(el("div", { class: "stack" },
+    settingGroup("key", t("key.global_title"),
+      settingRow(t("key.global_title"), set ? t("help.key_global_short") : t("help.global_key_first"), inline(keyState, reveal, change))),
+    settingGroup("shield", t("kit.title"),
+      settingRow(t("kit.title"), t("kit.help"), inline(kitState, button(t("action.show_kit"), showRecoveryKit, "secondary small", "shield"))),
+      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "")));
 }
 
 // Bring a configuration back from a repository on a storage (a new install).
@@ -293,11 +470,12 @@ function restorePane(pane) {
   const keys = listInput([], { class: "mono", placeholder: "a1b2c3d4=key" });
   const root = el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("bring_back.help") }),
-    el("div", { class: "grid-fields" }, field(t("plan.storage"), storage), field(t("bring_back.path"), path, t("bring_back.path_help"))),
-    el("div", { class: "actions start" }, button(t("action.browse_storage"), () => pickStoragePath(storage.value, "", (p) => (path.value = p)), "secondary small", "folder")),
-    field(t("bring_back.key"), key, t("bring_back.key_help"), true),
-    field(t("bring_back.own_keys"), keys, t("bring_back.own_keys_help"), true));
-  root.append(el("div", { class: "actions start" }, button(t("action.bring_back"), () => withReauth(t("bring_back.title"), "", t("action.bring_back"), async (headers) => {
+    settingGroup("restore", t("bring_back.title"),
+      settingRow(t("plan.storage"), "", storage),
+      settingRow(t("bring_back.path"), t("bring_back.path_help"), inline(path, iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.value, "", (p) => (path.value = p))))),
+      settingRow(t("bring_back.key"), t("bring_back.key_help"), key)),
+    more(t("bring_back.own_keys"), t("bring_back.own_keys_help"), keys));
+  root.append(el("div", { class: "actions" }, button(t("action.bring_back"), () => withReauth(t("bring_back.title"), "", t("action.bring_back"), async (headers) => {
     const own = {};
     for (const line of keys.values()) {
       const [id, ...rest] = line.split("=");
@@ -323,10 +501,11 @@ function restorePane(pane) {
 
 VIEWS.settings = async (view) => {
   setHeader(t("nav.settings"));
+  const tab = (iconName, key) => [icon(iconName), el("span", { text: t(key) })];
   view.append(card(null, null, tabs([
-    ["general", t("settings.tab_general"), generalPane],
-    ["security", t("settings.tab_security"), securityPane],
-    ["keys", t("settings.tab_keys"), keysPane],
-    ["bring-back", t("settings.tab_bring_back"), restorePane],
+    ["general", tab("settings", "settings.tab_general"), generalPane],
+    ["security", tab("security", "settings.tab_security"), securityPane],
+    ["keys", tab("key", "settings.tab_keys"), keysPane],
+    ["bring-back", tab("restore", "settings.tab_bring_back"), restorePane],
   ], STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
 };
