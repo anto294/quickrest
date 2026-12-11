@@ -34,13 +34,13 @@ pub fn env_text<'a>(env: &'a Env, name: &str) -> &'a str {
 // ---------------------------
 /// The version without a leading "v": APP_VERSION in the image, the crate version otherwise, "dev" for 0.0.0.
 pub static VERSION: LazyLock<String> = LazyLock::new(|| {
-    if let Ok(value) = std::env::var("APP_VERSION") {
-        if !value.is_empty() {
-            let bare = value
-                .strip_prefix('v')
-                .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-            return bare.unwrap_or(&value).to_string();
-        }
+    if let Ok(value) = std::env::var("APP_VERSION")
+        && !value.is_empty()
+    {
+        let bare = value
+            .strip_prefix('v')
+            .filter(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
+        return bare.unwrap_or(&value).to_string();
     }
     match env!("CARGO_PKG_VERSION") {
         "0.0.0" => "dev".to_string(),

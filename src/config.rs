@@ -926,15 +926,15 @@ impl<'a> Checker<'a> {
     /// A cron expression, or empty for never.
     fn cron(&mut self, key: &str) -> String {
         let value = self.text(key, "", false, 200);
-        if !value.is_empty() {
-            if let Err(err) = cron::parse(&value) {
-                self.problems.push(Problem {
-                    field: format!("{}{key}", self.prefix),
-                    code: err.code.to_string(),
-                    params: err.params,
-                });
-                return String::new();
-            }
+        if !value.is_empty()
+            && let Err(err) = cron::parse(&value)
+        {
+            self.problems.push(Problem {
+                field: format!("{}{key}", self.prefix),
+                code: err.code.to_string(),
+                params: err.params,
+            });
+            return String::new();
         }
         value
     }

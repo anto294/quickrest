@@ -234,10 +234,10 @@ impl Notifier {
     pub async fn stop(&self) {
         lock(&self.queue).take();
         let task = lock(&self.task).take();
-        if let Some(mut task) = task {
-            if tokio::time::timeout(STOP_WAIT, &mut task).await.is_err() {
-                task.abort();
-            }
+        if let Some(mut task) = task
+            && tokio::time::timeout(STOP_WAIT, &mut task).await.is_err()
+        {
+            task.abort();
         }
     }
 }

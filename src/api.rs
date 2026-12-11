@@ -255,10 +255,10 @@ fn store_error(parts: &Parts, err: StoreError) -> Response {
 // ---------------------------
 /// Answer only the users of peers (the gateway, and root); key paths only re-authenticated; audit every change.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, request: Request, next: Next) -> Response {
-    if let Some(peers) = &app.peers {
-        if !peer.0.is_some_and(|uid| peers.contains(&uid)) {
-            return error(403, "forbidden");
-        }
+    if let Some(peers) = &app.peers
+        && !peer.0.is_some_and(|uid| peers.contains(&uid))
+    {
+        return error(403, "forbidden");
     }
     let path = request.uri().path().to_string();
     if REAUTH_PATHS.is_match(&path) && request.headers().get(HEADER_REAUTH).is_none_or(|v| v != "1") {

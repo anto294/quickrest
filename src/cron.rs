@@ -178,10 +178,10 @@ impl Cron {
     pub fn next(&self, after: i64) -> Option<i64> {
         let mut day = Local.timestamp_opt(after, 0).earliest()?.date_naive();
         for _ in 0..SEARCH_DAYS {
-            if self.matches_day(day) {
-                if let Some(stamp) = self.runs_of(day, false).into_iter().find(|s| *s > after) {
-                    return Some(stamp);
-                }
+            if self.matches_day(day)
+                && let Some(stamp) = self.runs_of(day, false).into_iter().find(|s| *s > after)
+            {
+                return Some(stamp);
             }
             day += Duration::days(1);
         }
@@ -192,10 +192,10 @@ impl Cron {
     pub fn previous(&self, at: i64) -> Option<i64> {
         let mut day = Local.timestamp_opt(at, 0).earliest()?.date_naive();
         for _ in 0..SEARCH_DAYS {
-            if self.matches_day(day) {
-                if let Some(stamp) = self.runs_of(day, true).into_iter().find(|s| *s <= at) {
-                    return Some(stamp);
-                }
+            if self.matches_day(day)
+                && let Some(stamp) = self.runs_of(day, true).into_iter().find(|s| *s <= at)
+            {
+                return Some(stamp);
             }
             day -= Duration::days(1);
         }

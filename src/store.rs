@@ -392,10 +392,11 @@ impl Store {
                 None
             }
         };
-        if let (Some(storage), Some(old)) = (&storage, &old) {
-            if storage.kind != old.kind && config.repos.iter().any(|r| r.storage == old.id) {
-                problems.push(Problem::new("kind", "storage_in_use", Value::Null));
-            }
+        if let (Some(storage), Some(old)) = (&storage, &old)
+            && storage.kind != old.kind
+            && config.repos.iter().any(|r| r.storage == old.id)
+        {
+            problems.push(Problem::new("kind", "storage_in_use", Value::Null));
         }
         let storage = match storage {
             Some(storage) if problems.is_empty() => storage,

@@ -178,10 +178,11 @@ impl Rclone {
                 };
                 section.insert(name.clone(), value);
             }
-            if !changed_tokens.contains(&remote.id) && section.contains_key(TOKEN) {
-                if let Some(token) = kept.get(&remote.name) {
-                    section.insert(TOKEN.into(), token.clone());
-                }
+            if !changed_tokens.contains(&remote.id)
+                && section.contains_key(TOKEN)
+                && let Some(token) = kept.get(&remote.name)
+            {
+                section.insert(TOKEN.into(), token.clone());
             }
             if remote.kind == "sftp" {
                 section.insert("known_hosts_file".into(), self.known_hosts.to_string_lossy().into_owned());
@@ -210,10 +211,12 @@ impl Rclone {
             let line = line.trim();
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 section = name.to_string();
-            } else if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == TOKEN && !value.trim().is_empty() && !section.is_empty() {
-                    tokens.insert(section.clone(), value.trim().to_string());
-                }
+            } else if let Some((key, value)) = line.split_once('=')
+                && key.trim() == TOKEN
+                && !value.trim().is_empty()
+                && !section.is_empty()
+            {
+                tokens.insert(section.clone(), value.trim().to_string());
             }
         }
         tokens

@@ -461,10 +461,10 @@ impl Restic {
         let errors = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
-                if let Line::Text(text) = line {
-                    if lines_tx.send(errors_redact.apply(&text)).is_err() {
-                        break;
-                    }
+                if let Line::Text(text) = line
+                    && lines_tx.send(errors_redact.apply(&text)).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -605,18 +605,17 @@ async fn read_part<R: tokio::io::AsyncBufRead + Unpin>(
 // ---------------------------
 /// Hand one line of stdout to on_json when it is a JSON object, else to on_text.
 fn dispatch(line: &str, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
-    if let Some(callback) = on_json {
-        if line.starts_with('{') {
-            if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
-                callback(&value);
-                return;
-            }
-        }
+    if let Some(callback) = on_json
+        && line.starts_with('{')
+        && let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line)
+    {
+        callback(&value);
+        return;
     }
-    if let Some(callback) = on_text {
-        if !line.is_empty() {
-            callback(line);
-        }
+    if let Some(callback) = on_text
+        && !line.is_empty()
+    {
+        callback(line);
     }
 }
 
