@@ -18,6 +18,7 @@ First public commit, under heavy development: not tested against real restic rep
 - A recovery key added to every new repository, and a recovery kit (every key, repository and storage) shown after re-authentication; the status says whether the kit saved is current.
 - Storages can use every rclone backend (53), described by `web/providers.json`, which is built from rclone's own description and leaves out unsafe backends and options.
 - `GET /api/v1/storages/{id}/folders` lists the folders of a local or rclone storage, and tells whether a folder holds a restic repository, for the plan's path picker.
+- `start_delay` of a plan: a scheduled backup waits a random time, up to that many minutes, so plans scheduled at the same minute do not all start at once.
 - English web UI.
 
 ### Changed

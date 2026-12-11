@@ -630,6 +630,7 @@ impl Engine {
     /// Run an operation to its end, saving its progress every PROGRESS_SAVE, and record it.
     async fn run(self: Arc<Self>, op: Arc<Operation>) {
         let work = async {
+            self.wait_delay(&op).await?;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,
@@ -695,6 +696,25 @@ impl Engine {
             on_done(&op);
         }
         let _ = op.done.send(true);
+    }
+
+    /// Wait the random delay of a scheduled run (params "delay", in seconds), still queued;
+    /// the page sees when it starts. A cancel stops the wait.
+    async fn wait_delay(&self, op: &Operation) -> Result<(), OpError> {
+        let delay = lock(&op.params).get("delay").and_then(Value::as_u64).unwrap_or(0);
+        if delay == 0 {
+            return Ok(());
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let starts = history::now() + delay as f64;
+        lock(&op.state).extra.insert("starts_at".into(), json!(starts));
+        self.log(op, &format!("Starts in {delay} s (random delay)"), SOURCE_RESTIC);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(delay)) => {}
+            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        }
+        lock(&op.state).extra.remove("starts_at");
+        Ok(())
     }
 
     /// Save an operation in history.db; a failure is logged, never raised.
@@ -2151,6 +2171,19 @@ mod tests {
         drop(held);
         assert_eq!(op.status(), CANCELLED);
         assert!(!engine.cancel(op.id).await);
+        // A random start delay: queued, with when it starts, until a cancel.
+        let op = engine
+            .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(op.status(), QUEUED);
+        assert!(op.public()["progress"]["starts_at"].as_f64().unwrap() > history::now() + 500.0);
+        assert!(engine.cancel(op.id).await);
+        assert_eq!(op.status(), CANCELLED);
+        let op = run(&engine, UNLOCK, &repo, None, json!({"delay": 1})).await;
+        assert_eq!(op.status(), SUCCESS);
+        assert!(op.with_log()["log"][0].as_str().unwrap().contains("random delay"));
         // A wrong key is not retried.
         store.set_global_key("not-the-key-000").await.unwrap();
         let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;

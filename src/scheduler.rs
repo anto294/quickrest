@@ -7,17 +7,23 @@
 //! it missed, once, if it was due within MISSED_WINDOW.
 //!
 //! The first time a schedule is seen nothing is made up: its time starts now.
+//!
+//! A scheduled backup of a plan with start_delay waits a random time, up to that many minutes,
+//! once queued (the engine waits, so the page shows it queued and when it starts). Prune,
+//! check and restore tests of a plan never overlap its backup: the engine's lock of the
+//! repository makes them wait for it, and the backups are queued first in a minute.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
+use crate::random::below as random_below;
 
 /// The minutes caught up after the loop fell behind.
 pub const CATCH_UP: i64 = 10;
@@ -47,6 +53,8 @@ pub struct Schedule {
     pub plan: Option<String>,
     /// Whether a run missed while stopped is made at the start.
     pub run_missed: bool,
+    /// The longest random delay of a scheduled run, in seconds.
+    pub delay: i64,
 }
 
 // ---------------------------
@@ -96,6 +104,7 @@ impl Scheduler {
                 repo: plan.id.clone(),
                 plan: Some(plan.id.clone()),
                 run_missed: plan.run_missed,
+                delay: plan.start_delay * 60,
             });
         }
         for repo in &config.repos {
@@ -112,6 +121,7 @@ impl Scheduler {
                         repo: repo.id.clone(),
                         plan: None,
                         run_missed: false,
+                        delay: 0,
                     });
                 }
             }
@@ -147,9 +157,14 @@ impl Scheduler {
     async fn queue(&self, schedule: &Schedule, trigger: &str, at: i64) {
         self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
         let key = &schedule.key;
+        let params = if schedule.delay > 0 && trigger == "schedule" {
+            json!({"delay": random_below(u64::try_from(schedule.delay).unwrap_or(0) + 1)})
+        } else {
+            Value::Null
+        };
         match self
             .engine
-            .submit(schedule.kind, &schedule.repo, schedule.plan.as_deref(), trigger, Value::Null)
+            .submit(schedule.kind, &schedule.repo, schedule.plan.as_deref(), trigger, params)
             .await
         {
             Ok(op) => self.log(&format!("{key}: queued #{} ({trigger})", op.id)),
@@ -306,8 +321,10 @@ mod tests {
         let store = Arc::clone(&engine.store);
         let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
         document["verify_schedule"] = json!("");
+        document["start_delay"] = json!(30);
         store.save_plan(Some(&plan), &document).await.unwrap();
         assert_eq!(scheduler.schedules().len(), 2);
+        assert_eq!(scheduler.schedules()[0].delay, 1800);
         scheduler.tick(at(3, 1)).await;
         assert_eq!(engine.active_count(), 0);
         scheduler.tick(at(3, 0)).await;
@@ -315,6 +332,14 @@ mod tests {
         let ops = engine.status();
         assert_eq!(ops.len(), 1, "the second tick is skipped while the first is queued");
         assert_eq!(ops[0]["trigger"], "schedule");
+        // Waiting its random delay (0 to 30 minutes), still queued: the page sees when it starts.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ops = engine.status();
+        if let Some(starts) = ops[0]["progress"]["starts_at"].as_f64() {
+            let now = crate::history::now();
+            assert!(starts > now - 1.0 && starts <= now + 1800.0, "{starts}");
+            assert_eq!(ops[0]["status"], "queued");
+        }
         assert_eq!(
             engine.history.get_meta(&format!("ran:plan:{plan}")).unwrap(),
             Some(at(3, 0).to_string())

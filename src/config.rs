@@ -81,6 +81,8 @@ const MAX_TAGS: usize = 20;
 const MAX_RETRIES: i64 = 5;
 /// The longest wait before a retry, in minutes.
 const MAX_RETRY_DELAY: i64 = 24 * 60;
+/// The longest random delay of a scheduled backup, in minutes.
+pub const MAX_START_DELAY: i64 = 120;
 /// The largest keep-* count.
 const MAX_KEEP: i64 = 100_000;
 /// The longest address.
@@ -581,6 +583,9 @@ pub struct Plan {
     pub schedule: String,
     /// A run missed while quickrest was stopped is made at the next start (within a day).
     pub run_missed: bool,
+    /// A scheduled backup starts after a random delay of up to this many minutes, so plans
+    /// scheduled at the same minute do not all start at once; 0 starts on the minute.
+    pub start_delay: i64,
     /// What forget keeps.
     pub retention: Retention,
     /// Run forget with the retention after each successful backup (and on each replica).
@@ -1220,6 +1225,7 @@ pub fn plan_from_json(
         tags,
         schedule: check.cron("schedule"),
         run_missed: check.flag("run_missed", true),
+        start_delay: check.number("start_delay", 0, 0, MAX_START_DELAY),
         retention,
         forget,
         hooks: Hooks { before, after, failure },
