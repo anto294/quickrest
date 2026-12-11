@@ -64,6 +64,10 @@ pub const AUDIT_REPEAT: Duration = Duration::from_secs(60);
 pub const LS_LIMIT: usize = 5000;
 /// A restore of more paths than this at once is refused.
 pub const RESTORE_MAX_PATHS: usize = 100;
+/// Removing more operations than this at once is refused.
+pub const OPERATIONS_REMOVE_MAX: usize = 500;
+/// The IDs named one by one in the audit line of a removal; the rest are counted.
+const AUDIT_IDS: usize = 20;
 /// Removing more snapshots than this at once is refused.
 pub const FORGET_MAX: usize = 200;
 /// A test of a repository takes at most this long.
@@ -323,6 +327,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
         .route("/api/v1/operations", get(get_operations))
+        .route("/api/v1/operations/remove", post(post_remove_operations))
         .route("/api/v1/operations/{op}", get(get_operation))
         .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
         .route("/api/v1/logs", get(get_logs))
@@ -1287,6 +1292,44 @@ async fn get_operations(State(app): State<App>, Query(query): Query<HashMap<Stri
         Ok(Ok(rows)) => Json(rows).into_response(),
         _ => error(500, "internal_error"),
     }
+}
+
+// ---------------------------
+//   post_remove_operations
+// ---------------------------
+/// Remove finished operations from the history ({"ids": [...]}, at most OPERATIONS_REMOVE_MAX):
+/// the IDs removed. A queued or running one stays.
+async fn post_remove_operations(State(app): State<App>, body: Bytes) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ids: Option<Vec<i64>> = data
+        .get("ids")
+        .and_then(Value::as_array)
+        .and_then(|ids| ids.iter().map(Value::as_i64).collect());
+    let Some(ids) = ids.filter(|ids| !ids.is_empty() && ids.len() <= OPERATIONS_REMOVE_MAX) else {
+        return error(400, "ids_invalid");
+    };
+    let history = Arc::clone(&parts.history);
+    let Ok(Ok(removed)) = blocking(move || history.remove(&ids)).await else {
+        return error(500, "internal_error");
+    };
+    if !removed.is_empty() {
+        let shown: Vec<String> = removed.iter().take(AUDIT_IDS).map(|id| format!("#{id}")).collect();
+        let rest = removed.len().saturating_sub(AUDIT_IDS);
+        let more = if rest > 0 {
+            format!(" and {rest} more")
+        } else {
+            String::new()
+        };
+        parts.logs.add(
+            SOURCE_AUDIT,
+            &format!("Operations removed from the history: {}{more}", shown.join(", ")),
+        );
+    }
+    Json(json!({"removed": removed})).into_response()
 }
 
 // ---------------------------
@@ -2699,6 +2742,86 @@ pub mod tests {
             .collect();
         assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
         assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn operations_removed_from_the_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "P", "storage": storage, "path": "p", "paths": [data]}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        idle(&core).await;
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+        assert_eq!(status, 202);
+        let backup = parsed(&body)["id"].as_i64().unwrap();
+        idle(&core).await;
+        let remove = |ids: Value| json!({"ids": ids}).to_string();
+        for wrong in [remove(json!([])), remove(json!(["1"])), "{}".to_string(), "[".to_string()] {
+            assert_eq!(
+                call(socket, "POST", "/api/v1/operations/remove", &[], &wrong).await.0,
+                400,
+                "{wrong}"
+            );
+        }
+        let too_many: Vec<i64> = (1..=501).collect();
+        assert_eq!(
+            call(socket, "POST", "/api/v1/operations/remove", &[], &remove(json!(too_many)))
+                .await
+                .0,
+            400
+        );
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/operations/remove",
+            &[],
+            &remove(json!([backup, backup, 9999])),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)), (200, json!({"removed": [backup]})));
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/operations/{backup}"), &[], "").await.0,
+            404
+        );
+        let (_, _, body) = call(socket, "POST", "/api/v1/operations/remove", &[], &remove(json!([backup]))).await;
+        assert_eq!(parsed(&body), json!({"removed": []}));
+        // A long removal names the first IDs and counts the rest.
+        let many: Vec<i64> = (0..25)
+            .map(|_| {
+                core.parts
+                    .history
+                    .add(&crate::history::OpRow {
+                        kind: BACKUP.into(),
+                        plan: Some(plan.clone()),
+                        repo: Some(plan.clone()),
+                        trigger: "manual".into(),
+                        status: crate::history::SUCCESS.into(),
+                        ..Default::default()
+                    })
+                    .unwrap()
+            })
+            .collect();
+        let (_, _, body) = call(socket, "POST", "/api/v1/operations/remove", &[], &remove(json!(many))).await;
+        assert_eq!(parsed(&body)["removed"].as_array().unwrap().len(), 25);
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(audit.iter().any(|l| l.ends_with(&format!("history: #{backup}"))), "{audit:?}");
+        assert!(audit.iter().any(|l| l.ends_with("and 5 more")), "{audit:?}");
         core.stop.cancel();
     }
 

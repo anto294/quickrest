@@ -104,22 +104,60 @@ async function showOperation(id) {
     const shown = /bytes|size|data_added|uncompressed/.test(key) && typeof value === "number" ? bytes(value) : typeof value === "object" ? JSON.stringify(value) : String(value);
     pairs.push([key, shown]);
   }
+  const remove = OPERATION_DONE.includes(op.status)
+    ? el("div", { class: "actions" }, button(t("action.remove_from_history"), async () => {
+      if (await removeOperations([op.id])) {
+        closeDialog();
+        await render();
+      }
+    }, "secondary small danger", "trash"))
+    : null;
   openDialog(`${t(`kind.${op.kind}`)} #${op.id}`, el("div", { class: "stack" },
     el("p", {}, statusBadge(op.status), " ", op.error || ""),
     facts(pairs),
-    el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("pre", { class: "log", text: (op.log || []).join("\n") || "—" }))));
+    el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("pre", { class: "log", text: (op.log || []).join("\n") || "—" })),
+    remove));
 }
 
 // ---------------------------
 //   Recent events
 // ---------------------------
 
-// A table of operations, newest first.
-function operationsTable(ops) {
+// The states of an operation that is over: only those can leave the history.
+const OPERATION_DONE = ["success", "warning", "failed", "cancelled", "interrupted"];
+
+// Remove operations from the history, once confirmed: whether any went.
+async function removeOperations(ids) {
+  if (!(await confirmDialog(t("operation.remove_title", { count: ids.length }), t("operation.remove_text"), t("action.delete"), true))) return false;
+  const answer = await api("POST", "/api/v1/operations/remove", { ids });
+  if (!answer.ok) {
+    toast(errorText(answer.data), "error");
+    return false;
+  }
+  toast(t("operation.removed", { count: answer.data.removed.length }), "ok");
+  return answer.data.removed.length > 0;
+}
+
+// A table of operations, newest first. With selected (a Set of IDs), the finished ones
+// get a box to choose them; onselect is told of each change.
+function operationsTable(ops, selected = null, onselect = null) {
   if (!ops.length) return empty("activity", t("operation.none"));
+  const pick = (op) => {
+    if (!selected) return null;
+    if (!OPERATION_DONE.includes(op.status)) return el("td");
+    const box = el("input", { type: "checkbox", "aria-label": t("operation.choose", { id: op.id }), onclick: (e) => e.stopPropagation(), onchange: (e) => {
+      if (e.target.checked) selected.add(op.id);
+      else selected.delete(op.id);
+      if (onselect) onselect();
+    } });
+    box.checked = selected.has(op.id);
+    return el("td", { class: "pick" }, box);
+  };
+  const headers = [t("operation.kind"), t("operation.target"), t("operation.status"), t("operation.when"), t("operation.duration")];
   const table = el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, [t("operation.kind"), t("operation.target"), t("operation.status"), t("operation.when"), t("operation.duration")].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, selected ? el("th") : null, headers.map((h) => el("th", { text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
+      pick(op),
       el("td", { text: t(`kind.${op.kind}`) }),
       el("td", { text: op.plan ? planName(op.plan) : repoName(op.repo) }),
       el("td", {}, statusBadge(op.status), op.error_code ? el("small", { class: "muted block", text: t(`error.${op.error_code}`) }) : null),

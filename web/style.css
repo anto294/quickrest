@@ -2694,3 +2694,7 @@ dialog.dialog::backdrop {
     overflow: visible;
   }
 }
+
+.list td.pick {
+  inline-size: 2rem;
+}

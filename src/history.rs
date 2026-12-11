@@ -351,6 +351,27 @@ impl History {
         Ok(())
     }
 
+    /// Remove finished operations by ID (one queued or running is never removed): the IDs
+    /// removed, in order.
+    pub fn remove(&self, ids: &[i64]) -> rusqlite::Result<Vec<i64>> {
+        let mut db = self.db();
+        let transaction = db.transaction()?;
+        let mut removed = Vec::new();
+        for id in ids {
+            let gone = transaction.execute(
+                "DELETE FROM operations WHERE id = ?1 AND status IN (?2, ?3, ?4, ?5, ?6)",
+                params![id, DONE[0], DONE[1], DONE[2], DONE[3], DONE[4]],
+            )?;
+            if gone > 0 {
+                removed.push(*id);
+            }
+        }
+        transaction.commit()?;
+        removed.sort_unstable();
+        removed.dedup();
+        Ok(removed)
+    }
+
     /// Drop operations older than KEEP_DAYS, and the oldest past KEEP_ROWS; how many went.
     pub fn purge(&self, now: f64) -> rusqlite::Result<usize> {
         let cutoff = now - KEEP_DAYS * 86400.0;

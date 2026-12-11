@@ -7,10 +7,27 @@
 //   Operations
 // ---------------------------
 
-// The operations, a page at a time.
+// The operations, a page at a time; the finished ones can be chosen and removed.
 async function operationsPane(pane) {
   const body = el("div");
   const more = button(t("action.load_more"), () => load(), "secondary");
+  const selected = new Set();
+  const removeChosen = button(t("action.remove_from_history"), async () => {
+    if (!(await removeOperations([...selected]))) return;
+    all = all.filter((op) => !selected.has(op.id));
+    selected.clear();
+    draw();
+  }, "secondary small danger", "trash");
+  const chosen = el("span", { class: "muted small" });
+  const toolbar = el("div", { class: "actions start" }, removeChosen, chosen);
+  const counted = () => {
+    removeChosen.disabled = !selected.size;
+    chosen.textContent = selected.size ? t("operation.chosen", { count: selected.size }) : "";
+  };
+  const draw = () => {
+    clear(body).append(operationsTable(all, selected, counted));
+    counted();
+  };
   let before = 0;
   let all = [];
   const load = async () => {
@@ -24,9 +41,9 @@ async function operationsPane(pane) {
     all = all.concat(answer.data);
     if (answer.data.length) before = answer.data[answer.data.length - 1].id;
     more.hidden = answer.data.length < 100;
-    clear(body).append(operationsTable(all));
+    draw();
   };
-  pane.append(body, el("div", { class: "actions" }, more));
+  pane.append(toolbar, body, el("div", { class: "actions" }, more));
   await load();
 }
 
