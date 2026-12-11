@@ -134,6 +134,18 @@ impl Target {
 }
 
 // ---------------------------
+//   named
+// ---------------------------
+/// A message with the instance's name in front, when it has one: "[Office] …".
+fn named(instance: &str, text: String) -> String {
+    if instance.is_empty() {
+        text
+    } else {
+        format!("[{instance}] {text}")
+    }
+}
+
+// ---------------------------
 //   Notifier
 // ---------------------------
 /// Decide which ended operations to notify, and send them one at a time.
@@ -197,13 +209,16 @@ impl Notifier {
             return;
         }
         let row = op.row();
-        let text = message(
-            &op.kind,
-            &status,
-            row.error_code.as_deref(),
-            row.error.as_deref(),
-            &self.name_of(op),
-            &settings.notify_language,
+        let text = named(
+            &settings.instance_name,
+            message(
+                &op.kind,
+                &status,
+                row.error_code.as_deref(),
+                row.error.as_deref(),
+                &self.name_of(op),
+                &settings.notify_language,
+            ),
         );
         let Some(queue) = lock(&self.queue).clone() else {
             return;
@@ -223,10 +238,13 @@ impl Notifier {
                 code: "notify_unset",
             });
         };
-        let text = texts(&settings.notify_language)
-            .get("notify.test")
-            .cloned()
-            .unwrap_or_else(|| "quickrest: test".into());
+        let text = named(
+            &settings.instance_name,
+            texts(&settings.notify_language)
+                .get("notify.test")
+                .cloned()
+                .unwrap_or_else(|| "quickrest: test".into()),
+        );
         target.send(&text, false).await
     }
 
@@ -261,6 +279,8 @@ mod tests {
             "quickrest: Prune Main failed: locked"
         );
         assert_eq!(message("odd", "odd", None, None, "N", "it"), "odd N: odd");
+        assert_eq!(named("", "text".into()), "text");
+        assert_eq!(named("Office", "text".into()), "[Office] text");
         assert_eq!(
             texts("en").get("notify.test").map(String::as_str),
             Some("quickrest: test notification")

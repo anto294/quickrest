@@ -229,7 +229,7 @@ function showRecoveryKit() {
 async function saveSettings(changes, root, error) {
   const s = STATE.config.settings;
   const body = {
-    max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
+    instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     ...changes,
@@ -342,7 +342,15 @@ function generalPane(pane) {
   const concurrent = select(counts, s.max_concurrent, { onchange: async (e) => {
     if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error)) toast(t("message.saved"), "ok");
   } });
+  const instance = textInput(s.instance_name || "", { maxlength: 60, placeholder: STATE.config.host || "" });
+  const saveName = async () => {
+    if (instance.value.trim() === (s.instance_name || "")) return;
+    if (await saveSettings({ instance_name: instance.value.trim() }, root, error)) toast(t("message.saved"), "ok");
+  };
+  instance.addEventListener("change", saveName);
   root.append(
+    settingGroup("server", t("settings.instance"),
+      settingRow(t("settings.instance_name"), t("settings.instance_name_help"), instance, "instance_name")),
     settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
     settingGroup("bell", t("settings.notifications"),

@@ -56,6 +56,8 @@ pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slac
 pub const EMAIL_SECURITY: &[&str] = &["tls", "starttls"];
 /// Recipients of the emails, at most.
 const MAX_EMAIL_TO: usize = 10;
+/// The longest instance name.
+const MAX_INSTANCE_NAME: usize = 60;
 /// The longest email address (RFC 5321).
 const MAX_EMAIL: usize = 254;
 /// When to notify.
@@ -668,6 +670,8 @@ impl Plan {
 /// Settings of the whole application; the notification address is in the vault.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Settings {
+    /// The name of this install, shown in the page and in front of its notifications; empty for none.
+    pub instance_name: String,
     /// One of NOTIFY_FORMATS.
     pub notify_format: String,
     /// failure, always or never.
@@ -697,6 +701,7 @@ impl Default for Settings {
     /// ntfy, on failure, in English, four at a time; email over TLS on 465.
     fn default() -> Self {
         Self {
+            instance_name: String::new(),
             notify_format: "ntfy".into(),
             notify_on: "failure".into(),
             notify_language: "en".into(),
@@ -1381,6 +1386,7 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
     let notify_format = check.choice("notify_format", "ntfy", NOTIFY_FORMATS);
     let email = notify_format == "email";
     let mut settings = Settings {
+        instance_name: check.text("instance_name", "", false, MAX_INSTANCE_NAME),
         notify_format,
         notify_on: check.choice("notify_on", "failure", NOTIFY_ON),
         notify_language: check.choice("notify_language", "en", LANGUAGES),
@@ -1806,6 +1812,13 @@ mod tests {
         let settings =
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
         assert_eq!(settings.notify_language, "en");
+        assert_eq!(settings.instance_name, "");
+        let named = settings_from_json(&json!({"instance_name": "  TrueNAS office  "})).unwrap();
+        assert_eq!(named.instance_name, "TrueNAS office");
+        for wrong in [json!("x".repeat(61)), json!("a\nb"), json!(5)] {
+            let problems = settings_from_json(&json!({"instance_name": wrong})).unwrap_err();
+            assert_eq!(problems[0].field, "instance_name");
+        }
         let email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_port": 587, "email_security": "starttls",
             "email_user": "me", "email_from": "backup@example.com", "email_to": ["a@example.com", " b@example.org "]});
         let settings = settings_from_json(&email).unwrap();
