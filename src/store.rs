@@ -6,7 +6,7 @@
 //! rclone.conf when a remote changed. A config.json that cannot be read is never written
 //! over, like the vault.
 //!
-//! Tested ("collaudato"): each repository and remote shows whether it was tested with what it
+//! Tested ("collaudato"): each repository and storage shows whether it was tested with what it
 //! is now. A test (or any operation that reached it) records an outcome with a fingerprint of
 //! the configuration and secrets it used (a SHA-256, kept in history.db's meta); a later
 //! change gives another fingerprint, so the item is untested again until the next test.
@@ -20,7 +20,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::config::{
-    self, Config, MAX_RCLONE_SECRET, MAX_SECRET, Plan, Problem, RCLONE_TYPES, Remote, Repo, Roots, Settings, backend_options,
+    self, Config, MAX_RCLONE_SECRET, MAX_SECRET, Plan, Problem, Repo, Roots, STORAGE_KINDS, Settings, Storage,
     check_rclone_secret, check_secret, check_web_url,
 };
 use crate::history::{self, History};
@@ -28,7 +28,7 @@ use crate::paths;
 use crate::rclone::{Rclone, RcloneError, TOKEN};
 use crate::restic::Target;
 use crate::storage;
-use crate::vault::{Change, RemoteChange, RepoChange, Vault, VaultError};
+use crate::vault::{Change, StorageChange, Vault, VaultError};
 
 /// Tested with what it is now, and it worked.
 pub const TESTED_OK: &str = "ok";
@@ -220,20 +220,20 @@ impl Store {
         Ok(Target {
             url: repo.url.clone(),
             password: password.to_string(),
-            env: vault.repo_env(&repo.id, &repo.env_names),
-            options: backend_options(&repo.url),
+            env: vault.storage_secrets(&repo.storage, &repo.env_names),
+            options: Vec::new(),
             limit_upload: repo.limit_upload,
             limit_download: repo.limit_download,
         })
     }
 
-    /// A hash of what a repository or remote is now, with its secrets; "" when it does not exist.
+    /// A hash of what a repository or storage is now, with its secrets; "" when it does not exist.
     pub fn fingerprint(&self, kind: &str, id: &str) -> String {
         let state = self.read();
         fingerprint_of(&state.config, &state.vault, kind, id)
     }
 
-    /// Record the outcome of a test of a repository or remote, with the fingerprint it was made with (blocking).
+    /// Record the outcome of a test of a repository or storage, with the fingerprint it was made with (blocking).
     pub fn record_test(&self, kind: &str, id: &str, ok: bool, code: &str, fingerprint: Option<String>) {
         let print = fingerprint.unwrap_or_else(|| self.fingerprint(kind, id));
         if !print.is_empty() {
@@ -242,7 +242,7 @@ impl Store {
         }
     }
 
-    /// The test state of a repository or remote: ok, failed or untested, with when and why (blocking).
+    /// The test state of a repository or storage: ok, failed or untested, with when and why (blocking).
     pub fn tested(&self, kind: &str, id: &str) -> Value {
         let raw = self.history.get_meta(&format!("tested:{kind}:{id}")).ok().flatten();
         let value: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null);
@@ -258,15 +258,36 @@ impl Store {
         let config = self.config();
         let vault = self.vault();
         let hooks = self.hooks();
-        let remote_names: Vec<String> = config.remotes.iter().map(|r| r.name.clone()).collect();
+        let storages: Vec<Value> = config
+            .storages
+            .iter()
+            .map(|storage| {
+                let mut data = serde_json::to_value(storage).unwrap_or_default();
+                let problems = config::storage_from_json(&data, &storage.id, Some(&self.roots))
+                    .err()
+                    .unwrap_or_default();
+                data["problems"] = json!(problems);
+                data["secret_set"] = json!(
+                    vault
+                        .storage_secrets(&storage.id, &storage.secret_names)
+                        .keys()
+                        .collect::<Vec<_>>()
+                );
+                data["tested"] = self.tested("storage", &storage.id);
+                data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
+                data
+            })
+            .collect();
         let plans: Vec<Value> = config
             .plans
             .iter()
             .map(|plan| {
                 let mut data = serde_json::to_value(plan).unwrap_or_default();
-                let problems = config::plan_from_json(&data, &plan.id, Some(&self.roots), &config.repos, Some(&hooks))
-                    .err()
-                    .unwrap_or_default();
+                let others: Vec<Plan> = config.plans.iter().filter(|p| p.id != plan.id).cloned().collect();
+                let problems =
+                    config::plan_from_json(&data, &plan.id, Some(&self.roots), &config.storages, &others, Some(&hooks))
+                        .err()
+                        .unwrap_or_default();
                 data["problems"] = json!(problems);
                 data["healthcheck_set"] = json!(!vault.healthcheck_url(&plan.id).is_empty());
                 data
@@ -277,45 +298,27 @@ impl Store {
             .iter()
             .map(|repo| {
                 let mut data = serde_json::to_value(repo).unwrap_or_default();
-                let problems = config::repo_from_json(&data, &repo.id, Some(&self.roots), Some(&remote_names))
-                    .err()
-                    .unwrap_or_default();
-                data["problems"] = json!(problems);
-                if let (Some(object), Some(status)) =
-                    (data.as_object_mut(), vault.repo_status(&repo.id, &repo.env_names).as_object())
-                {
-                    object.extend(status.clone());
-                }
+                data["password_set"] = json!(!vault.repo_password(&repo.id).is_empty());
                 data["tested"] = self.tested("repo", &repo.id);
-                data
-            })
-            .collect();
-        let remotes: Vec<Value> = config
-            .remotes
-            .iter()
-            .map(|remote| {
-                let mut data = serde_json::to_value(remote).unwrap_or_default();
-                data["secret_set"] = json!(
-                    vault
-                        .remote_secrets(&remote.id, &remote.secret_names)
-                        .keys()
-                        .collect::<Vec<_>>()
-                );
-                data["tested"] = self.tested("remote", &remote.id);
                 data
             })
             .collect();
         let mut settings = serde_json::to_value(&config.settings).unwrap_or_default();
         settings["notify_set"] = json!(!vault.notify_url().is_empty());
+        settings["email_password_set"] = json!(!vault.email_password().is_empty());
         settings["global_key_set"] = json!(!vault.global_password().is_empty());
-        let types: BTreeMap<&str, Value> = RCLONE_TYPES
-            .iter()
-            .map(|(name, plain, secret)| (*name, json!({"options": plain, "secrets": secret})))
-            .collect();
-        json!({"settings": settings, "repos": repos, "plans": plans, "remotes": remotes, "hooks": hooks, "rclone_types": types})
+        json!({
+            "settings": settings,
+            "storages": storages,
+            "plans": plans,
+            "repos": repos,
+            "hooks": hooks,
+            "storage_kinds": STORAGE_KINDS,
+            "rest_secrets": config::REST_ENV,
+        })
     }
 
-    /// Write the vault, then config.json, then (when remotes changed) rclone.conf; then the new state is in force.
+    /// Write the vault, then config.json, then (when storages changed) rclone.conf; then the new state is in force.
     async fn save(&self, config: Config, change: Change, remotes_changed: Option<BTreeSet<String>>) -> Result<(), StoreError> {
         if self.broken().is_some() {
             return Err(StoreError::Broken);
@@ -341,103 +344,237 @@ impl Store {
         Ok(())
     }
 
-    /// Write rclone.conf from the remotes now (also at start).
+    /// Write rclone.conf from the rclone storages now (also at start).
     pub async fn write_rclone(&self, changed_tokens: &BTreeSet<String>) -> Result<(), RcloneError> {
         let config = self.config();
         let vault = self.vault();
         let secrets = config
             .remotes
             .iter()
-            .map(|r| (r.id.clone(), vault.remote_secrets(&r.id, &r.secret_names)))
+            .map(|r| (r.id.clone(), vault.storage_secrets(&r.id, &r.secret_names)))
             .collect();
         self.rclone.write(&config.remotes, &secrets, changed_tokens).await
     }
 
-    /// Check a repository (new when id is None) and its secrets, without saving: it and its vault change.
+    /// Check and save a storage (new when id is None), and write rclone.conf.
     ///
-    /// The caller checks that restic reaches it (with Vault::preview), then calls commit_repo. A
-    /// repository's key source (own_key) is chosen when it is added: later, only a key change
-    /// (keys.rs) moves it, since the key inside the repository must change with it.
-    pub fn check_repo(&self, id: Option<&str>, data: &Value) -> Result<(Repo, Change), StoreError> {
+    /// Its kind cannot change while a plan uses it: its repositories would be elsewhere.
+    pub async fn save_storage(&self, id: Option<&str>, data: &Value) -> Result<Storage, StoreError> {
+        let _guard = self.save_lock.lock().await;
         let config = self.config();
         let vault = self.vault();
         let old = match id {
-            Some(id) => Some(config.repo(id).ok_or_else(StoreError::not_found)?.clone()),
+            Some(id) => Some(config.storage(id).ok_or_else(StoreError::not_found)?.clone()),
             None => None,
         };
         let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
-        let remote_names: Vec<String> = config.remotes.iter().map(|r| r.name.clone()).collect();
-        let (repo, mut problems) = match config::repo_from_json(data, &new_id, Some(&self.roots), Some(&remote_names)) {
-            Ok(repo) => (Some(repo), Vec::new()),
-            Err(problems) => (None, problems),
+        let rclone = data.get("kind").and_then(Value::as_str) == Some("rclone");
+        let (values, mut problems) = secret_values(data, rclone);
+        let names: Vec<String> = values.keys().cloned().collect();
+        let saved = id.map(|id| vault.storage_secrets(id, &names)).unwrap_or_default();
+        // The secret options set: those sent with a value, and those saved and not cleared.
+        let set: Vec<String> = values
+            .iter()
+            .filter(|(name, value)| {
+                value.as_deref().is_some_and(|v| !v.is_empty()) || (value.is_none() && saved.contains_key(*name))
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        let mut raw = data.clone();
+        if let Some(object) = raw.as_object_mut() {
+            object.insert("secret_names".into(), json!(set));
+            object.remove("secrets");
+        }
+        let storage = match config::storage_from_json(&raw, &new_id, Some(&self.roots)) {
+            Ok(storage) => Some(storage),
+            Err(found) => {
+                problems.extend(found);
+                None
+            }
         };
-        if let (Some(repo), Some(old)) = (&repo, &old) {
-            if repo.own_key != old.own_key {
-                problems.push(Problem::new("own_key", "key_change_needed", Value::Null));
-            }
+        if let (Some(storage), Some(old)) = (&storage, &old)
+            && storage.kind != old.kind
+            && config.repos.iter().any(|r| r.storage == old.id)
+        {
+            problems.push(Problem::new("kind", "storage_in_use", Value::Null));
         }
-        let (change, found) = repo_secrets(data, repo.as_ref(), &vault, old.is_none());
-        problems.extend(found);
-        if repo.as_ref().is_some_and(|r| !r.own_key) && vault.global_password().is_empty() {
-            problems.push(Problem::new("own_key", "global_key_unset", Value::Null));
+        let storage = match storage {
+            Some(storage) if problems.is_empty() => storage,
+            _ => return Err(StoreError::problems(problems)),
+        };
+        let mut next = (*config).clone();
+        match next.storages.iter_mut().find(|s| s.id == storage.id) {
+            Some(slot) => *slot = storage.clone(),
+            None => next.storages.push(storage.clone()),
         }
-        match repo {
-            Some(repo) if problems.is_empty() => {
-                let mut vault_change = Change::default();
-                vault_change.repos.insert(repo.id.clone(), change);
-                Ok((repo, vault_change))
-            }
-            _ => Err(StoreError::problems(problems)),
-        }
+        next.derive();
+        let kept: BTreeMap<String, Option<String>> = values
+            .iter()
+            .filter(|(name, value)| storage.secret_names.contains(name) || value.as_deref() == Some(""))
+            .map(|(n, v)| (n.clone(), v.clone()))
+            .collect();
+        let token_changed = values.get(TOKEN).and_then(Option::as_deref).is_some_and(|v| !v.is_empty());
+        let mut change = Change::default();
+        change.storages.insert(
+            storage.id.clone(),
+            StorageChange {
+                values: kept,
+                keep: Some(storage.secret_names.clone()),
+            },
+        );
+        let changed = if token_changed {
+            [storage.id.clone()].into_iter().collect()
+        } else {
+            BTreeSet::new()
+        };
+        self.save(next, change, Some(changed)).await?;
+        Ok(storage)
     }
 
-    /// Save a repository checked by check_repo.
-    pub async fn commit_repo(&self, repo: Repo, change: Change) -> Result<(), StoreError> {
-        let _guard = self.save_lock.lock().await;
-        let mut config = (*self.config()).clone();
-        match config.repos.iter_mut().find(|r| r.id == repo.id) {
-            Some(slot) => *slot = repo,
-            None => config.repos.push(repo),
-        }
-        self.save(config, change, None).await
-    }
-
-    /// Forget a repository (its data stays where it is); refused while a plan backs up to it.
-    pub async fn delete_repo(&self, id: &str) -> Result<(), StoreError> {
+    /// Remove a storage; refused while a plan uses it. The data in it stays.
+    pub async fn delete_storage(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
-        if config.repo(id).is_none() {
+        if config.storage(id).is_none() {
             return Err(StoreError::not_found());
         }
-        if config.plans.iter().any(|p| p.repo == id) {
-            return Err(StoreError::Invalid(409, "repo_in_use", Vec::new()));
+        if config.repos.iter().any(|r| r.storage == id) {
+            return Err(StoreError::Invalid(409, "storage_in_use", Vec::new()));
         }
-        let change = Change {
-            drop_repos: vec![id.to_string()],
-            ..Change::default()
-        };
-        self.save(config.without_repo(id), change, None).await
+        let mut next = (*config).clone();
+        next.storages.retain(|s| s.id != id);
+        next.derive();
+        self.save(
+            next,
+            Change {
+                drop_storages: vec![id.to_string()],
+                ..Change::default()
+            },
+            Some(BTreeSet::new()),
+        )
+        .await
     }
 
     /// After the key inside a repository was changed (keys.rs): its key source, and its own key (None drops it).
     pub async fn set_repo_key(&self, id: &str, own_key: bool, password: Option<&str>) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let mut config = (*self.config()).clone();
-        let repo = config
-            .repos
-            .iter_mut()
-            .find(|r| r.id == id)
-            .ok_or_else(StoreError::not_found)?;
-        repo.own_key = own_key;
+        let mut found = false;
+        for plan in &mut config.plans {
+            if plan.id == id {
+                plan.own_key = own_key;
+                found = true;
+            }
+            for replica in plan.replicas.iter_mut().filter(|r| r.id == id) {
+                replica.own_key = own_key;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(StoreError::not_found());
+        }
+        config.derive();
         let mut change = Change::default();
-        change.repos.insert(
-            id.to_string(),
-            RepoChange {
-                password: Some(password.unwrap_or_default().to_string()),
-                ..RepoChange::default()
-            },
-        );
+        change.repos.insert(id.to_string(), password.unwrap_or_default().to_string());
         self.save(config, change, None).await
+    }
+
+    /// After restic added a recovery key to a repository: save it.
+    pub async fn set_recovery_key(&self, id: &str, key: &str) -> Result<(), StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let config = (*self.config()).clone();
+        if config.repo(id).is_none() {
+            return Err(StoreError::not_found());
+        }
+        let mut change = Change::default();
+        change.recovery.insert(id.to_string(), key.to_string());
+        self.save(config, change, None).await
+    }
+
+    /// Bring back a configuration bundle (recovery.rs) on an install without plans: its
+    /// configuration replaces this one, the global key is the one it was opened with, and the
+    /// own keys given (from the recovery kit) go to their repositories. What it holds, and what
+    /// is still missing.
+    pub async fn restore_bundle(
+        &self,
+        bundle: &Value,
+        global_key: &str,
+        own_keys: &BTreeMap<String, String>,
+    ) -> Result<Value, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let current = self.config();
+        if !current.plans.is_empty() {
+            return Err(StoreError::Invalid(409, "config_not_empty", Vec::new()));
+        }
+        let (restored, problems) = config::from_json(&bundle["config"]);
+        let secrets = &bundle["secrets"];
+        let mut change = Change {
+            global_password: Some(global_key.to_string()),
+            notify_url: Some(secrets["notify_url"].as_str().unwrap_or_default().to_string()),
+            email_password: Some(secrets["email_password"].as_str().unwrap_or_default().to_string()),
+            drop_storages: current
+                .storages
+                .iter()
+                .filter(|s| restored.storage(&s.id).is_none())
+                .map(|s| s.id.clone())
+                .collect(),
+            ..Change::default()
+        };
+        for storage in &restored.storages {
+            let values = storage
+                .secret_names
+                .iter()
+                .filter_map(|n| {
+                    secrets["storages"][&storage.id][n]
+                        .as_str()
+                        .map(|v| (n.clone(), Some(v.to_string())))
+                })
+                .collect();
+            change.storages.insert(
+                storage.id.clone(),
+                StorageChange {
+                    values,
+                    keep: Some(storage.secret_names.clone()),
+                },
+            );
+        }
+        for plan in &restored.plans {
+            if let Some(url) = secrets["healthchecks"][&plan.id].as_str() {
+                change.plans.insert(plan.id.clone(), Some(url.to_string()));
+            }
+        }
+        let mut missing = Vec::new();
+        for repo in restored.repos.iter().filter(|r| r.own_key) {
+            match own_keys.get(&repo.id).filter(|k| !k.is_empty()) {
+                Some(key) => {
+                    change.repos.insert(repo.id.clone(), key.clone());
+                }
+                None => missing.push(repo.id.clone()),
+            }
+        }
+        let summary = json!({
+            "storages": restored.storages.len(),
+            "plans": restored.plans.len(),
+            "problems": problems,
+            "own_keys_missing": missing,
+        });
+        self.save(restored, change, Some(BTreeSet::new())).await?;
+        Ok(summary)
+    }
+
+    /// Note that the recovery kit with this fingerprint was saved.
+    pub async fn set_kit_saved(&self, fingerprint: &str) -> Result<(), StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let config = (*self.config()).clone();
+        self.save(
+            config,
+            Change {
+                kit_saved: Some(fingerprint.to_string()),
+                ..Change::default()
+            },
+            None,
+        )
+        .await
     }
 
     /// Set the global key (keys.rs rotated the repositories that use it first).
@@ -455,142 +592,28 @@ impl Store {
         .await
     }
 
-    /// Check and save an rclone remote (new when id is None), and write rclone.conf.
-    pub async fn save_remote(&self, id: Option<&str>, data: &Value) -> Result<Remote, StoreError> {
+    /// Check and save a plan (new when id is None), with the keys of its new repositories.
+    ///
+    /// A repository's key source (own_key) is chosen when it is added: later, only a key change
+    /// (keys.rs) moves it, since the key inside the repository must change with it. A new
+    /// repository with its own key takes it from "password" (the plan's) or
+    /// "replicas.N.password". The caller then tests (and creates) the repositories.
+    pub async fn save_plan(&self, id: Option<&str>, data: &Value) -> Result<Plan, StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
         let vault = self.vault();
         let old = match id {
-            Some(id) => Some(config.remote(id).ok_or_else(StoreError::not_found)?.clone()),
+            Some(id) => Some(config.plan(id).ok_or_else(StoreError::not_found)?.clone()),
             None => None,
         };
-        let others: Vec<Remote> = config.remotes.iter().filter(|r| Some(r.id.as_str()) != id).cloned().collect();
-        let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
-        let mut raw = data.clone();
-        let mut problems = Vec::new();
-        let mut values: BTreeMap<String, Option<String>> = BTreeMap::new();
-        match data.get("secrets") {
-            None | Some(Value::Null) => {}
-            Some(Value::Object(sent)) => {
-                for (name, value) in sent {
-                    match value {
-                        Value::Null => {
-                            values.insert(name.clone(), None);
-                        }
-                        Value::String(text) if check_rclone_secret(text) => {
-                            values.insert(name.clone(), Some(text.clone()));
-                        }
-                        _ => problems.push(Problem::new(
-                            &format!("secrets.{}", crate::text::clip(name, 64)),
-                            "secret_invalid",
-                            json!({"limit": MAX_RCLONE_SECRET}),
-                        )),
-                    }
-                }
-            }
-            Some(_) => problems.push(Problem::new("secrets", "invalid_document", Value::Null)),
-        }
-        let names: Vec<String> = values.keys().cloned().collect();
-        let saved = id.map(|id| vault.remote_secrets(id, &names)).unwrap_or_default();
-        // The secret options set: those sent with a value, and those saved and not cleared.
-        let set: Vec<String> = values
-            .iter()
-            .filter(|(name, value)| {
-                value.as_deref().is_some_and(|v| !v.is_empty()) || (value.is_none() && saved.contains_key(*name))
-            })
-            .map(|(name, _)| name.clone())
-            .collect();
-        if let Some(object) = raw.as_object_mut() {
-            object.insert("secret_names".into(), json!(set));
-        }
-        let remote = match config::remote_from_json(&raw, &new_id, &others) {
-            Ok(remote) => Some(remote),
-            Err(found) => {
-                problems.extend(found);
-                None
-            }
-        };
-        if let (Some(remote), Some(old)) = (&remote, &old) {
-            if old.name != remote.name
-                && config
-                    .repos
-                    .iter()
-                    .any(|r| config::rclone_remote_of(&r.url) == Some(old.name.as_str()))
-            {
-                problems.push(Problem::new("name", "remote_in_use", Value::Null));
-            }
-        }
-        let remote = match remote {
-            Some(remote) if problems.is_empty() => remote,
-            _ => return Err(StoreError::problems(problems)),
-        };
-        let mut next = (*config).clone();
-        match next.remotes.iter_mut().find(|r| r.id == remote.id) {
-            Some(slot) => *slot = remote.clone(),
-            None => next.remotes.push(remote.clone()),
-        }
-        let kept: BTreeMap<String, Option<String>> = values
-            .iter()
-            .filter(|(name, value)| remote.secret_names.contains(name) || value.as_deref() == Some(""))
-            .map(|(n, v)| (n.clone(), v.clone()))
-            .collect();
-        let token_changed = values.get(TOKEN).and_then(Option::as_deref).is_some_and(|v| !v.is_empty());
-        let mut change = Change::default();
-        change.remotes.insert(
-            remote.id.clone(),
-            RemoteChange {
-                values: kept,
-                keep: Some(remote.secret_names.clone()),
-            },
-        );
-        let changed = if token_changed {
-            [remote.id.clone()].into_iter().collect()
-        } else {
-            BTreeSet::new()
-        };
-        self.save(next, change, Some(changed)).await?;
-        Ok(remote)
-    }
-
-    /// Remove an rclone remote; refused while a repository uses it.
-    pub async fn delete_remote(&self, id: &str) -> Result<(), StoreError> {
-        let _guard = self.save_lock.lock().await;
-        let config = self.config();
-        let remote = config.remote(id).ok_or_else(StoreError::not_found)?;
-        if config
-            .repos
-            .iter()
-            .any(|r| config::rclone_remote_of(&r.url) == Some(remote.name.as_str()))
-        {
-            return Err(StoreError::Invalid(409, "remote_in_use", Vec::new()));
-        }
-        let mut next = (*config).clone();
-        next.remotes.retain(|r| r.id != id);
-        self.save(
-            next,
-            Change {
-                drop_remotes: vec![id.to_string()],
-                ..Change::default()
-            },
-            Some(BTreeSet::new()),
-        )
-        .await
-    }
-
-    /// Check and save a plan (new when id is None).
-    pub async fn save_plan(&self, id: Option<&str>, data: &Value) -> Result<Plan, StoreError> {
-        let _guard = self.save_lock.lock().await;
-        let config = self.config();
-        if id.is_some_and(|id| config.plan(id).is_none()) {
-            return Err(StoreError::not_found());
-        }
         let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
         let hooks = self.hooks();
-        let (plan, mut problems) = match config::plan_from_json(data, &new_id, Some(&self.roots), &config.repos, Some(&hooks))
-        {
-            Ok(plan) => (Some(plan), Vec::new()),
-            Err(problems) => (None, problems),
-        };
+        let others: Vec<Plan> = config.plans.iter().filter(|p| Some(p.id.as_str()) != id).cloned().collect();
+        let (plan, mut problems) =
+            match config::plan_from_json(data, &new_id, Some(&self.roots), &config.storages, &others, Some(&hooks)) {
+                Ok(plan) => (Some(plan), Vec::new()),
+                Err(problems) => (None, problems),
+            };
         let health = match data.get("healthcheck_url") {
             None | Some(Value::Null) => None,
             Some(Value::String(url)) => {
@@ -604,6 +627,12 @@ impl Store {
                 None
             }
         };
+        let mut change = Change::default();
+        if let Some(plan) = &plan {
+            let (keys, found) = plan_keys(plan, old.as_ref(), data, &vault);
+            change.repos = keys;
+            problems.extend(found);
+        }
         let plan = match plan {
             Some(plan) if problems.is_empty() => plan,
             _ => return Err(StoreError::problems(problems)),
@@ -613,7 +642,7 @@ impl Store {
             Some(slot) => *slot = plan.clone(),
             None => next.plans.push(plan.clone()),
         }
-        let mut change = Change::default();
+        next.derive();
         if health.is_some() {
             change.plans.insert(plan.id.clone(), health);
         }
@@ -621,7 +650,7 @@ impl Store {
         Ok(plan)
     }
 
-    /// Remove a plan; its snapshots stay in the repository.
+    /// Remove a plan; its snapshots stay in its repositories, and so do their own keys in the vault.
     pub async fn delete_plan(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
@@ -630,6 +659,7 @@ impl Store {
         }
         let mut next = (*config).clone();
         next.plans.retain(|p| p.id != id);
+        next.derive();
         self.save(
             next,
             Change {
@@ -661,6 +691,15 @@ impl Store {
                 None
             }
         };
+        // The email password: null or missing keeps it, "" removes it.
+        let email_password = match data.get("email_password") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(password)) if check_secret(password) => Some(password.clone()),
+            Some(_) => {
+                problems.push(Problem::new("email_password", "secret_invalid", Value::Null));
+                None
+            }
+        };
         let settings = match settings {
             Some(settings) if problems.is_empty() => settings,
             _ => return Err(StoreError::problems(problems)),
@@ -671,6 +710,7 @@ impl Store {
             next,
             Change {
                 notify_url: url,
+                email_password,
                 ..Change::default()
             },
             None,
@@ -679,14 +719,11 @@ impl Store {
         Ok(settings)
     }
 
-    /// A new ID that no repository, plan or remote has.
+    /// A new ID that no storage, plan or repository has.
     fn free_id(config: &Config) -> String {
         loop {
             let candidate = config::new_id();
-            let taken = config.repos.iter().any(|r| r.id == candidate)
-                || config.plans.iter().any(|p| p.id == candidate)
-                || config.remotes.iter().any(|r| r.id == candidate);
-            if !taken {
+            if !config.taken(&candidate) {
                 return candidate;
             }
         }
@@ -696,27 +733,22 @@ impl Store {
 // ---------------------------
 //   fingerprint_of
 // ---------------------------
-/// A hash of what a repository or remote is in config, with its secrets in vault; "" when it does not exist.
+/// A hash of what a repository or storage is in config, with its secrets in vault; "" when it does not exist.
 pub fn fingerprint_of(config: &Config, vault: &Vault, kind: &str, id: &str) -> String {
     let data = match kind {
         "repo" => {
             let Some(repo) = config.repo(id) else { return String::new() };
-            let mut parts = vec![
-                json!(repo),
-                json!(vault.key_of(&repo.id, repo.own_key)),
-                json!(vault.repo_env(&repo.id, &repo.env_names)),
-            ];
-            // An rclone repository depends on its remote too.
-            if let Some(remote) = config.remote_of_url(&repo.url) {
-                parts.push(json!(fingerprint_of(config, vault, "remote", &remote.id)));
-            }
-            Value::Array(parts)
+            json!([
+                repo,
+                vault.key_of(&repo.id, repo.own_key),
+                fingerprint_of(config, vault, "storage", &repo.storage)
+            ])
         }
-        "remote" => {
-            let Some(remote) = config.remote(id) else {
+        "storage" => {
+            let Some(storage) = config.storage(id) else {
                 return String::new();
             };
-            json!([remote, vault.remote_secrets(&remote.id, &remote.secret_names)])
+            json!([storage, vault.storage_secrets(&storage.id, &storage.secret_names)])
         }
         _ => return String::new(),
     };
@@ -724,77 +756,82 @@ pub fn fingerprint_of(config: &Config, vault: &Vault, kind: &str, id: &str) -> S
 }
 
 // ---------------------------
-//   repo_secrets
+//   secret_values
 // ---------------------------
-/// The vault change of a repository's document: own key and env values (null keeps the saved one).
-fn repo_secrets(data: &Value, repo: Option<&Repo>, vault: &Vault, new: bool) -> (RepoChange, Vec<Problem>) {
+/// The secret values of a storage's document ("secrets": name -> value, null keeps the saved one), and their problems.
+fn secret_values(data: &Value, rclone: bool) -> (BTreeMap<String, Option<String>>, Vec<Problem>) {
+    let mut values = BTreeMap::new();
     let mut problems = Vec::new();
-    let mut password = None;
-    if repo.is_some_and(|r| r.own_key) {
-        match data.get("password") {
-            None | Some(Value::Null) => {
-                if new {
-                    problems.push(Problem::new("password", "required", Value::Null));
-                }
-            }
-            Some(Value::String(text)) if !text.is_empty() && check_secret(text) => {
-                // An existing repository's key changes only through keys.rs.
-                if new {
-                    password = Some(text.clone());
-                }
-            }
-            Some(_) => problems.push(Problem::new("password", "secret_invalid", json!({"limit": MAX_SECRET}))),
-        }
-    }
-    let names: Vec<String> = repo.map(|r| r.env_names.clone()).unwrap_or_default();
-    let mut values: BTreeMap<String, Option<String>> = BTreeMap::new();
-    match data.get("env") {
+    match data.get("secrets") {
         None | Some(Value::Null) => {}
-        Some(Value::Object(env)) => {
-            for (name, value) in env {
-                if !names.contains(name) {
-                    continue;
-                }
-                match value {
+        Some(Value::Object(sent)) => {
+            for (name, value) in sent {
+                let (ok, limit) = match value {
+                    Value::String(text) if rclone => (check_rclone_secret(text), MAX_RCLONE_SECRET),
+                    Value::String(text) => (check_secret(text), MAX_SECRET),
                     Value::Null => {
                         values.insert(name.clone(), None);
+                        continue;
                     }
-                    Value::String(text) if check_secret(text) => {
-                        values.insert(name.clone(), Some(text.clone()));
-                    }
-                    _ => problems.push(Problem::new(
-                        &format!("env.{name}"),
+                    _ => (false, MAX_SECRET),
+                };
+                if ok {
+                    values.insert(name.clone(), value.as_str().map(str::to_string));
+                } else {
+                    problems.push(Problem::new(
+                        &format!("secrets.{}", crate::text::clip(name, 64)),
                         "secret_invalid",
-                        json!({"limit": MAX_SECRET}),
-                    )),
+                        json!({"limit": limit}),
+                    ));
                 }
             }
         }
-        Some(_) => problems.push(Problem::new("env", "invalid_document", Value::Null)),
+        Some(_) => problems.push(Problem::new("secrets", "invalid_document", Value::Null)),
     }
-    if let Some(repo) = repo {
-        let saved = if new {
-            BTreeMap::new()
+    (values, problems)
+}
+
+// ---------------------------
+//   plan_keys
+// ---------------------------
+/// The own keys of a plan's new repositories (repository ID -> key), and the problems of its keys.
+fn plan_keys(plan: &Plan, old: Option<&Plan>, data: &Value, vault: &Vault) -> (BTreeMap<String, String>, Vec<Problem>) {
+    let old_places: BTreeMap<&str, bool> = old
+        .map(|o| o.places().into_iter().map(|(id, _, _, own)| (id, own)).collect())
+        .unwrap_or_default();
+    let mut keys = BTreeMap::new();
+    let mut problems = Vec::new();
+    for (index, (repo_id, _, _, own_key)) in plan.places().into_iter().enumerate() {
+        let (prefix, document) = if index == 0 {
+            (String::new(), Some(data))
         } else {
-            vault.repo_env(&repo.id, &names)
+            (
+                format!("replicas.{}.", index - 1),
+                data.get("replicas").and_then(|r| r.get(index - 1)),
+            )
         };
-        for name in &names {
-            // Missing or null keeps the saved value; "" removes it.
-            let given = values.get(name).cloned().flatten();
-            let present = given.as_deref().is_some_and(|v| !v.is_empty()) || (given.is_none() && saved.contains_key(name));
-            if !present {
-                problems.push(Problem::new(&format!("env.{name}"), "required", Value::Null));
+        match old_places.get(repo_id) {
+            Some(was) if *was != own_key => {
+                problems.push(Problem::new(&format!("{prefix}own_key"), "key_change_needed", Value::Null));
             }
+            None if own_key => match document.and_then(|d| d.get("password")) {
+                Some(Value::String(text)) if !text.is_empty() && check_secret(text) => {
+                    keys.insert(repo_id.to_string(), text.clone());
+                }
+                None | Some(Value::Null) => problems.push(Problem::new(&format!("{prefix}password"), "required", Value::Null)),
+                Some(_) => problems.push(Problem::new(
+                    &format!("{prefix}password"),
+                    "secret_invalid",
+                    json!({"limit": MAX_SECRET}),
+                )),
+            },
+            Some(_) | None => {}
+        }
+        if !own_key && vault.global_password().is_empty() {
+            problems.push(Problem::new(&format!("{prefix}own_key"), "global_key_unset", Value::Null));
         }
     }
-    (
-        RepoChange {
-            password,
-            env: values,
-            keep_env: Some(names),
-        },
-        problems,
-    )
+    (keys, problems)
 }
 
 #[cfg(test)]
@@ -825,6 +862,33 @@ pub mod tests {
         )
     }
 
+    /// A local storage in folder/repos/<name> (made); its ID.
+    pub async fn local_storage(store: &Store, folder: &Path, name: &str) -> String {
+        let location = folder.join("repos").join(name);
+        std::fs::create_dir_all(&location).unwrap();
+        store
+            .save_storage(
+                None,
+                &json!({"name": name, "kind": "local", "location": location.to_string_lossy()}),
+            )
+            .await
+            .unwrap()
+            .id
+    }
+
+    /// A plan backing up folder/data to path in storage, with the fields of extra; the global key is set first.
+    pub async fn plan_on(store: &Store, folder: &Path, storage: &str, path: &str, extra: Value) -> Plan {
+        if store.vault().global_password().is_empty() {
+            store.set_global_key("global-key-123").await.unwrap();
+        }
+        let data = folder.join("data").to_string_lossy().into_owned();
+        let mut document = json!({"name": "Data", "storage": storage, "path": path, "paths": [data]});
+        if let (Some(object), Some(more)) = (document.as_object_mut(), extra.as_object()) {
+            object.extend(more.clone());
+        }
+        store.save_plan(None, &document).await.unwrap()
+    }
+
     /// The codes of an error of problems.
     fn codes(err: StoreError) -> Vec<String> {
         match err {
@@ -835,122 +899,195 @@ pub mod tests {
     }
 
     #[tokio::test]
-    async fn repositories_need_a_key() {
+    async fn bundles_come_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir.path().join("a"));
+        let disk = local_storage(&store, &dir.path().join("a"), "disk").await;
+        let shared = plan_on(&store, &dir.path().join("a"), &disk, "one", json!({})).await;
+        let own = plan_on(
+            &store,
+            &dir.path().join("a"),
+            &disk,
+            "two",
+            json!({"name": "Two", "own_key": true, "password": "own-key-123456", "replicas": [{"storage": disk, "path": "three", "own_key": true, "password": "replica-key-1234"}]}),
+        )
+        .await;
+        let bundle = crate::recovery::bundle(&store.config(), &store.vault(), "h");
+        // A new install, with a storage of its own made to reach the old one.
+        let fresh = store_in(&dir.path().join("b"));
+        let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
+        let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
+        let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys).await.unwrap();
+        assert_eq!(summary["plans"], 2);
+        assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
+        let config = fresh.config();
+        assert!(config.storage(&temporary).is_none());
+        assert!(config.plan(&shared.id).is_some());
+        let vault = fresh.vault();
+        assert_eq!(vault.global_password(), "global-key-123");
+        assert_eq!(vault.key_of(&own.id, true), "own-key-123456");
+        assert_eq!(vault.key_of(&own.replicas[0].id, true), "");
+        // Once it has plans, never again.
+        assert!(matches!(
+            fresh.restore_bundle(&bundle, "global-key-123", &BTreeMap::new()).await,
+            Err(StoreError::Invalid(409, "config_not_empty", _))
+        ));
+    }
+
+    #[tokio::test]
+    async fn plans_need_keys() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(dir.path());
-        let url = dir.path().join("repos/one").to_string_lossy().into_owned();
-        let err = store.check_repo(None, &json!({"name": "One", "url": url})).unwrap_err();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let document = |extra: Value| {
+            let mut d = json!({"name": "One", "storage": disk, "path": "one", "paths": [data]});
+            d.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            d
+        };
+        let err = store.save_plan(None, &document(json!({}))).await.unwrap_err();
         assert_eq!(codes(err), vec!["global_key_unset"]);
-        let err = store
-            .check_repo(None, &json!({"name": "One", "url": url, "own_key": true}))
-            .unwrap_err();
+        let err = store.save_plan(None, &document(json!({"own_key": true}))).await.unwrap_err();
         assert_eq!(codes(err), vec!["required"]);
+        let err = store
+            .save_plan(None, &document(json!({"own_key": true, "password": 5})))
+            .await
+            .unwrap_err();
+        assert_eq!(codes(err), vec!["secret_invalid"]);
+        let plan = store
+            .save_plan(None, &document(json!({"own_key": true, "password": "own-key-xyz"})))
+            .await
+            .unwrap();
+        let repo = store.config().repo(&plan.id).unwrap().clone();
+        assert_eq!(store.target(&repo, None).unwrap().password, "own-key-xyz");
+        let err = store
+            .save_plan(Some(&plan.id), &document(json!({"own_key": false})))
+            .await
+            .unwrap_err();
+        assert_eq!(codes(err), vec!["key_change_needed", "global_key_unset"]);
         store.set_global_key("global-key-123").await.unwrap();
-        let (repo, change) = store.check_repo(None, &json!({"name": "One", "url": url, "env_names": ["AWS_ACCESS_KEY_ID"], "env": {"AWS_ACCESS_KEY_ID": "AKIA1234"}})).unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
-        let target = store.target(&repo, None).unwrap();
-        assert_eq!(target.password, "global-key-123");
-        assert_eq!(target.env["AWS_ACCESS_KEY_ID"], "AKIA1234");
-        let err = store.check_repo(Some(&repo.id), &json!({"name": "One", "url": url, "own_key": true, "password": "x".repeat(20), "env_names": ["AWS_ACCESS_KEY_ID"]})).unwrap_err();
-        assert_eq!(codes(err), vec!["key_change_needed"]);
-        let (same, change) = store.check_repo(Some(&repo.id), &json!({"name": "Renamed", "url": url, "env_names": ["AWS_ACCESS_KEY_ID"], "env": {"AWS_ACCESS_KEY_ID": null}})).unwrap();
-        store.commit_repo(same, change).await.unwrap();
-        assert_eq!(
-            store.vault().repo_env(&repo.id, &["AWS_ACCESS_KEY_ID".to_string()]).len(),
-            1,
-            "null keeps the value"
-        );
-        let err = store
-            .check_repo(
-                Some(&repo.id),
-                &json!({"name": "One", "url": url, "env_names": ["AWS_ACCESS_KEY_ID"], "env": {"AWS_ACCESS_KEY_ID": ""}}),
+        let with_replica = store
+            .save_plan(
+                Some(&plan.id),
+                &document(json!({"own_key": true, "name": "Renamed", "replicas": [{"storage": disk, "path": "copy"}]})),
             )
-            .unwrap_err();
-        assert_eq!(codes(err), vec!["required"]);
+            .await
+            .unwrap();
+        let replica = with_replica.replicas[0].id.clone();
         assert_eq!(
-            codes(store.check_repo(Some("zzzz9999"), &json!({})).unwrap_err()),
-            vec!["not_found"]
-        );
-        assert_eq!(
-            codes(
-                store
-                    .check_repo(
-                        None,
-                        &json!({"name": "x", "url": url, "env": 1, "own_key": true, "password": 5})
-                    )
-                    .unwrap_err()
-            ),
-            vec!["secret_invalid", "invalid_document"]
+            store.target(store.config().repo(&replica).unwrap(), None).unwrap().password,
+            "global-key-123"
         );
         let reread = store_in(dir.path());
-        assert_eq!(reread.config().repos[0].name, "Renamed");
-        store.set_repo_key(&repo.id, true, Some("own-key-xyz")).await.unwrap();
-        assert_eq!(store.target(&store.config().repos[0], None).unwrap().password, "own-key-xyz");
+        assert_eq!(reread.config().plans[0].name, "Renamed");
+        assert_eq!(reread.config().repos.len(), 2);
+        store.set_repo_key(&replica, true, Some("replica-key")).await.unwrap();
+        assert_eq!(
+            store.target(store.config().repo(&replica).unwrap(), None).unwrap().password,
+            "replica-key"
+        );
+        store.set_repo_key(&plan.id, false, None).await.unwrap();
+        assert_eq!(
+            store.target(store.config().repo(&plan.id).unwrap(), None).unwrap().password,
+            "global-key-123"
+        );
         assert_eq!(
             codes(store.set_repo_key("zzzz9999", true, None).await.unwrap_err()),
             vec!["not_found"]
         );
-        assert_eq!(store.fingerprint("repo", &repo.id).len(), 64);
+        assert_eq!(store.fingerprint("repo", &plan.id).len(), 64);
         assert_eq!(store.fingerprint("repo", "none"), "");
+        assert_eq!(store.fingerprint("storage", "none"), "");
         assert_eq!(store.fingerprint("other", "x"), "");
+        let without = store.save_plan(None, &json!({"name": "Two"})).await.unwrap_err();
+        assert!(codes(without).contains(&"storage_unknown".to_string()));
     }
 
     #[tokio::test]
     async fn tested_states_follow_changes() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(dir.path());
-        store.set_global_key("global-key-123").await.unwrap();
-        let url = dir.path().join("repos/one").to_string_lossy().into_owned();
-        let (repo, change) = store.check_repo(None, &json!({"name": "One", "url": url})).unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
-        assert_eq!(store.tested("repo", &repo.id)["state"], UNTESTED);
-        store.record_test("repo", &repo.id, true, "", None);
-        assert_eq!(store.tested("repo", &repo.id)["state"], TESTED_OK);
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let plan = plan_on(&store, dir.path(), &disk, "one", json!({})).await;
+        assert_eq!(store.tested("repo", &plan.id)["state"], UNTESTED);
+        store.record_test("repo", &plan.id, true, "", None);
+        store.record_test("storage", &disk, true, "", None);
+        assert_eq!(store.tested("repo", &plan.id)["state"], TESTED_OK);
         store.set_global_key("another-key-456").await.unwrap();
         assert_eq!(
-            store.tested("repo", &repo.id)["state"],
+            store.tested("repo", &plan.id)["state"],
             UNTESTED,
             "a new key makes it untested"
         );
-        store.record_test("repo", &repo.id, false, "repo_missing", None);
-        assert_eq!(store.tested("repo", &repo.id)["code"], "repo_missing");
+        assert_eq!(
+            store.tested("storage", &disk)["state"],
+            TESTED_OK,
+            "the storage does not depend on keys"
+        );
+        store.record_test("repo", &plan.id, false, "repo_missing", None);
+        assert_eq!(store.tested("repo", &plan.id)["code"], "repo_missing");
         let public = store.public();
         assert_eq!(public["repos"][0]["tested"]["state"], TESTED_FAILED);
+        assert_eq!(public["storages"][0]["tested"]["state"], TESTED_OK);
+        assert_eq!(public["storages"][0]["plans"], 1);
+        assert_eq!(public["plans"][0]["problems"], json!([]));
         assert_eq!(public["settings"]["global_key_set"], true);
-        assert!(
-            public["rclone_types"]["s3"]["secrets"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("secret_access_key"))
+        store
+            .save_storage(Some(&disk), &json!({"name": "disk", "kind": "local", "location": dir.path().join("repos").to_string_lossy(), "max_concurrent": 2}))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.tested("storage", &disk)["state"],
+            UNTESTED,
+            "a changed storage is untested"
+        );
+        assert_eq!(
+            store.tested("repo", &plan.id)["state"],
+            UNTESTED,
+            "and so are its repositories"
         );
     }
 
     #[tokio::test]
-    async fn remotes_plans_and_settings() {
+    async fn storages_plans_and_settings() {
         let dir = tempfile::tempdir().unwrap();
         let store = store_in(dir.path());
-        store.set_global_key("global-key-123").await.unwrap();
-        let remote = store
-            .save_remote(
+        let cloud = store
+            .save_storage(
                 None,
-                &json!({"name": "gdrive", "type": "drive", "secrets": {"token": "{\"t\":1}", "client_secret": ""}}),
+                &json!({"name": "Drive", "kind": "rclone", "rclone_type": "drive", "secrets": {"token": "{\"t\":1}", "client_secret": ""}}),
             )
             .await
             .unwrap();
-        assert_eq!(remote.secret_names, vec!["token"]);
-        assert!(std::fs::read_to_string(&store.rclone.conf).unwrap().contains("[gdrive]"));
+        assert_eq!(cloud.secret_names, vec!["token"]);
+        assert!(
+            std::fs::read_to_string(&store.rclone.conf)
+                .unwrap()
+                .contains(&format!("[{}]", cloud.id))
+        );
         let same = store
-            .save_remote(
-                Some(&remote.id),
-                &json!({"name": "gdrive", "type": "drive", "secrets": {"token": null}}),
+            .save_storage(
+                Some(&cloud.id),
+                &json!({"name": "Drive", "kind": "rclone", "rclone_type": "drive", "secrets": {"token": null}}),
             )
             .await
             .unwrap();
         assert_eq!(same.secret_names, vec!["token"], "null keeps a saved secret");
+        let rest = store
+            .save_storage(
+                None,
+                &json!({"name": "Rest", "kind": "rest", "location": "https://b.lan:8000", "secrets": {"RESTIC_REST_USERNAME": "u", "RESTIC_REST_PASSWORD": "p"}}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rest.secret_names.len(), 2);
         assert_eq!(
             codes(
                 store
-                    .save_remote(None, &json!({"name": "x", "type": "drive", "secrets": {"token": "a\nb"}}))
+                    .save_storage(
+                        None,
+                        &json!({"name": "x", "kind": "rclone", "rclone_type": "drive", "secrets": {"token": "a\nb"}})
+                    )
                     .await
                     .unwrap_err()
             ),
@@ -959,73 +1096,78 @@ pub mod tests {
         assert_eq!(
             codes(
                 store
-                    .save_remote(None, &json!({"name": "x", "type": "drive", "secrets": 1}))
+                    .save_storage(
+                        None,
+                        &json!({"name": "x", "kind": "rest", "location": "https://b.lan", "secrets": 1})
+                    )
                     .await
                     .unwrap_err()
             ),
             vec!["invalid_document"]
         );
-        let (repo, change) = store
-            .check_repo(None, &json!({"name": "Cloud", "url": "rclone:gdrive:backups"}))
-            .unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
         assert_eq!(
-            codes(
-                store
-                    .save_remote(Some(&remote.id), &json!({"name": "other", "type": "drive"}))
-                    .await
-                    .unwrap_err()
-            ),
-            vec!["remote_in_use"]
+            codes(store.save_storage(Some("zzzz9999"), &json!({})).await.unwrap_err()),
+            vec!["not_found"]
         );
-        assert_eq!(
-            codes(store.delete_remote(&remote.id).await.unwrap_err()),
-            vec!["remote_in_use"]
-        );
-        let data = dir.path().join("data").to_string_lossy().into_owned();
-        let plan = store
-            .save_plan(
-                None,
-                &json!({"name": "All", "repo": repo.id, "paths": [data], "healthcheck_url": "https://hc.example/1"}),
-            )
-            .await
-            .unwrap();
+        let plan = plan_on(
+            &store,
+            dir.path(),
+            &cloud.id,
+            "backups",
+            json!({"healthcheck_url": "https://hc.example/1"}),
+        )
+        .await;
         assert_eq!(store.vault().healthcheck_url(&plan.id), "https://hc.example/1");
         assert_eq!(
-            codes(
-                store
-                    .save_plan(
-                        None,
-                        &json!({"name": "x", "repo": repo.id, "paths": [data], "healthcheck_url": "http://localhost/"})
-                    )
-                    .await
-                    .unwrap_err()
-            ),
-            vec!["notify_address_forbidden"]
+            store.config().repo(&plan.id).unwrap().url,
+            format!("rclone:{}:backups", cloud.id)
         );
+        let rest_plan = plan_on(&store, dir.path(), &rest.id, "a", json!({})).await;
+        let target = store.target(store.config().repo(&rest_plan.id).unwrap(), None).unwrap();
+        assert_eq!(target.env["RESTIC_REST_USERNAME"], "u");
         assert_eq!(
             codes(
                 store
-                    .save_plan(
-                        None,
-                        &json!({"name": "x", "repo": repo.id, "paths": [data], "healthcheck_url": 3})
+                    .save_storage(
+                        Some(&cloud.id),
+                        &json!({"name": "Drive", "kind": "rest", "location": "https://x.lan"})
                     )
                     .await
                     .unwrap_err()
             ),
-            vec!["url_invalid"]
+            vec!["storage_in_use"]
         );
+        assert_eq!(
+            codes(store.delete_storage(&cloud.id).await.unwrap_err()),
+            vec!["storage_in_use"]
+        );
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        for (url, code) in [
+            (json!("http://localhost/"), "notify_address_forbidden"),
+            (json!(3), "url_invalid"),
+        ] {
+            assert_eq!(
+                codes(
+                    store
+                        .save_plan(
+                            None,
+                            &json!({"name": "x", "storage": cloud.id, "path": "other", "paths": [data], "healthcheck_url": url})
+                        )
+                        .await
+                        .unwrap_err()
+                ),
+                vec![code]
+            );
+        }
         assert_eq!(
             codes(store.save_plan(Some("zzzz9999"), &json!({})).await.unwrap_err()),
             vec!["not_found"]
         );
-        assert_eq!(codes(store.delete_repo(&repo.id).await.unwrap_err()), vec!["repo_in_use"]);
         store.delete_plan(&plan.id).await.unwrap();
         assert_eq!(codes(store.delete_plan(&plan.id).await.unwrap_err()), vec!["not_found"]);
-        store.delete_repo(&repo.id).await.unwrap();
-        assert_eq!(codes(store.delete_repo(&repo.id).await.unwrap_err()), vec!["not_found"]);
-        store.delete_remote(&remote.id).await.unwrap();
-        assert_eq!(codes(store.delete_remote(&remote.id).await.unwrap_err()), vec!["not_found"]);
+        store.delete_storage(&cloud.id).await.unwrap();
+        assert_eq!(codes(store.delete_storage(&cloud.id).await.unwrap_err()), vec!["not_found"]);
+        assert!(store.vault().storage_secrets(&cloud.id, &["token".to_string()]).is_empty());
         let settings = store
             .save_settings(&json!({"notify_format": "gotify", "notify_url": "https://push.example/message?token=x"}))
             .await
@@ -1040,6 +1182,23 @@ pub mod tests {
             codes(store.save_settings(&json!({"notify_url": 1})).await.unwrap_err()),
             vec!["url_invalid"]
         );
+        // The email password: kept apart, kept when not sent, removed by "".
+        let email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_from": "q@example.com", "email_to": ["me@example.com"]});
+        let mut with_password = email.clone();
+        with_password["email_password"] = json!("smtp-secret");
+        store.save_settings(&with_password).await.unwrap();
+        assert_eq!(store.vault().email_password(), "smtp-secret");
+        assert_eq!(store.public()["settings"]["email_password_set"], true);
+        store.save_settings(&email).await.unwrap();
+        assert_eq!(store.vault().email_password(), "smtp-secret");
+        with_password["email_password"] = json!(5);
+        assert_eq!(
+            codes(store.save_settings(&with_password).await.unwrap_err()),
+            vec!["secret_invalid"]
+        );
+        with_password["email_password"] = json!("");
+        store.save_settings(&with_password).await.unwrap();
+        assert_eq!(store.vault().email_password(), "");
     }
 
     #[tokio::test]
@@ -1050,7 +1209,7 @@ pub mod tests {
         assert!(store.broken().is_some());
         assert!(matches!(store.set_global_key("k").await, Err(StoreError::Broken)));
         assert_eq!(std::fs::read_to_string(dir.path().join("config.json")).unwrap(), "{nope");
-        std::fs::write(dir.path().join("config.json"), r#"{"repos": [{"id": "bad"}]}"#).unwrap();
+        std::fs::write(dir.path().join("config.json"), r#"{"storages": [{"id": "bad"}]}"#).unwrap();
         let store = store_in(dir.path());
         assert!(store.broken().is_none());
         assert_eq!(store.load_problems.len(), 1);

@@ -1,9 +1,9 @@
 [package]
 name = "quickrest"
 # The release workflow sets the real version from the tag.
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.89"
 description = "A secure web UI for restic backups: plans, schedules, retention, replicas, rclone remotes, browsing and restoring snapshots"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/anto294/quickrest"
@@ -15,6 +15,7 @@ axum = { version = "0.8.9", default-features = false, features = ["json", "query
 base64 = "0.23.1"
 bytes = "1.12.2"
 chrono = "0.4.46"
+aws-lc-rs = { version = "1.19.0", default-features = false, features = ["aws-lc-sys"] }
 data-encoding = "2.11.1"
 futures-util = "0.3.34"
 getrandom = "0.4.4"

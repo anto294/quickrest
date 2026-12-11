@@ -1,0 +1,158 @@
+"use strict";
+
+// Activity: the operations (newest first, more on demand), the calendar of every
+// scheduled run of a month with the runs already made, and the live log.
+
+// ---------------------------
+//   Operations
+// ---------------------------
+
+// The operations, a page at a time.
+async function operationsPane(pane) {
+  const body = el("div");
+  const more = button(t("action.load_more"), () => load(), "secondary");
+  let before = 0;
+  let all = [];
+  const load = async () => {
+    more.disabled = true;
+    const answer = await api("GET", `/api/v1/operations?limit=100${before ? `&before=${before}` : ""}`);
+    more.disabled = false;
+    if (!answer.ok) {
+      clear(body).append(el("p", { class: "error", text: errorText(answer.data) }));
+      return;
+    }
+    all = all.concat(answer.data);
+    if (answer.data.length) before = answer.data[answer.data.length - 1].id;
+    more.hidden = answer.data.length < 100;
+    clear(body).append(operationsTable(all));
+  };
+  pane.append(body, el("div", { class: "actions" }, more));
+  await load();
+}
+
+// ---------------------------
+//   Calendar
+// ---------------------------
+
+// The calendar of a month: scheduled runs ahead, operations made before.
+async function calendarPane(pane) {
+  let month = new Date();
+  month = new Date(month.getFullYear(), month.getMonth(), 1);
+  const head = el("div", { class: "calendar-head" });
+  const grid = el("div", { class: "calendar" });
+  const legend = el("div", { class: "legend" }, ["backup", "prune", "check", "verify"].map((k) => el("span", {}, el("i", { class: `kind-${k}` }), t(`kind.${k}`))));
+  pane.append(head, legend, grid);
+  const draw = async () => {
+    const first = new Date(month);
+    const last = new Date(month.getFullYear(), month.getMonth() + 1, 0, 23, 59, 59);
+    clear(head).append(
+      iconButton("arrow_left", t("calendar.previous"), () => {
+        month = new Date(month.getFullYear(), month.getMonth() - 1, 1);
+        draw();
+      }, "ghost"),
+      el("h3", { text: first.toLocaleDateString(I18N.locale, { month: "long", year: "numeric" }) }),
+      iconButton("arrow_right", t("calendar.next"), () => {
+        month = new Date(month.getFullYear(), month.getMonth() + 1, 1);
+        draw();
+      }, "ghost"),
+      button(t("calendar.today"), () => {
+        const now = new Date();
+        month = new Date(now.getFullYear(), now.getMonth(), 1);
+        draw();
+      }, "secondary small"));
+    const now = Math.floor(Date.now() / 1000);
+    const from = Math.max(now, Math.floor(first / 1000));
+    const to = Math.floor(last / 1000);
+    const [planned, done] = await Promise.all([
+      to > now ? api("GET", `/api/v1/calendar?from=${from}&to=${to}`) : Promise.resolve({ ok: true, data: { runs: [] } }),
+      api("GET", "/api/v1/operations?limit=500"),
+    ]);
+    const byDay = new Map();
+    const add = (stamp, item) => {
+      const key = new Date(stamp * 1000).getDate();
+      if (!byDay.has(key)) byDay.set(key, []);
+      byDay.get(key).push({ stamp, ...item });
+    };
+    if (planned.ok) for (const run of planned.data.runs) add(run.at, { kind: run.kind, plan: run.plan, planned: true });
+    if (done.ok) {
+      for (const op of done.data) {
+        const stamp = op.started || op.queued;
+        if (stamp >= first / 1000 && stamp <= to && ["backup", "prune", "check", "verify"].includes(op.kind)) add(stamp, { kind: op.kind, plan: op.plan, status: op.status, id: op.id });
+      }
+    }
+    clear(grid);
+    // Monday first.
+    for (const [, key] of WEEKDAYS) grid.append(el("div", { class: "calendar-weekday", text: t(`schedule.day_${key}`) }));
+    const offset = (first.getDay() + 6) % 7;
+    for (let i = 0; i < offset; i += 1) grid.append(el("div", { class: "calendar-day blank" }));
+    const today = new Date();
+    for (let d = 1; d <= last.getDate(); d += 1) {
+      const items = (byDay.get(d) || []).sort((a, b) => a.stamp - b.stamp);
+      const isToday = today.getFullYear() === month.getFullYear() && today.getMonth() === month.getMonth() && today.getDate() === d;
+      const counts = new Map();
+      for (const item of items) counts.set(item.stamp, (counts.get(item.stamp) || 0) + 1);
+      const cell = el("div", { class: `calendar-day${isToday ? " today" : ""}` }, el("span", { class: "calendar-date", text: d }));
+      for (const item of items.slice(0, 6)) {
+        const time = new Date(item.stamp * 1000).toLocaleTimeString(I18N.locale, { hour: "2-digit", minute: "2-digit" });
+        const crowded = counts.get(item.stamp) > 1;
+        const title = `${time} · ${t(`kind.${item.kind}`)} · ${planName(item.plan)}${item.status ? ` · ${t(`status.${item.status}`)}` : ""}${crowded ? ` · ${t("calendar.same_time", { count: counts.get(item.stamp) })}` : ""}`;
+        const cls = `event kind-${item.kind}${item.planned ? " planned" : ""}${item.status === "failed" ? " failed" : ""}${crowded ? " crowded" : ""}`;
+        cell.append(item.id
+          ? el("button", { type: "button", class: cls, title, onclick: () => showOperation(item.id) }, el("span", { text: time }), " ", planName(item.plan))
+          : el("span", { class: cls, title }, el("span", { text: time }), " ", planName(item.plan)));
+      }
+      if (items.length > 6) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: items.length - 6 }) }));
+      grid.append(cell);
+    }
+    if (planned.ok && planned.data.truncated) grid.after(el("p", { class: "warning small", text: t("calendar.truncated") }));
+  };
+  await draw();
+}
+
+// ---------------------------
+//   Log
+// ---------------------------
+
+// The live log: new lines every few seconds while it is shown.
+async function logPane(pane) {
+  const pre = el("pre", { class: "log tall" });
+  const filter = textInput("", { type: "search", placeholder: t("log.filter") });
+  let seq = 0;
+  let lines = [];
+  const holder = el("div", { class: "stack" }, filter, pre);
+  const draw = () => {
+    const wanted = filter.value.toLowerCase();
+    const atEnd = pre.scrollTop + pre.clientHeight >= pre.scrollHeight - 20;
+    pre.textContent = (wanted ? lines.filter((l) => l.toLowerCase().includes(wanted)) : lines).join("\n");
+    if (atEnd) pre.scrollTop = pre.scrollHeight;
+  };
+  holder.dataset.live = "1";
+  holder.refresh = async () => {
+    const answer = await api("GET", `/api/v1/logs?since=${seq}`);
+    if (!answer.ok) return;
+    for (const line of answer.data) {
+      lines.push(`${new Date(line.time * 1000).toLocaleTimeString(I18N.locale)} [${line.source}] ${line.text}`);
+      seq = Math.max(seq, line.seq);
+    }
+    lines = lines.slice(-3000);
+    draw();
+  };
+  filter.addEventListener("input", draw);
+  pane.append(holder);
+  await holder.refresh();
+  pre.scrollTop = pre.scrollHeight;
+}
+
+// ---------------------------
+//   View
+// ---------------------------
+
+VIEWS.activity = async (view) => {
+  setHeader(t("nav.activity"));
+  view.append(runningCard());
+  view.append(card(null, null, tabs([
+    ["operations", t("activity.operations"), operationsPane],
+    ["calendar", t("activity.calendar"), calendarPane],
+    ["log", t("activity.log"), logPane],
+  ], STATE.route.id || "operations", (key) => history.replaceState(null, "", `#/activity/${key}`))));
+};

@@ -1,0 +1,17 @@
+# Rotation of the quickrest log (LOG_FILE): every day, or sooner past 100 MiB; the old days
+# are compressed into archive/ next to it and kept for a year. quickrest notices the move
+# within a second and opens a new file itself: no signal, no copy, no line lost.
+/var/log/quickrest/*.log {
+    daily
+    maxsize 100M
+    rotate 365
+    dateext
+    dateformat -%Y%m%d-%s
+    olddir archive
+    createolddir 0750 root adm
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0640 root adm
+}

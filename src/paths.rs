@@ -115,6 +115,18 @@ pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, 
 }
 
 // ---------------------------
+//   readable_source
+// ---------------------------
+/// Whether path is a regular file (not a link) inside the backup roots, as a real path: one a
+/// restore test may read to compare with what restic gives back.
+pub fn readable_source(path: &str, roots: &[String]) -> bool {
+    clean_path(path).as_deref() == Some(path)
+        && within(path, roots)
+        && real_within(path, roots)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
+}
+
+// ---------------------------
 //   check_local_repo
 // ---------------------------
 /// For a local repository, check that its real path is inside REPO_ROOTS; other backends pass.
@@ -160,20 +172,49 @@ pub fn hook(folder: &Path, name: &str) -> Result<PathBuf, PathError> {
     if !HOOK_NAME.is_match(name) {
         return Err(PathError::new("hook_unknown", name));
     }
-    let owner = nix::unistd::geteuid().as_raw();
     let path = folder.join(name);
-    let (Ok(folder_info), Ok(info)) = (fs::symlink_metadata(folder), fs::symlink_metadata(&path)) else {
-        return Err(PathError::new("hook_unknown", name));
+    match trusted_program(&path) {
+        Ok(()) => Ok(path),
+        Err(ProgramFault::Missing) => Err(PathError::new("hook_unknown", name)),
+        Err(ProgramFault::Unsafe) => Err(PathError::new("hook_unsafe", name)),
+    }
+}
+
+// ---------------------------
+//   ProgramFault
+// ---------------------------
+/// Why trusted_program refused a program.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ProgramFault {
+    /// Not there, or not a regular executable file in a folder.
+    Missing,
+    /// There, but another user could change it or its folder.
+    Unsafe,
+}
+
+// ---------------------------
+//   trusted_program
+// ---------------------------
+/// Check that the program at path may be run as root.
+///
+/// The program and its folder must be root's and writable by root only, the program a
+/// regular executable file (not a link), so no other user of the host can put code there.
+/// When the core does not run as root (tests), the owner must be the current user.
+pub fn trusted_program(path: &Path) -> Result<(), ProgramFault> {
+    let owner = nix::unistd::geteuid().as_raw();
+    let folder = path.parent().unwrap_or(Path::new("/"));
+    let (Ok(folder_info), Ok(info)) = (fs::symlink_metadata(folder), fs::symlink_metadata(path)) else {
+        return Err(ProgramFault::Missing);
     };
     for item in [&folder_info, &info] {
         if item.uid() != owner || item.permissions().mode() & 0o022 != 0 {
-            return Err(PathError::new("hook_unsafe", name));
+            return Err(ProgramFault::Unsafe);
         }
     }
     if !folder_info.is_dir() || !info.is_file() || info.permissions().mode() & 0o100 == 0 {
-        return Err(PathError::new("hook_unknown", name));
+        return Err(ProgramFault::Missing);
     }
-    Ok(path)
+    Ok(())
 }
 
 // ---------------------------
@@ -220,31 +261,75 @@ pub fn restore_target(root: &str, name: &str, roots: &[String]) -> Result<PathBu
 // ---------------------------
 //   browse
 // ---------------------------
-/// The subfolders of a folder inside BACKUP_ROOTS (or the roots themselves for ""), for the path picker.
+/// What is in a folder inside BACKUP_ROOTS (or the roots themselves for ""), for the plan's
+/// file browser: the names of its folders, and its files with their sizes.
 ///
-/// Only names of folders, never of files or what is in them.
+/// Never what is in a file. Folders and files together are at most BROWSE_LIMIT.
 pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
     if path.is_empty() {
         let folders: Vec<&String> = roots.iter().filter(|r| Path::new(r).is_dir()).collect();
-        return Ok(json!({"path": "", "folders": folders, "truncated": false}));
+        return Ok(json!({"path": "", "folders": folders, "files": [], "truncated": false}));
     }
     let clean = clean_path(path)
         .filter(|c| within(c, roots) && real_within(c, roots))
         .ok_or_else(|| PathError::new("path_outside_roots", path))?;
     let entries = fs::read_dir(&clean).map_err(|_| PathError::new("path_unreadable", path))?;
     let mut folders = Vec::new();
+    let mut files = Vec::new();
     let mut truncated = false;
     for entry in entries.flatten() {
-        if entry.file_type().is_ok_and(|t| t.is_dir()) {
-            if folders.len() >= BROWSE_LIMIT {
-                truncated = true;
-                break;
-            }
-            folders.push(entry.file_name().to_string_lossy().into_owned());
+        if folders.len() + files.len() >= BROWSE_LIMIT {
+            truncated = true;
+            break;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        // A link is listed as a file: restic saves the link, not what it points to.
+        match entry.file_type() {
+            Ok(kind) if kind.is_dir() => folders.push(name),
+            Ok(_) => files.push((name, entry.metadata().map_or(0, |m| m.len()))),
+            Err(_) => {}
         }
     }
     folders.sort();
-    Ok(json!({"path": clean, "folders": folders, "truncated": truncated}))
+    files.sort();
+    let files: Vec<Value> = files
+        .into_iter()
+        .map(|(name, size)| json!({"name": name, "size": size}))
+        .collect();
+    Ok(json!({"path": clean, "folders": folders, "files": files, "truncated": truncated}))
+}
+
+// ---------------------------
+//   list_folder
+// ---------------------------
+/// What is directly in path (clean, relative, "" for the top) of a local storage at location:
+/// (name, is a folder), at most limit, sorted; true with them when there were more. The folder's
+/// real path must be inside REPO_ROOTS.
+pub fn list_folder(
+    location: &str,
+    path: &str,
+    roots: &[String],
+    limit: usize,
+) -> Result<(Vec<(String, bool)>, bool), PathError> {
+    let full = if path.is_empty() {
+        location.trim_end_matches('/').to_string()
+    } else {
+        format!("{}/{path}", location.trim_end_matches('/'))
+    };
+    check_local_repo(&full, roots)?;
+    let entries = fs::read_dir(&full).map_err(|_| PathError::new("path_unreadable", &full))?;
+    let mut found = Vec::new();
+    let mut more = false;
+    for entry in entries.flatten() {
+        if found.len() >= limit {
+            more = true;
+            break;
+        }
+        let folder = entry.file_type().is_ok_and(|t| t.is_dir());
+        found.push((entry.file_name().to_string_lossy().into_owned(), folder));
+    }
+    found.sort();
+    Ok((found, more))
 }
 
 #[cfg(test)]
@@ -278,6 +363,29 @@ mod tests {
             check_sources(&["/etc".to_string()], &roots).unwrap_err().code,
             "path_outside_roots"
         );
+    }
+
+    #[test]
+    fn local_storages_are_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let roots = roots_of(dir.path());
+        fs::create_dir_all(dir.path().join("store/a/b")).unwrap();
+        fs::write(dir.path().join("store/a/config"), "x").unwrap();
+        symlink("/etc", dir.path().join("store/out")).unwrap();
+        let location = dir.path().join("store").to_string_lossy().into_owned();
+        let (found, more) = list_folder(&location, "a", &roots, 10).unwrap();
+        assert_eq!(found, vec![("b".to_string(), true), ("config".to_string(), false)]);
+        assert!(!more);
+        assert!(list_folder(&location, "a", &roots, 1).unwrap().1);
+        assert_eq!(
+            list_folder(&location, "out", &roots, 10).unwrap_err().code,
+            "repo_outside_roots"
+        );
+        assert_eq!(
+            list_folder(&location, "missing", &roots, 10).unwrap_err().code,
+            "path_unreadable"
+        );
+        assert_eq!(list_folder(&location, "", &[], 10).unwrap_err().code, "repo_roots_unset");
     }
 
     #[test]
@@ -336,7 +444,7 @@ mod tests {
     }
 
     #[test]
-    fn browsing_lists_folders_only() {
+    fn browsing_lists_folders_and_files() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir(dir.path().join("b")).unwrap();
         fs::create_dir(dir.path().join("a")).unwrap();
@@ -345,6 +453,7 @@ mod tests {
         let root = roots[0].clone();
         assert_eq!(browse("", &roots).unwrap()["folders"], json!([root.clone()]));
         assert_eq!(browse(&root, &roots).unwrap()["folders"], json!(["a", "b"]));
+        assert_eq!(browse(&root, &roots).unwrap()["files"], json!([{"name": "file", "size": 0}]));
         assert_eq!(browse("/etc", &roots).unwrap_err().code, "path_outside_roots");
         assert_eq!(
             browse(&format!("{root}/missing"), &roots).unwrap_err().code,

@@ -4,7 +4,9 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
-First public commit, under heavy development: not tested against real restic repositories yet, not for production use.
+## [0.1.0] - 2026-12-11
+
+First release, under heavy development: its first real installations are its test against real restic repositories. Keep an independent backup until a restore has been tried.
 
 ### Added
 
@@ -14,4 +16,40 @@ First public commit, under heavy development: not tested against real restic rep
 - Scheduler, retention, hooks, checks, notifications, health check pings and Prometheus metrics.
 - Snapshot browsing, single file download, restore into a new folder, forget.
 - Operation history with live logs and cancellation.
-- English web UI.
+- The configuration (without any key, sealed with the global key) is saved in every repository that uses the global key after each backup, when it changed; `POST /api/v1/recovery/restore` brings it back on a new install from a storage, a path and the global key.
+- A recovery key added to every new repository, and a recovery kit (every key, repository and storage) shown after re-authentication; the status says whether the kit saved is current.
+- Storages can use every rclone backend (53), described by `web/providers.json`, which is built from rclone's own description and leaves out unsafe backends and options.
+- `GET /api/v1/storages/{id}/folders` lists the folders of a local or rclone storage, and tells whether a folder holds a restic repository, for the plan's path picker.
+- `start_delay` of a plan: a scheduled backup waits a random time, up to that many minutes, so plans scheduled at the same minute do not all start at once.
+- Cron expressions take `L` (the last day of the month) and `day#n` (the n-th such day of the month, `mon#1` for the first Monday).
+- Each backup measures its repository afterwards (`repo_size` in its summary), for the use of each storage over time.
+- `GET /api/v1/dashboard` (backups per day, success rate, use of each storage over time, state of each plan: ok, late, failing, never, manual, off) and `GET /api/v1/calendar` (every scheduled run in a range).
+- Notifications by email: SMTP over TLS (465) or with STARTTLS required (587), with or without a login; the password is kept with the other secrets.
+- A new English web UI: a sidebar (Dashboard, Plans, Storages, Activity, Settings), a dashboard with charts and plans that need attention, a guided storage setup over every rclone backend, a plan editor in steps that will not go on while a step misses something, a tree of folders and files to tick what is backed up and untick what is left out, a schedule picker with drop-down times and the next runs, visual retention presets with a timeline, a calendar of scheduled runs, a page per plan with its snapshots, runs and repositories, light and dark themes, and a layout for phones.
+
+### Changed
+
+- Changing a global key that is already set needs the phrase `CHANGE THE GLOBAL KEY` typed (`confirm`), besides the password; the page also makes you wait before it lets you confirm.
+- The sidebar folds to icons only (remembered in the browser); the theme, language and logout sit in one compact row.
+- Packaging: `install.sh` (install, update, uninstall, purge) and `get.sh` for any host with systemd, `.deb`, `.rpm` and Arch packages, a container image, and a signed APT repository for Ubuntu 24.04 and 26.04, all from the same static binaries of a release; a hardened systemd unit and `/etc/quickrest/env`.
+- A new Jottacloud storage deletes files for good (`hard_delete` on), since its trash still counts against the quota; `providers.py` gives such presets to the page.
+- Providers show their official logos (18 backends, 21 S3 services) from a pinned Simple Icons release (CC0-1.0), written by `engine/brands.py` into `web/brands.json`; an S3 storage shows the logo of its service, and the rest keep their monograms.
+- `LOG_FILE` writes the log to a file too (`/var/log/quickrest/quickrest.log` in the packages: `0640`, group `adm`), reopened when logrotate moves it; the packages rotate it daily into `archive/`, compressed, for a year.
+- The plan list can be searched (name, folders, storages), filtered by state and storage, and ordered by name, state, last backup, next run or size.
+- Settings are compact rows in groups with icons; notifications (a web service or email) are set in the side panel, and the login form asks for the one-time code only when the second factor is on.
+
+- GitHub workflows for an audited supply chain: pinned actions, CodeQL, Scorecard, dependency review, `cargo-deny` (`deny.toml`), coverage, the oldest supported Rust, checks of the page scripts, a daily audit, workflow lint, and a release workflow that signs static x86_64 and aarch64 builds with their SBOMs.
+
+- `GET /api/v1/browse` lists the files of a folder too, with their sizes, for the plan's file tree.
+- The login asks for the one-time code only after a right password, when the second factor is on (`code_required`); a wrong code answers `wrong_code`.
+
+- Storages (local, REST, rclone) replace repositories and remotes: each plan has its own repository, a storage and a path in it; replicas are more repositories on any storage. `config.json` is now version 2.
+- A limit of operations at once per storage, next to the global one.
+- The progress of a running operation (phase, totals, an estimate from the scan before) is saved every 5 seconds. A backup interrupted by a stop or a crash is queued again first at the next start (`resume`, per plan, on by default; at most three times in a row).
+- Restore tests: weekly by default (`verify_schedule`), a few random files of the newest snapshot are read back and compared with their unchanged sources; the status shows when each plan was last verified.
+- Tags starting with `qr-` are reserved; "latest" in a restore, a listing or a download is the plan's newest snapshot.
+- A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
+- restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
+
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/anto294/quickrest/releases/tag/v0.1.0

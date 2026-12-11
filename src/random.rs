@@ -44,6 +44,24 @@ pub fn token(count: usize) -> String {
     choice(URL_SAFE, count)
 }
 
+// ---------------------------
+//   below
+// ---------------------------
+/// A number picked uniformly in 0..bound (0 for a bound of 0), by rejection sampling.
+pub fn below(bound: u64) -> u64 {
+    if bound <= 1 {
+        return 0;
+    }
+    // The largest multiple of bound that fits: values above it would favour small numbers.
+    let zone = u64::MAX - u64::MAX % bound;
+    loop {
+        let raw = u64::from_le_bytes(bytes(8).try_into().expect("8 bytes"));
+        if raw < zone {
+            return raw % bound;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -54,6 +72,14 @@ mod tests {
         assert_eq!(text.len(), 200);
         assert!(text.chars().all(|c| c == 'a' || c == 'b'));
         assert!(text.contains('a') && text.contains('b'));
+    }
+
+    #[test]
+    fn numbers_below() {
+        assert_eq!(below(0), 0);
+        assert_eq!(below(1), 0);
+        assert!((0..200).map(|_| below(3)).all(|n| n < 3));
+        assert!((0..200).any(|_| below(3) == 2));
     }
 
     #[test]

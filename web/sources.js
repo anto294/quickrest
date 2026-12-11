@@ -1,0 +1,144 @@
+"use strict";
+
+// What a plan backs up, picked in a tree of the folders and files inside BACKUP_ROOTS.
+// A ticked folder or file goes into the plan's paths; unticking something inside a ticked
+// folder adds its exact path to the excludes (a restic pattern anchored at "/", with the
+// pattern characters escaped). Patterns typed by hand stay as they are.
+
+// ---------------------------
+//   Paths and patterns
+// ---------------------------
+
+// A path as a restic exclude pattern matching only itself.
+function globEscape(path) {
+  return path.replace(/[\\*?[]/g, (c) => `\\${c}`);
+}
+
+// The path an exclude pattern stands for, when it is one exact absolute path; else null.
+function exactPath(pattern) {
+  if (!pattern.startsWith("/")) return null;
+  let out = "";
+  for (let i = 0; i < pattern.length; i += 1) {
+    const c = pattern[i];
+    if (c === "\\") {
+      i += 1;
+      out += pattern[i] ?? "";
+    } else if ("*?[".includes(c)) {
+      return null;
+    } else {
+      out += c;
+    }
+  }
+  return out.length > 1 ? out.replace(/\/+$/, "") : out;
+}
+
+// Whether path is folder itself or inside it.
+function isUnder(path, folder) {
+  return path === folder || path.startsWith(folder.endsWith("/") ? folder : `${folder}/`);
+}
+
+// How path stands in a draft: on (backed up), off, partial (some of it), or blocked (inside
+// an excluded folder: untick that folder first).
+function sourceState(draft, path) {
+  const excluded = draft.excludes.map(exactPath).filter(Boolean);
+  const include = draft.paths.filter((p) => isUnder(path, p)).sort((a, b) => b.length - a.length)[0];
+  if (include) {
+    if (excluded.includes(path)) return "off";
+    if (excluded.some((e) => e !== path && isUnder(path, e) && isUnder(e, include))) return "blocked";
+    return excluded.some((e) => e !== path && isUnder(e, path)) ? "partial" : "on";
+  }
+  return draft.paths.some((p) => isUnder(p, path)) ? "partial" : "off";
+}
+
+// Tick or untick path in a draft (changed in place).
+function toggleSource(draft, path) {
+  const state = sourceState(draft, path);
+  const inside = (p) => p !== path && isUnder(p, path);
+  // Whatever was chosen inside path is decided again by path itself.
+  draft.excludes = draft.excludes.filter((e) => !(exactPath(e) && inside(exactPath(e))));
+  draft.paths = draft.paths.filter((p) => !inside(p));
+  if (state === "on" || state === "partial") {
+    if (draft.paths.includes(path)) draft.paths = draft.paths.filter((p) => p !== path);
+    else if (draft.paths.some((p) => isUnder(path, p))) draft.excludes = [...draft.excludes, globEscape(path)];
+  } else if (state === "off") {
+    const exact = draft.excludes.filter((e) => exactPath(e) === path);
+    if (exact.length) draft.excludes = draft.excludes.filter((e) => exactPath(e) !== path);
+    else draft.paths = [...draft.paths, path];
+  }
+}
+
+// ---------------------------
+//   The tree
+// ---------------------------
+
+// The tree of the backup roots for a draft; onchange runs after each tick. The node's
+// update() redraws the ticks after the draft changed elsewhere.
+function sourceTree(draft, onchange) {
+  const boxes = new Map();
+  const tree = el("div", { class: "tree", role: "tree", "aria-label": t("plan.paths") });
+  // Every checkbox shows its path's state again.
+  const update = () => {
+    for (const [path, box] of boxes) {
+      const state = sourceState(draft, path);
+      box.checked = state === "on";
+      box.indeterminate = state === "partial";
+      box.disabled = state === "blocked";
+      box.closest(".tree-row").classList.toggle("left-out", state === "off" || state === "blocked");
+    }
+  };
+  // One row: a caret for folders, the checkbox, the name and, for files, the size.
+  const row = (path, name, folder, size) => {
+    const box = el("input", { type: "checkbox", "aria-label": name, onchange: () => {
+      toggleSource(draft, path);
+      update();
+      onchange();
+    } });
+    boxes.set(path, box);
+    const children = el("div", { class: "tree-children", role: "group", hidden: true });
+    const caret = folder ? el("button", { type: "button", class: "tree-caret", "aria-label": t("plan.open_folder", { name }), "aria-expanded": "false", onclick: async () => {
+      const open = children.hidden;
+      caret.setAttribute("aria-expanded", String(open));
+      caret.classList.toggle("open", open);
+      children.hidden = !open;
+      if (open && !children.dataset.loaded) await load(path, children);
+    } }, icon("chevron")) : el("span", { class: "tree-caret" });
+    const line = el("div", { class: "tree-row", role: "treeitem" }, caret, el("label", {}, box, icon(folder ? "folder" : "file"), el("span", { class: "tree-name", text: name })),
+      folder ? null : el("span", { class: "muted small", text: bytes(size) }));
+    return el("div", { class: "tree-node" }, line, children);
+  };
+  // Fill a folder's children from the core.
+  const load = async (path, into) => {
+    into.dataset.loaded = "1";
+    clear(into).append(el("p", { class: "muted small", text: t("message.loading") }));
+    const answer = await api("GET", `/api/v1/browse?path=${encodeURIComponent(path)}`);
+    clear(into);
+    if (!answer.ok) {
+      into.append(el("p", { class: "error small", text: errorText(answer.data) }));
+      delete into.dataset.loaded;
+      return;
+    }
+    const base = (name) => (path ? `${path.replace(/\/$/, "")}/${name}` : name);
+    for (const name of answer.data.folders) into.append(row(base(name), path ? name : base(name), true, 0));
+    for (const file of answer.data.files || []) into.append(row(base(file.name), file.name, false, file.size));
+    if (!answer.data.folders.length && !(answer.data.files || []).length) into.append(el("p", { class: "muted small", text: t("plan.folder_empty") }));
+    if (answer.data.truncated) into.append(el("p", { class: "warning small", text: t("plan.folders_truncated") }));
+    update();
+  };
+  if (!STATE.config.roots.backup.length) {
+    tree.append(el("p", { class: "muted", text: t("check.roots_unset", { name: "BACKUP_ROOTS" }) }));
+  } else {
+    load("", tree).then(() => {
+      // One root: open it at once.
+      const carets = tree.querySelectorAll(":scope > .tree-node > .tree-row > .tree-caret");
+      if (carets.length === 1) carets[0].click();
+    });
+  }
+  tree.update = update;
+  return tree;
+}
+
+// A list of chosen paths, each with a button to take it away; empty text when none.
+function pathChips(paths, emptyText, onremove) {
+  if (!paths.length) return el("p", { class: "muted small", text: emptyText });
+  return el("ul", { class: "path-chips" }, paths.map((path) => el("li", {}, el("span", { class: "mono", text: path }), iconButton("close", t("action.remove"), () => onremove(path)))));
+}

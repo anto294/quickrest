@@ -1,0 +1,49 @@
+# Every day: known vulnerabilities in the Rust dependencies (RustSec) and in the Go
+# modules of the engine (the Go vulnerability database), even when nothing changed here.
+name: Audit
+
+on:
+  schedule:
+    - cron: "13 6 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [Cargo.lock, deny.toml, engine/versions, engine/go.mod, engine/go.sum]
+
+permissions:
+  contents: read
+
+jobs:
+  rust:
+    name: Rust advisories
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories
+
+  go:
+    name: Engine vulnerabilities
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the Go version
+        id: go
+        run: echo "version=$(sed -n 's/^GO_VERSION=//p' engine/versions)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - name: Build the engine
+        run: engine/build.sh
+      - name: govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" -mode=binary target/engine/quickrest-engine

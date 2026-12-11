@@ -1,7 +1,7 @@
 //! Run restic: the only place a restic command line and its environment are built.
 //!
-//! Every run gets an environment made from scratch (base_env, then the repository's own
-//! variables, names of config::BACKEND_ENV only), never the core's. The repository and its
+//! Every run gets an environment made from scratch (base_env, then the secrets of the
+//! repository's storage, names of config::REST_ENV only), never the core's. The repository and its
 //! password go in RESTIC_REPOSITORY and RESTIC_PASSWORD, never on the command line (other
 //! users of the host see command lines in /proc; only root reads a root process's
 //! environment). Values from the user only ever come after "--" or as "--flag=value" in one
@@ -23,7 +23,7 @@ use std::time::Duration;
 use nix::sys::signal::Signal;
 use regex::Regex;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -237,6 +237,10 @@ pub type OnJson<'a> = &'a mut (dyn FnMut(&Value) + Send);
 pub struct Restic {
     /// The program.
     pub binary: String,
+    /// The arguments before every command ("restic" for the engine).
+    prefix: Vec<String>,
+    /// The rclone.program option of rclone repositories (the engine itself), or empty.
+    rclone_program: String,
     /// PATH, HOME, RESTIC_CACHE_DIR, RCLONE_CONFIG, TZ, LANG, TMPDIR: the start of every run's environment.
     pub base_env: BTreeMap<String, String>,
     /// Where each command line goes (redacted).
@@ -251,9 +255,29 @@ impl Restic {
     pub fn new(binary: &str, base_env: BTreeMap<String, String>, log: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         Self {
             binary: binary.to_string(),
+            prefix: Vec::new(),
+            rclone_program: String::new(),
             base_env,
             log,
         }
+    }
+
+    /// Run restic through the engine binary: "<engine> restic ...", and rclone repositories
+    /// through "<engine> rclone serve restic", never an rclone found on PATH.
+    ///
+    /// binary must hold no space nor quote: restic splits rclone.program like a shell would.
+    #[must_use]
+    pub fn engine(mut self) -> Self {
+        self.prefix = vec!["restic".into()];
+        self.rclone_program = format!("{} rclone", self.binary);
+        self
+    }
+
+    /// A command of the program, its prefix arguments added.
+    fn command(&self) -> Command {
+        let mut command = Command::new(&self.binary);
+        command.args(&self.prefix);
+        command
     }
 
     /// The environment of a run on target (and, for copy, from source).
@@ -270,10 +294,14 @@ impl Restic {
         env
     }
 
-    /// The options every command on target takes.
-    pub fn global_args(target: &Target) -> Vec<String> {
+    /// The options every command on target (and, for copy, from source) takes.
+    pub fn global_args(&self, target: &Target, source: Option<&Target>) -> Vec<String> {
         let mut args = vec![format!("--retry-lock={RETRY_LOCK}")];
         args.extend(target.options.iter().map(|o| format!("--option={o}")));
+        let rclone = std::iter::once(target).chain(source).any(|t| t.url.starts_with("rclone:"));
+        if rclone && !self.rclone_program.is_empty() {
+            args.push(format!("--option=rclone.program={}", self.rclone_program));
+        }
         if target.limit_upload > 0 {
             args.push(format!("--limit-upload={}", target.limit_upload));
         }
@@ -285,15 +313,26 @@ impl Restic {
 
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
+        self.spawn_with(target, args, source, false)
+    }
+
+    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null).
+    fn spawn_with(
+        &self,
+        target: &Target,
+        args: &[String],
+        source: Option<&Target>,
+        input: bool,
+    ) -> std::io::Result<(Running, Redactor)> {
         let mut secrets = target.secrets();
         if let Some(source) = source {
             secrets.extend(source.secrets());
         }
         let redact = Redactor::new(secrets);
-        let mut command_line = Self::global_args(target);
+        let mut command_line = self.global_args(target, source);
         command_line.extend(args.iter().cloned());
         (self.log)(&redact.apply(&format!("restic {}", command_line.join(" "))));
-        let mut command = Command::new(&self.binary);
+        let mut command = self.command();
         command
             .args(&command_line)
             .env_clear()
@@ -302,7 +341,85 @@ impl Restic {
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
         new_session(&mut command);
+        if input {
+            command.stdin(std::process::Stdio::piped());
+        }
         Ok((Running::new(command.spawn()?), redact))
+    }
+
+    /// restic dump of one file of a snapshot, read as it comes: its size and SHA-256. Nothing
+    /// is kept; restic checks every piece it reads against the repository's own hashes.
+    pub async fn dump_hash(
+        &self,
+        target: &Target,
+        args: &[String],
+        cancel: &CancellationToken,
+    ) -> Result<(u64, [u8; 32]), ResticError> {
+        use sha2::{Digest, Sha256};
+        let (mut running, redact) = self
+            .spawn(target, args, None)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let mut stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let errors = tokio::spawn(async move {
+            let mut text = Vec::new();
+            let _ = stderr.take(64 * 1024).read_to_end(&mut text).await;
+            text
+        });
+        let mut hasher = Sha256::new();
+        let mut size: u64 = 0;
+        let mut buffer = vec![0u8; 64 * 1024];
+        loop {
+            let read = tokio::select! {
+                read = stdout.read(&mut buffer) => read,
+                () = cancel.cancelled() => {
+                    running.stop(Signal::SIGINT).await;
+                    errors.abort();
+                    return Err(ResticError::cancelled());
+                }
+            };
+            match read {
+                Ok(0) | Err(_) => break,
+                Ok(count) => {
+                    hasher.update(&buffer[..count]);
+                    size += count as u64;
+                }
+            }
+        }
+        let status = tokio::select! {
+            status = running.wait() => status.map_err(|err| ResticError::new(&err.to_string(), "restic_failed"))?,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGINT).await;
+                return Err(ResticError::cancelled());
+            }
+        };
+        let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
+        let code = status.code().unwrap_or(-1);
+        if code != EXIT_OK {
+            return Err(ResticError::exited(&text, code, "restore_test_failed"));
+        }
+        Ok((size, hasher.finalize().into()))
+    }
+
+    /// Run restic with input on its stdin (backup --stdin), its stdout kept: like run.
+    pub async fn run_input(
+        &self,
+        target: &Target,
+        args: &[String],
+        input: Vec<u8>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut running, redact) = self
+            .spawn_with(target, args, None, true)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let mut stdin = running.child().stdin.take().expect("piped");
+        // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
+        let writer = tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+        let outcome = self.run_spawned(running, redact, None, None, true, cancel).await;
+        writer.abort();
+        outcome
     }
 
     /// Run restic to its end. Each JSON object of stdout goes to on_json, any other line (redacted) to on_text.
@@ -315,15 +432,28 @@ impl Restic {
         &self,
         target: &Target,
         args: &[String],
-        mut on_json: Option<OnJson<'_>>,
-        mut on_text: Option<OnText<'_>>,
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
         source: Option<&Target>,
         keep_stdout: bool,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (mut running, redact) = self
+        let (running, redact) = self
             .spawn(target, args, source)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        self.run_spawned(running, redact, on_json, on_text, keep_stdout, cancel).await
+    }
+
+    /// Follow a restic started by spawn to its end: see run.
+    async fn run_spawned(
+        &self,
+        mut running: Running,
+        redact: Redactor,
+        mut on_json: Option<OnJson<'_>>,
+        mut on_text: Option<OnText<'_>>,
+        keep_stdout: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
         let stdout = running.child().stdout.take().expect("piped");
         let stderr = running.child().stderr.take().expect("piped");
         let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
@@ -331,10 +461,10 @@ impl Restic {
         let errors = tokio::spawn(async move {
             let mut reader = BufReader::new(stderr);
             while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
-                if let Line::Text(text) = line {
-                    if lines_tx.send(errors_redact.apply(&text)).is_err() {
-                        break;
-                    }
+                if let Line::Text(text) = line
+                    && lines_tx.send(errors_redact.apply(&text)).is_err()
+                {
+                    break;
                 }
             }
         });
@@ -414,7 +544,7 @@ impl Restic {
 
     /// The version restic reports.
     pub async fn version(&self) -> Result<String, ResticError> {
-        let mut command = Command::new(&self.binary);
+        let mut command = self.command();
         command
             .arg("version")
             .env_clear()
@@ -475,18 +605,17 @@ async fn read_part<R: tokio::io::AsyncBufRead + Unpin>(
 // ---------------------------
 /// Hand one line of stdout to on_json when it is a JSON object, else to on_text.
 fn dispatch(line: &str, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
-    if let Some(callback) = on_json {
-        if line.starts_with('{') {
-            if let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line) {
-                callback(&value);
-                return;
-            }
-        }
+    if let Some(callback) = on_json
+        && line.starts_with('{')
+        && let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line)
+    {
+        callback(&value);
+        return;
     }
-    if let Some(callback) = on_text {
-        if !line.is_empty() {
-            callback(line);
-        }
+    if let Some(callback) = on_text
+        && !line.is_empty()
+    {
+        callback(line);
     }
 }
 
@@ -567,7 +696,7 @@ pub mod tests {
         to.limit_upload = 10;
         to.limit_download = 20;
         assert_eq!(
-            Restic::global_args(&to),
+            restic.global_args(&to, None),
             vec![
                 "--retry-lock=5m",
                 "--option=sftp.args=-oBatchMode=yes",
@@ -575,6 +704,16 @@ pub mod tests {
                 "--limit-download=20"
             ]
         );
+        // Through the engine, rclone repositories run its own rclone, never one on PATH.
+        let engine = Restic::new("/opt/quickrest-engine", BTreeMap::new(), Arc::new(|_: &str| {})).engine();
+        let cloud = target("rclone:box:repo");
+        assert_eq!(engine.global_args(&to, None).len(), 4);
+        assert!(
+            engine
+                .global_args(&to, Some(&cloud))
+                .contains(&"--option=rclone.program=/opt/quickrest-engine rclone".to_string())
+        );
+        assert_eq!(restic.global_args(&cloud, None), vec!["--retry-lock=5m"]);
         let from = Target {
             url: "/s".into(),
             password: "p2".into(),
@@ -649,5 +788,113 @@ pub mod tests {
             "restic_missing"
         );
         assert_eq!(absent.version().await.unwrap_err().code, "restic_missing");
+    }
+
+    /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
+    /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
+    #[tokio::test]
+    async fn real_engine() {
+        let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        std::fs::write(data.join("f.txt"), "content").unwrap();
+        let conf = dir.path().join("rclone.conf");
+        std::fs::write(&conf, "[box]\ntype = local\n").unwrap();
+        let folder = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+        let env: BTreeMap<String, String> = [
+            ("PATH", "/nonexistent".to_string()),
+            ("HOME", folder("home")),
+            ("RESTIC_CACHE_DIR", folder("cache")),
+            ("RCLONE_CONFIG", conf.to_string_lossy().into_owned()),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v))
+        .collect();
+        let rclone = crate::rclone::Rclone::new(&binary, env.clone(), conf.clone(), dir.path().join("known_hosts")).engine();
+        assert!(rclone.version().await.unwrap().starts_with("v1."));
+        let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
+        assert!(restic.version().await.unwrap().starts_with("0."));
+        let cancel = CancellationToken::new();
+        for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {
+            let to = target(&url);
+            restic.json(&to, &["init"], &cancel).await.unwrap();
+            let mut summaries = 0;
+            let mut on_json = |line: &Value| summaries += usize::from(line["message_type"] == "summary");
+            let args = vec![
+                "--json".to_string(),
+                "backup".to_string(),
+                data.to_string_lossy().into_owned(),
+            ];
+            let outcome = restic
+                .run(&to, &args, Some(&mut on_json), None, None, false, &cancel)
+                .await
+                .unwrap();
+            assert_eq!((outcome.exit_code, summaries), (EXIT_OK, 1), "{url}: {:?}", outcome.stderr);
+            let snapshots = restic.json(&to, &["snapshots"], &cancel).await.unwrap();
+            assert_eq!(snapshots.as_array().unwrap().len(), 1, "{url}");
+            // A restore test compares restic's time of a file with the file's own.
+            let ls = ["ls".to_string(), "--json".into(), "latest".into()];
+            let listed = restic.run(&to, &ls, None, None, None, true, &cancel).await.unwrap();
+            let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+            let node: Value = text
+                .lines()
+                .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+                .find(|n| n["name"] == "f.txt")
+                .unwrap();
+            let recorded = chrono::DateTime::parse_from_rfc3339(node["mtime"].as_str().unwrap()).unwrap();
+            let actual: chrono::DateTime<chrono::Utc> =
+                std::fs::metadata(data.join("f.txt")).unwrap().modified().unwrap().into();
+            assert_eq!(recorded, actual, "{url}");
+            let dump = [
+                "dump".to_string(),
+                "--".into(),
+                "latest".into(),
+                node["path"].as_str().unwrap().to_string(),
+            ];
+            let (size, hash) = restic.dump_hash(&to, &dump, &cancel).await.unwrap();
+            assert_eq!(size, 7);
+            assert_eq!(
+                hex::encode(hash),
+                "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73"
+            );
+            // What the configuration's snapshots need: stdin, a tag filter, dump, forget by tag.
+            let args: Vec<String> = ["backup", "--stdin", "--stdin-filename=c.json", "--tag=qr-config"]
+                .map(str::to_string)
+                .to_vec();
+            let outcome = restic.run_input(&to, &args, b"{\"a\": 1}".to_vec(), &cancel).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{url}: {:?}", outcome.stderr);
+            let found = restic
+                .json(&to, &["snapshots", "--tag=qr-config", "--latest=1"], &cancel)
+                .await
+                .unwrap();
+            let id = found[0]["id"].as_str().unwrap().to_string();
+            assert_eq!(found.as_array().unwrap().len(), 1);
+            let dump = ["dump".to_string(), id, "/c.json".into()];
+            let outcome = restic.run(&to, &dump, None, None, None, true, &cancel).await.unwrap();
+            assert_eq!(outcome.stdout, b"{\"a\": 1}", "{url}: {:?}", outcome.stderr);
+            // "latest" with the plan's tag is not the configuration's snapshot.
+            let ls = ["ls".to_string(), "--json".into(), "--tag=qr-config".into(), "latest".into()];
+            let listed = restic.run(&to, &ls, None, None, None, true, &cancel).await.unwrap();
+            assert!(String::from_utf8_lossy(&listed.stdout).contains("c.json"));
+            let forget = ["forget", "--tag=qr-config", "--group-by=", "--keep-last=1"].map(str::to_string);
+            let outcome = restic.run(&to, &forget, None, None, None, true, &cancel).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{url}: {:?}", outcome.stderr);
+            let key = dir.path().join("recovery-key");
+            std::fs::write(&key, "recovery-key-1").unwrap();
+            let add = [
+                "key".to_string(),
+                "add".into(),
+                "--user=recovery".into(),
+                format!("--new-password-file={}", key.display()),
+            ];
+            let outcome = restic.run(&to, &add, None, None, None, true, &cancel).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{url}: {:?}", outcome.stderr);
+            let mut by_recovery = to.clone();
+            by_recovery.password = "recovery-key-1".into();
+            restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
+        }
     }
 }

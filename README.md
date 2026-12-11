@@ -40,16 +40,72 @@ Two processes from one binary:
 
 What the core may read and write is set by the environment, never by the web UI: `BACKUP_ROOTS`, `RESTORE_ROOTS`, `REPO_ROOTS`. A gateway taken over cannot widen them. More in [SECURITY.md](SECURITY.md) and [docs/architecture.md](docs/architecture.md).
 
+## Install
+
+These are the ways to install a release. Every release
+carries static binaries for x86_64 and aarch64 (restic and rclone built in), their
+checksums and build provenance (`gh attestation verify <file> --repo anto294/quickrest`).
+Each way creates the `quickrest` user, installs the systemd service, keeps the settings in
+`/etc/quickrest/env` (0600) and the data in `/var/lib/quickrest`, and prints the address
+and the first setup code.
+
+### Ubuntu 24.04 and 26.04 (APT)
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://anto294.github.io/quickrest/quickrest.asc | sudo tee /etc/apt/keyrings/quickrest.asc >/dev/null
+sudo tee /etc/apt/sources.list.d/quickrest.sources >/dev/null <<SOURCES
+Types: deb
+URIs: https://anto294.github.io/quickrest
+Suites: $(. /etc/os-release && echo "$VERSION_CODENAME")
+Components: main
+Signed-By: /etc/apt/keyrings/quickrest.asc
+SOURCES
+sudo apt update && sudo apt install quickrest
+```
+
+The repository is signed with a key used for nothing else, valid until 2031-12-10:
+`2269 7376 3BE7 B048 5CCC  4F7D 93A1 53B8 D27A 46D4`. The same public key is in this
+repository as `packaging/quickrest-apt.asc`; check the downloaded one with
+`gpg --show-keys /etc/apt/keyrings/quickrest.asc`.
+
+Update with `sudo apt upgrade`; remove with `sudo apt remove quickrest` (settings and data
+kept) or `sudo apt purge quickrest` (settings, data and the user removed too).
+
+### Other distributions
+
+- **Debian, Fedora/RHEL, Arch:** the `.deb`, `.rpm` and `.pkg.tar.zst` of the release
+  (`apt install ./quickrest_*.deb`, `dnf install ./quickrest-*.rpm`, `pacman -U quickrest-*.pkg.tar.zst`).
+- **Any distribution with systemd (bare metal, VM, LXC):** the tarball with its `install.sh`,
+  or `get.sh`, which downloads the latest release, checks it and runs `install.sh`:
+
+  ```bash
+  curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
+  sudo sh get.sh              # install or update
+  ```
+
+  From an extracted tarball: `sudo ./install.sh` (install or update), `--no-start`,
+  `--uninstall` (settings and data kept), `--purge` (everything removed). The repositories
+  holding the backups are never touched.
+- **Container:** `ghcr.io/anto294/quickrest`, see [packaging/docker-compose.yml](packaging/docker-compose.yml).
+  Mount what to back up under `/source` (read only); `/config` holds the data.
+
+In an LXC container, the service's sandboxing (`PrivateTmp`, `ProtectSystem`, …) needs
+nesting on (the default for new Proxmox containers); backing up the host's files needs
+them mounted into the container.
+
 ## Building from source
 
-There is no package and no image yet. You need Rust 1.85 or newer, and restic and rclone on the `PATH`:
+You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
 
 ```bash
 git clone https://github.com/anto294/quickrest.git
 cd quickrest
 cargo build --release
+engine/build.sh
+sudo install -o root -g root -m 0755 target/release/quickrest target/engine/quickrest-engine /usr/local/bin/
 sudo useradd --system --no-create-home quickrest
-sudo CONFIG_DIR=/var/lib/quickrest BACKUP_ROOTS=/home RESTORE_ROOTS=/srv/restore ./target/release/quickrest
+sudo CONFIG_DIR=/var/lib/quickrest BACKUP_ROOTS=/home RESTORE_ROOTS=/srv/restore /usr/local/bin/quickrest
 ```
 
 The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<host>:28470`, accept the self-signed certificate, type the code and choose a username and a password.
@@ -61,7 +117,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `CONFIG_DIR` | `/config` | Configuration, secrets, history, cache |
 | `BACKUP_ROOTS` | none | Folders a plan may back up (`:` or spaces between them) |
 | `RESTORE_ROOTS` | none | Folders a restore may write into |
-| `REPO_ROOTS` | none | Folders a local repository may live in |
+| `REPO_ROOTS` | none | Folders a local storage may be in |
 | `WEBUI_PORT` | `28470` | Port of the web UI |
 | `WEBUI_USER` | `quickrest` | Unprivileged user of the gateway |
 | `WEBUI_ALLOW` | private networks | Networks allowed to reach the port (`all` for any) |
@@ -70,8 +126,9 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `ENABLE_TLS` | `true` | HTTPS with `TLS_CERT` / `TLS_KEY` or a self-signed certificate |
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
+| `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
-| `RESTIC_BIN` / `RCLONE_BIN` | `restic` / `rclone` | Programs to run |
+| `ENGINE_BIN` | `quickrest-engine` next to `quickrest` | The engine: restic with rclone built in (absolute path, root's) |
 
 ## Development
 
@@ -81,7 +138,7 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 ```
 
-The tests use fake `restic` and `rclone` programs (`tests/fakes/`), so they need neither.
+The tests use a fake engine (`tests/fakes/`), so they need no Go. To run one test against the real engine too: `engine/build.sh && QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine`.
 
 ## Reporting a vulnerability
 

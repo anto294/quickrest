@@ -1,0 +1,456 @@
+"use strict";
+
+// The plan editor. A new plan goes through steps (What → Where → When → Retention →
+// Checks → Advanced → Summary, then "Save" or "Save and run now"); an existing one opens
+// the same sections as tabs in the side panel. The core checks every value again: the
+// problems it finds are shown next to their fields.
+
+// ---------------------------
+//   Defaults
+// ---------------------------
+
+// A new plan's document.
+function newPlanDocument() {
+  const storage = STATE.config.storages[0];
+  return {
+    name: "",
+    storage: storage ? storage.id : "",
+    path: "",
+    own_key: false,
+    compression: "auto",
+    paths: [],
+    excludes: [],
+    iexcludes: [],
+    exclude_caches: true,
+    one_file_system: false,
+    exclude_larger_than: "",
+    tags: [],
+    schedule: "0 3 * * *",
+    run_missed: true,
+    start_delay: 0,
+    resume: true,
+    forget: true,
+    retention: { ...RETENTION_PRESETS[1][1] },
+    prune_schedule: "0 4 * * 0",
+    check_schedule: "0 5 1 * *",
+    check_subset: "*/12",
+    verify_schedule: "0 6 * * 0",
+    hooks: { before: "", after: "", failure: "" },
+    retries: 2,
+    retry_delay: 10,
+    replicas: [],
+    enabled: true,
+  };
+}
+
+// A random key for a repository: 32 letters and digits from the browser's random source.
+function randomKey() {
+  const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+  const values = crypto.getRandomValues(new Uint32Array(32));
+  return Array.from(values, (v) => alphabet[v % alphabet.length]).join("");
+}
+
+// A plan's name made into a path inside a storage.
+function pathOfName(name) {
+  return name.normalize("NFKD").replace(/[^\p{L}\p{N} _.-]/gu, "").trim().replace(/\s+/g, "-").replace(/^[.-]+/, "").slice(0, 60);
+}
+
+// ---------------------------
+//   Folder pickers
+// ---------------------------
+
+// A dialog to pick a folder: list(path) gives { path, folders, repo }; onpick gets the path.
+async function folderDialog(title, start, list, onpick, join) {
+  const show = async (path) => {
+    const answer = await list(path);
+    if (!answer.ok) {
+      toast(errorText(answer.data), "error");
+      return;
+    }
+    const here = answer.data.path;
+    const parent = here && here !== "/" ? here.replace(/\/?[^/]+\/?$/, "") : null;
+    const rows = el("ul", { class: "folders" },
+      here ? el("li", {}, button("..", () => show(parent || ""), "link", "arrow_left")) : null,
+      answer.data.folders.map((name) => el("li", {}, button(name, () => show(join(here, name)), "link", "folder"))));
+    openDialog(title, el("div", { class: "stack" },
+      el("p", { class: "mono small", text: here || "/" }),
+      answer.data.repo ? banner("info", t("plan.repo_here")) : null,
+      answer.data.folders.length ? rows : el("p", { class: "muted", text: t("plan.no_folders") }),
+      answer.data.truncated ? el("p", { class: "warning small", text: t("plan.folders_truncated") }) : null,
+      el("div", { class: "actions" },
+        button(t("action.cancel"), closeDialog, "secondary"),
+        here ? button(t("action.choose_folder"), () => {
+          closeDialog();
+          onpick(here);
+        }) : null)));
+  };
+  await show(start);
+}
+
+// Pick a folder inside a storage.
+function pickStoragePath(storage, start, onpick) {
+  return folderDialog(t("plan.pick_path"), start, (path) => api("GET", `/api/v1/storages/${storage}/folders?path=${encodeURIComponent(path)}`), onpick, (here, name) => (here ? `${here}/${name}` : name));
+}
+
+// ---------------------------
+//   Sections
+// ---------------------------
+
+// The sections of the editor for a draft document (changed in place); isNew offers what only a new plan may set.
+function planSections(draft, isNew) {
+  const storages = STATE.config.storages.map((s) => [s.id, `${s.name}${s.tested && s.tested.state === "ok" ? " ✓" : ""}`]);
+  const hooks = [["", t("plan.no_hook")], ...STATE.config.hooks.map((h) => [h, h])];
+
+  // What.
+  const name = textInput(draft.name, { required: true, maxlength: 100, oninput: (e) => {
+    const was = pathOfName(draft.name);
+    draft.name = e.target.value;
+    if (isNew && (!draft.path || draft.path === was)) {
+      draft.path = pathOfName(draft.name);
+      pathInput.value = draft.path;
+    }
+  } });
+  // The tree, the lists of what is in and out, and the filters: each edits the draft and
+  // redraws the others.
+  const chosen = el("div", { class: "stack tight" });
+  const drawChosen = () => {
+    const out = draft.excludes.map(exactPath).filter(Boolean);
+    clear(chosen).append(
+      el("h4", { text: t("plan.chosen_in") }),
+      pathChips(draft.paths, t("plan.chosen_none"), (path) => {
+        draft.paths = draft.paths.filter((p) => p !== path);
+        synced();
+      }),
+      ...(out.length ? [el("h4", { text: t("plan.chosen_out") }), pathChips(out, "", (path) => {
+        draft.excludes = draft.excludes.filter((e) => exactPath(e) !== path);
+        synced();
+      })] : []));
+  };
+  const tree = sourceTree(draft, () => synced(tree));
+  const sources = listInput(draft.paths, { class: "mono", placeholder: (STATE.config.roots.backup[0] || "/data") + "/…", oninput: () => {
+    draft.paths = sources.values();
+    synced(sources);
+  } });
+  const excludes = listInput(draft.excludes, { class: "mono", placeholder: "*.tmp\n**/node_modules", oninput: () => {
+    draft.excludes = excludes.values();
+    synced(excludes);
+  } });
+  const iexcludes = listInput(draft.iexcludes, { class: "mono", placeholder: "*.bak", oninput: () => (draft.iexcludes = iexcludes.values()) });
+  const larger = textInput(draft.exclude_larger_than, { class: "mono", placeholder: "2G", oninput: (e) => (draft.exclude_larger_than = e.target.value.trim()) });
+  // After a change in one place: the others show it.
+  const synced = (from = null) => {
+    if (from !== tree) tree.update();
+    if (from !== sources) sources.value = draft.paths.join("\n");
+    if (from !== excludes) excludes.value = draft.excludes.join("\n");
+    drawChosen();
+  };
+  drawChosen();
+  const what = el("div", { class: "stack" },
+    named("name", field(t("plan.name"), name, t("plan.name_help"))),
+    named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
+    chosen,
+    more(t("plan.more_filters"), t("plan.more_filters_help"),
+      named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
+      named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
+      named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
+      toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
+      toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked))),
+    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
+      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+
+  // Where.
+  const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });
+  const storageSelect = select(storages, draft.storage, { onchange: (e) => (draft.storage = e.target.value), disabled: !isNew && !STATE.config.storages.length });
+  const keyBox = el("div");
+  const drawKey = () => {
+    clear(keyBox);
+    if (!isNew) {
+      keyBox.append(el("p", { class: "muted small", text: draft.own_key ? t("plan.own_key_set") : t("plan.global_key_used") }));
+      return;
+    }
+    const own = toggle(t("plan.own_key"), draft.own_key, t("plan.own_key_help"), (e) => {
+      draft.own_key = e.target.checked;
+      if (draft.own_key && !draft.password) draft.password = randomKey();
+      if (!draft.own_key) delete draft.password;
+      drawKey();
+    });
+    keyBox.append(named("own_key", el("div", {}, own, el("small", { class: "field-error", role: "alert" }))));
+    if (draft.own_key) {
+      const input = textInput(draft.password, { class: "mono", oninput: (e) => (draft.password = e.target.value) });
+      keyBox.append(named("password", field(t("plan.own_key_value"), input, t("plan.own_key_value_help"), true)));
+    }
+  };
+  drawKey();
+  const replicasBox = el("div", { class: "stack" });
+  const drawReplicas = () => {
+    clear(replicasBox);
+    draft.replicas.forEach((replica, index) => {
+      const replicaPath = textInput(replica.path, { class: "mono", oninput: (e) => (replica.path = e.target.value) });
+      replicasBox.append(el("div", { class: "replica" },
+        named(`replicas.${index}.storage`, field(t("plan.storage"), select(storages, replica.storage, { onchange: (e) => (replica.storage = e.target.value), disabled: Boolean(replica.id) }))),
+        named(`replicas.${index}.path`, field(t("plan.path"), replicaPath)),
+        replica.id ? null : named(`replicas.${index}.own_key`, el("div", {}, toggle(t("plan.own_key"), replica.own_key, "", (e) => {
+          replica.own_key = e.target.checked;
+          if (replica.own_key) replica.password = randomKey();
+          else delete replica.password;
+          drawReplicas();
+        }), replica.own_key ? field(t("plan.own_key_value"), textInput(replica.password, { class: "mono", oninput: (e) => (replica.password = e.target.value) })) : null, el("small", { class: "field-error", role: "alert" }))),
+        iconButton("trash", t("action.remove"), () => {
+          draft.replicas.splice(index, 1);
+          drawReplicas();
+        }, "ghost")));
+    });
+    replicasBox.append(el("div", { class: "actions start" }, button(t("action.add_replica"), () => {
+      const other = STATE.config.storages.find((s) => s.id !== draft.storage) || STATE.config.storages[0];
+      draft.replicas.push({ storage: other ? other.id : "", path: draft.path, own_key: false });
+      drawReplicas();
+    }, "secondary small", "plus")));
+  };
+  drawReplicas();
+  const where = el("div", { class: "stack" },
+    STATE.config.storages.length ? null : banner("info", t("plan.storage_first"), button(t("action.add_storage"), () => go("storages/new"), "secondary")),
+    el("div", { class: "grid-fields" },
+      named("storage", field(t("plan.storage"), storageSelect)),
+      named("path", field(t("plan.path"), pathInput, t("plan.path_help")))),
+    el("div", { class: "actions start" }, button(t("action.browse_storage"), () => pickStoragePath(draft.storage, "", (path) => {
+      draft.path = path;
+      pathInput.value = path;
+    }), "secondary small", "folder")),
+    named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
+    keyBox,
+    el("h3", { text: t("plan.replicas") }),
+    el("p", { class: "muted small", text: t("plan.replicas_help") }),
+    replicasBox);
+
+  // When.
+  const startDelays = [...new Set([0, 1, 5, 10, 15, 30, 60, 120, draft.start_delay])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.start_delay_up_to", { time: minutes(n) }) : t("plan.start_delay_none")]);
+  const delay = select(startDelays, draft.start_delay, { onchange: (e) => (draft.start_delay = Number(e.target.value)) });
+  const when_ = el("div", { class: "stack" },
+    named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
+    toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
+    toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
+    named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
+
+  // Retention.
+  const editor = retentionEditor(draft.retention);
+  const retentionBox = el("div", { hidden: !draft.forget }, editor);
+  editor.addEventListener("input", () => (draft.retention = editor.value()));
+  editor.addEventListener("click", () => (draft.retention = editor.value()));
+  const retention = el("div", { class: "stack" },
+    toggle(t("plan.forget"), draft.forget, t("plan.forget_help"), (e) => {
+      draft.forget = e.target.checked;
+      retentionBox.hidden = !draft.forget;
+    }),
+    named("retention", el("div", {}, el("small", { class: "field-error", role: "alert" }))),
+    retentionBox);
+
+  // Checks.
+  const subsets = [["", t("plan.check_structure")], ["*/12", t("plan.check_rotating", { n: 12 })], ["*/4", t("plan.check_rotating", { n: 4 })], ["10%", t("plan.check_percent", { n: 10 })], ["100%", t("plan.check_all")]];
+  if (!subsets.some(([v]) => v === draft.check_subset)) subsets.push([draft.check_subset, draft.check_subset]);
+  const checks = el("div", { class: "stack" },
+    el("h3", { text: t("plan.prune_schedule") }),
+    el("p", { class: "muted small", text: t("plan.prune_help") }),
+    named("prune_schedule", el("div", {}, schedulePicker(draft.prune_schedule, true, (cron) => (draft.prune_schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
+    el("h3", { text: t("plan.check_schedule") }),
+    el("p", { class: "muted small", text: t("plan.check_help") }),
+    named("check_schedule", el("div", {}, schedulePicker(draft.check_schedule, true, (cron) => (draft.check_schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
+    named("check_subset", field(t("plan.check_subset"), select(subsets, draft.check_subset, { onchange: (e) => (draft.check_subset = e.target.value) }), t("plan.check_subset_help"))),
+    el("h3", { text: t("plan.verify_schedule") }),
+    el("p", { class: "muted small", text: t("plan.verify_help") }),
+    named("verify_schedule", el("div", {}, schedulePicker(draft.verify_schedule, true, (cron) => (draft.verify_schedule = cron)), el("small", { class: "field-error", role: "alert" }))));
+
+  // Advanced: what most plans keep as it is, each part with what it does; the rarer
+  // ones folded.
+  const tags = textInput(draft.tags.join(", "), { oninput: (e) => (draft.tags = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)) });
+  const health = secretInput(draft.healthcheck_set, { oninput: (e) => (draft.healthcheck_url = e.target.value) });
+  const hook = (key) => named(`hooks.${key}`, field(t(`plan.hook_${key}`), select(hooks, draft.hooks[key], { onchange: (e) => (draft.hooks[key] = e.target.value) })));
+  const retryCounts = [...new Set([0, 1, 2, 3, 5, 10, draft.retries])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.retry_times", { n }) : t("plan.retry_never")]);
+  const delays = [...new Set([1, 5, 10, 15, 30, 60, 120, 240, draft.retry_delay])].sort((a, b) => a - b).map((n) => [n, minutes(n)]);
+  const retryDelay = select(delays, draft.retry_delay, { onchange: (e) => (draft.retry_delay = Number(e.target.value)) });
+  const delayField = named("retry_delay", field(t("plan.retry_delay"), retryDelay));
+  delayField.hidden = !draft.retries;
+  const advanced = el("div", { class: "stack" },
+    toggle(t("plan.enabled"), draft.enabled, t("plan.enabled_help"), (e) => (draft.enabled = e.target.checked)),
+    el("h3", { text: t("plan.section_failures") }),
+    el("p", { class: "muted small", text: t("plan.failures_help") }),
+    el("div", { class: "grid-fields" },
+      named("retries", field(t("plan.retries"), select(retryCounts, draft.retries, { onchange: (e) => {
+        draft.retries = Number(e.target.value);
+        delayField.hidden = !draft.retries;
+      } }))),
+      delayField),
+    more(t("plan.section_monitor"), t("plan.monitor_help"),
+      named("healthcheck_url", field(t("plan.healthcheck_url"), health, t("plan.healthcheck_help"), true))),
+    more(t("plan.section_hooks"), t("plan.hooks_help"),
+      STATE.config.hooks.length
+        ? el("div", { class: "grid-fields" }, hook("before"), hook("after"), hook("failure"))
+        : el("p", { class: "muted small", text: t("plan.no_hooks") })),
+    more(t("plan.tags"), t("plan.tags_more_help"),
+      named("tags", field(t("plan.tags"), tags, t("plan.tags_help")))));
+
+  return [
+    ["what", t("plan.step_what"), what],
+    ["where", t("plan.step_where"), where],
+    ["when", t("plan.step_when"), when_],
+    ["retention", t("plan.step_retention"), retention],
+    ["checks", t("plan.step_checks"), checks],
+    ["advanced", t("plan.step_advanced"), advanced],
+  ];
+}
+
+// The section a problem's field belongs to.
+function sectionOf(fieldName) {
+  const top = fieldName.split(".")[0];
+  const map = { name: "what", paths: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  return map[top] || "advanced";
+}
+
+// What a step still misses before the next one: problems as the core gives them.
+function stepProblems(key, draft) {
+  const problems = [];
+  const need = (ok, fieldName, code = "required") => ok || problems.push({ field: fieldName, code });
+  if (key === "what") {
+    need(draft.name.trim(), "name");
+    need(draft.paths.length, "paths", "paths_none");
+  } else if (key === "where") {
+    need(draft.storage, "storage", "storage_none");
+    need(draft.path.trim(), "path");
+    draft.replicas.forEach((replica, index) => {
+      need(replica.storage, `replicas.${index}.storage`, "storage_none");
+      need((replica.path || "").trim(), `replicas.${index}.path`);
+    });
+  }
+  return problems;
+}
+
+// The document sent for a draft: a secret left empty keeps the saved one.
+function planDocument(draft) {
+  const documentToSend = { ...draft, retention: { ...draft.retention } };
+  delete documentToSend.problems;
+  delete documentToSend.healthcheck_set;
+  if (!documentToSend.healthcheck_url) delete documentToSend.healthcheck_url;
+  return documentToSend;
+}
+
+// Save a draft: the answer, with the problems shown next to their fields in root.
+async function savePlan(draft, id, root, errorBox) {
+  const answer = await api(id ? "PUT" : "POST", id ? `/api/v1/plans/${id}` : "/api/v1/plans", planDocument(draft));
+  if (!answer.ok) {
+    showProblems(root, answer.data, errorBox);
+    return answer;
+  }
+  const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
+  if (failed.length) toast(t("plan.saved_untested", { error: t(`error.${failed[0].code || "unknown"}`) }), "warning");
+  else toast(t("plan.saved", { name: answer.data.plan.name }), "ok");
+  return answer;
+}
+
+// ---------------------------
+//   Steps (new plan)
+// ---------------------------
+
+// The page of a new plan: one step at a time, then a summary.
+async function planEditorPage(view) {
+  setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
+  const draft = newPlanDocument();
+  const sections = planSections(draft, true);
+  const steps = [...sections, ["summary", t("plan.step_summary"), el("div")]];
+  let current = 0;
+  const rail = el("ol", { class: "stepper" });
+  const body = el("div", { class: "step-body" });
+  const errorBox = el("p", { class: "error", role: "alert" });
+  const back = button(t("action.back"), () => show(current - 1), "secondary", "arrow_left");
+  const next = button(t("action.next"), () => show(current + 1), "", "arrow_right");
+  const save = button(t("action.save"), () => finish(false), "secondary");
+  const saveRun = button(t("action.save_and_run"), () => finish(true), "", "play");
+  const summary = () => facts([
+    [t("plan.name"), draft.name || "—"],
+    [t("plan.what"), draft.paths.join(", ") || "—"],
+    draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
+    [t("plan.where"), `${(storageOf(draft.storage) || {}).name || "—"} / ${draft.path || "—"}${draft.replicas.length ? ` ${t("plan.and_replicas", { count: draft.replicas.length })}` : ""}`],
+    [t("plan.schedule"), draft.schedule ? describeSchedule(draft.schedule) : t("plan.manual")],
+    [t("plan.retention"), describeRetention(draft.retention, draft.forget)],
+    [t("kind.prune"), draft.prune_schedule ? describeSchedule(draft.prune_schedule) : t("schedule.never")],
+    [t("kind.check"), draft.check_schedule ? describeSchedule(draft.check_schedule) : t("schedule.never")],
+    [t("kind.verify"), draft.verify_schedule ? describeSchedule(draft.verify_schedule) : t("schedule.never")],
+    [t("plan.own_key"), draft.own_key ? t("value.on") : t("value.off")],
+  ]);
+  // Forward only past steps that have what they need: the first one missing something stays.
+  const show = (index) => {
+    errorBox.textContent = "";
+    for (let i = current; i < index && i < sections.length; i += 1) {
+      const problems = stepProblems(sections[i][0], draft);
+      for (const node of sections[i][2].querySelectorAll(".field-error")) node.textContent = "";
+      if (problems.length) {
+        index = i;
+        if (i !== current) show(i);
+        showProblems(sections[i][2], { error: "step_incomplete", problems }, errorBox);
+        if (i !== current) return;
+        break;
+      }
+    }
+    current = Math.max(0, Math.min(steps.length - 1, index));
+    clear(rail);
+    steps.forEach(([key, label], i) => rail.append(el("li", { class: i === current ? "on" : i < current ? "done" : "" }, button(label, () => show(i), "link"))));
+    clear(body).append(el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
+    back.hidden = current === 0;
+    next.hidden = current === steps.length - 1;
+    save.hidden = saveRun.hidden = current !== steps.length - 1;
+    body.focus();
+  };
+  const finish = async (run) => {
+    errorBox.textContent = "";
+    save.disabled = saveRun.disabled = true;
+    const holder = el("div", {}, ...sections.map(([, , node]) => node));
+    const answer = await savePlan(draft, null, holder, errorBox);
+    save.disabled = saveRun.disabled = false;
+    if (!answer.ok) {
+      const first = (answer.data.problems || [])[0];
+      if (first) show(sections.findIndex(([key]) => key === sectionOf(first.field)));
+      body.append(errorBox);
+      return;
+    }
+    await refresh();
+    if (run) await queue(`/api/v1/plans/${answer.data.plan.id}/run`);
+    go(`plans/${answer.data.plan.id}`);
+  };
+  body.tabIndex = -1;
+  view.append(el("div", { class: "editor" }, rail, card(null, null, body, errorBox, el("div", { class: "actions" }, back, el("span", { class: "spacer" }), next, save, saveRun))));
+  show(0);
+}
+
+// ---------------------------
+//   Side panel (existing plan)
+// ---------------------------
+
+// Edit a plan in the side panel, its sections as tabs.
+function editPlanPanel(plan) {
+  const draft = JSON.parse(JSON.stringify(plan));
+  const sections = planSections(draft, false);
+  const errorBox = el("p", { class: "error", role: "alert" });
+  const holder = el("div");
+  const save = button(t("action.save"), async () => {
+    errorBox.textContent = "";
+    save.disabled = true;
+    const answer = await savePlan(draft, plan.id, holder, errorBox);
+    save.disabled = false;
+    if (!answer.ok) {
+      const first = (answer.data.problems || [])[0];
+      if (first) chooser.show(sectionOf(first.field));
+      return;
+    }
+    closePanel();
+    await refresh();
+  }, "", "check");
+  const chooser = { show: () => {} };
+  const bar = el("div", { class: "tabbar", role: "tablist" });
+  const show = (key) => {
+    clear(bar);
+    for (const [k, label] of sections) bar.append(el("button", { type: "button", role: "tab", class: k === key ? "on" : "", "aria-selected": String(k === key), onclick: () => show(k) }, label));
+    for (const [k, , node] of sections) node.hidden = k !== key;
+  };
+  chooser.show = show;
+  holder.append(...sections.map(([, , node]) => node));
+  openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save)));
+  show("what");
+}

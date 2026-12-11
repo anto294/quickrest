@@ -3,7 +3,7 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use quickrest::consts::{Env, VERSION};
+use quickrest::consts::{Env, VERSION, env_text};
 use quickrest::procs::LogBuffer;
 use quickrest::{core, gateway};
 use tokio::signal::unix::{SignalKind, signal};
@@ -66,12 +66,24 @@ async fn main() -> ExitCode {
 }
 
 // ---------------------------
+//   log_file
+// ---------------------------
+/// The file the log is also written to (LOG_FILE), if set: an absolute path.
+fn log_file(env: &Env) -> Result<Option<std::path::PathBuf>, String> {
+    match env_text(env, "LOG_FILE") {
+        "" => Ok(None),
+        path if path.starts_with('/') && !path.ends_with('/') => Ok(Some(path.into())),
+        path => Err(format!("LOG_FILE must be the absolute path of a file, not {path}")),
+    }
+}
+
+// ---------------------------
 //   run_core
 // ---------------------------
 /// Build the core and serve it until stop.
 async fn run_core(env: &Env, stop: CancellationToken) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|err| format!("cannot find this program: {err}"))?;
-    let logs = LogBuffer::standard();
+    let logs = LogBuffer::standard(log_file(env)?);
     let core = core::build(env, &logs, &program)?;
     core::serve(core, stop).await
 }

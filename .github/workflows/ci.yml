@@ -1,28 +1,215 @@
-# Format, lint and test on every push and pull request.
+# Format, lint, test, coverage, dependency policy and the engine, on every push and pull request.
+# Every action is pinned to a full commit (Dependabot keeps them current); every job gets
+# read-only contents and nothing else.
 name: CI
 
 on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
 jobs:
   check:
+    name: Format, lint, test
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
+          toolchain: stable
           components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - name: Format
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --all-targets --locked -- -D warnings
       - name: Test
         run: cargo test --locked
+
+  msrv:
+    name: Oldest supported Rust
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read rust-version
+        id: msrv
+        run: echo "version=$(sed -n 's/^rust-version = "\(.*\)"/\1/p' Cargo.toml)" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Build and test
+        run: cargo test --locked
+
+  web:
+    name: Web page scripts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: lts/*
+      - name: Every script parses
+        run: |
+          for file in web/*.js web/views/*.js; do
+            node --check "$file"
+          done
+      - name: No innerHTML, eval or inline handlers
+        run: |
+          if grep -nE 'innerHTML|outerHTML|insertAdjacentHTML|document\.write|eval\(|new Function\(' web/*.js web/views/*.js; then
+            echo "::error::Build the page with DOM nodes only (see SECURITY.md)"
+            exit 1
+          fi
+          if grep -nE ' on[a-z]+="| style="|<script>' web/*.html; then
+            echo "::error::No inline script, handler or style: the Content Security Policy refuses them"
+            exit 1
+          fi
+
+  packaging:
+    name: Packaging scripts and packages
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: shellcheck
+        run: |
+          shellcheck --shell=sh packaging/install.sh packaging/get.sh packaging/first-start \
+            packaging/scripts/*.sh
+      - name: Read the Go version
+        id: go
+        run: echo "version=$(sed -n 's/^GO_VERSION=//p' engine/versions)" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ steps.go.outputs.version }}
+          cache: false
+      - name: Build the packages from stand-in binaries
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
+          dist=target/package
+          mkdir -p "$dist/engine-licenses"
+          printf '#!/bin/sh\necho "quickrest 0.0.0"\nexec sleep infinity\n' > "$dist/quickrest"
+          printf '#!/bin/sh\n' > "$dist/quickrest-engine"
+          chmod 0755 "$dist/quickrest" "$dist/quickrest-engine"
+          cp LICENSE README.md SECURITY.md CHANGELOG.md "$dist/"
+          touch "$dist/engine-licenses/LICENSE"
+          for format in deb rpm archlinux; do
+            VERSION=0.0.0 ARCH=amd64 "$(go env GOPATH)/bin/nfpm" package \
+              -f packaging/nfpm.yaml -p "$format" -t target/
+          done
+      - name: Install, update and remove the .deb
+        run: |
+          deb=$(ls target/quickrest_*_amd64.deb)
+          dpkg-deb --info "$deb"
+          sudo apt-get install -y "./$deb"
+          id quickrest
+          test "$(stat -c %a /etc/quickrest/env)" = 600
+          systemctl is-enabled quickrest.service
+          test "$(stat -c '%a %G' /var/log/quickrest)" = "750 adm"
+          sudo logrotate --debug /etc/logrotate.d/quickrest
+          sudo apt-get install -y --reinstall "./$deb"
+          sudo apt-get purge -y quickrest
+          ! id quickrest
+          test ! -e /etc/quickrest
+
+  coverage:
+    name: Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          components: llvm-tools-preview
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
+        with:
+          tool: cargo-llvm-cov
+      - name: Measure
+        run: |
+          cargo llvm-cov --locked --lcov --output-path lcov.info
+          cargo llvm-cov report --summary-only | tee coverage.txt
+          {
+            echo '### Coverage'
+            echo '```'
+            cat coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage
+          path: lcov.info
+          retention-days: 14
+
+  deny:
+    name: Dependency policy
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+        with:
+          command: check advisories bans licenses sources
+
+  engine:
+    name: Engine
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/go/pkg/mod
+            ~/.cache/go-build
+          key: engine-${{ hashFiles('engine/versions', 'engine/go.sum') }}
+      - name: Build the engine
+        run: engine/build.sh
+      - name: Check that the build is reproducible
+        run: |
+          first="$(sha256sum < target/engine/quickrest-engine)"
+          engine/build.sh
+          test "$first" = "$(sha256sum < target/engine/quickrest-engine)"
+      - name: Check that web/providers.json matches the engine
+        run: |
+          engine/providers.py target/engine/quickrest-engine > target/providers.json
+          diff -u web/providers.json target/providers.json
+      - name: Check that web/brands.json matches its pinned source
+        run: |
+          python3 -I engine/brands.py > target/brands.json
+          diff -u web/brands.json target/brands.json
+      - name: Test against the real engine
+        run: QUICKREST_TEST_ENGINE="$PWD/target/engine/quickrest-engine" cargo test --locked real_engine

@@ -1,0 +1,5 @@
+# Pinned sources of the engine. Change them only with `engine/build.sh update`.
+RESTIC_VERSION=0.20.0
+RESTIC_SHA256=7def5bbe05e62640f7b030b865b6f304701fd876f7836f5a6a603b56e1f4e30a
+RCLONE_VERSION=1.76.1
+GO_VERSION=1.27.5

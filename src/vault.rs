@@ -1,7 +1,8 @@
 //! The secrets of the configuration: secrets.json, root's, mode 0600.
 //!
-//! The global encryption key, the keys of the repositories that have their own, the values
-//! of their backend variables, the secret options of the rclone remotes, the notification
+//! The global encryption key, the keys of the repositories that have their own, the recovery
+//! key of each repository (a second key restic holds, shown only in the recovery kit), the
+//! fingerprint of the last recovery kit saved, the secret options of the storages (rclone's, or a REST server's user and password), the notification
 //! address and the health check addresses of the plans. None of them ever leaves the core
 //! but by the re-authenticated reveal: the API takes them write-only (a value sent replaces
 //! the saved one, null keeps it, "" removes it) and answers only whether each is set.
@@ -14,7 +15,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 
 use crate::storage;
 
@@ -29,8 +30,9 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 struct RepoSecrets {
     /// Its own key (with own_key), else empty.
     password: String,
-    /// The values of its backend variables.
-    env: BTreeMap<String, String>,
+    /// Its recovery key, empty when it has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    recovery: String,
 }
 
 // ---------------------------
@@ -43,34 +45,26 @@ struct Data {
     repos: BTreeMap<String, RepoSecrets>,
     /// Per plan: the health check address.
     plans: BTreeMap<String, BTreeMap<String, String>>,
-    /// Per rclone remote: option -> value.
-    remotes: BTreeMap<String, BTreeMap<String, String>>,
+    /// Per storage: secret option -> value.
+    storages: BTreeMap<String, BTreeMap<String, String>>,
     /// Where notifications go.
     notify_url: String,
+    /// The password on the email server.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    email_password: String,
     /// The key of every repository without its own.
     global_password: String,
+    /// The fingerprint of the last recovery kit saved, empty for none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    kit_saved: String,
 }
 
 // ---------------------------
-//   RepoChange
+//   StorageChange
 // ---------------------------
-/// A change of a repository's secrets: None keeps a value, "" removes it.
+/// A change of a storage's secret options: None keeps a value, "" removes it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RepoChange {
-    /// Its own key.
-    pub password: Option<String>,
-    /// Backend variables.
-    pub env: BTreeMap<String, Option<String>>,
-    /// When set, the variables not listed are dropped.
-    pub keep_env: Option<Vec<String>>,
-}
-
-// ---------------------------
-//   RemoteChange
-// ---------------------------
-/// A change of a remote's secret options: None keeps a value, "" removes it.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RemoteChange {
+pub struct StorageChange {
     /// Option -> value.
     pub values: BTreeMap<String, Option<String>>,
     /// When set, the options not listed are dropped.
@@ -83,22 +77,28 @@ pub struct RemoteChange {
 /// A change of the vault, applied whole.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Change {
-    /// Per repository.
-    pub repos: BTreeMap<String, RepoChange>,
+    /// Per repository: its own key ("" removes it).
+    pub repos: BTreeMap<String, String>,
+    /// Per repository: its recovery key.
+    pub recovery: BTreeMap<String, String>,
+    /// The fingerprint of the recovery kit saved (None keeps it).
+    pub kit_saved: Option<String>,
     /// Per plan: the health check address (None keeps it).
     pub plans: BTreeMap<String, Option<String>>,
-    /// Per remote.
-    pub remotes: BTreeMap<String, RemoteChange>,
+    /// Per storage.
+    pub storages: BTreeMap<String, StorageChange>,
     /// The notification address (None keeps it).
     pub notify_url: Option<String>,
+    /// The password on the email server (None keeps it).
+    pub email_password: Option<String>,
     /// The global key (None keeps it).
     pub global_password: Option<String>,
     /// Repositories forgotten.
     pub drop_repos: Vec<String>,
     /// Plans removed.
     pub drop_plans: Vec<String>,
-    /// Remotes removed.
-    pub drop_remotes: Vec<String>,
+    /// Storages removed.
+    pub drop_storages: Vec<String>,
 }
 
 // ---------------------------
@@ -197,7 +197,7 @@ impl Vault {
                         k,
                         RepoSecrets {
                             password: text_of(&v, "password"),
-                            env: strings(v.get("env")),
+                            recovery: text_of(&v, "recovery"),
                         },
                     )
                 })
@@ -207,13 +207,15 @@ impl Vault {
                 .filter(|(_, v)| v.is_object())
                 .map(|(k, v)| (k, strings(Some(&v))))
                 .collect(),
-            remotes: objects("remotes")
+            storages: objects("storages")
                 .into_iter()
                 .filter(|(_, v)| v.is_object())
                 .map(|(k, v)| (k, strings(Some(&v))))
                 .collect(),
             notify_url: text_of(&value, "notify_url"),
+            email_password: text_of(&value, "email_password"),
             global_password: text_of(&value, "global_password"),
+            kit_saved: text_of(&value, "kit_saved"),
         };
         vault
     }
@@ -221,6 +223,16 @@ impl Vault {
     /// The own key of a repository, empty when none is saved.
     pub fn repo_password(&self, repo_id: &str) -> &str {
         self.data.repos.get(repo_id).map_or("", |r| r.password.as_str())
+    }
+
+    /// The recovery key of a repository, empty when it has none.
+    pub fn recovery_key(&self, repo_id: &str) -> &str {
+        self.data.repos.get(repo_id).map_or("", |r| r.recovery.as_str())
+    }
+
+    /// The fingerprint of the last recovery kit saved, empty for none.
+    pub fn kit_saved(&self) -> &str {
+        &self.data.kit_saved
     }
 
     /// The global encryption key, empty when none is set.
@@ -237,9 +249,9 @@ impl Vault {
         }
     }
 
-    /// The saved values of a remote's secret options, only those of names that are set.
-    pub fn remote_secrets(&self, remote_id: &str, names: &[String]) -> BTreeMap<String, String> {
-        let saved = self.data.remotes.get(remote_id);
+    /// The saved values of a storage's secret options, only those of names that are set.
+    pub fn storage_secrets(&self, storage_id: &str, names: &[String]) -> BTreeMap<String, String> {
+        let saved = self.data.storages.get(storage_id);
         names
             .iter()
             .filter_map(|n| {
@@ -248,15 +260,6 @@ impl Vault {
                     .filter(|v| !v.is_empty())
                     .map(|v| (n.clone(), v.clone()))
             })
-            .collect()
-    }
-
-    /// The saved values of a repository's backend variables, only those of names.
-    pub fn repo_env(&self, repo_id: &str, names: &[String]) -> BTreeMap<String, String> {
-        let saved = self.data.repos.get(repo_id);
-        names
-            .iter()
-            .filter_map(|n| saved.and_then(|s| s.env.get(n)).map(|v| (n.clone(), v.clone())))
             .collect()
     }
 
@@ -274,14 +277,9 @@ impl Vault {
         &self.data.notify_url
     }
 
-    /// Which secrets of a repository are set, for the page: never a value.
-    pub fn repo_status(&self, repo_id: &str, names: &[String]) -> Value {
-        let saved = self.data.repos.get(repo_id);
-        let env_set: Vec<&String> = names
-            .iter()
-            .filter(|n| saved.and_then(|s| s.env.get(*n)).is_some_and(|v| !v.is_empty()))
-            .collect();
-        json!({"password_set": saved.is_some_and(|s| !s.password.is_empty()), "env_set": env_set})
+    /// The password on the email server, empty for none.
+    pub fn email_password(&self) -> &str {
+        &self.data.email_password
     }
 
     /// A copy with the change applied, not saved: what a check of a new repository uses.
@@ -309,15 +307,24 @@ impl Vault {
 
     /// Apply a change in memory.
     fn apply_in_memory(&mut self, change: &Change) {
-        for (repo_id, repo) in &change.repos {
-            let entry = self.data.repos.entry(repo_id.clone()).or_default();
-            if let Some(password) = &repo.password {
-                entry.password.clone_from(password);
-            }
-            if let Some(keep) = &repo.keep_env {
-                entry.env.retain(|name, _| keep.contains(name));
-            }
-            apply_values(&mut entry.env, &repo.env);
+        for (repo_id, password) in &change.repos {
+            self.data
+                .repos
+                .entry(repo_id.clone())
+                .or_default()
+                .password
+                .clone_from(password);
+        }
+        for (repo_id, recovery) in &change.recovery {
+            self.data
+                .repos
+                .entry(repo_id.clone())
+                .or_default()
+                .recovery
+                .clone_from(recovery);
+        }
+        if let Some(fingerprint) = &change.kit_saved {
+            self.data.kit_saved.clone_from(fingerprint);
         }
         for (plan_id, url) in &change.plans {
             if let Some(url) = url {
@@ -328,21 +335,24 @@ impl Vault {
                     .insert("healthcheck_url".into(), url.clone());
             }
         }
-        for (remote_id, remote) in &change.remotes {
-            let entry = self.data.remotes.entry(remote_id.clone()).or_default();
-            if let Some(keep) = &remote.keep {
+        for (storage_id, storage) in &change.storages {
+            let entry = self.data.storages.entry(storage_id.clone()).or_default();
+            if let Some(keep) = &storage.keep {
                 entry.retain(|name, _| keep.contains(name));
             }
-            apply_values(entry, &remote.values);
+            apply_values(entry, &storage.values);
         }
         if let Some(url) = &change.notify_url {
             self.data.notify_url.clone_from(url);
         }
+        if let Some(password) = &change.email_password {
+            self.data.email_password.clone_from(password);
+        }
         if let Some(password) = &change.global_password {
             self.data.global_password.clone_from(password);
         }
-        for id in &change.drop_remotes {
-            self.data.remotes.remove(id);
+        for id in &change.drop_storages {
+            self.data.storages.remove(id);
         }
         for id in &change.drop_repos {
             self.data.repos.remove(id);
@@ -391,24 +401,17 @@ mod tests {
             notify_url: Some("https://ntfy.sh/x".into()),
             ..Change::default()
         };
-        change.repos.insert(
-            "r1".into(),
-            RepoChange {
-                password: Some("own".into()),
-                env: [
-                    ("A".to_string(), Some("1".to_string())),
-                    ("B".to_string(), Some("2".to_string())),
+        change.repos.insert("r1".into(), "own".into());
+        change.plans.insert("p1".into(), Some("https://hc/1".into()));
+        change.storages.insert(
+            "m1".into(),
+            StorageChange {
+                values: [
+                    ("token".to_string(), Some("t".to_string())),
+                    ("user".to_string(), Some("u".to_string())),
                 ]
                 .into_iter()
                 .collect(),
-                keep_env: None,
-            },
-        );
-        change.plans.insert("p1".into(), Some("https://hc/1".into()));
-        change.remotes.insert(
-            "m1".into(),
-            RemoteChange {
-                values: [("token".to_string(), Some("t".to_string()))].into_iter().collect(),
                 keep: None,
             },
         );
@@ -416,50 +419,52 @@ mod tests {
         let read = Vault::new(&path);
         assert_eq!(read.key_of("r1", true), "own");
         assert_eq!(read.key_of("r1", false), "global-key");
-        assert_eq!(read.repo_env("r1", &names(&["A", "C"])).len(), 1);
         assert_eq!(read.healthcheck_url("p1"), "https://hc/1");
         assert_eq!(read.notify_url(), "https://ntfy.sh/x");
-        assert_eq!(
-            read.remote_secrets("m1", &names(&["token", "x"]))
-                .get("token")
-                .map(String::as_str),
-            Some("t")
-        );
-        assert_eq!(
-            read.repo_status("r1", &names(&["A", "B", "C"])),
-            json!({"password_set": true, "env_set": ["A", "B"]})
-        );
+        assert_eq!(read.storage_secrets("m1", &names(&["token", "x"])).len(), 1);
+        // Recovery keys and the kit's fingerprint are kept apart from the keys.
+        let mut read = read;
+        let mut recovery = Change {
+            kit_saved: Some("f1".into()),
+            ..Change::default()
+        };
+        recovery.recovery.insert("r1".into(), "rec-1".into());
+        recovery.recovery.insert("r2".into(), "rec-2".into());
+        read.apply(&recovery).unwrap();
+        let read = Vault::new(&path);
+        assert_eq!(read.recovery_key("r1"), "rec-1");
+        assert_eq!(read.recovery_key("r2"), "rec-2");
+        assert_eq!(read.recovery_key("r3"), "");
+        assert_eq!(read.key_of("r1", true), "own");
+        assert_eq!(read.repo_password("r2"), "");
+        assert_eq!(read.kit_saved(), "f1");
         let mut second = Change::default();
-        second.repos.insert(
-            "r1".into(),
-            RepoChange {
-                password: None,
-                env: [("A".to_string(), Some(String::new()))].into_iter().collect(),
-                keep_env: Some(names(&["A"])),
-            },
-        );
-        second.remotes.insert(
+        second.storages.insert(
             "m1".into(),
-            RemoteChange {
-                values: BTreeMap::new(),
-                keep: Some(Vec::new()),
+            StorageChange {
+                values: [("user".to_string(), Some(String::new()))].into_iter().collect(),
+                keep: Some(names(&["user"])),
             },
         );
         second.drop_plans.push("p1".into());
         let preview = read.preview(&second);
-        assert!(preview.repo_env("r1", &names(&["A", "B"])).is_empty());
-        assert_eq!(read.repo_env("r1", &names(&["A", "B"])).len(), 2, "a preview changes nothing");
-        assert!(preview.remote_secrets("m1", &names(&["token"])).is_empty());
+        assert!(preview.storage_secrets("m1", &names(&["token", "user"])).is_empty());
+        assert_eq!(
+            read.storage_secrets("m1", &names(&["token", "user"])).len(),
+            2,
+            "a preview changes nothing"
+        );
         assert_eq!(preview.healthcheck_url("p1"), "");
         let mut third = Change {
             drop_repos: names(&["r1"]),
-            drop_remotes: names(&["m1"]),
+            drop_storages: names(&["m1"]),
             ..Change::default()
         };
         assert!(!third.is_empty());
         third.plans.insert("p2".into(), None);
         let preview = read.preview(&third);
         assert_eq!(preview.repo_password("r1"), "");
+        assert!(preview.storage_secrets("m1", &names(&["token"])).is_empty());
         assert!(Change::default().is_empty());
     }
 
@@ -476,12 +481,13 @@ mod tests {
         assert!(Vault::new(&path).error.unwrap().contains("not a JSON object"));
         std::fs::write(
             &path,
-            r#"{"repos": {"a": 1, "b": {"password": 2, "env": {"X": "1", "Y": 2}}}, "notify_url": 3}"#,
+            r#"{"repos": {"a": 1, "b": {"password": 2}}, "storages": {"s": {"X": "1", "Y": 2}}, "notify_url": 3}"#,
         )
         .unwrap();
         let lenient = Vault::new(&path);
         assert!(lenient.error.is_none());
-        assert_eq!(lenient.repo_env("b", &names(&["X", "Y"])).len(), 1);
+        assert_eq!(lenient.repo_password("b"), "");
+        assert_eq!(lenient.storage_secrets("s", &names(&["X", "Y"])).len(), 1);
         assert_eq!(lenient.notify_url(), "");
     }
 

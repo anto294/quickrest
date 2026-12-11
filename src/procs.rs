@@ -8,11 +8,14 @@
 //! its lock on SIGINT.
 //!
 //! LogBuffer keeps the last lines of every part of the core for the Logs tab, and echoes
-//! them to stdout from a thread of its own, so a stdout nobody reads never blocks anything.
+//! them to stdout (and to LOG_FILE, when set) from a thread of its own, so a stdout or a
+//! disk nobody reads never blocks anything. The file is reopened when logrotate moves it.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
+use std::path::PathBuf;
 use std::process::ExitStatus;
 use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -31,6 +34,104 @@ use crate::consts::{LOG_BUFFER_LINES, RESTART_DELAY_MAX, RESTART_DELAY_MIN, REST
 
 /// Lines waiting for stdout at most; more are dropped from stdout (never from the buffer).
 const ECHO_QUEUE: usize = 1000;
+/// How often the log file's path is checked for a rotation.
+const LOG_FILE_CHECK: Duration = Duration::from_secs(1);
+/// Mode of the log file: its owner writes, the log readers' group reads.
+const LOG_FILE_MODE: u32 = 0o640;
+/// The group of the system's log readers, given the log file when it exists.
+const LOG_GROUP: &str = "adm";
+
+// ---------------------------
+//   LogFile
+// ---------------------------
+/// The log file: appended to, reopened when its path no longer names the open file.
+struct LogFile {
+    /// Where it is.
+    path: PathBuf,
+    /// The open file and its (device, inode).
+    open: Option<(std::fs::File, (u64, u64))>,
+    /// When the path was last checked.
+    checked: Option<Instant>,
+    /// Whether the last open failed (reported once, until one works).
+    failing: bool,
+}
+
+// ---------------------------
+//   LogFile impl
+// ---------------------------
+impl LogFile {
+    /// A log file at path, opened at the first line.
+    fn new(path: PathBuf) -> Self {
+        Self {
+            path,
+            open: None,
+            checked: None,
+            failing: false,
+        }
+    }
+
+    /// Open (or create) the file: never through a link, only a plain file, LOG_FILE_MODE, group LOG_GROUP.
+    fn open(&self) -> std::io::Result<(std::fs::File, (u64, u64))> {
+        let file = std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(LOG_FILE_MODE)
+            .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+            .open(&self.path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(std::io::Error::other("not a plain file"));
+        }
+        if meta.uid() == nix::unistd::geteuid().as_raw() {
+            // The umask of quickrest (077) took the group's read away.
+            if meta.mode() & 0o777 != LOG_FILE_MODE {
+                file.set_permissions(std::fs::Permissions::from_mode(LOG_FILE_MODE))?;
+            }
+            if let Ok(Some(group)) = nix::unistd::Group::from_name(LOG_GROUP)
+                && meta.gid() != group.gid.as_raw()
+            {
+                // Only root may give a file away; anyone else keeps their own group.
+                let _ = nix::unistd::fchown(&file, None, Some(group.gid));
+            }
+        }
+        Ok((file, (meta.dev(), meta.ino())))
+    }
+
+    /// Whether the open file is no longer the one at the path (moved or removed by logrotate).
+    fn rotated(&self) -> bool {
+        match (&self.open, std::fs::symlink_metadata(&self.path)) {
+            (Some((_, id)), Ok(meta)) => *id != (meta.dev(), meta.ino()),
+            _ => true,
+        }
+    }
+
+    /// Append one line, stamped with its time; a failure loses the line, never blocks.
+    fn write(&mut self, time: &str, line: &str) {
+        let due = self.checked.is_none_or(|at| at.elapsed() >= LOG_FILE_CHECK);
+        if self.open.is_none() || (due && self.rotated()) {
+            self.checked = Some(Instant::now());
+            match self.open() {
+                Ok(opened) => {
+                    self.open = Some(opened);
+                    self.failing = false;
+                }
+                Err(err) => {
+                    if !self.failing {
+                        eprintln!("[quickrest] Cannot write the log file {}: {err}", self.path.display());
+                    }
+                    self.failing = true;
+                    self.open = None;
+                    return;
+                }
+            }
+        } else if due {
+            self.checked = Some(Instant::now());
+        }
+        if let Some((file, _)) = &mut self.open {
+            let _ = writeln!(file, "{time} {line}");
+        }
+    }
+}
 
 // ---------------------------
 //   lock
@@ -65,8 +166,8 @@ pub struct LogBuffer {
     inner: Mutex<(VecDeque<LogLine>, u64)>,
     /// Lines kept at most.
     capacity: usize,
-    /// The queue of the echo thread, when echoing.
-    echo: Option<SyncSender<String>>,
+    /// The queue of the echo thread (time, line), when echoing.
+    echo: Option<SyncSender<(String, String)>>,
     /// Lines that did not fit the queue since the last one that did.
     dropped: Mutex<u64>,
 }
@@ -77,15 +178,24 @@ pub struct LogBuffer {
 impl LogBuffer {
     /// Keep at most capacity lines; with echo, write them to stdout too.
     pub fn new(capacity: usize, echo: bool) -> Arc<Self> {
+        Self::with_file(capacity, echo, None)
+    }
+
+    /// Keep at most capacity lines; with echo, write them to stdout, and to file when given.
+    pub fn with_file(capacity: usize, echo: bool, file: Option<PathBuf>) -> Arc<Self> {
         let sender = echo.then(|| {
-            let (sender, receiver) = sync_channel::<String>(ECHO_QUEUE);
+            let (sender, receiver) = sync_channel::<(String, String)>(ECHO_QUEUE);
+            let mut file = file.map(LogFile::new);
             std::thread::Builder::new()
                 .name("log-echo".into())
                 .spawn(move || {
                     let stdout = std::io::stdout();
-                    for line in receiver {
+                    for (time, line) in receiver {
                         // stdout gone or closed: the line stays in the buffer.
                         let _ = writeln!(stdout.lock(), "{line}");
+                        if let Some(file) = &mut file {
+                            file.write(&time, &line);
+                        }
                     }
                 })
                 .expect("a thread for the log");
@@ -99,9 +209,9 @@ impl LogBuffer {
         })
     }
 
-    /// The buffer of the core: LOG_BUFFER_LINES lines, echoed.
-    pub fn standard() -> Arc<Self> {
-        Self::new(LOG_BUFFER_LINES, true)
+    /// The buffer of the core: LOG_BUFFER_LINES lines, echoed to stdout and to file, if any.
+    pub fn standard(file: Option<PathBuf>) -> Arc<Self> {
+        Self::with_file(LOG_BUFFER_LINES, true, file)
     }
 
     /// Number of the newest line, 0 before the first.
@@ -112,6 +222,7 @@ impl LogBuffer {
     /// Add a line. Safe from any thread, never waits for stdout.
     pub fn add(&self, source: &str, text: &str) {
         let text = text.trim_end();
+        let time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
         {
             let mut inner = lock(&self.inner);
             inner.1 += 1;
@@ -119,10 +230,9 @@ impl LogBuffer {
             if inner.0.len() >= self.capacity {
                 inner.0.pop_front();
             }
-            let time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
             inner.0.push_back(LogLine {
                 seq,
-                time,
+                time: time.clone(),
                 source: source.to_string(),
                 text: text.to_string(),
             });
@@ -133,7 +243,7 @@ impl LogBuffer {
             if *dropped > 0 {
                 let _ = write!(line, " ({} earlier lines were not echoed: stdout was too slow)", *dropped);
             }
-            match sender.try_send(line) {
+            match sender.try_send((time, line)) {
                 Ok(()) => *dropped = 0,
                 Err(TrySendError::Full(_) | TrySendError::Disconnected(_)) => *dropped += 1,
             }
@@ -514,6 +624,64 @@ mod tests {
         let echoed = LogBuffer::new(10, true);
         echoed.add("x", "to stdout");
         assert_eq!(echoed.since(0).len(), 1);
+    }
+
+    #[test]
+    fn the_log_file_is_written_and_reopened_after_a_rotation() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("quickrest.log");
+        let mut file = LogFile::new(path.clone());
+        file.write("T1", "[x] first");
+        let meta = std::fs::metadata(&path).unwrap();
+        assert_eq!(meta.mode() & 0o777, LOG_FILE_MODE);
+        // logrotate moves the file away: the next check opens a new one.
+        let rotated = dir.path().join("quickrest.log.1");
+        std::fs::rename(&path, &rotated).unwrap();
+        file.checked = None;
+        file.write("T2", "[x] second");
+        assert_eq!(std::fs::read_to_string(&rotated).unwrap(), "T1 [x] first\n");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "T2 [x] second\n");
+        // Within LOG_FILE_CHECK the path is not looked at again.
+        std::fs::remove_file(&path).unwrap();
+        file.write("T3", "[x] third");
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn the_log_file_is_never_a_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("elsewhere");
+        std::fs::write(&target, "").unwrap();
+        let path = dir.path().join("quickrest.log");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+        let mut file = LogFile::new(path.clone());
+        file.write("T", "[x] line");
+        assert!(file.failing && file.open.is_none());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "");
+        // A folder in its place is refused too, and a later fix is picked up.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        file.write("T", "[x] line");
+        assert!(file.failing);
+        std::fs::remove_dir(&path).unwrap();
+        file.write("T", "[x] back");
+        assert!(!file.failing);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "T [x] back\n");
+    }
+
+    #[test]
+    fn the_core_buffer_echoes_to_its_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("core.log");
+        let logs = LogBuffer::standard(Some(path.clone()));
+        logs.add("quickrest", "started");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while std::fs::read_to_string(&path).map_or(true, |t| t.is_empty()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.ends_with(" [quickrest] started\n"), "{text}");
+        assert!(text.starts_with(&logs.since(0)[0].time));
     }
 
     #[tokio::test]

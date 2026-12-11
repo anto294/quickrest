@@ -1,0 +1,85 @@
+# The .deb, .rpm and Arch packages, built by release.yml with nfpm from the static
+# binaries of the release tarball (one package per architecture fits every distribution):
+#
+#   cp -r dist/quickrest-v1.2.3-linux-x86_64 target/package
+#   VERSION=1.2.3 ARCH=amd64 nfpm package -f packaging/nfpm.yaml -p deb -t dist/
+#
+# target/package holds the files of the tarball (nfpm expands no variable in a file's
+# source, so the place is fixed). ARCH is nfpm's name (amd64, arm64): nfpm turns it into
+# each format's own (x86_64, aarch64).
+name: quickrest
+arch: ${ARCH}
+platform: linux
+version: ${VERSION}
+version_schema: semver
+release: "1"
+section: admin
+priority: optional
+maintainer: anto294 <10341813+anto294@users.noreply.github.com>
+description: |-
+  Secure web UI for restic backups.
+  Plans, schedules, retention, replicas and storages on every rclone backend, set from a
+  web page; restic and rclone are built in. The web server runs unprivileged, the core
+  (root) listens on a Unix socket only.
+vendor: quickrest
+homepage: https://github.com/anto294/quickrest
+license: GPL-3.0-or-later
+
+depends:
+  - systemd
+recommends:
+  - ca-certificates
+  - logrotate
+
+contents:
+  - src: target/package/quickrest
+    dst: /usr/bin/quickrest
+    file_info: {mode: 0755}
+  - src: target/package/quickrest-engine
+    dst: /usr/libexec/quickrest/quickrest-engine
+    file_info: {mode: 0755}
+  - src: packaging/first-start
+    dst: /usr/libexec/quickrest/first-start
+    file_info: {mode: 0755}
+  - src: packaging/quickrest.service
+    dst: /usr/lib/systemd/system/quickrest.service
+    file_info: {mode: 0644}
+  - src: packaging/logrotate
+    dst: /etc/logrotate.d/quickrest
+    type: config|noreplace
+    file_info: {mode: 0644}
+  - src: packaging/env.example
+    dst: /etc/quickrest/env
+    type: config|noreplace
+    file_info: {mode: 0600}
+  - src: packaging/env.example
+    dst: /usr/share/doc/quickrest/env.example
+    file_info: {mode: 0644}
+  - src: target/package/README.md
+    dst: /usr/share/doc/quickrest/README.md
+  - src: target/package/SECURITY.md
+    dst: /usr/share/doc/quickrest/SECURITY.md
+  - src: target/package/CHANGELOG.md
+    dst: /usr/share/doc/quickrest/CHANGELOG.md
+  - src: target/package/LICENSE
+    dst: /usr/share/licenses/quickrest/LICENSE
+  - src: target/package/engine-licenses
+    dst: /usr/share/licenses/quickrest/engine
+    type: tree
+
+scripts:
+  postinstall: packaging/scripts/postinstall.sh
+  preremove: packaging/scripts/preremove.sh
+  postremove: packaging/scripts/postremove.sh
+
+deb:
+  fields:
+    Bugs: https://github.com/anto294/quickrest/issues
+rpm:
+  group: Applications/Archiving
+  compression: zstd
+archlinux:
+  packager: anto294
+  scripts:
+    # Arch calls post_upgrade, not post_install, on an update.
+    postupgrade: packaging/scripts/postinstall.sh

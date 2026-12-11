@@ -7,17 +7,24 @@
 //! it missed, once, if it was due within MISSED_WINDOW.
 //!
 //! The first time a schedule is seen nothing is made up: its time starts now.
+//!
+//! A scheduled backup of a plan with start_delay waits a random time, up to that many minutes,
+//! once queued (the engine waits, so the page shows it queued and when it starts). Prune,
+//! check and restore tests of a plan never overlap its backup: the engine's lock of the
+//! repository makes them wait for it, and the backups are queued first in a minute.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::config::Config;
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError};
+use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
+use crate::random::below as random_below;
 
 /// The minutes caught up after the loop fell behind.
 pub const CATCH_UP: i64 = 10;
@@ -47,6 +54,48 @@ pub struct Schedule {
     pub plan: Option<String>,
     /// Whether a run missed while stopped is made at the start.
     pub run_missed: bool,
+    /// The longest random delay of a scheduled run, in seconds.
+    pub delay: i64,
+}
+
+// ---------------------------
+//   schedules_of
+// ---------------------------
+/// Every active schedule of a configuration: the backups of the plans first, so that in a
+/// minute they are queued before the prune, check and restore test of the same plan.
+pub fn schedules_of(config: &Config) -> Vec<Schedule> {
+    let mut result = Vec::new();
+    for plan in config.plans.iter().filter(|p| p.enabled && !p.schedule.is_empty()) {
+        result.push(Schedule {
+            key: format!("plan:{}", plan.id),
+            cron: plan.schedule.clone(),
+            kind: BACKUP,
+            repo: plan.id.clone(),
+            plan: Some(plan.id.clone()),
+            run_missed: plan.run_missed,
+            delay: plan.start_delay * 60,
+        });
+    }
+    for repo in &config.repos {
+        for (kind, expression) in [
+            (PRUNE, &repo.prune_schedule),
+            (CHECK, &repo.check_schedule),
+            (VERIFY, &repo.verify_schedule),
+        ] {
+            if !expression.is_empty() {
+                result.push(Schedule {
+                    key: format!("{kind}:{}", repo.id),
+                    cron: expression.clone(),
+                    kind,
+                    repo: repo.id.clone(),
+                    plan: None,
+                    run_missed: false,
+                    delay: 0,
+                });
+            }
+        }
+    }
+    result
 }
 
 // ---------------------------
@@ -86,33 +135,7 @@ impl Scheduler {
 
     /// Every active schedule.
     pub fn schedules(&self) -> Vec<Schedule> {
-        let config = self.engine.store.config();
-        let mut result = Vec::new();
-        for plan in config.plans.iter().filter(|p| p.enabled && !p.schedule.is_empty()) {
-            result.push(Schedule {
-                key: format!("plan:{}", plan.id),
-                cron: plan.schedule.clone(),
-                kind: BACKUP,
-                repo: plan.repo.clone(),
-                plan: Some(plan.id.clone()),
-                run_missed: plan.run_missed,
-            });
-        }
-        for repo in &config.repos {
-            for (kind, expression) in [(PRUNE, &repo.prune_schedule), (CHECK, &repo.check_schedule)] {
-                if !expression.is_empty() {
-                    result.push(Schedule {
-                        key: format!("{kind}:{}", repo.id),
-                        cron: expression.clone(),
-                        kind,
-                        repo: repo.id.clone(),
-                        plan: None,
-                        run_missed: false,
-                    });
-                }
-            }
-        }
-        result
+        schedules_of(&self.engine.store.config())
     }
 
     /// Log a line of the scheduler.
@@ -143,9 +166,14 @@ impl Scheduler {
     async fn queue(&self, schedule: &Schedule, trigger: &str, at: i64) {
         self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
         let key = &schedule.key;
+        let params = if schedule.delay > 0 && trigger == "schedule" {
+            json!({"delay": random_below(u64::try_from(schedule.delay).unwrap_or(0) + 1)})
+        } else {
+            Value::Null
+        };
         match self
             .engine
-            .submit(schedule.kind, &schedule.repo, schedule.plan.as_deref(), trigger, Value::Null)
+            .submit(schedule.kind, &schedule.repo, schedule.plan.as_deref(), trigger, params)
             .await
         {
             Ok(op) => self.log(&format!("{key}: queued #{} ({trigger})", op.id)),
@@ -239,7 +267,7 @@ mod tests {
     use super::*;
     use crate::procs::LogBuffer;
     use crate::restic::tests::fake_restic;
-    use crate::store::tests::store_in;
+    use crate::store::tests::{local_storage, plan_on, store_in};
     use chrono::{Local, TimeZone};
     use serde_json::json;
     use std::sync::Mutex;
@@ -248,19 +276,15 @@ mod tests {
     async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
         let store = Arc::new(store_in(dir));
         store.set_global_key("global-key-123").await.unwrap();
-        let url = dir.join("repos/main").to_string_lossy().into_owned();
-        let (repo, change) = store
-            .check_repo(None, &json!({"name": "Main", "url": url, "prune_schedule": "30 4 * * *"}))
-            .unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
-        let data = dir.join("data").to_string_lossy().into_owned();
-        let plan = store
-            .save_plan(
-                None,
-                &json!({"name": "Data", "repo": repo.id, "paths": [data], "schedule": "0 3 * * *", "run_missed": true}),
-            )
-            .await
-            .unwrap();
+        let disk = local_storage(&store, dir, "disk").await;
+        let plan = plan_on(
+            &store,
+            dir,
+            &disk,
+            "main",
+            json!({"schedule": "0 3 * * *", "run_missed": true, "prune_schedule": "30 4 * * *"}),
+        )
+        .await;
         let (restic, _) = fake_restic(dir);
         let engine = Engine::new(
             store,
@@ -270,7 +294,7 @@ mod tests {
             dir.join("tmp"),
             false,
         );
-        (engine, repo.id, plan.id)
+        (engine, plan.id.clone(), plan.id)
     }
 
     /// A local time of today as a timestamp.
@@ -299,9 +323,17 @@ mod tests {
         let (clock, _) = clock(at(3, 0));
         let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
         let schedules = scheduler.schedules();
-        assert_eq!(schedules.len(), 2);
+        assert_eq!(schedules.len(), 3);
         assert_eq!(schedules[0].key, format!("plan:{plan}"));
         assert_eq!(schedules[1].key, format!("prune:{repo}"));
+        assert_eq!(schedules[2].key, format!("verify:{repo}"), "restore tests are on by default");
+        let store = Arc::clone(&engine.store);
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["verify_schedule"] = json!("");
+        document["start_delay"] = json!(30);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        assert_eq!(scheduler.schedules().len(), 2);
+        assert_eq!(scheduler.schedules()[0].delay, 1800);
         scheduler.tick(at(3, 1)).await;
         assert_eq!(engine.active_count(), 0);
         scheduler.tick(at(3, 0)).await;
@@ -309,6 +341,14 @@ mod tests {
         let ops = engine.status();
         assert_eq!(ops.len(), 1, "the second tick is skipped while the first is queued");
         assert_eq!(ops[0]["trigger"], "schedule");
+        // Waiting its random delay (0 to 30 minutes), still queued: the page sees when it starts.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let ops = engine.status();
+        if let Some(starts) = ops[0]["progress"]["starts_at"].as_f64() {
+            let now = crate::history::now();
+            assert!(starts > now - 1.0 && starts <= now + 1800.0, "{starts}");
+            assert_eq!(ops[0]["status"], "queued");
+        }
         assert_eq!(
             engine.history.get_meta(&format!("ran:plan:{plan}")).unwrap(),
             Some(at(3, 0).to_string())

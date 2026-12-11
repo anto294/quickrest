@@ -1,0 +1,11 @@
+name: Feature
+description: Something quickrest should do.
+labels: [enhancement]
+body:
+  - type: textarea
+    id: need
+    attributes:
+      label: What you need
+      description: The problem first, then the solution you have in mind.
+    validations:
+      required: true

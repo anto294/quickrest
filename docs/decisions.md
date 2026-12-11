@@ -43,7 +43,7 @@ Translations exist but are set aside until the texts settle: every text change w
 A future dashboard will drive many quickrest nodes. To keep that possible without a rewrite:
 
 - **API first.** The page does nothing the JSON API does not offer; there is no state that lives only in the page.
-- **Stable, versioned API.** The API will move under a version prefix (`/api/v1/…`) before the first release, and changes inside a version will be additive only.
+- **Stable, versioned API.** The API is under a version prefix (`/api/v1/…`); from the first release on, changes inside a version will be additive only.
 - **Node identity.** Each installation will get a stable id and a name, reported by the status endpoint.
 - **Machine access.** A dashboard will not use browser sessions: it will get its own revocable tokens (or client certificates), still behind the network and host filters and still through the gateway, never to the core directly.
 
@@ -51,7 +51,11 @@ None of this machine access is implemented yet.
 
 ## restic and rclone built from source, in a separate engine process
 
-Users should install quickrest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside quickrest; their notices go into the third-party licenses file. They are written in Go and quickrest in Rust: both go into one Go program (only one Go runtime fits in a process), in which restic uses rclone without starting a second process.
+Users should install quickrest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside quickrest; their notices go into the third-party licenses file. They are written in Go and quickrest in Rust: both go into one Go program, the engine (only one Go runtime fits in a process). The engine is restic's own command with rclone's packages added: restic's internal packages cannot be imported from outside its module, so the build adds one file to restic's source tree instead of patching it. The first argument picks the program (`restic` or `rclone`).
+
+restic reaches rclone backends the way it always does, by starting `rclone serve restic --stdio` and talking to it over a pipe; its `rclone.program` option points it at the engine itself (`<engine> rclone`). That is a second process of the same binary, not an rclone found on the `PATH`, and it keeps restic's code untouched. Only the rclone commands quickrest uses are built in: no `selfupdate` (it would replace the engine with a downloaded binary), no mount, no other server.
+
+The build (`engine/build.sh`) checks restic's source archive against a pinned hash and every Go module against the committed `go.sum` and the Go checksum database, uses a pinned Go toolchain, and is reproducible: two builds give the same bytes. The core runs the engine only if it and its folder are root's and writable by root only, the same rule as for hook programs.
 
 That program runs as a child process of the core, not linked into it. Inside the core, which runs as root, a crash of restic, one of its `os.Exit` calls or the Go runtime's signal handling would stop or confuse quickrest itself; a child process can also be cancelled cleanly by stopping it.
 
@@ -59,9 +63,43 @@ That program runs as a child process of the core, not linked into it. Inside the
 
 A plan chooses a storage and a path inside it, and that path is its own restic repository. Plans do not share repositories: retention, checks, keys, locks and restores of one plan never touch another, and a plan can be moved or removed alone. Native restic backends and rclone backends are both "storages", set up in one guided flow.
 
+## Every rclone backend, from rclone's own description, filtered
+
+The guided storage setup offers every backend rclone has, built from rclone's own description of them (`rclone config providers`), not from a hand-written list that falls behind. rclone runs as root, so a configuration set from the page must not reach anything but the storage: `engine/providers.py` keeps only what is safe and writes `web/providers.json`, which the page builds its forms from and the core checks every storage against.
+
+Left out: backends that wrap another remote or read the local disk (alias, union, crypt, local...), read-only ones, and every option that runs a program (`ssh`, `*_command`), names a local file or folder (`*_file`, `*_dir`, `*_path`) or turns a security check off (`no_check_certificate`, insecure ciphers). The file is checked into the repository, so an engine update shows every new backend and option in a diff, and the CI fails when it no longer matches the engine.
+
+Providers are shown with their own logos where an openly licensed copy exists: `engine/brands.py` takes them from a pinned, checksummed release of Simple Icons (CC0-1.0, one path per brand in its official colour) and writes `web/brands.json`, about 45 KiB. rclone itself ships no provider logos. An S3 storage shows the logo of the service its `provider` option names. Every other provider keeps a monogram on a colour of its name: no logo is drawn by hand or copied from a source without a licence. The logos stay trademarks of their owners and only name the service.
+
 ## Concurrency limits per storage and global
 
 Storages differ: a local disk takes several backups at once, a small S3 bucket or a slow link only one. Each storage has its own maximum of plans at once, and the node has a global one; a plan starts only when both have room. Operations of the same plan never run together, so restic's locks never fight.
+
+## Interrupted backups resume, at most three times
+
+A long first backup can take days, and a host restarts in the meantime. The progress of every running operation is saved in history.db every 5 seconds; a stop of quickrest leaves its operations there as they were, and the next start queues each interrupted backup again before the scheduler runs (plans with `resume`, on by default). restic itself does not upload again what the interrupted run had already indexed, so a resume costs a new scan, not a new upload. A backup interrupted three times in a row is not queued again: one that brings the host down (memory, a crash) must not do it at every start.
+
+While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
+
+## Restore tests read back, never write
+
+`restic check` proves the repository is sound; it does not prove a file comes back as it was. Every week by default (`verify_schedule`), each repository of a plan reads back five files chosen at random in the plan's newest snapshot with `restic dump`, hashing them as they come: nothing is written to disk, so a test cannot fill it or overwrite anything. restic checks every piece it reads; quickrest checks the size against the snapshot and, when the source file has not changed since (same size, same time to the nanosecond), its SHA-256 against the source's. A source is read only if it is a regular file inside the backup roots, as a real path. The page shows when each plan was last verified.
+
+## The plan's file tree lists names and sizes, never contents
+
+To tick what a plan backs up and untick what it leaves out, the page needs the names of the files, not only of the folders. `GET /api/v1/browse` gives the folders and the files (name and size) of one folder inside `BACKUP_ROOTS`, as a real path, at most 2000 entries; it never reads a file, and a link is listed as itself, not followed. An unticked item inside a ticked folder becomes an exact exclude pattern (its full path, with `*`, `?`, `[` and `\` escaped), so it can be read back into the tree.
+
+## The one-time code is asked after the password
+
+The login page shows only the username and the password. When they are right and the second factor is on, the gateway answers `code_required` without opening a session, and only then the page asks for the code. Only someone who knows the password learns that a code is needed; a wrong code still counts as a failed login, and the code is still checked only after a right password, so a wrong password never uses up the owner's code.
+
+## Email notifications never in clear text, with no new dependency
+
+Email is sent by a small SMTP client of quickrest's own over tokio and rustls, which the binary has already: a mail crate would bring far more code than the few commands needed. The connection is TLS from the start (port 465) or STARTTLS, which is then required: a server that does not offer it gets nothing, not even the login. Anything the server sends before the TLS handshake is dropped with the session (STARTTLS injection). The server is reached like the other notification addresses (not the server itself, not link-local), its certificate is checked against the system's authorities, and the addresses, checked when saved, cannot carry a line break into a command or a header. The password is a secret like the others: never sent back to the page, in the recovery kit.
+
+## Changing the global key needs a typed phrase
+
+Changing a global key that is set changes the key of every repository on it: a mistake there is the most expensive one quickrest can make. Besides the password (and the code), the core wants the phrase `CHANGE THE GLOBAL KEY` in the request, and the page lets you press the button only after a few seconds of reading what it does.
 
 ## Interactive schedules
 
@@ -71,6 +109,33 @@ Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is 
 
 Losing the key means losing every backup. The first start has you save a recovery kit, quickrest keeps an encrypted copy of its configuration on every storage, and each repository can carry a separate recovery key.
 
+## A recovery key in every repository, and a kit that knows when it is stale
+
+When quickrest creates a repository, it adds a second, random key to it (`restic key add`, user "recovery"). A change of the global or own key replaces only the key quickrest opens the repository with, so the recovery key still opens it after a mistaken or lost key change. The vault keeps the recovery keys so the kit can be shown again, but nothing else uses them, and the API shows them only in the kit.
+
+The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date.
+
+## The configuration travels inside the repositories, sealed, without keys
+
+A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, quickrest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only a storage set up on the new install, the path of one repository and the global key.
+
+It never holds a key. The global key opens the repository it is in; the own keys and the recovery keys stay out, or whoever has the global key would get into the repositories that were given their own key to keep them apart. They come from the recovery kit. Only repositories opened with the global key receive it, for the same reason.
+
+Its snapshot can be browsed in the page like any other, and it holds the storages' credentials: so it is sealed again (AES-256-GCM, its key derived from the global key with scrypt), and the page cannot read those credentials without the global key, which it only gets after the password is entered again. Tags starting with `qr-` are quickrest's own, and "latest" always means a plan's newest snapshot, never the configuration's.
+
 ## Signed releases, no automatic updates
 
 A backup tool runs as root: an update it installed by itself would be a way in. Releases are signed and carry an SBOM; the web UI only says that a new version exists.
+
+## One set of binaries, every way to install
+
+The release builds static binaries once per architecture, and every format carries those same bytes: the tarball with `install.sh`, the `.deb`, `.rpm` and Arch packages (nfpm, one package per architecture for every distribution: nothing in them links against the system), and the container image (Alpine pinned by digest, for CA certificates and time zones only). One build means one provenance to verify, and a bug found in one format is the same in all.
+
+The packages and `install.sh` share the systemd unit and its sandbox: the core keeps only the capabilities a backup and a restore need (read any file, write owners back, start and stop the gateway's user), the system folders are read only. A first install enables and starts the service and prints the setup code; an update restarts it only if it was running; a service the admin disabled stays disabled. Removing keeps the settings, the data and the user; purging removes them. The repositories are never touched by any of them.
+
+The APT repository for Ubuntu 24.04 and 26.04 is static files on GitHub Pages, rebuilt from the last three final releases after each one is published. Each package must match its release's checksums and build provenance before it enters the pool, and the indexes are signed with a key used for nothing else (`Signed-By` in the sources file, never a key trusted for every repository). Both suites share one pool, since the binaries do not depend on the release. It is rebuilt when a person publishes the draft the release workflow opens: a release made with the workflow token would start no other workflow. The `github-pages` environment accepts the `v*` tags for this. The signing key is ed25519, expires after five years and exists only as the repository secret: its public half is kept in `packaging/quickrest-apt.asc`. If the secret is lost or the key leaks, a new key is made, its public half replaces that file and the fingerprint in the README, and users fetch `quickrest.asc` again.
+
+## The log in a file, rotated by logrotate
+
+The journal is not kept everywhere (a container, a volatile journal), and an audit wants the log of a year. With `LOG_FILE` (set by the packages) every line also goes to a file, stamped with its time in UTC, from the same thread that writes stdout: a slow disk drops lines from the file, never stops the core. The file is `0640`, root's, readable by the group `adm` of the system's log readers, in `/var/log/quickrest` (`0750`, root:adm); it is opened without following a link and must be a plain file. logrotate moves it every day, or past 100 MiB, into `archive/`, compressed, for 365 rotations. quickrest checks once a second whether the path still names its open file and opens a new one when it does not, so logrotate needs no signal, and no `copytruncate`, which would lose the lines written during the copy. The folder is made by the package scripts, not by systemd's `LogsDirectory=`, which would hand it back to root's group at every start.
+

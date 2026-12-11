@@ -21,8 +21,9 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
-use crate::config::{RCLONE_OBSCURED, Remote};
+use crate::config::Remote;
 use crate::procs::{Running, new_session};
+use crate::providers;
 use crate::storage;
 
 /// A run of rclone takes at most this long.
@@ -71,6 +72,8 @@ impl std::fmt::Display for RcloneError {
 pub struct Rclone {
     /// The program.
     binary: String,
+    /// The arguments before every command ("rclone" for the engine).
+    prefix: Vec<String>,
     /// The base environment (it names conf as RCLONE_CONFIG).
     env: BTreeMap<String, String>,
     /// rclone.conf.
@@ -87,16 +90,25 @@ impl Rclone {
     pub fn new(binary: &str, env: BTreeMap<String, String>, conf: PathBuf, known_hosts: PathBuf) -> Self {
         Self {
             binary: binary.to_string(),
+            prefix: Vec::new(),
             env,
             conf,
             known_hosts,
         }
     }
 
+    /// Run rclone through the engine binary: "<engine> rclone ...".
+    #[must_use]
+    pub fn engine(mut self) -> Self {
+        self.prefix = vec!["rclone".into()];
+        self
+    }
+
     /// Run rclone: its exit code, stdout and stderr.
     async fn run(&self, args: &[&str], stdin: Option<&[u8]>) -> Result<(i32, String, String), RcloneError> {
         let mut command = Command::new(&self.binary);
         command
+            .args(&self.prefix)
             .args(args)
             .env_clear()
             .envs(self.env.clone())
@@ -159,17 +171,18 @@ impl Rclone {
             let mut section: BTreeMap<String, String> = remote.options.clone();
             section.insert("type".into(), remote.kind.clone());
             for (name, value) in secrets.get(&remote.id).into_iter().flatten() {
-                let value = if RCLONE_OBSCURED.contains(&name.as_str()) {
+                let value = if providers::obscured(&remote.kind, name) {
                     self.obscure(value).await?
                 } else {
                     value.clone()
                 };
                 section.insert(name.clone(), value);
             }
-            if !changed_tokens.contains(&remote.id) && section.contains_key(TOKEN) {
-                if let Some(token) = kept.get(&remote.name) {
-                    section.insert(TOKEN.into(), token.clone());
-                }
+            if !changed_tokens.contains(&remote.id)
+                && section.contains_key(TOKEN)
+                && let Some(token) = kept.get(&remote.name)
+            {
+                section.insert(TOKEN.into(), token.clone());
             }
             if remote.kind == "sftp" {
                 section.insert("known_hosts_file".into(), self.known_hosts.to_string_lossy().into_owned());
@@ -198,10 +211,12 @@ impl Rclone {
             let line = line.trim();
             if let Some(name) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
                 section = name.to_string();
-            } else if let Some((key, value)) = line.split_once('=') {
-                if key.trim() == TOKEN && !value.trim().is_empty() && !section.is_empty() {
-                    tokens.insert(section.clone(), value.trim().to_string());
-                }
+            } else if let Some((key, value)) = line.split_once('=')
+                && key.trim() == TOKEN
+                && !value.trim().is_empty()
+                && !section.is_empty()
+            {
+                tokens.insert(section.clone(), value.trim().to_string());
             }
         }
         tokens
@@ -232,6 +247,39 @@ impl Rclone {
             return Err(RcloneError::new(last, "rclone_failed"));
         }
         Ok(())
+    }
+
+    /// What is directly in path (clean, relative) of a remote: (name, is a folder), at most
+    /// limit; true with them when there were more.
+    pub async fn list(&self, remote: &Remote, path: &str, limit: usize) -> Result<(Vec<(String, bool)>, bool), RcloneError> {
+        let target = format!("{}:{path}", remote.name);
+        let (code, out, err) = self
+            .run(
+                &[
+                    "lsjson",
+                    "--max-depth=1",
+                    "--no-mimetype",
+                    "--no-modtime",
+                    "--low-level-retries=1",
+                    "--retries=1",
+                    &target,
+                ],
+                None,
+            )
+            .await?;
+        if code != 0 {
+            let last = err.trim().lines().last().unwrap_or_default().to_string();
+            return Err(RcloneError::new(last, "rclone_failed"));
+        }
+        let entries: Vec<serde_json::Value> =
+            serde_json::from_str(&out).map_err(|_| RcloneError::new("too many entries to list", "browse_too_large"))?;
+        let mut found: Vec<(String, bool)> = entries
+            .iter()
+            .filter_map(|e| Some((e.get("Name")?.as_str()?.to_string(), e.get("IsDir")?.as_bool()?)))
+            .collect();
+        let more = found.len() > limit;
+        found.truncate(limit);
+        Ok((found, more))
     }
 
     /// The version of rclone.
@@ -311,6 +359,21 @@ pub mod tests {
             .unwrap();
         assert!(std::fs::read_to_string(&rclone.conf).unwrap().contains("{\"a\":1}"));
         rclone.test(&drive).await.unwrap();
+        let root = dir.path().join("remote");
+        std::fs::create_dir_all(root.join("a/repo/keys")).unwrap();
+        std::fs::write(root.join("a/repo/config"), "x").unwrap();
+        std::fs::create_dir_all(root.join("a/other")).unwrap();
+        let mut listing = fake_rclone(dir.path());
+        listing
+            .env
+            .insert("FAKE_RCLONE_ROOT".into(), root.to_string_lossy().into_owned());
+        let (entries, more) = listing.list(&drive, "a", 10).await.unwrap();
+        assert_eq!(entries, vec![("other".to_string(), true), ("repo".to_string(), true)]);
+        assert!(!more);
+        let (entries, more) = listing.list(&drive, "a/repo", 1).await.unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(more);
+        assert_eq!(listing.list(&box_, "", 10).await.unwrap_err().code, "rclone_failed");
         let err = rclone.test(&box_).await.unwrap_err();
         assert!(err.text.contains("access denied"), "{}", err.text);
         let absent = Rclone::new(

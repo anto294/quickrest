@@ -17,11 +17,12 @@ use crate::alerts::Notifier;
 use crate::api::{self, Parts};
 use crate::config::Roots;
 use crate::consts::{
-    CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_BIN, RCLONE_CONFIG, RESTIC_BIN,
+    CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_CONFIG,
     SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, TMP_DIR, VERSION, env_flag, env_text,
 };
 use crate::engine::Engine;
 use crate::history::History;
+use crate::paths::{self, ProgramFault};
 use crate::privsep::{self, SOCKET_FILE, WebUser};
 use crate::procs::{Daemon, LogBuffer};
 use crate::rclone::Rclone;
@@ -73,6 +74,34 @@ fn path_of(env: &Env, name: &str, default: PathBuf) -> PathBuf {
 }
 
 // ---------------------------
+//   engine_path
+// ---------------------------
+/// The engine to run: ENGINE_BIN, or quickrest-engine next to program (the quickrest binary).
+///
+/// It runs as root, so it must be an absolute path that trusted_program accepts: an engine
+/// another user could change refuses the start. A missing one is only reported later
+/// (restic_missing), so a broken install still shows its page. No space nor quote is
+/// allowed, since restic splits the rclone.program option like a shell would.
+fn engine_path(env: &Env, program: &Path) -> Result<String, String> {
+    let path = match env_text(env, "ENGINE_BIN") {
+        "" => program.parent().unwrap_or(Path::new("/")).join(ENGINE_NAME),
+        text => PathBuf::from(text),
+    };
+    let text = path.to_string_lossy().into_owned();
+    if !path.is_absolute() || text.chars().any(|c| c.is_whitespace() || "\"'\\".contains(c)) {
+        return Err(format!(
+            "ENGINE_BIN must be an absolute path without spaces or quotes: {text}"
+        ));
+    }
+    match paths::trusted_program(&path) {
+        Err(ProgramFault::Unsafe) => Err(format!(
+            "refusing the engine {text}: it and its folder must be root's and writable by root only"
+        )),
+        Ok(()) | Err(ProgramFault::Missing) => Ok(text),
+    }
+}
+
+// ---------------------------
 //   build
 // ---------------------------
 /// Build the core and its gateway from the environment; program runs the gateway (the binary itself).
@@ -115,20 +144,16 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         base_env.insert("TZ".into(), tz.clone());
     }
     let restic_log = Arc::clone(logs);
-    let restic_bin = match env_text(env, "RESTIC_BIN") {
-        "" => RESTIC_BIN,
-        text => text,
-    };
-    let restic = Arc::new(Restic::new(
-        restic_bin,
-        base_env.clone(),
-        Arc::new(move |text: &str| restic_log.add(SOURCE_RESTIC, text)),
-    ));
-    let rclone_bin = match env_text(env, "RCLONE_BIN") {
-        "" => RCLONE_BIN,
-        text => text,
-    };
-    let rclone = Arc::new(Rclone::new(rclone_bin, base_env, rclone_conf, home.join(".ssh/known_hosts")));
+    let engine_bin = engine_path(env, program)?;
+    let restic = Arc::new(
+        Restic::new(
+            &engine_bin,
+            base_env.clone(),
+            Arc::new(move |text: &str| restic_log.add(SOURCE_RESTIC, text)),
+        )
+        .engine(),
+    );
+    let rclone = Arc::new(Rclone::new(&engine_bin, base_env, rclone_conf, home.join(".ssh/known_hosts")).engine());
     let history =
         Arc::new(History::open(&config_dir.join(HISTORY_DB)).map_err(|err| format!("cannot open {HISTORY_DB}: {err}"))?);
     let store = Arc::new(Store::new(
@@ -267,6 +292,8 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
             logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot write rclone.conf: {}", err.code));
         }
+        // Before the scheduler: the interrupted backups take the first places.
+        parts.engine.resume().await;
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
     let mut server = None;
@@ -298,15 +325,16 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
 mod tests {
     use super::*;
     use crate::restic::tests::fake;
+    use std::os::unix::fs::PermissionsExt;
 
     #[tokio::test]
     async fn builds_serves_and_stops() {
         let dir = tempfile::tempdir().unwrap();
+        let fake_engine = fake().replace("fakes/restic", "fakes/engine");
         let config = dir.path().join("config");
         let env: Env = [
             ("CONFIG_DIR", config.to_str().unwrap()),
-            ("RESTIC_BIN", fake().as_str()),
-            ("RCLONE_BIN", "/nonexistent/rclone"),
+            ("ENGINE_BIN", fake_engine.as_str()),
             ("PROTECT_SNAPSHOTS", "1"),
             ("BACKUP_HOST", "box"),
             ("TZ", "UTC"),
@@ -327,7 +355,7 @@ mod tests {
             .collect();
         assert!(codes.contains(&"roots_unset".to_string()));
         assert!(codes.contains(&"snapshots_protected".to_string()));
-        assert!(!codes.contains(&"restic_missing".to_string()));
+        assert!(!codes.contains(&"restic_missing".to_string()), "{codes:?}");
         let stop = CancellationToken::new();
         let task = tokio::spawn(serve(core, stop.clone()));
         for _ in 0..100 {
@@ -336,7 +364,7 @@ mod tests {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         }
-        let (status, _, body) = api::tests::call(&socket, "GET", "/api/status", &[], "").await;
+        let (status, _, body) = api::tests::call(&socket, "GET", "/api/v1/status", &[], "").await;
         assert_eq!(status, 200);
         let status: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status["protect"], true);
@@ -349,9 +377,25 @@ mod tests {
         assert!(!socket.exists());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
-        // Missing restic is reported.
+        // An engine another user could change, or a path restic would split, refuses the start.
         let mut env = env;
-        env.insert("RESTIC_BIN".into(), "/nonexistent/restic".into());
+        let open = dir.path().join("open");
+        std::fs::create_dir(&open).unwrap();
+        std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o777)).unwrap();
+        std::fs::copy(&fake_engine, open.join("quickrest-engine")).unwrap();
+        env.insert("CONFIG_DIR".into(), dir.path().join("refused").to_string_lossy().into_owned());
+        for bad in [
+            open.join("quickrest-engine").to_string_lossy().into_owned(),
+            "engine".into(),
+            "/a b/engine".into(),
+        ] {
+            env.insert("ENGINE_BIN".into(), bad);
+            assert!(build(&env, &logs, Path::new("/bin/true")).is_err());
+        }
+        env.remove("ENGINE_BIN");
+        assert!(build(&env, &logs, &open.join("quickrest")).is_err());
+        // A missing engine is reported.
+        env.insert("ENGINE_BIN".into(), "/nonexistent/quickrest-engine".into());
         env.insert("CONFIG_DIR".into(), dir.path().join("other").to_string_lossy().into_owned());
         let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
         let codes: Vec<String> = startup_checks(&core.parts)

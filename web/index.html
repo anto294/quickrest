@@ -3,34 +3,74 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>quickrest</title>
+  <title>QuickRest</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="manifest" href="/static/manifest.webmanifest">
   <meta name="theme-color" content="#0b1528">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="QuickRest">
   <link rel="stylesheet" href="/static/style.css">
   <script src="/static/i18n.js" defer></script>
   <script src="/static/icons.js" defer></script>
+  <script src="/static/ui.js" defer></script>
+  <script src="/static/schedule.js" defer></script>
+  <script src="/static/retention.js" defer></script>
+  <script src="/static/sources.js" defer></script>
+  <script src="/static/views/dashboard.js" defer></script>
+  <script src="/static/views/plans.js" defer></script>
+  <script src="/static/views/plan.js" defer></script>
+  <script src="/static/views/editor.js" defer></script>
+  <script src="/static/views/storages.js" defer></script>
+  <script src="/static/views/activity.js" defer></script>
+  <script src="/static/views/settings.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
-<body>
-  <header class="top">
-    <div class="brand">
-      <img src="/static/logo.svg" alt="" width="36" height="36">
-      <h1>quickrest</h1>
-      <span class="pill" id="activity" data-mode="waiting"></span>
+<body class="app">
+  <a class="skip" href="#view" data-i18n="nav.skip"></a>
+  <aside class="sidebar" id="sidebar">
+    <div class="sidebar-head">
+      <a class="brand" href="#/">
+        <img src="/static/logo.svg" alt="" width="32" height="32">
+        <span>QuickRest</span>
+      </a>
+      <button type="button" class="icon-only ghost collapse" id="collapse" data-icon="chevron" aria-controls="sidebar" aria-expanded="true"></button>
     </div>
-    <div class="page-prefs">
-      <div class="lang"></div>
-      <button type="button" class="secondary" id="logout" data-icon="logout" data-i18n="action.logout"></button>
+    <nav id="nav" aria-label="QuickRest"></nav>
+    <div class="sidebar-foot">
+      <div class="sidebar-prefs">
+        <div class="lang"></div>
+        <button type="button" class="icon-only ghost" id="logout" data-icon="logout"></button>
+      </div>
+      <span class="version" id="version"></span>
     </div>
-  </header>
-  <nav class="tabs" role="tablist" id="tabs"></nav>
-  <div id="banners"></div>
-  <main id="view" tabindex="-1"></main>
-  <footer><span id="version"></span></footer>
-  <dialog class="details-dialog" id="dialog">
-    <div class="dialog-head"><h3 id="dialog-title"></h3><button type="button" class="link" id="dialog-close" data-i18n="action.close"></button></div>
+  </aside>
+  <div class="main">
+    <header class="topbar">
+      <button type="button" class="icon-only menu" id="menu" data-icon="menu" aria-controls="sidebar" aria-expanded="false"></button>
+      <div class="topbar-title">
+        <p class="crumb" id="crumb"></p>
+        <h1 id="title"></h1>
+      </div>
+      <div class="topbar-actions" id="actions"></div>
+    </header>
+    <div id="banners"></div>
+    <main id="view" tabindex="-1"></main>
+  </div>
+  <div class="scrim" id="scrim" hidden></div>
+  <aside class="panel" id="panel" hidden aria-labelledby="panel-title" role="dialog" aria-modal="true">
+    <div class="panel-head">
+      <h2 id="panel-title"></h2>
+      <button type="button" class="icon-only ghost" id="panel-close" data-icon="close"></button>
+    </div>
+    <div class="panel-body" id="panel-body"></div>
+  </aside>
+  <dialog class="dialog" id="dialog" aria-labelledby="dialog-title">
+    <div class="dialog-head">
+      <h2 id="dialog-title"></h2>
+      <button type="button" class="icon-only ghost" id="dialog-close" data-icon="close"></button>
+    </div>
     <div id="dialog-body"></div>
   </dialog>
+  <div class="toasts" id="toasts" aria-live="polite"></div>
 </body>
 </html>

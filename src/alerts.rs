@@ -18,6 +18,7 @@ use tokio::task::JoinHandle;
 use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
+use crate::email::{self, Email};
 use crate::engine::{BACKUP, CHECK, Operation, PRUNE, RESTORE};
 use crate::history::{FAILED, SUCCESS, WARNING};
 use crate::notify::{self, NotifyError};
@@ -94,8 +95,43 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
         .to_string()
 }
 
-/// A message to send: (address, format, text, urgent).
-type Message = (String, String, String, bool);
+/// A message to send: where, the text, urgent.
+type Message = (Target, String, bool);
+
+// ---------------------------
+//   Target
+// ---------------------------
+/// Where notifications go: a web address in a format, or email.
+#[derive(Debug, Clone)]
+enum Target {
+    /// notify::send to this address in this format.
+    Web(String, String),
+    /// email::send.
+    Email(Email),
+}
+
+// ---------------------------
+//   Target impl
+// ---------------------------
+impl Target {
+    /// Where the settings and the vault send notifications, None when nowhere.
+    fn of(store: &Store) -> Option<Self> {
+        let settings = store.config().settings.clone();
+        if settings.notify_format == "email" {
+            return Email::of(&settings, store.vault().email_password()).map(Self::Email);
+        }
+        let url = store.vault().notify_url().to_string();
+        (!url.is_empty()).then_some(Self::Web(url, settings.notify_format))
+    }
+
+    /// Send text there.
+    async fn send(&self, text: &str, urgent: bool) -> Result<(), NotifyError> {
+        match self {
+            Self::Web(url, format) => notify::send(url, format, text, urgent).await,
+            Self::Email(email) => email::send(email, text, urgent).await,
+        }
+    }
+}
 
 // ---------------------------
 //   Notifier
@@ -121,8 +157,8 @@ impl Notifier {
         let (sender, mut receiver) = mpsc::channel::<Message>(QUEUE_SIZE);
         let log = Arc::clone(&logs);
         let task = tokio::spawn(async move {
-            while let Some((url, format, text, urgent)) = receiver.recv().await {
-                if let Err(err) = notify::send(&url, &format, &text, urgent).await {
+            while let Some((target, text, urgent)) = receiver.recv().await {
+                if let Err(err) = target.send(&text, urgent).await {
                     log.add(SOURCE_ALERTS, &format!("Cannot send a notification: {}", err.text));
                 }
             }
@@ -149,11 +185,13 @@ impl Notifier {
     /// An operation ended: queue its message when the settings ask for it. Never fails, never waits.
     pub fn done(&self, op: &Operation) {
         let settings = self.store.config().settings.clone();
-        let url = self.store.vault().notify_url().to_string();
         let status = op.status();
-        if url.is_empty() || settings.notify_on == "never" || !NOTIFIED_KINDS.contains(&op.kind.as_str()) {
+        if settings.notify_on == "never" || !NOTIFIED_KINDS.contains(&op.kind.as_str()) {
             return;
         }
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
         let bad = status == FAILED || status == WARNING;
         if !bad && (settings.notify_on != "always" || status != SUCCESS) {
             return;
@@ -170,7 +208,7 @@ impl Notifier {
         let Some(queue) = lock(&self.queue).clone() else {
             return;
         };
-        if queue.try_send((url, settings.notify_format, text, bad)).is_err() {
+        if queue.try_send((target, text, bad)).is_err() {
             self.logs
                 .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
         }
@@ -179,28 +217,27 @@ impl Notifier {
     /// Send a test message now.
     pub async fn test(&self) -> Result<(), NotifyError> {
         let settings = self.store.config().settings.clone();
-        let url = self.store.vault().notify_url().to_string();
-        if url.is_empty() {
+        let Some(target) = Target::of(&self.store) else {
             return Err(NotifyError {
                 text: "no address".into(),
                 code: "notify_unset",
             });
-        }
+        };
         let text = texts(&settings.notify_language)
             .get("notify.test")
             .cloned()
             .unwrap_or_else(|| "quickrest: test".into());
-        notify::send(&url, &settings.notify_format, &text, false).await
+        target.send(&text, false).await
     }
 
     /// Let the sender finish what is queued (at most STOP_WAIT), then stop it.
     pub async fn stop(&self) {
         lock(&self.queue).take();
         let task = lock(&self.task).take();
-        if let Some(mut task) = task {
-            if tokio::time::timeout(STOP_WAIT, &mut task).await.is_err() {
-                task.abort();
-            }
+        if let Some(mut task) = task
+            && tokio::time::timeout(STOP_WAIT, &mut task).await.is_err()
+        {
+            task.abort();
         }
     }
 }
@@ -210,7 +247,7 @@ mod tests {
     use super::*;
     use crate::engine::{Engine, KEY};
     use crate::restic::tests::fake_restic;
-    use crate::store::tests::store_in;
+    use crate::store::tests::{local_storage, plan_on, store_in};
     use serde_json::json;
 
     #[test]
@@ -236,9 +273,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(store_in(dir.path()));
         store.set_global_key("global-key-123").await.unwrap();
-        let url = dir.path().join("repos/main").to_string_lossy().into_owned();
-        let (repo, change) = store.check_repo(None, &json!({"name": "Main", "url": url})).unwrap();
-        store.commit_repo(repo.clone(), change).await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let repo = plan_on(&store, dir.path(), &disk, "main", json!({"name": "Main"})).await;
         let (restic, _) = fake_restic(dir.path());
         let logs = LogBuffer::new(100, false);
         let engine = Engine::new(

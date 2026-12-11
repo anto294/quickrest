@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """A fake restic for the tests: the commands and JSON quickrest uses, on a folder (RESTIC_REPOSITORY, a local path).
 
-The repository is a folder with repo.json ({password, snapshots}) and the
+The repository is a folder with repo.json ({password, keys, snapshots}: keys are
+the passwords added with key add) and the
 backed up files under data/<snapshot>/<path>. Environment knobs for the
 tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
 (a file each command line and its environment names are appended to).
@@ -27,7 +28,7 @@ def load(url, password):
         print(f"Fatal: repository does not exist: unable to open config file: stat {folder}/config: no such file or directory", file=sys.stderr)
         sys.exit(10)
     data = json.loads(meta.read_text())
-    if data["password"] != password:
+    if data["password"] != password and password not in data.get("keys", []):
         print("Fatal: wrong password or no key found", file=sys.stderr)
         sys.exit(12)
     return folder, data
@@ -54,9 +55,10 @@ def options(args):
     return opts, pos
 
 
-def find(data, ident):
+def find(data, ident, tags=()):
     if ident == "latest":
-        return data["snapshots"][-1] if data["snapshots"] else None
+        mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        return mine[-1] if mine else None
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
@@ -84,9 +86,16 @@ def main():
         if (folder / "repo.json").exists():
             print("Fatal: config file already exists", file=sys.stderr)
             sys.exit(1)
-        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "keys").mkdir(parents=True, exist_ok=True)
+        (folder / "config").write_text("fake")
         save(folder, {"password": password, "snapshots": []})
         print(f"created restic repository 1234abcd at {url}")
+        return
+    if command == "key" and rest and rest[0] == "add":
+        folder, data = load(url, password)
+        data.setdefault("keys", []).append(Path(opts["new-password-file"][0]).read_text())
+        save(folder, data)
+        print("saved new key")
         return
     if command == "key" and rest and rest[0] == "passwd":
         folder, data = load(url, password)
@@ -109,6 +118,14 @@ def main():
         target = folder / "data" / snap["id"]
         files, size, errors = 0, 0, 0
         out({"message_type": "status", "percent_done": 0, "total_files": 0, "files_done": 0, "total_bytes": 0, "bytes_done": 0})
+        if "stdin" in opts:
+            name = opts["stdin-filename"][0]
+            content = sys.stdin.buffer.read()
+            dest = target / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(content)
+            snap["paths"] = ["/" + name]
+            files, size = 1, len(content)
         for source in pos:
             for root, _dirs, names in os.walk(source):
                 for name in names:
@@ -122,6 +139,8 @@ def main():
                     dest = target / str(path).lstrip("/")
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(content)
+                    stat = path.stat()
+                    os.utime(dest, ns=(stat.st_atime_ns, stat.st_mtime_ns))
                     files += 1
                     size += len(content)
             if os.path.isfile(source):
@@ -148,12 +167,27 @@ def main():
         if errors:
             sys.exit(3)
     elif command == "snapshots":
-        out(data["snapshots"])
+        tags = opts.get("tag", [])
+        found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        if "latest" in opts:
+            found = found[-int(opts["latest"][0]):]
+        out(found)
     elif command == "ls":
-        snap = find(data, pos[0])
+        snap = find(data, pos[0], opts.get("tag", []))
         if snap is None:
             print("Fatal: no matching ID found", file=sys.stderr)
             sys.exit(1)
+        if len(pos) == 1:
+            # The whole snapshot, every file with its size and time (nanoseconds, UTC).
+            out({**snap, "struct_type": "snapshot"})
+            root = folder / "data" / snap["id"]
+            for entry in sorted(root.rglob("*")):
+                if entry.is_file():
+                    ns = entry.stat().st_mtime_ns
+                    stamp = time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(ns // 10**9)) + ".%09d+00:00" % (ns % 10**9)
+                    inner = "/" + str(entry.relative_to(root))
+                    out({"name": entry.name, "type": "file", "path": inner, "size": entry.stat().st_size, "mtime": stamp, "struct_type": "node"})
+            return
         base = folder / "data" / snap["id"] / pos[1].lstrip("/")
         out({**snap, "struct_type": "snapshot"})
         if base.is_dir():
@@ -162,14 +196,14 @@ def main():
                 kind = "dir" if entry.is_dir() else "file"
                 out({"name": entry.name, "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
     elif command == "dump":
-        snap = find(data, pos[0])
+        snap = find(data, pos[0], opts.get("tag", []))
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")
         if "archive" in opts:
             sys.stdout.buffer.write(b"ARCHIVE:" + opts["archive"][0].encode())
         else:
             sys.stdout.buffer.write(source.read_bytes())
     elif command == "restore":
-        snap = find(data, pos[0])
+        snap = find(data, pos[0], opts.get("tag", []))
         target = Path(opts["target"][0])
         base = folder / "data" / snap["id"]
         includes = opts.get("include", [])

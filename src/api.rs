@@ -13,7 +13,7 @@
 //!
 //! Every value is checked in config.rs and again, as a real path, in paths.rs.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -35,21 +35,25 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{BACKEND_ENV, PLAN_TAG_PREFIX, clean_path};
+use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, SOURCE_AUDIT, SOURCE_RCLONE, SOURCE_RESTIC, VERSION};
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RESTORE, STATS, SubmitError, UNLOCK};
+use crate::dashboard;
+use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY};
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
-use crate::paths::{browse, check_local_repo};
+use crate::paths::{self, browse, check_local_repo};
 use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
+use crate::recovery;
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::store::{Store, StoreError};
 
 /// The paths that need HEADER_REAUTH.
-static REAUTH_PATHS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^(?:/api/key(?:/reveal)?|/api/repos/[a-z0-9]{8}/key)$").expect("valid"));
+static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore)$")
+        .expect("valid")
+});
 /// The ID of a repository, remote or plan in a path.
 static ID: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9]{8}$").expect("valid"));
 /// The same audit line again within this long is counted instead of logged again.
@@ -64,6 +68,12 @@ pub const FORGET_MAX: usize = 200;
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// The largest request body.
 pub const MAX_BODY: usize = 256 * 1024;
+/// Most backups the dashboard reads.
+const DASHBOARD_ROWS: i64 = 50_000;
+/// The latest timestamp the calendar takes (year 9999).
+const MAX_STAMP: i64 = 253_402_300_799;
+/// Most entries a storage's folder listing reads.
+const FOLDER_LIMIT: usize = 2000;
 /// The size of a piece of a download.
 const DOWNLOAD_CHUNK: usize = 64 * 1024;
 /// The end of restic's error output kept for the answer.
@@ -245,10 +255,10 @@ fn store_error(parts: &Parts, err: StoreError) -> Response {
 // ---------------------------
 /// Answer only the users of peers (the gateway, and root); key paths only re-authenticated; audit every change.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, request: Request, next: Next) -> Response {
-    if let Some(peers) = &app.peers {
-        if !peer.0.is_some_and(|uid| peers.contains(&uid)) {
-            return error(403, "forbidden");
-        }
+    if let Some(peers) = &app.peers
+        && !peer.0.is_some_and(|uid| peers.contains(&uid))
+    {
+        return error(403, "forbidden");
     }
     let path = request.uri().path().to_string();
     if REAUTH_PATHS.is_match(&path) && request.headers().get(HEADER_REAUTH).is_none_or(|v| v != "1") {
@@ -292,34 +302,38 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
     };
     let router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
-        .route("/api/status", get(get_status))
-        .route("/api/config", get(get_config))
-        .route("/api/settings", put(put_settings))
-        .route("/api/repos", post(save_new_repo))
-        .route("/api/repos/{repo}", put(save_repo).delete(delete_repo))
-        .route("/api/repos/{repo}/test", post(test_repo))
-        .route("/api/repos/{repo}/{op}", post(repo_operation))
-        .route("/api/repos/{repo}/snapshots", get(get_snapshots))
-        .route("/api/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
-        .route("/api/repos/{repo}/ls", get(get_ls))
-        .route("/api/repos/{repo}/download", get(get_download))
-        .route("/api/repos/{repo}/restore", post(post_restore))
-        .route("/api/repos/{repo}/key", post(post_repo_key))
-        .route("/api/remotes", post(save_new_remote))
-        .route("/api/remotes/{remote}", put(save_remote).delete(delete_remote))
-        .route("/api/remotes/{remote}/test", post(test_remote))
-        .route("/api/plans", post(save_new_plan))
-        .route("/api/plans/{plan}", put(save_plan).delete(delete_plan))
-        .route("/api/plans/{plan}/{op}", post(plan_operation))
-        .route("/api/operations", get(get_operations))
-        .route("/api/operations/{op}", get(get_operation))
-        .route("/api/operations/{op}/cancel", post(cancel_operation))
-        .route("/api/logs", get(get_logs))
-        .route("/api/notify/test", post(post_notify_test))
-        .route("/api/cron", get(get_cron))
-        .route("/api/browse", get(get_browse))
-        .route("/api/key", post(post_key))
-        .route("/api/key/reveal", post(post_key_reveal))
+        .route("/api/v1/status", get(get_status))
+        .route("/api/v1/config", get(get_config))
+        .route("/api/v1/settings", put(put_settings))
+        .route("/api/v1/storages", post(save_new_storage))
+        .route("/api/v1/storages/{storage}", put(save_storage).delete(delete_storage))
+        .route("/api/v1/storages/{storage}/test", post(test_storage))
+        .route("/api/v1/storages/{storage}/folders", get(get_storage_folders))
+        .route("/api/v1/repos/{repo}/test", post(test_repo))
+        .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
+        .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
+        .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
+        .route("/api/v1/repos/{repo}/ls", get(get_ls))
+        .route("/api/v1/repos/{repo}/download", get(get_download))
+        .route("/api/v1/repos/{repo}/restore", post(post_restore))
+        .route("/api/v1/repos/{repo}/key", post(post_repo_key))
+        .route("/api/v1/plans", post(save_new_plan))
+        .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
+        .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
+        .route("/api/v1/operations", get(get_operations))
+        .route("/api/v1/operations/{op}", get(get_operation))
+        .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
+        .route("/api/v1/logs", get(get_logs))
+        .route("/api/v1/notify/test", post(post_notify_test))
+        .route("/api/v1/cron", get(get_cron))
+        .route("/api/v1/dashboard", get(get_dashboard))
+        .route("/api/v1/calendar", get(get_calendar))
+        .route("/api/v1/browse", get(get_browse))
+        .route("/api/v1/key", post(post_key))
+        .route("/api/v1/key/reveal", post(post_key_reveal))
+        .route("/api/v1/recovery-kit", post(post_recovery_kit))
+        .route("/api/v1/recovery-kit/saved", post(post_recovery_kit_saved))
+        .route("/api/v1/recovery/restore", post(post_recovery_restore))
         .route("/metrics", get(get_metrics))
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
@@ -369,7 +383,12 @@ async fn get_status(State(app): State<App>) -> Response {
                 let next = (plan.enabled && !plan.schedule.is_empty())
                     .then(|| cron::parse(&plan.schedule).ok().and_then(|c| c.next(now as i64)))
                     .flatten();
-                json!({"id": plan.id, "last": last, "last_good": good, "next": next})
+                let verified = history
+                    .get_meta(&format!("verified:{}", plan.id))
+                    .ok()
+                    .flatten()
+                    .and_then(|v| serde_json::from_str::<Value>(&v).ok());
+                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified})
             })
             .collect::<Vec<_>>()
     })
@@ -384,6 +403,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "checks": parts.checks,
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
+        "recovery_kit": recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host),
         "log_seq": parts.logs.last_seq(),
     }))
     .into_response()
@@ -401,7 +421,6 @@ async fn get_config(State(app): State<App>) -> Response {
     let parts = &app.parts;
     let roots = &parts.store.roots;
     data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
-    data["backend_env"] = json!(BACKEND_ENV);
     data["host"] = json!(parts.host);
     data["protect"] = json!(parts.protect);
     data["load_problems"] = serde_json::to_value(&parts.store.load_problems).unwrap_or_default();
@@ -462,6 +481,8 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
                     "repo_init_failed",
                 ));
             }
+            // A new repository gets its recovery key at once; one that failed shows in the kit's state.
+            let _ = parts.engine.submit(RECOVERY, &repo.id, None, "auto", Value::Null).await;
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
         }
         if result.exit_code != EXIT_OK {
@@ -495,60 +516,6 @@ async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value
     })
     .await
     .unwrap_or_default()
-}
-
-// ---------------------------
-//   save_new_repo
-// ---------------------------
-/// Add a repository.
-async fn save_new_repo(State(app): State<App>, body: Bytes) -> Response {
-    write_repo(&app, None, &body).await
-}
-
-// ---------------------------
-//   save_repo
-// ---------------------------
-/// Change a repository.
-async fn save_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
-    if !ID.is_match(&id) {
-        return error(404, "not_found");
-    }
-    write_repo(&app, Some(&id), &body).await
-}
-
-// ---------------------------
-//   write_repo
-// ---------------------------
-/// Add or change a repository, then test it; init: true creates it when the address holds none.
-async fn write_repo(app: &App, id: Option<&str>, body: &Bytes) -> Response {
-    let parts = &app.parts;
-    let data = match read_json(body) {
-        Ok(data) => data,
-        Err(response) => return response,
-    };
-    let saved = match parts.store.check_repo(id, &data) {
-        Ok((repo, change)) => parts.store.commit_repo(repo.clone(), change).await.map(|()| repo),
-        Err(err) => Err(err),
-    };
-    let repo = match saved {
-        Ok(repo) => repo,
-        Err(err) => return store_error(parts, err),
-    };
-    let init = data.get("init") == Some(&Value::Bool(true));
-    let tested = test_and_record(parts, &repo.id, init).await;
-    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"repo": repo, "tested": tested}))).into_response()
-}
-
-// ---------------------------
-//   delete_repo
-// ---------------------------
-/// Forget a repository; its data stays where it is.
-async fn delete_repo(State(app): State<App>, Path(id): Path<String>) -> Response {
-    match app.parts.store.delete_repo(&id).await {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(err) => store_error(&app.parts, err),
-    }
 }
 
 // ---------------------------
@@ -589,6 +556,8 @@ async fn repo_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "check" => CHECK,
         "unlock" => UNLOCK,
         "stats" => STATS,
+        "recovery" => RECOVERY,
+        "verify" => VERIFY,
         _ => return error(404, "not_found"),
     };
     if app.parts.store.config().repo(&id).is_none() {
@@ -616,6 +585,14 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
 }
 
 // ---------------------------
+//   repo_plan
+// ---------------------------
+/// The plan of a repository, empty when it has none.
+fn repo_plan(parts: &Parts, id: &str) -> String {
+    parts.store.config().repo(id).map(|r| r.plan.clone()).unwrap_or_default()
+}
+
+// ---------------------------
 //   get_snapshots
 // ---------------------------
 /// The snapshots of a repository, newest first, with the plan each belongs to.
@@ -638,6 +615,13 @@ async fn get_snapshots(State(app): State<App>, Path(id): Path<String>) -> Respon
         .into_iter()
         .flatten()
         .filter(|item| item.is_object())
+        // The configuration's own snapshots (recovery.rs) are not a plan's backups.
+        .filter(|item| {
+            !item
+                .get("tags")
+                .and_then(Value::as_array)
+                .is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG))
+        })
         .map(|item| {
             let tags: Vec<&str> = item
                 .get("tags")
@@ -711,7 +695,9 @@ async fn get_ls(State(app): State<App>, Path(id): Path<String>, Query(query): Qu
             "mtime": data.get("mtime"),
         }));
     };
-    let args = ["ls".to_string(), "--json".into(), "--".into(), snapshot, path.clone()];
+    let mut args = vec!["ls".to_string(), "--json".into()];
+    args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
+    args.extend(["--".into(), snapshot, path.clone()]);
     let result = {
         let _shared = parts.engine.repo_lock(&id).read_owned().await;
         parts
@@ -789,6 +775,7 @@ async fn get_download(
     if !archive.is_empty() {
         args.push(format!("--archive={archive}"));
     }
+    args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot, path.clone()]);
     let shared = parts.engine.repo_lock(&id).read_owned().await;
     let Ok((mut running, redact)) = parts.restic.spawn(&target, &args, None) else {
@@ -939,93 +926,199 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
 }
 
 // ---------------------------
-//   test_remote_now
+//   test_storage_now
 // ---------------------------
-/// List the top of a remote; record and return the outcome.
-async fn test_remote_now(parts: &Arc<Parts>, remote_id: &str) -> Value {
-    let Some(remote) = parts.store.config().remote(remote_id).cloned() else {
+/// Reach a storage; record and return the outcome.
+///
+/// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
+/// TCP connection. rclone: rclone lists its top.
+async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
+    let config = parts.store.config();
+    let Some(storage) = config.storage(storage_id).cloned() else {
         return json!({"state": "failed", "code": "not_found"});
     };
-    let fingerprint = parts.store.fingerprint("remote", remote_id);
-    let code = match parts.rclone.test(&remote).await {
+    let fingerprint = parts.store.fingerprint("storage", storage_id);
+    let result: Result<(), (String, String)> = match storage.kind.as_str() {
+        "local" => {
+            let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
+            match blocking(move || {
+                check_local_repo(&location, &roots)
+                    .map_err(|e| e.code.to_string())
+                    .and_then(|()| {
+                        if std::path::Path::new(&location).is_dir() {
+                            Ok(())
+                        } else {
+                            Err("storage_missing".to_string())
+                        }
+                    })
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(code)) => Err((code, storage.location.clone())),
+                Err(_) => Err(("internal_error".into(), String::new())),
+            }
+        }
+        "rest" => reach(&storage.location).await,
+        _ => match config.remote(&storage.id) {
+            Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
+                let secrets: Vec<String> = parts
+                    .store
+                    .vault()
+                    .storage_secrets(&storage.id, &storage.secret_names)
+                    .into_values()
+                    .collect();
+                (err.code.to_string(), Redactor::new(secrets).apply(&err.text))
+            }),
+            None => Err(("not_found".into(), String::new())),
+        },
+    };
+    let code = match result {
         Ok(()) => String::new(),
-        Err(err) => {
-            let secrets: Vec<String> = parts
-                .store
-                .vault()
-                .remote_secrets(&remote.id, &remote.secret_names)
-                .into_values()
-                .collect();
-            parts.logs.add(
-                SOURCE_RCLONE,
-                &format!("Test of {} failed: {}", remote.name, Redactor::new(secrets).apply(&err.text)),
-            );
-            err.code.to_string()
+        Err((code, text)) => {
+            parts
+                .logs
+                .add(SOURCE_RCLONE, &format!("Test of {} failed: {code} {text}", storage.name));
+            code
         }
     };
-    let (store, id) = (Arc::clone(&parts.store), remote_id.to_string());
+    let (store, id) = (Arc::clone(&parts.store), storage_id.to_string());
     blocking(move || {
-        store.record_test("remote", &id, code.is_empty(), &code, Some(fingerprint));
-        store.tested("remote", &id)
+        store.record_test("storage", &id, code.is_empty(), &code, Some(fingerprint));
+        store.tested("storage", &id)
     })
     .await
     .unwrap_or_default()
 }
 
 // ---------------------------
-//   save_new_remote
+//   reach
 // ---------------------------
-/// Add an rclone remote.
-async fn save_new_remote(State(app): State<App>, body: Bytes) -> Response {
-    write_remote(&app, None, &body).await
+/// Open a TCP connection to the host and port of an http(s) address, within TEST_TIMEOUT.
+async fn reach(address: &str) -> Result<(), (String, String)> {
+    let parsed = url::Url::parse(address).map_err(|_| ("location_invalid".to_string(), String::new()))?;
+    let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match tokio::time::timeout(TEST_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(("storage_unreachable".into(), err.to_string())),
+        Err(_) => Err(("test_timeout".into(), String::new())),
+    }
 }
 
 // ---------------------------
-//   save_remote
+//   save_new_storage
 // ---------------------------
-/// Change an rclone remote.
-async fn save_remote(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+/// Add a storage.
+async fn save_new_storage(State(app): State<App>, body: Bytes) -> Response {
+    write_storage(&app, None, &body).await
+}
+
+// ---------------------------
+//   save_storage
+// ---------------------------
+/// Change a storage.
+async fn save_storage(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     if !ID.is_match(&id) {
         return error(404, "not_found");
     }
-    write_remote(&app, Some(&id), &body).await
+    write_storage(&app, Some(&id), &body).await
 }
 
 // ---------------------------
-//   write_remote
+//   write_storage
 // ---------------------------
-/// Add or change an rclone remote, then test it.
-async fn write_remote(app: &App, id: Option<&str>, body: &Bytes) -> Response {
+/// Add or change a storage, then test it.
+async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
     let data = match read_json(body) {
         Ok(data) => data,
         Err(response) => return response,
     };
-    let remote = match app.parts.store.save_remote(id, &data).await {
-        Ok(remote) => remote,
+    let storage = match app.parts.store.save_storage(id, &data).await {
+        Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
     };
-    let tested = test_remote_now(&app.parts, &remote.id).await;
+    let tested = test_storage_now(&app.parts, &storage.id).await;
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"remote": remote, "tested": tested}))).into_response()
+    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
 }
 
 // ---------------------------
-//   test_remote
+//   test_storage
 // ---------------------------
-/// Test an rclone remote now.
-async fn test_remote(State(app): State<App>, Path(id): Path<String>) -> Response {
-    if app.parts.store.config().remote(&id).is_none() {
+/// Test a storage now.
+async fn test_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if app.parts.store.config().storage(&id).is_none() {
         return error(404, "not_found");
     }
-    Json(test_remote_now(&app.parts, &id).await).into_response()
+    Json(test_storage_now(&app.parts, &id).await).into_response()
 }
 
 // ---------------------------
-//   delete_remote
+//   get_storage_folders
 // ---------------------------
-/// Remove an rclone remote.
-async fn delete_remote(State(app): State<App>, Path(id): Path<String>) -> Response {
-    match app.parts.store.delete_remote(&id).await {
+/// The folders directly in a path of a storage ("" for its top), for the plan's path picker,
+/// and whether that path already holds a restic repository. A REST server cannot be listed.
+async fn get_storage_folders(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let config = app.parts.store.config();
+    let Some(storage) = config.storage(&id).cloned() else {
+        return error(404, "not_found");
+    };
+    let path = match self::query(&query, "path") {
+        "" => String::new(),
+        wanted => match check_repo_path(wanted) {
+            Ok(clean) => clean,
+            Err(code) => return error(400, code),
+        },
+    };
+    let listed = match storage.kind.as_str() {
+        "local" => {
+            let (location, roots, wanted) = (storage.location.clone(), app.parts.store.roots.repo.clone(), path.clone());
+            match blocking(move || paths::list_folder(&location, &wanted, &roots, FOLDER_LIMIT)).await {
+                Ok(found) => found.map_err(|err| err.code.to_string()),
+                Err(response) => return response,
+            }
+        }
+        "rclone" => match config.remote(&storage.id) {
+            Some(remote) => app.parts.rclone.list(remote, &path, FOLDER_LIMIT).await.map_err(|err| {
+                let secrets: Vec<String> = app
+                    .parts
+                    .store
+                    .vault()
+                    .storage_secrets(&storage.id, &storage.secret_names)
+                    .into_values()
+                    .collect();
+                let text = Redactor::new(secrets).apply(&err.text);
+                app.parts
+                    .logs
+                    .add(SOURCE_RCLONE, &format!("Listing {} of {} failed: {text}", path, storage.name));
+                err.code.to_string()
+            }),
+            None => Err("not_found".to_string()),
+        },
+        _ => Err("browse_unsupported".to_string()),
+    };
+    match listed {
+        Ok((entries, more)) => {
+            let repo =
+                entries.iter().any(|(n, dir)| n == "config" && !dir) && entries.iter().any(|(n, dir)| n == "keys" && *dir);
+            let folders: Vec<&String> = entries.iter().filter(|(_, dir)| *dir).map(|(n, _)| n).collect();
+            Json(json!({"path": path, "folders": folders, "truncated": more, "repo": repo})).into_response()
+        }
+        Err(code) => error(400, &code),
+    }
+}
+
+// ---------------------------
+//   delete_storage
+// ---------------------------
+/// Remove a storage; its data stays.
+async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    match app.parts.store.delete_storage(&id).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => store_error(&app.parts, err),
     }
@@ -1053,16 +1146,39 @@ async fn save_plan(State(app): State<App>, Path(id): Path<String>, body: Bytes) 
 // ---------------------------
 //   write_plan
 // ---------------------------
-/// Add or change a plan.
+/// Add or change a plan, then test its repositories: a new one (or one at a new address) is created when there is none.
 async fn write_plan(app: &App, id: Option<&str>, body: &Bytes) -> Response {
+    let parts = &app.parts;
     let data = match read_json(body) {
         Ok(data) => data,
         Err(response) => return response,
     };
-    match app.parts.store.save_plan(id, &data).await {
-        Ok(plan) => (if id.is_none() { StatusCode::CREATED } else { StatusCode::OK }, Json(plan)).into_response(),
-        Err(err) => store_error(&app.parts, err),
+    let before: HashMap<String, String> = parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .map(|r| (r.id.clone(), r.url.clone()))
+        .collect();
+    let plan = match parts.store.save_plan(id, &data).await {
+        Ok(plan) => plan,
+        Err(err) => return store_error(parts, err),
+    };
+    let repos: Vec<(String, String)> = parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .filter(|r| r.plan == plan.id)
+        .map(|r| (r.id.clone(), r.url.clone()))
+        .collect();
+    let mut tested = serde_json::Map::new();
+    for (repo_id, url) in repos {
+        let init = before.get(&repo_id) != Some(&url);
+        tested.insert(repo_id.clone(), test_and_record(parts, &repo_id, init).await);
     }
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
 }
 
 // ---------------------------
@@ -1089,7 +1205,7 @@ async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, St
     let Some(plan) = app.parts.store.config().plan(&id).cloned() else {
         return error(404, "not_found");
     };
-    submit(&app.parts, kind, &plan.repo, Some(&plan.id), Value::Null).await
+    submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
 }
 
 // ---------------------------
@@ -1197,6 +1313,75 @@ async fn get_cron(Query(query): Query<HashMap<String, String>>) -> Response {
 }
 
 // ---------------------------
+//   get_dashboard
+// ---------------------------
+/// The dashboard over the last days (1 to dashboard::MAX_DAYS, 30 by default).
+async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let days = match self::query(&query, "days") {
+        "" => 30,
+        text => match text.parse::<i64>() {
+            Ok(days) if (1..=dashboard::MAX_DAYS).contains(&days) => days,
+            _ => return error(400, "days_invalid"),
+        },
+    };
+    let config = app.parts.store.config();
+    let history = Arc::clone(&app.parts.history);
+    let now = history::now();
+    let found = blocking(move || {
+        #[allow(clippy::cast_precision_loss)]
+        let since = now - (days * 86400) as f64;
+        let backups = history.ended_since(BACKUP, since, DASHBOARD_ROWS)?;
+        let mut last = BTreeMap::new();
+        for plan in &config.plans {
+            let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
+            let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
+            last.insert(plan.id.clone(), (ended, good));
+        }
+        let mut summary = dashboard::summary(&config, &backups, &last, now, days);
+        // The last size measured of each plan's repository, older than the range too.
+        for entry in summary["plans"].as_array_mut().into_iter().flatten() {
+            let id = entry["id"].as_str().unwrap_or_default().to_string();
+            let stats = history.get_meta(&format!("stats:{id}"))?;
+            entry["size"] = stats
+                .and_then(|s| serde_json::from_str::<Value>(&s).ok())
+                .and_then(|s| s.get("total_size").cloned())
+                .unwrap_or(Value::Null);
+        }
+        Ok::<_, rusqlite::Error>(summary)
+    })
+    .await;
+    match found {
+        Ok(Ok(summary)) => Json(summary).into_response(),
+        Ok(Err(_)) => error(500, "internal_error"),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
+//   get_calendar
+// ---------------------------
+/// The scheduled runs from from to to (timestamps; at most dashboard::CALENDAR_SPAN apart).
+async fn get_calendar(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let stamp = |name: &str| {
+        self::query(&query, name)
+            .parse::<i64>()
+            .ok()
+            .filter(|t| (0..=MAX_STAMP).contains(t))
+    };
+    let (Some(from), Some(to)) = (stamp("from"), stamp("to")) else {
+        return error(400, "range_invalid");
+    };
+    if to < from {
+        return error(400, "range_invalid");
+    }
+    let config = app.parts.store.config();
+    match blocking(move || dashboard::calendar(&config, from, to)).await {
+        Ok(found) => Json(found).into_response(),
+        Err(response) => response,
+    }
+}
+
+// ---------------------------
 //   get_browse
 // ---------------------------
 /// The subfolders of a folder inside BACKUP_ROOTS, for the path picker.
@@ -1233,6 +1418,11 @@ async fn post_key(State(app): State<App>, body: Bytes) -> Response {
     let given = data.get("new").and_then(Value::as_str);
     if data.get("new").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return error(400, "key_too_short");
+    }
+    // Changing a global key that exists touches every repository on it: the phrase must be typed.
+    let changing = !app.parts.store.vault().global_password().is_empty();
+    if changing && data.get("confirm").and_then(Value::as_str) != Some(keys::CHANGE_PHRASE) {
+        return error(400, "confirm_phrase");
     }
     match keys::change_global(&app.parts.engine, given).await {
         Ok(mut report) => {
@@ -1303,6 +1493,137 @@ async fn post_key_reveal(State(app): State<App>, body: Bytes) -> Response {
     };
     parts.logs.add(SOURCE_AUDIT, &format!("Encryption key shown ({which})"));
     Json(json!({"key": key})).into_response()
+}
+
+// ---------------------------
+//   post_recovery_kit
+// ---------------------------
+/// The recovery kit (re-authenticated), dated now.
+async fn post_recovery_kit(State(app): State<App>) -> Response {
+    let parts = &app.parts;
+    if parts.store.vault().global_password().is_empty() {
+        return error(409, "global_key_unset");
+    }
+    let mut kit = recovery::kit(&parts.store.config(), &parts.store.vault(), &parts.host);
+    kit["created"] = json!(history::now());
+    parts.logs.add(SOURCE_AUDIT, "Recovery kit shown");
+    Json(kit).into_response()
+}
+
+// ---------------------------
+//   post_recovery_kit_saved
+// ---------------------------
+/// Note that the kit was saved: its fingerprint must be the current kit's.
+async fn post_recovery_kit_saved(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let given = data.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
+    let current = recovery::kit(&parts.store.config(), &parts.store.vault(), &parts.host);
+    if given.is_empty() || current["fingerprint"] != given {
+        return error(409, "kit_changed");
+    }
+    if let Err(err) = parts.store.set_kit_saved(given).await {
+        return store_error(parts, err);
+    }
+    parts.logs.add(SOURCE_AUDIT, "Recovery kit saved");
+    Json(recovery::state(&parts.store.config(), &parts.store.vault(), &parts.host)).into_response()
+}
+
+// ---------------------------
+//   post_recovery_restore
+// ---------------------------
+/// Bring back the configuration saved in a repository (re-authenticated), on an install without
+/// plans: {storage (one set up here), path, key (the global key), keys (own keys, from the kit)}.
+async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    if !parts.store.config().plans.is_empty() {
+        return error(409, "config_not_empty");
+    }
+    let key = data.get("key").and_then(Value::as_str).unwrap_or_default().to_string();
+    let own_keys: Option<BTreeMap<String, String>> = match data.get("keys") {
+        None | Some(Value::Null) => Some(BTreeMap::new()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(id, k)| k.as_str().map(|k| (id.clone(), k.to_string())))
+            .collect(),
+        Some(_) => None,
+    };
+    let Some(own_keys) = own_keys else {
+        return error(400, "keys_invalid");
+    };
+    if key.is_empty() {
+        return error(400, "key_required");
+    }
+    let Some(storage) = data
+        .get("storage")
+        .and_then(Value::as_str)
+        .and_then(|id| parts.store.config().storage(id).cloned())
+    else {
+        return error(404, "storage_unknown");
+    };
+    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
+        Ok(path) => path,
+        Err(code) => return error(400, code),
+    };
+    let target = Target {
+        url: storage.repo_url(&path),
+        password: key.clone(),
+        env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
+        options: Vec::new(),
+        limit_upload: storage.limit_upload,
+        limit_download: storage.limit_download,
+    };
+    let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
+    match blocking(move || check_local_repo(&url, &roots)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return error(409, err.code),
+        Err(response) => return response,
+    }
+    let cancel = CancellationToken::new();
+    let tag = format!("--tag={CONFIG_TAG}");
+    let found = parts.restic.json(&target, &["snapshots", &tag, "--latest=1"], &cancel).await;
+    let snapshot = match found {
+        Ok(list) => list
+            .as_array()
+            .and_then(|l| l.last())
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string),
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let Some(snapshot) = snapshot else {
+        return error(404, "config_backup_missing");
+    };
+    let args = ["dump".to_string(), snapshot, format!("/{}", recovery::BUNDLE_FILE)];
+    let dumped = match parts.restic.run(&target, &args, None, None, None, true, &cancel).await {
+        Ok(outcome) if outcome.exit_code == EXIT_OK => outcome.stdout,
+        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let opened = blocking(move || recovery::unseal(&dumped, &key).map(|bundle| (bundle, key))).await;
+    let (bundle, key) = match opened {
+        Ok(Ok(found)) => found,
+        Ok(Err(recovery::SealError::WrongKey)) => return error(409, "config_key_wrong"),
+        Ok(Err(recovery::SealError::Format)) => return error(409, "config_backup_invalid"),
+        Err(response) => return response,
+    };
+    match parts.store.restore_bundle(&bundle, &key, &own_keys).await {
+        Ok(summary) => {
+            parts.logs.add(
+                SOURCE_AUDIT,
+                &format!("Configuration restored from {} ({path})", storage.name),
+            );
+            Json(summary).into_response()
+        }
+        Err(err) => store_error(parts, err),
+    }
 }
 
 // ---------------------------
@@ -1585,24 +1906,24 @@ pub mod tests {
     async fn guards_the_socket() {
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path(), Some(vec![u32::MAX - 1]), false).await;
-        let (status, _, body) = call(&core.socket, "GET", "/api/status", &[], "").await;
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/status", &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("forbidden")));
         core.stop.cancel();
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path(), Some(vec![nix::unistd::getuid().as_raw()]), false).await;
         assert_eq!(call(&core.socket, "GET", "/healthz", &[], "").await.2, b"ok");
-        let (status, _, body) = call(&core.socket, "POST", "/api/key/reveal", &[], "{}").await;
+        let (status, _, body) = call(&core.socket, "POST", "/api/v1/key/reveal", &[], "{}").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
         let (status, _, body) = call(
             &core.socket,
             "POST",
-            "/api/key/reveal",
+            "/api/v1/key/reveal",
             &[(HEADER_REAUTH, "1"), (HEADER_USER, "ann\"x")],
             "{}",
         )
         .await;
         assert_eq!((status, parsed(&body)["key"].clone()), (200, json!("global-key-123")));
-        let (status, _, _) = call(&core.socket, "POST", "/api/key/reveal", &[(HEADER_REAUTH, "1")], "{").await;
+        let (status, _, _) = call(&core.socket, "POST", "/api/v1/key/reveal", &[(HEADER_REAUTH, "1")], "{").await;
         assert_eq!(status, 400);
         let audit: Vec<String> = core
             .parts
@@ -1616,7 +1937,7 @@ pub mod tests {
         assert!(audit.iter().any(|l| l == "Encryption key shown (global)"));
         assert_eq!(call(&core.socket, "GET", "/nothing", &[], "").await.0, 404);
         let big = "x".repeat(MAX_BODY + 1);
-        assert_eq!(call(&core.socket, "PUT", "/api/settings", &[], &big).await.0, 413);
+        assert_eq!(call(&core.socket, "PUT", "/api/v1/settings", &[], &big).await.0, 413);
         core.stop.cancel();
     }
 
@@ -1638,85 +1959,131 @@ pub mod tests {
         let dir = tempfile::tempdir().unwrap();
         let core = start(dir.path(), None, false).await;
         let socket = &core.socket;
-        let url = dir.path().join("repos/main").to_string_lossy().into_owned();
-        // Without init the test fails; with it the repository is made.
-        let (status, _, body) = call(
-            socket,
-            "POST",
-            "/api/repos",
-            &[],
-            &json!({"name": "Main", "url": url}).to_string(),
-        )
-        .await;
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        // A storage whose folder is missing fails its test; once made, it passes.
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
         assert_eq!(status, 201);
         let body = parsed(&body);
-        assert_eq!(body["tested"]["state"], "failed");
-        let id = body["repo"]["id"].as_str().unwrap().to_string();
-        let (status, _, body) = call(
-            socket,
-            "PUT",
-            &format!("/api/repos/{id}"),
-            &[],
-            &json!({"name": "Main", "url": url, "init": true}).to_string(),
-        )
-        .await;
+        assert_eq!(body["tested"]["code"], "storage_missing");
+        let storage = body["storage"]["id"].as_str().unwrap().to_string();
+        std::fs::create_dir_all(&location).unwrap();
+        let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{storage}"), &[], &document).await;
         assert_eq!((status, parsed(&body)["tested"]["state"].clone()), (200, json!("ok")));
         assert_eq!(
-            parsed(&call(socket, "POST", &format!("/api/repos/{id}/test"), &[], "").await.2)["state"],
+            parsed(
+                &call(socket, "POST", &format!("/api/v1/storages/{storage}/test"), &[], "")
+                    .await
+                    .2
+            )["state"],
             "ok"
         );
-        assert_eq!(call(socket, "PUT", "/api/repos/BAD", &[], "{}").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/repos", &[], "[1]").await.0, 400);
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/test", &[], "").await.0, 404);
-        // A plan, run now.
+        assert_eq!(call(socket, "PUT", "/api/v1/storages/BAD", &[], "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/storages", &[], "[1]").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/v1/storages/zzzz9999/test", &[], "").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/test", &[], "").await.0, 404);
+        // A plan: its repository is made when it is saved; then it runs now.
         std::fs::create_dir_all(dir.path().join("data")).unwrap();
         std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
         let data = dir.path().join("data").to_string_lossy().into_owned();
         let (status, _, body) = call(
             socket,
             "POST",
-            "/api/plans",
+            "/api/v1/plans",
             &[],
-            &json!({"name": "Data", "repo": id, "paths": [data], "schedule": "0 3 * * *"}).to_string(),
+            &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data], "schedule": "0 3 * * *"}).to_string(),
         )
         .await;
-        assert_eq!(status, 201);
-        let plan = parsed(&body)["id"].as_str().unwrap().to_string();
-        let (status, _, body) = call(socket, "POST", &format!("/api/plans/{plan}/run"), &[], "").await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let body = parsed(&body);
+        let plan = body["plan"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["tested"][&plan]["state"], "ok", "{body}");
+        let id = plan.clone();
+        assert_eq!(
+            parsed(&call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await.2)["state"],
+            "ok"
+        );
+        // Its folder in the storage, which now holds a repository.
+        let folders = |path: &str| format!("/api/v1/storages/{storage}/folders?path={path}");
+        let top = parsed(&call(socket, "GET", &folders(""), &[], "").await.2);
+        assert_eq!((top["folders"].clone(), top["repo"].clone()), (json!(["main"]), json!(false)));
+        assert_eq!(parsed(&call(socket, "GET", &folders("main"), &[], "").await.2)["repo"], true);
+        assert_eq!(call(socket, "GET", &folders("..%2Fx"), &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", &folders("missing"), &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/storages/zzzz9999/folders", &[], "").await.0, 404);
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+                .await
+                .0,
+            409
+        );
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
         assert_eq!(status, 202);
         let op = parsed(&body)["id"].as_i64().unwrap();
         idle(&core).await;
-        let (_, _, body) = call(socket, "GET", &format!("/api/operations/{op}"), &[], "").await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await;
         assert_eq!(parsed(&body)["status"], SUCCESS);
+        // The backup, and the recovery key added when the repository was created.
+        let kinds: Vec<Value> = parsed(&call(socket, "GET", "/api/v1/operations?limit=5", &[], "").await.2)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|o| o["kind"].clone())
+            .collect();
+        assert_eq!(kinds, [json!("backup"), json!("recovery")]);
+        // The dashboard and the calendar.
+        let board = parsed(&call(socket, "GET", "/api/v1/dashboard?days=7", &[], "").await.2);
         assert_eq!(
-            parsed(&call(socket, "GET", "/api/operations?limit=5", &[], "").await.2)
+            (board["backups"].clone(), board["success_rate"].clone()),
+            (json!(1), json!(1.0))
+        );
+        assert_eq!(board["days"].as_array().unwrap().len(), 7);
+        assert_eq!(board["plans"][0]["state"], "ok");
+        assert_eq!(board["plans"][0]["size"], 1234);
+        assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
+        assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
+        #[allow(clippy::cast_possible_truncation)]
+        let now = history::now() as i64;
+        let (status, _, body) = call(
+            socket,
+            "GET",
+            &format!("/api/v1/calendar?from={now}&to={}", now + 86400),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(
+            parsed(&body)["runs"]
                 .as_array()
                 .unwrap()
-                .len(),
-            1
+                .iter()
+                .any(|r| r["kind"] == "backup" && r["plan"] == json!(plan))
         );
-        assert_eq!(call(socket, "GET", "/api/operations?before=x", &[], "").await.0, 400);
-        assert_eq!(call(socket, "GET", "/api/operations/x", &[], "").await.0, 400);
-        assert_eq!(call(socket, "GET", "/api/operations/999", &[], "").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/operations/999/cancel", &[], "").await.0, 404);
+        assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5&to=4", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/operations?before=x", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/operations/x", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/operations/999", &[], "").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/operations/999/cancel", &[], "").await.0, 404);
         assert_eq!(
-            call(socket, "POST", &format!("/api/plans/{plan}/other"), &[], "").await.0,
+            call(socket, "POST", &format!("/api/v1/plans/{plan}/other"), &[], "").await.0,
             404
         );
         assert_eq!(
             call(
                 socket,
                 "PUT",
-                &format!("/api/plans/{plan}"),
+                &format!("/api/v1/plans/{plan}"),
                 &[],
-                &json!({"name": "Data", "repo": id, "paths": [data]}).to_string()
+                &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data]}).to_string()
             )
             .await
             .0,
             200
         );
         // Status and metrics.
-        let status = parsed(&call(socket, "GET", "/api/status", &[], "").await.2);
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
         assert_eq!(status["plans"][0]["last"]["status"], SUCCESS);
         assert_eq!(status["checks"][0]["code"], "x");
         let (_, _, metrics) = call(socket, "GET", "/metrics", &[], "").await;
@@ -1725,16 +2092,16 @@ pub mod tests {
             metrics.contains(&format!("quickrest_backup_last_status{{plan=\"Data\",id=\"{plan}\"}} 0")),
             "{metrics}"
         );
-        assert!(metrics.contains("quickrest_repo_tested{repo=\"Main\""));
+        assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
         // Snapshots, listing, download, restore.
-        let (_, _, body) = call(socket, "GET", &format!("/api/repos/{id}/snapshots"), &[], "").await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
         let snapshots = parsed(&body);
         assert_eq!(snapshots[0]["plan"], plan);
         let snapshot = snapshots[0]["id"].as_str().unwrap().to_string();
         let (status, _, body) = call(
             socket,
             "GET",
-            &format!("/api/repos/{id}/ls?snapshot={snapshot}&path={data}"),
+            &format!("/api/v1/repos/{id}/ls?snapshot={snapshot}&path={data}"),
             &[],
             "",
         )
@@ -1742,7 +2109,7 @@ pub mod tests {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert_eq!(parsed(&body)["entries"][0]["name"], "f.txt");
         assert_eq!(
-            call(socket, "GET", &format!("/api/repos/{id}/ls?snapshot=-x"), &[], "")
+            call(socket, "GET", &format!("/api/v1/repos/{id}/ls?snapshot=-x"), &[], "")
                 .await
                 .0,
             400
@@ -1751,7 +2118,7 @@ pub mod tests {
             call(
                 socket,
                 "GET",
-                &format!("/api/repos/{id}/ls?snapshot=latest&path=a/../b"),
+                &format!("/api/v1/repos/{id}/ls?snapshot=latest&path=a/../b"),
                 &[],
                 ""
             )
@@ -1763,7 +2130,7 @@ pub mod tests {
         let (status, headers, body) = call(
             socket,
             "GET",
-            &format!("/api/repos/{id}/download?snapshot={snapshot}&path={file}"),
+            &format!("/api/v1/repos/{id}/download?snapshot={snapshot}&path={file}"),
             &[],
             "",
         )
@@ -1779,7 +2146,7 @@ pub mod tests {
             call(
                 socket,
                 "GET",
-                &format!("/api/repos/{id}/download?snapshot=latest&archive=rar"),
+                &format!("/api/v1/repos/{id}/download?snapshot=latest&archive=rar"),
                 &[],
                 ""
             )
@@ -1790,7 +2157,7 @@ pub mod tests {
         let (status, _, _) = call(
             socket,
             "GET",
-            &format!("/api/repos/{id}/download?snapshot=latest&path=/missing"),
+            &format!("/api/v1/repos/{id}/download?snapshot=latest&path=/missing"),
             &[],
             "",
         )
@@ -1803,7 +2170,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!([file]), &root)
             )
@@ -1816,7 +2183,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!([]), &root)
             )
@@ -1828,7 +2195,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!(["a/../b"]), &root)
             )
@@ -1840,7 +2207,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &restore(json!(["/"]), "/etc")
             )
@@ -1849,14 +2216,16 @@ pub mod tests {
             400
         );
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/restore"), &[], "[]").await.0,
+            call(socket, "POST", &format!("/api/v1/repos/{id}/restore"), &[], "[]")
+                .await
+                .0,
             400
         );
         assert_eq!(
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 "{\"snapshot\": \"-\"}"
             )
@@ -1868,7 +2237,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/restore"),
+                &format!("/api/v1/repos/{id}/restore"),
                 &[],
                 &json!({"snapshot": "latest", "paths": ["/"]}).to_string()
             )
@@ -1876,35 +2245,41 @@ pub mod tests {
             .0,
             400
         );
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/restore", &[], "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/restore", &[], "{}").await.0, 404);
         // Repository operations and a duplicate.
-        assert_eq!(call(socket, "POST", &format!("/api/repos/{id}/stats"), &[], "").await.0, 202);
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/repos/{id}/stats"), &[], "").await.0,
+            202
+        );
         idle(&core).await;
         let lock = core.parts.engine.repo_lock(&id);
         let held = lock.write_owned().await;
-        assert_eq!(call(socket, "POST", &format!("/api/repos/{id}/prune"), &[], "").await.0, 202);
-        let (status, _, body) = call(socket, "POST", &format!("/api/repos/{id}/prune"), &[], "").await;
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await.0,
+            202
+        );
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("already_queued")));
         let running = parsed(&body)["operation"]["id"].as_i64().unwrap();
         assert_eq!(
-            call(socket, "POST", &format!("/api/operations/{running}/cancel"), &[], "")
+            call(socket, "POST", &format!("/api/v1/operations/{running}/cancel"), &[], "")
                 .await
                 .0,
             200
         );
         drop(held);
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/nothing"), &[], "").await.0,
+            call(socket, "POST", &format!("/api/v1/repos/{id}/nothing"), &[], "").await.0,
             404
         );
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/check", &[], "").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/check", &[], "").await.0, 404);
         // Forget chosen snapshots.
         let forget = |ids: Value| json!({"snapshots": ids}).to_string();
         assert_eq!(
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/snapshots/forget"),
+                &format!("/api/v1/repos/{id}/snapshots/forget"),
                 &[],
                 &forget(json!(["latest"]))
             )
@@ -1916,7 +2291,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/snapshots/forget"),
+                &format!("/api/v1/repos/{id}/snapshots/forget"),
                 &[],
                 &forget(json!([]))
             )
@@ -1928,7 +2303,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/snapshots/forget"),
+                &format!("/api/v1/repos/{id}/snapshots/forget"),
                 &[],
                 &forget(json!([snapshot]))
             )
@@ -1938,16 +2313,246 @@ pub mod tests {
         );
         idle(&core).await;
         assert_eq!(
-            call(socket, "POST", "/api/repos/zzzz9999/snapshots/forget", &[], "{}")
+            call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/forget", &[], "{}")
                 .await
                 .0,
             404
         );
-        // Delete: plan first (a repository in use cannot go).
-        assert_eq!(call(socket, "DELETE", &format!("/api/repos/{id}"), &[], "").await.0, 409);
-        assert_eq!(call(socket, "DELETE", &format!("/api/plans/{plan}"), &[], "").await.0, 200);
-        assert_eq!(call(socket, "DELETE", &format!("/api/plans/{plan}"), &[], "").await.0, 404);
-        assert_eq!(call(socket, "DELETE", &format!("/api/repos/{id}"), &[], "").await.0, 200);
+        // Delete: plan first (a storage in use cannot go).
+        assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
+        assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+                .await
+                .0,
+            404
+        );
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn recovery_kit() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let reauth = [(HEADER_REAUTH, "1")];
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&data).unwrap();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "R", "storage": storage, "path": "r", "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        // The new repository got its recovery key.
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        let state = parsed(&body)["recovery_kit"].clone();
+        assert_eq!(state, json!({"state": "unsaved", "missing_recovery_keys": []}));
+        // The kit needs the password again.
+        assert_eq!(call(socket, "POST", "/api/v1/recovery-kit", &[], "").await.0, 403);
+        let (status, _, body) = call(socket, "POST", "/api/v1/recovery-kit", &reauth, "").await;
+        assert_eq!(status, 200);
+        let kit = parsed(&body);
+        assert_eq!(kit["repositories"][0]["id"], id);
+        let recovery_key = kit["repositories"][0]["recovery_key"].as_str().unwrap().to_string();
+        assert_eq!(recovery_key.len(), keys::GENERATED_LENGTH);
+        assert!(kit["created"].is_number());
+        let saved = |fingerprint: &str| json!({"fingerprint": fingerprint}).to_string();
+        assert_eq!(
+            call(socket, "POST", "/api/v1/recovery-kit/saved", &[], &saved("0000"))
+                .await
+                .0,
+            409
+        );
+        assert_eq!(call(socket, "POST", "/api/v1/recovery-kit/saved", &[], "{").await.0, 400);
+        let fingerprint = kit["fingerprint"].as_str().unwrap();
+        let (status, _, body) = call(socket, "POST", "/api/v1/recovery-kit/saved", &[], &saved(fingerprint)).await;
+        assert_eq!((status, parsed(&body)["state"].clone()), (200, json!("saved")));
+        // Asked again, the recovery key stays the one in the kit.
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/recovery"), &[], "").await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        idle(&core).await;
+        assert_eq!(core.parts.store.vault().recovery_key(&id), recovery_key);
+        // The recovery key opens the repository.
+        let repo = core.parts.store.config().repo(&id).unwrap().clone();
+        let mut target = core.parts.store.target(&repo, None).unwrap();
+        target.password = recovery_key;
+        let opened = core
+            .parts
+            .restic
+            .run(
+                &target,
+                &["cat".into(), "config".into()],
+                None,
+                None,
+                None,
+                true,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(opened.exit_code, EXIT_OK);
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
+        assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn configuration_saved_and_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let reauth = [(HEADER_REAUTH, "1")];
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "Saved", "storage": storage, "path": "s", "paths": [data]}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        idle(&core).await;
+        // A backup saves the configuration; a second one, unchanged, does not again.
+        for _ in 0..2 {
+            call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+            idle(&core).await;
+        }
+        let repo = core.parts.store.config().repo(&plan).unwrap().clone();
+        let target = core.parts.store.target(&repo, None).unwrap();
+        let cancel = CancellationToken::new();
+        let all = core.parts.restic.json(&target, &["snapshots"], &cancel).await.unwrap();
+        let saved: Vec<&Value> = all
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| s["tags"].as_array().unwrap().contains(&json!(CONFIG_TAG)))
+            .collect();
+        assert_eq!(saved.len(), 1);
+        // A restore test of the plan's newest snapshot shows in the status.
+        let (status, _, _) = call(socket, "POST", &format!("/api/v1/repos/{plan}/verify"), &[], "").await;
+        assert_eq!(status, 202);
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(parsed(&body)["plans"][0]["verified"]["files"], 1);
+        // The page sees only the plan's snapshots.
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{plan}/snapshots"), &[], "").await;
+        assert_eq!(parsed(&body).as_array().unwrap().len(), 2);
+        // Not on an install with plans.
+        let restore = |storage: &str, path: &str, key: &str| json!({"storage": storage, "path": path, "key": key}).to_string();
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "s", "global-key-123"),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_not_empty")));
+        assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
+        // Without the password again, or with wrong values: refused.
+        assert_eq!(
+            call(socket, "POST", "/api/v1/recovery/restore", &[], &restore(&storage, "s", "k"))
+                .await
+                .0,
+            403
+        );
+        for (body, code) in [
+            (restore(&storage, "s", ""), "key_required"),
+            (restore("zzzz9999", "s", "k"), "storage_unknown"),
+            (restore(&storage, "../x", "k"), "repo_path_invalid"),
+            (
+                json!({"storage": storage, "path": "s", "key": "k", "keys": 1}).to_string(),
+                "keys_invalid",
+            ),
+        ] {
+            let (_, _, answer) = call(socket, "POST", "/api/v1/recovery/restore", &reauth, &body).await;
+            assert_eq!(parsed(&answer)["error"], code, "{body}");
+        }
+        let (status, _, _) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "s", "wrong-key-0000"),
+        )
+        .await;
+        assert_eq!(status, 502);
+        std::fs::create_dir_all(dir.path().join("repos/disk/empty")).unwrap();
+        let empty = core
+            .parts
+            .restic
+            .run(
+                &Target {
+                    url: format!("{location}/empty"),
+                    password: "global-key-123".into(),
+                    ..target.clone()
+                },
+                &["init".into()],
+                None,
+                None,
+                None,
+                false,
+                &cancel,
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty.exit_code, EXIT_OK);
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "empty", "global-key-123"),
+        )
+        .await;
+        assert_eq!(
+            (status, parsed(&body)["error"].clone()),
+            (404, json!("config_backup_missing"))
+        );
+        // Restored: the plan is back, with its ID.
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/recovery/restore",
+            &reauth,
+            &restore(&storage, "s", "global-key-123"),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        assert_eq!(parsed(&body)["plans"], 1);
+        assert_eq!(parsed(&body)["own_keys_missing"], json!([]));
+        assert_eq!(core.parts.store.config().plan(&plan).unwrap().name, "Saved");
+        assert_eq!(core.parts.store.vault().global_password(), "global-key-123");
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(audit.iter().any(|l| l.contains("Configuration restored from Disk (s)")));
         core.stop.cancel();
     }
 
@@ -1957,24 +2562,32 @@ pub mod tests {
         let core = start(dir.path(), None, true).await;
         let socket = &core.socket;
         let reauth = [(HEADER_REAUTH, "1")];
-        let url = dir.path().join("repos/k").to_string_lossy().into_owned();
+        let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+        std::fs::create_dir_all(&location).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let document = json!({"name": "K", "storage": storage, "path": "k", "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        // A generated repository key is shown once.
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/key"), &reauth, "{}").await;
+        assert_eq!(status, 200);
+        let key = parsed(&body)["key"].as_str().unwrap().to_string();
         let (_, _, body) = call(
             socket,
             "POST",
-            "/api/repos",
-            &[],
-            &json!({"name": "K", "url": url, "init": true}).to_string(),
+            "/api/v1/key/reveal",
+            &reauth,
+            &json!({"repo": id}).to_string(),
         )
         .await;
-        let id = parsed(&body)["repo"]["id"].as_str().unwrap().to_string();
-        // A generated repository key is shown once.
-        let (status, _, body) = call(socket, "POST", &format!("/api/repos/{id}/key"), &reauth, "{}").await;
-        assert_eq!(status, 200);
-        let key = parsed(&body)["key"].as_str().unwrap().to_string();
-        let (_, _, body) = call(socket, "POST", "/api/key/reveal", &reauth, &json!({"repo": id}).to_string()).await;
         assert_eq!(parsed(&body)["key"], key);
         assert_eq!(
-            call(socket, "POST", "/api/key/reveal", &reauth, "{\"repo\": \"zzzz9999\"}")
+            call(socket, "POST", "/api/v1/key/reveal", &reauth, "{\"repo\": \"zzzz9999\"}")
                 .await
                 .0,
             404
@@ -1983,7 +2596,7 @@ pub mod tests {
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/key"),
+                &format!("/api/v1/repos/{id}/key"),
                 &reauth,
                 "{\"use_global\": 1}"
             )
@@ -1992,17 +2605,17 @@ pub mod tests {
             400
         );
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/key"), &reauth, "{\"new\": 1}")
+            call(socket, "POST", &format!("/api/v1/repos/{id}/key"), &reauth, "{\"new\": 1}")
                 .await
                 .0,
             400
         );
-        assert_eq!(call(socket, "POST", "/api/repos/zzzz9999/key", &reauth, "{}").await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/key", &reauth, "{}").await.0, 404);
         assert_eq!(
             call(
                 socket,
                 "POST",
-                &format!("/api/repos/{id}/key"),
+                &format!("/api/v1/repos/{id}/key"),
                 &reauth,
                 "{\"new\": \"short\"}"
             )
@@ -2011,91 +2624,107 @@ pub mod tests {
             400
         );
         // The global key: the repository has its own, so none moves.
-        let (_, _, body) = call(socket, "POST", "/api/key", &reauth, "{}").await;
+        let generate = json!({"confirm": keys::CHANGE_PHRASE}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &generate).await;
         let body = parsed(&body);
         assert_eq!(body["repos"], json!([]));
         assert_eq!(body["key"].as_str().unwrap().len(), keys::GENERATED_LENGTH);
-        assert_eq!(call(socket, "POST", "/api/key", &reauth, "{\"new\": 5}").await.0, 400);
-        let (_, _, body) = call(socket, "POST", "/api/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
+        assert_eq!(call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": 5}").await.0, 400);
+        // Once set, changing it needs the phrase typed.
+        let (status, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("confirm_phrase")));
+        let change = json!({"new": "a-given-key-12", "confirm": keys::CHANGE_PHRASE}).to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &change).await;
         assert!(parsed(&body).get("key").is_none());
         // Protected snapshots.
         assert_eq!(
-            call(socket, "POST", &format!("/api/repos/{id}/snapshots/forget"), &[], "{}")
+            call(socket, "POST", &format!("/api/v1/repos/{id}/snapshots/forget"), &[], "{}")
                 .await
                 .0,
             403
         );
-        // Remotes.
-        let (status, _, body) = call(
-            socket,
-            "POST",
-            "/api/remotes",
-            &[],
-            &json!({"name": "box", "type": "sftp", "options": {"host": "example.com", "user": "u"}}).to_string(),
-        )
-        .await;
+        // An rclone storage: tested through its remote, named by the storage id.
+        let document =
+            json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "example.com", "user": "u"}});
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
         assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
-        let remote = parsed(&body);
-        let remote_id = remote["remote"]["id"].as_str().unwrap().to_string();
-        assert_eq!(remote["tested"]["state"], "ok");
+        let body = parsed(&body);
+        let remote = body["storage"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["tested"]["state"], "ok", "{body}");
         assert_eq!(
             parsed(
-                &call(socket, "POST", &format!("/api/remotes/{remote_id}/test"), &[], "")
+                &call(socket, "POST", &format!("/api/v1/storages/{remote}/test"), &[], "")
                     .await
                     .2
             )["state"],
             "ok"
         );
+        let listing = parsed(
+            &call(socket, "GET", &format!("/api/v1/storages/{remote}/folders"), &[], "")
+                .await
+                .2,
+        );
+        assert_eq!(
+            (listing["folders"].clone(), listing["repo"].clone()),
+            (json!([]), json!(false))
+        );
+        let document = json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "bad.example.com", "user": "u"}});
         let (_, _, body) = call(
             socket,
             "PUT",
-            &format!("/api/remotes/{remote_id}"),
+            &format!("/api/v1/storages/{remote}"),
             &[],
-            &json!({"name": "badbox", "type": "sftp", "options": {"host": "example.com", "user": "u"}}).to_string(),
+            &document.to_string(),
         )
         .await;
         assert_eq!(parsed(&body)["tested"]["state"], "failed");
-        assert_eq!(call(socket, "PUT", "/api/remotes/X", &[], "{}").await.0, 404);
-        assert_eq!(call(socket, "POST", "/api/remotes/zzzz9999/test", &[], "").await.0, 404);
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{remote}/folders"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("rclone_failed")));
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/remotes/{remote_id}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
             200
         );
         assert_eq!(
-            call(socket, "DELETE", &format!("/api/remotes/{remote_id}"), &[], "").await.0,
+            call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
             404
         );
         // Settings, notifications, cron, browse, logs, config.
         assert_eq!(
-            call(socket, "PUT", "/api/settings", &[], "{\"max_concurrent\": 2}").await.0,
+            call(socket, "PUT", "/api/v1/settings", &[], "{\"max_concurrent\": 2}")
+                .await
+                .0,
             200
         );
         assert_eq!(
-            call(socket, "PUT", "/api/settings", &[], "{\"max_concurrent\": 0}").await.0,
+            call(socket, "PUT", "/api/v1/settings", &[], "{\"max_concurrent\": 0}")
+                .await
+                .0,
             400
         );
-        assert_eq!(call(socket, "PUT", "/api/settings", &[], "x").await.0, 400);
-        let (status, _, body) = call(socket, "POST", "/api/notify/test", &[], "").await;
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "x").await.0, 400);
+        let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
         assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("notify_unset")));
         assert_eq!(
-            parsed(&call(socket, "GET", "/api/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
+            parsed(&call(socket, "GET", "/api/v1/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
                 .as_array()
                 .unwrap()
                 .len(),
             5
         );
-        assert_eq!(call(socket, "GET", "/api/cron?expr=x", &[], "").await.0, 400);
-        let data = dir.path().join("data").to_string_lossy().into_owned();
-        assert_eq!(call(socket, "GET", &format!("/api/browse?path={data}"), &[], "").await.0, 200);
-        assert_eq!(call(socket, "GET", "/api/browse?path=/etc", &[], "").await.0, 400);
+        assert_eq!(call(socket, "GET", "/api/v1/cron?expr=x", &[], "").await.0, 400);
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/browse?path={data}"), &[], "").await.0,
+            200
+        );
+        assert_eq!(call(socket, "GET", "/api/v1/browse?path=/etc", &[], "").await.0, 400);
         assert!(
-            !parsed(&call(socket, "GET", "/api/logs?since=0", &[], "").await.2)
+            !parsed(&call(socket, "GET", "/api/v1/logs?since=0", &[], "").await.2)
                 .as_array()
                 .unwrap()
                 .is_empty()
         );
-        assert_eq!(call(socket, "GET", "/api/logs?since=x", &[], "").await.0, 400);
-        let config = parsed(&call(socket, "GET", "/api/config", &[], "").await.2);
+        assert_eq!(call(socket, "GET", "/api/v1/logs?since=x", &[], "").await.0, 400);
+        let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
         assert_eq!(config["protect"], true);
         assert_eq!(config["host"], "testhost");
         assert!(config["roots"]["backup"].is_array());

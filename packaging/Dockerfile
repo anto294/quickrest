@@ -1,0 +1,40 @@
+# syntax=docker/dockerfile:1
+# The quickrest image, from the static binaries of the release (the same bytes the
+# tarballs and packages carry, with their build provenance), built by docker.yml:
+#
+#   image/amd64/{quickrest,quickrest-engine}, image/arm64/{...}
+#   docker buildx build -f packaging/Dockerfile --platform linux/amd64,linux/arm64 image/
+#
+# The core runs as root in the container (a backup reads every file mounted for it);
+# the web server, its gateway, runs as the user quickrest.
+FROM alpine:3.25.0@sha256:69447917796609cfd4bc55d0e4989e311549510ca3c5ee4eb768e25dce5f78bc
+
+ARG TARGETARCH
+ARG APP_VERSION=dev
+
+LABEL org.opencontainers.image.title="quickrest" \
+      org.opencontainers.image.description="Secure web UI for restic backups" \
+      org.opencontainers.image.source="https://github.com/anto294/quickrest" \
+      org.opencontainers.image.licenses="GPL-3.0-or-later" \
+      org.opencontainers.image.version="${APP_VERSION}"
+
+# CA certificates for the storages, time zones for the schedules, nothing else.
+RUN apk add --no-cache ca-certificates tzdata \
+    && addgroup -S quickrest \
+    && adduser -S -D -H -h /nonexistent -s /sbin/nologin -G quickrest quickrest \
+    && install -d -m 0700 /config /restore /repositories
+
+COPY --chmod=0755 ${TARGETARCH}/quickrest /usr/bin/quickrest
+COPY --chmod=0755 ${TARGETARCH}/quickrest-engine /usr/libexec/quickrest/quickrest-engine
+
+ENV CONFIG_DIR=/config \
+    ENGINE_BIN=/usr/libexec/quickrest/quickrest-engine \
+    BACKUP_ROOTS=/source \
+    RESTORE_ROOTS=/restore \
+    REPO_ROOTS=/repositories \
+    WEBUI_PORT=28470
+
+VOLUME ["/config"]
+EXPOSE 28470
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/quickrest"]

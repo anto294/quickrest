@@ -21,28 +21,55 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, sessions, TOTP, TLS (rustls) |
 | `api.rs` | The core's JSON API |
 | `config.rs` | The configuration and the only place its values are checked |
+| `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |
+| `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
+| `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine.rs` | Operations: locks per repository, one heavy operation at a time, cancellation |
+| `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans |
-| `history.rs` | History of the operations (SQLite) |
+| `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states) and the calendar of scheduled runs |
+| `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
 
+## Data model
+
+- A **storage** is a place repositories live in: `local` (a folder under `REPO_ROOTS`), `rest` (a REST server) or `rclone` (any rclone backend, SFTP and S3 included). It holds the connection and its secrets, and a limit of operations running on it at once.
+- A **plan** says what to back up, when, and where: a storage and a path in it. Each plan has its own restic repository there; each of its replicas (copies) is one more repository, on any storage.
+- **Repositories are derived** from the plans (id of the plan, or of the replica), never written on their own. Two repositories can never be the same place, nor one inside another.
+- A repository uses the global key, or its own key, chosen when it is added; only a key change moves it from one to the other.
+
+## Engine (`engine/`)
+
+restic with rclone built in, one Go binary (`quickrest-engine`) built from pinned sources by `engine/build.sh`: `quickrest-engine restic …` and `quickrest-engine rclone …`. The core starts it as a child process for every restic or rclone run, never links it. See [decisions.md](decisions.md).
+
 ## Web UI (`web/`)
 
-Plain JavaScript modules, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages). Texts come from `web/i18n/en.json`; only English is shipped for now.
+Plain JavaScript files loaded in order, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages), a strict Content Security Policy (no inline script or style). Texts come from `web/i18n/en.json`; only English is shipped for now.
+
+| File | Holds |
+|---|---|
+| `i18n.js` | Texts, language and theme pickers (shared with the login page) |
+| `icons.js` | SVG icons |
+| `ui.js` | Shared state, DOM helpers, the API, formats, toasts, dialog, side panel, fields, charts |
+| `schedule.js` | The schedule picker and schedules in words |
+| `retention.js` | Retention presets, the simulation of what is kept, the timeline |
+| `sources.js` | The tree of folders and files a plan backs up, with its excludes |
+| `views/*.js` | One file per page: dashboard, plans, plan, editor, storages, activity, settings |
+| `app.js` | Routes (`#/plans/<id>`), the sidebar, polling |
+| `login.js` | The login page and the first setup |
 
 ## Files in `CONFIG_DIR`
 
 | Path | Owner | Content |
 |---|---|---|
-| `config.json` | root | Repositories, plans, remotes, settings: no secret |
-| `secrets.json` | root | Keys, backend credentials, notification addresses |
+| `config.json` | root | Settings, storages, plans: no secret (version 2) |
+| `secrets.json` | root | Repository keys, storage credentials, notification addresses |
 | `history.db` | root | Operations |
-| `rclone/rclone.conf` | root | Written from the remotes |
+| `rclone/rclone.conf` | root | Written from the rclone storages: one remote per storage, named by its id |
 | `cache/`, `home/`, `hooks/`, `tmp/` | root | restic cache, home of restic/rclone/ssh, hook programs, temporary files |
 | `web/` | gateway | Credentials (scrypt), sessions secret, TLS certificate |
 
