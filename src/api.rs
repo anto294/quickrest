@@ -320,6 +320,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
         .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
         .route("/api/v1/repos/{repo}/ls", get(get_ls))
+        .route("/api/v1/repos/{repo}/diff", get(get_diff))
         .route("/api/v1/repos/{repo}/download", get(get_download))
         .route("/api/v1/repos/{repo}/restore", post(post_restore))
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
@@ -752,6 +753,67 @@ async fn get_ls(State(app): State<App>, Path(id): Path<String>, Query(query): Qu
     }
     entries.sort_by_key(|e| (e["type"] != "dir", e["name"].as_str().unwrap_or_default().to_lowercase()));
     Json(json!({"path": path, "entries": entries, "truncated": truncated})).into_response()
+}
+
+// ---------------------------
+//   get_diff
+// ---------------------------
+/// What changed from one snapshot to another (restic diff): each path added, removed or
+/// modified, at most LS_LIMIT, and the counts and bytes added and removed.
+async fn get_diff(State(app): State<App>, Path(id): Path<String>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let parts = &app.parts;
+    let target = match repo_target(parts, &id).await {
+        Ok(target) => target,
+        Err(response) => return response,
+    };
+    let (Some(from), Some(to)) = (
+        snapshot_id(query.get("from").map(String::as_str)).filter(|s| s != "latest"),
+        snapshot_id(query.get("to").map(String::as_str)).filter(|s| s != "latest"),
+    ) else {
+        return error(400, "snapshot_invalid");
+    };
+    let mut changes: Vec<Value> = Vec::new();
+    let mut stats = Value::Null;
+    let mut truncated = false;
+    let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+        Some("change") => {
+            if changes.len() >= LS_LIMIT {
+                truncated = true;
+                return;
+            }
+            changes.push(json!({"path": data.get("path"), "modifier": data.get("modifier")}));
+        }
+        Some("statistics") => {
+            stats = json!({
+                "changed_files": data.get("changed_files"),
+                "added": data.get("added"),
+                "removed": data.get("removed"),
+            });
+        }
+        _ => {}
+    };
+    let args = ["diff".to_string(), "--json".into(), "--".into(), from, to];
+    let result = {
+        let _shared = parts.engine.repo_lock(&id).read_owned().await;
+        parts
+            .restic
+            .run(
+                &target,
+                &args,
+                Some(&mut on_json),
+                None,
+                None,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+    };
+    match result {
+        Ok(outcome) if outcome.exit_code == EXIT_OK => {}
+        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Err(err) => return restic_error(&err.code, &err.text),
+    }
+    Json(json!({"changes": changes, "truncated": truncated, "stats": stats})).into_response()
 }
 
 // ---------------------------
@@ -2479,6 +2541,44 @@ pub mod tests {
             .0,
             400
         );
+        // What changed between two snapshots: a second backup with one more file.
+        std::fs::write(format!("{data}/g.txt"), "more").unwrap();
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
+            202
+        );
+        idle(&core).await;
+        let newest = parsed(&call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await.2)[0]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, _, body) = call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{id}/diff?from={snapshot}&to={newest}"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let diff = parsed(&body);
+        assert_eq!(diff["changes"], json!([{"path": format!("{data}/g.txt"), "modifier": "+"}]));
+        assert_eq!(
+            (diff["stats"]["added"]["files"].clone(), diff["truncated"].clone()),
+            (json!(1), json!(false))
+        );
+        for query in [
+            format!("from={snapshot}&to=latest"),
+            format!("from=-x&to={newest}"),
+            "from=&to=".into(),
+        ] {
+            assert_eq!(
+                call(socket, "GET", &format!("/api/v1/repos/{id}/diff?{query}"), &[], "")
+                    .await
+                    .0,
+                400
+            );
+        }
         let file = format!("{data}/f.txt");
         let (status, headers, body) = call(
             socket,

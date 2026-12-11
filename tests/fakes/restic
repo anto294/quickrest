@@ -195,6 +195,42 @@ def main():
                 inner = "/" + str(entry.relative_to(folder / "data" / snap["id"]))
                 kind = "dir" if entry.is_dir() else "file"
                 out({"name": entry.name, "type": kind, "path": inner, "size": entry.stat().st_size if kind == "file" else None, "struct_type": "node"})
+    elif command == "diff":
+        # The changes from the first snapshot to the second, then the statistics.
+        first, second = find(data, pos[0]), find(data, pos[1])
+        if first is None or second is None:
+            print("Fatal: no matching ID found", file=sys.stderr)
+            sys.exit(1)
+
+        def files(snap):
+            root = folder / "data" / snap["id"]
+            return {"/" + str(e.relative_to(root)): e.read_bytes() for e in root.rglob("*") if e.is_file()}
+
+        old_files, new_files = files(first), files(second)
+        added = removed = 0
+        for path in sorted(set(old_files) | set(new_files)):
+            if path not in old_files:
+                modifier = "+"
+                added += len(new_files[path])
+            elif path not in new_files:
+                modifier = "-"
+                removed += len(old_files[path])
+            elif old_files[path] != new_files[path]:
+                modifier = "M"
+                added += len(new_files[path])
+            else:
+                continue
+            out({"message_type": "change", "path": path, "modifier": modifier})
+        out(
+            {
+                "message_type": "statistics",
+                "source_snapshot": first["id"],
+                "target_snapshot": second["id"],
+                "changed_files": sum(1 for p in old_files if p in new_files and old_files[p] != new_files[p]),
+                "added": {"files": len(set(new_files) - set(old_files)), "dirs": 0, "bytes": added},
+                "removed": {"files": len(set(old_files) - set(new_files)), "dirs": 0, "bytes": removed},
+            }
+        )
     elif command == "dump":
         snap = find(data, pos[0], opts.get("tag", []))
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")

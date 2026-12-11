@@ -10,6 +10,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Settings, Backup and restore: quickrest's own state (every plan, storage, setting and key) is copied every night into its folder with its history, the newest 14 kept; a copy is made before every import or restore, and stays until removed by hand. A copy can be restored, with or without its history. The whole state can be exported to a file sealed with a passphrase and imported here or on another install. The login and the TLS certificate are never in them. Bringing a configuration back from a repository moved to this tab.
 - Plans: a check can read a percentage of the data of your choice (above 0, at most 100); the core refuses a percentage or a slice that makes no sense.
 - Finished operations can be removed from the history (Activity, several at once, or from an operation's details); queued or running ones never. Each removal is in the audit log.
+- What changed between two snapshots: a "Changes" link on each snapshot compares it with the one before, and any two can be compared; the files added, changed and removed, the bytes, and each path, a file to download.
 - A repository that went missing is never created again unasked: the plan's page says so and offers to create it, once confirmed, in the audit log.
 
 ### Changed

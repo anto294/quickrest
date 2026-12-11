@@ -117,6 +117,14 @@ async function snapshotsPane(pane, plan) {
       await queue(`/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] });
     }, "danger small", "trash");
     forget.disabled = true;
+    // Two snapshots chosen: compare the older with the newer.
+    const compare = button(t("action.compare_chosen"), () => {
+      const pair = snaps.filter((snap) => chosen.has(snap.id)).sort((a, b) => a.time.localeCompare(b.time));
+      if (pair.length === 2) showDiff(repo, pair[0], pair[1]);
+    }, "secondary small", "history");
+    compare.disabled = true;
+    const ordered = [...snaps].sort((a, b) => a.time.localeCompare(b.time));
+    const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
     const table = el("table", { class: "list" },
       el("thead", {}, el("tr", {}, protect ? null : el("th"), [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
       el("tbody", {}, [...snaps].reverse().map((snap) => {
@@ -125,6 +133,7 @@ async function snapshotsPane(pane, plan) {
           if (e.target.checked) chosen.add(snap.id);
           else chosen.delete(snap.id);
           forget.disabled = !chosen.size;
+          compare.disabled = chosen.size !== 2;
         } });
         const changes = s.files_new !== undefined
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
@@ -136,12 +145,52 @@ async function snapshotsPane(pane, plan) {
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
           el("td", { text: bytes(s.total_bytes_processed) }),
-          el("td", { class: "row-actions" }, button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
+          el("td", { class: "row-actions" },
+            previous(snap) ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
+            button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
       })));
     body.append(el("div", { class: "table-scroll" }, table));
-    if (!protect) body.append(el("div", { class: "actions" }, forget));
+    body.append(el("div", { class: "actions" }, protect ? null : compare, protect ? null : forget));
   };
   await load();
+}
+
+// The time of a snapshot, short.
+function snapTime(snap) {
+  return new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" });
+}
+
+// What changed from the snapshot older to newer, in the dialog: how many files were added,
+// changed and removed, the bytes, then each path, a file that is in newer to download.
+async function showDiff(repo, older, newer) {
+  const answer = await api("GET", `/api/v1/repos/${repo}/diff?from=${encodeURIComponent(older.id)}&to=${encodeURIComponent(newer.id)}`);
+  if (!answer.ok) {
+    toast(errorText(answer.data), "error");
+    return;
+  }
+  const { changes, truncated, stats } = answer.data;
+  const added = (stats && stats.added) || {};
+  const removed = (stats && stats.removed) || {};
+  const tile = (cls, value, label) => el("div", { class: `diff-tile ${cls}` }, el("strong", { class: "num", text: value }), el("span", { text: label }));
+  const tone = { "+": "ok", "-": "bad", M: "warn" };
+  const rows = changes.map((change) => {
+    const folder = change.path.endsWith("/");
+    const query = `snapshot=${encodeURIComponent(newer.id)}&path=${encodeURIComponent(change.path)}`;
+    return el("tr", {},
+      el("td", { class: `diff-sign ${tone[change.modifier] || "muted"}`, title: t(`snapshot.modifier_${{ "+": "added", "-": "removed", M: "changed" }[change.modifier] || "other"}`), text: change.modifier === "-" ? "−" : change.modifier }),
+      el("td", { class: "mono small", text: change.path }),
+      el("td", { class: "row-actions" }, change.modifier !== "-" && !folder ? el("a", { href: `/api/v1/repos/${repo}/download?${query}`, download: "", class: "small" }, t("action.download")) : null));
+  });
+  openDialog(t("snapshot.diff_title", { from: snapTime(older), to: snapTime(newer) }), el("div", { class: "stack" },
+    el("div", { class: "diff-tiles" },
+      tile("ok", `+${number(added.files || 0)}`, t("snapshot.diff_added")),
+      tile("warn", `~${number((stats && stats.changed_files) || 0)}`, t("snapshot.diff_changed")),
+      tile("bad", `−${number(removed.files || 0)}`, t("snapshot.diff_removed")),
+      tile("", bytes(added.bytes || 0), t("snapshot.diff_bytes"))),
+    rows.length
+      ? el("div", { class: "table-scroll tall" }, el("table", { class: "list" }, el("tbody", {}, rows)))
+      : el("p", { class: "muted", text: t("snapshot.diff_none") }),
+    truncated ? el("p", { class: "warning small", text: t("snapshot.diff_truncated") }) : null));
 }
 
 // One folder of a snapshot in the dialog: open folders, download files or folders, restore what is chosen.
