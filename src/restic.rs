@@ -23,7 +23,7 @@ use std::time::Duration;
 use nix::sys::signal::Signal;
 use regex::Regex;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -313,6 +313,17 @@ impl Restic {
 
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
+        self.spawn_with(target, args, source, false)
+    }
+
+    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null).
+    fn spawn_with(
+        &self,
+        target: &Target,
+        args: &[String],
+        source: Option<&Target>,
+        input: bool,
+    ) -> std::io::Result<(Running, Redactor)> {
         let mut secrets = target.secrets();
         if let Some(source) = source {
             secrets.extend(source.secrets());
@@ -330,7 +341,31 @@ impl Restic {
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
         new_session(&mut command);
+        if input {
+            command.stdin(std::process::Stdio::piped());
+        }
         Ok((Running::new(command.spawn()?), redact))
+    }
+
+    /// Run restic with input on its stdin (backup --stdin), its stdout kept: like run.
+    pub async fn run_input(
+        &self,
+        target: &Target,
+        args: &[String],
+        input: Vec<u8>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut running, redact) = self
+            .spawn_with(target, args, None, true)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let mut stdin = running.child().stdin.take().expect("piped");
+        // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
+        let writer = tokio::spawn(async move {
+            let _ = stdin.write_all(&input).await;
+        });
+        let outcome = self.run_spawned(running, redact, None, None, true, cancel).await;
+        writer.abort();
+        outcome
     }
 
     /// Run restic to its end. Each JSON object of stdout goes to on_json, any other line (redacted) to on_text.
@@ -343,15 +378,28 @@ impl Restic {
         &self,
         target: &Target,
         args: &[String],
-        mut on_json: Option<OnJson<'_>>,
-        mut on_text: Option<OnText<'_>>,
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
         source: Option<&Target>,
         keep_stdout: bool,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (mut running, redact) = self
+        let (running, redact) = self
             .spawn(target, args, source)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        self.run_spawned(running, redact, on_json, on_text, keep_stdout, cancel).await
+    }
+
+    /// Follow a restic started by spawn to its end: see run.
+    async fn run_spawned(
+        &self,
+        mut running: Running,
+        redact: Redactor,
+        mut on_json: Option<OnJson<'_>>,
+        mut on_text: Option<OnText<'_>>,
+        keep_stdout: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
         let stdout = running.child().stdout.take().expect("piped");
         let stderr = running.child().stderr.take().expect("piped");
         let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
@@ -734,6 +782,41 @@ pub mod tests {
             assert_eq!((outcome.exit_code, summaries), (EXIT_OK, 1), "{url}: {:?}", outcome.stderr);
             let snapshots = restic.json(&to, &["snapshots"], &cancel).await.unwrap();
             assert_eq!(snapshots.as_array().unwrap().len(), 1, "{url}");
+            // What the configuration's snapshots need: stdin, a tag filter, dump, forget by tag.
+            let args: Vec<String> = ["backup", "--stdin", "--stdin-filename=c.json", "--tag=qr-config"]
+                .map(str::to_string)
+                .to_vec();
+            let outcome = restic.run_input(&to, &args, b"{\"a\": 1}".to_vec(), &cancel).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{url}: {:?}", outcome.stderr);
+            let found = restic
+                .json(&to, &["snapshots", "--tag=qr-config", "--latest=1"], &cancel)
+                .await
+                .unwrap();
+            let id = found[0]["id"].as_str().unwrap().to_string();
+            assert_eq!(found.as_array().unwrap().len(), 1);
+            let dump = ["dump".to_string(), id, "/c.json".into()];
+            let outcome = restic.run(&to, &dump, None, None, None, true, &cancel).await.unwrap();
+            assert_eq!(outcome.stdout, b"{\"a\": 1}", "{url}: {:?}", outcome.stderr);
+            // "latest" with the plan's tag is not the configuration's snapshot.
+            let ls = ["ls".to_string(), "--json".into(), "--tag=qr-config".into(), "latest".into()];
+            let listed = restic.run(&to, &ls, None, None, None, true, &cancel).await.unwrap();
+            assert!(String::from_utf8_lossy(&listed.stdout).contains("c.json"));
+            let forget = ["forget", "--tag=qr-config", "--group-by=", "--keep-last=1"].map(str::to_string);
+            let outcome = restic.run(&to, &forget, None, None, None, true, &cancel).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{url}: {:?}", outcome.stderr);
+            let key = dir.path().join("recovery-key");
+            std::fs::write(&key, "recovery-key-1").unwrap();
+            let add = [
+                "key".to_string(),
+                "add".into(),
+                "--user=recovery".into(),
+                format!("--new-password-file={}", key.display()),
+            ];
+            let outcome = restic.run(&to, &add, None, None, None, true, &cancel).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{url}: {:?}", outcome.stderr);
+            let mut by_recovery = to.clone();
+            by_recovery.password = "recovery-key-1".into();
+            restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
         }
     }
 }
