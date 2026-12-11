@@ -29,6 +29,7 @@ First public commit, under heavy development: not tested against real restic rep
 
 - Changing a global key that is already set needs the phrase `CHANGE THE GLOBAL KEY` typed (`confirm`), besides the password; the page also makes you wait before it lets you confirm.
 - The sidebar folds to icons only (remembered in the browser); the theme, language and logout sit in one compact row.
+- A new Jottacloud storage deletes files for good (`hard_delete` on), since its trash still counts against the quota; `providers.py` gives such presets to the page.
 - The plan list can be searched (name, folders, storages), filtered by state and storage, and ordered by name, state, last backup, next run or size.
 - Settings are compact rows in groups with icons; notifications (a web service or email) are set in the side panel, and the login form asks for the one-time code only when the second factor is on.
 

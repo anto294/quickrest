@@ -124,6 +124,14 @@ CATEGORIES = {
     "server": {"ftp", "hdfs", "sftp", "smb", "webdav", "azurefiles", "seafile", "filescom"},
 }
 
+# Values a new storage starts with, different from rclone's default, shown among the main
+# options: {backend: {option: value}}. The storage saves them explicitly.
+PRESETS = {
+    # Jottacloud keeps deleted files in its trash, where they still count against the
+    # quota: restic's prune would free nothing.
+    "jottacloud": {"hard_delete": "true"},
+}
+
 # Longest help text kept.
 HELP_LIMIT = 280
 
@@ -162,8 +170,8 @@ def secret(option):
 # ---------------------------
 #   option_of
 # ---------------------------
-def option_of(option):
-    """The page's description of an option."""
+def option_of(option, presets):
+    """The page's description of an option; presets are the backend's PRESETS."""
     found = {
         "name": option["Name"],
         "help": first_paragraph(option.get("Help")),
@@ -176,6 +184,9 @@ def option_of(option):
             found[key] = True
     if option.get("Hide"):
         found["advanced"] = True
+    if option["Name"] in presets:
+        found["preset"] = presets[option["Name"]]
+        found.pop("advanced", None)
     if secret(option):
         found["secret"] = True
     if option.get("IsPassword"):
@@ -212,7 +223,7 @@ def main():
                 "name": backend["Description"].split(" (")[0].split(",")[0].strip(),
                 "description": first_paragraph(backend["Description"]),
                 "category": category,
-                "options": [option_of(o) for o in backend["Options"] if not denied(o)],
+                "options": [option_of(o, PRESETS.get(kind, {})) for o in backend["Options"] if not denied(o)],
             }
         )
     providers.sort(key=lambda p: p["type"])
