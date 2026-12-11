@@ -265,6 +265,7 @@
   "error.replica_env_conflict": "The replica needs different backend variables.",
   "error.replica_failed": "A copy to a replica failed.",
   "error.replica_invalid": "Not a repository.",
+  "error.repo_in_source": "Another plan backs up this folder of the storage: a repository here would be copied into its own backups. Choose a folder outside it.",
   "error.repo_in_use": "A plan uses it.",
   "error.repo_init_failed": "The repository could not be created.",
   "error.repo_locked": "The repository is locked.",

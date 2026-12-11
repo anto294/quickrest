@@ -1461,6 +1461,14 @@ fn check_overlaps(plan: &Plan, others: &[Plan], check: &mut Checker<'_>) {
         if clash_own || clash_other {
             check.problem(&field, "repo_path_taken", Value::Null);
         }
+        // The other way round: a repository inside a folder another plan backs up.
+        let in_source = others
+            .iter()
+            .filter(|o| o.id != plan.id && o.source == *storage)
+            .any(|o| o.source_path.is_empty() || nested(path, &o.source_path));
+        if in_source {
+            check.problem(&field, "repo_in_source", Value::Null);
+        }
     }
     // Backing up a folder that holds a repository would copy the backups into themselves.
     if !plan.source.is_empty() {
@@ -2046,6 +2054,30 @@ mod tests {
         let problems =
             with(json!({"source_path": "mine", "replicas": [{"storage": "cccc0000", "path": "mine/copy"}]})).unwrap_err();
         assert_eq!(problems[0].code, "source_holds_repository");
+        // Nor, the other way round, a repository put later inside a folder a plan backs up.
+        let source = with(json!({"source_path": "photos"})).unwrap();
+        let later = |path: &str, replica: &str| {
+            plan_from_json(
+                &json!({"name": "l", "storage": "cccc0000", "path": path, "paths": ["/data"],
+                        "replicas": [{"storage": "cccc0000", "path": replica}]}),
+                "llll0000",
+                None,
+                &storages,
+                std::slice::from_ref(&source),
+                None,
+            )
+        };
+        let problems = later("photos/repo", "elsewhere").unwrap_err();
+        assert_eq!(
+            (problems[0].field.as_str(), problems[0].code.as_str()),
+            ("path", "repo_in_source")
+        );
+        let problems = later("mine", "photos").unwrap_err();
+        assert_eq!(
+            (problems[0].field.as_str(), problems[0].code.as_str()),
+            ("replicas.0.path", "repo_in_source")
+        );
+        later("mine", "photos2").unwrap();
     }
 
     /// The pack size: restic's own (0), or 4 to 128 MiB, carried to every repository of the plan.
