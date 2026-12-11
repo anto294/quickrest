@@ -1686,37 +1686,50 @@ fn find_pattern(typed: &str) -> Option<String> {
 // ---------------------------
 //   name_matches
 // ---------------------------
-/// Whether name matches a glob (* ? [set] [!set]), in any case: restic's pattern on one name.
+/// Whether name matches a glob, in any case, as restic matches a pattern on one name (Go's
+/// filepath.Match): `*`, `?`, `[set]` with ranges, `[^set]` (only `^` negates: `!` is a
+/// character), and a backslash taking the next character as it is. A broken pattern
+/// (an open `[`, a `\` at the end) matches nothing: restic refuses it.
 ///
 /// One pass with a single point to go back to (the last *): time in O(pattern × name),
 /// whatever the pattern, so no search can be made to spin.
 fn name_matches(pattern: &str, name: &str) -> bool {
-    /// The length of the item at the start of p, and whether it takes c (one char).
-    fn item(p: &[char], c: char) -> (usize, bool) {
+    /// One character of a set at k, escaped or not, and where the next starts; None
+    /// where Go's pattern is broken (a bare `-` or `]`, or nothing left).
+    fn one(p: &[char], k: usize) -> Option<(char, usize)> {
+        match *p.get(k)? {
+            '\\' => p.get(k + 1).map(|c| (*c, k + 2)),
+            '-' | ']' => None,
+            c => Some((c, k + 1)),
+        }
+    }
+    /// The length of the item at the start of p, and whether it takes c (one char); None
+    /// when the pattern is broken there.
+    fn item(p: &[char], c: char) -> Option<(usize, bool)> {
         match p[0] {
-            '?' => (1, true),
+            '?' => Some((1, true)),
+            '\\' => p.get(1).map(|e| (2, *e == c)),
             '[' => {
-                let Some(end) = p.iter().skip(2).position(|x| *x == ']').map(|at| at + 2) else {
-                    return (1, c == '[');
-                };
-                let (negated, set) = match p[1] {
-                    '!' | '^' => (true, &p[2..end]),
-                    _ => (false, &p[1..end]),
-                };
+                let negated = p.get(1) == Some(&'^');
+                let mut k = if negated { 2 } else { 1 };
                 let mut hit = false;
-                let mut k = 0;
-                while k < set.len() {
-                    if k + 2 < set.len() && set[k + 1] == '-' {
-                        hit |= (set[k]..=set[k + 2]).contains(&c);
-                        k += 3;
-                    } else {
-                        hit |= set[k] == c;
-                        k += 1;
+                let mut first = true;
+                loop {
+                    if !first && *p.get(k)? == ']' {
+                        return Some((k + 1, hit != negated));
                     }
+                    first = false;
+                    let (low, next) = one(p, k)?;
+                    let (high, next) = if p.get(next) == Some(&'-') {
+                        one(p, next + 1)?
+                    } else {
+                        (low, next)
+                    };
+                    hit |= (low..=high).contains(&c);
+                    k = next;
                 }
-                (end + 1, hit != negated)
             }
-            x => (1, x == c),
+            x => Some((1, x == c)),
         }
     }
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
@@ -1730,7 +1743,9 @@ fn name_matches(pattern: &str, name: &str) -> bool {
             continue;
         }
         if pi < p.len() {
-            let (len, takes) = item(&p[pi..], n[ni]);
+            let Some((len, takes)) = item(&p[pi..], n[ni]) else {
+                return false;
+            };
             if takes {
                 pi += len;
                 ni += 1;
@@ -2894,8 +2909,13 @@ pub mod tests {
             ("*.JPG", "a.jpg"),
             ("?.txt", "a.txt"),
             ("[a-c]x", "Bx"),
-            ("[!a]x", "bx"),
-            ("[", "["),
+            ("[^a]x", "bx"),
+            // As Go's filepath.Match: ! is a character in a set, and \ takes the next one.
+            ("[!a]x", "ax"),
+            ("[!a]x", "!x"),
+            ("a\\*b", "a*b"),
+            ("a\\b", "ab"),
+            ("[a\\]]x", "]x"),
         ] {
             assert!(name_matches(pattern, name), "{pattern} {name}");
         }
@@ -2903,8 +2923,16 @@ pub mod tests {
             ("*doc*", "a.txt"),
             ("?.txt", "ab.txt"),
             ("[a-c]x", "dx"),
-            ("[!a]x", "ax"),
+            ("[^a]x", "ax"),
+            ("[!a]x", "bx"),
+            ("a\\*b", "axb"),
             ("*.jpg", "a.jpg.bak"),
+            // Broken patterns match nothing (restic refuses them).
+            ("[", "["),
+            ("[]a]", "a"),
+            ("[a-]x", "ax"),
+            ("x[a", "xa"),
+            ("a\\", "a\\"),
         ] {
             assert!(!name_matches(pattern, name), "{pattern} {name}");
         }
