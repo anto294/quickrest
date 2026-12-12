@@ -1366,7 +1366,7 @@
   "settings.notify_url_help_slack": "The incoming webhook address of a Slack channel.",
   "settings.operations": "Operations",
   "settings.summary_schedule": "Summary of the week",
-  "settings.summary_schedule_help": "How the last 7 days went (backups, how many went well, the plans that need a look), sent where the notifications go: urgent when a plan needs a look.",
+  "settings.summary_schedule_help": "How the last 7 days went (backups, how many went well, the plans that need a look), sent where the notifications go unless they are set to never: urgent when a plan needs a look.",
   "settings.tab_backup": "Backup and restore",
   "settings.tab_general": "General",
   "settings.tab_keys": "Keys and recovery",

@@ -404,9 +404,13 @@ impl Notifier {
         }
     }
 
-    /// Queue the summary of the last 7 days, when notifications go somewhere; logged.
+    /// Queue the summary of the last 7 days, when notifications go somewhere and are not
+    /// off; logged.
     pub async fn summary(&self, history: Arc<crate::history::History>) {
         let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" {
+            return;
+        }
         let Some(target) = Target::of(&self.store) else {
             return;
         };
@@ -556,6 +560,11 @@ mod tests {
             .save_settings(&json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"}))
             .await
             .unwrap();
+        // Notifications off: no summary either.
+        let off = json!({"notify_format": "json", "notify_on": "never"});
+        store.save_settings(&off).await.unwrap();
+        notifier.summary(Arc::clone(&engine.history)).await;
+        store.save_settings(&json!({"notify_format": "json"})).await.unwrap();
         notifier.done(&failed);
         let key = engine
             .submit(KEY, &repo.id, None, "manual", json!({"new": "x"}))
@@ -576,7 +585,7 @@ mod tests {
             .map(|l| l.text)
             .collect();
         assert_eq!(lines.len(), 5, "{lines:?}");
-        assert!(lines.contains(&"Summary of the week sent".to_string()), "{lines:?}");
+        assert_eq!(lines.iter().filter(|l| l.starts_with("Summary")).count(), 1, "{lines:?}");
         assert!(
             lines
                 .iter()
