@@ -68,6 +68,8 @@ const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_ANSWER: usize = 1024 * 1024;
 /// The provider's description is read again after this long.
 const DISCOVERY_TTL: Duration = Duration::from_secs(3600);
+/// Its keys are read again after this long: a key it withdrew is then trusted no longer.
+const JWKS_TTL: Duration = Duration::from_secs(3600);
 /// Its keys are read again at most this often for a key ID not known (a rotation).
 const JWKS_RETRY: Duration = Duration::from_secs(60);
 /// The clocks of the provider and of this machine may differ by this much (seconds).
@@ -535,11 +537,14 @@ impl Sso {
         Ok(found)
     }
 
-    /// The provider's keys; again (at most every JWKS_RETRY) when none has the ID kid.
+    /// The provider's keys, read again after JWKS_TTL (a key the provider withdrew, one
+    /// that leaked, is not trusted for as long as this process runs), and (at most every
+    /// JWKS_RETRY) when none has the ID kid.
     async fn keys(&self, uri: &str, ca: &str, kid: &str) -> Result<Vec<Value>, String> {
         let mut cached = self.keys.lock().await;
         if let Some((from, keys, at)) = cached.as_ref()
             && from == uri
+            && at.elapsed() < JWKS_TTL
             && (keys.iter().any(|k| k["kid"].as_str().unwrap_or_default() == kid) || at.elapsed() < JWKS_RETRY)
         {
             return Ok(keys.clone());
@@ -1430,6 +1435,28 @@ pub(crate) mod tests {
             }
         });
         (issuer, next, seen)
+    }
+
+    /// The provider's keys are kept, and read again once they are old: a key withdrawn
+    /// there is not trusted for as long as the process runs.
+    #[tokio::test]
+    async fn keys_are_read_again_when_old() {
+        let (issuer, _next, seen) = fake_provider(signer("k1")).await;
+        let dir = tempfile::tempdir().unwrap();
+        let sso = Sso::new(dir.path(), &Env::new());
+        let uri = format!("{issuer}/keys");
+        let asked = || lock(&seen).iter().filter(|(p, _)| p.ends_with("/keys")).count();
+        for _ in 0..2 {
+            assert_eq!(sso.keys(&uri, "", "k1").await.unwrap().len(), 1);
+        }
+        assert_eq!(asked(), 1);
+        // A machine started less than JWKS_TTL ago has no such moment: nothing to try there.
+        let Some(old) = Instant::now().checked_sub(JWKS_TTL + Duration::from_secs(1)) else {
+            return;
+        };
+        sso.keys.lock().await.as_mut().unwrap().2 = old;
+        assert_eq!(sso.keys(&uri, "", "k1").await.unwrap().len(), 1);
+        assert_eq!(asked(), 2);
     }
 
     #[tokio::test]

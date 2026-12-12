@@ -88,6 +88,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 
+- Single sign-on: the provider's signing keys are read again after an hour. A key the provider withdrew (one that leaked) stayed trusted for as long as QuickRest ran, since keys were read again only for a key ID not known.
 - A sealed document (the configuration in a repository, a state file brought in) is opened only when its scrypt cost is 128 MiB or less: the cost is written in the document, and one from a storage someone else writes to could ask the core for a gigabyte at each try. A notification's answer is read up to 64 KiB, not whatever the server sends.
 - A folder of `RESTORE_ROOTS` or `REPO_ROOTS`, or one above it, that someone other than root can change is named at the start, in the log and in Settings, System: root writes there, so whoever owns it could turn a restore into a file written anywhere.
 - Passwords are hashed with scrypt at N 2^17 (128 MiB, the least OWASP asks), up from 2^14. The cost is kept next to each hash, and an account's hash is made again at the new cost by its next right login: nothing to do. An older build cannot check the new hashes.
