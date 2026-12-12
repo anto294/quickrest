@@ -2607,6 +2607,12 @@ details > summary {
   color: #fff;
 }
 
+.stepper li.missing::before {
+  content: "!";
+  border-color: var(--warn);
+  color: var(--warn);
+}
+
 .stepper li.on::before {
   border-color: var(--accent);
   color: var(--accent);
@@ -2619,6 +2625,20 @@ details > summary {
 
 .stepper li.on button.link {
   color: var(--text);
+}
+
+/* Back, where one is, next: at the foot of the screen while the step scrolls. */
+.step-actions {
+  position: sticky;
+  bottom: 0;
+  z-index: 3;
+  margin: 0 -1.4rem -1.25rem;
+  padding: 0.8rem 1.4rem;
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(6px);
+  border-top: 1px solid var(--border);
+  border-end-start-radius: var(--radius);
+  border-end-end-radius: var(--radius);
 }
 
 .step-body {

@@ -644,6 +644,8 @@ async function planEditorPage(view, template = "") {
   const sections = planSections(draft, true, picker);
   const steps = [...sections, ["summary", t("plan.step_summary"), el("div")]];
   let current = 0;
+  const seen = new Set();
+  const where = el("span", { class: "muted small" });
   const rail = el("ol", { class: "stepper" });
   const body = el("div", { class: "step-body" });
   const errorBox = el("p", { class: "error", role: "alert" });
@@ -679,8 +681,16 @@ async function planEditorPage(view, template = "") {
       }
     }
     current = Math.max(0, Math.min(steps.length - 1, index));
+    seen.add(current);
     clear(rail);
-    steps.forEach(([key, label], i) => rail.append(el("li", { class: i === current ? "on" : i < current ? "done" : "" }, button(label, () => show(i), "link"))));
+    // A step seen is ticked when it has what it needs, marked when something is missing.
+    const state = (i) => {
+      if (i === current) return "on";
+      if (!seen.has(i) || i >= sections.length) return "";
+      return stepProblems(sections[i][0], draft).length ? "missing" : "done";
+    };
+    steps.forEach(([key, label], i) => rail.append(el("li", { class: state(i) }, button(label, () => show(i), "link"))));
+    where.textContent = t("plan.step_of", { n: current + 1, count: steps.length });
     // append() writes null as text: only the parts there are.
     clear(body).append(el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
     back.hidden = current === 0;
@@ -705,7 +715,8 @@ async function planEditorPage(view, template = "") {
     go(`plans/${answer.data.plan.id}`);
   };
   body.tabIndex = -1;
-  view.append(el("div", { class: "editor" }, rail, card(null, null, body, errorBox, el("div", { class: "actions" }, back, el("span", { class: "spacer" }), next, save, saveRun))));
+  // The buttons stay at the foot of the screen, however long the step.
+  view.append(el("div", { class: "editor" }, rail, card(null, null, body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun))));
   show(0);
 }
 

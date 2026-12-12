@@ -1073,6 +1073,7 @@
   "plan.start_delay_up_to": "Up to {time} later",
   "plan.step_advanced": "Advanced",
   "plan.step_checks": "Maintenance",
+  "plan.step_of": "Step {n} of {count}",
   "plan.step_retention": "Retention",
   "plan.step_summary": "Summary",
   "plan.step_what": "What",
