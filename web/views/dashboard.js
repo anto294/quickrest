@@ -436,18 +436,32 @@ function nextCard() {
       dot.style.left = `${(((run.at - from) / span) * 100).toFixed(2)}%`;
       track.append(dot);
     }
-    const shown = runs.slice(0, NEXT_SHOWN);
-    body.append(track, el("ul", { class: "next-list" }, shown.map((run) => el("li", {},
-      el("i", { class: `kind-${run.kind}`, "aria-hidden": "true" }),
-      el("span", { class: "num", text: clockOrDay(run.at) }),
-      el("span", { class: "grow" }, t(`kind.${run.kind}`), " · ", run.plan ? link(`#/plans/${run.plan}`, name(run)) : name(run)),
-      el("span", { class: "muted small", text: relative(run.at) })))));
-    if (runs.length > shown.length) body.append(el("p", { class: "muted small", text: t("dashboard.more_runs", { count: runs.length - shown.length }) }));
+    // The runs of one kind at the same minute in one line: "03:00 · Backup · 6 plans".
+    const lines = [];
+    for (const run of runs) {
+      const last = lines[lines.length - 1];
+      if (last && last[0].kind === run.kind && Math.floor(last[0].at / 60) === Math.floor(run.at / 60)) last.push(run);
+      else lines.push([run]);
+    }
+    const shown = lines.slice(0, NEXT_SHOWN);
+    body.append(track, el("ul", { class: "next-list" }, shown.map((group) => {
+      const run = group[0];
+      const what = group.length > 1
+        ? el("span", { class: "badge", title: group.map(name).join("\n"), text: t("dashboard.group_plans", { count: group.length }) })
+        : run.plan ? link(`#/plans/${run.plan}`, name(run)) : name(run);
+      return el("li", {},
+        el("i", { class: `kind-${run.kind}`, "aria-hidden": "true" }),
+        el("span", { class: "num", text: clockOrDay(run.at) }),
+        el("span", { class: "grow" }, t(`kind.${run.kind}`), " · ", what),
+        el("span", { class: "muted small", text: relative(run.at) }));
+    })));
+    const rest = lines.slice(NEXT_SHOWN).reduce((sum, group) => sum + group.length, 0);
+    if (rest) body.append(el("p", { class: "muted small", text: t("dashboard.more_runs", { count: rest }) }));
   })();
   return node;
 }
 
-// The runs the list under the line shows.
+// The lines the list under the line shows (a line may hold several runs).
 const NEXT_SHOWN = 6;
 
 // ---------------------------
