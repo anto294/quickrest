@@ -210,7 +210,7 @@ function planRow(plan) {
         } })),
         fromFile("plans", plan.name) ? fromFileBadge() : null,
         plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null,
-        boardPlan(plan.id).rpo_met === false ? el("span", { class: "badge warn", title: t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }), text: t("plan.rpo_missed") }) : null),
+        boardPlan(plan.id).rpo_met === false ? el("span", { class: "badge warn", title: t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }), text: t("plan.rpo_missed_badge") }) : null),
       el("p", { class: "muted small ellipsis", title: `${planWhat(plan)} → ${planWhere(plan)}` }, icon("folder"), planWhat(plan, true), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
     // When it runs next, and under it the schedule it follows.
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.next") }),
