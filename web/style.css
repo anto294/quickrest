@@ -1376,9 +1376,11 @@ dl.facts dd {
   white-space: nowrap;
 }
 
+/* A state's word: its color with a fifth of the text in it, so it reads on its own tint
+   in either theme (the pure color alone falls short on the light one). */
 .badge.ok,
 .state.ok {
-  color: var(--ok);
+  color: color-mix(in srgb, var(--ok) 80%, var(--text));
   background: color-mix(in srgb, var(--ok) 12%, transparent);
   border-color: transparent;
 }
@@ -1386,14 +1388,14 @@ dl.facts dd {
 .badge.warn,
 .state.warn,
 .state.late {
-  color: var(--warn);
+  color: color-mix(in srgb, var(--warn) 80%, var(--text));
   background: color-mix(in srgb, var(--warn) 12%, transparent);
   border-color: transparent;
 }
 
 .badge.bad,
 .state.failing {
-  color: var(--danger);
+  color: color-mix(in srgb, var(--danger) 80%, var(--text));
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   border-color: transparent;
 }
@@ -1410,7 +1412,7 @@ dl.facts dd {
 }
 
 .badge.info {
-  color: var(--accent);
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
   background: color-mix(in srgb, var(--accent) 12%, transparent);
   border-color: transparent;
 }
@@ -4029,7 +4031,8 @@ details.more > summary .more-title {
   font-weight: 800;
   font-size: 0.95rem;
   letter-spacing: 0.02em;
-  color: hsl(var(--hue) 70% 32%);
+  /* Dark enough on its tint for every hue, the yellows too. */
+  color: hsl(var(--hue) 70% 26%);
   background: hsl(var(--hue) 75% 90%);
   flex: none;
 }
