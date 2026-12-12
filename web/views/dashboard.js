@@ -17,7 +17,7 @@ function attentionBanners() {
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
   const file = declared();
   if (file && ["refused", "failed", "missing"].includes(file.state)) {
-    list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/general"), "secondary")));
+    list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/backup"), "secondary")));
   }
   const update = updateBanner();
   if (update) list.push(update);

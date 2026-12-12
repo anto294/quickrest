@@ -335,9 +335,9 @@ function notifySummary() {
   return `${where} · ${t(`settings.notify_on_${s.notify_on}`)}`;
 }
 
-// The notification settings, in the side panel: a service and its address, or an email
-// server; when; a test.
-function notifyPanel() {
+// The notifications: where they go now, then a service and its address, or an email
+// server; when; the summary of the week; a test.
+function notificationsPane(pane) {
   const s = STATE.config.settings;
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
@@ -387,13 +387,15 @@ function notifyPanel() {
     return saveSettings(changes, root, error);
   };
   root.append(
-    named("notify_format", field(t("settings.notify_format"), select(NOTIFY_SERVICES, format, { onchange: (e) => {
-      format = e.target.value;
-      draw();
-    } }))),
-    details,
-    named("notify_on", field(t("settings.notify_on"), on)),
-    named("summary_schedule", field(t("settings.summary_schedule"), summary, t("settings.summary_schedule_help"))),
+    settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack narrow" },
+      named("notify_format", field(t("settings.notify_format"), select(NOTIFY_SERVICES, format, { onchange: (e) => {
+        format = e.target.value;
+        draw();
+      } }))),
+      details)),
+    settingGroup("calendar", t("settings.notify_when"),
+      settingRow(t("settings.notify_on"), "", on, "notify_on"),
+      settingRow(t("settings.summary_schedule"), t("settings.summary_schedule_help"), summary, "summary_schedule")),
     error,
     el("div", { class: "actions" },
       button(t("action.notify_test"), async () => {
@@ -404,9 +406,10 @@ function notifyPanel() {
       button(t("action.save"), async () => {
         if (!(await save())) return;
         toast(t("message.saved"), "ok");
-        closePanel();
+        now.textContent = notifySummary();
       }, "", "check")));
-  openPanel(t("settings.notifications"), root);
+  const now = el("strong", { text: notifySummary() });
+  pane.append(el("p", { class: "settings-now" }, el("span", { class: "muted", text: t("settings.notify_now") }), " ", now), root);
 }
 
 // ---------------------------
@@ -451,7 +454,8 @@ function declaredGroup() {
     (status.changes || []).length ? more(t("declared.changes", { count: status.changes.length }), "", el("pre", { class: "log", text: status.changes.join("\n") })) : null);
 }
 
-// General: operations at once, notifications; what the environment sets, folded.
+// General: this install's name and mode, operations at once, updates; what the environment
+// sets, folded.
 function generalPane(pane) {
   const s = STATE.config.settings;
   const roots = STATE.config.roots;
@@ -471,11 +475,6 @@ function generalPane(pane) {
     if (await saveSettings({ ui_mode: e.target.value }, root, error)) toast(t("message.saved"), "ok");
   } });
   const advanced = advancedMode();
-  // The delayed deletions read their list: in place once it is there.
-  const deletions = el("div");
-  deletionsGroup(root, error).then((group) => {
-    if (group) deletions.replaceWith(group);
-  });
   // A part of advanced mode is false in basic mode: left out.
   root.append(...[
     settingGroup("server", t("settings.instance"),
@@ -483,12 +482,7 @@ function generalPane(pane) {
       settingRow(t("mode.title"), t("mode.help"), mode, "ui_mode")),
     advanced && settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
-    settingGroup("bell", t("settings.notifications"),
-      settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
     settingGroup("download", t("settings.updates"), updateRow()),
-    deletions,
-    // Configuration as code is of advanced mode, unless a file is in force.
-    (advanced || declared()) && declaredGroup(),
     error,
     advanced && more(t("settings.environment"), t("help.environment"),
       facts([
@@ -823,8 +817,8 @@ function copiesDialog(done) {
   openDialog(t("selfbackup.auto_title"), body);
 }
 
-// QuickRest's own state: copies on this machine, a file to take away or bring in, and a
-// configuration brought back from a repository on a new install.
+// QuickRest's own state: copies on this machine, a file to take away or bring in, a
+// configuration brought back from a repository on a new install, and configuration as code.
 async function backupPane(pane) {
   const list = el("div", {}, loading());
   const where = el("p", { class: "muted small" });
@@ -860,14 +854,15 @@ async function backupPane(pane) {
     el("div", { class: "setting-text" }, el("span", { class: "setting-label", text: t("selfbackup.auto_title") }), auto),
     el("div", { class: "setting-control" }, inline(change, copyNow)));
   pane.append(el("div", { class: "stack" },
-    el("p", { class: "muted small", text: t("selfbackup.help") }),
     settingGroup("backup", t("selfbackup.copies_title"),
       automatic,
       el("div", { class: "setting-block stack" }, list, where)),
     settingGroup("file", t("selfbackup.file_title"),
       settingRow(t("selfbackup.export_title"), t("selfbackup.export_help"), button(t("action.export_state"), () => exportState(), "secondary small", "download")),
       settingRow(t("selfbackup.import_title"), t("selfbackup.import_help"), [bringIn, file])),
-    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository))));
+    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository)),
+    // Configuration as code is of advanced mode, unless a file is in force.
+    (advancedMode() || declared()) ? declaredGroup() : null));
   await redraw();
 }
 
@@ -1171,16 +1166,27 @@ function totpState(on) {
   return on ? el("span", { class: "state ok" }, icon("shield"), t("security.totp_on_short")) : el("span", { class: "state late", text: t("security.totp_off_short") });
 }
 
+// Read what a pane shows, from one or more addresses; null, with the error said in the
+// pane, when one of them fails.
+async function paneData(pane, ...paths) {
+  pane.append(loading());
+  const answers = await Promise.all(paths.map((path) => api("GET", path)));
+  clear(pane);
+  const failed = answers.find((answer) => !answer.ok);
+  if (failed) {
+    pane.append(el("p", { class: "error", text: errorText(failed.data) }));
+    return null;
+  }
+  return answers.map((answer) => answer.data);
+}
+
 // The people who log in here: the main account, those an admin added (with their roles),
-// and who is signed in now. What each role may do is said under the list.
+// what each role may do (folded), and who is signed in now.
 async function peoplePane(pane) {
   const redraw = () => peoplePane(clear(pane));
-  const [answer, tokens, sso, eyes] = await Promise.all([api("GET", "/api/v1/users"), api("GET", "/api/v1/tokens"), api("GET", "/api/v1/oidc"), api("GET", "/api/v1/approvals")]);
-  if (!answer.ok || !tokens.ok || !sso.ok || !eyes.ok) {
-    pane.append(el("p", { class: "error", text: errorText([answer, tokens, sso, eyes].find((a) => !a.ok).data) }));
-    return;
-  }
-  const data = answer.data;
+  const read = await paneData(pane, "/api/v1/users");
+  if (!read) return;
+  const [data] = read;
   const row = (name, badges, roles, totp, ...actions) => el("tr", {},
     el("td", {}, el("strong", { text: name }), " ", ...badges),
     el("td", { text: roles }),
@@ -1204,16 +1210,38 @@ async function peoplePane(pane) {
     settingGroup("people", t("people.title"),
       el("p", { class: "muted small", text: t("people.help") }),
       people,
-      el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus"))),
-    ssoGroup(sso.data, redraw),
-    fourEyesGroup(eyes.data, redraw),
+      el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus")),
+      more(t("people.roles_title"), "", facts(ROLES.map((role) => [t(`role.${role}`), t(`role.${role}_help`)])))),
+    settingGroup("activity", t("people.sessions"), sessions)));
+}
+
+// Signing in from elsewhere: single sign-on through a provider, and the API tokens of
+// scripts and monitoring.
+async function accessPane(pane) {
+  const redraw = () => accessPane(clear(pane));
+  const read = await paneData(pane, "/api/v1/oidc", "/api/v1/tokens");
+  if (!read) return;
+  const [sso, tokens] = read;
+  pane.append(el("div", { class: "stack" },
+    ssoGroup(sso, redraw),
     settingGroup("key", t("token.title"),
       el("p", { class: "muted small", text: t("token.help") }),
-      tokens.data.broken ? banner("error", t("token.broken")) : tokensTable(tokens.data.tokens, redraw),
-      el("div", { class: "actions start" }, tokens.data.broken ? null : button(t("action.new_token"), () => newTokenDialog(redraw), "secondary", "plus"))),
-    settingGroup("shield", t("people.roles_title"),
-      facts(ROLES.map((role) => [t(`role.${role}`), t(`role.${role}_help`)]))),
-    settingGroup("activity", t("people.sessions"), sessions)));
+      tokens.broken ? banner("error", t("token.broken")) : tokensTable(tokens.tokens, redraw),
+      el("div", { class: "actions start" }, tokens.broken ? null : button(t("action.new_token"), () => newTokenDialog(redraw), "secondary", "plus")))));
+}
+
+// The safeguards against a mistake or an intruder: a second admin approves what can destroy,
+// and deletions of snapshots wait.
+async function safeguardsPane(pane) {
+  const redraw = () => safeguardsPane(clear(pane));
+  const read = await paneData(pane, "/api/v1/approvals");
+  if (!read) return;
+  const [eyes] = read;
+  const error = el("p", { class: "error", role: "alert" });
+  const root = el("div", { class: "stack" }, fourEyesGroup(eyes, redraw));
+  const deletions = await deletionsGroup(root, error);
+  root.append(...[deletions, error].filter(Boolean));
+  pane.append(root);
 }
 
 // ---------------------------
@@ -1348,7 +1376,7 @@ function removeSsoDialog(redraw) {
   });
 }
 
-// The group of single sign-on in the people's tab: what is set, and the address to give the provider.
+// The group of single sign-on in the sign-in tab: what is set, and the address to give the provider.
 function ssoGroup(status, redraw) {
   const s = status.settings;
   const callback = el("code", { class: "mono", text: s ? s.redirect_url : ssoCallback() });
@@ -1392,7 +1420,7 @@ function fourEyesDialog(on, redraw) {
   }, !on);
 }
 
-// The group of four-eyes approval in the people's tab: what it does, whether it is on, and
+// The group of four-eyes approval in the safeguards' tab: what it does, whether it is on, and
 // whether a second admin exists to approve.
 function fourEyesGroup(data, redraw) {
   const state = toggle(t("four_eyes.toggle"), data.enabled, t("four_eyes.toggle_help"));
@@ -1414,25 +1442,69 @@ function fourEyesGroup(data, redraw) {
 //   View
 // ---------------------------
 
-// The tabs of the settings this person sees: [key, icon, pane]. Someone who is not an admin
-// sees their own account only; the health of the install is of advanced mode.
+// The parts of the settings this person sees: [key, icon, pane, section], in the order of
+// the menu. Someone who is not an admin sees their own account only; the health of the
+// install is of advanced mode.
 function settingsTabs() {
-  if (!can("admin")) return [["security", "security", securityPane]];
+  if (!can("admin")) return [["security", "security", securityPane, "access"]];
   return [
-    ["general", "settings", generalPane],
-    ["security", "security", securityPane],
-    ["people", "people", peoplePane],
-    ["keys", "key", keysPane],
-    ["backup", "restore", backupPane],
-    advancedMode() ? ["system", "server", systemPane] : null,
+    ["general", "settings", generalPane, "install"],
+    ["notifications", "bell", notificationsPane, "install"],
+    ["backup", "restore", backupPane, "install"],
+    advancedMode() ? ["system", "server", systemPane, "install"] : null,
+    ["security", "security", securityPane, "access"],
+    ["people", "people", peoplePane, "access"],
+    ["access", "key", accessPane, "access"],
+    ["keys", "key", keysPane, "protection"],
+    ["safeguards", "shield", safeguardsPane, "protection"],
   ].filter(Boolean);
+}
+
+// Addresses that lead to another part: bringing a configuration back is in its configuration.
+const SETTINGS_MOVED = { "bring-back": "backup" };
+
+// The settings in one card: on top the menu of its parts by section (a row that scrolls on a
+// narrow screen), then the part chosen: its title, a line on what it holds, its groups.
+// Choosing another part changes the address, not the history.
+function settingsPage(list, chosen) {
+  const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
+  const head = el("div", { class: "settings-head" });
+  const body = el("div", { class: "settings-body" });
+  const show = (key) => {
+    const [, iconName, pane] = list.find(([k]) => k === key);
+    for (const item of menu.querySelectorAll("button")) {
+      const on = item.dataset.key === key;
+      item.classList.toggle("on", on);
+      if (on) {
+        item.setAttribute("aria-current", "page");
+        // Once drawn: on a narrow screen the row scrolls to the part chosen.
+        requestAnimationFrame(() => item.scrollIntoView({ block: "nearest", inline: "nearest" }));
+      } else {
+        item.removeAttribute("aria-current");
+      }
+    }
+    clear(head).append(el("h2", {}, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })), el("p", { class: "muted", text: t(`settings.about_${key}`) }));
+    pane(clear(body));
+  };
+  const sections = [...new Set(list.map(([, , , section]) => section))];
+  for (const section of sections) {
+    const items = list.filter(([, , , part]) => part === section).map(([key, iconName]) =>
+      el("button", { type: "button", class: "settings-item", "data-key": key, onclick: () => {
+        history.replaceState(null, "", `#/settings/${key}`);
+        show(key);
+      } }, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })));
+    menu.append(el("div", { class: "settings-menu-group" },
+      el("span", { class: "settings-section", text: t(`settings.section_${section}`) }),
+      el("div", { class: "settings-items" }, ...items)));
+  }
+  show(chosen);
+  return el("section", { class: "card settings-page" }, list.length > 1 ? menu : null, head, body);
 }
 
 VIEWS.settings = async (view) => {
   setHeader(t("nav.settings"));
   const list = settingsTabs();
-  const wanted = STATE.route.id === "bring-back" ? "backup" : STATE.route.id;
+  const wanted = SETTINGS_MOVED[STATE.route.id] || STATE.route.id;
   const chosen = list.some(([key]) => key === wanted) ? wanted : list[0][0];
-  view.append(card(null, null, tabs(list.map(([key, iconName, pane]) => [key, [icon(iconName), el("span", { text: t(`settings.tab_${key}`) })], pane]),
-    chosen, (key) => history.replaceState(null, "", `#/settings/${key}`))));
+  view.append(settingsPage(list, chosen));
 };

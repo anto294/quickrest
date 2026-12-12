@@ -142,7 +142,7 @@ function deletionsBanner() {
   if (old) old.remove();
   if (!waiting.waiting || !can("run") || (STATE.route.name === "settings" && STATE.route.id === "general")) return;
   const text = t("deletions.banner", { count: waiting.waiting, time: when(waiting.next) });
-  const node = banner("info", text, can("admin") ? button(t("action.open"), () => go("settings/general"), "secondary small") : null);
+  const node = banner("info", text, can("admin") ? button(t("action.open"), () => go("settings/safeguards"), "secondary small") : null);
   node.dataset.deletions = "";
   banners.append(node);
 }
