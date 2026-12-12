@@ -875,6 +875,18 @@ body.app.nav-collapsed {
   align-items: center;
 }
 
+/* On a phone the buttons a little narrower: a plan's Run it, Edit, Find a file and its menu on
+   one row. */
+@media (max-width: 640px) {
+  .topbar-actions {
+    gap: 0.4rem;
+  }
+
+  .topbar-actions > button:not(.icon-only) {
+    padding-inline: 0.75rem;
+  }
+}
+
 .menu {
   position: relative;
 }
@@ -4434,8 +4446,29 @@ body.login-page {
     padding-inline: 1rem;
   }
 
+  /* The menu, the page's name, search and the bell on the first row, the page's own actions
+     on a row of their own under it: the name never squeezed by the buttons. */
   .topbar {
     flex-wrap: wrap;
+  }
+
+  .topbar > .search-button,
+  .topbar > .alerts-button {
+    order: 1;
+  }
+
+  .topbar-actions {
+    order: 2;
+    flex-basis: 100%;
+    flex-wrap: wrap;
+  }
+
+  .topbar-actions:empty {
+    display: none;
+  }
+
+  .plan-actions {
+    grid-column: 1 / -1;
   }
 
   .editor {
