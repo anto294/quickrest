@@ -104,6 +104,7 @@
   "approval.approve_title": "Approve",
   "approval.approved": "Approved: {who} can now run it.",
   "approval.approved_running": "Approved by {by}: running…",
+  "approval.approved_title": "Approved: confirm it is you",
   "approval.asked": "Asked",
   "approval.asked_by": "Asked by {who}, {when}",
   "approval.asked_title": "Waiting for another admin's approval",

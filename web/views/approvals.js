@@ -70,14 +70,16 @@ function approvalReasonField() {
 // is open (the rest of the page is out of reach then), else at the bottom of the page.
 function approvalBox(approval, withdraw) {
   const state = el("span", { class: "muted small", role: "status", text: t("approval.waiting_for") });
+  const title = el("strong", { text: t("approval.asked_title") });
   const box = el("div", { class: "approval-wait" },
     icon("people"),
     el("div", { class: "stack-tight" },
-      el("strong", { text: t("approval.asked_title") }),
+      title,
       el("span", { text: approvalWhat(approval) }),
       state),
     button(t("action.withdraw"), withdraw, "secondary small"));
   box.state = state;
+  box.title_ = title;
   const dialog = document.getElementById("dialog");
   if (dialog.open) document.getElementById("dialog-body").append(box);
   else {
@@ -119,6 +121,7 @@ async function ssoFresh() {
 function proveAgain(box, by, sent, again) {
   const row = el("div", { class: "inline-fields" });
   const ask = (text) => {
+    box.title_.textContent = t("approval.approved_title");
     box.state.textContent = text;
     if (!row.isConnected) box.state.after(row);
   };
