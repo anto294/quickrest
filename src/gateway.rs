@@ -2006,7 +2006,7 @@ async fn put_user(
     }
     if roles.as_ref().is_some_and(|r| !r.iter().any(|x| x == roles::ADMIN))
         && is_admin_user(&gateway, &name)
-        && let Some(refused) = last_admin(&gateway, Some(&name), None)
+        && let Some(refused) = last_admin(&gateway, Some(&name), gateway.sso.settings().as_ref())
     {
         return refused;
     }
@@ -2059,7 +2059,7 @@ async fn delete_user(
         Err(response) => return response,
     };
     if is_admin_user(&gateway, &name)
-        && let Some(refused) = last_admin(&gateway, Some(&name), None)
+        && let Some(refused) = last_admin(&gateway, Some(&name), gateway.sso.settings().as_ref())
     {
         return refused;
     }
@@ -2533,8 +2533,7 @@ async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Resp
     if !settings.local_login && who.kind != Kind::Sso {
         return error(409, "sso_untested");
     }
-    let sso_admin = settings.rules.iter().any(|r| r.roles.iter().any(|x| x == roles::ADMIN));
-    if let Some(refused) = last_admin(&gateway, None, Some(sso_admin)) {
+    if let Some(refused) = last_admin(&gateway, None, Some(&settings)) {
         return refused;
     }
     let (issuer, rules, local) = (settings.issuer.clone(), settings.rules.len(), settings.local_login);
@@ -2573,7 +2572,7 @@ async fn delete_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> R
         Ok(found) => found,
         Err(response) => return response,
     };
-    if let Some(refused) = last_admin(&gateway, None, Some(false)) {
+    if let Some(refused) = last_admin(&gateway, None, None) {
         return refused;
     }
     let worker = Arc::clone(&gateway);
@@ -2620,29 +2619,41 @@ async fn post_oidc_test(State(gateway): State<Arc<Gateway>>, request: Request) -
 // ---------------------------
 //   admins
 // ---------------------------
-/// How many admins can log in, and so approve: the main account, the people with the admin
-/// role but leaving (removed, or no longer admin), and the provider's people when a rule
-/// gives admin (sso_admin: of the rules about to be saved; None, of those in force).
-fn admins(gateway: &Gateway, leaving: Option<&str>, sso_admin: Option<bool>) -> usize {
-    let local = gateway
-        .auth
-        .users()
-        .iter()
-        .filter(|u| u["name"].as_str() != leaving)
-        .filter(|u| u["roles"].as_array().is_some_and(|r| r.iter().any(|x| x == roles::ADMIN)))
-        .count();
-    let sso = sso_admin.unwrap_or_else(|| {
-        gateway
-            .sso
-            .settings()
-            .is_some_and(|s| s.rules.iter().any(|r| r.roles.iter().any(|x| x == roles::ADMIN)))
+/// How many admins can log in, and so approve, with these single sign-on settings (None:
+/// without single sign-on). Those with a password, the main account and the people with the
+/// admin role but leaving (removed, or no longer admin), count only while passwords log in:
+/// with the provider alone they cannot come in. The provider's people count by the rules
+/// that give admin: one for each username or email, two for a group (Rule::people).
+fn admins(gateway: &Gateway, leaving: Option<&str>, sso: Option<&oidc::Settings>) -> usize {
+    let local = if gateway.sso.local_login_with(sso) {
+        1 + gateway
+            .auth
+            .users()
+            .iter()
+            .filter(|u| u["name"].as_str() != leaving)
+            .filter(|u| u["roles"].as_array().is_some_and(|r| r.iter().any(|x| x == roles::ADMIN)))
+            .count()
+    } else {
+        0
+    };
+    let provider: usize = sso.map_or(0, |s| {
+        s.rules
+            .iter()
+            .filter(|r| r.roles.iter().any(|x| x == roles::ADMIN))
+            .map(oidc::Rule::people)
+            .sum()
     });
-    1 + local + usize::from(sso)
+    local + provider
+}
+
+/// How many admins can log in now (admins, with the settings in force).
+fn admins_now(gateway: &Gateway) -> usize {
+    admins(gateway, None, gateway.sso.settings().as_ref())
 }
 
 /// With four eyes on, the refusal of a change that would leave a single admin (nobody could approve).
-fn last_admin(gateway: &Gateway, leaving: Option<&str>, sso_admin: Option<bool>) -> Option<Response> {
-    (gateway.approvals.enabled() && admins(gateway, leaving, sso_admin) < 2).then(|| error(409, "four_eyes_last_admin"))
+fn last_admin(gateway: &Gateway, leaving: Option<&str>, sso: Option<&oidc::Settings>) -> Option<Response> {
+    (gateway.approvals.enabled() && admins(gateway, leaving, sso) < 2).then(|| error(409, "four_eyes_last_admin"))
 }
 
 /// Whether name is a person with the admin role.
@@ -2666,7 +2677,7 @@ async fn get_approvals(State(gateway): State<Arc<Gateway>>, request: Request) ->
     axum::Json(json!({
         "enabled": gateway.approvals.enabled(),
         "forced": gateway.approvals.forced(),
-        "admins": admins(&gateway, None, None),
+        "admins": admins_now(&gateway),
         "approvals": gateway.approvals.list(&who),
     }))
     .into_response()
@@ -2801,7 +2812,7 @@ async fn put_four_eyes(State(gateway): State<Arc<Gateway>>, request: Request) ->
         Ok(found) => found,
         Err(response) => return response,
     };
-    if on && admins(&gateway, None, None) < 2 {
+    if on && admins_now(&gateway) < 2 {
         return error(409, "four_eyes_one_admin");
     }
     match gateway.approvals.set_enabled(on) {
@@ -3001,7 +3012,7 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
     );
     if gateway.approvals.enabled() {
         log("Four-eyes approval is on: protected operations wait for another admin's approval");
-        if admins(&gateway, None, None) < 2 {
+        if admins_now(&gateway) < 2 {
             log(
                 "WARNING: four-eyes approval is on but only one admin can log in: nobody can approve. Add an admin, or start with FOUR_EYES=false",
             );
@@ -4216,6 +4227,36 @@ mod tests {
         ] {
             assert!(log.contains(line), "{line} not in {log}");
         }
+    }
+
+    /// Who can approve is who can log in: with the provider alone, nobody with a password;
+    /// of the provider's people, one for a rule of a person, two for a rule of a group.
+    #[tokio::test]
+    async fn admins_are_those_who_can_log_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, _app, _lines, _core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+        let sso = |local: bool, rules: Value| -> oidc::Settings {
+            serde_json::from_value(json!({
+                "name": "IdP", "issuer": "https://idp.test", "client_id": "quickrest",
+                "redirect_url": "https://quickrest.test/api/v1/oidc/callback", "scopes": "openid",
+                "username_claim": "preferred_username", "groups_claim": "groups",
+                "rules": rules, "local_login": local,
+            }))
+            .unwrap()
+        };
+        let group = json!([{"group": "backup-admins", "roles": ["admin"]}]);
+        let person = json!([{"user": "anna", "roles": ["admin"]}, {"group": "staff", "roles": ["viewer"]}]);
+        let people = json!([{"user": "anna", "roles": ["admin"]}, {"email": "bo@idp.test", "roles": ["admin"]}]);
+        // Passwords log in: the main account, and the provider's.
+        assert_eq!(admins(&gateway, None, None), 1);
+        assert_eq!(admins(&gateway, None, Some(&sso(true, person.clone()))), 2);
+        assert_eq!(admins(&gateway, None, Some(&sso(true, group.clone()))), 3);
+        // The provider alone: the main account cannot come in, so it cannot approve.
+        assert_eq!(admins(&gateway, None, Some(&sso(false, person))), 1);
+        assert_eq!(admins(&gateway, None, Some(&sso(false, people))), 2);
+        assert_eq!(admins(&gateway, None, Some(&sso(false, group))), 2);
+        assert_eq!(admins(&gateway, None, Some(&sso(false, json!([])))), 0);
+        assert_eq!(admins_now(&gateway), 1);
     }
 
     #[tokio::test]

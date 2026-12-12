@@ -65,6 +65,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Four-eyes approval counts the admins who can log in: with single sign-on alone (passwords off), the main account and the people with a password no longer count, so four eyes cannot be turned on, nor an admin removed, when nobody else could approve. A single sign-on rule counts one admin for a username or an email, two for a group.
 - A program QuickRest runs is no longer cut or left waiting when it says a lot: what a database's dump, restic, rclone, zfs or btrfs write is read to its end, and only the part shown is kept. A dump with many warnings (over 16 KiB) was ended by a closed pipe and the backup failed with "exited with a signal"; an rclone or zfs answer over its limit waited until its time ran out.
 - Backing up from a snapshot (ZFS, btrfs) is offered only where the install can do it: the packaged service's sandbox forbids the mount namespace restic needs (and hides `/dev/zfs`), so the option was shown and the first backup failed. The plan editor now shows it turned off with what is missing, saving such a plan is refused with the same words, and the README gives the drop-in that allows it.
 - `METRICS_TOKEN` works: the core never gave it to the gateway, which checks it, so `/metrics` refused every scraper's token. A test now fails when the gateway reads a variable it is not given.

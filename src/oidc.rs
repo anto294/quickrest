@@ -104,6 +104,12 @@ pub struct Rule {
 //   Rule impl
 // ---------------------------
 impl Rule {
+    /// How many people the rule lets in at least: one for a username or an email, two for
+    /// a group, which is taken to hold several (who is in it only the provider knows).
+    pub fn people(&self) -> usize {
+        if self.group.is_empty() { 1 } else { 2 }
+    }
+
     /// What the rule names: its group, username or email, whichever is set.
     fn named(&self) -> &str {
         [&self.group, &self.user, &self.email]
@@ -447,7 +453,12 @@ impl Sso {
 
     /// Whether passwords log in: always without single sign-on, and with WEBUI_LOCAL_LOGIN.
     pub fn local_login(&self) -> bool {
-        self.force_local || lock(&self.settings).as_ref().is_none_or(|s| s.local_login)
+        self.local_login_with(lock(&self.settings).as_ref())
+    }
+
+    /// Whether passwords would log in with these settings in force (None: no single sign-on).
+    pub fn local_login_with(&self, settings: Option<&Settings>) -> bool {
+        self.force_local || settings.is_none_or(|s| s.local_login)
     }
 
     /// The name of the provider on the login page, when single sign-on is on.
