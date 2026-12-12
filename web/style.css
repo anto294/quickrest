@@ -2561,6 +2561,55 @@ details > summary {
   color: var(--accent);
 }
 
+/* What a retention would do to the snapshots there are: a square each, those it removes
+   struck out (not by color alone). */
+.actual {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.8rem;
+  padding-top: 0.8rem;
+  border-top: 1px solid var(--border);
+}
+
+.actual p {
+  margin: 0;
+}
+
+.actual-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.actual i {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
+}
+
+.actual i.kept {
+  background: var(--accent);
+}
+
+.actual i.gone {
+  background: repeating-linear-gradient(135deg, var(--danger) 0 2px, transparent 2px 4px);
+  outline: 1px solid color-mix(in srgb, var(--danger) 60%, transparent);
+  outline-offset: -1px;
+}
+
+.actual-key {
+  display: flex;
+  gap: 1rem;
+}
+
+.actual-key span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
 .progress.unknown i {
   width: 30%;
   animation: progress-sweep 1.3s var(--ease) infinite;

@@ -450,7 +450,8 @@ function planSections(draft, isNew, picker = null) {
 
   // Retention.
   // Forever (forget off) is one of the choices, next to the presets.
-  const editor = retentionEditor(draft.retention, draft.forget);
+  // A plan saved shows too what the retention would do to the snapshots it has.
+  const editor = retentionEditor(draft.retention, draft.forget, isNew || !draft.id ? null : snapshotTimes(draft.id));
   const keep = () => {
     draft.retention = editor.value();
     draft.forget = !editor.forever();
