@@ -4316,7 +4316,7 @@ button.event.failed {
 
   /* Taller than on a tablet (style below): the count of the rest under three bars. */
   .calendar-weekdays + .calendar {
-    grid-auto-rows: 5.25rem;
+    grid-auto-rows: 5.6rem;
   }
 }
 
