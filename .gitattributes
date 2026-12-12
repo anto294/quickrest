@@ -4,4 +4,3 @@ tests/fakes/* text eol=lf
 
 .gitattributes export-ignore
 .gitignore export-ignore
-.github export-ignore

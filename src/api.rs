@@ -6226,7 +6226,8 @@ pub mod tests {
         assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
         // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
         std::fs::write(&paths.mountinfo, "").unwrap();
-        for _ in 0..500 {
+        // Up to 30 s: the flush (syncfs) waits for the whole filesystem, slow on a busy runner.
+        for _ in 0..1500 {
             if !core.parts.disks.status(&core.parts.store.config())[&usb]["last"].is_null() {
                 break;
             }

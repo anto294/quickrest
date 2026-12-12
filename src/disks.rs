@@ -33,6 +33,12 @@ use crate::engine::{BACKUP, SubmitError};
 const POLL: Duration = Duration::from_secs(5);
 /// How long after its backups the system has to unmount a disk (its idle timeout is 1 minute).
 const UNMOUNT_WAIT: Duration = Duration::from_secs(180);
+/// How often mountinfo is read while the unmount is awaited (a short read of one file).
+const UNMOUNT_POLL: Duration = if cfg!(test) {
+    Duration::from_millis(20)
+} else {
+    Duration::from_secs(1)
+};
 /// Filesystems that are not mounted as a folder: never offered.
 const NOT_FOLDERS: [&str; 9] = [
     "swap",
@@ -662,7 +668,7 @@ impl Watch {
             if tokio::time::Instant::now() >= deadline {
                 return false;
             }
-            tokio::time::sleep(POLL).await;
+            tokio::time::sleep(UNMOUNT_POLL).await;
         }
     }
 }

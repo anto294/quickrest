@@ -41,6 +41,11 @@ jobs:
           languages: ${{ matrix.language }}
           build-mode: none
           queries: security-extended
+          # The fuzz targets are tests too: their passwords and nonces are written out on
+          # purpose, and none of their code is in a build.
+          config: |
+            paths-ignore:
+              - fuzz
       - uses: github/codeql-action/analyze@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
         with:
           category: /language:${{ matrix.language }}

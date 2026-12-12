@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- A path or a storage's location with a C1 control character (U+0080 to U+009F) is refused, as one with a C0 control character already was: in a log read in a terminal, U+009B starts an escape sequence. Found by the new fuzz targets.
+- HTTP Basic credentials without the ":" between name and password are refused as malformed (RFC 7617), instead of being read as a name with an empty password.
+- Fuzz targets (cargo-fuzz) for the parsers of untrusted text: the ID tokens of single sign-on, the restic console's commands, the configuration-as-code YAML, cron expressions, paths and the encrypted rclone.conf. Each checks what must never pass (a forged token accepted, a console flag that starts a program, a path that climbs out of its roots), and CI runs each for a minute on every change.
+
 ## [0.3.0] - 2026-12-12
 
 ### Added

@@ -1,0 +1,66 @@
+# Fuzz targets of QuickRest's parsers of untrusted text (cargo-fuzz, libFuzzer): from the
+# repository's root, `cp Cargo.lock fuzz/` then `cargo +nightly fuzz run <target>`. A crate
+# of its own, out of the main build, so that the main crate needs no nightly compiler; CI
+# runs each target for a minute on every push and pull request.
+[package]
+name = "quickrest-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+quickrest = { path = ".." }
+serde_json = "1.0"
+
+# Its own workspace: never a member of the main one.
+[workspace]
+members = ["."]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "id_token"
+path = "fuzz_targets/id_token.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "console_command"
+path = "fuzz_targets/console_command.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "config_yaml"
+path = "fuzz_targets/config_yaml.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "cron"
+path = "fuzz_targets/cron.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "rclone_conf"
+path = "fuzz_targets/rclone_conf.rs"
+test = false
+doc = false
+bench = false
