@@ -316,11 +316,17 @@ function setCollapsed(collapsed) {
   button.setAttribute("aria-expanded", String(!collapsed));
 }
 
+// Close the phone's side menu, its button told so too.
+function closeNav() {
+  document.body.classList.remove("nav-open");
+  document.getElementById("menu").setAttribute("aria-expanded", "false");
+}
+
 // Draw the view of the route.
 async function render() {
   STATE.route = parseRoute();
   drawNav();
-  document.body.classList.remove("nav-open");
+  closeNav();
   const view = clear(document.getElementById("view"));
   clear(document.getElementById("banners"));
   if (!STATE.config) return;
@@ -576,7 +582,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       // Nothing to keep it in: it lasts for this page.
     }
   });
-  document.getElementById("scrim").addEventListener("click", () => document.body.classList.remove("nav-open"));
+  document.getElementById("scrim").addEventListener("click", closeNav);
   // The top bar shades once the page is scrolled under it.
   const topbar = document.querySelector(".topbar");
   window.addEventListener("scroll", () => topbar.classList.toggle("scrolled", window.scrollY > 0), { passive: true });
