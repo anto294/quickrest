@@ -59,6 +59,8 @@ const SECRET_FIELDS: &[&str] = &[
     "phrase",
     "credential",
 ];
+/// The fields whose whole content is shown masked, whatever the names inside.
+const NESTED_SECRETS: &[&str] = &["login"];
 
 // ---------------------------
 //   Status
@@ -126,7 +128,7 @@ impl Approval {
         let shown = if self.body.is_empty() {
             Value::Null
         } else {
-            serde_json::from_slice::<Value>(&self.body).map_or(Value::Null, |v| masked(&v, ""))
+            serde_json::from_slice::<Value>(&self.body).map_or(Value::Null, |v| masked(&v, "", false))
         };
         json!({
             "id": self.id,
@@ -150,16 +152,18 @@ impl Approval {
 //   masked
 // ---------------------------
 /// A JSON value with the strings of secret-looking fields replaced: the approver sees what
-/// changes, not the new key or password.
-fn masked(value: &Value, name: &str) -> Value {
-    let secret = {
+/// changes, not the new key or password. Under a secret-looking field, or under one of
+/// NESTED_SECRETS, every string is replaced whatever its own name (the keys of a recovery
+/// are named by repository, the login of a storage by rclone's options).
+fn masked(value: &Value, name: &str, under: bool) -> Value {
+    let secret = under || {
         let name = name.to_ascii_lowercase();
-        SECRET_FIELDS.iter().any(|s| name.contains(s))
+        SECRET_FIELDS.iter().any(|s| name.contains(s)) || NESTED_SECRETS.contains(&name.as_str())
     };
     match value {
         Value::String(_) if secret => json!("••••••"),
-        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), masked(v, k))).collect()),
-        Value::Array(items) => Value::Array(items.iter().map(|v| masked(v, name)).collect()),
+        Value::Object(map) => Value::Object(map.iter().map(|(k, v)| (k.clone(), masked(v, k, secret))).collect()),
+        Value::Array(items) => Value::Array(items.iter().map(|v| masked(v, name, secret)).collect()),
         other => other.clone(),
     }
 }
@@ -495,6 +499,26 @@ mod tests {
             broken.enabled() && !broken.problem.is_empty(),
             "a broken file keeps four eyes on"
         );
+    }
+
+    /// Secrets under a field are masked whatever their own names.
+    #[test]
+    fn nested_secrets() {
+        let body = json!({
+            "key": "state-key",
+            "keys": {"ab12cd34": "repo-key", "more": ["other-key"]},
+            "login": {"user": "admin", "sas_url": "https://x/?sig=1", "port": 22},
+            "address": "http://nas.lan/",
+        });
+        let shown = masked(&body, "", false);
+        assert_eq!(shown["key"], "••••••");
+        assert_eq!(shown["keys"]["ab12cd34"], "••••••");
+        assert_eq!(shown["keys"]["more"][0], "••••••");
+        assert_eq!(shown["login"]["sas_url"], "••••••");
+        assert_eq!(shown["login"]["user"], "••••••");
+        assert_eq!(shown["login"]["port"], 22);
+        assert_eq!(shown["address"], "http://nas.lan/");
+
     }
 
     #[test]
