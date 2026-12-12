@@ -3763,7 +3763,7 @@ mod tests {
             (302, "/login?sso_error=sso_expired")
         );
         let mut claims = json!({"iss": issuer, "aud": "quickrest", "sub": "u-1", "exp": totp::now() + 300, "iat": totp::now(),
-            "nonce": nonce, "preferred_username": "anna", "email": "anna@example.com", "groups": ["qr-ops"], "auth_time": totp::now()});
+            "nonce": nonce, "preferred_username": "anna", "email": "anna@example.com", "email_verified": true, "groups": ["qr-ops"], "auth_time": totp::now()});
         *lock(&next) = claims.clone();
         let (status, headers, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
         assert_eq!(status, 200);

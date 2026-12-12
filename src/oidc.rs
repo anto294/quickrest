@@ -973,11 +973,18 @@ pub fn verify_id_token(
 //   identity_of
 // ---------------------------
 /// Who the claims are, with the roles the rules give; an error when no rule gives any.
+/// A rule of a person names their username, their subject (the one name the provider never
+/// gives to someone else) or their email. The email counts only when the provider says it
+/// checked it (`email_verified`): where people type their own, anyone could take another's.
 pub fn identity_of(claims: &Map<String, Value>, settings: &Settings) -> Result<Identity, String> {
     let text = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
     let sub = text("sub");
     let username = text(&settings.username_claim);
     let email = text("email");
+    // Some providers send the flag as text.
+    let verified = matches!(claims.get("email_verified"), Some(Value::Bool(true)))
+        || claims.get("email_verified").and_then(Value::as_str) == Some("true");
+    let by_email = settings.username_claim == "email";
     let name = [&username, &email, &sub]
         .into_iter()
         .find(|n| !n.is_empty())
@@ -994,7 +1001,9 @@ pub fn identity_of(claims: &Map<String, Value>, settings: &Settings) -> Result<I
     let mut given: Vec<&str> = Vec::new();
     for rule in &settings.rules {
         let matches = if rule.group.is_empty() {
-            rule.user == username || (!email.is_empty() && rule.user.eq_ignore_ascii_case(&email))
+            (rule.user == username && (verified || !by_email))
+                || (!sub.is_empty() && rule.user == sub)
+                || (verified && !email.is_empty() && rule.user.eq_ignore_ascii_case(&email))
         } else {
             groups.contains(&rule.group)
         };
@@ -1002,13 +1011,24 @@ pub fn identity_of(claims: &Map<String, Value>, settings: &Settings) -> Result<I
             given.extend(rule.roles.iter().map(String::as_str));
         }
     }
+    let unverified = !verified
+        && !email.is_empty()
+        && settings
+            .rules
+            .iter()
+            .any(|r| r.group.is_empty() && r.user.eq_ignore_ascii_case(&email));
     let roles = roles::parse(given).ok_or_else(|| {
         format!(
-            "{name:?} has no role here: no rule matches them (groups: {})",
+            "{name:?} has no role here: no rule matches them (groups: {}){}",
             if groups.is_empty() {
                 "none".to_string()
             } else {
                 groups.join(", ")
+            },
+            if unverified {
+                "; a rule names their email, but the provider does not say it checked it (email_verified): name their username or subject instead"
+            } else {
+                ""
             }
         )
     })?;
@@ -1075,7 +1095,7 @@ pub(crate) mod tests {
     /// The claims of a login of anna at issuer.
     fn claims(issuer: &str, nonce: &str, at: i64) -> Value {
         json!({"iss": issuer, "aud": "quickrest", "sub": "u-1", "exp": at + 300, "iat": at, "nonce": nonce,
-               "preferred_username": "anna", "email": "Anna@example.com", "groups": ["qr-ops", "other"], "auth_time": at})
+               "preferred_username": "anna", "email": "Anna@example.com", "email_verified": true, "groups": ["qr-ops", "other"], "auth_time": at})
     }
 
     #[test]
@@ -1188,6 +1208,23 @@ pub(crate) mod tests {
         nobody.insert("groups".into(), json!(["other"]));
         nobody.insert("email".into(), json!("bob@example.com"));
         assert!(identity_of(&nobody, &s).unwrap_err().contains("no role"));
+        // An email the provider did not check gives nothing; the subject does.
+        let mut unchecked = found.clone();
+        unchecked.insert("groups".into(), json!([]));
+        assert_eq!(identity_of(&unchecked, &s).unwrap().roles, ["restorer"]);
+        unchecked.insert("email_verified".into(), json!("true"));
+        assert_eq!(identity_of(&unchecked, &s).unwrap().roles, ["restorer"]);
+        for flag in [json!(false), json!("false"), Value::Null] {
+            unchecked.insert("email_verified".into(), flag);
+            assert!(identity_of(&unchecked, &s).unwrap_err().contains("email_verified"));
+        }
+        let mut by_email = settings(issuer);
+        by_email.username_claim = "email".into();
+        by_email.rules = parse_rules("user:Anna@example.com=viewer").unwrap();
+        assert!(identity_of(&unchecked, &by_email).is_err(), "the email as the username");
+        let mut by_subject = settings(issuer);
+        by_subject.rules = parse_rules("user:u-1=viewer").unwrap();
+        assert_eq!(identity_of(&unchecked, &by_subject).unwrap().roles, ["viewer"]);
         let mut single = nobody.clone();
         single.insert("groups".into(), json!("qr-admins"));
         assert_eq!(identity_of(&single, &s).unwrap().roles, ["admin"]);
