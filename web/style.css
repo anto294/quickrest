@@ -1525,6 +1525,20 @@ dl.facts dd {
   transition: box-shadow var(--quick) var(--ease);
 }
 
+/* The report scrolled sideways keeps its plans' names in sight. */
+.report-table td:first-child,
+.report-table th:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+}
+
+.table-scroll.long .report-table thead th:first-child {
+  z-index: 3;
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+}
+
 .table-scroll.long.scrolled thead th {
   box-shadow: 0 6px 10px -6px rgb(0 0 0 / 35%);
 }
