@@ -595,7 +595,7 @@ button.icon-only {
 body.app {
   display: grid;
   grid-template-columns: 248px 1fr;
-  min-height: 100vh;
+  min-height: 100dvh;
   transition: grid-template-columns 0.18s ease;
 }
 
@@ -606,7 +606,7 @@ body.app.nav-collapsed {
 .sidebar {
   position: sticky;
   top: 0;
-  height: 100vh;
+  height: 100dvh;
   display: flex;
   flex-direction: column;
   gap: 1rem;
@@ -4264,8 +4264,8 @@ button.event.failed {
   top: 0;
   inset-inline-end: 0;
   z-index: 40;
-  width: min(680px, 100vw);
-  height: 100vh;
+  bottom: 0;
+  width: min(680px, 100%);
   background: var(--surface);
   border-inline-start: 1px solid var(--border);
   box-shadow: -20px 0 40px rgb(0 0 0 / 20%);
@@ -4312,7 +4312,7 @@ body.panel-open::after {
 
 dialog.dialog {
   width: min(860px, calc(100vw - 2rem));
-  max-height: calc(100vh - 2rem);
+  max-height: calc(100dvh - 2rem);
   padding: 0;
   border: 1px solid var(--border);
   border-radius: 14px;
@@ -4356,7 +4356,7 @@ dialog.dialog[open]::backdrop {
 #dialog-body {
   padding: 1.2rem;
   overflow-y: auto;
-  max-height: calc(100vh - 7rem);
+  max-height: calc(100dvh - 7rem);
 }
 
 .key-shown {
@@ -4383,7 +4383,7 @@ body.login-page {
 }
 
 .login-page main {
-  min-height: 100vh;
+  min-height: 100dvh;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -4730,7 +4730,7 @@ body.login-page {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
-  width: min(36rem, 80vw);
+  width: min(36rem, 80vw, 100%);
 }
 
 .palette > input {
@@ -4775,7 +4775,7 @@ body.login-page {
 }
 
 .find {
-  width: min(48rem, 86vw);
+  width: min(48rem, 86vw, 100%);
 }
 
 .find-form {
@@ -4846,7 +4846,7 @@ body.login-page {
   }
 
   .find-form {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .find-form > button {
