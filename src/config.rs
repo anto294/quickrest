@@ -110,6 +110,8 @@ const MAX_RATE: i64 = 10_000_000;
 /// The most connections restic may open to one storage (0 leaves restic's own: 2 for a
 /// local folder, 5 for the others).
 const MAX_CONNECTIONS: i64 = 64;
+/// The most a prune may rewrite in one run, in GiB (0: no limit).
+const MAX_PRUNE_BUDGET: i64 = 100_000;
 /// The pack sizes restic accepts, in MiB (0 leaves restic's own, 16).
 const PACK_SIZE_MIN: i64 = 4;
 const PACK_SIZE_MAX: i64 = 128;
@@ -543,6 +545,8 @@ pub struct Repo {
     pub pack_size: i64,
     /// Cron expressions (local time), empty for never.
     pub prune_schedule: String,
+    /// The most a prune rewrites in one run, GiB; 0 for no limit.
+    pub prune_budget: i64,
     /// When to check it.
     pub check_schedule: String,
     /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
@@ -620,6 +624,9 @@ pub struct Plan {
     pub pack_size: i64,
     /// When to prune its repositories (cron, local time), empty for never.
     pub prune_schedule: String,
+    /// The most a prune rewrites in one run, in GiB (restic's --max-repack-size); 0 for no
+    /// limit. A large rewrite is then spread over the next prunes.
+    pub prune_budget: i64,
     /// When to check them.
     pub check_schedule: String,
     /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
@@ -852,6 +859,7 @@ impl Config {
                     compression: plan.compression.clone(),
                     pack_size: plan.pack_size,
                     prune_schedule: plan.prune_schedule.clone(),
+                    prune_budget: plan.prune_budget,
                     check_schedule: plan.check_schedule.clone(),
                     check_subset: plan.check_subset.clone(),
                     verify_schedule: plan.verify_schedule.clone(),
@@ -1474,6 +1482,7 @@ pub fn plan_from_json(
         compression: check.choice("compression", "auto", COMPRESSION),
         pack_size: pack_size_of(&mut check),
         prune_schedule: check.cron("prune_schedule"),
+        prune_budget: check.number("prune_budget", 0, 0, MAX_PRUNE_BUDGET),
         check_schedule: check.cron("check_schedule"),
         check_subset: subset_of(&mut check),
         // Restore tests run weekly unless the plan says otherwise ("" turns them off).
@@ -2007,6 +2016,7 @@ mod tests {
             compression: "auto".into(),
             pack_size: 0,
             prune_schedule: String::new(),
+            prune_budget: 0,
             check_schedule: String::new(),
             check_subset: String::new(),
             verify_schedule: String::new(),

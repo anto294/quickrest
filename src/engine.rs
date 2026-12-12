@@ -833,7 +833,7 @@ impl Engine {
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,
-                PRUNE => self.simple(&op, PRUNE, &["prune"], true).await,
+                PRUNE => self.prune(&op).await,
                 CHECK => self.check(&op).await,
                 RESTORE => self.restore(&op).await,
                 UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
@@ -1762,6 +1762,14 @@ impl Engine {
         Ok(())
     }
 
+    /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
+    async fn prune(&self, op: &Operation) -> OpResult<()> {
+        let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
+        let args = prune_args(budget);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.simple(op, PRUNE, &args, true).await
+    }
+
     /// A command of the restic console on a repository, alone on it. The words are checked
     /// again here, whoever queued them. Its output goes to the operation's log only (the
     /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
@@ -2366,6 +2374,18 @@ fn progress_of(data: &Value) -> Map<String, Value> {
     progress
 }
 
+// ---------------------------
+//   prune_args
+// ---------------------------
+/// restic's words for a prune that rewrites at most budget GiB (0: no limit).
+fn prune_args(budget: i64) -> Vec<String> {
+    let mut args = vec!["prune".to_string()];
+    if budget > 0 {
+        args.push(format!("--max-repack-size={budget}G"));
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2386,7 +2406,7 @@ mod tests {
             dir,
             &disk,
             "main",
-            json!({"retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}}),
+            json!({"retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "prune_budget": 50}),
         )
         .await;
         let repo = store.config().repo(&plan.id).unwrap().clone();
@@ -2437,6 +2457,12 @@ mod tests {
             other.push_log(&n.to_string(), false);
         }
         assert!(!other.summary.contains_key("log_dropped"));
+    }
+
+    #[test]
+    fn prune_budget() {
+        assert_eq!(prune_args(0), vec!["prune"]);
+        assert_eq!(prune_args(50), vec!["prune", "--max-repack-size=50G"]);
     }
 
     /// A repository's snapshot list is kept until an operation that may change it ends;

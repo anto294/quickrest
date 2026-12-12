@@ -36,6 +36,7 @@ function newPlanDocument() {
     forget: true,
     retention: { ...RETENTION_PRESETS[1][1] },
     prune_schedule: "0 4 * * 0",
+    prune_budget: 0,
     check_schedule: "0 5 1 * *",
     check_subset: "*/12",
     verify_schedule: "0 6 * * 0",
@@ -188,6 +189,14 @@ function checkSubsetField(draft) {
   } });
   percent.addEventListener("input", () => (draft.check_subset = `${percent.value}%`));
   return named("check_subset", field(t("plan.check_subset"), el("div", { class: "subset-fields" }, choice, percentBox), t("plan.check_subset_help")));
+}
+
+// The most a prune rewrites in one run, in GiB (0: no limit); what is left waits for the next prune.
+// Advanced: shown in basic mode only when set.
+function pruneBudgetField(draft) {
+  const budget = numberInput(draft.prune_budget || "", 0, 100000, { placeholder: t("plan.prune_budget_none"),
+    oninput: (e) => (draft.prune_budget = Number(e.target.value) || 0) });
+  return shownOption(!draft.prune_budget) && named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
 }
 
 // The sections of the editor for a draft document (changed in place); isNew offers what only a new plan may set.
@@ -372,7 +381,7 @@ function planSections(draft, isNew) {
   // Maintenance: one compact row per task, its schedule in words; its picker opens on demand.
   const checks = el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("plan.maintenance_help") }),
-    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron)),
+    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron), pruneBudgetField(draft)),
     maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft)),
     maintenanceTask("verify_schedule", t("plan.verify_schedule"), t("plan.verify_help"), draft.verify_schedule, (cron) => (draft.verify_schedule = cron)));
 
@@ -434,7 +443,7 @@ function planSections(draft, isNew) {
 // The section a problem's field belongs to.
 function sectionOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] || "advanced";
 }
 

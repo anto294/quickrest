@@ -56,7 +56,7 @@ function planFacts(plan) {
   const checks = [
     plan.verify_schedule ? `${t("kind.verify")}: ${describeSchedule(plan.verify_schedule)}` : null,
     plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null,
-    plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null,
+    plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}${plan.prune_budget ? ` (${t("plan.prune_budget_is", { n: number(plan.prune_budget) })})` : ""}` : null,
   ].filter(Boolean);
   const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
   const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
