@@ -33,6 +33,8 @@ use url::{Host, Url};
 
 /// The whole notification (connection, TLS, answer) takes at most this long.
 pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most of a server's answer to a notification that is read before it is dropped.
+const ANSWER_LIMIT: usize = 64 * 1024;
 /// The title of every message.
 const TITLE: &str = "quickrest";
 /// The code of a notification that could not be delivered.
@@ -422,8 +424,10 @@ where
         .await
         .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
     let status = response.status();
-    // Read (and drop) a short answer, so the server is not cut off mid-write.
-    let _ = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect()).await;
+    // Read (and drop) a short answer, so the server is not cut off mid-write: at most
+    // ANSWER_LIMIT of it, whatever the server sends.
+    let answer = http_body_util::Limited::new(response.into_body(), ANSWER_LIMIT);
+    let _ = tokio::time::timeout(Duration::from_secs(2), answer.collect()).await;
     driver.abort();
     if status.as_u16() >= 300 {
         return Err(NotifyError::failed(format!("HTTP {}", status.as_u16())));

@@ -44,6 +44,10 @@ pub const BUNDLE_FILE: &str = "quickrest-config.json";
 pub const SEALED_FORMAT: &str = "quickrest-config-sealed";
 /// scrypt's cost (log2 of N) for the key of a sealed document; r 8, p 1 (32 MiB).
 const SEAL_LOG_N: u8 = 15;
+/// The highest cost accepted of a document to open (128 MiB): the cost is in the document,
+/// which may come from a storage someone else writes to, and each step up doubles the
+/// memory the core takes to try its key. Room for raising SEAL_LOG_N, not for a gigabyte.
+const SEAL_LOG_N_MAX: u8 = 17;
 /// The bytes of a sealed document's salt.
 const SALT_LEN: usize = 16;
 
@@ -241,7 +245,7 @@ pub fn unseal_as(kind: &Seal, raw: &[u8], secret: &str) -> Result<Value, SealErr
     let log_n = sealed["kdf"]["log_n"]
         .as_u64()
         .and_then(|n| u8::try_from(n).ok())
-        .filter(|n| (10..=20).contains(n))
+        .filter(|n| (10..=SEAL_LOG_N_MAX).contains(n))
         .ok_or(SealError::Format)?;
     let salt = hex::decode(text(&sealed["kdf"]["salt"])?).map_err(|_| SealError::Format)?;
     let nonce_bytes = hex::decode(text(&sealed["nonce"])?).map_err(|_| SealError::Format)?;
@@ -330,8 +334,10 @@ mod tests {
         assert_eq!(unseal(&raw, "another-key-12"), Err(SealError::WrongKey));
         assert_ne!(seal(&made, "global-key-123")["nonce"], sealed["nonce"]);
         let mut changed = sealed.clone();
-        changed["kdf"]["log_n"] = json!(30);
-        assert_eq!(unseal(changed.to_string().as_bytes(), "k"), Err(SealError::Format));
+        for cost in [30, SEAL_LOG_N_MAX + 1, 9] {
+            changed["kdf"]["log_n"] = json!(cost);
+            assert_eq!(unseal(changed.to_string().as_bytes(), "k"), Err(SealError::Format));
+        }
         let mut changed = sealed.clone();
         changed["format"] = json!("other");
         assert_eq!(unseal(changed.to_string().as_bytes(), "k"), Err(SealError::Format));
