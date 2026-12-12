@@ -215,6 +215,12 @@ async function calendarPane(pane) {
 //   Log
 // ---------------------------
 
+// When a line of the log was written, in ms: the core sends an RFC 3339 text (a number of
+// seconds is read too).
+function logTime(line) {
+  return typeof line.time === "number" ? line.time * 1000 : Date.parse(line.time);
+}
+
 // The live log: new lines every few seconds while it is shown.
 async function logPane(pane) {
   const pre = el("pre", { class: "log tall" });
@@ -228,7 +234,7 @@ async function logPane(pane) {
     return lines.filter((l) => (!sources.value || l.source === sources.value) && (!wanted || l.shown.toLowerCase().includes(wanted)));
   };
   const exportLines = button(t("action.export_csv"), () => {
-    const rows = shown().map((l) => [new Date(l.time * 1000).toISOString(), l.source, l.text]);
+    const rows = shown().map((l) => [Number.isNaN(logTime(l)) ? String(l.time) : new Date(logTime(l)).toISOString(), l.source, l.text]);
     saveFile(csvText([["time", "source", "text"], ...rows]), datedName(`quickrest-log${sources.value ? `-${sources.value}` : ""}`, "csv"), "text/csv");
   }, "secondary small", "download");
   const holder = el("div", { class: "stack" }, el("div", { class: "list-tools" }, el("label", { class: "search" }, icon("search"), filter), sources, el("span", { class: "spacer" }), exportLines), pre);
@@ -242,7 +248,9 @@ async function logPane(pane) {
     const answer = await api("GET", `/api/v1/logs?since=${seq}`);
     if (!answer.ok) return;
     for (const line of answer.data) {
-      lines.push({ ...line, shown: `${new Date(line.time * 1000).toLocaleTimeString(I18N.locale)} [${line.source}] ${line.text}` });
+      const at = logTime(line);
+      const time = Number.isNaN(at) ? String(line.time) : new Date(at).toLocaleTimeString(I18N.locale);
+      lines.push({ ...line, shown: `${time} [${line.source}] ${line.text}` });
       seq = Math.max(seq, line.seq);
     }
     lines = lines.slice(-LOG_KEPT);
