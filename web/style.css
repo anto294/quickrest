@@ -3026,11 +3026,6 @@ details.more > summary .more-title {
 /* ---------------------------
    Settings rows
    --------------------------- */
-/* A reading width: each setting's control stays near its name, not across the screen. */
-.settings-card {
-  max-width: 60rem;
-}
-
 .setting-group {
   display: flex;
   flex-direction: column;

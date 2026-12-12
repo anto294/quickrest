@@ -1433,8 +1433,6 @@ VIEWS.settings = async (view) => {
   const list = settingsTabs();
   const wanted = STATE.route.id === "bring-back" ? "backup" : STATE.route.id;
   const chosen = list.some(([key]) => key === wanted) ? wanted : list[0][0];
-  const node = card(null, null, tabs(list.map(([key, iconName, pane]) => [key, [icon(iconName), el("span", { text: t(`settings.tab_${key}`) })], pane]),
-    chosen, (key) => history.replaceState(null, "", `#/settings/${key}`)));
-  node.classList.add("settings-card");
-  view.append(node);
+  view.append(card(null, null, tabs(list.map(([key, iconName, pane]) => [key, [icon(iconName), el("span", { text: t(`settings.tab_${key}`) })], pane]),
+    chosen, (key) => history.replaceState(null, "", `#/settings/${key}`))));
 };
