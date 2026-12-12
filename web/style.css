@@ -2871,12 +2871,31 @@ details.more > summary::-webkit-details-marker {
 }
 
 details.more > summary .more-title::before {
-  content: "▸ ";
+  content: "▸";
+  display: inline-block;
+  width: 1em;
   color: var(--muted);
+  transition: transform var(--quick) var(--ease);
 }
 
 details.more[open] > summary .more-title::before {
-  content: "▾ ";
+  transform: rotate(90deg);
+}
+
+/* A folded part opens and closes by sliding, where the browser can animate to an automatic
+   height; elsewhere at once. */
+:root {
+  interpolate-size: allow-keywords;
+}
+
+details::details-content {
+  block-size: 0;
+  overflow-y: clip;
+  transition: block-size var(--calm) var(--ease), content-visibility var(--calm) allow-discrete;
+}
+
+details[open]::details-content {
+  block-size: auto;
 }
 
 details.more[open] > summary {
