@@ -1982,6 +1982,11 @@ details > summary {
   vector-effect: non-scaling-stroke;
 }
 
+/* A sum drawn over its parts: dashed, so a part of the same size shows under it. */
+.chart .line.dashed {
+  stroke-dasharray: 7 6;
+}
+
 .chart .bar-empty {
   fill: var(--grid);
 }

@@ -830,8 +830,9 @@ function stackedBars(columns, keys, title) {
   return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: number(max) }), chart, axis, legend);
 }
 
-// Lines over days: series [{label, values: [n|null]}] over labels. The first series is drawn
-// on top (two series of the same values show the first). The top of the scale is written
+// Lines over days: series [{label, values: [n|null], dashed?}] over labels. The first series is
+// drawn on top (two series of the same values show the first); a dashed one lets the line
+// under it show, as a sum over its parts. The top of the scale is written
 // over the chart, its middle by its line; each point has its values in a tooltip.
 function lines(labels, series, title, format = bytes) {
   const height = 140;
@@ -852,7 +853,7 @@ function lines(labels, series, title, format = bytes) {
       // A point alone is drawn as a dot (a round cap on a tiny step).
       if (!joined && typeof s.values[i + 1] !== "number") d += "h0.1";
     });
-    chart.append(svg("path", { d, class: `line c${(n % 8) + 1}` }, svg("title", { text: s.label })));
+    chart.append(svg("path", { d, class: `line c${(n % 8) + 1}${s.dashed ? " dashed" : ""}` }, svg("title", { text: s.label })));
   });
   // A band over each point, for its tooltip: the label and every series' value there.
   const step = labels.length > 1 ? width / (labels.length - 1) : width;

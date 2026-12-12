@@ -600,6 +600,36 @@ function storagesCard(board) {
 }
 
 
+// A day of the board ("2026-12-12") as the page writes dates; noon keeps it on its day.
+function boardDay(text) {
+  const at = Date.parse(`${text}T12:00:00`);
+  return Number.isNaN(at) ? text : day(at / 1000);
+}
+
+// The sum of the values of several lines at each point; null where none is known.
+function sumLines(series, length) {
+  return Array.from({ length }, (_, i) => {
+    const known = series.map((s) => s.values[i]).filter((v) => typeof v === "number");
+    return known.length ? known.reduce((a, b) => a + b, 0) : null;
+  });
+}
+
+// What the repositories take over the days: a line for each storage measured, and their sum,
+// dashed, when there are several. From the day before the first measure, so a young install
+// spreads its few days over the width.
+function spaceCard(board) {
+  const all = STATE.config.storages
+    .map((storage) => ({ label: storage.name, values: (board.sizes || {})[storage.id] || [] }))
+    .filter((line) => line.values.some((v) => typeof v === "number"));
+  const firsts = all.map((line) => line.values.findIndex((v) => typeof v === "number"));
+  const from = firsts.length ? Math.max(0, Math.min(...firsts) - 1) : 0;
+  const labels = (board.days || []).slice(from).map((d) => boardDay(d.day));
+  const measured = all.map((line) => ({ ...line, values: line.values.slice(from) }));
+  const series = measured.length > 1 ? [{ label: t("dashboard.space_all"), values: sumLines(measured, labels.length), dashed: true }, ...measured] : measured;
+  return card(t("dashboard.space_title"), el("span", { class: "muted small", text: t("dashboard.space_help") }),
+    series.length ? lines(labels, series, t("dashboard.space_title")) : empty("storage", t("dashboard.space_none")));
+}
+
 // A small line of values (null where unknown), with no axes.
 function spark(values, length) {
   const width = 200;
@@ -677,6 +707,7 @@ VIEWS.dashboard = async (view) => {
   view.append(runningCard((op) => Boolean(op)));
   view.append(el("div", { class: "grid two" }, daysCard(board), nextCard()));
   if (plans.length) view.append(plansCard(board));
+  if (STATE.config.storages.length) view.append(spaceCard(board));
   const recent = el("div", {}, loading(5));
   const recentCard = card(t("dashboard.recent"), link("#/activity", t("action.see_all")), recent);
   view.append(STATE.config.storages.length ? el("div", { class: "grid two" }, storagesCard(board), recentCard) : recentCard);
