@@ -522,19 +522,29 @@ function certificatePart(storage, address) {
 //   The guided setup
 // ---------------------------
 
-// The grid of kinds, with search and groups; onpick gets the kind.
+// The kinds most chosen, first in the grid when nothing is searched: this machine, a disk,
+// the servers of one's own, the common clouds.
+const POPULAR_KINDS = ["local", "usb", "rest", "sftp", "smb", "webdav", "s3", "b2", "drive", "onedrive"];
+
+// The grid of kinds, with search and groups; onpick gets the kind. With nothing searched in
+// every group, the most chosen come first under a title of their own.
 function kindGrid(onpick) {
   const all = [...nativeKinds(), ...(STATE.providers || [])];
   let category = "all";
   const search = textInput("", { type: "search", placeholder: t("storage.search"), "aria-label": t("storage.search") });
   const grid = el("div", { class: "kind-grid" });
+  const tile = (kind) => el("button", { type: "button", class: "kind", onclick: () => onpick(kind) }, kindTile(kind), el("span", { class: "kind-name", text: kind.name }), el("small", { class: "muted", text: kind.type }));
   const draw = () => {
     const wanted = search.value.trim().toLowerCase();
     clear(grid);
     const shown = all.filter((k) => (category === "all" || k.category === category) && (!wanted || `${k.name} ${k.type} ${k.description || ""}`.toLowerCase().includes(wanted)));
-    for (const kind of shown) {
-      grid.append(el("button", { type: "button", class: "kind", onclick: () => onpick(kind) }, kindTile(kind), el("span", { class: "kind-name", text: kind.name }), el("small", { class: "muted", text: kind.type })));
+    if (category === "all" && !wanted) {
+      const popular = POPULAR_KINDS.map((type) => shown.find((k) => k.type === type)).filter(Boolean);
+      grid.append(el("h4", { class: "kind-group", text: t("storage.most_used") }), ...popular.map(tile),
+        el("h4", { class: "kind-group", text: t("storage.every_kind") }), ...shown.filter((k) => !popular.includes(k)).map(tile));
+      return;
     }
+    for (const kind of shown) grid.append(tile(kind));
     if (!shown.length) grid.append(el("p", { class: "muted", text: t("storage.no_match") }));
   };
   search.addEventListener("input", draw);

@@ -3309,6 +3309,17 @@ details.more > summary .more-title {
   gap: 0.6rem;
 }
 
+/* A title over a part of the grid, across its columns. */
+.kind-group {
+  grid-column: 1 / -1;
+  margin: 0.4rem 0 0;
+  font-size: 0.75rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
 .kind {
   flex-direction: column;
   gap: 0.35rem;
