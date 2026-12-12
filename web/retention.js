@@ -206,7 +206,8 @@ function retentionEditor(retention, forget = true, snapshots = null) {
     policy.keep_within = e.target.value.trim();
     redraw();
   } });
-  grid.append(named("retention.keep_within", field(t("retention.keep_within"), inputs.keep_within, t("retention.keep_within_help"))));
+  // A row of its own: its name and help are longer than a count's.
+  grid.append(named("retention.keep_within", field(t("retention.keep_within"), inputs.keep_within, t("retention.keep_within_help"), true)));
   box.append(presets, grid, foreverNote, timeline, actual);
   redraw();
   if (snapshots) {

@@ -575,6 +575,20 @@ button.icon-only {
   border-top: 1px solid var(--border);
 }
 
+/* In the side panel the buttons sit at its foot even when what is above them is short. */
+.panel-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.panel-body > :only-child {
+  flex: 1 0 auto;
+}
+
+.panel-body > :only-child > .actions.sticky:last-child {
+  margin-top: auto;
+}
+
 /* ---------------------------
    Layout: sidebar and main
    --------------------------- */
@@ -1927,8 +1941,17 @@ details > summary {
   box-shadow: 0 0 0 1px var(--accent);
 }
 
+/* The six counts in two even rows of three, then the time to keep everything on its own. */
 .retention .grid-fields {
-  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.retention .grid-fields .field.wide {
+  grid-column: 1 / -1;
+}
+
+.retention .grid-fields .field.wide input {
+  max-inline-size: 12rem;
 }
 
 .timeline {

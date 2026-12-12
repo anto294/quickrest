@@ -378,7 +378,8 @@ function planSections(draft, isNew, picker = null) {
   const drawKey = () => {
     clear(keyBox);
     if (!isNew) {
-      keyBox.append(el("p", { class: "muted small", text: draft.own_key ? t("plan.own_key_set") : t("plan.global_key_used") }));
+      // Read only once made: named as every other field.
+      keyBox.append(el("div", { class: "field" }, el("span", { text: t("where.key") }), el("small", { class: "muted", text: draft.own_key ? t("plan.own_key_set") : t("plan.global_key_used") })));
       return;
     }
     const own = toggle(t("plan.own_key"), draft.own_key, t("plan.own_key_help"), (e) => {
