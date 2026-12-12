@@ -556,6 +556,7 @@
   "error.pattern_invalid": "Type a part of the name (at most 200 characters, not starting with -).",
   "error.plan_invalid": "The plan is no longer valid.",
   "error.plan_unknown": "Unknown plan.",
+  "error.podman_no_namespace": "This install cannot run a dump inside a Podman container: the service may not enter the container's namespaces (its sandbox does not allow it). Reach the database through its port or socket with “On this machine” instead; the README says more, under “Databases in containers”.",
   "error.range_invalid": "The range of time is not valid.",
   "error.rclone_failed": "Rclone failed.",
   "error.rclone_missing": "Rclone is not installed.",

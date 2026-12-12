@@ -216,7 +216,13 @@ function databaseSourcePart(draft) {
   const containerField = named("database.container", field(t("db.container"), container, t("db.container_help")));
   const osUser = text("os_user", { placeholder: "postgres" });
   const osUserField = named("database.os_user", field(t("db.os_user"), osUser, t("db.os_user_help")));
-  const drawWhere = () => (containerField.hidden = !db.runtime);
+  // Where this install cannot run a dump inside a Podman container (the service's sandbox),
+  // choosing it says why: the plan would not save.
+  const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? t(`error.${STATE.config.podman_problem}`) : "" });
+  const drawWhere = () => {
+    containerField.hidden = !db.runtime;
+    podmanProblem.hidden = db.runtime !== "podman" || !STATE.config.podman_problem;
+  };
   const kind = segmented(Object.entries(DB_KINDS), db.kind, (value) => {
     db.kind = value;
     // PostgreSQL lets its own user in without a password; the others need a login.
@@ -238,6 +244,7 @@ function databaseSourcePart(draft) {
   const node = el("div", { class: "stack" },
     named("database.kind", field(t("db.kind"), kind)),
     named("database.runtime", field(t("db.runtime"), runtime, t("db.runtime_help"))),
+    podmanProblem,
     containerField,
     named("database.name", field(t("db.name"), text("name", { placeholder: t("db.all") }), t("db.name_help"))),
     file,

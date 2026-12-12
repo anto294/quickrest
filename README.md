@@ -128,6 +128,18 @@ capability (root in the service may then mount), so it is not given unless asked
 container image holds no `zfs` or `btrfs` program: backups from snapshots are for an install
 on the machine itself.
 
+### Databases in containers
+
+A plan of a database in a container runs the dump inside it, with the container's own tools.
+With Docker the daemon does it, so nothing more is needed. `podman exec` enters the
+container's namespaces itself, and the packaged service's sandbox forbids that (no
+`CAP_SYS_ADMIN`, `RestrictNamespaces=true`): the plan editor then says so when Podman is
+chosen, and the plan is not saved. Lifting it would take most of the sandbox away (entering
+every namespace, the container's control group, the capabilities to hand to the dump), so
+no drop-in is given for it. Reach the database through its port or its socket instead:
+publish the port on `127.0.0.1`, install the dump program of the same major version on the
+machine (`pg_dump`, `mariadb-dump`), and choose "On this machine" in the plan.
+
 ## Building from source
 
 You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).

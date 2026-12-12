@@ -878,6 +878,14 @@ impl Store {
                 problems.push(Problem::new("fs_snapshot", problem, Value::Null));
             }
         }
+        // A dump inside a Podman container needs what the service's sandbox may forbid: said
+        // now, not at the first backup.
+        if plan.as_ref().is_some_and(|p| p.database.runtime == "podman") {
+            let problem = crate::dbdump::podman_problem();
+            if !problem.is_empty() {
+                problems.push(Problem::new("database.runtime", problem, Value::Null));
+            }
+        }
         // The database's password: null or missing keeps it, "" removes it; none for a plan
         // without a database.
         let db_password = match data.get("db_password") {

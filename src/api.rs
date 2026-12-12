@@ -623,6 +623,8 @@ async fn get_config(State(app): State<App>) -> Response {
     .unwrap_or((false, ""));
     data["snapshots_possible"] = json!(possible);
     data["snapshots_problem"] = json!(problem);
+    // What this install lacks to dump a database inside a Podman container, "" when nothing.
+    data["podman_problem"] = json!(crate::dbdump::podman_problem());
     // Where the local copies of storage folders go, and the room there, for the plan editor.
     data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
         Some(path) => {
@@ -5373,6 +5375,7 @@ pub mod tests {
         assert!(config["roots"]["backup"].is_array());
         assert!(config["snapshots_possible"].is_boolean());
         assert!(config["snapshots_problem"].is_string());
+        assert!(config["podman_problem"].is_string());
         assert!(config["staging"]["path"].as_str().unwrap().ends_with("/staging"));
         assert!(config["staging"]["free"].as_u64().is_some());
         core.stop.cancel();

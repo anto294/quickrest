@@ -11,6 +11,10 @@
 //!
 //! No shell: the programs are at fixed paths, every value is checked by config.rs and is
 //! one argument.
+//!
+//! `podman exec` enters the container's namespaces itself (docker asks its daemon to), which
+//! the packaged service's sandbox forbids. Whether this service may is tried once
+//! (podman_problem), so the plan editor and a plan's save say it, not the first backup.
 
 use std::path::Path;
 use std::time::Duration;
@@ -28,6 +32,36 @@ const ERROR_LIMIT: usize = 16 * 1024;
 const CHUNK: usize = 256 * 1024;
 /// How long a dump that ended may take to give its exit status.
 const EXIT_WAIT: Duration = Duration::from_secs(30);
+/// Whether this service may enter a namespace, as podman exec does: tried once.
+static ENTERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
+// ---------------------------
+//   podman_problem
+// ---------------------------
+/// Why no dump can run inside a Podman container here, "" when one can:
+/// podman_no_namespace when the service, as root, may not enter a namespace (no
+/// CAP_SYS_ADMIN, or RestrictNamespaces: the packaged service's sandbox has both). Tried
+/// once, by entering again the network, IPC and host name namespaces this process is
+/// already in, which changes nothing. Not tried without root: podman then runs the user's
+/// own containers, in a user namespace of its own.
+pub fn podman_problem() -> &'static str {
+    use nix::sched::CloneFlags;
+    let enters = *ENTERS.get_or_init(|| {
+        if !nix::unistd::getuid().is_root() {
+            return true;
+        }
+        [
+            ("net", CloneFlags::CLONE_NEWNET),
+            ("ipc", CloneFlags::CLONE_NEWIPC),
+            ("uts", CloneFlags::CLONE_NEWUTS),
+        ]
+        .into_iter()
+        .all(|(name, kind)| {
+            std::fs::File::open(format!("/proc/self/ns/{name}")).is_ok_and(|own| nix::sched::setns(own, kind).is_ok())
+        })
+    });
+    if enters { "" } else { "podman_no_namespace" }
+}
 
 // ---------------------------
 //   Programs
@@ -446,6 +480,15 @@ pub(crate) mod tests {
             args: vec!["-c".into(), script.into()],
             env: vec![("PATH".into(), DUMP_PATH.into()), ("PGPASSWORD".into(), "pw".into())],
         }
+    }
+
+    /// Without root nothing is tried: podman runs the user's own containers.
+    #[test]
+    fn podman_is_tried_as_root_only() {
+        if !nix::unistd::getuid().is_root() {
+            assert_eq!(podman_problem(), "");
+        }
+        assert_eq!(podman_problem(), podman_problem());
     }
 
     #[tokio::test]
