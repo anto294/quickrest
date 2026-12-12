@@ -64,6 +64,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- On a phone, the side menu now dims the page behind it, and a tap there closes it (the dimming was never shown); the calendar's days are tall enough for three bars and the count of the rest.
+- Contrast: in the light theme, the words of states and badges (On time, Failing, Success…) and the providers' initials now read on their tint at 4.5:1 or more; in the dark theme, the alerts' count and a failed run's name in the calendar are dark on their bright amber and red, no longer white.
 - On a phone, a long path in the settings, the search and Find a file dialogs no longer made the page wider than the screen; the side panel (a plan's editor) no longer starts off the screen's edge nor runs under the browser's bar; New plan no longer opens scrolled down to its first step.
 - The log in Activity shows the time of each line again (it read "Invalid Date"), and exporting it as CSV works.
 - A storage named in a link (from the dashboard or a plan's page) is shown and ringed on the Storages page, instead of the list alone; another page starts at its top rather than where the last one was scrolled.
