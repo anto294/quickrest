@@ -12,6 +12,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Plans, Maintenance: a prune can rewrite at most a number of GiB each time (restic's `--max-repack-size`); what is left waits for the next prune, so a large cleanup or a change of pack size is spread over several nights instead of locking the repository for a day.
 - Storages, Limits: the upload and download limits can hold only between two times of day (for example 08:00 to 23:00, full speed at night). A storage reached through rclone follows them while it runs, so a long backup slows down and speeds up on time; on the others a run keeps what holds when it starts. The download of a plan that backs up a folder of a storage follows the same window. Also there: how many connections restic opens at once to the storage (restic's own is 2 for a local folder, 5 for the others), more for a distant cloud storage.
 
+### Changed
+
+- A plan's Where card says more: the storage with its logo (a link to it) and the folder of the repository, when the repository last answered, the key, how restic writes it (compression, pack size), the storage's limits (operations and connections at once, speeds and their hours) and each copy with its state.
+
 ### Fixed
 
 - The restic console's first line is shorter and wraps, instead of running out of the pane.

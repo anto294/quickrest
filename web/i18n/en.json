@@ -1103,5 +1103,15 @@
   "welcome.step_storage": "Add a storage",
   "welcome.step_storage_help": "A disk, a NAS, a server or a cloud: where backups go.",
   "welcome.text": "Three steps and your data is safe.",
-  "welcome.title": "Welcome to QuickRest"
+  "welcome.title": "Welcome to QuickRest",
+  "where.at_once": "{n} operations at once",
+  "where.at_once_one": "1 operation at once",
+  "where.checked_at": "answered {relative}",
+  "where.connections": "{n} connections",
+  "where.connections_one": "1 connection",
+  "where.format": "Written",
+  "where.key": "Key",
+  "where.packs": "packs of {size}",
+  "where.repository": "Repository",
+  "where.storage": "Storage"
 }

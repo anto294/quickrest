@@ -35,6 +35,52 @@ function factCard(plan, section, label, value, note) {
     note ? el("div", { class: "muted small fact-note" }, note) : null);
 }
 
+// A repository's check in words: when it last answered, or why not, or never checked.
+function testedText(tested) {
+  const state = (tested && tested.state) || "untested";
+  if (state === "ok") return tested.at ? t("where.checked_at", { relative: relative(tested.at) }) : t("tested.ok");
+  if (state === "failed") return tested.code ? t(`error.${tested.code}`) : t("tested.failed");
+  return t("tested.untested");
+}
+
+// The limits of a storage in a few words: operations at once, connections, speeds and when.
+function storageLimits(storage) {
+  const parts = [t("where.at_once", { count: storage.max_concurrent, n: number(storage.max_concurrent) })];
+  if (storage.connections) parts.push(t("where.connections", { count: storage.connections, n: number(storage.connections) }));
+  const speeds = [
+    storage.limit_upload ? `↑ ${bytes(storage.limit_upload * 1024)}/s` : null,
+    storage.limit_download ? `↓ ${bytes(storage.limit_download * 1024)}/s` : null,
+  ].filter(Boolean);
+  if (speeds.length) parts.push(storage.limit_from ? `${speeds.join(" ")} ${storage.limit_from}–${storage.limit_to}` : speeds.join(" "));
+  return parts.join(" · ");
+}
+
+// A row of a fact card: a label and its value (text or a node).
+function factRow(label, ...value) {
+  return el("div", { class: "fact-row" }, el("span", { class: "muted", text: label }), el("span", {}, ...value));
+}
+
+// Where a plan's backups go: the storage with its logo and the folder of the repository, then
+// whether it answered, the key, how restic writes it, the storage's limits, and the copies.
+function whereValue(plan) {
+  const storage = storageOf(plan.storage);
+  const repos = STATE.config.repos.filter((r) => r.plan === plan.id);
+  const main = repos.find((r) => r.id === plan.id);
+  const head = el("div", { class: "where-head" },
+    storage ? kindTile(kindOf(storage), storage) : null,
+    el("div", {},
+      storage ? link(`#/storages/${storage.id}`, storage.name) : el("span", { text: plan.storage }),
+      el("small", { class: "muted mono block", text: plan.path })));
+  const format = [t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) }), plan.pack_size ? t("where.packs", { size: `${plan.pack_size} MiB` }) : t("where.packs", { size: "16 MiB" })];
+  const rows = el("div", { class: "fact-rows" },
+    factRow(t("where.repository"), main ? dot(main.tested) : null, " ", main ? testedText(main.tested) : "—"),
+    factRow(t("where.key"), plan.own_key ? t("plan.own_key") : t("plan.global_key_used")),
+    factRow(t("where.format"), format.join(" · ")),
+    storage ? factRow(t("where.storage"), storageLimits(storage)) : null,
+    ...repos.filter((r) => r.id !== plan.id).map((r) => factRow(t("plan.replica"), dot(r.tested), " ", r.name.split(" → ").pop())));
+  return el("div", { class: "stack-tight" }, head, rows);
+}
+
 // The facts of a plan: what, where, when, how long it keeps it, its maintenance and size.
 // The grid's files node says how many files the last backup held, once the runs are read.
 function planFacts(plan) {
@@ -50,7 +96,6 @@ function planFacts(plan) {
   const whatValue = plan.source
     ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
     : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
-  const whereNote = plan.own_key ? t("plan.own_key") : t("plan.global_key_used");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
   const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
   const checks = [
@@ -64,7 +109,7 @@ function planFacts(plan) {
   const files = el("span");
   const grid = el("div", { class: "facts-grid" },
     factCard(plan, "what", t("plan.what"), whatValue, [files, whatNote]),
-    factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
+    factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
     factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),

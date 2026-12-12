@@ -1916,6 +1916,37 @@ details > summary {
   font-size: 0.92rem;
 }
 
+/* Where a plan's backups go: the storage's logo and name, then a few rows of facts. */
+.where-head {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+}
+
+.where-head .monogram {
+  flex: none;
+}
+
+.stack-tight {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.fact-rows {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.25rem 0.8rem;
+  font-size: 0.85rem;
+  font-weight: 400;
+  white-space: normal;
+}
+
+.fact-row {
+  display: contents;
+}
+
+
 .diff-tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(8rem, 1fr));
