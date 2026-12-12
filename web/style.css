@@ -1849,7 +1849,10 @@ input[type="radio"] {
   font-size: 0.82rem;
 }
 
+/* Its own place for the box it hides: else the box sits by the dialog or the panel, and
+   stretches it past its body (a scroll of the whole dialog). */
 .toggle {
+  position: relative;
   display: flex;
   align-items: flex-start;
   gap: 0.7rem;
