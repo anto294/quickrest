@@ -31,6 +31,9 @@ the disk (a replica), or two disks are swapped each week, each a storage of its 
 3. Add the line the page gives to `/etc/fstab` and start its automount: the system then
    mounts the disk when QuickRest writes there and unmounts it a minute after, with
    `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
+   Until the disk is mounted at that folder, QuickRest writes nothing there (the folder
+   would be a plain one of the system disk): tests and backups fail, saying the disk is
+   plugged in but not mounted.
 
 Then, each time the disk is plugged in, the plans that write to it back up (with
 **Back up when it is plugged in**, on by default), and a notification says when it can be

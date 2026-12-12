@@ -718,6 +718,15 @@ impl Engine {
         (!disks.present(storage)).then(|| storage.name.clone())
     }
 
+    /// The name of the storage of a repository when its disk is plugged in but not mounted
+    /// at the storage's folder (disks::Watch::not_mounted): nothing may be written there.
+    pub async fn disk_not_mounted(&self, repo_id: &str) -> Option<String> {
+        let disks = self.disks.get()?;
+        let config = self.store.config();
+        let storage = config.repo(repo_id).and_then(|r| config.storage(&r.storage))?;
+        disks.not_mounted(storage).await.then(|| storage.name.clone())
+    }
+
     /// The lock of a repository.
     pub fn repo_lock(&self, repo_id: &str) -> Arc<RwLock<()>> {
         Arc::clone(lock(&self.locks).entry(repo_id.to_string()).or_default())
@@ -907,6 +916,9 @@ impl Engine {
             self.wait_delay(&op).await?;
             if let Some(name) = self.waits_for_disk(&op.repo) {
                 return Err(OpError::failed("disk_absent", &name));
+            }
+            if let Some(name) = self.disk_not_mounted(&op.repo).await {
+                return Err(OpError::failed("disk_not_mounted", &name));
             }
             self.wake(&op).await;
             match op.kind.as_str() {
@@ -1722,6 +1734,9 @@ impl Engine {
                 continue;
             }
             let result = async {
+                if let Some(name) = self.disk_not_mounted(replica_id).await {
+                    return Err(OpError::failed("disk_not_mounted", &name));
+                }
                 let (replica, replica_target) = self.repo(replica_id)?;
                 {
                     let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;

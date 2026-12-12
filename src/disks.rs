@@ -419,6 +419,20 @@ impl Watch {
         }
     }
 
+    /// Whether the disk of the storage is plugged in with no filesystem mounted at its
+    /// folder: the folder is then a plain one of the system disk, and what is written there
+    /// never reaches the disk. The folder is read first, which mounts a disk that waits to be
+    /// (an automount). False where udev's database cannot be read: there present() is the mount.
+    pub async fn not_mounted(&self, storage: &Storage) -> bool {
+        if storage.disk_uuid.is_empty() || list(&self.paths).is_none() || !self.present(storage) {
+            return false;
+        }
+        let folder = storage.location.clone();
+        let _ =
+            tokio::task::spawn_blocking(move || std::fs::read_dir(folder).map(|mut entries| entries.next().is_some())).await;
+        !mounted(&self.paths, &storage.location)
+    }
+
     /// The disk of each storage on one: {present, since, mounted, fstab (null in a container),
     /// fstab_line, running, last}, by storage ID.
     pub fn status(&self, config: &Config) -> Value {

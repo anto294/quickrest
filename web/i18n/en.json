@@ -427,6 +427,7 @@
   "error.deletions_full": "Too many deletions wait already.",
   "error.deletions_invalid": "Choose the snapshots to keep.",
   "error.disk_absent": "Its disk is not plugged in.",
+  "error.disk_not_mounted": "Its disk is plugged in but not mounted at the storage's folder: nothing is written there. Add the line of /etc/fstab shown on the storage, then plug the disk in again.",
   "error.disk_uuid_invalid": "A UUID of a filesystem, for a local folder only.",
   "error.download_failed": "The folder of the storage could not be downloaded.",
   "error.dump_failed": "The dump of the database failed: nothing was backed up.",

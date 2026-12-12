@@ -760,7 +760,12 @@ pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> V
         return state;
     }
     let fingerprint = parts.store.fingerprint("repo", repo_id);
-    let code = run_test(parts, repo_id, init).await;
+    // Plugged in but not mounted: nothing is created in the empty folder under it.
+    let code = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
+        "disk_not_mounted".to_string()
+    } else {
+        run_test(parts, repo_id, init).await
+    };
     let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
     blocking(move || {
         store.record_test("repo", &id, code.is_empty(), &code, Some(fingerprint));
@@ -877,6 +882,9 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
         .ok_or_else(|| error(404, "not_found"))?;
     if parts.engine.waits_for_disk(id).is_some() {
         return Err(error(409, "disk_absent"));
+    }
+    if parts.engine.disk_not_mounted(id).await.is_some() {
+        return Err(error(409, "disk_not_mounted"));
     }
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
     blocking(move || check_local_repo(&url, &roots))
@@ -1527,6 +1535,8 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     }
     let fingerprint = parts.store.fingerprint("storage", storage_id);
     let result: Result<(), (String, String)> = match storage.kind.as_str() {
+        // Plugged in but not mounted: the folder is not the disk.
+        _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
         "local" => {
             let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
             match blocking(move || {
@@ -1795,6 +1805,9 @@ async fn get_storage_folders(
     };
     if !app.parts.disks.present(&storage) {
         return error(409, "disk_absent");
+    }
+    if app.parts.disks.not_mounted(&storage).await {
+        return error(409, "disk_not_mounted");
     }
     let path = match self::query(&query, "path") {
         "" => String::new(),
@@ -5555,6 +5568,33 @@ pub mod tests {
             (listed["disks"][0]["uuid"].clone(), listed["disks"][0]["storage"].clone()),
             (json!("2f6c1b2e-9a7d"), json!(usb))
         );
+        // Plugged in but not mounted at its folder: nothing is tested, created or written there.
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{usb}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["code"], "disk_not_mounted", "{}", parsed(&body));
+        let (_, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{docs}/test"),
+            &[],
+            "{\"create\": true}",
+        )
+        .await;
+        assert_eq!(parsed(&body)["code"], "disk_not_mounted");
+        assert!(!location.join("docs/config").exists());
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{usb}/folders"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_not_mounted")));
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{docs}/run"), &[], "").await;
+        assert_eq!(status, 202);
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        idle(&core).await;
+        let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
+        assert_eq!(op["error_code"], "disk_not_mounted", "{op}");
+        // Mounted.
+        std::fs::write(
+            &paths.mountinfo,
+            format!("81 1 8:17 / {} rw - ext4 /dev/sdb1 rw\n", location.to_string_lossy()),
+        )
+        .unwrap();
         let storage = core.parts.store.config().storage(&usb).unwrap().clone();
         Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
         assert_eq!(core.parts.store.tested("repo", &docs)["state"], "ok");
@@ -5570,6 +5610,7 @@ pub mod tests {
         assert_eq!(plugged.len(), 2, "{ops}");
         assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
         // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
+        std::fs::write(&paths.mountinfo, "").unwrap();
         for _ in 0..500 {
             if !core.parts.disks.status(&core.parts.store.config())[&usb]["last"].is_null() {
                 break;
