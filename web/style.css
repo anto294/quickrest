@@ -2034,10 +2034,24 @@ details > summary {
   flex: none;
 }
 
+/* The six facts of a plan in even rows: three by two, then two by three, then one column;
+   never five and one left alone. */
 .facts-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr));
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 1rem;
+}
+
+@media (max-width: 1180px) {
+  .facts-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .facts-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
 }
 
 .card.fact {
