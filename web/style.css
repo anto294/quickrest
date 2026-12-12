@@ -1084,6 +1084,12 @@ button.menu {
   outline: none;
 }
 
+/* The box of one page inside the view (app.js, draw): not a box of the layout, so what a
+   page draws is laid out as the view's own children. */
+.view-page {
+  display: contents;
+}
+
 .scrim {
   display: none;
 }

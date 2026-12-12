@@ -253,9 +253,19 @@ async function queue(path, body) {
 //   Routes
 // ---------------------------
 
+// A part of an address as written: its %xx read, or the part as it is when they are not
+// valid (an address typed by hand, "#/plans/%"), never an error that leaves the page empty.
+function addressPart(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
 // The route of the address: { name, id, tab }.
 function parseRoute() {
-  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(addressPart);
   const name = NAV.some(([n]) => n === parts[0]) ? parts[0] : "dashboard";
   return { name, id: parts[1] || "", tab: parts[2] || "" };
 }
@@ -322,16 +332,50 @@ function closeNav() {
   document.getElementById("menu").setAttribute("aria-expanded", "false");
 }
 
-// Draw the view of the route.
+// The page being drawn (its promise), and whether another was asked for meanwhile.
+let drawing = null;
+let drawAgain = false;
+// How long a new page waits for the one still being drawn. A view that reads from the API
+// before it draws (the report) would else write its title, its buttons and its banners
+// into the page that came after it. Past this the new page is drawn anyway: a view whose
+// request never ends must not hold the whole page.
+const DRAW_WAIT_MS = 1500;
+
+// Draw the view of the route. One page is drawn at a time: asked for again while one is
+// being drawn, the route is drawn once more when that one is done (or late), as it is then.
 async function render() {
+  if (drawing) {
+    drawAgain = true;
+    return drawing;
+  }
+  drawing = (async () => {
+    do {
+      drawAgain = false;
+      await Promise.race([draw(), new Promise((resolve) => setTimeout(resolve, DRAW_WAIT_MS))]);
+    } while (drawAgain);
+  })();
+  try {
+    await drawing;
+  } finally {
+    drawing = null;
+  }
+  return undefined;
+}
+
+// Draw the view of the route, in a box of its own inside the view: a view still reading
+// from the API when the next page is drawn then writes into a box no longer in the page.
+async function draw() {
   STATE.route = parseRoute();
   drawNav();
   closeNav();
-  const view = clear(document.getElementById("view"));
+  const view = el("div", { class: "view-page" });
+  clear(document.getElementById("view")).append(view);
   clear(document.getElementById("banners"));
   if (!STATE.config) return;
   STATE.pageLabel = "";
   await VIEWS[STATE.route.name](view);
+  // Another page was drawn meanwhile: what follows is that page's to do.
+  if (!view.isConnected) return;
   markChanges(view);
   // A view may name its page more closely than its title (a part of the settings).
   rememberPage(location.hash || "#/", STATE.pageLabel || document.getElementById("title").textContent);

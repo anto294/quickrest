@@ -65,6 +65,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Leaving a page while it still read from the server (the report, a plan) no longer lets it write its title, its buttons and its content into the page that came after: one page is drawn at a time, each in a box of its own. An address that is not valid (`#/plans/%`) shows "not found" instead of an empty page.
 - Secrets sealed with Vault's transit engine: a start no longer writes secrets.json again and says the sealing changed when it did not. Vault wraps the key to a different text each time; it is now taken only when the version of the transit key changed.
 - Storages on a disk: a backup disk mounted under `/var` (`/var/mnt/backup`, where image-based systems keep `/mnt`) is offered and found plugged in; only the system's own places (`/`, `/boot`, `/efi`, `/usr`, `/var` and its log, lib, tmp, cache, spool and home) mark a disk as the system's. A folder inside the place where the disk is mounted is refused when the storage is saved, with that place named: it could never be found mounted.
 - A plan of a database in a Podman container says at once when this install cannot run it: `podman exec` enters the container's namespaces, which the packaged service's sandbox forbids, and every such backup failed with podman's own error. The plan editor now says why when Podman is chosen, the plan is not saved, and the README names the other way, under "Databases in containers".
