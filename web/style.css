@@ -1087,9 +1087,10 @@ button.menu {
 
 .card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 0.8rem;
+  gap: 0.4rem 0.8rem;
   margin-bottom: 1rem;
 }
 
@@ -1646,6 +1647,40 @@ body.compact #view {
 
   .table-scroll.long {
     max-height: none;
+  }
+
+  /* A value of two lines (a plan's name and where it goes, a size and what compression saved):
+     both under each other at the end, the column's name by the first. */
+  table.list:not(.report-table, .shortcuts) td:has(> .block) {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: baseline;
+    justify-items: end;
+  }
+
+  table.list:not(.report-table, .shortcuts) td:has(> .block)::before {
+    grid-row: 1;
+  }
+
+  table.list:not(.report-table, .shortcuts) td:has(> .block) > * {
+    grid-column: 2;
+  }
+
+  /* A row's box to choose it on its first line, before the column's name: no line for it alone. */
+  table.list:not(.report-table, .shortcuts) tr:has(> td.pick) {
+    position: relative;
+  }
+
+  table.list:not(.report-table, .shortcuts) td.pick {
+    position: absolute;
+    top: 0.65rem;
+    inset-inline-start: 0.7rem;
+    inline-size: auto;
+    padding: 0;
+  }
+
+  table.list:not(.report-table, .shortcuts) td.pick + td[data-label]::before {
+    padding-inline-start: 1.7rem;
   }
 }
 
@@ -2448,6 +2483,21 @@ details > summary {
 .storage-row-size {
   align-items: flex-end;
   text-align: end;
+}
+
+/* On a phone the storage's name and kind on a row of their own, its line and size under them. */
+@media (max-width: 640px) {
+  .storage-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 0.4rem;
+  }
+
+  .storage-row-name {
+    grid-column: 1 / -1;
+    flex-direction: row;
+    align-items: baseline;
+    gap: 0.5rem;
+  }
 }
 
 /* A storage full soon at its pace. */
@@ -3684,6 +3734,13 @@ details.more > summary .more-title {
   .setting-group > table.list th:last-child,
   .setting-group > table.list td:last-child {
     padding-inline-end: 0.9rem;
+  }
+}
+
+/* On a phone its rows are cards: inside the group, where its text starts. */
+@media (max-width: 640px) {
+  .setting-group > table.list {
+    padding: 0.7rem 0.9rem 0.2rem;
   }
 }
 

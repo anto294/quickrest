@@ -280,7 +280,7 @@ async function snapshotsPane(pane, plan) {
           : "—";
         const deletion = deletionOf(snap);
         return el("tr", {},
-          choosing ? el("td", {}, box) : null,
+          choosing ? el("td", { class: "pick" }, box) : null,
           el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
             deletion ? el("div", { class: "small" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),
