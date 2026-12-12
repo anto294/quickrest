@@ -388,9 +388,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     node.setAttribute("aria-label", t(label));
   }
   document.getElementById("dialog-close").addEventListener("click", closeDialog);
-  document.getElementById("panel-close").addEventListener("click", closePanel);
+  document.getElementById("panel-close").addEventListener("click", leavePanel);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !document.getElementById("dialog").open) closePanel();
+    if (event.key === "Escape" && !document.getElementById("dialog").open) leavePanel();
+  });
+  // Typing or choosing in the side panel makes it hold changes not saved (ui.js, leavePanel()).
+  for (const kind of ["input", "change"]) {
+    document.getElementById("panel-body").addEventListener(kind, (event) => {
+      // A search only filters what is shown: nothing to lose.
+      if (event.target.type === "search") return;
+      document.getElementById("panel").dataset.dirty = "1";
+    });
+  }
+  // Leaving or reloading the page with them asks the browser's own question.
+  window.addEventListener("beforeunload", (event) => {
+    if (panelDirty()) event.preventDefault();
   });
   document.getElementById("menu").addEventListener("click", () => {
     const open = document.body.classList.toggle("nav-open");
@@ -414,7 +426,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     await api("POST", "/api/v1/logout");
     location.href = "/login";
   });
-  window.addEventListener("hashchange", () => {
+  window.addEventListener("hashchange", async (event) => {
+    // Going to another page with changes not saved: asked first; kept, the address goes back.
+    if (panelDirty()) {
+      const to = location.hash;
+      history.replaceState(null, "", new URL(event.oldURL).hash);
+      if (!(await leavePanel())) return;
+      history.pushState(null, "", to);
+    }
     closePanel();
     crossFade(render);
   });

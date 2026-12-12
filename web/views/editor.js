@@ -752,7 +752,7 @@ function editPlanPanel(plan, section = "what") {
   };
   chooser.show = show;
   holder.append(...sections.map(([, , node]) => node));
-  openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save)));
+  openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save)));
   // A section basic mode leaves out opens on the first one.
   show(sections.some(([k]) => k === section) ? section : "what");
 }

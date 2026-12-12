@@ -371,6 +371,7 @@ function openPanel(title, body, onclose) {
   document.getElementById("panel-title").textContent = title;
   clear(document.getElementById("panel-body")).append(body);
   panel.onclose = onclose || null;
+  delete panel.dataset.dirty;
   panel.hidden = false;
   document.body.classList.add("panel-open");
   requestAnimationFrame(() => panel.classList.add("open"));
@@ -383,12 +384,27 @@ function closePanel() {
   if (panel.hidden) return;
   panel.classList.remove("open");
   document.body.classList.remove("panel-open");
+  delete panel.dataset.dirty;
   panel.hidden = true;
   clear(document.getElementById("panel-body"));
   const done = panel.onclose;
   panel.onclose = null;
   if (done) done();
   redrawIfStale();
+}
+
+// Whether the side panel holds changes not saved: something was typed or chosen in it.
+function panelDirty() {
+  const panel = document.getElementById("panel");
+  return !panel.hidden && Boolean(panel.dataset.dirty);
+}
+
+// Close the side panel as a person asks to (its close button, Escape, Cancel, another page):
+// with changes not saved, once they confirm to lose them. Whether it closed.
+async function leavePanel() {
+  if (panelDirty() && !(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
+  closePanel();
+  return true;
 }
 
 // Whether a dialog or the side panel is open (the views do not redraw under them).

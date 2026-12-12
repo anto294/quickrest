@@ -310,7 +310,7 @@ function storageForm(kind, existing, onsaved) {
     }
     onsaved(answer.data);
   }, "", "check");
-  root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save));
+  root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
   return root;
 }
 
