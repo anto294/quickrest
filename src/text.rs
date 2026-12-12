@@ -22,6 +22,28 @@ pub fn printable(text: &str) -> bool {
 }
 
 // ---------------------------
+//   one_line
+// ---------------------------
+/// Text as one line of a log: every control character and line separator written as its
+/// escape (a line break as \n), so nothing in it can start a line of its own. A line that
+/// started by itself could pass for another entry: an audit line nobody wrote.
+pub fn one_line(text: &str) -> std::borrow::Cow<'_, str> {
+    let breaks = |c: char| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+    if !text.contains(breaks) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut line = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if breaks(c) {
+            line.extend(c.escape_default());
+        } else {
+            line.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(line)
+}
+
+// ---------------------------
 //   clip
 // ---------------------------
 /// At most limit characters of text, for a log line or an error parameter.
@@ -63,6 +85,9 @@ mod tests {
         assert!(!printable("evil\u{202E}txt"));
         assert!(!printable("zero\u{200B}width"));
         assert_eq!(clip("àbcdef", 3), "àbc");
+        assert_eq!(one_line("Backup di casa – ok ✓"), "Backup di casa – ok ✓");
+        assert_eq!(one_line("a\nAUDIT: b\r\u{1b}[0m"), "a\\nAUDIT: b\\r\\u{1b}[0m");
+        assert_eq!(one_line("a\u{2028}b\u{85}c"), "a\\u{2028}b\\u{85}c");
     }
 
     #[test]

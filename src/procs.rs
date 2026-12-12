@@ -229,7 +229,8 @@ impl LogBuffer {
 
     /// Add a line. Safe from any thread, never waits for stdout.
     pub fn add(&self, source: &str, text: &str) {
-        let text = text.trim_end();
+        let text = crate::text::one_line(text.trim_end());
+        let text = text.as_ref();
         let time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
         {
             let mut inner = lock(&self.inner);
@@ -639,6 +640,10 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "line 2");
         assert_eq!(logs.since(4).len(), 1);
+        // A text is one line, whatever is in it.
+        logs.add("x", "one\n[audit] two\u{1b}[2J");
+        assert_eq!(logs.since(5)[0].text, "one\\n[audit] two\\u{1b}[2J");
+        assert_eq!(logs.last_seq(), 6);
         let echoed = LogBuffer::new(10, true);
         echoed.add("x", "to stdout");
         assert_eq!(echoed.since(0).len(), 1);

@@ -2723,6 +2723,17 @@ pub struct Built {
 }
 
 // ---------------------------
+//   one_line_log
+// ---------------------------
+/// The log that writes every text as one line. The core reads the gateway's output line by
+/// line, and a line starting with AUDIT_PREFIX joins the audit: a line break inside a text
+/// (an address of the provider, a group's name it sent) must never start such a line.
+fn one_line_log(log: &Log) -> Log {
+    let inner = Arc::clone(log);
+    Arc::new(move |text: &str| inner(&crate::text::one_line(text)))
+}
+
+// ---------------------------
 //   build
 // ---------------------------
 /// Build the gateway from its environment (as the core gives it).
@@ -2731,6 +2742,7 @@ pub struct Built {
 /// that cannot be read or made leaves HTTPS (and the move to it) off: either way with an
 /// error in the log, never a port open wider.
 pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
+    let log = &one_line_log(log);
     let socket = PathBuf::from(env_text(env, CORE_SOCKET_ENV));
     let web_dir = PathBuf::from(env_text(env, WEB_DIR_ENV));
     if socket.as_os_str().is_empty() || web_dir.as_os_str().is_empty() {
@@ -3010,6 +3022,15 @@ mod tests {
             refusals.write(&format!("r{i}"));
         }
         assert_eq!(lines.lock().unwrap().len(), REFUSED_LOG_MAX + 1);
+        // What the gateway logs is one line: a text cannot start an audit line of its own.
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let kept = Arc::clone(&lines);
+        let plain: Log = Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string()));
+        one_line_log(&plain)(&format!("Single sign-on refused: a\n{AUDIT_PREFIX}Login by \"root\""));
+        assert_eq!(
+            *lines.lock().unwrap(),
+            vec![format!("Single sign-on refused: a\\n{AUDIT_PREFIX}Login by \"root\"")]
+        );
     }
 
     #[tokio::test]

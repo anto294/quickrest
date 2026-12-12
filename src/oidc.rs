@@ -74,6 +74,8 @@ const JWKS_RETRY: Duration = Duration::from_secs(60);
 const LEEWAY: i64 = 120;
 /// The most rules.
 pub const MAX_RULES: usize = 100;
+/// The longest address of the provider, or of the return to this server.
+const MAX_ADDRESS: usize = 2048;
 /// oidc.json larger than this is broken.
 const MAX_FILE: u64 = 1024 * 1024;
 
@@ -290,7 +292,12 @@ impl Settings {
         if self.name.trim().is_empty() || self.name.chars().count() > 64 || !text::printable(&self.name) {
             return Err("sso_name_invalid");
         }
-        if !address_ok(&self.issuer) || url::Url::parse(&self.issuer).is_ok_and(|u| u.query().is_some()) {
+        // url::Url::parse drops tabs and line breaks: they must not be in what is saved and logged.
+        if !address_ok(&self.issuer)
+            || !text::printable(&self.issuer)
+            || self.issuer.len() > MAX_ADDRESS
+            || url::Url::parse(&self.issuer).is_ok_and(|u| u.query().is_some())
+        {
             return Err("sso_issuer_invalid");
         }
         if self.client_id.is_empty() || self.client_id.len() > 256 || !text::printable(&self.client_id) {
@@ -300,12 +307,15 @@ impl Settings {
             return Err("sso_secret_invalid");
         }
         let redirect = url::Url::parse(&self.redirect_url);
-        if !redirect.as_ref().is_ok_and(|u| {
-            matches!(u.scheme(), "https" | "http")
-                && u.path() == CALLBACK_PATH
-                && u.query().is_none()
-                && u.fragment().is_none()
-        }) {
+        if !text::printable(&self.redirect_url)
+            || self.redirect_url.len() > MAX_ADDRESS
+            || !redirect.as_ref().is_ok_and(|u| {
+                matches!(u.scheme(), "https" | "http")
+                    && u.path() == CALLBACK_PATH
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            })
+        {
             return Err("sso_redirect_invalid");
         }
         let scopes: Vec<&str> = self.scopes.split_whitespace().collect();
@@ -1114,6 +1124,15 @@ pub(crate) mod tests {
             s.check().unwrap_err()
         };
         assert_eq!(bad(|s| s.issuer = "http://id.example.com".into()), "sso_issuer_invalid");
+        // A line break the address parser would drop: never saved, never in a log line.
+        assert_eq!(
+            bad(|s| s.issuer = "https://id.example.com/\nAUDIT: forged".into()),
+            "sso_issuer_invalid"
+        );
+        assert_eq!(
+            bad(|s| s.redirect_url = "https://nas.lan/login/oidc/\tcallback".into()),
+            "sso_redirect_invalid"
+        );
         assert_eq!(
             bad(|s| s.redirect_url = "https://nas.lan/elsewhere".into()),
             "sso_redirect_invalid"
