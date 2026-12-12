@@ -2976,6 +2976,7 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
         pack_size: 0,
         bwlimit: String::new(),
         ca_cert: parts.store.ca_file(&storage),
+        low_priority: false,
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {

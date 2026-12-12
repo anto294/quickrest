@@ -1276,7 +1276,8 @@ impl Engine {
             let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
             return Err(OpError::failed("plan_invalid", &text.join("; ")));
         }
-        let (repo, target) = self.repo(&plan.id)?;
+        let (repo, mut target) = self.repo(&plan.id)?;
+        target.low_priority = plan.low_priority;
         self.prepare_backup(op, &plan).await;
         let health = self.store.vault().healthcheck_url(&plan.id).to_string();
         self.ping(op, &health, "start", "").await;
@@ -1738,7 +1739,8 @@ impl Engine {
                 if let Some(name) = self.disk_not_mounted(replica_id).await {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
-                let (replica, replica_target) = self.repo(replica_id)?;
+                let (replica, mut replica_target) = self.repo(replica_id)?;
+                replica_target.low_priority = plan.low_priority;
                 self.wake(op, &replica.storage).await;
                 {
                     let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;
@@ -3534,6 +3536,63 @@ mod tests {
         let id = snapshots[0]["id"].as_str().unwrap().to_string();
         let chosen = run(&engine, FORGET, &repo, None, json!({"snapshots": [id]})).await;
         assert_eq!(chosen.row().summary.unwrap()["forgot"], 1);
+    }
+
+    /// A plan at low priority: restic runs at the lowest niceness for its backup, its
+    /// retention and the copy to its replica; a check of the same repository does not.
+    #[tokio::test]
+    async fn low_priority_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let own = rustix::process::getpriority_process(None).unwrap();
+        let priorities = dir.path().join("priorities");
+        let said = || {
+            let text = std::fs::read_to_string(&priorities).unwrap();
+            std::fs::write(&priorities, "").unwrap();
+            text.lines()
+                .map(|l| {
+                    l.split_once(' ')
+                        .map(|(c, n)| (c.to_string(), n.parse::<i32>().unwrap()))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+        let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+        let replica = store.config().repo(&saved.replicas[0].id).unwrap().clone();
+        let target = store.target(&replica, None).unwrap();
+        let init = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        std::fs::write(&priorities, "").unwrap();
+        // As saved: every restic at the niceness quickrest itself has.
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let usual = said();
+        assert!(
+            usual.iter().any(|(c, _)| c == "backup") && usual.iter().any(|(c, _)| c == "copy"),
+            "{usual:?}"
+        );
+        assert!(usual.iter().all(|(_, n)| *n == own), "{usual:?}");
+        // At low priority: the backup, the retention, the copy.
+        document["low_priority"] = json!(true);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let low = said();
+        for command in ["backup", "forget", "copy"] {
+            assert!(low.iter().any(|(c, _)| c == command), "{command}: {low:?}");
+        }
+        assert!(low.iter().all(|(_, n)| *n == crate::procs::LOW_NICE), "{low:?}");
+        // A check is not the plan's backup.
+        assert_eq!(run(&engine, CHECK, &repo, None, Value::Null).await.status(), SUCCESS);
+        let check = said();
+        assert!(!check.is_empty() && check.iter().all(|(_, n)| *n == own), "{check:?}");
     }
 
     /// With a delay, the retention writes down what it would remove and deletes it once due,

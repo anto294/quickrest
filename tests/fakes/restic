@@ -5,7 +5,9 @@ The repository is a folder with repo.json ({password, keys, snapshots}: keys are
 the passwords added with key add) and the
 backed up files under data/<snapshot>/<path>. Environment knobs for the
 tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
-(a file each command line and its environment names are appended to).
+(a file each command line and its environment names are appended to). With a
+file priorities in FAKE_RESTIC_STATE, each command and the niceness it runs
+at are appended to it.
 """
 
 import json
@@ -71,6 +73,10 @@ def main():
         with open(os.environ["FAKE_RESTIC_LOG"], "a") as handle:
             names = sorted(k for k in os.environ if k.startswith(("RESTIC_", "AWS_", "B2_", "RCLONE_")))
             handle.write(json.dumps({"argv": sys.argv[1:], "env": names}) + "\n")
+    priorities = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "priorities"
+    if priorities.exists():
+        with open(priorities, "a") as handle:
+            handle.write(f"{command} {os.nice(0)}\n")
     if command == "version":
         print("restic 0.18.0 compiled with go1.24 on linux/amd64")
         return

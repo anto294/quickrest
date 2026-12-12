@@ -810,6 +810,8 @@ pub struct Plan {
     /// The recovery point objective: the most hours of changes the plan may lose, that is the
     /// oldest its newest good backup may be; 0 for none.
     pub rpo_hours: i64,
+    /// Its backups (restic, and the copies to its replicas) run at low priority.
+    pub low_priority: bool,
     /// What forget keeps.
     pub retention: Retention,
     /// Run forget with the retention after each successful backup (and on each replica).
@@ -1735,6 +1737,7 @@ pub fn plan_from_json(
         run_missed: check.flag("run_missed", true),
         start_delay: check.number("start_delay", 0, 0, MAX_START_DELAY),
         rpo_hours: check.number("rpo_hours", 0, 0, MAX_RPO_HOURS),
+        low_priority: check.flag("low_priority", false),
         retention,
         forget,
         hooks: Hooks { before, after, failure },

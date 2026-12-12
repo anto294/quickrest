@@ -31,6 +31,8 @@ nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "host
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"
+# Already in the tree (tempfile's): here for setpriority alone, a system call with no libc.
+rustix = { version = "1.1.6", default-features = false, features = ["std", "process"] }
 rusqlite = { version = "0.44.0", features = ["backup", "bundled"] }
 rustls = { version = "0.23.48", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "tls12", "std"] }
 rustls-native-certs = "0.8.5"

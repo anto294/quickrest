@@ -34,6 +34,7 @@ function newPlanDocument() {
     tags: [],
     schedule: "0 3 * * *",
     run_missed: true,
+    low_priority: false,
     start_delay: 0,
     resume: true,
     forget: true,
@@ -483,6 +484,7 @@ function planSections(draft, isNew, picker = null) {
     named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
     toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
     toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
+    toggle(t("plan.low_priority"), Boolean(draft.low_priority), t("plan.low_priority_help"), (e) => (draft.low_priority = e.target.checked)),
     shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))),
     named("rpo_hours", field(t("plan.rpo"), rpo, t("plan.rpo_help"))));
 
@@ -699,6 +701,7 @@ async function planEditorPage(view, template = "") {
     [t("plan.where"), `${(storageOf(draft.storage) || {}).name || "—"} / ${draft.path || "—"}${draft.replicas.length ? ` ${t("plan.and_replicas", { count: draft.replicas.length })}` : ""}`],
     [t("plan.schedule"), draft.schedule ? describeSchedule(draft.schedule) : t("plan.manual")],
     draft.rpo_hours ? [t("plan.rpo"), rpoText(draft.rpo_hours)] : null,
+    draft.low_priority ? [t("plan.low_priority"), t("value.on")] : null,
     [t("plan.retention"), describeRetention(draft.retention, draft.forget)],
     [t("kind.prune"), draft.prune_schedule ? describeSchedule(draft.prune_schedule) : t("schedule.never")],
     [t("kind.check"), draft.check_schedule ? describeSchedule(draft.check_schedule) : t("schedule.never")],

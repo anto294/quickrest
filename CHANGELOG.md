@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Plans, When: low priority. The backup of such a plan (restic, the retention after it, the copies to its replicas, and the rclone restic starts) runs at the lowest niceness, so it gives way to the other programs for the processors and, where the disk's scheduler looks at priorities, for the disks: it takes longer on a busy machine and slows nothing down. Checks, prunes and restores run as usual.
 - Plans, What: what is often left out, a click each (caches, downloaded packages such as `node_modules`, trash folders, temporary files, desktop system files). A click adds its patterns to the filters, another takes them away, so the list stays the one thing the backup follows.
 - Notifications to Telegram: Settings, Notifications takes the token of a bot and the chat it writes to (a person, a group, a channel, a topic of a group). The text is sent plain, a failure sounds and a success does not; an address that names no chat is refused at the save.
 - `WEBUI_TRUSTED_PROXIES`: the reverse proxies in front of QuickRest. For a request that comes from one, the client's address is taken from its `X-Forwarded-For` (the last address that is not a trusted proxy's), so `WEBUI_ALLOW`, the limit of wrong logins and the audit are about each person; until now they all saw the proxy, and a proxy on the same machine made every client an allowed one. Unset, the header is ignored as before. The compose file says how to publish the port on one address only.

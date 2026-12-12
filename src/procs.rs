@@ -271,18 +271,43 @@ impl LogBuffer {
     }
 }
 
+/// The niceness of a child started at low priority: the lowest. The kernel takes the I/O
+/// priority of a process that asked for none from its niceness (best effort, level
+/// (nice + 20) / 5: the last one here), so the disks give way too, without ioprio_set.
+pub const LOW_NICE: i32 = 19;
+
 // ---------------------------
 //   new_session
 // ---------------------------
 /// Start the child in a session (and process group) of its own, with no stdin, killed by nothing but us.
-#[allow(unsafe_code)]
 pub fn new_session(command: &mut Command) -> &mut Command {
+    new_session_at(command, false)
+}
+
+// ---------------------------
+//   new_session_at
+// ---------------------------
+/// new_session, and with low the child starts at LOW_NICE: it gives way to every other
+/// program for the processors and the disks.
+///
+/// The niceness is set before the exec, so every thread the program starts has it (set
+/// from outside afterwards, it would reach only the thread that was there). It is kept by
+/// what the child starts in turn (the rclone of restic). Lowering one's own priority
+/// needs no capability; where it is refused all the same the child runs as usual.
+#[allow(unsafe_code)]
+pub fn new_session_at(command: &mut Command, low: bool) -> &mut Command {
     command.stdin(std::process::Stdio::null()).kill_on_drop(false);
     // SAFETY: the closure runs in the child between fork and exec, where only
-    // async-signal-safe calls are allowed: setsid(2) is one, and the closure allocates
-    // nothing and touches no lock.
+    // async-signal-safe calls are allowed: setsid(2) and setpriority(2) are system calls
+    // made directly, and the closure allocates nothing and touches no lock.
     unsafe {
-        command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(std::io::Error::from));
+        command.pre_exec(move || {
+            nix::unistd::setsid().map_err(std::io::Error::from)?;
+            if low {
+                let _ = rustix::process::setpriority_process(None, LOW_NICE);
+            }
+            Ok(())
+        });
     }
     command
 }
@@ -779,6 +804,20 @@ mod tests {
         assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("next".into())));
         assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("last".into())));
         assert_eq!(next_line(&mut reader, 10).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn low_priority_is_kept_by_what_the_child_starts() {
+        let own = rustix::process::getpriority_process(None).unwrap();
+        for (low, expected) in [(true, LOW_NICE), (false, own)] {
+            let mut command = Command::new("sh");
+            // The shell's niceness, then that of a program it starts.
+            command.args(["-c", "nice; sh -c nice"]).stdout(std::process::Stdio::piped());
+            new_session_at(&mut command, low);
+            let output = command.spawn().unwrap().wait_with_output().await.unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).to_string();
+            assert_eq!(said, format!("{expected}\n{expected}\n"), "low {low}");
+        }
     }
 
     #[tokio::test]

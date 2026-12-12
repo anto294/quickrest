@@ -29,7 +29,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::procs::{Line, Running, new_session, next_line};
+use crate::procs::{Line, Running, new_session, new_session_at, next_line};
 
 /// Done.
 pub const EXIT_OK: i32 = 0;
@@ -191,6 +191,8 @@ pub struct Target {
     pub bwlimit: String,
     /// The file of the certificates its storage trusts besides the system's, "" for none.
     pub ca_cert: String,
+    /// restic starts at low priority (procs::LOW_NICE): the backups of a plan that asks for it.
+    pub low_priority: bool,
 }
 
 // ---------------------------
@@ -398,7 +400,7 @@ impl Restic {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir(dir);
-        new_session(&mut command);
+        new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
         }
