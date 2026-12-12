@@ -93,7 +93,7 @@ function menu(label, items) {
 // ---------------------------
 
 // The orders of the list: [key, label key].
-const PLAN_SORTS = [["name", "plan.sort_name"], ["state", "plan.sort_state"], ["last", "plan.sort_last"], ["next", "plan.sort_next"], ["size", "plan.sort_size"]];
+const PLAN_SORTS = [["name", "plan.sort_name"], ["state", "plan.sort_state"], ["last", "plan.sort_last"], ["next", "plan.sort_next"], ["size", "plan.sort_size"], ["tag", "plan.sort_tag"]];
 // The states a plan can be in, worst first: the order of sorting by state.
 const PLAN_STATES = ["failing", "late", "never", "ok", "manual", "off"];
 
@@ -144,11 +144,33 @@ function planTools(draw, count) {
     ? select([["", t("plan.all_tags")], ...tags.map((tag) => [tag, tag])], filter.tag, { onchange: set("tag"), "aria-label": t("plan.filter_tag") })
     : null;
   const sort = select(PLAN_SORTS.map(([k, label]) => [k, t(label)]), filter.sort, { onchange: set("sort"), "aria-label": t("plan.sort") });
+  // Choose every plan shown at once (advanced mode, as choosing one).
+  const all = advancedMode() && can("run")
+    ? el("label", { class: "choose-all" }, el("input", { type: "checkbox", "aria-label": t("plan.choose_all"), onchange: (e) => {
+      for (const plan of STATE.config.plans.filter((p) => planMatches(p, filter))) {
+        if (e.target.checked) STATE.planChosen.add(plan.id);
+        else STATE.planChosen.delete(plan.id);
+      }
+      draw();
+    } }), el("span", { class: "small", text: t("plan.choose_all") }))
+    : null;
   return el("div", { class: "list-tools" },
+    all,
     el("label", { class: "search" }, icon("search"), search),
     states, storages, tagSelect,
     el("label", { class: "sort" }, icon("sort"), sort),
     count);
+}
+
+// The plans under a heading for each of their tags, by name; a plan with two tags shows
+// under both, those without any last.
+function byTag(plans) {
+  const groups = planTags().map((tag) => [tag, plans.filter((p) => (p.tags || []).includes(tag))]);
+  groups.push([t("plan.no_tag"), plans.filter((p) => !(p.tags || []).length)]);
+  return groups.filter(([, list]) => list.length).flatMap(([tag, list]) => [
+    el("h3", { class: "plan-group" }, icon("tag"), el("span", { text: tag }), el("small", { class: "muted", text: String(list.length) })),
+    ...list.map(planRow),
+  ]);
 }
 
 // ---------------------------
@@ -181,7 +203,11 @@ function planRow(plan) {
     } }),
     el("div", { class: "plan-main" },
       el("div", { class: "plan-title" }, link(`#/plans/${plan.id}`, el("strong", { text: plan.name })), stateChip(plan.id),
-        ...(plan.tags || []).map((tag) => el("span", { class: "tag", text: tag })),
+        // A tag shows only the plans that have it.
+        ...(plan.tags || []).map((tag) => el("button", { type: "button", class: "tag", title: t("plan.only_tag", { tag }), text: tag, onclick: () => {
+          STATE.planFilter.tag = tag;
+          render();
+        } })),
         fromFile("plans", plan.name) ? fromFileBadge() : null,
         plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null,
         boardPlan(plan.id).rpo_met === false ? el("span", { class: "badge warn", title: t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }), text: t("plan.rpo_missed") }) : null),
@@ -235,6 +261,7 @@ function chosenBar(redraw) {
   bar.append(
     el("strong", { text: t("plan.chosen", { count }) }),
     can("run") ? button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play") : null,
+    can("run") ? button(t("action.verify_now"), () => onChosen((p) => api("POST", `/api/v1/repos/${p.id}/verify`), "plan.chosen_tested"), "secondary small", "restore") : null,
     can("admin") ? button(t("action.pause"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: false }), "plan.chosen_paused"), "secondary small", "pause") : null,
     can("admin") ? button(t("action.resume"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: true }), "plan.chosen_resumed"), "secondary small", "play") : null,
     el("span", { class: "spacer" }),
@@ -319,7 +346,7 @@ VIEWS.plans = async (view) => {
     seen = JSON.stringify([STATE.config.plans, STATE.status && STATE.status.plans, STATE.board && STATE.board.plans]);
     const shown = sortPlans(STATE.config.plans.filter((plan) => planMatches(plan, filter)), filter.sort);
     count.textContent = t(shown.length === STATE.config.plans.length ? "plan.count_all" : "plan.count_shown", { n: shown.length, total: STATE.config.plans.length });
-    clear(list).append(...(shown.length ? shown.map(planRow) : [el("p", { class: "muted", text: t("plan.none_match") })]));
+    clear(list).append(...(shown.length ? (filter.sort === "tag" ? byTag(shown) : shown.map(planRow)) : [el("p", { class: "muted", text: t("plan.none_match") })]));
     drawBar();
   };
   // On each status the rows are drawn again only if a plan, its state or its runs changed.

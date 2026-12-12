@@ -2804,6 +2804,45 @@ details > summary {
   font-size: 0.75rem;
 }
 
+button.tag {
+  background: none;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+button.tag:hover {
+  color: var(--text);
+  border-color: var(--accent);
+  filter: none;
+}
+
+/* A heading of the plans grouped by tag. */
+.plan-group {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.9rem 0 0.2rem;
+  font-size: 0.85rem;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+.plan-group:first-child {
+  margin-top: 0;
+}
+
+.plan-group .icon {
+  width: 1rem;
+  height: 1rem;
+}
+
+.choose-all {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
 .chosen-bar {
   display: flex;
   align-items: center;
