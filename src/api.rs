@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
-    HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST,
-    SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
+    APPROVAL_NOTICE_PATH, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
+    REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
 use crate::dashboard;
@@ -341,14 +341,23 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
     if method == Method::GET || method == Method::HEAD {
         return next.run(request).await;
     }
+    // The gateway's notice of a request for approval: the gateway audits the request itself.
+    if path == APPROVAL_NOTICE_PATH {
+        return next.run(request).await;
+    }
     let (user, client) = (
         header_text(request.headers(), HEADER_USER),
         header_text(request.headers(), HEADER_CLIENT),
     );
+    let approved = request
+        .headers()
+        .get(HEADER_APPROVER)
+        .and_then(|v| v.to_str().ok())
+        .map_or_else(String::new, |approver| format!(", approved by {approver:?}"));
     let response = next.run(request).await;
     // The path keeps %0A encoded, and the user is quoted: a client cannot add lines of its own to the log.
     app.audit.write(&format!(
-        "{method} {path} by {user:?} from {client:?}: {}",
+        "{method} {path} by {user:?}{approved} from {client:?}: {}",
         response.status().as_u16()
     ));
     response
@@ -454,6 +463,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
         .route("/api/v1/logs", get(get_logs))
         .route("/api/v1/notify/test", post(post_notify_test))
+        .route(APPROVAL_NOTICE_PATH, post(post_approval_notice))
         .route("/api/v1/cron", get(get_cron))
         .route("/api/v1/dashboard", get(get_dashboard))
         .route("/api/v1/report", get(get_report))
@@ -2043,6 +2053,19 @@ async fn get_logs(State(app): State<App>, Query(query): Query<HashMap<String, St
 }
 
 // ---------------------------
+//   post_approval_notice
+// ---------------------------
+/// The gateway asks to tell the admins that someone waits for an approval ({who, what, reason}).
+async fn post_approval_notice(State(app): State<App>, body: Bytes) -> Response {
+    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+        return error(400, "invalid_json");
+    };
+    let text = |name: &str| crate::text::clip(data[name].as_str().unwrap_or_default(), 300);
+    app.parts.notifier.approval(&text("who"), &text("what"), &text("reason"));
+    Json(json!({"ok": true})).into_response()
+}
+
+// ---------------------------
 //   post_notify_test
 // ---------------------------
 /// Send a test notification with the saved settings.
@@ -3520,6 +3543,31 @@ pub mod tests {
         audit.flush();
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert_eq!(lines, vec!["a", "a (and 2 more like it)", "b"]);
+    }
+
+    #[tokio::test]
+    async fn approval_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let notice = json!({"who": "anna", "what": "POST /api/v1/key", "reason": "rotation"}).to_string();
+        assert_eq!(call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &[], &notice).await.0, 200);
+        assert_eq!(call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &[], "{").await.0, 400);
+        // Asked by the gateway alone, which audits the request itself.
+        let notice_role = [(HEADER_ROLES, "operator")];
+        assert_eq!(
+            call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &notice_role, &notice)
+                .await
+                .0,
+            403
+        );
+        assert!(
+            !core
+                .parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.source == SOURCE_AUDIT && l.text.contains("notice: 200"))
+        );
     }
 
     #[tokio::test]

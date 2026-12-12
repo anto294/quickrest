@@ -129,5 +129,10 @@ pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-
 pub const STATE_IMPORT_PATH: &str = "/api/v1/state/import";
 /// The largest body of STATE_IMPORT_PATH.
 pub const STATE_MAX_BODY: usize = 8 * 1024 * 1024;
+/// Set by the gateway on a protected request another admin approved: who (four eyes).
+pub const HEADER_APPROVER: &str = "x-quickrest-approved-by";
+/// The core's path where the gateway asks to notify the admins of a request for approval
+/// (the gateway refuses every /api/v1/approvals path from a browser: they are its own).
+pub const APPROVAL_NOTICE_PATH: &str = "/api/v1/approvals/notice";
 /// Set by the gateway on a request whose password (and code) it checked just now.
 pub const HEADER_REAUTH: &str = "x-quickrest-reauth";

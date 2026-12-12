@@ -54,7 +54,7 @@ const SSO_CHECK_FOR = 10 * 60 * 1000;
 // to sign in again, and a line that says when it is done (the session may then do
 // protected operations for a few minutes). The page cannot watch that window (it is of
 // another site): it asks the gateway instead. headers() asks the gateway to check.
-function ssoReauthBox() {
+function ssoReauthBox(askReason = true) {
   const status = el("span", { class: "muted small", role: "status" });
   let timer = null;
   const fresh = async () => {
@@ -86,35 +86,41 @@ function ssoReauthBox() {
     }, SSO_CHECK_EVERY);
   }, "secondary", "people");
   const name = STATE.auth?.sso?.name || t("login.sso");
+  const reason = askReason ? approvalReasonField() : null;
   const box = el("div", { class: "stack reauth" },
+    reason,
     el("p", { class: "muted small", text: t("reauth.sso_help", { name }) }),
     el("div", { class: "inline-fields sso-test" }, again, status));
   fresh().then((yes) => yes && done());
-  box.headers = () => ({ "X-Reauth-Sso": "1" });
+  box.headers = () => ({ "X-Reauth-Sso": "1", ...(reason ? reason.header() : {}) });
   box.first = () => again;
   return box;
 }
 
 // The password field, and the code field when the second factor is on; headers() gives
 // them. A person of single sign-on signs in again at the provider instead (ssoReauthBox).
-// first() is the control to focus.
-function reauthBox() {
-  if (STATE.auth?.kind === "sso") return ssoReauthBox();
+// first() is the control to focus. With four eyes on, also why (for the approver), unless
+// the action never waits for one (askReason false: approving, turning four eyes on).
+function reauthBox(askReason = true) {
+  if (STATE.auth?.kind === "sso") return ssoReauthBox(askReason);
   const password = el("input", { type: "password", autocomplete: "current-password" });
   const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
   const totp = Boolean(STATE.auth && STATE.auth.totp);
+  const reason = askReason ? approvalReasonField() : null;
   const box = el("div", { class: "grid-fields reauth" },
+    reason,
     field(t("security.current_password"), password),
     totp ? field(t("security.code"), code) : null);
-  box.headers = () => ({ "X-Reauth-Password": password.value, "X-Reauth-Code": code.value.trim() });
+  box.headers = () => ({ "X-Reauth-Password": password.value, "X-Reauth-Code": code.value.trim(), ...(reason ? reason.header() : {}) });
   box.first = () => password;
   return box;
 }
 
 // Ask for the password again, then run action(headers): it returns an error text or "".
 // text is a line of help, or the nodes to show above the password (fields of the action).
-function withReauth(title, text, actionLabel, action) {
-  const box = reauthBox();
+// askReason: whether the action may wait for an approval (reauthBox).
+function withReauth(title, text, actionLabel, action, askReason = true) {
+  const box = reauthBox(askReason);
   const error = el("p", { class: "error", role: "alert" });
   const go_ = button(actionLabel, async () => {
     go_.disabled = true;
@@ -1158,9 +1164,9 @@ function totpState(on) {
 // and who is signed in now. What each role may do is said under the list.
 async function peoplePane(pane) {
   const redraw = () => peoplePane(clear(pane));
-  const [answer, tokens, sso] = await Promise.all([api("GET", "/api/v1/users"), api("GET", "/api/v1/tokens"), api("GET", "/api/v1/oidc")]);
-  if (!answer.ok || !tokens.ok || !sso.ok) {
-    pane.append(el("p", { class: "error", text: errorText([answer, tokens, sso].find((a) => !a.ok).data) }));
+  const [answer, tokens, sso, eyes] = await Promise.all([api("GET", "/api/v1/users"), api("GET", "/api/v1/tokens"), api("GET", "/api/v1/oidc"), api("GET", "/api/v1/approvals")]);
+  if (!answer.ok || !tokens.ok || !sso.ok || !eyes.ok) {
+    pane.append(el("p", { class: "error", text: errorText([answer, tokens, sso, eyes].find((a) => !a.ok).data) }));
     return;
   }
   const data = answer.data;
@@ -1189,6 +1195,7 @@ async function peoplePane(pane) {
       people,
       el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus"))),
     ssoGroup(sso.data, redraw),
+    fourEyesGroup(eyes.data, redraw),
     settingGroup("key", t("token.title"),
       el("p", { class: "muted small", text: t("token.help") }),
       tokens.data.broken ? banner("error", t("token.broken")) : tokensTable(tokens.data.tokens, redraw),
@@ -1353,6 +1360,43 @@ function ssoGroup(status, redraw) {
     ]) : null,
     settingRow(t("sso.redirect"), t("sso.redirect_help"), inline(callback, copy)),
     actions);
+}
+
+// ---------------------------
+//   Four eyes
+// ---------------------------
+
+// Turn four-eyes approval on or off: on with one's password again; off waits itself for
+// another admin's approval.
+function fourEyesDialog(on, redraw) {
+  withReauth(t(on ? "four_eyes.on_title" : "four_eyes.off_title"), t(on ? "four_eyes.on_text" : "four_eyes.off_text"), t(on ? "action.turn_on" : "action.turn_off"), async (headers) => {
+    const answer = await api("PUT", "/api/v1/approvals/settings", { enabled: on }, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    await loadAuth();
+    drawNav();
+    toast(t(on ? "four_eyes.turned_on" : "four_eyes.turned_off"), "ok");
+    redraw();
+    return "";
+  }, !on);
+}
+
+// The group of four-eyes approval in the people's tab: what it does, whether it is on, and
+// whether a second admin exists to approve.
+function fourEyesGroup(data, redraw) {
+  const state = toggle(t("four_eyes.toggle"), data.enabled, t("four_eyes.toggle_help"));
+  state.input.disabled = data.forced || (!data.enabled && data.admins < 2);
+  state.input.addEventListener("change", () => {
+    state.input.checked = data.enabled;
+    fourEyesDialog(!data.enabled, redraw);
+  });
+  return settingGroup("people", t("four_eyes.title"),
+    el("p", { class: "muted small", text: t("four_eyes.help") }),
+    data.forced ? banner("info", t(data.enabled ? "four_eyes.forced_on" : "four_eyes.forced_off")) : null,
+    !data.enabled && data.admins < 2 ? banner("info", t("four_eyes.needs_two")) : null,
+    data.enabled && data.admins < 2 ? banner("error", t("four_eyes.alone")) : null,
+    state,
+    data.enabled ? el("div", { class: "actions start" }, button(t("nav.approvals"), () => go("approvals"), "secondary", "people")) : null);
 }
 
 // ---------------------------

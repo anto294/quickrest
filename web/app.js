@@ -11,7 +11,7 @@
 
 // STATE and VIEWS are in ui.js: the views, loaded before this file, fill VIEWS.
 // The sidebar: [route, icon].
-const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["report", "shield"], ["settings", "settings"]];
+const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["report", "shield"], ["approvals", "people"], ["settings", "settings"]];
 // Where the browser keeps whether the sidebar shows icons only.
 const COLLAPSED_KEY = "nav-collapsed";
 // How often the status is read again.
@@ -191,10 +191,14 @@ function setHeader(title, crumb = null, ...actions) {
 function drawNav() {
   const nav = clear(document.getElementById("nav"));
   const running = ((STATE.status && STATE.status.operations) || []).filter((o) => o.status === "running").length;
+  const waiting = (STATE.auth && STATE.auth.approvals_waiting) || 0;
   for (const [name, iconName] of NAV) {
+    // Approvals only with four eyes on, or while one of them is still listed.
+    if (name === "approvals" && !(STATE.auth && (STATE.auth.four_eyes || waiting))) continue;
     const current = STATE.route.name === name;
     const item = el("a", { href: `#/${name}`, class: `nav-item${current ? " on" : ""}`, title: t(`nav.${name}`), "aria-current": current ? "page" : null }, icon(iconName), el("span", { text: t(`nav.${name}`) }));
     if (name === "activity" && running) item.append(el("b", { class: "count", text: running, title: t("status.running_count", { count: running }) }));
+    if (name === "approvals" && waiting) item.append(el("b", { class: "count", text: waiting, title: t("approval.waiting_count", { count: waiting }) }));
     nav.append(item);
   }
 }
@@ -227,6 +231,19 @@ async function render() {
   clear(document.getElementById("banners"));
   if (!STATE.config) return;
   await VIEWS[STATE.route.name](view);
+  approvalsBanner();
+}
+
+// For an admin, under the bell: requests of others wait for an approval.
+function approvalsBanner() {
+  const waiting = (STATE.auth && STATE.auth.approvals_waiting) || 0;
+  const banners = document.getElementById("banners");
+  const old = banners.querySelector("[data-approvals]");
+  if (old) old.remove();
+  if (!waiting || !can("admin") || STATE.route.name === "approvals") return;
+  const node = banner("warning", t("approval.waiting_banner", { count: waiting }), button(t("action.open"), () => go("approvals"), "secondary small"));
+  node.dataset.approvals = "";
+  banners.append(node);
 }
 
 // Read everything again and redraw.
@@ -241,7 +258,12 @@ async function tick() {
   if (document.hidden) return;
   const before = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   const readBefore = declared() && declared().at;
-  await loadStatus();
+  const waitingBefore = STATE.auth && STATE.auth.approvals_waiting;
+  await Promise.all([loadStatus(), STATE.auth && STATE.auth.four_eyes ? loadAuth() : null]);
+  if (STATE.auth && STATE.auth.approvals_waiting !== waitingBefore) {
+    drawNav();
+    approvalsBanner();
+  }
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   // The file of configuration as code read again (a reload) may have changed anything.
   const reread = (declared() && declared().at) !== readBefore;

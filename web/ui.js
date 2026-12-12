@@ -159,8 +159,19 @@ function percent(fraction) {
 //   API
 // ---------------------------
 
-// Call the API: { ok, status, data }. A 401 means the session is over: back to the login.
+// Call the API: { ok, status, data }. With four eyes on, a protected request may wait for
+// another admin's approval (approvals.js): then it is sent again once approved, and this
+// is its answer.
 async function api(method, path, body, headers = {}) {
+  const answer = await apiOnce(method, path, body, headers);
+  if (answer.status === 403 && answer.data.error === "approval_pending" && answer.data.approval && typeof waitForApproval === "function") {
+    return waitForApproval(answer.data.approval, () => apiOnce(method, path, body, headers));
+  }
+  return answer;
+}
+
+// Call the API once: { ok, status, data }. A 401 means the session is over: back to the login.
+async function apiOnce(method, path, body, headers = {}) {
   const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";

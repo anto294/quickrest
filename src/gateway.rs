@@ -43,11 +43,13 @@ use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 
 use crate::api::error;
+use crate::approvals::{self, Approvals, Gate};
 use crate::assets;
 use crate::auth::{AuthError, AuthStore, Identity, Kind, SESSION_COOKIE, SESSION_LIFETIME};
 use crate::consts::{
-    AUDIT_PREFIX, CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
-    REAUTH_PATTERN, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION, WEB_DIR_ENV, env_flag, env_text,
+    APPROVAL_NOTICE_PATH, AUDIT_PREFIX, CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS,
+    HEADER_REAUTH, HEADER_ROLES, HEADER_USER, REAUTH_PATTERN, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION, WEB_DIR_ENV,
+    env_flag, env_text,
 };
 use crate::oidc::{self, Sso};
 use crate::procs::lock;
@@ -163,6 +165,10 @@ pub const REAUTH_PASSWORD: &str = "x-reauth-password";
 pub const REAUTH_CODE: &str = "x-reauth-code";
 /// Sent instead by a person of single sign-on who signed in at the provider again.
 pub const REAUTH_SSO: &str = "x-reauth-sso";
+/// With four eyes on, a protected request may say why, for the admin who approves it.
+pub const APPROVAL_REASON: &str = "x-approval-reason";
+/// The gateway's own paths of four-eyes approval: never forwarded to the core.
+const APPROVALS_PREFIX: &str = "/api/v1/approvals";
 /// Headers passed from the client to the core.
 pub const FORWARD_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::ACCEPT];
 /// Headers passed from the core back to the client.
@@ -600,6 +606,8 @@ pub struct Gateway {
     pub hosts: Option<Vec<String>>,
     /// Single sign-on.
     pub sso: Sso,
+    /// Four-eyes approval.
+    pub approvals: Approvals,
     /// The socket of the core.
     pub core: PathBuf,
     /// Where the gateway logs.
@@ -664,6 +672,7 @@ impl Gateway {
         auth: AuthStore,
         tokens: Tokens,
         sso: Sso,
+        approvals: Approvals,
         core: PathBuf,
         log: Log,
         force_https: bool,
@@ -681,6 +690,7 @@ impl Gateway {
             allow,
             hosts,
             sso,
+            approvals,
             core,
             refusal_log: RefusalLog::new(Arc::clone(&log)),
             log,
@@ -765,6 +775,31 @@ impl Gateway {
             lifetime.as_secs()
         ))
         .unwrap_or_else(|_| HeaderValue::from_static(""))
+    }
+
+    /// Ask the core to notify the admins that who waits for an approval of what. In the
+    /// background: the answer to who does not wait for the notification.
+    pub fn notice(&self, who: &str, what: &str, reason: &str) {
+        let body = json!({"who": who, "what": what, "reason": reason}).to_string();
+        let Ok(request) = hyper::Request::builder()
+            .method(Method::POST)
+            .uri(APPROVAL_NOTICE_PATH)
+            .header(header::HOST, "core")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(
+                HEADER_USER,
+                HeaderValue::from_str(who).unwrap_or_else(|_| HeaderValue::from_static("?")),
+            )
+            .body(Full::new(Bytes::from(body)))
+        else {
+            return;
+        };
+        let (socket, log) = (self.core.clone(), Arc::clone(&self.log));
+        tokio::spawn(async move {
+            if let Err(err) = core_request(&socket, request).await {
+                log(&format!("Cannot ask the core to notify a request for approval: {err}"));
+            }
+        });
     }
 
     /// Write a line in the audit log (through the core): what who did, from address.
@@ -1326,6 +1361,10 @@ async fn get_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Resp
     let mut status = gateway.auth.status(who.as_ref());
     status["local_login"] = json!(gateway.local_login());
     status["sso"] = json!({"enabled": gateway.sso.enabled(), "name": gateway.sso.name()});
+    status["four_eyes"] = json!(gateway.approvals.enabled());
+    if let Some(who) = &who {
+        status["approvals_waiting"] = json!(gateway.approvals.waiting(who));
+    }
     if who.is_some() {
         status["fresh"] = json!(gateway.auth.fresh_until(token.as_deref()).is_some());
     }
@@ -1626,6 +1665,16 @@ async fn reauthenticate(gateway: &Gateway, who: &Identity, headers: &HeaderMap, 
 /// For the gateway's own endpoints of the people (and tokens, and single sign-on): the admin
 /// who sent the request, checked again as a protected operation, and the client; or the answer to give.
 async fn admin_request(gateway: &Gateway, request: Request) -> Result<(Identity, String, Request), Response> {
+    checked_request(gateway, request, true).await
+}
+
+/// admin_request, where approval says whether a change needs another admin's approval
+/// when four eyes are on (not the approvals themselves, nor turning four eyes on).
+async fn checked_request(
+    gateway: &Gateway,
+    request: Request,
+    approval: bool,
+) -> Result<(Identity, String, Request), Response> {
     let Some(who) = who_of(&request) else {
         return Err(error(401, "unauthorized"));
     };
@@ -1633,12 +1682,66 @@ async fn admin_request(gateway: &Gateway, request: Request) -> Result<(Identity,
         return Err(error(403, "role_forbidden"));
     }
     let address = client_of(&request).addr.to_string();
-    if request.method() != Method::GET
-        && let Some(refused) = reauthenticate(gateway, &who, request.headers(), &address).await
-    {
+    if request.method() == Method::GET {
+        return Ok((who, address, request));
+    }
+    if let Some(refused) = reauthenticate(gateway, &who, request.headers(), &address).await {
         return Err(refused);
     }
-    Ok((who, address, request))
+    if !approval || !gateway.approvals.enabled() {
+        return Ok((who, address, request));
+    }
+    let (head, body) = request.into_parts();
+    let body = read_body(body, CLIENT_MAX_SIZE).await?;
+    let target = head.uri.path_and_query().map_or("/", |p| p.as_str()).to_string();
+    approval_gate(gateway, &who, &address, head.method.as_str(), &target, &body, &head.headers)?;
+    Ok((who, address, Request::from_parts(head, Body::from(body))))
+}
+
+// ---------------------------
+//   approval_gate
+// ---------------------------
+/// A protected request with four eyes on: who approved it (the approval now used, and
+/// audited), or the answer that it waits for an approval (asked now: audited, and the
+/// admins notified).
+fn approval_gate(
+    gateway: &Gateway,
+    who: &Identity,
+    address: &str,
+    method: &str,
+    target: &str,
+    body: &[u8],
+    headers: &HeaderMap,
+) -> Result<String, Response> {
+    // The page encodes the reason (a header carries ASCII only).
+    let reason = percent_encoding::percent_decode_str(header_text(headers, APPROVAL_REASON)).decode_utf8_lossy();
+    match gateway.approvals.gate(who, method, target, body, &reason) {
+        Gate::Pass(id, approver) => {
+            gateway.audit(
+                &who.audit_name(),
+                address,
+                &format!("Approval {id} used: {method} {target}, approved by {approver:?}"),
+            );
+            Ok(approver)
+        }
+        Gate::Asked(approval, new) => {
+            if new {
+                let id = approval["id"].as_str().unwrap_or_default();
+                gateway.audit(&who.audit_name(), address, &format!("Approval {id} asked: {method} {target}"));
+                gateway.notice(
+                    &who.audit_name(),
+                    &format!("{method} {target}"),
+                    approval["reason"].as_str().unwrap_or_default(),
+                );
+            }
+            Err((
+                StatusCode::FORBIDDEN,
+                axum::Json(json!({"error": "approval_pending", "problems": [], "approval": approval})),
+            )
+                .into_response())
+        }
+        Gate::Refused(code) => Err(error(429, code)),
+    }
 }
 
 // ---------------------------
@@ -1750,6 +1853,12 @@ async fn put_user(
     if !gateway.auth.users().iter().any(|u| u["name"] == name.as_str()) {
         return error(404, "not_found");
     }
+    if roles.as_ref().is_some_and(|r| !r.iter().any(|x| x == roles::ADMIN))
+        && is_admin_user(&gateway, &name)
+        && let Some(refused) = last_admin(&gateway, Some(&name), None)
+    {
+        return refused;
+    }
     let mut done = Vec::new();
     if roles.is_some() || password.is_some() {
         let (auth, person, roles_now, password_now) =
@@ -1798,6 +1907,11 @@ async fn delete_user(
         Ok(found) => found,
         Err(response) => return response,
     };
+    if is_admin_user(&gateway, &name)
+        && let Some(refused) = last_admin(&gateway, Some(&name), None)
+    {
+        return refused;
+    }
     match gateway.auth.remove_user(&name) {
         Ok(()) => {
             gateway.auth.end_sessions_of(Kind::Local, &name, None);
@@ -1928,6 +2042,10 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         // The gateway's own endpoints, with a method they do not take: never the core's.
         return error(405, "method_not_allowed");
     }
+    if path == APPROVALS_PREFIX || path.starts_with(&format!("{APPROVALS_PREFIX}/")) {
+        // Four eyes are the gateway's: a browser never reaches the core's notice.
+        return error(404, "not_found");
+    }
     let address = client_of(&request).addr.to_string();
     let Some(who) = who_of(&request) else {
         return error(401, "unauthorized");
@@ -1955,7 +2073,9 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     // The key paths always need the password again; any other request may bring it (a
     // plan's change that removes more snapshots, which the core asks it for), or say that
     // the person signed in at the provider again.
-    if REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) || head.headers.contains_key(REAUTH_SSO) {
+    let protected =
+        REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) || head.headers.contains_key(REAUTH_SSO);
+    if protected {
         if let Some(refused) = reauthenticate(&gateway, &who, &head.headers, &address).await {
             return refused;
         }
@@ -1971,6 +2091,19 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         Ok(body) => body,
         Err(response) => return response,
     };
+    // Four eyes: a protected request runs only with another admin's approval of this very request.
+    if protected && gateway.approvals.enabled() {
+        let target = head.uri.path_and_query().map_or(path.as_str(), |p| p.as_str());
+        match approval_gate(&gateway, &who, &address, head.method.as_str(), target, &body, &head.headers) {
+            Ok(approver) => {
+                outgoing = outgoing.header(
+                    HEADER_APPROVER,
+                    HeaderValue::from_str(&approver).unwrap_or_else(|_| HeaderValue::from_static("?")),
+                );
+            }
+            Err(response) => return response,
+        }
+    }
     let Ok(outgoing) = outgoing.body(Full::new(body)) else {
         return error(400, "bad_request");
     };
@@ -2248,6 +2381,10 @@ async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Resp
     if !settings.local_login && who.kind != Kind::Sso {
         return error(409, "sso_untested");
     }
+    let sso_admin = settings.rules.iter().any(|r| r.roles.iter().any(|x| x == roles::ADMIN));
+    if let Some(refused) = last_admin(&gateway, None, Some(sso_admin)) {
+        return refused;
+    }
     let (issuer, rules, local) = (settings.issuer.clone(), settings.rules.len(), settings.local_login);
     let worker = Arc::clone(&gateway);
     match tokio::task::spawn_blocking(move || worker.sso.save(settings, keep_secret)).await {
@@ -2284,6 +2421,9 @@ async fn delete_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> R
         Ok(found) => found,
         Err(response) => return response,
     };
+    if let Some(refused) = last_admin(&gateway, None, Some(false)) {
+        return refused;
+    }
     let worker = Arc::clone(&gateway);
     match tokio::task::spawn_blocking(move || worker.sso.remove()).await {
         Ok(Ok(())) => {
@@ -2326,6 +2466,207 @@ async fn post_oidc_test(State(gateway): State<Arc<Gateway>>, request: Request) -
 }
 
 // ---------------------------
+//   admins
+// ---------------------------
+/// How many admins can log in, and so approve: the main account, the people with the admin
+/// role but leaving (removed, or no longer admin), and the provider's people when a rule
+/// gives admin (sso_admin: of the rules about to be saved; None, of those in force).
+fn admins(gateway: &Gateway, leaving: Option<&str>, sso_admin: Option<bool>) -> usize {
+    let local = gateway
+        .auth
+        .users()
+        .iter()
+        .filter(|u| u["name"].as_str() != leaving)
+        .filter(|u| u["roles"].as_array().is_some_and(|r| r.iter().any(|x| x == roles::ADMIN)))
+        .count();
+    let sso = sso_admin.unwrap_or_else(|| {
+        gateway
+            .sso
+            .settings()
+            .is_some_and(|s| s.rules.iter().any(|r| r.roles.iter().any(|x| x == roles::ADMIN)))
+    });
+    1 + local + usize::from(sso)
+}
+
+/// With four eyes on, the refusal of a change that would leave a single admin (nobody could approve).
+fn last_admin(gateway: &Gateway, leaving: Option<&str>, sso_admin: Option<bool>) -> Option<Response> {
+    (gateway.approvals.enabled() && admins(gateway, leaving, sso_admin) < 2).then(|| error(409, "four_eyes_last_admin"))
+}
+
+/// Whether name is a person with the admin role.
+fn is_admin_user(gateway: &Gateway, name: &str) -> bool {
+    gateway
+        .auth
+        .users()
+        .iter()
+        .any(|u| u["name"] == name && u["roles"].as_array().is_some_and(|r| r.iter().any(|x| x == roles::ADMIN)))
+}
+
+// ---------------------------
+//   get_approvals
+// ---------------------------
+/// The requests for approval one may see (an admin all, anyone else their own), whether
+/// four eyes are on, and how many admins can approve.
+async fn get_approvals(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let Some(who) = who_of(&request) else {
+        return error(401, "unauthorized");
+    };
+    axum::Json(json!({
+        "enabled": gateway.approvals.enabled(),
+        "forced": gateway.approvals.forced(),
+        "admins": admins(&gateway, None, None),
+        "approvals": gateway.approvals.list(&who),
+    }))
+    .into_response()
+}
+
+// ---------------------------
+//   get_approval
+// ---------------------------
+/// One request for approval (the page of who asked waits on it).
+async fn get_approval(
+    State(gateway): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let Some(who) = who_of(&request) else {
+        return error(401, "unauthorized");
+    };
+    gateway
+        .approvals
+        .get(&id, &who)
+        .map_or_else(|| error(404, "not_found"), |found| axum::Json(found).into_response())
+}
+
+/// The note of an approval's decision: {note} or an empty body.
+async fn note_of(body: Body) -> Result<String, Response> {
+    let bytes = read_body(body, CLIENT_MAX_SIZE).await?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(String::new());
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(Value::Object(data)) => Ok(data.get("note").and_then(Value::as_str).unwrap_or_default().to_string()),
+        _ => Err(error(400, "invalid_json")),
+    }
+}
+
+/// The answer of an approval that cannot be decided.
+fn decision_failed(code: &'static str) -> Response {
+    error(if code == "not_found" { 404 } else { 409 }, code)
+}
+
+// ---------------------------
+//   post_approve
+// ---------------------------
+/// Approve a request (an admin who is not who asked, with their password or a sign-in
+/// again): who asked may then send it, once, within an hour.
+async fn post_approve(
+    State(gateway): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let (who, address, request) = match checked_request(&gateway, request, false).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let note = match note_of(request.into_body()).await {
+        Ok(note) => note,
+        Err(response) => return response,
+    };
+    match gateway.approvals.approve(&id, &who, &note) {
+        Ok(done) => {
+            gateway.audit(
+                &who.audit_name(),
+                &address,
+                &format!(
+                    "Approval {id} approved: {} {}, asked by {:?}",
+                    done.method, done.path, done.asked_by
+                ),
+            );
+            axum::Json(done.public()).into_response()
+        }
+        Err(code) => decision_failed(code),
+    }
+}
+
+// ---------------------------
+//   post_deny
+// ---------------------------
+/// Deny a request (an admin), or withdraw one's own.
+async fn post_deny(
+    State(gateway): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let Some(who) = who_of(&request) else {
+        return error(401, "unauthorized");
+    };
+    let address = client_of(&request).addr.to_string();
+    let note = match note_of(request.into_body()).await {
+        Ok(note) => note,
+        Err(response) => return response,
+    };
+    match gateway.approvals.deny(&id, &who, &note) {
+        Ok(done) => {
+            let what = if done.status == approvals::Status::Cancelled {
+                "withdrawn"
+            } else {
+                "denied"
+            };
+            gateway.audit(
+                &who.audit_name(),
+                &address,
+                &format!(
+                    "Approval {id} {what}: {} {}, asked by {:?}",
+                    done.method, done.path, done.asked_by
+                ),
+            );
+            axum::Json(done.public()).into_response()
+        }
+        Err(code) => decision_failed(code),
+    }
+}
+
+// ---------------------------
+//   put_four_eyes
+// ---------------------------
+/// Turn four eyes on (with the password again, and two admins at least) or off (which
+/// itself needs another admin's approval).
+async fn put_four_eyes(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (head, body) = request.into_parts();
+    let bytes = match read_body(body, CLIENT_MAX_SIZE).await {
+        Ok(bytes) => bytes,
+        Err(response) => return response,
+    };
+    let Some(on) = serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|v| v["enabled"].as_bool())
+    else {
+        return error(400, "invalid_document");
+    };
+    let request = Request::from_parts(head, Body::from(bytes));
+    let (who, address, _) = match checked_request(&gateway, request, !on).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    if on && admins(&gateway, None, None) < 2 {
+        return error(409, "four_eyes_one_admin");
+    }
+    match gateway.approvals.set_enabled(on) {
+        Ok(()) => {
+            let state = if on { "on" } else { "off" };
+            gateway.audit(&who.audit_name(), &address, &format!("Four-eyes approval turned {state}"));
+            axum::Json(json!({"enabled": gateway.approvals.enabled()})).into_response()
+        }
+        Err(approvals::ApprovalError::Code(code)) => error(409, code),
+        Err(approvals::ApprovalError::Io(err)) => {
+            (gateway.log)(&format!("ERROR: cannot save {}: {err}", approvals::SETTINGS_FILE));
+            error(500, "save_failed")
+        }
+    }
+}
+
+// ---------------------------
 //   router
 // ---------------------------
 /// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS, login, CSRF).
@@ -2349,6 +2690,11 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route(oidc::CALLBACK_PATH, get(sso_callback))
         .route("/api/v1/oidc", get(get_oidc).put(put_oidc).delete(delete_oidc))
         .route("/api/v1/oidc/test", post(post_oidc_test))
+        .route(APPROVALS_PREFIX, get(get_approvals))
+        .route("/api/v1/approvals/settings", axum::routing::put(put_four_eyes))
+        .route("/api/v1/approvals/{id}", get(get_approval))
+        .route("/api/v1/approvals/{id}/approve", post(post_approve))
+        .route("/api/v1/approvals/{id}/deny", post(post_deny))
         .route("/static/{*path}", get(static_file))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
@@ -2459,7 +2805,29 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
         };
         log(&format!("Single sign-on with {} ({passwords})", settings.issuer));
     }
-    let gateway = Gateway::new(auth, tokens, sso, socket, Arc::clone(log), force_https, allow, hosts);
+    let approvals = Approvals::new(&web_dir, env);
+    if !approvals.problem.is_empty() {
+        log(&format!("ERROR: {}", approvals.problem));
+    }
+    let gateway = Gateway::new(
+        auth,
+        tokens,
+        sso,
+        approvals,
+        socket,
+        Arc::clone(log),
+        force_https,
+        allow,
+        hosts,
+    );
+    if gateway.approvals.enabled() {
+        log("Four-eyes approval is on: protected operations wait for another admin's approval");
+        if admins(&gateway, None, None) < 2 {
+            log(
+                "WARNING: four-eyes approval is on but only one admin can log in: nobody can approve. Add an admin, or start with FOUR_EYES=false",
+            );
+        }
+    }
     let scheme = if tls.is_some() { "HTTPS and HTTP" } else { "HTTP" };
     let moved = if force_https { ", HTTP moved to HTTPS" } else { "" };
     log(&format!(
@@ -3519,5 +3887,221 @@ mod tests {
         ] {
             assert!(log.contains(line), "{line} not in {log}");
         }
+    }
+
+    #[tokio::test]
+    async fn four_eyes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, app, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+        let json_type = ("content-type", "application/json");
+        let login = |user: &str, pass: &str| json!({"username": user, "password": pass}).to_string();
+        let (_, headers, _) = send(
+            &app,
+            "POST",
+            "/api/v1/login",
+            &[FETCH, json_type],
+            &login("admin", "admin-pass"),
+            LAN,
+        )
+        .await;
+        let admin = session_of(&headers);
+        let as_admin = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+        let on = json!({"enabled": true}).to_string();
+        let off = json!({"enabled": false}).to_string();
+
+        // One admin cannot turn it on: nobody could approve.
+        let (status, _, body) = send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &on, LAN).await;
+        assert_eq!((status, body.contains("four_eyes_one_admin")), (409, true));
+        let anna = json!({"name": "anna", "password": "anna-pass", "roles": ["admin"]}).to_string();
+        assert_eq!(send(&app, "POST", "/api/v1/users", &as_admin, &anna, LAN).await.0, 200);
+        let (status, _, _) = send(
+            &app,
+            "PUT",
+            "/api/v1/approvals/settings",
+            &[FETCH, json_type, ("cookie", admin.as_str())],
+            &on,
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 403, "with the password again");
+        assert_eq!(
+            send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &on, LAN).await.0,
+            200
+        );
+        let (_, headers, _) = send(
+            &app,
+            "POST",
+            "/api/v1/login",
+            &[FETCH, json_type],
+            &login("anna", "anna-pass"),
+            LAN,
+        )
+        .await;
+        let anna = session_of(&headers);
+        let as_anna = [FETCH, json_type, ("cookie", anna.as_str()), (REAUTH_PASSWORD, "anna-pass")];
+        let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+        let me: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (me["four_eyes"].clone(), me["approvals_waiting"].clone()),
+            (json!(true), json!(0))
+        );
+
+        // A token waits for anna's approval; the same request again is the same request.
+        let token = json!({"name": "ci", "roles": ["operator"], "days": 30}).to_string();
+        let asked = [
+            FETCH,
+            json_type,
+            ("cookie", admin.as_str()),
+            (REAUTH_PASSWORD, "admin-pass"),
+            (APPROVAL_REASON, "the%20nightly%20job"),
+        ];
+        let (status, _, body) = send(&app, "POST", "/api/v1/tokens", &asked, &token, LAN).await;
+        assert_eq!((status, body.contains("approval_pending")), (403, true), "{body}");
+        let first: Value = serde_json::from_str(&body).unwrap();
+        let id = first["approval"]["id"].as_str().unwrap().to_string();
+        assert_eq!(first["approval"]["reason"], "the nightly job");
+        let (_, _, body) = send(&app, "POST", "/api/v1/tokens", &as_admin, &token, LAN).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"], id.as_str());
+        let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["approvals_waiting"], 1);
+        let (_, _, body) = send(&app, "GET", "/api/v1/approvals", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (listed["approvals"][0]["mine"].clone(), listed["admins"].clone()),
+            (json!(false), json!(2))
+        );
+        let approve = format!("/api/v1/approvals/{id}/approve");
+        let (status, _, body) = send(&app, "POST", &approve, &as_admin, "", LAN).await;
+        assert_eq!((status, body.contains("approval_own")), (409, true));
+        let (status, _, _) = send(
+            &app,
+            "POST",
+            &approve,
+            &[FETCH, json_type, ("cookie", anna.as_str())],
+            "",
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 403, "approving needs the approver's password");
+        let (status, _, body) = send(&app, "POST", &approve, &as_anna, r#"{"note": "fine"}"#, LAN).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _, body) = send(&app, "POST", "/api/v1/tokens", &as_admin, &token, LAN).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _, _) = send(&app, "POST", "/api/v1/tokens", &as_admin, &token, LAN).await;
+        assert_eq!(status, 403, "an approval is used once");
+
+        // Through the core: the approver is in the core's audit line.
+        let (status, _, body) = send(&app, "POST", "/api/v1/key/reveal", &as_admin, "{}", LAN).await;
+        assert_eq!(status, 403);
+        let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            send(&app, "POST", &format!("/api/v1/approvals/{id}/approve"), &as_anna, "", LAN)
+                .await
+                .0,
+            200
+        );
+        let (status, _, _) = send(&app, "POST", "/api/v1/key/reveal", &as_admin, "{}", LAN).await;
+        assert_ne!(status, 403);
+        for path in [APPROVAL_NOTICE_PATH, "/api/v1/approvals/notice/x"] {
+            let (status, _, _) = send(&app, "POST", path, &as_admin, "{}", LAN).await;
+            assert!(
+                matches!(status, 404 | 405),
+                "the core's notice is the gateway's alone: {path} {status}"
+            );
+        }
+
+        // Denied, withdrawn; the last other admin cannot be removed.
+        let (_, _, body) = send(&app, "DELETE", "/api/v1/users/anna", &as_admin, "", LAN).await;
+        let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, _, body) = send(
+            &app,
+            "POST",
+            &format!("/api/v1/approvals/{id}/deny"),
+            &[FETCH, ("cookie", anna.as_str())],
+            r#"{"note": "no"}"#,
+            LAN,
+        )
+        .await;
+        assert_eq!((status, body.contains("denied")), (200, true));
+        let (_, _, body) = send(&app, "DELETE", "/api/v1/users/anna", &as_admin, "", LAN).await;
+        let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_ne!(id, "", "denied is not approved: asked again");
+        assert_eq!(
+            send(&app, "POST", &format!("/api/v1/approvals/{id}/approve"), &as_anna, "", LAN)
+                .await
+                .0,
+            200
+        );
+        let (status, _, body) = send(&app, "DELETE", "/api/v1/users/anna", &as_admin, "", LAN).await;
+        assert_eq!((status, body.contains("four_eyes_last_admin")), (409, true));
+        let (_, _, body) = send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &off, LAN).await;
+        let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, _, body) = send(
+            &app,
+            "POST",
+            &format!("/api/v1/approvals/{id}/deny"),
+            &[FETCH, ("cookie", admin.as_str())],
+            "",
+            LAN,
+        )
+        .await;
+        assert_eq!((status, body.contains("cancelled")), (200, true));
+
+        // Off, with anna's approval.
+        let (_, _, body) = send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &off, LAN).await;
+        let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        assert_eq!(
+            send(&app, "POST", &format!("/api/v1/approvals/{id}/approve"), &as_anna, "", LAN)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &off, LAN).await.0,
+            200
+        );
+        assert!(!gateway.approvals.enabled());
+
+        let log = lines.lock().unwrap().join("\n");
+        for line in [
+            "AUDIT: Four-eyes approval turned on by \"admin\"",
+            "asked: POST /api/v1/tokens by \"admin\"",
+            "approved: POST /api/v1/tokens, asked by \"admin\" by \"anna\"",
+            "used: POST /api/v1/tokens, approved by \"anna\" by \"admin\"",
+            "denied: DELETE /api/v1/users/anna, asked by \"admin\" by \"anna\"",
+            "withdrawn: PUT /api/v1/approvals/settings",
+            "AUDIT: Four-eyes approval turned off by \"admin\"",
+        ] {
+            assert!(log.contains(line), "{line} not in {log}");
+        }
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == crate::consts::SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(
+            audit
+                .iter()
+                .any(|l| l.contains("POST /api/v1/key/reveal by \"admin\", approved by \"anna\"")),
+            "{audit:?}"
+        );
     }
 }

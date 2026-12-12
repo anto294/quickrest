@@ -71,6 +71,7 @@ pub const GATEWAY_ENV: &[&str] = &[
     "OIDC_GROUPS_CLAIM",
     "OIDC_ROLES",
     "OIDC_ONLY",
+    "FOUR_EYES",
 ];
 /// A client secret file larger than this is not one.
 const MAX_SECRET_FILE: u64 = 64 * 1024;

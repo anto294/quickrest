@@ -12,6 +12,7 @@
 pub mod alerts;
 pub mod api;
 pub mod appendonly;
+pub mod approvals;
 pub mod assets;
 pub mod auth;
 pub mod certs;
