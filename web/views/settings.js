@@ -876,7 +876,7 @@ async function backupPane(pane) {
 // Bring a configuration back from a repository on a storage (a new install).
 function bringBackFromRepository(pane) {
   if (STATE.config.plans.length) {
-    pane.append(el("p", { class: "muted", text: t("bring_back.not_empty") }));
+    pane.append(el("p", { class: "muted small", text: t("bring_back.not_empty") }));
     return;
   }
   if (!STATE.config.storages.length) {
@@ -1430,7 +1430,10 @@ function fourEyesDialog(on, redraw) {
 // The group of four-eyes approval in the safeguards' tab: what it does, whether it is on, and
 // whether a second admin exists to approve.
 function fourEyesGroup(data, redraw) {
-  const state = toggle(t("four_eyes.toggle"), data.enabled, t("four_eyes.toggle_help"));
+  const state = toggle("", data.enabled);
+  state.input.setAttribute("aria-label", t("four_eyes.toggle"));
+  // Its name is the row's: the switch alone on the right, as every other control.
+  state.querySelector(".toggle-text").remove();
   state.input.disabled = data.forced || (!data.enabled && data.admins < 2);
   state.input.addEventListener("change", () => {
     state.input.checked = data.enabled;
@@ -1441,7 +1444,7 @@ function fourEyesGroup(data, redraw) {
     data.forced ? banner("info", t(data.enabled ? "four_eyes.forced_on" : "four_eyes.forced_off")) : null,
     !data.enabled && data.admins < 2 ? banner("info", t("four_eyes.needs_two")) : null,
     data.enabled && data.admins < 2 ? banner("error", t("four_eyes.alone")) : null,
-    state,
+    settingRow(t("four_eyes.toggle"), t("four_eyes.toggle_help"), state, "four_eyes"),
     data.enabled ? el("div", { class: "actions start" }, button(t("nav.approvals"), () => go("approvals"), "secondary", "people")) : null);
 }
 

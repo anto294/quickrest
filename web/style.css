@@ -3589,6 +3589,45 @@ details.more > summary .more-title {
   margin: 0 0.9rem 0.7rem;
 }
 
+/* What a group holds besides its rows starts where the rows' text starts: a table's first
+   and last columns (not its cards on a phone), the buttons under it, a folded part. */
+.setting-group > .actions {
+  padding: 0.65rem 0.9rem;
+  border-top: 1px solid var(--border);
+}
+
+@media (min-width: 641px) {
+  .setting-group > table.list th:first-child,
+  .setting-group > table.list td:first-child {
+    padding-inline-start: 0.9rem;
+  }
+
+  .setting-group > table.list th:last-child,
+  .setting-group > table.list td:last-child {
+    padding-inline-end: 0.9rem;
+  }
+}
+
+.setting-group > table.list th {
+  border-radius: 0;
+}
+
+.setting-group > details.more {
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  padding: 0.65rem 0.9rem;
+}
+
+.settings-body details.more {
+  padding: 0.65rem 0.9rem;
+}
+
+/* The facts of the groups side by side keep one column for their names. */
+.setting-group dl.facts {
+  grid-template-columns: minmax(11rem, max-content) 1fr;
+}
+
 .inline-fields {
   display: flex;
   align-items: center;
