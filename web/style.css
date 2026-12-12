@@ -20,6 +20,12 @@
   --danger: #d33a2c;
   --danger-bg: #fdeceb;
   --info-bg: #e1ecfd;
+  /* A state's color for words: a fifth of the text in it, so it reads on the page, on a
+     field and on its own tint at 4.5:1 or more in either theme (the pure color is for
+     icons, dots and bars). */
+  --ok-text: color-mix(in srgb, var(--ok) 80%, var(--text));
+  --warn-text: color-mix(in srgb, var(--warn) 80%, var(--text));
+  --danger-text: color-mix(in srgb, var(--danger) 80%, var(--text));
   --grid: #e6ebf3;
   /* The series of the charts: none is the accent (kept for what can be clicked), and the
      first ones stay apart for eyes that mix red and green, or blue and violet. */
@@ -304,13 +310,14 @@ p {
   overflow-wrap: break-word;
 }
 
+/* A state's color for words (--ok-text and its kin, at the top). */
 .ok {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .bad,
 .error {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .error {
@@ -323,7 +330,7 @@ p {
 }
 
 .warning {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .block {
@@ -513,7 +520,7 @@ button.danger {
 
 button.secondary.danger {
   background: var(--surface-2);
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 button.link {
@@ -535,7 +542,7 @@ button.ghost:hover {
 }
 
 button.ghost.danger:hover {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 button.small,
@@ -1378,11 +1385,10 @@ dl.facts dd {
   white-space: nowrap;
 }
 
-/* A state's word: its color with a fifth of the text in it, so it reads on its own tint
-   in either theme (the pure color alone falls short on the light one). */
+/* A state's word: the color for words of its state, on its own tint. */
 .badge.ok,
 .state.ok {
-  color: color-mix(in srgb, var(--ok) 80%, var(--text));
+  color: var(--ok-text);
   background: color-mix(in srgb, var(--ok) 12%, transparent);
   border-color: transparent;
 }
@@ -1390,14 +1396,14 @@ dl.facts dd {
 .badge.warn,
 .state.warn,
 .state.late {
-  color: color-mix(in srgb, var(--warn) 80%, var(--text));
+  color: var(--warn-text);
   background: color-mix(in srgb, var(--warn) 12%, transparent);
   border-color: transparent;
 }
 
 .badge.bad,
 .state.failing {
-  color: color-mix(in srgb, var(--danger) 80%, var(--text));
+  color: var(--danger-text);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   border-color: transparent;
 }
@@ -1747,11 +1753,11 @@ kbd {
 }
 
 .changes .ok {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .changes .warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 ul.rows {
@@ -1832,7 +1838,7 @@ input[type="radio"] {
 }
 
 .field-error {
-  color: var(--danger);
+  color: var(--danger-text);
   font-size: 0.82rem;
 }
 
@@ -2530,7 +2536,7 @@ details > summary {
 
 /* A storage full soon at its pace. */
 .warn-text {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .spark {
@@ -2701,17 +2707,17 @@ details > summary {
 
 .diff-tile.ok strong,
 .diff-sign.ok {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .diff-tile.warn strong,
 .diff-sign.warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .diff-tile.bad strong,
 .diff-sign.bad {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .diff-sign {
@@ -2949,11 +2955,11 @@ details > summary {
 }
 
 .log .log-bad {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .log .log-warn {
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .log {
@@ -3212,7 +3218,7 @@ button.tag:hover {
 }
 
 .menu-list button.danger {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .repo-row {
@@ -3306,7 +3312,7 @@ button.tag:hover {
 .stepper li.missing::before {
   content: "!";
   border-color: var(--warn);
-  color: var(--warn);
+  color: var(--warn-text);
 }
 
 .stepper li.on::before {
@@ -4003,11 +4009,11 @@ details.more > summary .more-title {
 }
 
 .tested-chip.ok {
-  color: var(--ok);
+  color: var(--ok-text);
 }
 
 .tested-chip.failed {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 .storage-head,
@@ -5135,7 +5141,7 @@ body.login-page {
 }
 
 .console-line.bad {
-  color: var(--danger);
+  color: var(--danger-text);
 }
 
 /* QuickRest's own lines (the welcome, what was skipped) wrap; restic's keep their columns. */
