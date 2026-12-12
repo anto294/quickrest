@@ -390,9 +390,11 @@ async function browseSnapshot(repo, plan, snap, path) {
   const crumbs = el("nav", { class: "path-crumbs" }, button("/", () => browseSnapshot(repo, plan, snap, "/"), "link"));
   let walked = "";
   for (const part of path.split("/").filter(Boolean)) {
+    // No line after the root's own "/": "/ tmp / docs", not "/ / tmp / docs".
+    const after = walked ? el("span", { class: "muted", text: "/" }) : null;
     walked += `/${part}`;
     const target = walked;
-    crumbs.append(el("span", { class: "muted", text: "/" }), button(part, () => browseSnapshot(repo, plan, snap, target), "link"));
+    crumbs.append(...[after, button(part, () => browseSnapshot(repo, plan, snap, target), "link")].filter(Boolean));
   }
   openDialog(t("snapshot.browse_title", { id: snap.short_id, time: new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }) }), el("div", { class: "stack" },
     crumbs,
