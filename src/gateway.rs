@@ -208,7 +208,8 @@ struct LimiterState {
 /// limit, are slowed down only. The scrypt checks already run one at a time; this stops one
 /// client from guessing for hours, and from keeping the checks busy for everyone else,
 /// without letting a neighbour of the same /64 lock the owner out. Behind a reverse proxy
-/// every client has the address of the proxy.
+/// every client has the address of the proxy, unless it is one of WEBUI_TRUSTED_PROXIES:
+/// then the address is the one its X-Forwarded-For names (real_client).
 pub struct LoginLimiter {
     /// Failures of one client before it is refused.
     max: usize,
@@ -498,6 +499,62 @@ pub fn parse_allow(text: &str) -> Result<Vec<IpNet>, String> {
 }
 
 // ---------------------------
+//   parse_proxies
+// ---------------------------
+/// The reverse proxies of WEBUI_TRUSTED_PROXIES (addresses or CIDRs, by commas or spaces);
+/// empty means none. No word stands for a set of networks here: whoever is trusted chooses
+/// the address every limit and every audit line is about, so each one is written out, and
+/// "every address" is refused.
+pub fn parse_proxies(text: &str) -> Result<Vec<IpNet>, String> {
+    let mut networks = Vec::new();
+    for item in text.replace(',', " ").split_whitespace() {
+        let net = item
+            .parse::<IpNet>()
+            .map(|n| n.trunc())
+            .or_else(|_| item.parse::<IpAddr>().map(IpNet::from))
+            .map_err(|_| format!("{item:?} is not an address or a network"))?;
+        if net.prefix_len() == 0 {
+            return Err(format!("{item:?} is every address"));
+        }
+        networks.push(net);
+    }
+    Ok(networks)
+}
+
+// ---------------------------
+//   forwarded_client
+// ---------------------------
+/// The client of a request that came through the trusted proxies: the last address of
+/// X-Forwarded-For that is not one of them. None when the header holds no address.
+///
+/// Each proxy adds, at the end, the address it got the request from. So the header is read
+/// from its end: the addresses there were written by proxies we trust, up to the first that
+/// is not one of them, which is the client; what comes before it was sent by that client and
+/// proves nothing. When every address is a proxy's, the request began at the first of them.
+/// An entry that is not an address ends the reading: the last address read stands.
+pub fn forwarded_client(headers: &HeaderMap, proxies: &[IpNet]) -> Option<IpAddr> {
+    let mut found = None;
+    let values = headers.get_all("x-forwarded-for").iter().rev();
+    for entry in values.flat_map(|value| value.to_str().unwrap_or_default().rsplit(',')) {
+        let entry = entry.trim();
+        // Some proxies write the port too: 203.0.113.7:1234, [2001:db8::1]:1234.
+        let Some(addr) = entry
+            .parse::<IpAddr>()
+            .ok()
+            .or_else(|| entry.parse::<std::net::SocketAddr>().ok().map(|socket| socket.ip()))
+            .map(crate::tls::canonical)
+        else {
+            break;
+        };
+        found = Some(addr);
+        if !proxies.iter().any(|net| net.contains(&addr)) {
+            break;
+        }
+    }
+    found
+}
+
+// ---------------------------
 //   allowed
 // ---------------------------
 /// Whether a client address is loopback or in one of the networks.
@@ -602,6 +659,8 @@ pub struct Gateway {
     pub force_https: bool,
     /// WEBUI_ALLOW.
     pub allow: Vec<IpNet>,
+    /// WEBUI_TRUSTED_PROXIES: the reverse proxies whose X-Forwarded-For is believed.
+    pub proxies: Vec<IpNet>,
     /// WEBUI_HOSTS; None: any.
     pub hosts: Option<Vec<String>>,
     /// Single sign-on.
@@ -677,6 +736,7 @@ impl Gateway {
         log: Log,
         force_https: bool,
         allow: Vec<IpNet>,
+        proxies: Vec<IpNet>,
         hosts: Option<Vec<String>>,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -688,6 +748,7 @@ impl Gateway {
             slow_checks: tokio::sync::Mutex::new(()),
             force_https,
             allow,
+            proxies,
             hosts,
             sso,
             approvals,
@@ -697,6 +758,25 @@ impl Gateway {
             refused: Mutex::new(HashMap::new()),
             refused_hosts: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// Whether a connection comes from a reverse proxy of WEBUI_TRUSTED_PROXIES.
+    pub fn trusted_proxy(&self, addr: IpAddr) -> bool {
+        let addr = crate::tls::canonical(addr);
+        self.proxies.iter().any(|net| net.contains(&addr))
+    }
+
+    /// What an address that connects may do: a trusted proxy connects whatever WEBUI_ALLOW
+    /// says (the people behind it are checked one by one, by network_filter), with no limit
+    /// of connections of its own; any other address as admit_address says.
+    pub fn admit_connection(&self, addr: IpAddr) -> crate::tls::Admission {
+        if self.trusted_proxy(addr) {
+            crate::tls::Admission::Proxy
+        } else if self.admit_address(addr) {
+            crate::tls::Admission::Client
+        } else {
+            crate::tls::Admission::Refused
+        }
     }
 
     /// Whether a client address is in WEBUI_ALLOW (or loopback); a refused one is logged once an hour.
@@ -901,6 +981,26 @@ fn found(path: &'static str) -> Response {
 /// Whether a path is the API or the metrics (programs, not pages).
 fn is_program(path: &str) -> bool {
     path.starts_with("/api/") || path == "/metrics"
+}
+
+// ---------------------------
+//   real_client
+// ---------------------------
+/// Behind a reverse proxy of WEBUI_TRUSTED_PROXIES, make the client of the request the one
+/// its X-Forwarded-For names (forwarded_client), for everything after: WEBUI_ALLOW, the
+/// limit of wrong logins, the audit. A request that does not come from such a proxy keeps
+/// the address it connected from, whatever its headers say.
+async fn real_client(State(gateway): State<Arc<Gateway>>, mut request: Request, next: Next) -> Response {
+    let info = client_of(&request);
+    if gateway.trusted_proxy(info.addr)
+        && let Some(addr) = forwarded_client(request.headers(), &gateway.proxies)
+    {
+        request.extensions_mut().insert(ClientInfo {
+            addr,
+            secure: info.secure,
+        });
+    }
+    next.run(request).await
 }
 
 // ---------------------------
@@ -2755,6 +2855,7 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(Arc::clone(gateway), host_check))
         .layer(middleware::from_fn_with_state(Arc::clone(gateway), network_filter))
+        .layer(middleware::from_fn_with_state(Arc::clone(gateway), real_client))
         .with_state(Arc::clone(gateway))
 }
 
@@ -2817,6 +2918,19 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
         ));
         parse_allow("").unwrap_or_default()
     });
+    let proxies = parse_proxies(env_text(env, "WEBUI_TRUSTED_PROXIES")).unwrap_or_else(|err| {
+        log(&format!(
+            "ERROR: WEBUI_TRUSTED_PROXIES is not valid ({err}); no proxy is trusted: every client has the address it connects from"
+        ));
+        Vec::new()
+    });
+    if !proxies.is_empty() {
+        let list: Vec<String> = proxies.iter().map(ToString::to_string).collect();
+        log(&format!(
+            "Trusted proxies: {}. The client's address is taken from their X-Forwarded-For",
+            list.join(", ")
+        ));
+    }
     let hosts = parse_hosts(env_text(env, "WEBUI_HOSTS")).unwrap_or_else(|err| {
         log(&format!(
             "ERROR: WEBUI_HOSTS is not valid ({err}); only the names of the LAN are allowed"
@@ -2882,6 +2996,7 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
         Arc::clone(log),
         force_https,
         allow,
+        proxies,
         hosts,
     );
     if gateway.approvals.enabled() {
@@ -2928,7 +3043,7 @@ pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken
         .await
         .map_err(|err| format!("cannot listen on {}:{}: {err}", built.host, built.port))?;
     let admitting = Arc::clone(&built.gateway);
-    let admit: crate::tls::Admit = Arc::new(move |addr| admitting.admit_address(addr));
+    let admit: crate::tls::Admit = Arc::new(move |addr| admitting.admit_connection(addr));
     crate::tls::serve(listener, built.tls, admit, router(&built.gateway), stop).await;
     Ok(())
 }
@@ -3007,6 +3122,38 @@ mod tests {
         assert!(allowed("127.0.0.1".parse().unwrap(), &[]));
         assert!(!allowed("8.8.8.8".parse().unwrap(), &private));
         assert!(refused_hint("2a02:1:2:3::5".parse().unwrap()).contains("2a02:1:2:3::/64"));
+        // The trusted proxies: written out one by one, never every address.
+        assert!(parse_proxies("").unwrap().is_empty());
+        let proxies = parse_proxies("127.0.0.1, 10.0.0.0/24 ::1").unwrap();
+        assert_eq!(proxies.len(), 3);
+        for bad in ["all", "private", "0.0.0.0/0", "::/0", "proxy.lan"] {
+            assert!(parse_proxies(bad).is_err(), "{bad}");
+        }
+        // The client is the last address of X-Forwarded-For that is not a proxy's.
+        let client = |lines: &[&str]| {
+            let mut headers = HeaderMap::new();
+            for line in lines {
+                headers.append("x-forwarded-for", HeaderValue::from_str(line).unwrap());
+            }
+            forwarded_client(&headers, &proxies).map(|addr| addr.to_string())
+        };
+        assert_eq!(client(&[]), None);
+        assert_eq!(client(&["203.0.113.7"]).as_deref(), Some("203.0.113.7"));
+        // What the client itself sent comes first, and counts for nothing.
+        assert_eq!(
+            client(&["127.0.0.1, 192.168.1.1, 203.0.113.7"]).as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(client(&["1.2.3.4, 203.0.113.7, 10.0.0.9"]).as_deref(), Some("203.0.113.7"));
+        assert_eq!(
+            client(&["1.2.3.4", "203.0.113.7", "10.0.0.9, ::1"]).as_deref(),
+            Some("203.0.113.7")
+        );
+        assert_eq!(client(&["203.0.113.7:4711, [::1]:80"]).as_deref(), Some("203.0.113.7"));
+        assert_eq!(client(&["::ffff:203.0.113.7"]).as_deref(), Some("203.0.113.7"));
+        assert_eq!(client(&["10.0.0.8, 10.0.0.9"]).as_deref(), Some("10.0.0.8"));
+        assert_eq!(client(&["unknown, 10.0.0.9"]).as_deref(), Some("10.0.0.9"));
+        assert_eq!(client(&["unknown"]), None);
         assert_eq!(refused_hint("8.8.8.8".parse().unwrap()), "");
         assert_eq!(parse_hosts("").unwrap(), Some(vec![]));
         assert_eq!(parse_hosts("any").unwrap(), None);
@@ -3454,6 +3601,72 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         std::fs::remove_file(&core.socket).unwrap();
         assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 503);
+    }
+
+    /// Behind a trusted reverse proxy the client is the one its X-Forwarded-For names: for
+    /// WEBUI_ALLOW, for the wrong logins and in the log. From anyone else the header is nothing.
+    #[tokio::test]
+    async fn behind_a_trusted_proxy() {
+        use crate::tls::Admission;
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, router, lines, core) = setup(
+            dir.path(),
+            &[
+                ("WEBUI_USERNAME", "me"),
+                ("WEBUI_PASSWORD", "a-long-password"),
+                ("WEBUI_ALLOW", "192.168.1.0/24"),
+                ("WEBUI_TRUSTED_PROXIES", "10.9.9.9"),
+            ],
+        )
+        .await;
+        let proxy = "10.9.9.9";
+        assert!(lines.lock().unwrap().join("\n").contains("Trusted proxies: 10.9.9.9/32"));
+        // The proxy connects though WEBUI_ALLOW does not hold it; a stranger does not.
+        assert_eq!(gateway.admit_connection(proxy.parse().unwrap()), Admission::Proxy);
+        assert_eq!(gateway.admit_connection(LAN.parse().unwrap()), Admission::Client);
+        assert_eq!(gateway.admit_connection("8.8.8.8".parse().unwrap()), Admission::Refused);
+        // Through the proxy, WEBUI_ALLOW is about the person, not the proxy.
+        let from = |client: &'static str| [("x-forwarded-for", client)];
+        assert_eq!(send(&router, "GET", "/login", &from("192.168.1.50"), "", proxy).await.0, 200);
+        assert_eq!(send(&router, "GET", "/login", &from("8.8.8.8"), "", proxy).await.0, 403);
+        assert_eq!(
+            send(&router, "GET", "/login", &from("192.168.1.50, 8.8.8.8"), "", proxy)
+                .await
+                .0,
+            403
+        );
+        // Without the header the proxy speaks for itself, and it is not in WEBUI_ALLOW.
+        assert_eq!(send(&router, "GET", "/login", &[], "", proxy).await.0, 403);
+        // Someone who is not the proxy cannot name another address.
+        assert_eq!(send(&router, "GET", "/login", &from("8.8.8.8"), "", LAN).await.0, 200);
+        // A wrong login through the proxy is the person's, and the log says from where.
+        let wrong = json!({"username": "me", "password": "nope", "code": ""}).to_string();
+        let (status, _, _) = send(
+            &router,
+            "POST",
+            "/api/v1/login",
+            &[FETCH, ("x-forwarded-for", "192.168.1.50")],
+            &wrong,
+            proxy,
+        )
+        .await;
+        assert_eq!(status, 401);
+        let logged = lines.lock().unwrap().join("\n");
+        assert!(logged.contains("Wrong login for \"me\" (from 192.168.1.50)"), "{logged}");
+        assert!(!gateway.logins.blocked("192.168.1.50") && !gateway.logins.blocked(proxy));
+        // A setting that is not a list of addresses trusts nobody.
+        let second = tempfile::tempdir().unwrap();
+        let (gateway, _, lines, other) = setup(second.path(), &[("WEBUI_TRUSTED_PROXIES", "all")]).await;
+        assert!(gateway.proxies.is_empty());
+        assert!(
+            lines
+                .lock()
+                .unwrap()
+                .join("\n")
+                .contains("WEBUI_TRUSTED_PROXIES is not valid")
+        );
+        other.stop.cancel();
+        core.stop.cancel();
     }
 
     #[tokio::test]

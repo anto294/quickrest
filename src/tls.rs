@@ -194,11 +194,12 @@ pub struct Places {
 // ---------------------------
 impl Places {
     /// A place for a new connection of addr; None when it or all of them are at their limit.
-    pub fn take(self: &Arc<Self>, addr: IpAddr) -> Option<Place> {
+    /// An address many people come from (a trusted proxy) has no limit of its own.
+    pub fn take(self: &Arc<Self>, addr: IpAddr, many: bool) -> Option<Place> {
         let mut open = lock(&self.open);
         let total: usize = open.values().sum();
         let mine = open.get(&addr).copied().unwrap_or(0);
-        if mine >= MAX_CONNECTIONS_PER_ADDRESS || total >= MAX_CONNECTIONS {
+        if (mine >= MAX_CONNECTIONS_PER_ADDRESS && !many) || total >= MAX_CONNECTIONS {
             return None;
         }
         open.insert(addr, mine + 1);
@@ -243,8 +244,22 @@ impl Drop for Place {
     }
 }
 
-/// Decides whether an address may connect at all.
-pub type Admit = Arc<dyn Fn(IpAddr) -> bool + Send + Sync>;
+// ---------------------------
+//   Admission
+// ---------------------------
+/// What an address that connects may do.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Admission {
+    /// Nothing: the connection is closed at once.
+    Refused,
+    /// Connect, as one client: its open connections are counted.
+    Client,
+    /// Connect, as a trusted proxy with many people behind its address: only the total is counted.
+    Proxy,
+}
+
+/// Decides whether an address may connect at all, and as what.
+pub type Admit = Arc<dyn Fn(IpAddr) -> Admission + Send + Sync>;
 
 // ---------------------------
 //   serve
@@ -270,10 +285,13 @@ pub async fn serve(
             continue;
         };
         let addr = canonical(peer.ip());
-        if !admit(addr) {
+        let admission = admit(addr);
+        if admission == Admission::Refused {
             continue;
         }
-        let Some(place) = places.take(addr) else { continue };
+        let Some(place) = places.take(addr, admission == Admission::Proxy) else {
+            continue;
+        };
         let (acceptor, router, stop) = (acceptor.clone(), router.clone(), stop.clone());
         tokio::spawn(async move {
             tokio::select! {
@@ -370,9 +388,15 @@ mod tests {
     fn counts_places() {
         let places = Arc::new(Places::default());
         let a = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
-        let held: Vec<Place> = (0..MAX_CONNECTIONS_PER_ADDRESS).map(|_| places.take(a).unwrap()).collect();
-        assert!(places.take(a).is_none());
+        let held: Vec<Place> = (0..MAX_CONNECTIONS_PER_ADDRESS)
+            .map(|_| places.take(a, false).unwrap())
+            .collect();
+        assert!(places.take(a, false).is_none());
         assert_eq!(places.count(), MAX_CONNECTIONS_PER_ADDRESS);
+        // A trusted proxy has many people behind its address: only the total limits it.
+        let more = places.take(a, true).unwrap();
+        assert_eq!(places.count(), MAX_CONNECTIONS_PER_ADDRESS + 1);
+        drop(more);
         drop(held);
         assert_eq!(places.count(), 0);
         let mapped = IpAddr::V6(Ipv4Addr::new(10, 0, 0, 1).to_ipv6_mapped());
@@ -451,7 +475,7 @@ mod tests {
             get(|axum::Extension(info): axum::Extension<ClientInfo>| async move { format!("secure={}", info.secure) }),
         );
         let stop = CancellationToken::new();
-        let admit: Admit = Arc::new(|_| true);
+        let admit: Admit = Arc::new(|_| Admission::Client);
         tokio::spawn(serve(listener, Some(config), admit, router.clone(), stop.clone()));
         assert!(ask(port, false).await.ends_with("secure=false"));
         assert!(ask(port, true).await.ends_with("secure=true"));
@@ -459,7 +483,7 @@ mod tests {
         // Refused addresses are closed at once, without an answer.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        let refuse: Admit = Arc::new(|_| false);
+        let refuse: Admit = Arc::new(|_| Admission::Refused);
         let stop = CancellationToken::new();
         tokio::spawn(serve(listener, None, refuse, router, stop.clone()));
         assert_eq!(ask(port, false).await, "");

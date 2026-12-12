@@ -157,6 +157,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `WEBUI_PORT` | `28470` | Port of the web UI |
 | `WEBUI_USER` | `quickrest` | Unprivileged user of the gateway |
 | `WEBUI_ALLOW` | private networks | Networks allowed to reach the port (`all` for any) |
+| `WEBUI_TRUSTED_PROXIES` | unset | Reverse proxies in front of QuickRest (addresses or networks): for a request that comes from one, the client's address is taken from its `X-Forwarded-For`, so `WEBUI_ALLOW`, the limit of wrong logins and the audit are about each person and not the proxy. Unset, the header is ignored |
 | `WEBUI_HOSTS` | LAN names | Host names accepted (DNS rebinding protection) |
 | `WEBUI_USERNAME` / `WEBUI_PASSWORD` | unset | Fixed credentials, not changeable from the web UI |
 | `OIDC_ISSUER` | unset | Single sign-on set by the environment (else in Settings, Sign-in and tokens): the provider's issuer. With `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET_FILE` (read as root; or `OIDC_CLIENT_SECRET`), `OIDC_REDIRECT_URL` (the address people open + `/login/oidc/callback`) and `OIDC_ROLES` (`group:admins=admin; group:ops=operator,restorer; user:anna=viewer; email:bo@example.com=viewer`; `user:` names a username or a subject, `email:` an email the provider checked). Optional: `OIDC_NAME`, `OIDC_SCOPES` (`openid profile email`), `OIDC_USERNAME_CLAIM` (`preferred_username`), `OIDC_GROUPS_CLAIM` (`groups`), `OIDC_CA_FILE` (the provider's own CA, PEM), `OIDC_ONLY=true` (passwords do not log in) |

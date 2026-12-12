@@ -53,6 +53,7 @@ pub const GATEWAY_ENV: &[&str] = &[
     "WEBUI_PORT",
     "WEBUI_HOST",
     "WEBUI_ALLOW",
+    "WEBUI_TRUSTED_PROXIES",
     "WEBUI_HOSTS",
     "WEBUI_USERNAME",
     "WEBUI_PASSWORD",

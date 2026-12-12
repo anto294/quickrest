@@ -30,6 +30,12 @@ Most users want one key to remember. A repository can still have its own, and ke
 
 rustls with the aws-lc-rs provider gives post-quantum key exchange; rcgen uses the same provider for the self-signed certificate, so `ring` is not built.
 
+## Behind a reverse proxy: the client's address from the proxies named, and from nobody else
+
+A reverse proxy on the same machine connects from 127.0.0.1, which is always allowed, and one elsewhere from its own address: `WEBUI_ALLOW` then lets in everyone the proxy lets in, ten wrong passwords from one person refuse everybody, and the audit names the proxy for every login. `X-Forwarded-For` holds the real address, but any client can send that header: believing it from everyone would let anyone choose the address they are counted and audited under. So it is believed only from the addresses of `WEBUI_TRUSTED_PROXIES`, which is empty unless set, and is read from its end: each proxy adds the address it got the request from, so the last address that is not a trusted proxy's is the client, and what stands before it was sent by that client and proves nothing. Every address is written out (no word for "private" or "all" here, and a network that is every address is refused). A trusted proxy connects whatever `WEBUI_ALLOW` says, since the people behind it are then checked one by one, and its address has no limit of connections of its own, only the total. `X-Forwarded-Proto` stays believed from anyone, as before: it only marks the session cookie Secure and lets a request past `FORCE_HTTPS`, and a client that fakes it gets a cookie its own browser will not send back over HTTP.
+
+The container publishes its port on every address of the machine, as people expect of a compose file; the file says how to publish it on one address, and that rootless Docker and Docker Desktop hide the clients' addresses behind Docker's own gateway, where `WEBUI_ALLOW` cannot tell them apart.
+
 ## Clippy pedantic, `doc_markdown` allowed
 
 Pedantic lints are on; `doc_markdown` is allowed because the docs name environment variables and file names in plain text all the time.

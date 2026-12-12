@@ -7,11 +7,18 @@ services:
     container_name: quickrest
     restart: unless-stopped
     ports:
+      # On every address of the machine. For one only (the LAN's, or 127.0.0.1 behind a
+      # reverse proxy on this machine), put it first: "192.168.1.10:28470:28470".
       - "28470:28470"
     environment:
       TZ: Europe/Rome
-      # Networks allowed to reach the port (private networks by default).
+      # Networks allowed to reach the port (private networks by default). With rootless
+      # Docker or Docker Desktop every client has the address of Docker's own gateway, a
+      # private one: there, limit who reaches the port with the address above or a firewall.
       # WEBUI_ALLOW: 192.168.1.0/24
+      # A reverse proxy in front (its address, or its Docker network): the networks above,
+      # the limit of wrong logins and the audit then see each person's address, not the proxy's.
+      # WEBUI_TRUSTED_PROXIES: 172.18.0.0/16
       # Seal the secrets at rest with the key of a secret (head -c 32 /dev/urandom > quickrest-secrets.key),
       # with the secrets: lines below.
       # SECRETS_KEY: file:/run/secrets/quickrest-secrets
