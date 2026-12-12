@@ -272,6 +272,46 @@ impl History {
         rows.collect()
     }
 
+    /// The recovery points of a plan: when each of its good backups (success or warning)
+    /// started, oldest first, from the last one queued before since on.
+    pub fn recovery_points(&self, kind: &str, plan: &str, since: f64) -> rusqlite::Result<Vec<f64>> {
+        let db = self.db();
+        let mut statement = db.prepare(
+            "SELECT COALESCE(started, queued) FROM operations
+             WHERE kind = ?1 AND plan = ?2 AND status IN (?3, ?4)
+               AND (queued >= ?5 OR id = (SELECT MAX(id) FROM operations
+                    WHERE kind = ?1 AND plan = ?2 AND status IN (?3, ?4) AND queued < ?5))
+             ORDER BY id",
+        )?;
+        let rows = statement.query_map(params![kind, plan, SUCCESS, WARNING, since], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// How the operations of kind on repos queued since ended: (good, failed), the good ones
+    /// a success or a warning.
+    pub fn outcomes_since(&self, kind: &str, repos: &[String], since: f64) -> rusqlite::Result<(u64, u64)> {
+        if repos.is_empty() {
+            return Ok((0, 0));
+        }
+        let marks = vec!["?"; repos.len()].join(", ");
+        let sql = format!(
+            "SELECT COALESCE(SUM(status IN (?, ?)), 0), COALESCE(SUM(status = ?), 0) FROM operations
+             WHERE kind = ? AND queued >= ? AND repo IN ({marks})"
+        );
+        let mut values: Vec<rusqlite::types::Value> = vec![
+            SUCCESS.to_string().into(),
+            WARNING.to_string().into(),
+            FAILED.to_string().into(),
+            kind.to_string().into(),
+            since.into(),
+        ];
+        values.extend(repos.iter().map(|r| rusqlite::types::Value::from(r.clone())));
+        self.db().query_row(&sql, params_from_iter(values), |row| {
+            let (good, failed): (i64, i64) = (row.get(0)?, row.get(1)?);
+            Ok((good.unsigned_abs(), failed.unsigned_abs()))
+        })
+    }
+
     /// One operation with its log.
     pub fn get(&self, id: i64) -> rusqlite::Result<Option<Record>> {
         let db = self.db();

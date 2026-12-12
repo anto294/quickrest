@@ -38,6 +38,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `dbdump.rs` | Database dumps (PostgreSQL, MySQL, MariaDB, here or in a container): the dump's command, and its output fed into restic's stdin |
 | `fssnap.rs` | Backups from snapshots of the filesystem (ZFS, btrfs), bound over the folders in restic's own mount namespace |
 | `appendonly.rs` | Whether a REST server refuses deletions (append-only), asked without deleting anything |
+| `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |

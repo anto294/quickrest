@@ -123,8 +123,16 @@ pub fn summary(
                     .iter()
                     .map(|b| json!({"id": b.id, "status": b.row.status, "at": b.row.queued}))
                     .collect();
+                // Within its recovery point objective: its newest good backup started at most
+                // that long ago (null without an objective or a backup).
+                #[allow(clippy::cast_precision_loss)]
+                let objective = plan.rpo_hours as f64 * 3600.0;
+                let rpo_met = (objective > 0.0)
+                    .then(|| good.as_ref().map(|g| now - g.row.started.unwrap_or(g.row.queued) <= objective))
+                    .flatten();
                 json!({
                     "id": plan.id,
+                    "rpo_met": rpo_met,
                     "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now),
                     "recent": recent,
                     "days": plan_days,

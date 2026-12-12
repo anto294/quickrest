@@ -367,6 +367,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/notify/test", post(post_notify_test))
         .route("/api/v1/cron", get(get_cron))
         .route("/api/v1/dashboard", get(get_dashboard))
+        .route("/api/v1/report", get(get_report))
         .route("/api/v1/calendar", get(get_calendar))
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
@@ -2216,6 +2217,28 @@ fn storage_space(storage: &crate::config::Storage, history: &History) -> rusqlit
     } else {
         Value::Null
     })
+}
+
+// ---------------------------
+//   get_report
+// ---------------------------
+/// The compliance report of the last days (days, 1 to rpo::MAX_DAYS, 30 by default): each
+/// plan's recovery point objective and how it was kept, its backups, restore tests, checks,
+/// copies and retention.
+async fn get_report(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let days = match self::query(&query, "days") {
+        "" => 30,
+        text => match text.parse::<i64>() {
+            Ok(days) if (1..=crate::rpo::MAX_DAYS).contains(&days) => days,
+            _ => return error(400, "days_invalid"),
+        },
+    };
+    let config = app.parts.store.config();
+    let history = Arc::clone(&app.parts.history);
+    match blocking(move || crate::rpo::report(&config, &history, history::now(), days)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        _ => error(500, "internal_error"),
+    }
 }
 
 // ---------------------------
@@ -4539,6 +4562,25 @@ pub mod tests {
             200
         );
         assert!(!file.exists());
+    }
+
+    /// The compliance report, over the days asked for.
+    #[tokio::test]
+    async fn compliance_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/report?days=90", &[], "").await;
+        assert_eq!(status, 200);
+        assert_eq!(parsed(&body)["days"], 90);
+        for days in ["0", "366", "x"] {
+            let (status, _, body) = call(&core.socket, "GET", &format!("/api/v1/report?days={days}"), &[], "").await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("days_invalid")));
+        }
+        assert_eq!(
+            parsed(&call(&core.socket, "GET", "/api/v1/report", &[], "").await.2)["days"],
+            30
+        );
+        core.stop.cancel();
     }
 
     /// A REST server's test says whether it refuses deletions as its storage says.

@@ -29,6 +29,7 @@ function newPlanDocument() {
     one_file_system: false,
     fs_snapshot: false,
     database: { kind: "" },
+    rpo_hours: 0,
     exclude_larger_than: "",
     tags: [],
     schedule: "0 3 * * *",
@@ -437,11 +438,15 @@ function planSections(draft, isNew, picker = null) {
   // When.
   const startDelays = [...new Set([0, 1, 5, 10, 15, 30, 60, 120, draft.start_delay])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.start_delay_up_to", { time: minutes(n) }) : t("plan.start_delay_none")]);
   const delay = select(startDelays, draft.start_delay, { onchange: (e) => (draft.start_delay = Number(e.target.value)) });
+  // The recovery point objective: the most changes the plan may lose, watched and reported.
+  const objectives = [...new Set([0, 1, 2, 4, 6, 8, 12, 24, 36, 48, 72, 168, draft.rpo_hours || 0])].sort((a, b) => a - b).map((n) => [n, rpoText(n)]);
+  const rpo = select(objectives, draft.rpo_hours || 0, { onchange: (e) => (draft.rpo_hours = Number(e.target.value)) });
   const when_ = el("div", { class: "stack" },
     named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
     toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
     toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
-    shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))));
+    shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))),
+    named("rpo_hours", field(t("plan.rpo"), rpo, t("plan.rpo_help"))));
 
   // Retention.
   // Forever (forget off) is one of the choices, next to the presets.
@@ -529,7 +534,7 @@ function planSections(draft, isNew, picker = null) {
 // The section a problem's field belongs to.
 function sectionOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] || "advanced";
 }
 
@@ -652,6 +657,7 @@ async function planEditorPage(view, template = "") {
     draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
     [t("plan.where"), `${(storageOf(draft.storage) || {}).name || "—"} / ${draft.path || "—"}${draft.replicas.length ? ` ${t("plan.and_replicas", { count: draft.replicas.length })}` : ""}`],
     [t("plan.schedule"), draft.schedule ? describeSchedule(draft.schedule) : t("plan.manual")],
+    draft.rpo_hours ? [t("plan.rpo"), rpoText(draft.rpo_hours)] : null,
     [t("plan.retention"), describeRetention(draft.retention, draft.forget)],
     [t("kind.prune"), draft.prune_schedule ? describeSchedule(draft.prune_schedule) : t("schedule.never")],
     [t("kind.check"), draft.check_schedule ? describeSchedule(draft.check_schedule) : t("schedule.never")],

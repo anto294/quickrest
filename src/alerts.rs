@@ -274,6 +274,39 @@ impl Notifier {
         }
     }
 
+    /// A plan broke its recovery point objective of hours, or is back within it: queue its
+    /// message unless notifications are off (a breach is urgent). Never fails, never waits.
+    pub fn objective(&self, name: &str, hours: i64, change: &crate::rpo::Change) {
+        let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" {
+            return;
+        }
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
+        let table = texts(&settings.notify_language);
+        let key = if change.breached {
+            "notify.rpo_breached"
+        } else {
+            "notify.rpo_met"
+        };
+        let text = table
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string())
+            .replace("{name}", name)
+            .replace("{hours}", &hours.to_string())
+            .replace("{age}", &format!("{:.0}", change.age / 3600.0));
+        let text = named(&settings.instance_name, text);
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+        if queue.try_send((target, text, change.breached)).is_err() {
+            self.logs
+                .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
+        }
+    }
+
     /// Queue the summary of the last 7 days, when notifications go somewhere; logged.
     pub async fn summary(&self, history: Arc<crate::history::History>) {
         let settings = self.store.config().settings.clone();
@@ -414,6 +447,12 @@ mod tests {
         let failed = engine.submit(CHECK, &repo.id, None, "manual", Value::Null).await.unwrap();
         failed.finished().await;
         notifier.done(&failed);
+        let breach = crate::rpo::Change {
+            plan: repo.id.clone(),
+            breached: true,
+            age: 30.0 * 3600.0,
+        };
+        notifier.objective("Main", 24, &breach);
         // An address on a public name that resolves nowhere: the send fails, and is logged.
         store
             .save_settings(&json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"}))
@@ -427,6 +466,7 @@ mod tests {
         key.finished().await;
         notifier.done(&key);
         notifier.summary(Arc::clone(&engine.history)).await;
+        notifier.objective("Main", 24, &breach);
         assert_eq!(notifier.name_of(&failed), "Main");
         assert!(notifier.test().await.is_err());
         notifier.stop().await;
@@ -436,7 +476,7 @@ mod tests {
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert_eq!(lines.len(), 4, "{lines:?}");
         assert!(lines.contains(&"Summary of the week sent".to_string()), "{lines:?}");
         assert!(
             lines
@@ -445,6 +485,9 @@ mod tests {
         );
         // Stopped: nothing more is queued.
         notifier.done(&failed);
+        notifier.objective("Main", 24, &breach);
+        store.save_settings(&json!({"notify_on": "never"})).await.unwrap();
+        notifier.objective("Main", 24, &breach);
         notifier.stop().await;
     }
 }

@@ -106,7 +106,9 @@ function planFacts(plan) {
       ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
       : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
-  const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
+  // The objective, and whether it is kept now (a backup started within it).
+  const objective = plan.rpo_hours ? `${t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) })}${board.rpo_met === false ? ` · ${t("plan.rpo_missed")}` : board.rpo_met ? ` · ${t("plan.rpo_met")}` : ""}` : null;
+  const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, objective, zoneText()].filter(Boolean).join(" · ");
   // A storage that refuses deletions keeps every snapshot: neither retention nor prune run here.
   const keptAll = appendOnlyRepo(plan.id);
   const checks = [

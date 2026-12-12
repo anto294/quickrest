@@ -11,7 +11,7 @@
 
 // STATE and VIEWS are in ui.js: the views, loaded before this file, fill VIEWS.
 // The sidebar: [route, icon].
-const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["settings", "settings"]];
+const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["report", "shield"], ["settings", "settings"]];
 // Where the browser keeps whether the sidebar shows icons only.
 const COLLAPSED_KEY = "nav-collapsed";
 // How often the status is read again.

@@ -248,3 +248,10 @@ The retention still has to be applied somewhere, and a homelab has no other mach
 
 An approval of what deletes by a second person comes with the roles (one administrator today).
 
+## Recovery point objectives and the compliance report
+
+A schedule says when a backup starts, not how much may be lost: a nightly backup that fails four nights running is on schedule and four days behind. A plan can have a recovery point objective, the age its last good backup may reach. A recovery point is the start of a backup that went well, with or without warnings (a backup with warnings saved what it could read; its error says what it could not), taken from history.db: the time it started, or was queued when it has none. The start and not the end, because what a backup saves is what was there when it began.
+
+The core checks every plan with an objective every 5 minutes and notifies on the change only: once when a plan goes out of its objective (urgent), once when it is back, its state kept in history.db's meta table so a restart does not notify again. A plan paused, or never backed up yet, is not watched: the first is a choice, the second already shows as never backed up. The dashboard, the list of plans and the plan's page say the same from the same rule.
+
+The report measures a period of 1 to 365 days (what history.db keeps). For each plan with an objective: the share of the period during which its last recovery point was within the objective (from its first backup, if that came later), how many times it went out, and the longest gap between two recovery points; then for every plan the backups that went well or failed, the restore tests and checks of its repositories with the last good one, its copies (where, off this machine or not, append-only or not, with a key of their own or not) and its retention. It is computed when asked, from what history.db already holds, and kept nowhere. An auditor wants a document: the page prints alone (the browser saves it as PDF), and its CSV and JSON carry the same figures; the API gives the JSON to a script or a SIEM. It says what restic encrypts with, because an audit asks.

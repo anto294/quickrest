@@ -34,6 +34,8 @@ pub const CATCH_UP: i64 = 10;
 pub const MISSED_WINDOW: i64 = 24 * 3600;
 /// Seconds between two purges of the history.
 pub const HOUSEKEEPING_PERIOD: i64 = 3600;
+/// How often the plans' recovery point objectives are looked at, in seconds.
+pub const OBJECTIVES_PERIOD: i64 = 300;
 
 /// The wall clock, in seconds (tests replace it).
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -278,6 +280,9 @@ impl Scheduler {
         {
             notifier.summary(Arc::clone(&self.engine.history)).await;
         }
+        if minute % OBJECTIVES_PERIOD == 0 {
+            self.watch_objectives(minute).await;
+        }
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
             let history = Arc::clone(&self.engine.history);
@@ -288,6 +293,38 @@ impl Scheduler {
                 Ok(Ok(0)) => {}
                 Ok(Ok(gone)) => self.log(&format!("History: {gone} old operations removed")),
                 _ => self.log("ERROR: cannot purge the history"),
+            }
+        }
+    }
+
+    /// Log, and notify, each plan that broke its recovery point objective since the last look,
+    /// or is back within it.
+    async fn watch_objectives(&self, minute: i64) {
+        let (config, history) = (self.engine.store.config(), Arc::clone(&self.engine.history));
+        #[allow(clippy::cast_precision_loss)]
+        let now = minute as f64;
+        let found = tokio::task::spawn_blocking(move || crate::rpo::watch(&config, &history, now)).await;
+        let Ok(Ok(changes)) = found else {
+            self.log("ERROR: cannot read the history for the recovery point objectives");
+            return;
+        };
+        let config = self.engine.store.config();
+        for change in changes {
+            let Some(plan) = config.plan(&change.plan) else {
+                continue;
+            };
+            if change.breached {
+                self.log(&format!(
+                    "{}: no backup within its objective of {} h (the last one is {:.0} h old)",
+                    plan.name,
+                    plan.rpo_hours,
+                    change.age / 3600.0
+                ));
+            } else {
+                self.log(&format!("{}: back within its objective of {} h", plan.name, plan.rpo_hours));
+            }
+            if let Some(notifier) = self.notifier.get() {
+                notifier.objective(&plan.name, plan.rpo_hours, &change);
             }
         }
     }
@@ -422,6 +459,52 @@ mod tests {
         assert!(logs.iter().any(|l| l.contains("still queued or running")), "{logs:?}");
         scheduler.tick(at(4, 30)).await;
         assert!(engine.logs.since(0).iter().any(|l| l.text.contains("shutting_down")));
+    }
+
+    /// Every OBJECTIVES_PERIOD, a plan that broke its recovery point objective is logged once.
+    #[tokio::test]
+    async fn watches_objectives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["rpo_hours"] = json!(1);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let minute = at(2, 5);
+        #[allow(clippy::cast_precision_loss)]
+        let started = (minute - 3 * 3600) as f64;
+        engine
+            .history
+            .add(&crate::history::OpRow {
+                kind: BACKUP.into(),
+                plan: Some(plan.clone()),
+                repo: Some(plan.clone()),
+                trigger: "schedule".into(),
+                status: crate::history::SUCCESS.into(),
+                queued: started,
+                started: Some(started),
+                ended: Some(started + 60.0),
+                attempt: 1,
+                ..crate::history::OpRow::default()
+            })
+            .unwrap();
+        let (clock, _) = clock(minute);
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        scheduler.tick(minute + 60).await;
+        scheduler.tick(minute).await;
+        scheduler.tick(minute + OBJECTIVES_PERIOD).await;
+        let lines: Vec<String> = engine
+            .logs
+            .since(0)
+            .into_iter()
+            .map(|l| l.text)
+            .filter(|l| l.contains("objective"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("no backup within its objective of 1 h (the last one is 3 h old)"),
+            "{lines:?}"
+        );
     }
 
     #[tokio::test]

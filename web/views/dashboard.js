@@ -17,6 +17,12 @@ function attentionBanners() {
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
   const update = updateBanner();
   if (update) list.push(update);
+  // The plans out of their recovery point objective, with the report.
+  for (const plan of STATE.config.plans || []) {
+    if (plan.enabled && boardPlan(plan.id).rpo_met === false) {
+      list.push(banner("warning", t("dashboard.rpo_missed", { name: plan.name, rpo: rpoText(plan.rpo_hours) }), button(t("action.open_report"), () => go("report"), "secondary")));
+    }
+  }
   if (!STATE.config.settings.global_key_set) {
     list.push(banner("info", t("help.global_key_first"), button(t("action.open_settings"), () => go("settings/keys"), "secondary")));
   } else if (status.recovery_kit && status.recovery_kit.state !== "saved" && STATE.config.repos.length) {

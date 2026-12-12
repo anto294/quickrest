@@ -105,6 +105,8 @@ const MAX_RETRIES: i64 = 5;
 const MAX_RETRY_DELAY: i64 = 24 * 60;
 /// The longest random delay of a scheduled backup, in minutes.
 pub const MAX_START_DELAY: i64 = 120;
+/// The longest recovery point objective, in hours: a year, as long as the history is kept.
+pub const MAX_RPO_HOURS: i64 = 8760;
 /// The largest keep-* count.
 const MAX_KEEP: i64 = 100_000;
 /// The longest address.
@@ -800,6 +802,9 @@ pub struct Plan {
     /// A scheduled backup starts after a random delay of up to this many minutes, so plans
     /// scheduled at the same minute do not all start at once; 0 starts on the minute.
     pub start_delay: i64,
+    /// The recovery point objective: the most hours of changes the plan may lose, that is the
+    /// oldest its newest good backup may be; 0 for none.
+    pub rpo_hours: i64,
     /// What forget keeps.
     pub retention: Retention,
     /// Run forget with the retention after each successful backup (and on each replica).
@@ -1712,6 +1717,7 @@ pub fn plan_from_json(
         schedule: check.cron("schedule"),
         run_missed: check.flag("run_missed", true),
         start_delay: check.number("start_delay", 0, 0, MAX_START_DELAY),
+        rpo_hours: check.number("rpo_hours", 0, 0, MAX_RPO_HOURS),
         retention,
         forget,
         hooks: Hooks { before, after, failure },

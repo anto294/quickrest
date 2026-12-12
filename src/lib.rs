@@ -37,6 +37,7 @@ pub mod random;
 pub mod rclone;
 pub mod recovery;
 pub mod restic;
+pub mod rpo;
 pub mod scheduler;
 pub mod selfbackup;
 pub mod storage;

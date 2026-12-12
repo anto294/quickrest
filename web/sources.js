@@ -243,3 +243,11 @@ function appendOnlyRepo(repoId) {
   const storage = repo && STATE.config.storages.find((s) => s.id === repo.storage);
   return Boolean(storage && storage.append_only);
 }
+
+// A recovery point objective in words: none, hours, days or weeks.
+function rpoText(hours) {
+  if (!hours) return t("rpo.none");
+  if (hours % 168 === 0) return t("rpo.weeks", { count: hours / 168 });
+  if (hours % 24 === 0) return t("rpo.days", { count: hours / 24 });
+  return t("rpo.hours", { count: hours });
+}
