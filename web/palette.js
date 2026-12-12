@@ -62,7 +62,7 @@ function rememberPage(hash, label) {
 // The pages opened last, but the one shown now.
 function recentPages() {
   try {
-    return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]").filter((p) => p.hash !== location.hash);
+    return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]").filter((p) => p.hash !== (location.hash || "#/"));
   } catch {
     return [];
   }
