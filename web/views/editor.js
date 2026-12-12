@@ -718,9 +718,37 @@ async function planEditorPage(view, template = "") {
   body.tabIndex = -1;
   // The buttons stay at the foot of the screen, however long the step.
   // A plan half written is not lost by going to another page unasked.
-  const page = guardForm(el("div", { class: "editor" }, rail, card(null, null, body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun))));
+  const page = guardForm(el("div", { class: "editor" }));
+  page.append(rail, card(null, null, sentenceOf(draft, page), body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
   view.append(page);
   show(0);
+}
+
+// ---------------------------
+//   In one sentence
+// ---------------------------
+
+// What a plan being written will do, in one sentence: when, what, where, what it keeps, and
+// where it copies. A part not chosen yet shows as a dash.
+function planSentence(draft) {
+  const storage = storageOf(draft.storage);
+  const text = t("plan.sentence", {
+    when: draft.schedule ? describeSchedule(draft.schedule) : t("plan.sentence_manual"),
+    what: planWhat(draft, true),
+    where: storage ? `${storage.name}${draft.path ? ` / ${draft.path}` : ""}` : "—",
+    keep: !draft.forget || keepsAll(draft.retention) ? t("plan.sentence_keep_all") : describeRetention(draft.retention, draft.forget),
+  });
+  const copies = (draft.replicas || []).map((r) => (storageOf(r.storage) || {}).name).filter(Boolean);
+  return copies.length ? `${text} ${t("plan.sentence_copies", { where: copies.join(", ") })}` : text;
+}
+
+// The sentence of a plan, kept in step with root: any typing, choice or click in it
+// writes the sentence again once the draft took the change.
+function sentenceOf(draft, root) {
+  const line = el("p", { class: "plan-sentence", "aria-live": "polite" }, icon("info"), el("span", { text: planSentence(draft) }));
+  const redo = () => requestAnimationFrame(() => (line.lastChild.textContent = planSentence(draft)));
+  for (const kind of ["input", "change", "click"]) root.addEventListener(kind, redo);
+  return line;
 }
 
 // ---------------------------
@@ -755,7 +783,7 @@ function editPlanPanel(plan, section = "what") {
   };
   chooser.show = show;
   holder.append(...sections.map(([, , node]) => node));
-  openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save)));
+  openPanel(t("plan.edit_title", { name: plan.name }), el("div", { class: "stack" }, sentenceOf(draft, holder), bar, holder, errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save)));
   // A section basic mode leaves out opens on the first one.
   show(sections.some(([k]) => k === section) ? section : "what");
 }
