@@ -9,7 +9,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 ```
 
 - **`quickrest`** starts the **core** as root. The core loads the configuration and the secrets, starts the scheduler, opens a Unix socket that only `WEBUI_USER` can open, and starts the gateway as that user. If the gateway dies it is started again after a growing delay.
-- **`quickrest gateway`** runs the **gateway**. Its middleware, in order: network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session in a header the core trusts only from its socket.
+- **`quickrest gateway`** runs the **gateway**. Its middleware, in order: network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session and their roles in headers the core trusts only from its socket; the core checks the roles against the route the request matched (`roles.rs`), and a route not listed there is for admins only.
 - **`quickrest --version`** prints the version.
 
 ## Modules (`src/`)
@@ -18,7 +18,8 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 |---|---|
 | `main.rs` | Entry point: core, gateway or version |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
-| `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, sessions, TOTP, TLS (rustls) |
+| `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls) |
+| `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
 | `api.rs` | The core's JSON API |
 | `config.rs` | The configuration and the only place its values are checked |
 | `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |

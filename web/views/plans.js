@@ -170,7 +170,7 @@ function planRow(plan) {
   const chosen = STATE.planChosen.has(plan.id);
   // Choosing several plans at once is of advanced mode.
   return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}${chosen ? " chosen" : ""}${advancedMode() ? "" : " no-pick"}`, onclick: openFromRow(plan) },
-    advancedMode() && el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
+    advancedMode() && can("run") && el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
       if (e.target.checked) STATE.planChosen.add(plan.id);
       else STATE.planChosen.delete(plan.id);
       e.target.closest(".plan-row").classList.toggle("chosen", e.target.checked);
@@ -189,11 +189,11 @@ function planRow(plan) {
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.size") }), el("span", { text: bytes(board.size) })),
     el("div", { class: "plan-cell strip-cell" }, runStrip(board.recent)),
     el("div", { class: "plan-actions" },
-      button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "secondary small", "play"),
+      can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "secondary small", "play") : null,
       menu(t("action.more"), [
         [t("action.open"), "eye", () => go(`plans/${plan.id}`)],
         // A plan of the file of configuration as code is changed there only.
-        ...(fromFile("plans", plan.name) ? [] : [
+        ...(fromFile("plans", plan.name) || !can("admin") ? [] : [
           [t("action.edit"), "edit", () => editPlanPanel(plan)],
           plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
           [t("action.delete"), "trash", () => deletePlan(plan), "danger"],
@@ -229,9 +229,9 @@ function chosenBar(redraw) {
   if (!count) return bar;
   bar.append(
     el("strong", { text: t("plan.chosen", { count }) }),
-    button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play"),
-    button(t("action.pause"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: false }), "plan.chosen_paused"), "secondary small", "pause"),
-    button(t("action.resume"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: true }), "plan.chosen_resumed"), "secondary small", "play"),
+    can("run") ? button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play") : null,
+    can("admin") ? button(t("action.pause"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: false }), "plan.chosen_paused"), "secondary small", "pause") : null,
+    can("admin") ? button(t("action.resume"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: true }), "plan.chosen_resumed"), "secondary small", "play") : null,
     el("span", { class: "spacer" }),
     button(t("action.choose_none"), () => {
       STATE.planChosen.clear();
@@ -275,7 +275,7 @@ function exportPlans() {
 
 VIEWS.plans = async (view) => {
   const route = STATE.route;
-  if (route.id === "new") {
+  if (route.id === "new" && can("admin")) {
     await planEditorPage(view);
     return;
   }
@@ -286,11 +286,11 @@ VIEWS.plans = async (view) => {
   const plans = STATE.config.plans;
   setHeader(t("nav.plans"), null,
     plans.length && advancedMode() ? button(t("action.export_csv"), exportPlans, "secondary", "download") : null,
-    button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
+    can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null);
   if (!plans.length) {
     view.append(card(null, null, STATE.config.storages.length
-      ? empty("plans", t("plan.none"), button(t("action.new_plan"), () => go("plans/new"), "", "plus"))
-      : empty("storage", t("plan.storage_first"), button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+      ? empty("plans", t("plan.none"), can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null)
+      : empty("storage", t("plan.storage_first"), can("admin") ? button(t("action.add_storage"), () => go("storages/new"), "", "plus") : null)));
     return;
   }
   const filter = STATE.planFilter;

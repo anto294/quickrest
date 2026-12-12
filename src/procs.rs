@@ -430,7 +430,11 @@ async fn pump<R: AsyncRead + Unpin>(stream: R, logs: &LogBuffer, source: &str) {
     let mut reader = BufReader::new(stream);
     loop {
         match next_line(&mut reader, 64 * 1024).await {
-            Ok(Some(Line::Text(text))) => logs.add(source, &text),
+            Ok(Some(Line::Text(text))) => match text.strip_prefix(crate::consts::AUDIT_PREFIX) {
+                // The gateway's audit lines (people, tokens, logins) join the core's audit.
+                Some(rest) if source == crate::consts::SOURCE_GATEWAY => logs.add(crate::consts::SOURCE_AUDIT, rest),
+                _ => logs.add(source, &text),
+            },
             Ok(Some(Line::TooLong)) => logs.add(source, "(line too long, skipped)"),
             Ok(None) | Err(_) => return,
         }

@@ -43,7 +43,7 @@ async function operationsPane(pane) {
   const chosen = el("span", { class: "muted small" });
   const exportAll = button(t("action.export_csv"), () => exportOperations(all), "secondary small", "download");
   // Removing from the history and the CSV are of advanced mode.
-  const toolbar = el("div", { class: "actions start" }, removeChosen, chosen, el("span", { class: "spacer" }), exportAll);
+  const toolbar = el("div", { class: "actions start" }, can("admin") ? removeChosen : null, chosen, el("span", { class: "spacer" }), exportAll);
   toolbar.hidden = !advancedMode();
   const counted = () => {
     removeChosen.disabled = !selected.size;

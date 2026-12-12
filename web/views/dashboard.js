@@ -27,6 +27,7 @@ function attentionBanners() {
       list.push(banner("warning", t("dashboard.rpo_missed", { name: plan.name, rpo: rpoText(plan.rpo_hours) }), button(t("action.open_report"), () => go("report"), "secondary")));
     }
   }
+  if (!can("admin")) return list;
   if (!STATE.config.settings.global_key_set) {
     list.push(banner("info", t("help.global_key_first"), button(t("action.open_settings"), () => go("settings/keys"), "secondary")));
   } else if (status.recovery_kit && status.recovery_kit.state !== "saved" && STATE.config.repos.length) {
@@ -51,7 +52,7 @@ function operationRow(op) {
       progress.phase ? el("span", { class: "muted small", text: t(`phase.${progress.phase}`) }) : null,
       el("span", { class: "spacer" }),
       button(t("action.details"), () => showOperation(op.id), "link"),
-      iconButton("close", t("action.cancel"), async () => {
+      !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
         if (!(await confirmDialog(t("operation.cancel_title"), t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), t("action.cancel_operation"), true))) return;
         const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
         if (!answer.ok) toast(errorText(answer.data), "error");
@@ -124,7 +125,7 @@ async function showOperation(id) {
     const shown = /bytes|size|data_added|uncompressed/.test(key) && typeof value === "number" ? bytes(value) : typeof value === "object" ? JSON.stringify(value) : String(value);
     pairs.push([key, shown]);
   }
-  const remove = OPERATION_DONE.includes(op.status)
+  const remove = OPERATION_DONE.includes(op.status) && can("admin")
     ? el("div", { class: "actions" }, button(t("action.remove_from_history"), async () => {
       if (await removeOperations([op.id])) {
         closeDialog();
@@ -393,8 +394,8 @@ function plansCard(board) {
 
 VIEWS.dashboard = async (view) => {
   setHeader(t("nav.dashboard"), null,
-    STATE.config.plans.length ? button(t("action.find_file"), () => findFile(), "secondary", "search") : null,
-    button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
+    STATE.config.plans.length && can("restore") ? button(t("action.find_file"), () => findFile(), "secondary", "search") : null,
+    can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null);
   document.getElementById("banners").append(...attentionBanners());
   const board = STATE.board || { days: [], plans: [], sizes: {} };
   // A storage full within FULL_SOON_DAYS at its pace.
@@ -414,7 +415,7 @@ VIEWS.dashboard = async (view) => {
         el("li", {}, el("strong", { text: t("welcome.step_storage") }), el("span", { class: "muted", text: t("welcome.step_storage_help") })),
         el("li", {}, el("strong", { text: t("welcome.step_plan") }), el("span", { class: "muted", text: t("welcome.step_plan_help") })),
         el("li", {}, el("strong", { text: t("welcome.step_kit") }), el("span", { class: "muted", text: t("welcome.step_kit_help") }))),
-      el("div", { class: "actions" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+      can("admin") ? el("div", { class: "actions" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus")) : null));
     return;
   }
   if (plans.length) view.append(statusHero(board));

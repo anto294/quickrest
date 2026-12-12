@@ -624,12 +624,12 @@ async function deleteStorage(storage) {
 // ---------------------------
 
 VIEWS.storages = async (view) => {
-  setHeader(t("nav.storages"), null, button(t("action.add_storage"), () => go("storages/new"), "", "plus"));
+  setHeader(t("nav.storages"), null, can("admin") ? button(t("action.add_storage"), () => go("storages/new"), "", "plus") : null);
   await loadProviders();
   const storages = STATE.config.storages;
   const sizes = (STATE.board && STATE.board.sizes) || {};
   if (!storages.length) {
-    view.append(card(null, null, empty("storage", t("storage.none"), button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+    view.append(card(null, null, empty("storage", t("storage.none"), can("admin") ? button(t("action.add_storage"), () => go("storages/new"), "", "plus") : null)));
   } else {
     view.append(el("div", { class: "storage-grid" }, storages.map((storage) => {
       const kind = kindOf(storage);
@@ -642,20 +642,20 @@ VIEWS.storages = async (view) => {
         el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
         storage.disk_uuid ? el("p", {}, diskState(storage)) : null,
         // The system does not mount the disk yet: the steps, one click away.
-        storage.disk_uuid && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab === false
+        storage.disk_uuid && can("admin") && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab === false
           ? el("div", { class: "stack-tight" },
             el("p", { class: "small warning" }, icon("warning"), " ", t("disk.not_set_up")),
             button(t("action.how_set_up"), () => openDialog(t("disk.setup_title", { name: storage.name }), diskSetup(storage)), "link small"))
           : null,
         facts([[t("storage.plans"), number(storage.plans)], [t("storage.used"), bytes(used)], [t("storage.max_concurrent"), number(storage.max_concurrent)]]),
         el("div", { class: "actions" },
-          button(t("action.test"), () => testStorage(storage), "secondary small", "check"),
-          button(t("action.edit"), () => editStoragePanel(storage), "secondary small", "edit"),
+          can("run") ? button(t("action.test"), () => testStorage(storage), "secondary small", "check") : null,
+          can("admin") ? button(t("action.edit"), () => editStoragePanel(storage), "secondary small", "edit") : null,
           // A disk away has no folders to show (looking would only try to mount it).
-          storage.kind !== "rest" && !(storage.disk_uuid && !(STATE.status.disks[storage.id] || {}).present)
+          can("admin") && storage.kind !== "rest" && !(storage.disk_uuid && !(STATE.status.disks[storage.id] || {}).present)
             ? iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "ghost") : null,
-          iconButton("trash", t("action.delete"), () => deleteStorage(storage), "ghost danger")));
+          can("admin") ? iconButton("trash", t("action.delete"), () => deleteStorage(storage), "ghost danger") : null));
     })));
   }
-  if (STATE.route.id === "new") await newStoragePanel();
+  if (STATE.route.id === "new" && can("admin")) await newStoragePanel();
 };

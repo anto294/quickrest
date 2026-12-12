@@ -22,18 +22,20 @@ function paletteEntries() {
   page(t("nav.plans"), "plans", "plans");
   page(t("nav.storages"), "storage", "storages");
   page(t("nav.activity"), "activity", "activity");
-  for (const [key, iconName] of [["general", "settings"], ["security", "security"], ["keys", "key"], ["backup", "restore"], ["system", "server"]]) {
+  for (const [key, iconName] of settingsTabs()) {
     page(`${t("nav.settings")} · ${t(`settings.tab_${key}`)}`, iconName, `settings/${key}`);
   }
   const action = (label, iconName, run) => entries.push({ label, hint: t("palette.action"), icon: iconName, run });
   // On a plan's page the search starts on that plan (never on "new" or a plan gone).
-  action(t("action.find_file"), "search", () => findFile(STATE.route.name === "plans" && planOf(STATE.route.id) ? STATE.route.id : null));
-  action(t("action.new_plan"), "plus", () => go("plans/new"));
-  action(t("action.add_storage"), "plus", () => go("storages/new"));
-  if (STATE.config.settings.global_key_set && STATE.config.repos.length) action(t("action.save_kit"), "shield", () => showRecoveryKit());
+  if (can("restore")) action(t("action.find_file"), "search", () => findFile(STATE.route.name === "plans" && planOf(STATE.route.id) ? STATE.route.id : null));
+  if (can("admin")) {
+    action(t("action.new_plan"), "plus", () => go("plans/new"));
+    action(t("action.add_storage"), "plus", () => go("storages/new"));
+    if (STATE.config.settings.global_key_set && STATE.config.repos.length) action(t("action.save_kit"), "shield", () => showRecoveryKit());
+  }
   for (const plan of STATE.config.plans) {
     entries.push({ label: plan.name, hint: t("palette.plan"), icon: "plans", run: () => go(`plans/${plan.id}`) });
-    action(t("palette.run", { name: plan.name }), "play", () => queue(`/api/v1/plans/${plan.id}/run`));
+    if (can("run")) action(t("palette.run", { name: plan.name }), "play", () => queue(`/api/v1/plans/${plan.id}/run`));
   }
   for (const storage of STATE.config.storages) {
     entries.push({ label: storage.name, hint: t("palette.storage"), icon: "storage", run: () => go(`storages/${storage.id}`) });

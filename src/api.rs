@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -38,8 +38,8 @@ use tokio_util::sync::CancellationToken;
 use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
-    HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
-    STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
+    HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST,
+    SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
 use crate::dashboard;
@@ -54,6 +54,7 @@ use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
+use crate::roles;
 use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
 use crate::updates::Updates;
@@ -302,6 +303,40 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
     if REAUTH_PATHS.is_match(&path) && request.headers().get(HEADER_REAUTH).is_none_or(|v| v != "1") {
         return error(403, "reauth_required");
     }
+    let caller = Caller::of(request.headers());
+    let template = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(String::new, |m| m.as_str().to_string());
+    // A refusal is audited whatever the method: someone tried what their roles do not allow.
+    let refused = |code: &str| {
+        app.audit.write(&format!(
+            "{} {path} by {:?} from {:?}: 403 ({code})",
+            request.method(),
+            header_text(request.headers(), HEADER_USER),
+            header_text(request.headers(), HEADER_CLIENT),
+        ));
+    };
+    if !roles::allows(&caller.roles, roles::need(request.method(), &template, &path)) {
+        refused("role_forbidden");
+        return error(403, "role_forbidden");
+    }
+    if let Some(plans) = &caller.plans {
+        let config = app.parts.store.config();
+        let plan_of_repo = |repo: &str| {
+            config
+                .plans
+                .iter()
+                .find(|p| p.places().iter().any(|(r, ..)| *r == repo))
+                .map(|p| p.id.clone())
+        };
+        if !roles::in_scope(&template, &path, plans, plan_of_repo) {
+            refused("token_out_of_scope");
+            return error(403, "token_out_of_scope");
+        }
+    }
+    let mut request = request;
+    request.extensions_mut().insert(caller);
     let method = request.method().clone();
     if method == Method::GET || method == Method::HEAD {
         return next.run(request).await;
@@ -317,6 +352,56 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
         response.status().as_u16()
     ));
     response
+}
+
+// ---------------------------
+//   Caller
+// ---------------------------
+/// Who sent a request, as the gateway says: the roles, and the plans of a token kept to some.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// The roles (roles.rs).
+    pub roles: Vec<String>,
+    /// The plans a token is kept to; None: every plan.
+    pub plans: Option<Vec<String>>,
+}
+
+// ---------------------------
+//   Caller impl
+// ---------------------------
+impl Caller {
+    /// The caller of a request's headers.
+    ///
+    /// Without HEADER_ROLES an admin: only the gateway and root reach the socket, and the
+    /// gateway always sends the header (built from scratch, never the client's). A header
+    /// that names no role gives no role.
+    fn of(headers: &HeaderMap) -> Self {
+        let roles = match headers.get(HEADER_ROLES).map(|v| v.to_str().unwrap_or_default()) {
+            None => vec![roles::ADMIN.to_string()],
+            Some(text) => roles::parse(text.split(',')).unwrap_or_default(),
+        };
+        let plans = headers.get(HEADER_PLANS).map(|v| {
+            v.to_str()
+                .unwrap_or_default()
+                .split(',')
+                .filter(|p| ID.is_match(p))
+                .map(str::to_string)
+                .collect()
+        });
+        Self { roles, plans }
+    }
+
+    /// Whether the caller may see the repository's operations: always, unless it is a token
+    /// kept to plans that do not hold it.
+    fn sees_repo(&self, config: &crate::config::Config, repo: &str) -> bool {
+        let Some(plans) = &self.plans else {
+            return true;
+        };
+        config
+            .plans
+            .iter()
+            .any(|p| plans.contains(&p.id) && p.places().iter().any(|(r, ..)| *r == repo))
+    }
 }
 
 // ---------------------------
@@ -1900,15 +1985,22 @@ async fn post_remove_operations(State(app): State<App>, body: Bytes) -> Response
 //   get_operation
 // ---------------------------
 /// One operation with its log; a running one with its live log and progress.
-async fn get_operation(State(app): State<App>, Path(op): Path<String>) -> Response {
+async fn get_operation(State(app): State<App>, Extension(caller): Extension<Caller>, Path(op): Path<String>) -> Response {
     let Ok(id) = op.parse::<i64>() else {
         return error(400, "invalid_query");
     };
+    let config = app.parts.store.config();
     if let Some(op) = app.parts.engine.active(id) {
+        if !caller.sees_repo(&config, &op.repo) {
+            return error(404, "not_found");
+        }
         return Json(op.with_log()).into_response();
     }
     let history = Arc::clone(&app.parts.history);
     match blocking(move || history.get(id)).await {
+        Ok(Ok(Some(record))) if !caller.sees_repo(&config, record.row.repo.as_deref().unwrap_or_default()) => {
+            error(404, "not_found")
+        }
         Ok(Ok(Some(record))) => Json(record).into_response(),
         Ok(Ok(None)) => error(404, "not_found"),
         _ => error(500, "internal_error"),
@@ -1919,10 +2011,19 @@ async fn get_operation(State(app): State<App>, Path(op): Path<String>) -> Respon
 //   cancel_operation
 // ---------------------------
 /// Cancel a queued or running operation.
-async fn cancel_operation(State(app): State<App>, Path(op): Path<String>) -> Response {
+async fn cancel_operation(State(app): State<App>, Extension(caller): Extension<Caller>, Path(op): Path<String>) -> Response {
     let Ok(id) = op.parse::<i64>() else {
         return error(400, "invalid_query");
     };
+    let config = app.parts.store.config();
+    if app
+        .parts
+        .engine
+        .active(id)
+        .is_some_and(|op| !caller.sees_repo(&config, &op.repo))
+    {
+        return error(404, "not_found");
+    }
     if app.parts.engine.cancel(id).await {
         Json(json!({"ok": true})).into_response()
     } else {
@@ -5231,6 +5332,142 @@ pub mod tests {
                 .since(0)
                 .iter()
                 .any(|l| l.text.contains("Usb: 2 backups done, 0 failed; it can be unplugged"))
+        );
+    }
+
+    /// Roles: a viewer reads and changes nothing, an operator runs, a restorer browses, and a
+    /// token kept to one plan reaches that plan's paths and operations only.
+    #[tokio::test]
+    async fn roles_and_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        crate::store::tests::local_storage(&core.parts.store, dir.path(), "Here").await;
+        let storage = core.parts.store.config().storages[0].id.clone();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let plan = |name: &str| json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan("One")).await;
+        assert_eq!(status, 201);
+        let one = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan("Two")).await;
+        let two = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+
+        let viewer = [(HEADER_ROLES, "viewer")];
+        assert_eq!(call(socket, "GET", "/api/v1/status", &viewer, "").await.0, 200);
+        assert_eq!(call(socket, "GET", "/api/v1/config", &viewer, "").await.0, 200);
+        let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &viewer, "{}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("role_forbidden")));
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &viewer, "").await.0,
+            403
+        );
+        assert_eq!(call(socket, "GET", "/api/v1/browse?path=/", &viewer, "").await.0, 403);
+        assert_eq!(
+            call(
+                socket,
+                "GET",
+                &format!("/api/v1/repos/{one}/ls?snapshot=abcdef12&path=/"),
+                &viewer,
+                ""
+            )
+            .await
+            .0,
+            403
+        );
+        // A header naming no role gives none.
+        assert_eq!(
+            call(socket, "GET", "/api/v1/status", &[(HEADER_ROLES, "root")], "").await.0,
+            403
+        );
+
+        let operator = [(HEADER_ROLES, "operator")];
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &operator, "").await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{one}/command"), &operator, "{}")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/v1/plans/{two}"), &operator, "").await.0,
+            403
+        );
+        let restorer = [(HEADER_ROLES, "viewer,restorer")];
+        assert_ne!(
+            call(
+                socket,
+                "GET",
+                &format!("/api/v1/repos/{one}/ls?snapshot=abcdef12&path=/"),
+                &restorer,
+                ""
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &restorer, "")
+                .await
+                .0,
+            403
+        );
+
+        // A token kept to plan one.
+        let token = [(HEADER_ROLES, "operator"), (HEADER_PLANS, one.as_str())];
+        assert_eq!(call(socket, "GET", "/api/v1/status", &token, "").await.0, 403);
+        assert_eq!(call(socket, "GET", "/api/v1/operations", &token, "").await.0, 403);
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{two}/run"), &token, "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("token_out_of_scope")));
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/repos/{two}/snapshots"), &token, "")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/repos/{one}/snapshots"), &token, "")
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/operations/{op}"), &token, "").await.0,
+            200
+        );
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{two}/run"), &operator, "").await;
+        assert_eq!(status, 202);
+        let other = parsed(&body)["id"].as_i64().unwrap();
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/operations/{other}"), &token, "")
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/operations/{other}/cancel"), &token, "")
+                .await
+                .0,
+            404
+        );
+        // Every change is audited with who sent it.
+        let (status, ..) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/operations/{other}/cancel"),
+            &[(HEADER_ROLES, "operator"), (HEADER_USER, "token:ci")],
+            "",
+        )
+        .await;
+        assert!(status == 200 || status == 404);
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
         );
     }
 }

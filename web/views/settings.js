@@ -438,8 +438,10 @@ function generalPane(pane) {
 function securityPane(pane) {
   const auth = STATE.auth || {};
   // Change the user name or the password, in a dialog.
+  // The main account changes its name too; a person added by an admin only the password.
+  const owner = auth.kind === "owner";
   const credentialsDialog = () => {
-    const username = textInput(auth.username || "", { autocomplete: "username" });
+    const username = textInput(auth.username || "", { autocomplete: "username", readonly: !owner });
     const password = el("input", { type: "password", autocomplete: "new-password" });
     const current = el("input", { type: "password", autocomplete: "current-password" });
     const error = el("p", { class: "error", role: "alert" });
@@ -449,7 +451,7 @@ function securityPane(pane) {
       field(t("security.current_password"), current),
       error,
       el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
-        const answer = await api("PUT", "/api/v1/auth", { username: username.value, password: password.value, current: current.value });
+        const answer = await api("PUT", "/api/v1/auth", { username: owner ? username.value : "", password: password.value, current: current.value });
         if (!answer.ok) {
           error.textContent = errorText(answer.data);
           return;
@@ -498,11 +500,12 @@ function securityPane(pane) {
         el("p", { class: "small muted mono", text: answer.data.uri }),
         confirmBox(true)));
     }, "small", "shield");
-  const login = auth.source === "environment"
+  const login = owner && auth.source === "environment"
     ? settingRow(t("security.credentials"), t("security.from_env"), el("span", { class: "mono", text: auth.username || "" }))
     : settingRow(t("security.credentials"), t("security.credentials_help"), inline(el("span", { class: "mono", text: auth.username || "" }), button(t("action.change"), credentialsDialog, "secondary small", "edit")));
+  const roles = settingRow(t("people.your_roles"), t("people.your_roles_help"), el("span", { text: rolesText(auth.roles || []) }));
   pane.append(el("div", { class: "stack" },
-    settingGroup("key", t("security.credentials"), login),
+    settingGroup("key", t("security.credentials"), roles, login),
     settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction)))));
 }
 
@@ -906,18 +909,170 @@ async function systemPane(pane) {
 }
 
 // ---------------------------
+//   People
+// ---------------------------
+
+// The roles, in the order the page shows them (roles.rs).
+const ROLES = ["viewer", "operator", "restorer", "admin"];
+
+// Roles in words: "Viewer, Operator".
+function rolesText(roles) {
+  return roles.length ? roles.map((r) => t(`role.${r}`)).join(", ") : "—";
+}
+
+// Choose roles: everyone sees; on top, run, restore, or everything. value() gives the list.
+function rolesPicker(current = ["viewer"]) {
+  const switches = ["operator", "restorer", "admin"].map((role) => [role, toggle(t(`role.${role}`), current.includes(role), t(`role.${role}_help`))]);
+  const admin = switches[2][1].input;
+  // An admin does everything: the other two say nothing more.
+  const follow = () => {
+    for (const [, node] of switches.slice(0, 2)) node.input.disabled = admin.checked;
+  };
+  admin.addEventListener("change", follow);
+  follow();
+  const node = el("div", { class: "stack-tight" },
+    el("p", { class: "muted small", text: t("role.viewer_always") }),
+    ...switches.map(([, node]) => node));
+  node.value = () => {
+    if (admin.checked) return ["admin"];
+    const chosen = switches.filter(([, n]) => n.input.checked).map(([role]) => role);
+    return chosen.length ? chosen : ["viewer"];
+  };
+  return node;
+}
+
+// Add a person: a name, a first password to give them, and roles; with the admin's password.
+function addPersonDialog(redraw) {
+  const name = textInput("", { autocomplete: "off", maxlength: 64 });
+  const password = el("input", { type: "password", autocomplete: "new-password" });
+  const roles = rolesPicker();
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  openDialog(t("people.add_title"), el("div", { class: "stack" },
+    field(t("people.name"), name, t("people.name_help")),
+    field(t("people.first_password"), password, t("people.first_password_help")),
+    field(t("people.roles"), roles),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.add_person"), async () => {
+      const answer = await api("POST", "/api/v1/users", { name: name.value.trim(), password: password.value, roles: roles.value() }, box.headers());
+      if (!answer.ok) {
+        error.textContent = errorText(answer.data);
+        return;
+      }
+      closeDialog();
+      toast(t("people.added", { name: name.value.trim() }), "ok");
+      redraw();
+    }, "", "plus"))));
+  name.focus();
+}
+
+// Change a person: roles, a new password, the second factor removed (a lost phone).
+function changePersonDialog(person, redraw) {
+  const roles = rolesPicker(person.roles);
+  const password = el("input", { type: "password", autocomplete: "new-password", placeholder: t("people.password_keep") });
+  const totpOff = person.totp ? toggle(t("people.totp_off"), false, t("people.totp_off_help")) : null;
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  openDialog(t("people.change_title", { name: person.name }), el("div", { class: "stack" },
+    field(t("people.roles"), roles),
+    field(t("people.new_password"), password, t("people.new_password_help")),
+    totpOff,
+    el("p", { class: "muted small", text: t("people.sessions_end") }),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
+      const body = { roles: roles.value() };
+      if (password.value) body.password = password.value;
+      if (totpOff && totpOff.input.checked) body.totp_off = true;
+      const answer = await api("PUT", `/api/v1/users/${encodeURIComponent(person.name)}`, body, box.headers());
+      if (!answer.ok) {
+        error.textContent = errorText(answer.data);
+        return;
+      }
+      closeDialog();
+      toast(t("message.saved"), "ok");
+      redraw();
+    }, "", "check"))));
+}
+
+// Remove a person, with the admin's password.
+function removePersonDialog(person, redraw) {
+  withReauth(t("people.remove_title", { name: person.name }), t("people.remove_text"), t("action.remove"), async (headers) => {
+    const answer = await api("DELETE", `/api/v1/users/${encodeURIComponent(person.name)}`, undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("people.removed", { name: person.name }), "ok");
+    redraw();
+    return "";
+  });
+}
+
+// The second factor of a person, as a state.
+function totpState(on) {
+  return on ? el("span", { class: "state ok" }, icon("shield"), t("security.totp_on_short")) : el("span", { class: "state late", text: t("security.totp_off_short") });
+}
+
+// The people who log in here: the main account, those an admin added (with their roles),
+// and who is signed in now. What each role may do is said under the list.
+async function peoplePane(pane) {
+  const redraw = () => peoplePane(clear(pane));
+  const answer = await api("GET", "/api/v1/users");
+  if (!answer.ok) {
+    pane.append(el("p", { class: "error", text: errorText(answer.data) }));
+    return;
+  }
+  const data = answer.data;
+  const row = (name, badges, roles, totp, ...actions) => el("tr", {},
+    el("td", {}, el("strong", { text: name }), " ", ...badges),
+    el("td", { text: roles }),
+    el("td", {}, totp),
+    el("td", { class: "row-actions" }, ...actions));
+  const people = el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("people.name"), t("people.roles"), t("security.totp"), ""].map((h) => el("th", { text: h })))),
+    el("tbody", {},
+      row(data.owner.name, [el("span", { class: "badge info", title: t("people.owner_help"), text: t("people.owner") })], rolesText(["admin"]), totpState(data.owner.totp)),
+      data.users.map((person) => row(person.name, [], rolesText(person.roles), totpState(person.totp),
+        button(t("action.change"), () => changePersonDialog(person, redraw), "secondary small", "edit"),
+        iconButton("trash", t("action.remove"), () => removePersonDialog(person, redraw), "ghost danger")))));
+  const sessions = el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("people.name"), t("people.kind"), t("people.last_seen")].map((h) => el("th", { text: h })))),
+    el("tbody", {}, data.sessions.map((s) => el("tr", {},
+      el("td", { text: s.name }),
+      el("td", { text: t(`people.kind_${s.kind}`) }),
+      el("td", { text: relative(Date.now() / 1000 - s.idle) })))));
+  pane.append(el("div", { class: "stack" },
+    data.broken ? banner("error", t("people.broken")) : null,
+    settingGroup("people", t("people.title"),
+      el("p", { class: "muted small", text: t("people.help") }),
+      people,
+      el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus"))),
+    settingGroup("shield", t("people.roles_title"),
+      facts(ROLES.map((role) => [t(`role.${role}`), t(`role.${role}_help`)]))),
+    settingGroup("activity", t("people.sessions"), sessions)));
+}
+
+// ---------------------------
 //   View
 // ---------------------------
 
+// The tabs of the settings this person sees: [key, icon, pane]. Someone who is not an admin
+// sees their own account only; the health of the install is of advanced mode.
+function settingsTabs() {
+  if (!can("admin")) return [["security", "security", securityPane]];
+  return [
+    ["general", "settings", generalPane],
+    ["security", "security", securityPane],
+    ["people", "people", peoplePane],
+    ["keys", "key", keysPane],
+    ["backup", "restore", backupPane],
+    advancedMode() ? ["system", "server", systemPane] : null,
+  ].filter(Boolean);
+}
+
 VIEWS.settings = async (view) => {
   setHeader(t("nav.settings"));
-  const tab = (iconName, key) => [icon(iconName), el("span", { text: t(key) })];
-  view.append(card(null, null, tabs([
-    ["general", tab("settings", "settings.tab_general"), generalPane],
-    ["security", tab("security", "settings.tab_security"), securityPane],
-    ["keys", tab("key", "settings.tab_keys"), keysPane],
-    ["backup", tab("restore", "settings.tab_backup"), backupPane],
-    // The health of the install is of advanced mode.
-    advancedMode() ? ["system", tab("server", "settings.tab_system"), systemPane] : null,
-  ].filter(Boolean), STATE.route.id === "bring-back" ? "backup" : STATE.route.id === "system" && !advancedMode() ? "general" : STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
+  const list = settingsTabs();
+  const wanted = STATE.route.id === "bring-back" ? "backup" : STATE.route.id;
+  const chosen = list.some(([key]) => key === wanted) ? wanted : list[0][0];
+  view.append(card(null, null, tabs(list.map(([key, iconName, pane]) => [key, [icon(iconName), el("span", { text: t(`settings.tab_${key}`) })], pane]),
+    chosen, (key) => history.replaceState(null, "", `#/settings/${key}`))));
 };

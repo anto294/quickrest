@@ -44,13 +44,14 @@ use tokio::sync::Semaphore;
 
 use crate::api::error;
 use crate::assets;
-use crate::auth::{AuthError, AuthStore, SESSION_COOKIE, SESSION_LIFETIME};
+use crate::auth::{AuthError, AuthStore, Identity, Kind, SESSION_COOKIE, SESSION_LIFETIME};
 use crate::consts::{
-    CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, STATE_IMPORT_PATH,
-    STATE_MAX_BODY, VERSION, WEB_DIR_ENV, env_flag, env_text,
+    AUDIT_PREFIX, CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
+    REAUTH_PATTERN, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION, WEB_DIR_ENV, env_flag, env_text,
 };
 use crate::procs::lock;
 use crate::random;
+use crate::roles;
 use crate::tls::ClientInfo;
 use crate::totp;
 
@@ -140,6 +141,7 @@ pub const GATEWAY_API: &[&str] = &[
     "/api/v1/auth/totp",
     "/api/v1/auth/totp/confirm",
     "/api/v1/auth/totp/disable",
+    "/api/v1/users",
 ];
 /// The core must start answering, and keep sending, within this.
 pub const CORE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -153,6 +155,8 @@ static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTER
 pub const REAUTH_PASSWORD: &str = "x-reauth-password";
 /// The one-time code of a key request.
 pub const REAUTH_CODE: &str = "x-reauth-code";
+/// Sent instead by a person of single sign-on who signed in at the provider again.
+pub const REAUTH_SSO: &str = "x-reauth-sso";
 /// Headers passed from the client to the core.
 pub const FORWARD_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::ACCEPT];
 /// Headers passed from the core back to the client.
@@ -586,6 +590,8 @@ pub struct Gateway {
     pub allow: Vec<IpNet>,
     /// WEBUI_HOSTS; None: any.
     pub hosts: Option<Vec<String>>,
+    /// Whether a password logs in (off with single sign-on only; WEBUI_LOCAL_LOGIN=true turns it back on).
+    pub local_login: bool,
     /// The socket of the core.
     pub core: PathBuf,
     /// Where the gateway logs.
@@ -662,6 +668,7 @@ impl Gateway {
             force_https,
             allow,
             hosts,
+            local_login: true,
             core,
             refusal_log: RefusalLog::new(Arc::clone(&log)),
             log,
@@ -731,15 +738,21 @@ impl Gateway {
         tokio::task::spawn_blocking(work).await.map_err(|_| TooManyAttempts)
     }
 
-    /// A new session cookie for the client.
-    fn session_cookie(&self, secure: bool) -> HeaderValue {
-        let token = self.auth.new_session();
+    /// A new session cookie of who for the client, for lifetime.
+    pub fn session_cookie(&self, who: Identity, lifetime: Duration, secure: bool) -> HeaderValue {
+        let lifetime = lifetime.min(SESSION_LIFETIME);
+        let token = self.auth.new_session(who, lifetime);
         let secure = if secure { "; Secure" } else { "" };
         HeaderValue::from_str(&format!(
             "{SESSION_COOKIE}={token}; Max-Age={}; Path=/; HttpOnly; SameSite=Strict{secure}",
-            SESSION_LIFETIME.as_secs()
+            lifetime.as_secs()
         ))
         .unwrap_or_else(|_| HeaderValue::from_static(""))
+    }
+
+    /// Write a line in the audit log (through the core): what who did, from address.
+    pub fn audit(&self, who: &str, address: &str, text: &str) {
+        (self.log)(&format!("{AUDIT_PREFIX}{text} by {who:?} from {address:?}"));
     }
 }
 
@@ -905,7 +918,7 @@ async fn https_only(State(gateway): State<Arc<Gateway>>, request: Request, next:
 ///
 /// A path with a "." or ".." part (also written %2e) gets a 404: the public paths are
 /// matched as written, so /static/i18n/../app.js would pass as a translation.
-async fn authentication(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {
+async fn authentication(State(gateway): State<Arc<Gateway>>, mut request: Request, next: Next) -> Response {
     let path = request.uri().path().to_string();
     let decoded = percent_encoding::percent_decode_str(&path).decode_utf8_lossy().into_owned();
     if [&path, &decoded]
@@ -926,11 +939,19 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, request: Request, n
             found("/login")
         };
     }
-    if auth.session_valid(cookie(request.headers()).as_deref()) {
+    if let Some(who) = auth.session(cookie(request.headers()).as_deref()) {
+        request.extensions_mut().insert(who);
         return next.run(request).await;
     }
     let authorization = header_text(request.headers(), "authorization").to_string();
     if path == "/metrics" && request.method() == Method::GET && auth.check_metrics_token(&authorization) {
+        request.extensions_mut().insert(Identity {
+            name: "metrics".into(),
+            kind: Kind::Metrics,
+            roles: vec![roles::VIEWER.into()],
+            plans: None,
+            subject: String::new(),
+        });
         return next.run(request).await;
     }
     if authorization.starts_with("Basic ") {
@@ -944,11 +965,12 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, request: Request, n
             .await
         {
             Err(TooManyAttempts) => return error(429, "too_many_attempts"),
-            Ok(true) => {
+            Ok(Some(who)) => {
                 gateway.logins.succeeded(&address);
+                request.extensions_mut().insert(who);
                 return next.run(request).await;
             }
-            Ok(false) => {
+            Ok(None) => {
                 gateway.failed_login(&address);
                 gateway.event(&address, "Wrong HTTP Basic credentials");
                 tokio::time::sleep(AUTH_FAILURE_DELAY).await;
@@ -1134,13 +1156,18 @@ fn field<'a>(data: &'a serde_json::Map<String, Value>, name: &str, default_empty
     }
 }
 
-/// A JSON answer that opens a new session.
-fn with_session(gateway: &Gateway, body: Value, secure: bool) -> Response {
+/// A JSON answer that opens a new session of who.
+fn with_session(gateway: &Gateway, who: Identity, body: Value, secure: bool) -> Response {
     let mut response = axum::Json(body).into_response();
     response
         .headers_mut()
-        .append(header::SET_COOKIE, gateway.session_cookie(secure));
+        .append(header::SET_COOKIE, gateway.session_cookie(who, SESSION_LIFETIME, secure));
     response
+}
+
+/// Who sent a request that got through the login (the authentication middleware set it).
+fn who_of(request: &Request) -> Option<Identity> {
+    request.extensions().get::<Identity>().cloned()
 }
 
 // ---------------------------
@@ -1174,17 +1201,17 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
     // factor on and no code yet asks for the code: the page shows its field only then.
     let checked = gateway
         .password_work(&address, move || -> std::io::Result<Login> {
-            if !auth.check(&user, &pass) {
+            let Some(who) = auth.login(&user, &pass) else {
                 return Ok(Login::Wrong);
-            }
-            if !auth.totp_enabled() {
-                return Ok(Login::Right);
+            };
+            if !auth.totp_enabled(&who.name) {
+                return Ok(Login::Right(who));
             }
             if code.trim().is_empty() {
                 return Ok(Login::CodeRequired);
             }
-            Ok(if auth.check_code(&code)? {
-                Login::Right
+            Ok(if auth.check_code(&who.name, &code)? {
+                Login::Right(who)
             } else {
                 Login::WrongCode
             })
@@ -1208,16 +1235,20 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
                 },
             )
         }
-        Ok(Ok(Login::Right)) => {
+        Ok(Ok(Login::Right(who))) => {
+            if !gateway.local_login {
+                // Single sign-on only: the password was right, but it is not the way in.
+                return error(403, "local_login_off");
+            }
             gateway.logins.succeeded(&address);
-            gateway.event(&address, &format!("Login of {}", gateway.auth.username()));
-            with_session(&gateway, json!({"ok": true}), secure)
+            gateway.audit(&who.audit_name(), &address, "Login");
+            with_session(&gateway, who, json!({"ok": true}), secure)
         }
     }
 }
 
 /// What a login attempt gave.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 enum Login {
     /// Wrong username or password.
     Wrong,
@@ -1225,8 +1256,8 @@ enum Login {
     CodeRequired,
     /// Right password, wrong one-time code.
     WrongCode,
-    /// Everything right.
-    Right,
+    /// Everything right: who logged in.
+    Right(Identity),
 }
 
 // ---------------------------
@@ -1248,10 +1279,13 @@ async fn post_logout(State(gateway): State<Arc<Gateway>>, request: Request) -> R
 // ---------------------------
 /// Whether credentials exist (else the setup is needed), where they come from, and the username for a session.
 async fn get_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
-    let mut status = gateway.auth.status();
-    if !gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
-        // Before the login, nothing about the account.
-        status["username"] = json!("");
+    let token = cookie(request.headers());
+    // Before the login, nothing about the account.
+    let who = gateway.auth.session(token.as_deref());
+    let mut status = gateway.auth.status(who.as_ref());
+    status["local_login"] = json!(gateway.local_login);
+    if who.is_some() {
+        status["fresh"] = json!(gateway.auth.fresh_until(token.as_deref()).is_some());
     }
     axum::Json(status).into_response()
 }
@@ -1303,11 +1337,12 @@ async fn post_setup(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
             gateway.auth.end_all_sessions();
             gateway.logins.succeeded(&address);
             gateway.setup.used();
-            gateway.event(
-                &address,
-                &format!("First setup done: credentials of {} created", gateway.auth.username()),
-            );
-            with_session(&gateway, gateway.auth.status(), secure)
+            let Some(who) = gateway.auth.identity(&gateway.auth.username()) else {
+                return error(500, "internal_error");
+            };
+            gateway.audit(&who.audit_name(), &address, "First setup done: credentials created");
+            let status = gateway.auth.status(Some(&who));
+            with_session(&gateway, who, status, secure)
         }
     }
 }
@@ -1315,10 +1350,14 @@ async fn post_setup(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
 // ---------------------------
 //   put_auth
 // ---------------------------
-/// Change the username and password (with a session). Every session ends; the caller gets a new one.
+/// Change one's own password (and, for the main account, the username), with the current
+/// password. The person's other sessions end; this one gets a new session.
 async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
-    if !gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+    let Some(who) = gateway.auth.session(cookie(request.headers()).as_deref()) else {
         return error(401, "unauthorized");
+    };
+    if !who.has_password() {
+        return error(409, "account_elsewhere");
     }
     let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
     let data = match read_object(request.into_body()).await {
@@ -1336,16 +1375,22 @@ async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Resp
     if gateway.logins.blocked(&address) {
         return error(429, "too_many_attempts");
     }
-    let (auth, user, pass, current) = (
+    let (auth, user, pass, current, name, owner) = (
         Arc::clone(&gateway.auth),
         username.to_string(),
         password.to_string(),
         current.to_string(),
+        who.name.clone(),
+        who.kind == Kind::Owner,
     );
-    match gateway
-        .password_work(&address, move || auth.set_credentials(&user, &pass, &current))
-        .await
-    {
+    let work = move || {
+        if owner {
+            auth.set_credentials(&user, &pass, &current).map(|_| ())
+        } else {
+            auth.set_password(&name, &current, &pass)
+        }
+    };
+    match gateway.password_work(&address, work).await {
         Err(TooManyAttempts) => error(429, "too_many_attempts"),
         Ok(Err(AuthError::Code(code))) => {
             if code == "wrong_password" {
@@ -1356,30 +1401,37 @@ async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Resp
             error(400, code)
         }
         Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
-        Ok(Ok(_)) => {
-            gateway.auth.end_all_sessions();
-            gateway.event(
+        Ok(Ok(())) => {
+            gateway.auth.end_sessions_of(who.kind, &who.name, None);
+            let now = if owner { gateway.auth.username() } else { who.name.clone() };
+            let Some(after) = gateway.auth.identity(&now) else {
+                return error(500, "internal_error");
+            };
+            gateway.audit(
+                &who.audit_name(),
                 &address,
-                &format!(
-                    "Credentials changed, now for {}; every other session ended",
-                    gateway.auth.username()
-                ),
+                &format!("Own credentials changed, now for {now:?}; the other sessions ended"),
             );
-            with_session(&gateway, gateway.auth.status(), secure)
+            let status = gateway.auth.status(Some(&after));
+            with_session(&gateway, after, status, secure)
         }
     }
 }
 
-/// The JSON object of a request that needs a session, with the client; or the answer to give.
+/// The JSON object of a request that needs a session of someone with a password here, who
+/// it is and the client; or the answer to give.
 async fn session_object(
     gateway: &Gateway,
     request: Request,
-) -> Result<(serde_json::Map<String, Value>, String, bool), Response> {
-    if !gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+) -> Result<(serde_json::Map<String, Value>, Identity, String, bool), Response> {
+    let Some(who) = gateway.auth.session(cookie(request.headers()).as_deref()) else {
         return Err(error(401, "unauthorized"));
+    };
+    if !who.has_password() {
+        return Err(error(409, "account_elsewhere"));
     }
     let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
-    Ok((read_object(request.into_body()).await?, address, secure))
+    Ok((read_object(request.into_body()).await?, who, address, secure))
 }
 
 // ---------------------------
@@ -1387,12 +1439,12 @@ async fn session_object(
 // ---------------------------
 /// Make a secret for the second factor and show it (with a session); it is in force only once confirmed.
 async fn post_totp(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
-    if let Err(response) = session_object(&gateway, request).await {
-        return response;
-    }
-    match gateway.auth.begin_totp() {
-        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &gateway.auth.username(), "quickrest"), "secret": secret}))
-            .into_response(),
+    let who = match session_object(&gateway, request).await {
+        Ok((_, who, ..)) => who,
+        Err(response) => return response,
+    };
+    match gateway.auth.begin_totp(&who.name) {
+        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &who.name, "quickrest"), "secret": secret})).into_response(),
         Err(AuthError::Code(code)) => error(409, code),
         Err(AuthError::Io(err)) => save_failed(&gateway, &err),
     }
@@ -1403,7 +1455,7 @@ async fn post_totp(State(gateway): State<Arc<Gateway>>, request: Request) -> Res
 // ---------------------------
 /// Confirm (on) or disable the second factor with the current password and a code; every other session ends.
 async fn totp_change(gateway: Arc<Gateway>, request: Request, on: bool) -> Response {
-    let (data, address, secure) = match session_object(&gateway, request).await {
+    let (data, who, address, secure) = match session_object(&gateway, request).await {
         Ok(found) => found,
         Err(response) => return response,
     };
@@ -1413,12 +1465,17 @@ async fn totp_change(gateway: Arc<Gateway>, request: Request, on: bool) -> Respo
     if gateway.logins.blocked(&address) {
         return error(429, "too_many_attempts");
     }
-    let (auth, current, code) = (Arc::clone(&gateway.auth), current.to_string(), code.to_string());
+    let (auth, current, code, name) = (
+        Arc::clone(&gateway.auth),
+        current.to_string(),
+        code.to_string(),
+        who.name.clone(),
+    );
     let work = move || {
         if on {
-            auth.confirm_totp(&current, &code)
+            auth.confirm_totp(&name, &current, &code)
         } else {
-            auth.disable_totp(&current, &code)
+            auth.disable_totp(&name, &current, &code)
         }
     };
     match gateway.password_work(&address, work).await {
@@ -1434,18 +1491,18 @@ async fn totp_change(gateway: Arc<Gateway>, request: Request, on: bool) -> Respo
         }
         Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
         Ok(Ok(recovery)) => {
-            gateway.auth.end_all_sessions();
+            gateway.auth.end_sessions_of(who.kind, &who.name, None);
             let done = if on {
-                "Second factor turned on"
+                "Own second factor turned on"
             } else {
-                "Second factor turned off"
+                "Own second factor turned off"
             };
-            gateway.event(&address, &format!("{done}; every other session ended"));
-            let mut body = gateway.auth.status();
+            gateway.audit(&who.audit_name(), &address, &format!("{done}; the other sessions ended"));
+            let mut body = gateway.auth.status(Some(&who));
             if on {
                 body["recovery"] = json!(recovery);
             }
-            with_session(&gateway, body, secure)
+            with_session(&gateway, who, body, secure)
         }
     }
 }
@@ -1469,10 +1526,24 @@ async fn post_totp_disable(State(gateway): State<Arc<Gateway>>, request: Request
 // ---------------------------
 //   reauthenticate
 // ---------------------------
-/// Check the password (and code) sent with a key request; None when right, else the answer to give.
+/// Check that who is the one at the keyboard, for a protected request; None when so, else the answer to give.
 ///
-/// Counted like a login: wrong ones go to the limiter, and slow down.
-async fn reauthenticate(gateway: &Gateway, headers: &HeaderMap, address: &str) -> Option<Response> {
+/// Someone with a password here sends it again (and a code): counted like a login, wrong
+/// ones go to the limiter and slow down. A person of single sign-on signs in again at the
+/// provider, which makes the session fresh for a few minutes. A token never passes: a
+/// script cannot do what needs a person.
+async fn reauthenticate(gateway: &Gateway, who: &Identity, headers: &HeaderMap, address: &str) -> Option<Response> {
+    match who.kind {
+        Kind::Owner | Kind::Local => {}
+        Kind::Sso => {
+            return if gateway.auth.fresh_until(cookie(headers).as_deref()).is_some() {
+                None
+            } else {
+                Some(error(403, "reauth_sso"))
+            };
+        }
+        Kind::Token | Kind::Metrics => return Some(error(403, "reauth_impossible")),
+    }
     let password = header_text(headers, REAUTH_PASSWORD).to_string();
     let code = header_text(headers, REAUTH_CODE).to_string();
     if password.is_empty() {
@@ -1481,14 +1552,14 @@ async fn reauthenticate(gateway: &Gateway, headers: &HeaderMap, address: &str) -
     if gateway.logins.blocked(address) {
         return Some(error(429, "too_many_attempts"));
     }
-    let auth = Arc::clone(&gateway.auth);
+    let (auth, name) = (Arc::clone(&gateway.auth), who.name.clone());
     let checked = gateway
         .password_work(address, move || {
-            if !auth.check(&auth.username(), &password) {
+            if !auth.check(&name, &password) {
                 return Ok(false);
             }
-            if auth.totp_enabled() {
-                auth.check_code(&code)
+            if auth.totp_enabled(&name) {
+                auth.check_code(&name, &code)
             } else {
                 Ok(true)
             }
@@ -1504,6 +1575,198 @@ async fn reauthenticate(gateway: &Gateway, headers: &HeaderMap, address: &str) -
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             Some(error(403, "reauth_wrong"))
         }
+    }
+}
+
+// ---------------------------
+//   admin_request
+// ---------------------------
+/// For the gateway's own endpoints of the people (and tokens, and single sign-on): the admin
+/// who sent the request, checked again as a protected operation, and the client; or the answer to give.
+async fn admin_request(gateway: &Gateway, request: Request) -> Result<(Identity, String, Request), Response> {
+    let Some(who) = who_of(&request) else {
+        return Err(error(401, "unauthorized"));
+    };
+    if !who.is_admin() {
+        return Err(error(403, "role_forbidden"));
+    }
+    let address = client_of(&request).addr.to_string();
+    if request.method() != Method::GET
+        && let Some(refused) = reauthenticate(gateway, &who, request.headers(), &address).await
+    {
+        return Err(refused);
+    }
+    Ok((who, address, request))
+}
+
+// ---------------------------
+//   get_users
+// ---------------------------
+/// The people (admins only): the main account, those of users.json, and the open sessions.
+async fn get_users(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if let Err(response) = admin_request(&gateway, request).await {
+        return response;
+    }
+    let auth = &gateway.auth;
+    axum::Json(json!({
+        "owner": {"name": auth.username(), "source": auth.source(), "totp": auth.totp_enabled(&auth.username())},
+        "users": auth.users(),
+        "broken": auth.users_broken(),
+        "sessions": auth.sessions(),
+        "local_login": gateway.local_login,
+    }))
+    .into_response()
+}
+
+/// The roles of a request's document: a list of texts.
+fn roles_field(data: &serde_json::Map<String, Value>) -> Option<Vec<String>> {
+    data.get("roles")?
+        .as_array()?
+        .iter()
+        .map(|r| r.as_str().map(str::to_string))
+        .collect()
+}
+
+/// The answer of a change of the people that could not be made.
+fn change_failed(gateway: &Gateway, err: AuthError) -> Response {
+    match err {
+        AuthError::Code(code @ "not_found") => error(404, code),
+        AuthError::Code(code @ ("user_exists" | "users_file_broken")) => error(409, code),
+        AuthError::Code(code) => error(400, code),
+        AuthError::Io(err) => save_failed(gateway, &err),
+    }
+}
+
+// ---------------------------
+//   post_user
+// ---------------------------
+/// Add a person: {name, password, roles}.
+async fn post_user(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (who, address, request) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let (Some(name), Some(password), Some(roles)) = (
+        field(&data, "name", false),
+        field(&data, "password", false),
+        roles_field(&data),
+    ) else {
+        return error(400, "invalid_document");
+    };
+    let (auth, name, password, by) = (
+        Arc::clone(&gateway.auth),
+        name.trim().to_string(),
+        password.to_string(),
+        who.audit_name(),
+    );
+    let added = name.clone();
+    let shown = roles.join(", ");
+    match tokio::task::spawn_blocking(move || auth.add_user(&name, &password, &roles, &by)).await {
+        Ok(Ok(())) => {
+            gateway.audit(&who.audit_name(), &address, &format!("Person {added:?} added ({shown})"));
+            axum::Json(json!({"ok": true})).into_response()
+        }
+        Ok(Err(err)) => change_failed(&gateway, err),
+        Err(_) => error(500, "internal_error"),
+    }
+}
+
+// ---------------------------
+//   put_user
+// ---------------------------
+/// Change a person: {roles?, password?, totp_off?}. Their sessions end.
+async fn put_user(
+    State(gateway): State<Arc<Gateway>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let (who, address, request) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let roles = match data.get("roles") {
+        None | Some(Value::Null) => None,
+        Some(_) => match roles_field(&data) {
+            Some(roles) => Some(roles),
+            None => return error(400, "invalid_document"),
+        },
+    };
+    let password = match data.get("password") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(_) => return error(400, "invalid_document"),
+    };
+    let totp_off = data.get("totp_off").and_then(Value::as_bool).unwrap_or(false);
+    if !gateway.auth.users().iter().any(|u| u["name"] == name.as_str()) {
+        return error(404, "not_found");
+    }
+    let mut done = Vec::new();
+    if roles.is_some() || password.is_some() {
+        let (auth, person, roles_now, password_now) =
+            (Arc::clone(&gateway.auth), name.clone(), roles.clone(), password.clone());
+        let changed =
+            tokio::task::spawn_blocking(move || auth.change_user(&person, roles_now.as_deref(), password_now.as_deref()))
+                .await;
+        match changed {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => return change_failed(&gateway, err),
+            Err(_) => return error(500, "internal_error"),
+        }
+        if let Some(roles) = &roles {
+            done.push(format!("roles now {}", roles.join(", ")));
+        }
+        if password.is_some() {
+            done.push("password set".into());
+        }
+    }
+    if totp_off {
+        match gateway.auth.remove_totp(&name) {
+            Ok(true) => done.push("second factor removed".into()),
+            Ok(false) => {}
+            Err(err) => return save_failed(&gateway, &err),
+        }
+    }
+    gateway.auth.end_sessions_of(Kind::Local, &name, None);
+    gateway.audit(
+        &who.audit_name(),
+        &address,
+        &format!("Person {name:?} changed: {}; their sessions ended", done.join(", ")),
+    );
+    axum::Json(json!({"ok": true})).into_response()
+}
+
+// ---------------------------
+//   delete_user
+// ---------------------------
+/// Remove a person; their sessions end.
+async fn delete_user(
+    State(gateway): State<Arc<Gateway>>,
+    axum::extract::Path(name): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let (who, address, _) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    match gateway.auth.remove_user(&name) {
+        Ok(()) => {
+            gateway.auth.end_sessions_of(Kind::Local, &name, None);
+            gateway.audit(
+                &who.audit_name(),
+                &address,
+                &format!("Person {name:?} removed; their sessions ended"),
+            );
+            axum::Json(json!({"ok": true})).into_response()
+        }
+        Err(err) => change_failed(&gateway, err),
     }
 }
 
@@ -1531,6 +1794,9 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         return error(405, "method_not_allowed");
     }
     let address = client_of(&request).addr.to_string();
+    let Some(who) = who_of(&request) else {
+        return error(401, "unauthorized");
+    };
     let (head, body) = request.into_parts();
     let mut outgoing = hyper::Request::builder()
         .method(head.method.clone())
@@ -1543,13 +1809,19 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     }
     outgoing = outgoing.header(
         HEADER_USER,
-        HeaderValue::from_str(&gateway.auth.username()).unwrap_or_else(|_| HeaderValue::from_static("?")),
+        HeaderValue::from_str(&who.audit_name()).unwrap_or_else(|_| HeaderValue::from_static("?")),
     );
     outgoing = outgoing.header(HEADER_CLIENT, address.as_str());
+    // Built here, never the client's: the core decides by them.
+    outgoing = outgoing.header(HEADER_ROLES, who.roles.join(","));
+    if let Some(plans) = &who.plans {
+        outgoing = outgoing.header(HEADER_PLANS, plans.join(","));
+    }
     // The key paths always need the password again; any other request may bring it (a
-    // plan's change that removes more snapshots, which the core asks it for).
-    if REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) {
-        if let Some(refused) = reauthenticate(&gateway, &head.headers, &address).await {
+    // plan's change that removes more snapshots, which the core asks it for), or say that
+    // the person signed in at the provider again.
+    if REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) || head.headers.contains_key(REAUTH_SSO) {
+        if let Some(refused) = reauthenticate(&gateway, &who, &head.headers, &address).await {
             return refused;
         }
         outgoing = outgoing.header(HEADER_REAUTH, "1");
@@ -1616,6 +1888,8 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route("/api/v1/auth/totp", post(post_totp))
         .route("/api/v1/auth/totp/confirm", post(post_totp_confirm))
         .route("/api/v1/auth/totp/disable", post(post_totp_disable))
+        .route("/api/v1/users", get(get_users).post(post_user))
+        .route("/api/v1/users/{name}", axum::routing::put(put_user).delete(delete_user))
         .route("/static/{*path}", get(static_file))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
@@ -2286,5 +2560,138 @@ mod tests {
         let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         env.insert("WEBUI_PORT".into(), taken.local_addr().unwrap().port().to_string());
         assert!(run(&env, &log, tokio_util::sync::CancellationToken::new()).await.is_err());
+    }
+
+    /// People added by an admin: their roles reach the core, a viewer cannot add anyone, the
+    /// changes are audited and need the admin's password again, and a change of a person ends
+    /// their sessions.
+    #[tokio::test]
+    async fn people_and_roles() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, app, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+        let json_type = ("content-type", "application/json");
+        let login = |user: &str, pass: &str| json!({"username": user, "password": pass}).to_string();
+        let (status, headers, _) = send(
+            &app,
+            "POST",
+            "/api/v1/login",
+            &[FETCH, json_type],
+            &login("admin", "admin-pass"),
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let admin = session_of(&headers);
+        let as_admin = [FETCH, json_type, ("cookie", admin.as_str())];
+        let anna = json!({"name": "anna", "password": "anna-pass", "roles": ["viewer"]}).to_string();
+
+        // Adding someone needs the password again.
+        let (status, _, body) = send(&app, "POST", "/api/v1/users", &as_admin, &anna, LAN).await;
+        assert_eq!((status, body.contains("reauth_required")), (403, true));
+        let reauth = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+        let (status, _, body) = send(&app, "POST", "/api/v1/users", &reauth, &anna, LAN).await;
+        assert_eq!(status, 200, "{body}");
+        let (status, _, body) = send(&app, "POST", "/api/v1/users", &reauth, &anna, LAN).await;
+        assert_eq!((status, body.contains("user_exists")), (409, true));
+        let (status, _, body) = send(&app, "GET", "/api/v1/users", &as_admin, "", LAN).await;
+        assert_eq!(status, 200);
+        let listed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(listed["users"][0]["roles"], json!(["viewer"]));
+        assert_eq!(listed["owner"]["name"], "admin");
+
+        // anna logs in: a viewer reads, and the core refuses her changes.
+        let (status, headers, _) = send(
+            &app,
+            "POST",
+            "/api/v1/login",
+            &[FETCH, json_type],
+            &login("anna", "anna-pass"),
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let anna_session = session_of(&headers);
+        let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+        let (status, _, body) = send(&app, "GET", "/api/v1/auth", &as_anna, "", LAN).await;
+        assert_eq!(status, 200);
+        let me: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (me["username"].clone(), me["kind"].clone(), me["roles"].clone()),
+            (json!("anna"), json!("local"), json!(["viewer"]))
+        );
+        assert_eq!(send(&app, "GET", "/api/v1/status", &as_anna, "", LAN).await.0, 200);
+        let (status, _, body) = send(&app, "PUT", "/api/v1/settings", &as_anna, "{}", LAN).await;
+        assert_eq!((status, body.contains("role_forbidden")), (403, true));
+        assert_eq!(send(&app, "GET", "/api/v1/users", &as_anna, "", LAN).await.0, 403);
+        let (status, _, body) = send(&app, "POST", "/api/v1/users", &as_anna, &anna, LAN).await;
+        assert_eq!((status, body.contains("role_forbidden")), (403, true));
+        // Her own password, and her own second factor.
+        let change = json!({"username": "ignored", "password": "anna-new-pass", "current": "anna-pass"}).to_string();
+        let (status, headers, _) = send(&app, "PUT", "/api/v1/auth", &as_anna, &change, LAN).await;
+        assert_eq!(status, 200);
+        let anna_session = session_of(&headers);
+        let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+        let (status, _, body) = send(&app, "POST", "/api/v1/auth/totp", &as_anna, "{}", LAN).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("anna"));
+
+        // An admin makes her an operator: her session ends.
+        let change = json!({"roles": ["operator"], "totp_off": true}).to_string();
+        let (status, _, body) = send(&app, "PUT", "/api/v1/users/anna", &reauth, &change, LAN).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(send(&app, "GET", "/api/v1/status", &as_anna, "", LAN).await.0, 401);
+        let (status, headers, _) = send(
+            &app,
+            "POST",
+            "/api/v1/login",
+            &[FETCH, json_type],
+            &login("anna", "anna-new-pass"),
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 200);
+        let anna_session = session_of(&headers);
+        let (status, _, body) = send(
+            &app,
+            "GET",
+            "/api/v1/auth",
+            &[FETCH, ("cookie", anna_session.as_str())],
+            "",
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert!(body.contains("\"operator\""));
+        assert_eq!(send(&app, "PUT", "/api/v1/users/nobody", &reauth, &change, LAN).await.0, 404);
+        let (status, _, body) = send(&app, "PUT", "/api/v1/users/anna", &reauth, r#"{"roles": ["root"]}"#, LAN).await;
+        assert_eq!((status, body.contains("roles_invalid")), (400, true));
+
+        // Removed: gone, with her session.
+        assert_eq!(send(&app, "DELETE", "/api/v1/users/anna", &reauth, "", LAN).await.0, 200);
+        assert_eq!(
+            send(
+                &app,
+                "GET",
+                "/api/v1/status",
+                &[FETCH, ("cookie", anna_session.as_str())],
+                "",
+                LAN
+            )
+            .await
+            .0,
+            401
+        );
+        assert_eq!(send(&app, "DELETE", "/api/v1/users/anna", &reauth, "", LAN).await.0, 404);
+
+        let lines = lines.lock().unwrap().clone();
+        for wanted in [
+            "AUDIT: Person \"anna\" added (viewer) by \"admin\"",
+            "AUDIT: Login by \"anna\"",
+            "AUDIT: Person \"anna\" changed: roles now operator; their sessions ended by \"admin\"",
+            "AUDIT: Person \"anna\" removed; their sessions ended by \"admin\"",
+        ] {
+            assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted} in {lines:?}");
+        }
+        drop((gateway, core));
     }
 }

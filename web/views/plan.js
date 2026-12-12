@@ -31,7 +31,7 @@ function planHead(plan) {
 function factCard(plan, section, label, value, note) {
   return el("section", { class: "card fact" },
     // A plan of the file of configuration as code is changed there only.
-    el("div", { class: "fact-head" }, el("span", { text: label }), section && !fromFile("plans", plan.name) ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
+    el("div", { class: "fact-head" }, el("span", { text: label }), section && !fromFile("plans", plan.name) && can("admin") ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
     el("div", { class: "fact-value" }, value),
     note ? el("div", { class: "muted small fact-note" }, note) : null);
 }
@@ -189,7 +189,7 @@ async function snapshotsPane(pane, plan) {
     // changed from outside QuickRest (another machine, restic by hand) shows then.
     const reread = button(t("action.reread"), async () => {
       reread.disabled = true;
-      api("POST", `/api/v1/repos/${repo}/stats`);
+      if (can("run")) api("POST", `/api/v1/repos/${repo}/stats`);
       await load(true);
     }, "secondary small", "refresh");
     body.append(el("div", { class: "snapshot-source" },
@@ -223,8 +223,12 @@ async function snapshotsPane(pane, plan) {
     compare.disabled = true;
     const ordered = [...snaps].sort((a, b) => a.time.localeCompare(b.time));
     const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
+    // Comparing reads the files' names (restorers); deleting is for admins; with neither, nothing to choose.
+    const canCompare = can("restore") && !protect;
+    const canForget = can("admin") && !protect && !appendOnlyRepo(repo);
+    const choosing = canCompare || canForget;
     const table = el("table", { class: "list" },
-      el("thead", {}, el("tr", {}, protect ? null : el("th"), [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
+      el("thead", {}, el("tr", {}, choosing ? el("th") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
       el("tbody", {}, [...snaps].reverse().map((snap) => {
         const s = snap.summary || {};
         const box = el("input", { type: "checkbox", "aria-label": snap.short_id, onchange: (e) => {
@@ -237,18 +241,18 @@ async function snapshotsPane(pane, plan) {
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
           : "—";
         return el("tr", {},
-          protect ? null : el("td", {}, box),
+          choosing ? el("td", {}, box) : null,
           el("td", { title: snap.time, text: new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }) }),
           el("td", { class: "mono", text: snap.short_id }),
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
           el("td", { text: bytes(s.total_bytes_processed) }),
           el("td", { class: "row-actions" },
-            previous(snap) ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
-            button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
+            previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
+            can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
       })));
     body.append(el("div", { class: "table-scroll" }, table));
-    body.append(el("div", { class: "actions" }, protect ? null : compare, protect || appendOnlyRepo(repo) ? null : forget));
+    body.append(el("div", { class: "actions" }, canCompare ? compare : null, canForget ? forget : null));
   };
   await load();
 }
@@ -363,7 +367,7 @@ function repositoriesPane(pane, plan) {
         el("p", { class: "mono small muted ellipsis", text: repo.url }),
         stats ? el("p", { class: "small muted", text: t("plan.repo_size_is", { size: bytes(stats) }) }) : null),
       el("div", { class: "repo-actions" },
-        button(t("action.test"), async () => {
+        !can("run") ? null : button(t("action.test"), async () => {
           const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
           toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`), answer.ok && answer.data.state === "ok" ? "ok" : "error");
           await refresh();
@@ -454,17 +458,17 @@ async function planPage(view, id, tab) {
   }
   const declaredPlan = fromFile("plans", plan.name);
   setHeader(plan.name, ["plans", t("nav.plans")],
-    button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play"),
-    declaredPlan ? null : button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
-    button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
-    menu(t("action.more"), [
-      declaredPlan ? null : plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
+    can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play") : null,
+    declaredPlan || !can("admin") ? null : button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
+    can("restore") ? button(t("action.find_file"), () => findFile(plan.id), "secondary", "search") : null,
+    can("run") ? menu(t("action.more"), [
+      declaredPlan || !can("admin") ? null : plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
       plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
-      advancedMode() ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
-      declaredPlan ? null : [t("action.delete"), "trash", async () => {
+      advancedMode() && can("admin") ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
+      declaredPlan || !can("admin") ? null : [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],
-    ]));
+    ]) : null);
   const banners = document.getElementById("banners");
   if (fromFile("plans", plan.name)) banners.append(fromFileBanner("plan"));
   // Its storage is a disk that is away: the backups wait for it, not a failure.
@@ -472,11 +476,11 @@ async function planPage(view, id, tab) {
   if (onDisk && onDisk.disk_uuid && diskState(onDisk) && !STATE.status.disks[onDisk.id].present) {
     banners.append(banner("info", t(onDisk.on_plug ? "disk.plan_away_plug" : "disk.plan_away", { name: onDisk.name })));
   }
-  if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
+  if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan || !can("admin") ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
   for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {
     banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
-      button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus")));
+      can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
   const charts = el("div", { class: "grid two" }, card(null, null, el("p", { class: "muted", text: t("message.loading") })));
   // What the plan is doing now: its backups, and the work on its repositories.

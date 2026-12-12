@@ -115,6 +115,12 @@ pub const WEB_DIR_ENV: &str = "QR_WEB_DIR";
 pub const HEADER_USER: &str = "x-quickrest-user";
 /// Set by the gateway: the client address.
 pub const HEADER_CLIENT: &str = "x-quickrest-client";
+/// A line of the gateway that starts with this goes to the audit log (who changed the people, the tokens, single sign-on; who logged in).
+pub const AUDIT_PREFIX: &str = "AUDIT: ";
+/// Set by the gateway: the roles of the session or token, comma separated (roles.rs).
+pub const HEADER_ROLES: &str = "x-quickrest-roles";
+/// Set by the gateway for a token kept to some plans: their IDs, comma separated.
+pub const HEADER_PLANS: &str = "x-quickrest-plans";
 /// The paths whose requests carry the password again (and a code): the keys, the recovery
 /// kit, a configuration brought back, quickrest's own state taken away or brought back,
 /// and a copy of it removed (the copies are what undoes a mistake).

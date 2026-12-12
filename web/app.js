@@ -88,11 +88,27 @@ async function loadBoard() {
   return answer.ok;
 }
 
-// Read the login: user name, where it comes from, whether the second factor is on.
+// Read the login: user name, where it comes from, whether the second factor is on, the roles.
 async function loadAuth() {
   const answer = await api("GET", "/api/v1/auth");
   if (answer.ok) STATE.auth = answer.data;
   return answer.ok;
+}
+
+// ---------------------------
+//   Roles
+// ---------------------------
+
+// Whether the person logged in may: "view", "run" (backups, checks, tests), "restore"
+// (browse the snapshots' files, restore, download) or "admin" (everything else). The core
+// decides again on every request: this only keeps out of sight what would be refused.
+function can(need) {
+  const roles = (STATE.auth && STATE.auth.roles) || [];
+  if (roles.includes("admin")) return true;
+  if (need === "view") return roles.length > 0;
+  if (need === "run") return roles.includes("operator");
+  if (need === "restore") return roles.includes("restorer");
+  return false;
 }
 
 // The rclone providers (web/providers.json) and their logos (web/brands.json), read once.
@@ -360,7 +376,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);
-  if (STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
+  if (can("admin") && STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
 });
 
 // ---------------------------
