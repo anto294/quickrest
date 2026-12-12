@@ -31,6 +31,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Changed
 
+- A review of every card and panel: texts that stand alone start with a capital (Restic console, Not tested yet, Missed), a plan's maintenance is a row per task, out of its objective shows in amber, its state shows by its name only once the page is scrolled, what each backup added is drawn in bytes, a step still to do is an empty ring, tags are as tall as badges, card links read as card buttons, the editor's key is a named field, the retention's counts sit in two even rows, and the panel's buttons stay at its foot.
 - A new logo and tab icon: a cloud holding a disk's slot and light, with a spark of magic.
 - New plan, What: first where the files come from (folders of this machine or a folder of a storage), then the rest; the templates (home folders, server settings, services, Docker volumes) show only for folders of this machine, and the name comes after the choice.
 - A plan's Where card says more: the storage with its logo (a link to it) and the folder of the repository, when the repository last answered, the key, how restic writes it (compression, pack size), the storage's limits (operations and connections at once, speeds and their hours) and each copy with its state.
@@ -62,6 +63,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- The log in Activity shows the time of each line again (it read "Invalid Date"), and exporting it as CSV works.
+- A storage named in a link (from the dashboard or a plan's page) is shown and ringed on the Storages page, instead of the list alone; another page starts at its top rather than where the last one was scrolled.
 - Waiting for an operation that had already ended could wait forever: a stop of the service with several operations running could hang until systemd killed it, and cancelling an operation just as it ended could leave the request unanswered. The end of an operation is now kept for whoever waits later.
 - The restic console's first line is shorter and wraps, instead of running out of the pane.
 - The login goes on to the page asked for (a link to a plan, to a part of the settings) instead of the dashboard, also through single sign-on and when the session ended; only a page of this site is followed.
