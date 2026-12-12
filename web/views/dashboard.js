@@ -243,14 +243,17 @@ function operationsTable(ops, selected = null, onselect = null) {
     return el("td", { class: "pick" }, box);
   };
   // The kind, the result, the time and the duration as narrow as they are; the room goes to
-  // the target (an error under a result wraps).
-  const headers = [[t("operation.kind"), "fit"], [t("operation.target"), ""], [t("operation.status"), "fit"], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]];
+  // the target (an error under a result wraps). Rows all of one plan (a plan's own runs) say
+  // it once, in the page: no column then, and the room goes to the kind.
+  const target = (op) => (op.plan ? planName(op.plan) : repoName(op.repo));
+  const oneTarget = ops.length > 1 && new Set(ops.map(target)).size === 1;
+  const headers = [[t("operation.kind"), oneTarget ? "" : "fit"], oneTarget ? null : [t("operation.target"), ""], [t("operation.status"), "fit"], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]].filter(Boolean);
   const table = el("table", { class: "list" },
     el("thead", {}, el("tr", {}, selected ? el("th", { class: "fit" }) : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
       pick(op),
-      el("td", { class: "fit", text: t(`kind.${op.kind}`) }),
-      el("td", { text: op.plan ? planName(op.plan) : repoName(op.repo) }),
+      el("td", { class: oneTarget ? null : "fit", text: t(`kind.${op.kind}`) }),
+      oneTarget ? null : el("td", { text: target(op) }),
       el("td", { class: "fit" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
       ticking(el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
       el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
@@ -381,7 +384,8 @@ function setupChecklist() {
   }, "link small"),
   el("div", { class: "checklist-head" }, el("span", { class: "muted", text: t("checklist.done", { done, count: steps.length }) }), bar),
   el("ul", { class: "checklist" }, steps.map(([key, isDone, act]) => el("li", { class: isDone ? "done" : "" },
-    icon(isDone ? "check" : "info"),
+    // Done: a tick; still to do: an empty ring, as a box not ticked yet.
+    isDone ? icon("check") : el("span", { class: "check-ring", "aria-hidden": "true" }),
     el("div", { class: "checklist-text" }, el("strong", { text: t(`checklist.${key}`) }), isDone ? null : el("small", { class: "muted", text: t(`checklist.${key}_help`) })),
     isDone ? null : button(t(`checklist.${key}_action`), act, "secondary small")))));
   node.classList.add("checklist-card");
@@ -577,7 +581,6 @@ const FULL_SOON_DAYS = 30;
 // The storages in one card: a row each, its size, a line of the last days, how fast it grows
 // and, when it can tell its free room, when it is full at that pace.
 function storagesCard(board) {
-  const days = board.days || [];
   const rows = STATE.config.storages.map((storage) => {
     const values = (board.sizes || {})[storage.id] || [];
     const known = values.filter((v) => typeof v === "number");
@@ -591,8 +594,8 @@ function storagesCard(board) {
     const left = space ? daysLeft(space.free, monthly) : null;
     const room = space ? (left !== null && left < 3650 ? t("dashboard.storage_full_in", { free: bytes(space.free), count: left }) : t("dashboard.storage_free", { free: bytes(space.free) })) : null;
     return el("a", { class: "storage-row", href: `#/storages/${storage.id}` },
-      el("span", { class: "storage-row-name" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: storage.kind === "rclone" ? storage.rclone_type : storage.kind })),
-      spark(values, days.length),
+      el("span", { class: "storage-row-name" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: kindOf(storage).name })),
+      spark(values),
       el("span", { class: "storage-row-size" }, el("strong", { class: "num", text: last === null ? "—" : bytes(last) }), el("span", { class: "muted small", text: trend }),
         room ? el("span", { class: `small ${left !== null && left < FULL_SOON_DAYS ? "warn-text" : "muted"}`, text: room }) : null));
   });
@@ -630,13 +633,17 @@ function spaceCard(board) {
     series.length ? lines(labels, series, t("dashboard.space_title")) : empty("storage", t("dashboard.space_none")));
 }
 
-// A small line of values (null where unknown), with no axes.
-function spark(values, length) {
+// A small line of values (null where unknown), with no axes: from the day before the first
+// value known, and only once two are (one alone would be a dash at the edge).
+function spark(all) {
   const width = 200;
   const height = 40;
+  const first = all.findIndex((v) => typeof v === "number");
+  const values = first < 0 ? [] : all.slice(Math.max(0, first - 1));
+  const length = values.length;
   const known = values.filter((v) => typeof v === "number");
   const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, class: "spark", preserveAspectRatio: "none", "aria-hidden": "true" });
-  if (!known.length) return chart;
+  if (known.length < 2) return chart;
   const low = Math.min(...known);
   const high = Math.max(...known);
   const y = (v) => height - 3 - ((v - low) / (high - low || 1)) * (height - 6);

@@ -1073,6 +1073,18 @@ button.menu {
   align-items: center;
 }
 
+/* A link by a card's title ("See all") reads as its buttons ("Not now", "Change"): accent,
+   not underlined until pointed at. */
+.card-actions > a {
+  font-size: 0.85rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.card-actions > a:hover {
+  text-decoration: underline;
+}
+
 .grid {
   display: grid;
   gap: 1.5rem;
@@ -2661,6 +2673,13 @@ details > summary {
   color: var(--accent);
 }
 
+.checklist .check-ring {
+  inline-size: 1.1rem;
+  block-size: 1.1rem;
+  border: 2px solid var(--accent);
+  border-radius: 50%;
+}
+
 .checklist li.done {
   border-style: dashed;
   color: var(--muted);
@@ -2940,7 +2959,11 @@ details > summary {
   font-size: 0.75rem;
 }
 
+/* A tag that filters is as tall as the badges beside it, not as a button. */
 button.tag {
+  min-height: 0;
+  padding: 0.1rem 0.55rem;
+  line-height: 1.45;
   background: none;
   font-weight: 500;
   cursor: pointer;
