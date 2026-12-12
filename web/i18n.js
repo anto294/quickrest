@@ -300,6 +300,19 @@ function setupThemeToggle() {
   }
 }
 
+// A locale that writes the hours as this browser does (a page in English on a browser that
+// counts 0 to 23 shows 15:00, not 3:00 PM): its hour cycle added as a Unicode extension.
+function withHourCycle(locale) {
+  let cycle = "";
+  try {
+    cycle = new Intl.DateTimeFormat(navigator.language, { hour: "numeric" }).resolvedOptions().hourCycle || "";
+  } catch {
+    return locale;
+  }
+  if (!/^h(11|12|23|24)$/.test(cycle)) return locale;
+  return locale.includes("-u-") ? `${locale}-hc-${cycle}` : `${locale}-u-hc-${cycle}`;
+}
+
 async function loadI18n() {
   const wanted = (savedLanguage() || navigator.language || "en").slice(0, 2).toLowerCase();
   const lang = LANGUAGES.includes(wanted) ? wanted : "en";
@@ -307,7 +320,7 @@ async function loadI18n() {
   const en = await load("en");
   I18N.strings = lang === "en" ? en : Object.assign({}, en, await load(lang));
   I18N.lang = lang;
-  I18N.locale = LOCALES[lang] || lang;
+  I18N.locale = withHourCycle(LOCALES[lang] || lang);
   document.documentElement.lang = lang;
   document.documentElement.dir = RTL_LANGUAGES.includes(lang) ? "rtl" : "ltr";
   applyI18n(document);
