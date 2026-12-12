@@ -1,0 +1,6 @@
+target
+corpus
+artifacts
+coverage
+# Made at each run from the main Cargo.lock, so the targets build the versions QuickRest ships.
+Cargo.lock
