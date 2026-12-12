@@ -635,7 +635,8 @@ VIEWS.storages = async (view) => {
       const kind = kindOf(storage);
       const used = [...(sizes[storage.id] || [])].reverse().find((v) => typeof v === "number");
       return el("article", { class: "card storage" },
-        el("div", { class: "storage-head" }, kindTile(kind, storage), el("div", { class: "grow" }, el("strong", { text: storage.name }), el("p", { class: "muted small", text: kind.name })), testedChip(storage.tested)),
+        el("div", { class: "storage-head" }, kindTile(kind, storage), el("div", { class: "grow" }, el("strong", { text: storage.name }),
+          el("p", { class: "storage-sub" }, el("span", { class: "muted small", text: kind.name }), testedChip(storage.tested)))),
         storage.append_only || fromFile("storages", storage.name) ? el("p", { class: "inline-badges" },
           storage.append_only ? el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") }) : null,
           fromFile("storages", storage.name) ? fromFileBadge() : null) : null,

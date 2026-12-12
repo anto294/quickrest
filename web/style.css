@@ -190,6 +190,7 @@
   display: flex;
   align-items: center;
   gap: 0.6rem;
+  white-space: nowrap;
   padding: 0.4rem 0.6rem;
   border-radius: 6px;
   cursor: pointer;
@@ -3021,6 +3022,13 @@ details.more > summary .more-title {
 .card.storage > .actions:last-child {
   margin-top: auto;
   padding-top: 0.3rem;
+}
+
+.storage-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem 0.6rem;
 }
 
 .tested-chip {
