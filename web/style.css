@@ -1196,6 +1196,24 @@ dl.facts dd {
   border-color: transparent;
 }
 
+/* A result just in (ui.js, justNow()): its square or dot pops once. */
+.strip i.fresh,
+.dot.fresh {
+  animation: pop 0.45s var(--ease);
+}
+
+@keyframes pop {
+  0% {
+    transform: scale(0.4);
+    opacity: 0;
+  }
+
+  60% {
+    transform: scale(1.25);
+    opacity: 1;
+  }
+}
+
 /* ---------------------------
    Tables and lists
    --------------------------- */

@@ -491,7 +491,7 @@ function dot(tested) {
   let title = t(`tested.${state}`);
   if (tested && tested.at) title += ` · ${when(tested.at)}`;
   if (tested && tested.code) title += ` · ${t(`error.${tested.code}`)}`;
-  return el("span", { class: `dot ${state}`, title, role: "img", "aria-label": title });
+  return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 
 // The badge of an operation's status.
@@ -621,9 +621,17 @@ function runStrip(recent, size = RECENT_RUNS) {
   for (let i = runs.length; i < size; i += 1) box.append(el("i", { class: "none" }));
   for (const run of runs) {
     const cls = { success: "ok", warning: "warn", failed: "bad" }[run.status] || "muted";
-    box.append(el("i", { class: cls, title: `${t(`status.${run.status}`)} · ${when(run.at)}` }));
+    box.append(el("i", { class: `${cls}${justNow(run.at) ? " fresh" : ""}`, title: `${t(`status.${run.status}`)} · ${when(run.at)}` }));
   }
   return box;
+}
+
+// The seconds a result counts as just in: its square or dot pops once as it shows.
+const FRESH_SECONDS = 20;
+
+// Whether a time (seconds) is within the last FRESH_SECONDS.
+function justNow(seconds) {
+  return typeof seconds === "number" && Date.now() / 1000 - seconds < FRESH_SECONDS;
 }
 
 // The runs a strip shows.
