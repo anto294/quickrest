@@ -30,6 +30,10 @@
   --radius: 16px;
   --radius-small: 10px;
   --shadow: 0 1px 2px rgb(14 22 38 / 6%), 0 4px 16px rgb(14 22 38 / 4%);
+  /* Motion: short and plain, a tool not a show; none when the system asks for less. */
+  --ease: cubic-bezier(0.2, 0, 0, 1);
+  --quick: 140ms;
+  --calm: 200ms;
   font-family: Inter, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
 }
 
@@ -1004,6 +1008,26 @@ dl.facts dd {
   border-inline-start: 4px solid var(--accent);
   border-radius: var(--radius);
   box-shadow: 0 10px 30px rgb(0 0 0 / 20%);
+  animation: toast-in var(--calm) var(--ease);
+}
+
+/* A toast comes up from below and fades; it fades out when it goes (ui.js, toast()). */
+.toast.leaving {
+  animation: toast-out var(--quick) ease-in forwards;
+}
+
+@keyframes toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(0.6rem);
+  }
+}
+
+@keyframes toast-out {
+  to {
+    opacity: 0;
+    transform: translateY(0.3rem);
+  }
 }
 
 .toast p {
@@ -3786,4 +3810,25 @@ dialog.dialog::backdrop {
   overflow: auto;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+/* ---------------------------
+   Less motion
+   --------------------------- */
+/* The system asks for less motion: nothing moves, every change is at once. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  ::view-transition-group(*),
+  ::view-transition-old(*),
+  ::view-transition-new(*) {
+    animation: none !important;
+  }
 }

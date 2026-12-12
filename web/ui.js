@@ -251,9 +251,18 @@ function toast(text, kind = "info") {
   const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
     icon(kind === "error" ? "error" : kind === "warning" ? "warning" : kind === "ok" ? "check" : "info"),
     el("p", { text }),
-    iconButton("close", t("action.close"), () => node.remove(), "ghost"));
+    iconButton("close", t("action.close"), () => dismiss(node), "ghost"));
   box.append(node);
-  if (kind !== "error") setTimeout(() => node.remove(), 6000);
+  if (kind !== "error") setTimeout(() => dismiss(node), 6000);
+}
+
+// Take a toast away: it fades out first (none when the system asks for less motion).
+function dismiss(node) {
+  if (node.classList.contains("leaving")) return;
+  node.classList.add("leaving");
+  node.addEventListener("animationend", () => node.remove(), { once: true });
+  // No animation ran (none supported, or the toast is not shown): it goes anyway.
+  setTimeout(() => node.remove(), 400);
 }
 
 // A banner at the top of a view.
