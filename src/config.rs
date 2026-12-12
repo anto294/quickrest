@@ -107,6 +107,9 @@ const MAX_URL: usize = 1024;
 pub const MAX_SECRET: usize = 4096;
 /// The largest upload or download limit (KiB/s).
 const MAX_RATE: i64 = 10_000_000;
+/// The most connections restic may open to one storage (0 leaves restic's own: 2 for a
+/// local folder, 5 for the others).
+const MAX_CONNECTIONS: i64 = 64;
 /// The pack sizes restic accepts, in MiB (0 leaves restic's own, 16).
 const PACK_SIZE_MIN: i64 = 4;
 const PACK_SIZE_MAX: i64 = 128;
@@ -483,6 +486,12 @@ pub struct Storage {
     pub limit_upload: i64,
     /// KiB/s, 0 for no limit.
     pub limit_download: i64,
+    /// "HH:MM", or "" (with limit_to): the limits hold only from this time of day to limit_to.
+    pub limit_from: String,
+    /// "HH:MM", or "" (with limit_from): the end of the window of the limits.
+    pub limit_to: String,
+    /// Connections restic opens to it at once, 0 for restic's own.
+    pub connections: i64,
 }
 
 // ---------------------------
@@ -545,6 +554,12 @@ pub struct Repo {
     pub limit_upload: i64,
     /// KiB/s, 0 for no limit (the storage's).
     pub limit_download: i64,
+    /// The window of the limits, "HH:MM" each, or both "" (the storage's).
+    pub limit_from: String,
+    /// The end of the window of the limits (the storage's).
+    pub limit_to: String,
+    /// Connections at once, 0 for restic's own (the storage's).
+    pub connections: i64,
 }
 
 // ---------------------------
@@ -842,6 +857,9 @@ impl Config {
                     verify_schedule: plan.verify_schedule.clone(),
                     limit_upload: storage.limit_upload,
                     limit_download: storage.limit_download,
+                    limit_from: storage.limit_from.clone(),
+                    limit_to: storage.limit_to.clone(),
+                    connections: storage.connections,
                 });
             }
         }
@@ -1095,6 +1113,7 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         secret_names = secret_names_of(&mut check, allowed);
     }
     let default_concurrent = if kind == "local" { 4 } else { 2 };
+    let (limit_from, limit_to) = limit_window_of(&mut check);
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1106,12 +1125,152 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         max_concurrent: check.number("max_concurrent", default_concurrent, 1, MAX_STORAGE_CONCURRENT),
         limit_upload: check.number("limit_upload", 0, 0, MAX_RATE),
         limit_download: check.number("limit_download", 0, 0, MAX_RATE),
+        limit_from,
+        limit_to,
+        connections: check.number("connections", 0, 0, MAX_CONNECTIONS),
     };
     if check.problems.is_empty() {
         Ok(storage)
     } else {
         Err(check.problems)
     }
+}
+
+// ---------------------------
+//   limit_window_of
+// ---------------------------
+/// The window of a storage's limits: two different "HH:MM" times, or both empty (always).
+fn limit_window_of(check: &mut Checker<'_>) -> (String, String) {
+    let from = check.text("limit_from", "", false, 5);
+    let to = check.text("limit_to", "", false, 5);
+    if from.is_empty() && to.is_empty() {
+        return (from, to);
+    }
+    let mut good = true;
+    for (key, value) in [("limit_from", &from), ("limit_to", &to)] {
+        if clock_minutes(value).is_none() {
+            check.problem(key, "time_invalid", Value::Null);
+            good = false;
+        }
+    }
+    if good && from == to {
+        check.problem("limit_to", "window_empty", Value::Null);
+        good = false;
+    }
+    if good { (from, to) } else { (String::new(), String::new()) }
+}
+
+// ---------------------------
+//   clock_minutes
+// ---------------------------
+/// The minutes since midnight of a time of day written "HH:MM" (24 hours).
+pub fn clock_minutes(text: &str) -> Option<u32> {
+    let (hours, minutes) = text.split_once(':')?;
+    if hours.len() != 2 || minutes.len() != 2 || !(hours.bytes().chain(minutes.bytes())).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+// ---------------------------
+//   Limits
+// ---------------------------
+/// The speed limits of a run: restic's own, fixed for the whole run, and the timetable rclone
+/// follows while it runs (RCLONE_BWLIMIT), which changes the limit at the window's edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// KiB/s, 0 for none.
+    pub upload: i64,
+    /// KiB/s, 0 for none.
+    pub download: i64,
+    /// rclone's --bwlimit timetable, "" for none.
+    pub rclone: String,
+}
+
+// ---------------------------
+//   limits_now
+// ---------------------------
+/// The limits of a run that starts at minute now of the day, on a repository of the storage.
+///
+/// Without a window the limits always hold, as restic's. With one, an rclone storage gets a
+/// timetable rclone follows while it runs (a long backup slows down when the window opens and
+/// speeds up when it closes); restic alone cannot change its limits once started, so on the
+/// other kinds the limits hold for a whole run that starts inside the window, and not at all
+/// for one that starts outside it.
+pub fn limits_now(repo: &Repo, now: u32) -> Limits {
+    let (Some(from), Some(to)) = (clock_minutes(&repo.limit_from), clock_minutes(&repo.limit_to)) else {
+        return Limits {
+            upload: repo.limit_upload,
+            download: repo.limit_download,
+            rclone: String::new(),
+        };
+    };
+    if repo.limit_upload == 0 && repo.limit_download == 0 {
+        return Limits::default();
+    }
+    if repo.url.starts_with("rclone:") {
+        let rate = |kib: i64| if kib > 0 { format!("{kib}K") } else { "off".to_string() };
+        return Limits {
+            upload: 0,
+            download: 0,
+            rclone: format!(
+                "{},{}:{} {},off",
+                repo.limit_from,
+                rate(repo.limit_upload),
+                rate(repo.limit_download),
+                repo.limit_to
+            ),
+        };
+    }
+    let inside = if from < to {
+        (from..to).contains(&now)
+    } else {
+        now >= from || now < to
+    };
+    if inside {
+        Limits {
+            upload: repo.limit_upload,
+            download: repo.limit_download,
+            rclone: String::new(),
+        }
+    } else {
+        Limits::default()
+    }
+}
+
+// ---------------------------
+//   download_limit
+// ---------------------------
+/// rclone's --bwlimit for a download from the storage: its download limit, only inside its
+/// window when it has one (a timetable rclone follows while it runs); "" for none.
+pub fn download_limit(storage: &Storage) -> String {
+    if storage.limit_download <= 0 {
+        return String::new();
+    }
+    if storage.limit_from.is_empty() {
+        format!("{}K", storage.limit_download)
+    } else {
+        format!("{},{}K {},off", storage.limit_from, storage.limit_download, storage.limit_to)
+    }
+}
+
+// ---------------------------
+//   connections_option
+// ---------------------------
+/// restic's "-o" option for the connections to a repository at url, or None for restic's own.
+pub fn connections_option(url: &str, connections: i64) -> Option<String> {
+    if connections <= 0 {
+        return None;
+    }
+    let backend = if url.starts_with("rclone:") {
+        "rclone"
+    } else if url.starts_with("rest:") {
+        "rest"
+    } else {
+        "local"
+    };
+    Some(format!("{backend}.connections={connections}"))
 }
 
 // ---------------------------
@@ -1800,6 +1959,105 @@ mod tests {
         assert!(nested("a/b", "a"));
         assert!(nested("a", "a"));
         assert!(!nested("ab", "a"));
+    }
+
+    #[test]
+    fn limits_and_connections() {
+        assert_eq!(clock_minutes("00:00"), Some(0));
+        assert_eq!(clock_minutes("23:59"), Some(1439));
+        for bad in ["24:00", "12:60", "7:00", "07:0", "ab:cd", "0700", "", "+1:00"] {
+            assert_eq!(clock_minutes(bad), None, "{bad}");
+        }
+        let storage = |extra: Value| {
+            let mut data = json!({"name": "Box", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            storage_from_json(&data, "cccc0000", None)
+        };
+        let cloud =
+            storage(json!({"limit_upload": 512, "limit_from": "08:00", "limit_to": "23:00", "connections": 16})).unwrap();
+        assert_eq!(
+            (cloud.limit_from.as_str(), cloud.limit_to.as_str(), cloud.connections),
+            ("08:00", "23:00", 16)
+        );
+        let plain = storage(json!({})).unwrap();
+        assert_eq!((plain.limit_from.as_str(), plain.connections), ("", 0));
+        let codes_of = |extra: Value| {
+            let problems = storage(extra).unwrap_err();
+            problems.iter().map(|p| format!("{} {}", p.field, p.code)).collect::<Vec<_>>()
+        };
+        assert_eq!(codes_of(json!({"limit_from": "08:00"})), vec!["limit_to time_invalid"]);
+        assert_eq!(
+            codes_of(json!({"limit_from": "25:00", "limit_to": "x"})),
+            vec!["limit_from time_invalid", "limit_to time_invalid"]
+        );
+        assert_eq!(
+            codes_of(json!({"limit_from": "08:00", "limit_to": "08:00"})),
+            vec!["limit_to window_empty"]
+        );
+        assert_eq!(codes_of(json!({"connections": 65})), vec!["connections number_range"]);
+
+        let repo = |url: &str, from: &str, to: &str| Repo {
+            id: "r".into(),
+            plan: "p".into(),
+            storage: "s".into(),
+            name: "n".into(),
+            url: url.into(),
+            own_key: false,
+            env_names: Vec::new(),
+            compression: "auto".into(),
+            pack_size: 0,
+            prune_schedule: String::new(),
+            check_schedule: String::new(),
+            check_subset: String::new(),
+            verify_schedule: String::new(),
+            limit_upload: 512,
+            limit_download: 0,
+            limit_from: from.into(),
+            limit_to: to.into(),
+            connections: 0,
+        };
+        let fixed = |u, d| Limits {
+            upload: u,
+            download: d,
+            rclone: String::new(),
+        };
+        // No window: restic's limits, always.
+        assert_eq!(limits_now(&repo("/r", "", ""), 0), fixed(512, 0));
+        assert_eq!(limits_now(&repo("rclone:c:r", "", ""), 0), fixed(512, 0));
+        // An rclone storage: a timetable rclone follows, whenever the run starts.
+        let timed = Limits {
+            upload: 0,
+            download: 0,
+            rclone: "08:00,512K:off 23:00,off".into(),
+        };
+        assert_eq!(limits_now(&repo("rclone:c:r", "08:00", "23:00"), 0), timed);
+        // The others: the limits for a run that starts inside the window, none outside.
+        let day = repo("rest:https://b/r", "08:00", "23:00");
+        assert_eq!(limits_now(&day, 8 * 60), fixed(512, 0));
+        assert_eq!(limits_now(&day, 23 * 60), fixed(0, 0));
+        assert_eq!(limits_now(&day, 7 * 60), fixed(0, 0));
+        let night = repo("/r", "22:00", "06:00");
+        assert_eq!(limits_now(&night, 23 * 60), fixed(512, 0));
+        assert_eq!(limits_now(&night, 60), fixed(512, 0));
+        assert_eq!(limits_now(&night, 12 * 60), fixed(0, 0));
+        let mut none = repo("rclone:c:r", "08:00", "23:00");
+        none.limit_upload = 0;
+        assert_eq!(limits_now(&none, 0), Limits::default());
+
+        assert_eq!(connections_option("rclone:c:r", 16).as_deref(), Some("rclone.connections=16"));
+        assert_eq!(
+            connections_option("rest:https://b/r", 8).as_deref(),
+            Some("rest.connections=8")
+        );
+        assert_eq!(connections_option("/r", 4).as_deref(), Some("local.connections=4"));
+        assert_eq!(connections_option("/r", 0), None);
+
+        let mut down = storage(json!({"limit_download": 1024})).unwrap();
+        assert_eq!(download_limit(&down), "1024K");
+        down.limit_from = "08:00".into();
+        down.limit_to = "18:00".into();
+        assert_eq!(download_limit(&down), "08:00,1024K 18:00,off");
+        assert_eq!(download_limit(&cloud), "");
     }
 
     #[test]

@@ -184,6 +184,8 @@ pub struct Target {
     pub limit_download: i64,
     /// The pack size in MiB, 0 for restic's own.
     pub pack_size: i64,
+    /// The timetable rclone follows for its speed (RCLONE_BWLIMIT), "" for none: not a secret.
+    pub bwlimit: String,
 }
 
 // ---------------------------
@@ -289,6 +291,10 @@ impl Restic {
         env.extend(target.env.clone());
         env.insert("RESTIC_REPOSITORY".into(), target.url.clone());
         env.insert("RESTIC_PASSWORD".into(), target.password.clone());
+        // rclone, started by restic, reads its timetable from the environment it inherits.
+        if !target.bwlimit.is_empty() {
+            env.insert("RCLONE_BWLIMIT".into(), target.bwlimit.clone());
+        }
         if let Some(source) = source {
             env.extend(source.env.clone());
             env.insert("RESTIC_FROM_REPOSITORY".into(), source.url.clone());
@@ -751,6 +757,15 @@ pub mod tests {
         assert_eq!(env["RESTIC_FROM_PASSWORD"], "p2");
         assert_eq!(env["A"], "1");
         assert_eq!(env["PATH"], "/bin");
+        assert!(!env.contains_key("RCLONE_BWLIMIT"));
+        // rclone's timetable goes in its environment, and is not hidden as a secret.
+        let mut slowed = target("rclone:box:repo");
+        slowed.bwlimit = "08:00,512K:off 23:00,off".into();
+        assert_eq!(
+            restic.environment(&slowed, None)["RCLONE_BWLIMIT"],
+            "08:00,512K:off 23:00,off"
+        );
+        assert!(!slowed.secrets().contains(&slowed.bwlimit));
         let outcome = Outcome {
             exit_code: 1,
             ..Outcome::default()

@@ -331,7 +331,7 @@ impl Rclone {
 
     /// Bring path (clean, relative) of remote into dest, a folder of this machine, as it is
     /// there: new and changed files downloaded, those gone from the remote deleted from dest.
-    /// bwlimit is KiB/s (0 for none). Statistics go to on_stats, other messages (redacted) to
+    /// bwlimit is rclone's --bwlimit ("" for none): a speed or a timetable. Statistics go to on_stats, other messages (redacted) to
     /// on_message. A cancel stops rclone and gives the code "cancelled".
     // The parts of a download: all needed, none worth a struct.
     #[allow(clippy::too_many_arguments)]
@@ -340,7 +340,7 @@ impl Rclone {
         remote: &Remote,
         path: &str,
         dest: &Path,
-        bwlimit: i64,
+        bwlimit: &str,
         redact: &Redactor,
         on_stats: OnStats<'_>,
         on_message: OnMessage<'_>,
@@ -353,8 +353,8 @@ impl Rclone {
             "--stats-log-level=NOTICE".into(),
             "--create-empty-src-dirs".into(),
         ];
-        if bwlimit > 0 {
-            args.push(format!("--bwlimit={bwlimit}K"));
+        if !bwlimit.is_empty() {
+            args.push(format!("--bwlimit={bwlimit}"));
         }
         // After "--" neither address is read as an option.
         args.extend([
@@ -618,7 +618,7 @@ pub mod tests {
                 &cloud,
                 "Photos",
                 &copy,
-                512,
+                "512K",
                 &redact,
                 &mut |s| stats.push(s.clone()),
                 &mut |m| messages.push(m.to_string()),
@@ -633,7 +633,7 @@ pub mod tests {
         // The remote is only read: nothing is written there.
         assert!(!root.join("Photos/stale.txt").exists());
         let err = rclone
-            .sync_into(&cloud, "Missing", &copy, 0, &redact, &mut |_| {}, &mut |_| {}, &cancel)
+            .sync_into(&cloud, "Missing", &copy, "", &redact, &mut |_| {}, &mut |_| {}, &cancel)
             .await
             .unwrap_err();
         assert_eq!(err.code, "download_failed");
@@ -645,7 +645,7 @@ pub mod tests {
             dir.path().join("k"),
         );
         let err = absent
-            .sync_into(&cloud, "", &copy, 0, &redact, &mut |_| {}, &mut |_| {}, &cancel)
+            .sync_into(&cloud, "", &copy, "", &redact, &mut |_| {}, &mut |_| {}, &cancel)
             .await
             .unwrap_err();
         assert_eq!(err.code, "rclone_missing");

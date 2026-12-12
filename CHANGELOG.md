@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Storages, Limits: the upload and download limits can hold only between two times of day (for example 08:00 to 23:00, full speed at night). A storage reached through rclone follows them while it runs, so a long backup slows down and speeds up on time; on the others a run keeps what holds when it starts. The download of a plan that backs up a folder of a storage follows the same window. Also there: how many connections restic opens at once to the storage (restic's own is 2 for a local folder, 5 for the others), more for a distant cloud storage.
+
 ### Fixed
 
 - A plan whose backup was still running when its next run was due (a long first backup, a backup resumed after a stop) is no longer shown late once that backup succeeds.

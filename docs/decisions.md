@@ -201,3 +201,10 @@ Listing a repository's snapshots means reading every snapshot file on its storag
 - when asked, with Read again on the Snapshots tab, which also measures the repository's size again (a stats operation), so the page agrees with the repository again.
 
 A list read while an operation ends could miss what that operation did, and would then be kept: a counter goes up at each drop, under a lock, and a list is kept only if the counter is where it was when its reading began. The answer says when the list was read and whether it is the kept one, and the page shows it. Nothing else is kept: folders of a snapshot, a search, a diff are read each time, since they are asked for less often and are larger.
+
+## Limits by time of day, and connections per storage
+
+restic sets its speed limits once, when it starts: a backup that runs all night and into the morning would keep the night's speed. For a storage reached through rclone the window becomes a timetable rclone follows while it runs (`RCLONE_BWLIMIT` in the environment restic gives it: the `-o` options of restic are read as CSV, and a timetable has commas), so the limit changes on time. A local folder or a REST server only has restic's limits: there the limits of a run are those in force when it starts, which the page says.
+
+How many connections restic opens (`<backend>.connections`, 2 for a local folder and 5 for the others by default) is the storage's: on a distant cloud storage each upload waits on the network, and a few more at once fill the line. It is a number, checked (at most 64), never a free option.
+

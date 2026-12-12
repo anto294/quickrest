@@ -42,6 +42,16 @@ pub const UNTESTED: &str = "untested";
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 
 // ---------------------------
+//   minute_of_day
+// ---------------------------
+/// The minutes since midnight now, in the server's time zone.
+fn minute_of_day() -> u32 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
+}
+
+// ---------------------------
 //   StoreError
 // ---------------------------
 /// A change that was not made.
@@ -251,14 +261,16 @@ impl Store {
         if password.is_empty() {
             return Err(KeyMissing);
         }
+        let limits = config::limits_now(repo, minute_of_day());
         Ok(Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
-            options: Vec::new(),
-            limit_upload: repo.limit_upload,
-            limit_download: repo.limit_download,
+            options: config::connections_option(&repo.url, repo.connections).into_iter().collect(),
+            limit_upload: limits.upload,
+            limit_download: limits.download,
             pack_size: repo.pack_size,
+            bwlimit: limits.rclone,
         })
     }
 

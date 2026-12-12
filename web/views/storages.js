@@ -210,13 +210,23 @@ function storageForm(kind, existing, onsaved) {
   const concurrent = numberInput(storage.max_concurrent, 1, 64);
   const up = numberInput(storage.limit_upload, 0, 10000000);
   const down = numberInput(storage.limit_download, 0, 10000000);
-  // Basic mode keeps the limits as they are (the fields still send them), unless a speed is capped.
+  // The window of the limits: both times, or neither (the limits always hold).
+  const from = textInput(storage.limit_from || "", { type: "time" });
+  const to = textInput(storage.limit_to || "", { type: "time" });
+  // restic's own: 2 connections to a local folder, 5 to the others.
+  const connections = numberInput(storage.connections || "", 0, 64,
+    { placeholder: t("storage.connections_default", { count: storage.kind === "local" ? 2 : 5 }) });
+  // Basic mode keeps the limits as they are (the fields still send them), unless one is set.
   const limits = el("details", { class: "advanced" }, el("summary", { text: t("storage.limits") }),
     el("div", { class: "grid-fields" },
       named("max_concurrent", field(t("storage.max_concurrent"), concurrent, t("storage.max_concurrent_help"))),
+      named("connections", field(t("storage.connections"), connections, t("storage.connections_help"))),
       named("limit_upload", field(t("storage.limit_upload"), up, t("storage.limit_help"))),
-      named("limit_download", field(t("storage.limit_download"), down, t("storage.limit_help")))));
-  if (shownOption(!storage.limit_upload && !storage.limit_download)) root.append(limits);
+      named("limit_download", field(t("storage.limit_download"), down, t("storage.limit_help"))),
+      named("limit_from", field(t("storage.limit_from"), from, t("storage.limit_window_help"))),
+      named("limit_to", field(t("storage.limit_to"), to))));
+  const limitsSet = storage.limit_upload || storage.limit_download || storage.connections || storage.limit_from;
+  if (shownOption(!limitsSet)) root.append(limits);
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = {
       name: name.value.trim(),
@@ -224,6 +234,9 @@ function storageForm(kind, existing, onsaved) {
       max_concurrent: Number(concurrent.value) || 1,
       limit_upload: Number(up.value) || 0,
       limit_download: Number(down.value) || 0,
+      limit_from: from.value,
+      limit_to: to.value,
+      connections: Number(connections.value) || 0,
       secrets: {},
     };
     if (location) documentToSend.location = location.value.trim();

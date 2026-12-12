@@ -1345,7 +1345,7 @@ impl Engine {
                 &remote,
                 &plan.source_path,
                 &copy,
-                storage.limit_download,
+                &config::download_limit(&storage),
                 &redact,
                 &mut on_stats,
                 &mut on_message,
