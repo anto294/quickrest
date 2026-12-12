@@ -823,8 +823,9 @@ async function planEditorPage(view, template = "") {
   // The buttons stay at the foot of the screen, however long the step.
   // A plan half written is not lost by going to another page unasked.
   const page = guardForm(el("div", { class: "editor" }));
-  if (imported) page.append(banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) })));
-  page.append(rail, card(null, null, sentenceOf(draft, page), body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
+  // An imported repository: said at the top of the card, in every step.
+  const notice = imported ? [banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) }))] : [];
+  page.append(rail, card(null, null, ...notice, sentenceOf(draft, page), body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
   view.append(page);
   show(0);
 }
