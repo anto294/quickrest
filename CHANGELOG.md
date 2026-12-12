@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-12
+
 ### Added
 
 - Plans, What: a dry run of the plan being written. A click counts what a backup would take, the files and their size folder by folder, less what the filters leave out, and tells the folders that are not there and what cannot be read. It is counted by the engine with the scanner and the filters of restic itself (`quickrest-engine scan`), without a repository and without reading a file; nothing is saved. An admin's, one at a time, at the lowest priority, stopped after a minute (the count is then shown as "at least").
@@ -215,7 +217,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/anto294/quickrest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/anto294/quickrest/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/anto294/quickrest/releases/tag/v0.1.0
