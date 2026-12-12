@@ -13,6 +13,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- The restic console's first line is shorter and wraps, instead of running out of the pane.
 - A plan whose backup was still running when its next run was due (a long first backup, a backup resumed after a stop) is no longer shown late once that backup succeeds.
 
 ### Security

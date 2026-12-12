@@ -3509,8 +3509,10 @@ dialog.dialog::backdrop {
   color: var(--danger);
 }
 
+/* QuickRest's own lines (the welcome, what was skipped) wrap; restic's keep their columns. */
 .console-line.muted {
   color: var(--muted);
+  white-space: pre-wrap;
 }
 
 .console-line-input {
