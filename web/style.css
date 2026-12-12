@@ -19,14 +19,22 @@
   --danger-bg: #fdeceb;
   --info-bg: #e1ecfd;
   --grid: #e6ebf3;
-  --c1: #1e6fe0;
+  /* The series of the charts: none is the accent (kept for what can be clicked), and the
+     first ones stay apart for eyes that mix red and green, or blue and violet. */
+  --c1: #0b8fb0;
   --c2: #e4572e;
-  --c3: #13a57a;
-  --c4: #7c4ddb;
-  --c5: #c98f00;
-  --c6: #0b8fb0;
-  --c7: #d6408b;
+  --c3: #7c4ddb;
+  --c4: #c98f00;
+  --c5: #13a57a;
+  --c6: #d6408b;
+  --c7: #8a5a2b;
   --c8: #6b7a90;
+  /* The kinds of operation, the same on the dashboard and in the activity; none is a color
+     of a status (green, amber, red). */
+  --kind-backup: var(--c1);
+  --kind-prune: var(--c3);
+  --kind-check: var(--c7);
+  --kind-verify: var(--c6);
   --radius: 16px;
   --radius-small: 10px;
   --shadow: 0 1px 2px rgb(14 22 38 / 6%), 0 4px 16px rgb(14 22 38 / 4%);
@@ -57,13 +65,13 @@
     --danger-bg: #2e1517;
     --info-bg: #10223f;
     --grid: #1a2540;
-    --c1: #5b9dff;
+    --c1: #34c8e8;
     --c2: #ff7a4f;
-    --c3: #3ddc97;
-    --c4: #a78bfa;
-    --c5: #f5c242;
-    --c6: #34c8e8;
-    --c7: #f06fae;
+    --c3: #a78bfa;
+    --c4: #f5c242;
+    --c5: #3ddc97;
+    --c6: #f06fae;
+    --c7: #d19a66;
     --c8: #9aa7bc;
     --shadow: none;
   }
@@ -88,13 +96,13 @@
   --danger-bg: #2e1517;
   --info-bg: #10223f;
   --grid: #1a2540;
-  --c1: #5b9dff;
+  --c1: #34c8e8;
   --c2: #ff7a4f;
-  --c3: #3ddc97;
-  --c4: #a78bfa;
-  --c5: #f5c242;
-  --c6: #34c8e8;
-  --c7: #f06fae;
+  --c3: #a78bfa;
+  --c4: #f5c242;
+  --c5: #3ddc97;
+  --c6: #f06fae;
+  --c7: #d19a66;
   --c8: #9aa7bc;
   --shadow: none;
 }
@@ -1642,8 +1650,8 @@ details > summary {
 }
 
 .fill-accent {
-  fill: var(--accent);
-  background: var(--accent);
+  fill: var(--c1);
+  background: var(--c1);
 }
 
 .c1 { stroke: var(--c1); background: var(--c1); }
@@ -1861,22 +1869,22 @@ details > summary {
 
 .day-track .kind-backup,
 .next-list .kind-backup {
-  background: var(--c1);
+  background: var(--kind-backup);
 }
 
 .day-track .kind-prune,
 .next-list .kind-prune {
-  background: var(--c4);
+  background: var(--kind-prune);
 }
 
 .day-track .kind-check,
 .next-list .kind-check {
-  background: var(--c6);
+  background: var(--kind-check);
 }
 
 .day-track .kind-verify,
 .next-list .kind-verify {
-  background: var(--ok);
+  background: var(--kind-verify);
 }
 
 .next-list {
@@ -3074,7 +3082,7 @@ details.more > summary .more-title {
   white-space: nowrap;
   text-align: start;
   color: var(--text);
-  background: color-mix(in srgb, var(--c1) 22%, transparent);
+  background: color-mix(in srgb, var(--kind-backup) 22%, transparent);
   border: 0;
   justify-content: flex-start;
 }
@@ -3085,26 +3093,26 @@ button.event:hover {
 
 .event.planned {
   background: none;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--c1) 60%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kind-backup) 60%, transparent);
 }
 
 .event.kind-prune,
 .legend .kind-prune {
-  background: color-mix(in srgb, var(--c4) 22%, transparent);
+  background: color-mix(in srgb, var(--kind-prune) 22%, transparent);
 }
 
 .event.kind-check,
 .legend .kind-check {
-  background: color-mix(in srgb, var(--c3) 22%, transparent);
+  background: color-mix(in srgb, var(--kind-check) 22%, transparent);
 }
 
 .event.kind-verify,
 .legend .kind-verify {
-  background: color-mix(in srgb, var(--c5) 22%, transparent);
+  background: color-mix(in srgb, var(--kind-verify) 22%, transparent);
 }
 
 .legend .kind-backup {
-  background: color-mix(in srgb, var(--c1) 40%, transparent);
+  background: color-mix(in srgb, var(--kind-backup) 40%, transparent);
 }
 
 .event.failed {
