@@ -45,6 +45,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - New plan: back and next stay at the foot of the screen with the step one is on; a step seen is ticked when it has what it needs, marked when something is missing.
 - The sidebar marks the page one is on with a bar of the accent. The logo's spark marks the first steps and the login card, and the login has a night-blue glow behind it.
 - A button whose action takes a moment shows a spinner and takes no second click, and is ticked when it queued or saved something. A plan's last backup, its size and the dashboard's figures light up once when they change by themselves. Folded parts open by sliding, and the line under the tab chosen slides to the next.
+- An operation's details name its summary in words, give a hint for the commonest errors (the storage does not answer, its certificate, a permission, no room, a wrong key, a lock) with a button to act on it, color the lines of the log that failed or warn, copy the log, and run the plan again.
+- Dashboard: the next 24 hours show the runs of one kind at the same time as one row ("03:00 · Backup · 6 plans"); the status has a bar of its tone on its start, with a light tint on a light page. A failed square is striped and a warning dotted, so neither is told by color alone.
+- Search (Ctrl K): with nothing typed it shows the plans failing first and the last pages opened, each result with its state.
+- A panel with changes not saved asks before closing, going to another page or leaving the site. A new storage shows the most used kinds first.
+- A run asked for says so with a button to open it. The browser's tab says how far a backup is, or how many plans fail, with a red dot on its icon.
+- "3 minutes ago" moves on with the clock in the lists, without drawing the page again; long tables scroll under a header that stays (printed whole). A button that deletes has a red focus ring from the keyboard.
 
 ### Fixed
 
