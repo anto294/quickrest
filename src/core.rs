@@ -203,6 +203,12 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         updates,
         config_dir: config_dir.clone(),
         started: crate::history::now(),
+        declared: Arc::new(crate::declared::Declared::new(
+            declared_path(env)?,
+            crate::declared::Secrets {
+                credentials: env.get("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()).map(PathBuf::from),
+            },
+        )),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -236,6 +242,44 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         gateway,
         config_dir,
     })
+}
+
+// ---------------------------
+//   declared_path
+// ---------------------------
+/// The file of the configuration as code (CONFIG_AS_CODE), if set: an absolute path.
+fn declared_path(env: &Env) -> Result<Option<PathBuf>, String> {
+    match env_text(env, "CONFIG_AS_CODE") {
+        "" => Ok(None),
+        path if path.starts_with('/') && !path.ends_with('/') => Ok(Some(PathBuf::from(path))),
+        path => Err(format!("CONFIG_AS_CODE must be the absolute path of a file, not {path}")),
+    }
+}
+
+// ---------------------------
+//   follow_declared
+// ---------------------------
+/// Apply the configuration as code now, then at each SIGHUP (systemctl reload), until stop.
+async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
+    let mut hangups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    if parts.declared.path.is_none() {
+        // Without a file a reload has nothing to read: it is only logged.
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                Some(()) = async { hangups.as_mut()?.recv().await } => {
+                    parts.logs.add(SOURCE_QUICKREST, "Reload asked: CONFIG_AS_CODE is not set, nothing to read");
+                }
+            }
+        }
+    }
+    parts.declared.run(&parts, "start").await;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            Some(()) = async { hangups.as_mut()?.recv().await } => parts.declared.run(&parts, "reload").await,
+        }
+    }
 }
 
 // ---------------------------
@@ -327,6 +371,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         parts.engine.resume().await;
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
+    let declared = tokio::spawn(follow_declared(Arc::clone(&parts), stop.clone()));
     let releases = tokio::spawn(Arc::clone(&parts.updates).run(Arc::clone(&parts.logs), stop.clone()));
     let mut server = None;
     if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
@@ -342,6 +387,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     }
     let _ = scheduled.await;
     let _ = releases.await;
+    let _ = declared.await;
     parts.engine.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {

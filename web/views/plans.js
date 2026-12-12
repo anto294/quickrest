@@ -179,6 +179,7 @@ function planRow(plan) {
     el("div", { class: "plan-main" },
       el("div", { class: "plan-title" }, link(`#/plans/${plan.id}`, el("strong", { text: plan.name })), stateChip(plan.id),
         ...(plan.tags || []).map((tag) => el("span", { class: "tag", text: tag })),
+        fromFile("plans", plan.name) ? fromFileBadge() : null,
         plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null,
         boardPlan(plan.id).rpo_met === false ? el("span", { class: "badge warn", title: t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }), text: t("plan.rpo_missed") }) : null),
       el("p", { class: "muted small ellipsis" }, icon("folder"), planWhat(plan), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
@@ -191,9 +192,12 @@ function planRow(plan) {
       button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "secondary small", "play"),
       menu(t("action.more"), [
         [t("action.open"), "eye", () => go(`plans/${plan.id}`)],
-        [t("action.edit"), "edit", () => editPlanPanel(plan)],
-        plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
-        [t("action.delete"), "trash", () => deletePlan(plan), "danger"],
+        // A plan of the file of configuration as code is changed there only.
+        ...(fromFile("plans", plan.name) ? [] : [
+          [t("action.edit"), "edit", () => editPlanPanel(plan)],
+          plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
+          [t("action.delete"), "trash", () => deletePlan(plan), "danger"],
+        ]),
       ])));
 }
 

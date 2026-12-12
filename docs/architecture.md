@@ -40,6 +40,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `appendonly.rs` | Whether a REST server refuses deletions (append-only), asked without deleting anything |
 | `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
 | `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
+| `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |

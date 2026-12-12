@@ -29,6 +29,7 @@ The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 - **Concurrency limits** per storage and for the whole node.
 - **One global encryption key**, which any plan can replace with its own, and a **recovery kit** to save at first start.
 - **Backups resumed** after a restart, rotating checks and automatic restore tests.
+- **Configuration as code**: plans, storages and settings can come from a YAML file kept in git and deployed with Ansible, applied at start and at each `systemctl reload`, checked first with `quickrest config check` ([docs/config-as-code.md](docs/config-as-code.md)). Without it, the page does everything.
 - **API first**: everything the page does goes through a versioned JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
 
 Most of this is in place; the multi-node dashboard and the rest still to come are in the roadmap.
@@ -134,6 +135,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `AUDIT_SYSLOG` | unset | Syslog server every line of the audit also goes to, for a SIEM: `udp://host:514`, `tcp://host:601` or `tls://host:6514` (RFC 5424; TLS checked against the system's certificate authorities) |
 | `SECRETS_KEY` | unset | Seal the secrets at rest (secrets.json, the copies of the state, rclone.conf) with a key kept elsewhere: `systemd-creds` (the service's credential `quickrest-secrets`, sealed by the TPM2 with `systemd-creds encrypt`), `file:/path` (a Docker or Kubernetes secret: 32 random bytes or more), `vault` (HashiCorp Vault's or OpenBao's transit engine), `none` to unseal. Unset, the files stay as they are. Settings, Keys shows the steps |
 | `VAULT_ADDR` | unset | For `SECRETS_KEY=vault`: Vault's address (https, or http to this machine only). With `VAULT_TOKEN_FILE`, or `VAULT_ROLE_ID` and `VAULT_SECRET_ID_FILE` (an AppRole: its token is revoked once the key is had); a file named without a leading `/` is a systemd credential. Optional: `VAULT_TRANSIT_MOUNT` (`transit`), `VAULT_TRANSIT_KEY` (`quickrest`), `VAULT_NAMESPACE`, `VAULT_AUTH_MOUNT` (`approle`), `VAULT_CACERT` |
+| `CONFIG_AS_CODE` | unset | A YAML file of plans, storages and settings, applied at start and at each reload (`systemctl reload quickrest`); what it names is read-only in the page. See [docs/config-as-code.md](docs/config-as-code.md) |
 | `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
 | `UPDATE_CHECK` | `true` | Ask GitHub once a day for the latest release, and say in the page when a newer one is out |

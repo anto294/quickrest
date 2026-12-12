@@ -30,7 +30,8 @@ function planHead(plan) {
 // in the editor's section.
 function factCard(plan, section, label, value, note) {
   return el("section", { class: "card fact" },
-    el("div", { class: "fact-head" }, el("span", { text: label }), section ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
+    // A plan of the file of configuration as code is changed there only.
+    el("div", { class: "fact-head" }, el("span", { text: label }), section && !fromFile("plans", plan.name) ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
     el("div", { class: "fact-value" }, value),
     note ? el("div", { class: "muted small fact-note" }, note) : null);
 }
@@ -447,20 +448,22 @@ async function planPage(view, id, tab) {
     view.append(empty("plans", t("plan.not_found")));
     return;
   }
+  const declaredPlan = fromFile("plans", plan.name);
   setHeader(plan.name, ["plans", t("nav.plans")],
     button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play"),
-    button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
+    declaredPlan ? null : button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
     button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
     menu(t("action.more"), [
-      plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
+      declaredPlan ? null : plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
       plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
       advancedMode() ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
-      [t("action.delete"), "trash", async () => {
+      declaredPlan ? null : [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],
     ]));
   const banners = document.getElementById("banners");
-  if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
+  if (fromFile("plans", plan.name)) banners.append(fromFileBanner("plan"));
+  if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
   for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {
     banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),

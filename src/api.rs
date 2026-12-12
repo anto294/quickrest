@@ -133,6 +133,8 @@ pub struct Parts {
     pub config_dir: PathBuf,
     /// When the core started (seconds).
     pub started: f64,
+    /// The configuration as code (CONFIG_AS_CODE) and its last reading.
+    pub declared: Arc<crate::declared::Declared>,
 }
 
 // ---------------------------
@@ -368,6 +370,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/cron", get(get_cron))
         .route("/api/v1/dashboard", get(get_dashboard))
         .route("/api/v1/report", get(get_report))
+        .route("/api/v1/declared/export", get(get_declared_export))
         .route("/api/v1/calendar", get(get_calendar))
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
@@ -464,6 +467,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "log_seq": parts.logs.last_seq(),
         "zone": zone,
         "update": update,
+        "declared": parts.declared.status(),
     }))
     .into_response()
 }
@@ -529,6 +533,13 @@ async fn put_settings(State(app): State<App>, body: Bytes) -> Response {
         Ok(data) => data,
         Err(response) => return response,
     };
+    // The settings the file names keep its values: one sent otherwise is refused.
+    let current = serde_json::to_value(&app.parts.store.config().settings).unwrap_or_default();
+    for key in app.parts.declared.settings() {
+        if data.get(&key).is_some_and(|v| Some(v) != current.get(&key) && !v.is_null()) {
+            return error(409, "managed_by_file");
+        }
+    }
     match app.parts.store.save_settings(&data).await {
         Ok(settings) => {
             app.parts.engine.resize();
@@ -1377,6 +1388,11 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(data) => data,
         Err(response) => return response,
     };
+    let named = |name: &str| app.parts.declared.names("storages", name);
+    let current = id.and_then(|id| app.parts.store.config().storage(id).map(|s| s.name.clone()));
+    if current.as_deref().is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
+        return error(409, "managed_by_file");
+    }
     let data = match sign_in(&app.parts, data).await {
         Ok(data) => data,
         Err(response) => return response,
@@ -1385,9 +1401,18 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
     };
-    // Its repositories may now be somewhere else (a new location, other options).
-    let repos: Vec<String> = app
-        .parts
+    let tested = storage_saved(&app.parts, &storage).await;
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
+}
+
+// ---------------------------
+//   storage_saved
+// ---------------------------
+/// After a storage is saved (from the page or the file): its repositories' snapshots read
+/// again (they may be somewhere else now), and the storage tested: the test's result.
+pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Value {
+    let repos: Vec<String> = parts
         .store
         .config()
         .repos
@@ -1395,10 +1420,8 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         .filter(|r| r.storage == storage.id)
         .map(|r| r.id.clone())
         .collect();
-    app.parts.engine.drop_snapshot_lists(repos).await;
-    let tested = test_storage_now(&app.parts, &storage.id).await;
-    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
+    parts.engine.drop_snapshot_lists(repos).await;
+    test_storage_now(parts, &storage.id).await
 }
 
 // ---------------------------
@@ -1553,6 +1576,11 @@ async fn get_storage_folders(
 // ---------------------------
 /// Remove a storage; its data stays.
 async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if let Some(storage) = app.parts.store.config().storage(&id)
+        && app.parts.declared.names("storages", &storage.name)
+    {
+        return error(409, "managed_by_file");
+    }
     match app.parts.store.delete_storage(&id).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => store_error(&app.parts, err),
@@ -1591,17 +1619,47 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: 
         Ok(data) => data,
         Err(response) => return response,
     };
-    let before: HashMap<String, String> = parts
+    let named = |name: &str| parts.declared.names("plans", name);
+    let current = id.and_then(|id| parts.store.config().plan(id).map(|p| p.name.clone()));
+    if current.as_deref().is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
+        return error(409, "managed_by_file");
+    }
+    let before = repo_urls(parts);
+    let plan = match parts.store.save_plan_as(id, &data, reauthenticated).await {
+        Ok(plan) => plan,
+        Err(err) => return store_error(parts, err),
+    };
+    let tested = plan_saved(parts, &plan, &before).await;
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
+}
+
+// ---------------------------
+//   repo_urls
+// ---------------------------
+/// The address of each repository in force (ID -> URL): taken before a plan is saved, to
+/// tell its new repositories after.
+pub fn repo_urls(parts: &Parts) -> HashMap<String, String> {
+    parts
         .store
         .config()
         .repos
         .iter()
         .map(|r| (r.id.clone(), r.url.clone()))
-        .collect();
-    let plan = match parts.store.save_plan_as(id, &data, reauthenticated).await {
-        Ok(plan) => plan,
-        Err(err) => return store_error(parts, err),
-    };
+        .collect()
+}
+
+// ---------------------------
+//   plan_saved
+// ---------------------------
+/// After a plan is saved (from the page or the file): its local copy dropped when it no
+/// longer needs one, its snapshots read again, and its repositories tested, a new one (or one
+/// at a new address, not in before) created when there is none. The tests' results.
+pub async fn plan_saved<S: std::hash::BuildHasher>(
+    parts: &Arc<Parts>,
+    plan: &crate::config::Plan,
+    before: &HashMap<String, String, S>,
+) -> Value {
     // A plan back to folders of this machine needs its local copy no more.
     parts.engine.tidy_copies(None).await;
     let repos: Vec<(String, String)> = parts
@@ -1622,8 +1680,7 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: 
         let init = before.get(&repo_id) != Some(&url);
         tested.insert(repo_id.clone(), test_and_record(parts, &repo_id, init).await);
     }
-    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
+    Value::Object(tested)
 }
 
 // ---------------------------
@@ -1631,8 +1688,24 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: 
 // ---------------------------
 /// Remove a plan; its snapshots stay.
 async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response {
-    let repos: Vec<String> = app
-        .parts
+    if let Some(plan) = app.parts.store.config().plan(&id)
+        && app.parts.declared.names("plans", &plan.name)
+    {
+        return error(409, "managed_by_file");
+    }
+    match plan_deleted(&app.parts, &id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => store_error(&app.parts, err),
+    }
+}
+
+// ---------------------------
+//   plan_deleted
+// ---------------------------
+/// Remove a plan (from the page or the file), and what it kept here: its snapshot lists, its
+/// local copy. Its snapshots stay.
+pub async fn plan_deleted(parts: &Arc<Parts>, id: &str) -> Result<(), StoreError> {
+    let repos: Vec<String> = parts
         .store
         .config()
         .repos
@@ -1640,14 +1713,10 @@ async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response
         .filter(|r| r.plan == id)
         .map(|r| r.id.clone())
         .collect();
-    match app.parts.store.delete_plan(&id).await {
-        Ok(()) => {
-            app.parts.engine.drop_snapshot_lists(repos).await;
-            app.parts.engine.tidy_copies(Some(&id)).await;
-            Json(json!({"ok": true})).into_response()
-        }
-        Err(err) => store_error(&app.parts, err),
-    }
+    parts.store.delete_plan(id).await?;
+    parts.engine.drop_snapshot_lists(repos).await;
+    parts.engine.tidy_copies(Some(id)).await;
+    Ok(())
 }
 
 // ---------------------------
@@ -2217,6 +2286,16 @@ fn storage_space(storage: &crate::config::Storage, history: &History) -> rusqlit
     } else {
         Value::Null
     })
+}
+
+// ---------------------------
+//   get_declared_export
+// ---------------------------
+/// The configuration in force as the YAML of a file of configuration as code (no secret).
+async fn get_declared_export(State(app): State<App>) -> Response {
+    let config = app.parts.store.config();
+    let text = crate::declared::export(&config, &config.settings.instance_name);
+    ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], text).into_response()
 }
 
 // ---------------------------
@@ -3072,6 +3151,11 @@ pub mod tests {
 
     /// Start a core API on a store in dir (global key set), with peers.
     pub async fn start(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool) -> Core {
+        start_with(dir, peers, protect, None).await
+    }
+
+    /// Start a core API as start does, its configuration as code in declared.
+    pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
         let store = Arc::new(store_in(dir));
         if store.broken().is_none() {
             store.set_global_key("global-key-123").await.unwrap();
@@ -3111,6 +3195,7 @@ pub mod tests {
             ),
             config_dir: dir.to_path_buf(),
             started: history::now(),
+            declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
         });
         let socket = dir.join("core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -4815,6 +4900,141 @@ pub mod tests {
         assert!(config["snapshots_possible"].is_boolean());
         assert!(config["staging"]["path"].as_str().unwrap().ends_with("/staging"));
         assert!(config["staging"]["free"].as_u64().is_some());
+        core.stop.cancel();
+    }
+
+    /// The file of the configuration as code is applied through the page's saves, again to
+    /// no change; what it names is refused from the page; a problem applies nothing;
+    /// exclusive mode removes what it does not name.
+    #[tokio::test]
+    async fn configuration_as_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quickrest.yaml");
+        let ntfy = dir.path().join("ntfy");
+        std::fs::write(&ntfy, "https://ntfy.example/backups\n").unwrap();
+        let disk = dir.path().join("repos/disk");
+        std::fs::create_dir_all(&disk).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let write = |schedule: &str, extra: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    "version: 1\n{extra}settings:\n  instance_name: Office\n  notify_url: {{file: {}}}\nstorages:\n  - name: Disk\n    kind: local\n    location: {}\nplans:\n  - name: Docs\n    storage: Disk\n    path: docs\n    paths: [{data}]\n    schedule: \"{schedule}\"\n    retention: {{keep_daily: 3}}\n",
+                    ntfy.display(),
+                    disk.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("0 3 * * *", "");
+        let core = start_with(dir.path(), None, false, Some(file.clone())).await;
+        let declared = Arc::clone(&core.parts.declared);
+        declared.run(&core.parts, "test").await;
+        assert_eq!(declared.status()["state"], "applied", "{}", declared.status());
+        let config = core.parts.store.config();
+        let storage = config.storages.iter().find(|s| s.name == "Disk").unwrap().clone();
+        let plan = config.plans.iter().find(|p| p.name == "Docs").unwrap().clone();
+        assert_eq!((plan.storage.as_str(), plan.retention.keep_daily), (storage.id.as_str(), 3));
+        assert_eq!(config.settings.instance_name, "Office");
+        assert_eq!(core.parts.store.vault().notify_url(), "https://ntfy.example/backups");
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.text.contains("Configuration as code applied"))
+        );
+
+        // Again: nothing changes.
+        declared.run(&core.parts, "test").await;
+        assert_eq!(declared.status()["state"], "unchanged");
+
+        // The page may not change what the file names.
+        let (status, _, body) = call(
+            &core.socket,
+            "PUT",
+            &format!("/api/v1/plans/{}", plan.id),
+            &[],
+            &json!({"name": "Docs", "storage": storage.id, "path": "docs", "paths": [data]}).to_string(),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("managed_by_file")));
+        assert_eq!(
+            call(&core.socket, "DELETE", &format!("/api/v1/storages/{}", storage.id), &[], "")
+                .await
+                .0,
+            409
+        );
+        assert_eq!(
+            call(
+                &core.socket,
+                "PUT",
+                "/api/v1/settings",
+                &[],
+                &json!({"instance_name": "Home"}).to_string()
+            )
+            .await
+            .0,
+            409
+        );
+        assert_eq!(
+            call(
+                &core.socket,
+                "PUT",
+                "/api/v1/settings",
+                &[],
+                &json!({"instance_name": "Office", "ui_mode": "advanced"}).to_string()
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/declared/export", &[], "").await;
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("name: Docs"));
+
+        // A change of the file changes the plan, its ID kept.
+        write("0 2 * * *", "");
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "applied");
+        let changed = core.parts.store.config().plan(&plan.id).unwrap().clone();
+        assert_eq!(changed.schedule, "0 2 * * *");
+
+        // A problem: nothing is applied.
+        write("0 1 * * *", "colour: blue\n");
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "refused");
+        assert_eq!(core.parts.store.config().plan(&plan.id).unwrap().schedule, "0 2 * * *");
+        // A file that does not read keeps what it named its own.
+        std::fs::write(&file, "plans: [\n").unwrap();
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "refused");
+        assert!(
+            declared.names("plans", "Docs") && declared.names("storages", "Disk"),
+            "{}",
+            declared.status()
+        );
+
+        // Exclusive: a plan made in the page goes, its backups stay.
+        let other =
+            crate::store::tests::plan_on(&core.parts.store, dir.path(), &storage.id, "other", json!({"name": "Other"})).await;
+        write("0 2 * * *", "mode: exclusive\n");
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "applied", "{}", declared.status());
+        assert!(core.parts.store.config().plan(&other.id).is_none());
+        assert!(core.parts.store.config().plan(&plan.id).is_some());
+
+        // A file others may write is refused.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        declared.run(&core.parts, "reload").await;
+        assert!(
+            declared.status()["problems"][0]
+                .as_str()
+                .unwrap()
+                .contains("written by others")
+        );
         core.stop.cancel();
     }
 }

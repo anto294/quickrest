@@ -349,6 +349,44 @@ function notifyPanel() {
 //   Tabs
 // ---------------------------
 
+// Download the configuration in force as the YAML of a file of configuration as code.
+async function downloadDeclared() {
+  let response;
+  try {
+    response = await fetch("/api/v1/declared/export", { headers: { "X-Requested-With": "fetch" } });
+  } catch {
+    response = null;
+  }
+  if (!response || !response.ok) {
+    toast(t("error.network"), "error");
+    return;
+  }
+  saveFile(await response.text(), "quickrest.yaml", "application/yaml");
+}
+
+// The class of the state of the last reading of the file.
+function declaredClass(state) {
+  if (state === "applied" || state === "unchanged") return "ok";
+  return state === "pending" || state === "applying" ? "late" : "failing";
+}
+
+// Configuration as code: the file, what its last reading made, and the configuration in
+// force as YAML to start one from.
+function declaredGroup() {
+  const status = declared();
+  const download = button(t("action.download_yaml"), downloadDeclared, "secondary small", "download");
+  if (!status) return settingGroup("file", t("declared.title"), settingRow(t("declared.title"), t("declared.help_unset"), download));
+  const at = status.at ? el("span", { title: when(status.at), text: `${t(`declared.why_${status.why}`)} · ${relative(status.at)}` }) : null;
+  return settingGroup("file", t("declared.title"),
+    settingRow(t("declared.file"), t("declared.help_set"), inline(
+      el("span", { class: "mono small", text: status.file }),
+      el("span", { class: `state ${declaredClass(status.state)}`, text: t(`declared.state_${status.state}`) }),
+      download)),
+    at ? settingRow(t("declared.last"), t("declared.reload"), at) : null,
+    (status.problems || []).length ? banner("error", status.problems.join("\n")) : null,
+    (status.changes || []).length ? more(t("declared.changes", { count: status.changes.length }), "", el("pre", { class: "log", text: status.changes.join("\n") })) : null);
+}
+
 // General: operations at once, notifications; what the environment sets, folded.
 function generalPane(pane) {
   const s = STATE.config.settings;
@@ -379,6 +417,8 @@ function generalPane(pane) {
     settingGroup("bell", t("settings.notifications"),
       settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
     settingGroup("download", t("settings.updates"), updateRow()),
+    // Configuration as code is of advanced mode, unless a file is in force.
+    (advanced || declared()) && declaredGroup(),
     error,
     advanced && more(t("settings.environment"), t("help.environment"),
       facts([

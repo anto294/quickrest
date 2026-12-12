@@ -56,6 +56,31 @@ async function loadStatus() {
   return true;
 }
 
+// ---------------------------
+//   Configuration as code
+// ---------------------------
+
+// What the file of configuration as code made at its last reading; null without one.
+function declared() {
+  return (STATE.status && STATE.status.declared) || null;
+}
+
+// Whether the file names the item of kind ("plans", "storages") called name.
+function fromFile(kind, name) {
+  const status = declared();
+  return Boolean(status && (status[kind] || []).includes(name));
+}
+
+// The badge of an item the file names.
+function fromFileBadge() {
+  return el("span", { class: "badge info", title: t("declared.badge_help", { file: declared().file }), text: t("declared.badge") });
+}
+
+// The banner over an item of kind ("plan", "storage") the file names: changed there only.
+function fromFileBanner(kind) {
+  return banner("info", t(`declared.${kind}_banner`, { file: declared().file }));
+}
+
 // Read the dashboard of the last 90 days.
 async function loadBoard() {
   const answer = await api("GET", "/api/v1/dashboard?days=90");
@@ -199,10 +224,17 @@ async function refresh() {
 async function tick() {
   if (document.hidden) return;
   const before = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
+  const readBefore = declared() && declared().at;
   await loadStatus();
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
-  if (before !== after) await Promise.all([loadBoard(), loadConfig()]);
+  // The file of configuration as code read again (a reload) may have changed anything.
+  const reread = (declared() && declared().at) !== readBefore;
+  if (before !== after || reread) await Promise.all([loadBoard(), loadConfig()]);
   if (busy()) return;
+  if (reread) {
+    await render();
+    return;
+  }
   // The plan list redraws its own rows (data-live), so a search being typed keeps its focus.
   if (before !== after && (STATE.route.name === "dashboard" || (STATE.route.name === "plans" && STATE.route.id))) {
     await render();

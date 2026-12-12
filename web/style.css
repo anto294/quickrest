@@ -1062,6 +1062,12 @@ dl.facts dd {
   border-color: transparent;
 }
 
+.inline-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+}
+
 .badge.info {
   color: var(--accent);
   background: color-mix(in srgb, var(--accent) 12%, transparent);

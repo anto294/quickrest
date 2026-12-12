@@ -15,6 +15,10 @@ function attentionBanners() {
   if (status.broken) list.push(banner("error", t("check.broken")));
   for (const check of status.checks || []) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
+  const file = declared();
+  if (file && ["refused", "failed", "missing"].includes(file.state)) {
+    list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/general"), "secondary")));
+  }
   const update = updateBanner();
   if (update) list.push(update);
   // The plans out of their recovery point objective, with the report.
