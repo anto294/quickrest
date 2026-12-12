@@ -182,12 +182,13 @@ fn mine(approval: &Approval, me: &str) -> Value {
 //   person
 // ---------------------------
 /// Who someone is, for "not the same person": a person of the provider by issuer and
-/// subject, anyone else by kind and name.
+/// subject, the main account by its kind alone (there is one, and it may rename itself:
+/// under a new name it is still the same person), anyone else by kind and name.
 pub fn person(who: &Identity) -> String {
-    if who.kind == Kind::Sso {
-        format!("sso {}", who.subject)
-    } else {
-        format!("{:?} {}", who.kind, who.name)
+    match who.kind {
+        Kind::Sso => format!("sso {}", who.subject),
+        Kind::Owner => "Owner".to_string(),
+        _ => format!("{:?} {}", who.kind, who.name),
     }
 }
 
@@ -518,7 +519,20 @@ mod tests {
         assert_eq!(shown["login"]["user"], "••••••");
         assert_eq!(shown["login"]["port"], 22);
         assert_eq!(shown["address"], "http://nas.lan/");
+    }
 
+    /// The main account renamed is still the one who asked.
+    #[test]
+    fn the_owner_is_one_person() {
+        let dir = tempfile::tempdir().unwrap();
+        let approvals = Approvals::new(dir.path(), &Env::new());
+        let (before, after) = (someone("admin", Kind::Owner, true), someone("admin2", Kind::Owner, true));
+        let Gate::Asked(asked, true) = approvals.gate(&before, "POST", "/api/v1/key", b"{}", "") else {
+            panic!("asked")
+        };
+        let id = asked["id"].as_str().unwrap();
+        assert_eq!(approvals.approve(id, &after, "").unwrap_err(), "approval_own");
+        assert_eq!(approvals.waiting(&after), 0);
     }
 
     #[test]
