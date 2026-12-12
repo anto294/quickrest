@@ -91,8 +91,6 @@ pub const FORGET_MAX: usize = 200;
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// The largest request body.
 pub const MAX_BODY: usize = 256 * 1024;
-/// Most backups the dashboard reads.
-const DASHBOARD_ROWS: i64 = 50_000;
 /// The latest timestamp the calendar takes (year 9999).
 const MAX_STAMP: i64 = 253_402_300_799;
 /// Most entries a storage's folder listing reads.
@@ -2078,16 +2076,7 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
     let history = Arc::clone(&app.parts.history);
     let now = history::now();
     let found = blocking(move || {
-        #[allow(clippy::cast_precision_loss)]
-        let since = now - (days * 86400) as f64;
-        let backups = history.ended_since(BACKUP, since, DASHBOARD_ROWS)?;
-        let mut last = BTreeMap::new();
-        for plan in &config.plans {
-            let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
-            let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
-            last.insert(plan.id.clone(), (ended, good));
-        }
-        let mut summary = dashboard::summary(&config, &backups, &last, now, days);
+        let mut summary = dashboard::collect(&config, &history, now, days)?;
         // The last size measured of each plan's repository, older than the range too, and
         // what it would take without compression.
         for entry in summary["plans"].as_array_mut().into_iter().flatten() {

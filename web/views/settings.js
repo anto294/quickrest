@@ -236,6 +236,7 @@ async function saveSettings(changes, root, error) {
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
+    summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT,
     ...changes,
   };
   const answer = await api("PUT", "/api/v1/settings", body);
@@ -247,6 +248,16 @@ async function saveSettings(changes, root, error) {
   for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
   await refresh();
   return true;
+}
+
+// When the summary of the week goes, unless the settings say otherwise: Mondays at 08:00.
+const SUMMARY_DEFAULT = "0 8 * * 1";
+
+// The choices of when the summary goes: weekly, daily, never, and the one saved if another.
+function summaryChoices(saved) {
+  const choices = [SUMMARY_DEFAULT, "0 8 * * *", ""];
+  if (!choices.includes(saved)) choices.unshift(saved);
+  return choices.map((cron) => [cron, cron ? describeSchedule(cron) : t("schedule.never")]);
 }
 
 // Where notifications go now, in a few words.
@@ -266,6 +277,7 @@ function notifyPanel() {
   const s = STATE.config.settings;
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
+  const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
   const url = secretInput(s.notify_set);
   const host = textInput(s.email_host || "", { placeholder: "smtp.example.com", spellcheck: "false" });
   const port = numberInput(s.email_port || 465, 1, 65535);
@@ -301,7 +313,7 @@ function notifyPanel() {
   };
   draw();
   const save = async () => {
-    const changes = { notify_format: format, notify_on: on.value };
+    const changes = { notify_format: format, notify_on: on.value, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
       if (password.value) changes.email_password = password.value;
@@ -317,6 +329,7 @@ function notifyPanel() {
     } }))),
     details,
     named("notify_on", field(t("settings.notify_on"), on)),
+    named("summary_schedule", field(t("settings.summary_schedule"), summary, t("settings.summary_schedule_help"))),
     error,
     el("div", { class: "actions" },
       button(t("action.notify_test"), async () => {

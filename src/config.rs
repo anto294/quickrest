@@ -60,6 +60,8 @@ const MAX_EMAIL_TO: usize = 10;
 const MAX_INSTANCE_NAME: usize = 60;
 /// When the copies of quickrest's own state are made, by default: every night at 00:15.
 pub const STATE_COPY_SCHEDULE: &str = "15 0 * * *";
+/// When the summary of the week is sent where the notifications go: Mondays at 08:00.
+pub const SUMMARY_SCHEDULE: &str = "0 8 * * 1";
 /// How many copies of the state are kept, by default.
 pub const STATE_COPIES: i64 = 14;
 /// The most copies of the state kept.
@@ -759,6 +761,8 @@ pub struct Settings {
     pub state_copy_schedule: String,
     /// How many of those copies are kept; 0 makes none.
     pub state_copies: i64,
+    /// When a summary of the last week is sent where the notifications go (cron), empty for never.
+    pub summary_schedule: String,
     /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
     /// "advanced" (every option), or "" until chosen at the first login.
     pub ui_mode: String,
@@ -785,6 +789,7 @@ impl Default for Settings {
             email_to: Vec::new(),
             state_copy_schedule: STATE_COPY_SCHEDULE.into(),
             state_copies: STATE_COPIES,
+            summary_schedule: SUMMARY_SCHEDULE.into(),
             ui_mode: String::new(),
         }
     }
@@ -1756,6 +1761,11 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
             STATE_COPY_SCHEDULE.into()
         },
         state_copies: check.number("state_copies", STATE_COPIES, 0, MAX_STATE_COPIES),
+        summary_schedule: if data.contains_key("summary_schedule") {
+            check.cron("summary_schedule")
+        } else {
+            SUMMARY_SCHEDULE.into()
+        },
         ui_mode: check.choice("ui_mode", "", UI_MODES),
     };
     if !settings.email_host.is_empty()
@@ -2479,8 +2489,11 @@ mod tests {
             (settings.state_copy_schedule.as_str(), settings.state_copies),
             (STATE_COPY_SCHEDULE, STATE_COPIES)
         );
-        let never = settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0})).unwrap();
+        assert_eq!(settings.summary_schedule, SUMMARY_SCHEDULE);
+        let never =
+            settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0, "summary_schedule": ""})).unwrap();
         assert_eq!((never.state_copy_schedule.as_str(), never.state_copies), ("", 0));
+        assert_eq!(never.summary_schedule, "");
         let wrong = settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366})).unwrap_err();
         let fields: Vec<&str> = wrong.iter().map(|p| p.field.as_str()).collect();
         assert_eq!(fields, ["state_copy_schedule", "state_copies"]);

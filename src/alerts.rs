@@ -7,7 +7,7 @@
 //! task, so an operation never waits for the server; a message that cannot be sent is
 //! logged, never raised.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -25,6 +25,8 @@ use crate::notify::{self, NotifyError};
 use crate::procs::{LogBuffer, lock};
 use crate::store::Store;
 
+/// The days the summary covers.
+const SUMMARY_DAYS: i64 = 7;
 /// The messages waiting to be sent, at most.
 pub const QUEUE_SIZE: usize = 100;
 /// The kinds of operations notified.
@@ -93,6 +95,49 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
         .replace("{error}", &error)
         .trim_end()
         .to_string()
+}
+
+// ---------------------------
+//   summary_text
+// ---------------------------
+/// The summary of a week from the dashboard's summary of 7 days: the backups and how many
+/// went well, then the plans that need a look (failing, late, never backed up), each with
+/// why; and whether one does (sent as urgent).
+pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &str) -> (String, bool) {
+    let table = texts(language);
+    let text = |key: &str| table.get(key).cloned().unwrap_or_else(|| key.to_string());
+    let backups = board.get("backups").and_then(Value::as_u64).unwrap_or(0);
+    let rate = board
+        .get("success_rate")
+        .and_then(Value::as_f64)
+        .map_or_else(|| "—".to_string(), |r| format!("{:.0}%", r * 100.0));
+    let mut lines = vec![
+        text("notify.summary_head")
+            .replace("{count}", &backups.to_string())
+            .replace("{rate}", &rate),
+    ];
+    let mut bad = Vec::new();
+    for plan in board.get("plans").and_then(Value::as_array).into_iter().flatten() {
+        let state = plan.get("state").and_then(Value::as_str).unwrap_or_default();
+        if matches!(state, "failing" | "late" | "never") {
+            let id = plan.get("id").and_then(Value::as_str).unwrap_or_default();
+            let name = names.get(id).map_or(id, String::as_str);
+            bad.push(format!("- {name}: {}", text(&format!("notify.summary_{state}"))));
+        }
+    }
+    let urgent = !bad.is_empty();
+    if urgent {
+        let key = if bad.len() == 1 {
+            "notify.summary_look_one"
+        } else {
+            "notify.summary_look"
+        };
+        lines.push(text(key).replace("{count}", &bad.len().to_string()));
+        lines.extend(bad);
+    } else {
+        lines.push(text("notify.summary_fine"));
+    }
+    (lines.join("\n"), urgent)
 }
 
 /// A message to send: where, the text, urgent.
@@ -229,6 +274,33 @@ impl Notifier {
         }
     }
 
+    /// Queue the summary of the last 7 days, when notifications go somewhere; logged.
+    pub async fn summary(&self, history: Arc<crate::history::History>) {
+        let settings = self.store.config().settings.clone();
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
+        let config = self.store.config();
+        let names: BTreeMap<String, String> = config.plans.iter().map(|p| (p.id.clone(), p.name.clone())).collect();
+        let board = tokio::task::spawn_blocking(move || {
+            crate::dashboard::collect(&config, &history, crate::history::now(), SUMMARY_DAYS)
+        })
+        .await;
+        let Ok(Ok(board)) = board else {
+            self.logs
+                .add(SOURCE_ALERTS, "Cannot read the history for the summary of the week");
+            return;
+        };
+        let (text, urgent) = summary_text(&board, &names, &settings.notify_language);
+        let text = named(&settings.instance_name, text);
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+        if queue.try_send((target, text, urgent)).is_ok() {
+            self.logs.add(SOURCE_ALERTS, "Summary of the week sent");
+        }
+    }
+
     /// Send a test message now.
     pub async fn test(&self) -> Result<(), NotifyError> {
         let settings = self.store.config().settings.clone();
@@ -289,6 +361,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn summary_of_the_week() {
+        let names: BTreeMap<String, String> = [("a".to_string(), "Docs".to_string())].into_iter().collect();
+        let fine = json!({"backups": 14, "success_rate": 1.0, "plans": [{"id": "a", "state": "ok"}]});
+        let (text, urgent) = summary_text(&fine, &names, "en");
+        assert_eq!(
+            text,
+            "QuickRest: the last 7 days, 14 backups, 100% went well.\nEvery plan backs up on time."
+        );
+        assert!(!urgent);
+        let bad = json!({"backups": 0, "success_rate": null, "plans": [
+            {"id": "a", "state": "failing"}, {"id": "b", "state": "late"}, {"id": "c", "state": "off"}]});
+        let (text, urgent) = summary_text(&bad, &names, "en");
+        assert!(urgent);
+        assert_eq!(
+            text.lines().collect::<Vec<_>>(),
+            [
+                "QuickRest: the last 7 days, 0 backups, — went well.",
+                "2 plans need a look:",
+                "- Docs: its last backup failed",
+                "- b: no backup since its last scheduled run"
+            ]
+        );
+        let one = json!({"plans": [{"id": "a", "state": "never"}]});
+        assert!(
+            summary_text(&one, &names, "en")
+                .0
+                .contains("1 plan needs a look:\n- Docs: never backed up")
+        );
+    }
+
+    #[tokio::test]
     async fn queues_what_the_settings_ask_for() {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(store_in(dir.path()));
@@ -323,6 +426,7 @@ mod tests {
             .unwrap();
         key.finished().await;
         notifier.done(&key);
+        notifier.summary(Arc::clone(&engine.history)).await;
         assert_eq!(notifier.name_of(&failed), "Main");
         assert!(notifier.test().await.is_err());
         notifier.stop().await;
@@ -332,8 +436,13 @@ mod tests {
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        assert!(lines[0].starts_with("Cannot send a notification"));
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.contains(&"Summary of the week sent".to_string()), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|l| l.starts_with("Cannot send a notification") || l.starts_with("Summary"))
+        );
         // Stopped: nothing more is queued.
         notifier.done(&failed);
         notifier.stop().await;

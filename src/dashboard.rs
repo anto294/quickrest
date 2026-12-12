@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::cron;
-use crate::history::{CANCELLED, FAILED, Record, SUCCESS, WARNING};
+use crate::engine::BACKUP;
+use crate::history::{CANCELLED, DONE, FAILED, History, Record, SUCCESS, WARNING};
 use crate::scheduler::schedules_of;
 
 /// The most days the dashboard looks back.
@@ -30,6 +31,25 @@ pub const CALENDAR_LIMIT: usize = 5000;
 pub const RECENT: usize = 12;
 /// A scheduled run is overdue this long after it was due (a queue, a slow storage).
 pub const LATE_GRACE: i64 = 3 * 3600;
+/// The most backups read for a summary.
+const ROWS: i64 = 50_000;
+
+// ---------------------------
+//   collect
+// ---------------------------
+/// The summary of the last days, read from the history (blocking): see summary.
+pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusqlite::Result<Value> {
+    #[allow(clippy::cast_precision_loss)]
+    let since = now - (days * 86400) as f64;
+    let backups = history.ended_since(BACKUP, since, ROWS)?;
+    let mut last = BTreeMap::new();
+    for plan in &config.plans {
+        let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
+        let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
+        last.insert(plan.id.clone(), (ended, good));
+    }
+    Ok(summary(config, &backups, &last, now, days))
+}
 
 // ---------------------------
 //   day_of

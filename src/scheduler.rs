@@ -111,6 +111,8 @@ pub struct Scheduler {
     clock: Clock,
     /// When the history was last purged.
     last_purge: AtomicI64,
+    /// Where the summary of the week goes, once set.
+    notifier: std::sync::OnceLock<Arc<crate::alerts::Notifier>>,
 }
 
 // ---------------------------
@@ -124,7 +126,13 @@ impl Scheduler {
             engine,
             clock,
             last_purge: AtomicI64::new(0),
+            notifier: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Send the summary of the week through notifier, when settings.summary_schedule says so.
+    pub fn set_notifier(&self, notifier: Arc<crate::alerts::Notifier>) {
+        let _ = self.notifier.set(notifier);
     }
 
     /// The current time, in whole seconds.
@@ -262,6 +270,11 @@ impl Scheduler {
         let settings = self.engine.store.config().settings.clone();
         if settings.state_copies > 0 && cron::parse(&settings.state_copy_schedule).is_ok_and(|c| c.matches(minute)) {
             let _ = self.copy_state("schedule").await;
+        }
+        if let Some(notifier) = self.notifier.get()
+            && cron::parse(&settings.summary_schedule).is_ok_and(|c| c.matches(minute))
+        {
+            notifier.summary(Arc::clone(&self.engine.history)).await;
         }
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
@@ -421,7 +434,13 @@ mod tests {
         // Every night at 00:15 by default, the newest two kept here.
         let mut settings = serde_json::to_value(&engine.store.config().settings).unwrap();
         settings["state_copies"] = json!(2);
+        // The summary of the week on the same minute, where the notifications go.
+        settings["summary_schedule"] = json!("15 0 * * *");
+        settings["notify_format"] = json!("json");
+        settings["notify_url"] = json!("https://notify.invalid/hook");
         engine.store.save_settings(&settings).await.unwrap();
+        let notifier = crate::alerts::Notifier::start(Arc::clone(&engine.store), Arc::clone(&engine.logs));
+        scheduler.set_notifier(Arc::clone(&notifier));
         for _ in 0..3 {
             scheduler.tick(at(0, 15)).await;
         }
@@ -442,6 +461,8 @@ mod tests {
         let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(logs.iter().any(|l| l.contains("older removed")), "{logs:?}");
         assert!(logs.iter().any(|l| l.contains("cannot copy the state")), "{logs:?}");
+        assert!(logs.iter().any(|l| l == "Summary of the week sent"), "{logs:?}");
+        notifier.stop().await;
         engine.stop().await;
     }
 

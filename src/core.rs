@@ -172,6 +172,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
+    scheduler.set_notifier(Arc::clone(&notifier));
     let updates = Updates::new(env, Arc::clone(&history), program, &config_dir);
     let parts = Arc::new(Parts {
         store,
