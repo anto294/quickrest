@@ -2015,6 +2015,25 @@ details > summary {
   flex: 1;
 }
 
+/* The last backup of a plan failed: why, under its line (plan.js, planError()). */
+.plan-error {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.6rem 0.9rem;
+  padding: 0.8rem 1rem;
+  border-radius: var(--radius);
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  background: color-mix(in srgb, var(--danger) 9%, var(--surface));
+}
+
+.plan-error > .icon {
+  color: var(--danger);
+  width: 1.4rem;
+  height: 1.4rem;
+  flex: none;
+}
+
 .facts-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(17rem, 100%), 1fr));

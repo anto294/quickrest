@@ -26,6 +26,21 @@ function planHead(plan) {
     runStrip(boardPlan(plan.id).recent));
 }
 
+// Under the line of a failing plan: what went wrong in its last backup, when, and a way to
+// read its log and to run it again. Nothing when its last backup went well.
+function planError(plan) {
+  const last = statusPlan(plan.id).last;
+  if (!last || last.status !== "failed" || boardPlan(plan.id).state !== "failing") return null;
+  const error = last.error_code ? t(`error.${last.error_code}`) : t("status.failed");
+  return el("div", { class: "plan-error", role: "alert" },
+    icon("error"),
+    el("div", { class: "grow" },
+      el("strong", { text: error }),
+      el("span", { class: "muted small block", title: when(last.ended), text: t("plan.failed_at", { time: relative(last.ended) }) })),
+    button(t("action.details"), () => showOperation(last.id), "secondary small", "logs"),
+    can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "small", "play") : null);
+}
+
 // One fact of a plan in a card: what it is, its value and a note, and a link to change it
 // in the editor's section.
 function factCard(plan, section, label, value, note) {
@@ -503,7 +518,7 @@ async function planPage(view, id, tab) {
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);
-  view.append(planHead(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
+  view.append(planHead(plan), planError(plan) || "", runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);

@@ -936,6 +936,7 @@
   "plan.excludes_help": "One per line: *.tmp leaves out every .tmp file, **/node_modules every node_modules folder, a full path that one thing.",
   "plan.exclusions": "{count} exclusions",
   "plan.exclusions_one": "1 exclusion",
+  "plan.failed_at": "The last backup failed {time}",
   "plan.failures_help": "A network or disk hiccup often passes: QuickRest can try again by itself before reporting the failure.",
   "plan.files_count": "{n} files",
   "plan.files_count_one": "1 file",
