@@ -252,7 +252,7 @@ function operationsTable(ops, selected = null, onselect = null) {
       el("td", { class: "fit", text: t(`kind.${op.kind}`) }),
       el("td", { text: op.plan ? planName(op.plan) : repoName(op.repo) }),
       el("td", { class: "fit" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
-      el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }),
+      ticking(el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
       el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
   return el("div", { class: "table-scroll" }, table);
 }
@@ -292,7 +292,7 @@ function recentTable(ops, rows) {
         ? el("td", { title: group.map(target).join("\n") }, el("span", { class: "badge", text: t("dashboard.group_count", { count: group.length }) }))
         : el("td", { text: target(op) }),
       el("td", {}, statusBadge(op.status), op.error_code ? el("small", { class: "muted block", text: t(`error.${op.error_code}`) }) : null),
-      el("td", { title: when(op.started || op.queued), text: relative(op.started || op.queued) }),
+      ticking(el("td", { title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
       el("td", { text: longest ? duration(longest) : "—" }));
   });
   return el("div", { class: "table-scroll" }, el("table", { class: "list" }, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))), el("tbody", {}, body)));
@@ -453,7 +453,7 @@ function nextCard() {
         el("i", { class: `kind-${run.kind}`, "aria-hidden": "true" }),
         el("span", { class: "num", text: clockOrDay(run.at) }),
         el("span", { class: "grow" }, t(`kind.${run.kind}`), " · ", what),
-        el("span", { class: "muted small", text: relative(run.at) }));
+        ticking(el("span", { class: "muted small", text: relative(run.at) }), run.at));
     })));
     const rest = lines.slice(NEXT_SHOWN).reduce((sum, group) => sum + group.length, 0);
     if (rest) body.append(el("p", { class: "muted small", text: t("dashboard.more_runs", { count: rest }) }));
@@ -543,7 +543,7 @@ function plansCard(board) {
       el("td", {}, el("strong", { class: "block", text: plan.name }), el("span", { class: "muted small", text: planWhere(plan) })),
       el("td", {}, stateChip(plan.id)),
       el("td", {}, runStrip(entry.recent)),
-      watched(`board:last:${plan.id}`, info.last_good && info.last_good.ended, el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" })),
+      watched(`board:last:${plan.id}`, info.last_good && info.last_good.ended, ticking(el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" }), info.last_good && info.last_good.ended)),
       el("td", {}, info.verified
         ? el("span", { class: "ok" }, icon("shield"), " ", day(info.verified.time))
         : el("span", { class: "muted", text: t("dashboard.tested_never") })),

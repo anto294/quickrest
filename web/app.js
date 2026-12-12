@@ -16,6 +16,8 @@ const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "stora
 const COLLAPSED_KEY = "nav-collapsed";
 // How often the status is read again.
 const POLL_MS = 4000;
+// How often the words of "3 minutes ago" move on.
+const TIMES_MS = 30000;
 // Where the browser keeps, for this session, the alerts already shown.
 const ALERTS_SEEN_KEY = "alerts-seen";
 
@@ -479,6 +481,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);
+  setInterval(tickTimes, TIMES_MS);
   if (can("admin") && STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
 });
 

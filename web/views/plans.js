@@ -190,7 +190,7 @@ function planRow(plan) {
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.next") }),
       el("span", { title: when(info.next), text: !plan.enabled ? t("plan.paused_short") : info.next ? soonText(info.next) : "—" }),
       plan.enabled ? el("span", { class: "muted small ellipsis", title: schedule, text: schedule }) : null),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.last") }), watched(`plans:last:${plan.id}`, info.last && info.last.ended, el("span", { title: when(info.last && info.last.ended), text: info.last ? relative(info.last.ended) : t("plan.never_run") }))),
+    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.last") }), watched(`plans:last:${plan.id}`, info.last && info.last.ended, ticking(el("span", { title: when(info.last && info.last.ended), text: info.last ? relative(info.last.ended) : t("plan.never_run") }), info.last && info.last.ended))),
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.size") }), watched(`plans:size:${plan.id}`, board.size, el("span", { text: bytes(board.size) }))),
     el("div", { class: "plan-cell strip-cell" }, runStrip(board.recent)),
     el("div", { class: "plan-actions" },
