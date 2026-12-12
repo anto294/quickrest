@@ -310,6 +310,45 @@ pub fn trusted_program(path: &Path) -> Result<(), ProgramFault> {
 }
 
 // ---------------------------
+//   changed_by
+// ---------------------------
+/// Who besides owner can change what a folder with this owner, group and mode holds: ""
+/// when nobody can. Another owner; a group other than root's that may write; everyone, but
+/// in a folder with the sticky bit, where only its owner renames or removes what it made.
+pub fn changed_by(uid: u32, gid: u32, mode: u32, owner: u32) -> String {
+    let sticky = mode & 0o1000 != 0;
+    if uid != owner {
+        format!("uid {uid}")
+    } else if mode & 0o002 != 0 && !sticky {
+        "everyone".to_string()
+    } else if mode & 0o020 != 0 && gid != 0 && !sticky {
+        format!("group {gid}")
+    } else {
+        String::new()
+    }
+}
+
+// ---------------------------
+//   open_to_others
+// ---------------------------
+/// The folder of path, or above it, whose contents someone other than the core's user can
+/// change, and who (changed_by): None when the whole way down from / is the core's alone.
+///
+/// The core writes a restore and a local repository as root. Whoever can rename a folder on
+/// the way there can put a link in its place between the check of a path and the write, and
+/// have root write somewhere else: a folder of RESTORE_ROOTS or REPO_ROOTS that another
+/// user owns makes that user root. A path that is not there yet is not looked at.
+pub fn open_to_others(path: &Path) -> Option<(PathBuf, String)> {
+    let owner = nix::unistd::geteuid().as_raw();
+    let real = fs::canonicalize(path).ok()?;
+    real.ancestors().find_map(|folder| {
+        let info = fs::metadata(folder).ok()?;
+        let who = changed_by(info.uid(), info.gid(), info.permissions().mode(), owner);
+        (!who.is_empty()).then(|| (folder.to_path_buf(), who))
+    })
+}
+
+// ---------------------------
 //   restore_target
 // ---------------------------
 /// Make the new, empty folder a restore writes into: root/name, root one of RESTORE_ROOTS.
@@ -432,6 +471,31 @@ mod tests {
     /// A folder as a root list.
     fn roots_of(path: &Path) -> Vec<String> {
         vec![path.to_string_lossy().into_owned()]
+    }
+
+    #[test]
+    fn folders_others_can_change() {
+        // root's, written by root alone or sticky: nobody else. Another owner, a group, everyone.
+        assert_eq!(changed_by(0, 0, 0o755, 0), "");
+        assert_eq!(changed_by(0, 0, 0o775, 0), "");
+        assert_eq!(changed_by(0, 0, 0o1777, 0), "");
+        assert_eq!(changed_by(1000, 1000, 0o700, 0), "uid 1000");
+        assert_eq!(changed_by(0, 100, 0o775, 0), "group 100");
+        assert_eq!(changed_by(0, 0, 0o777, 0), "everyone");
+        // On this machine: a folder made by the user who runs the tests is theirs; one they
+        // open to everyone is found, with the folder named, and a missing one is not looked at.
+        let dir = tempfile::tempdir().unwrap();
+        let (closed, open) = (dir.path().join("closed"), dir.path().join("open"));
+        for (folder, mode) in [(&closed, 0o700), (&open, 0o777)] {
+            fs::create_dir(folder).unwrap();
+            fs::set_permissions(folder, fs::Permissions::from_mode(mode)).unwrap();
+        }
+        assert_eq!(
+            open_to_others(&open),
+            Some((fs::canonicalize(&open).unwrap(), "everyone".to_string()))
+        );
+        assert_ne!(open_to_others(&closed).map(|(folder, _)| folder), Some(closed.clone()));
+        assert_eq!(open_to_others(&dir.path().join("missing")), None);
     }
 
     #[test]

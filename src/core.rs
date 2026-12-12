@@ -315,7 +315,8 @@ async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
 // ---------------------------
 //   startup_checks
 // ---------------------------
-/// What the host lacks, as banners of the page: each {code, params}, translated as check.<code>.
+/// What the host lacks, as banners of the page: each {code, params}, translated as
+/// check.<code>; one with quiet is listed in the settings and the log only.
 pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     let mut found = Vec::new();
     if !nix::unistd::geteuid().is_root() {
@@ -340,6 +341,28 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     for (name, value) in [("BACKUP_ROOTS", &roots.backup), ("RESTORE_ROOTS", &roots.restore)] {
         if value.is_empty() {
             found.push(json!({"code": "roots_unset", "params": {"name": name}}));
+        }
+    }
+    // Root writes a restore and a local repository: a folder on the way there that another
+    // user can change lets that user have root write elsewhere. Said in the log and in the
+    // settings (quiet: no banner on the dashboard, a share a person owns is a choice).
+    if nix::unistd::geteuid().is_root() {
+        let named = [("RESTORE_ROOTS", roots.restore.clone()), ("REPO_ROOTS", roots.repo.clone())];
+        let open = tokio::task::spawn_blocking(move || {
+            let mut open = Vec::new();
+            for (name, folders) in named {
+                for folder in folders {
+                    if let Some((path, who)) = crate::paths::open_to_others(std::path::Path::new(&folder)) {
+                        open.push((name, path.to_string_lossy().into_owned(), who));
+                    }
+                }
+            }
+            open
+        })
+        .await
+        .unwrap_or_default();
+        for (name, path, who) in open {
+            found.push(json!({"code": "roots_open", "quiet": true, "params": {"name": name, "path": path, "who": who}}));
         }
     }
     if let Some(text) = parts.store.broken() {

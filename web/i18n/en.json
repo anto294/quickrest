@@ -223,6 +223,7 @@
   "check.rclone_missing": "Rclone is not installed, and the cloud storages need it.",
   "check.restic_missing": "Restic is not installed.",
   "check.restic_old": "Restic {version} is too old: 0.17 or newer is needed.",
+  "check.roots_open": "{name}: {path} can be changed by others than root ({who}). QuickRest writes there as root, so whoever that is could have it write anywhere on this machine. If that is not wanted, give the folder to root (chown root, chmod 755).",
   "check.roots_unset": "{name} is not set.",
   "check.snapshots_protected": "PROTECT_SNAPSHOTS is on: no snapshot is ever deleted.",
   "checklist.done": "{done} of {count} done",

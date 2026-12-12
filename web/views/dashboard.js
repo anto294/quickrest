@@ -13,7 +13,8 @@ function attentionBanners() {
   const list = [];
   const status = STATE.status || {};
   if (status.broken) list.push(banner("error", t("check.broken")));
-  for (const check of status.checks || []) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
+  // A quiet check is one to know, not to act on at every visit: it stays in Settings, System.
+  for (const check of status.checks || []) if (!check.quiet) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
   const file = declared();
   if (file && ["refused", "failed", "missing"].includes(file.state)) {

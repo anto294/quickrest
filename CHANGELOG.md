@@ -82,6 +82,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 
+- A folder of `RESTORE_ROOTS` or `REPO_ROOTS`, or one above it, that someone other than root can change is named at the start, in the log and in Settings, System: root writes there, so whoever owns it could turn a restore into a file written anywhere.
 - Passwords are hashed with scrypt at N 2^17 (128 MiB, the least OWASP asks), up from 2^14. The cost is kept next to each hash, and an account's hash is made again at the new cost by its next right login: nothing to do. An older build cannot check the new hashes.
 - Wrong one-time codes are counted for the account, not only for the address: after 5 sent with the right password (at the login, for a protected operation, when turning the second factor off), the account's six-digit codes are refused for 15 minutes, then twice as long each time up to a day, and the audit log says so. Someone with the password could otherwise guess codes from a new address every few tries. A recovery code is still accepted.
 - A log line is always one line: a line break or a control character in a text is written as its escape. An admin saving a single sign-on address with a line break in it, or a provider sending one in a group's name or in its error, could add an audit line nobody wrote. The address of the provider and of the return are also refused when they hold such a character.
