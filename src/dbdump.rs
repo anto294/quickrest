@@ -23,7 +23,7 @@ use crate::config::Database;
 /// The PATH a dump runs with.
 const DUMP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 /// The most of a dump's error output kept.
-const ERROR_LIMIT: u64 = 16 * 1024;
+const ERROR_LIMIT: usize = 16 * 1024;
 /// The size of one read of the dump.
 const CHUNK: usize = 256 * 1024;
 /// How long a dump that ended may take to give its exit status.
@@ -258,12 +258,11 @@ pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin)
         }
     };
     let mut stdout = child.stdout.take().expect("piped");
-    let mut stderr = child.stderr.take().expect("piped").take(ERROR_LIMIT);
-    let errors = tokio::spawn(async move {
-        let mut text = Vec::new();
-        let _ = stderr.read_to_end(&mut text).await;
-        String::from_utf8_lossy(&text).into_owned()
-    });
+    // Read to its end, the last of it kept: a dump that warns a lot is neither stopped by a
+    // pipe nobody reads nor cut by one closed, and what it says last is why it failed.
+    let stderr = child.stderr.take().expect("piped");
+    let errors =
+        tokio::spawn(async move { String::from_utf8_lossy(&crate::procs::read_end(stderr, ERROR_LIMIT).await).into_owned() });
     let mut buffer = vec![0u8; CHUNK];
     let mut written: u64 = 0;
     let copied: Result<(), String> = loop {
@@ -468,6 +467,17 @@ pub(crate) mod tests {
         .await
         .unwrap_err();
         assert_eq!(err.text, "FATAL: password authentication failed");
+        // A dump that warns more than is kept is not cut: all of it, and its last line.
+        let (stdin, read, _cat) = pipe();
+        let noisy = "i=0; while [ $i -lt 4000 ]; do echo \"WARNING: object $i has no owner, skipped\" >&2; i=$((i+1)); done";
+        let (written, stdin) = feed(&shell(&format!("{noisy}; echo done")), stdin).await.unwrap();
+        drop(stdin);
+        assert_eq!((written, read.await.unwrap()), (5, b"done\n".to_vec()));
+        let (stdin, _read, _cat) = pipe();
+        let (err, _stdin) = feed(&shell(&format!("{noisy}; echo 'FATAL: the end' >&2; exit 1")), stdin)
+            .await
+            .unwrap_err();
+        assert_eq!(err.text, "FATAL: the end");
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(&shell("exit 3"), stdin).await.unwrap_err();
         assert_eq!(err.text, "the dump exited with code 3");

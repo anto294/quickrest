@@ -422,11 +422,7 @@ impl Restic {
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         let mut stdout = running.child().stdout.take().expect("piped");
         let stderr = running.child().stderr.take().expect("piped");
-        let errors = tokio::spawn(async move {
-            let mut text = Vec::new();
-            let _ = stderr.take(64 * 1024).read_to_end(&mut text).await;
-            text
-        });
+        let errors = tokio::spawn(crate::procs::read_end(stderr, 64 * 1024));
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut buffer = vec![0u8; 64 * 1024];

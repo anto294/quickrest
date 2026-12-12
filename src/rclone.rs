@@ -38,7 +38,7 @@ use crypto_secretbox::aead::{Aead as _, KeyInit as _};
 use nix::sys::signal::Signal;
 use serde_json::Value;
 use sha2::Digest as _;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -283,15 +283,18 @@ impl Rclone {
                 .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
         );
         let input = running.child().stdin.take();
-        let mut stdout = running.child().stdout.take().expect("piped").take(OUTPUT_LIMIT);
-        let mut stderr = running.child().stderr.take().expect("piped").take(OUTPUT_LIMIT);
+        let stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let limit = usize::try_from(OUTPUT_LIMIT).unwrap_or(usize::MAX);
         let work = async {
             if let (Some(mut pipe), Some(data)) = (input, stdin) {
                 let _ = pipe.write_all(data).await;
                 drop(pipe);
             }
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let _ = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+            let (out, err) = tokio::join!(
+                crate::procs::read_start(stdout, limit),
+                crate::procs::read_start(stderr, limit)
+            );
             let status = running.wait().await;
             (status, out, err)
         };

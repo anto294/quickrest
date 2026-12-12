@@ -28,7 +28,6 @@ use nix::fcntl::OFlag;
 use nix::mount::MsFlags;
 use nix::sched::CloneFlags;
 use nix::sys::stat::Mode;
-use tokio::io::AsyncReadExt as _;
 
 /// The folder at the top of a btrfs subvolume its snapshots are made in.
 pub const SNAPSHOT_DIR: &str = ".quickrest-snapshots";
@@ -47,7 +46,7 @@ const SUBVOLUME_INODE: u64 = 256;
 /// How long one zfs or btrfs command may take.
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most of a command's error output kept.
-const ERROR_LIMIT: u64 = 16 * 1024;
+const ERROR_LIMIT: usize = 16 * 1024;
 /// The PATH zfs and btrfs run with.
 const TOOL_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -378,11 +377,13 @@ async fn run_tool(program: &str, args: &[&str]) -> Result<String, SnapError> {
         .kill_on_drop(true)
         .spawn()
         .map_err(|err| SnapError::new("snapshot_failed", format!("cannot run {program}: {err}")))?;
-    let mut stdout = child.stdout.take().expect("piped").take(ERROR_LIMIT * 64);
-    let mut stderr = child.stderr.take().expect("piped").take(ERROR_LIMIT);
+    let stdout = child.stdout.take().expect("piped");
+    let stderr = child.stderr.take().expect("piped");
     let work = async {
-        let (mut out, mut err) = (Vec::new(), Vec::new());
-        let _ = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+        let (out, err) = tokio::join!(
+            crate::procs::read_start(stdout, ERROR_LIMIT * 64),
+            crate::procs::read_end(stderr, ERROR_LIMIT)
+        );
         (child.wait().await, out, err)
     };
     let line = format!("{program} {}", args.join(" "));

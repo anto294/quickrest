@@ -26,7 +26,7 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
@@ -382,6 +382,48 @@ pub enum Line {
 }
 
 // ---------------------------
+//   read_start, read_end
+// ---------------------------
+/// The bytes read from a child's pipe at a time.
+const PIPE_CHUNK: usize = 16 * 1024;
+
+/// What a child said on a pipe, read to its end: the first limit bytes are kept, the rest is
+/// read and dropped. A pipe read only up to a limit and then left makes the child wait
+/// forever on a full pipe; one closed there ends it with a broken pipe. Neither here.
+pub async fn read_start<R: AsyncRead + Unpin>(mut pipe: R, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; PIPE_CHUNK];
+    while let Ok(count) = pipe.read(&mut chunk).await {
+        if count == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..count.min(room)]);
+    }
+    kept
+}
+
+/// Like read_start, but the last limit bytes are kept: a program says why it failed last.
+pub async fn read_end<R: AsyncRead + Unpin>(mut pipe: R, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; PIPE_CHUNK];
+    while let Ok(count) = pipe.read(&mut chunk).await {
+        if count == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..count]);
+        // Dropped from the front only now and then, not at every read.
+        if kept.len() > limit.saturating_mul(2).max(PIPE_CHUNK) {
+            kept.drain(..kept.len() - limit);
+        }
+    }
+    if kept.len() > limit {
+        kept.drain(..kept.len() - limit);
+    }
+    kept
+}
+
+// ---------------------------
 //   next_line
 // ---------------------------
 /// The next line of reader, keeping at most limit bytes of it; None at the end.
@@ -628,6 +670,19 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A pipe is read to its end whatever the limit: the start or the end of it is kept.
+    #[tokio::test]
+    async fn pipes_are_read_to_their_end() {
+        let said: Vec<u8> = (0..100_000u32).flat_map(|n| format!("{n}\n").into_bytes()).collect();
+        let start = read_start(&said[..], 10).await;
+        assert_eq!(start, b"0\n1\n2\n3\n4\n");
+        let end = read_end(&said[..], 12).await;
+        assert_eq!(end, b"99998\n99999\n");
+        assert_eq!(read_end(&b"short"[..], 100).await, b"short");
+        assert_eq!(read_start(&b"short"[..], 100).await, b"short");
+        assert!(read_end(&said[..], 0).await.is_empty() && read_start(&said[..], 0).await.is_empty());
+    }
 
     #[test]
     fn the_buffer_keeps_the_last_lines() {
