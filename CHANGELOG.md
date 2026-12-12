@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Changed
 
+- A new logo and tab icon: a cloud holding a disk's slot and light, with a spark of magic.
 - New plan, What: first where the files come from (folders of this machine or a folder of a storage), then the rest; the templates (home folders, server settings, services, Docker volumes) show only for folders of this machine, and the name comes after the choice.
 - A plan's Where card says more: the storage with its logo (a link to it) and the folder of the repository, when the repository last answered, the key, how restic writes it (compression, pack size), the storage's limits (operations and connections at once, speeds and their hours) and each copy with its state.
 
