@@ -644,7 +644,7 @@ VIEWS.storages = async (view) => {
     view.append(el("div", { class: "storage-grid" }, storages.map((storage) => {
       const kind = kindOf(storage);
       const used = [...(sizes[storage.id] || [])].reverse().find((v) => typeof v === "number");
-      return el("article", { class: "card storage" },
+      return el("article", { class: "card storage", "data-id": storage.id },
         el("div", { class: "storage-head" }, kindTile(kind, storage), el("div", { class: "grow" }, el("strong", { text: storage.name }),
           el("p", { class: "storage-sub" }, el("span", { class: "muted small", text: kind.name }), testedChip(storage.tested)))),
         storage.append_only || fromFile("storages", storage.name) ? el("p", { class: "inline-badges" },
@@ -669,4 +669,10 @@ VIEWS.storages = async (view) => {
     })));
   }
   if (STATE.route.id === "new" && can("admin")) await newStoragePanel();
+  // A storage named by the address (from the dashboard or a plan's page): shown and lit up once.
+  const named = STATE.route.id && STATE.route.id !== "new" ? view.querySelector(`.storage[data-id="${CSS.escape(STATE.route.id)}"]`) : null;
+  if (named) {
+    named.scrollIntoView({ block: "center" });
+    requestAnimationFrame(() => named.classList.add("changed"));
+  }
 };

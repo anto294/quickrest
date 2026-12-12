@@ -1457,6 +1457,17 @@ dl.facts dd {
   }
 }
 
+/* A card named by the address (a storage from the dashboard): a ring of the accent that fades. */
+.card.changed {
+  animation: changed-ring 2.4s var(--ease);
+}
+
+@keyframes changed-ring {
+  from {
+    box-shadow: 0 0 0 2px var(--accent);
+  }
+}
+
 /* A result just in (ui.js, justNow()): its square or dot pops once. */
 .strip i.fresh,
 .dot.fresh {

@@ -266,6 +266,11 @@ function go(path) {
   else location.hash = `#/${path}`;
 }
 
+// The page an address shows, without its tab: "#/plans/x/runs" is "plans/x".
+function pageOf(hash) {
+  return hash.replace(/^#\/?/, "").split("/").slice(0, 2).join("/");
+}
+
 // Set the title, the crumb and the actions of the top bar.
 function setHeader(title, crumb = null, ...actions) {
   document.getElementById("title").textContent = title;
@@ -588,8 +593,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       history.pushState(null, "", to);
     }
     closePanel();
+    // Another page, or another plan, starts at its top; a tab of the same one keeps the place.
+    const fresh = pageOf(new URL(event.oldURL).hash) !== pageOf(location.hash);
     // The keyboard and a screen reader start on the new page's title.
     crossFade(async () => {
+      if (fresh) window.scrollTo(0, 0);
       await render();
       document.getElementById("title").focus({ preventScroll: true });
     });
