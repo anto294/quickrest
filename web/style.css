@@ -1454,12 +1454,14 @@ dl.facts dd {
   gap: 3px;
 }
 
+/* A run not there yet (an empty place): a thin line of the muted text, half of it, that
+   shows on the card in either theme without reading as a state. */
 .strip i {
   width: 9px;
   height: 18px;
   border-radius: 2px;
   background: var(--surface-2);
-  border: 1px solid var(--border);
+  border: 1px solid color-mix(in srgb, var(--muted) 50%, var(--surface));
 }
 
 .strip i.ok {
@@ -2458,6 +2460,13 @@ details > summary {
 
 .heat i.muted {
   background: var(--muted);
+}
+
+/* A day nothing ran: its square drawn by a thin line, as an empty run (.strip i), so a
+   day missed shows; inside, not around, so every square keeps its size. */
+.heat i.none,
+.heat-key.none {
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--muted) 50%, var(--surface));
 }
 
 .day-track {
