@@ -107,7 +107,70 @@ function runningCard(filter) {
 //   Operation details
 // ---------------------------
 
-// The details of an operation: status, summary and log.
+// The fields of a summary not shown: they say how it ran, not what it did.
+const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current"];
+
+// A field of an operation's summary in words: its name and its value, read for a person (a
+// size, a duration, a time, the copies made).
+function summaryPair(key, value) {
+  const named = I18N.strings[`summary.${key}`];
+  const label = named || key.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+  let shown;
+  if (typeof value === "number" && /bytes|size|data_added|uncompressed/.test(key)) shown = bytes(value);
+  else if (typeof value === "number" && key === "total_duration") shown = duration(value);
+  else if (typeof value === "string" && /^backup_(start|end)$/.test(key)) shown = when(Date.parse(value) / 1000);
+  else if (key === "resumed_from") shown = `#${value}`;
+  else if (key === "replicas" && Array.isArray(value)) shown = value.map((r) => `${repoName(r.repo)}: ${r.ok ? t("status.success") : t(`error.${r.code || "unknown"}`)}`).join("\n");
+  else if (typeof value === "number") shown = number(value);
+  else if (typeof value === "object") shown = JSON.stringify(value);
+  else shown = String(value);
+  return [label, shown];
+}
+
+// What the log of a failed operation suggests to do, from what it says: a text and, when
+// there is one, a button to do it. Null when nothing known is in it.
+function errorHint(op) {
+  if (op.status !== "failed") return null;
+  const text = (op.log || []).join("\n");
+  const repo = (STATE.config.repos || []).find((r) => r.id === op.repo || r.id === op.plan);
+  const storage = repo ? storageOf(repo.storage) : null;
+  const openStorage = storage ? button(t("action.open_storage"), () => {
+    closeDialog();
+    go(`storages/${storage.id}`);
+  }, "secondary small", "storage") : null;
+  const hints = [
+    [/connection refused|no route to host|i\/o timeout|network is unreachable|no such host|dial tcp/i, "hint.unreachable", openStorage],
+    [/x509|certificate/i, "hint.certificate", openStorage],
+    [/permission denied|access denied|403 forbidden/i, "hint.permission", null],
+    [/no space left|quota exceeded|insufficient storage/i, "hint.no_space", openStorage],
+    [/wrong password|ciphertext verification failed|no key found/i, "hint.key", null],
+    [/already locked|unable to create lock/i, "hint.locked", repo && can("run") ? button(t("action.unlock"), () => queue(`/api/v1/repos/${repo.id}/unlock`), "secondary small", "refresh") : null],
+  ];
+  const found = hints.find(([pattern]) => pattern.test(text));
+  return found ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(found[1]) }), found[2]) : null;
+}
+
+// A log as lines, those that say something failed in red and those that warn in amber.
+function logLines(lines) {
+  const pre = el("pre", { class: "log" });
+  if (!lines.length) pre.textContent = "—";
+  for (const line of lines) {
+    const tone = /\b(fail(ed|ure)?|error|fatal|refused|denied|panic)\b/i.test(line) ? "log-bad" : /\bwarn(ing)?\b/i.test(line) ? "log-warn" : "";
+    pre.append(tone ? el("span", { class: tone, text: line }) : line, "\n");
+  }
+  return pre;
+}
+
+// Run an operation again: a plan's backup, or the check, prune or restore test of a repository.
+function againButton(op) {
+  if (!can("run") || !OPERATION_DONE.includes(op.status)) return null;
+  const path = op.kind === "backup" && op.plan ? `/api/v1/plans/${op.plan}/run`
+    : ["check", "prune", "verify"].includes(op.kind) && op.repo ? `/api/v1/repos/${op.repo}/${op.kind}` : null;
+  return path ? button(t("action.run_again"), () => queue(path), "secondary small", "play") : null;
+}
+
+// The details of an operation: status, what to do when it failed, the summary in words, the
+// log (copied in one click) and a way to run it again.
 async function showOperation(id) {
   const answer = await api("GET", `/api/v1/operations/${id}`);
   if (!answer.ok) {
@@ -125,22 +188,24 @@ async function showOperation(id) {
     op.error_code ? [t("operation.error"), t(`error.${op.error_code}`)] : null,
   ];
   for (const [key, value] of Object.entries(op.summary || {})) {
-    const shown = /bytes|size|data_added|uncompressed/.test(key) && typeof value === "number" ? bytes(value) : typeof value === "object" ? JSON.stringify(value) : String(value);
-    pairs.push([key, shown]);
+    if (!SUMMARY_HIDDEN.includes(key) && value !== null && value !== undefined) pairs.push(summaryPair(key, value));
   }
+  const lines = op.log || [];
+  const copy = lines.length ? button(t("action.copy_log"), () => navigator.clipboard && navigator.clipboard.writeText(lines.join("\n")).then(() => toast(t("message.copied"), "ok")), "ghost small", "copy") : null;
   const remove = OPERATION_DONE.includes(op.status) && can("admin")
-    ? el("div", { class: "actions" }, button(t("action.remove_from_history"), async () => {
+    ? button(t("action.remove_from_history"), async () => {
       if (await removeOperations([op.id])) {
         closeDialog();
         await render();
       }
-    }, "secondary small danger", "trash"))
+    }, "secondary small danger", "trash")
     : null;
   openDialog(`${t(`kind.${op.kind}`)} #${op.id}`, el("div", { class: "stack" },
     el("p", {}, statusBadge(op.status), " ", op.error || ""),
+    errorHint(op),
     facts(pairs),
-    el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("pre", { class: "log", text: (op.log || []).join("\n") || "—" })),
-    remove));
+    el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("div", { class: "log-tools" }, copy), logLines(lines)),
+    el("div", { class: "actions" }, remove, el("span", { class: "spacer" }), againButton(op))));
 }
 
 // ---------------------------

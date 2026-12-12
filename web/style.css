@@ -2395,6 +2395,39 @@ details > summary {
   }
 }
 
+/* What a failed operation suggests to do (dashboard.js, errorHint()). */
+.hint {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem 0.8rem;
+  padding: 0.7rem 0.9rem;
+  border-radius: var(--radius-small);
+  background: var(--info-bg);
+}
+
+.hint > .icon {
+  color: var(--accent);
+  flex: none;
+}
+
+.log-tools {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.log-tools:empty {
+  display: none;
+}
+
+.log .log-bad {
+  color: var(--danger);
+}
+
+.log .log-warn {
+  color: var(--warn);
+}
+
 .log {
   background: var(--surface-2);
   border: 1px solid var(--border);
