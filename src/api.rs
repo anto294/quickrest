@@ -632,13 +632,26 @@ async fn get_config(State(app): State<App>) -> Response {
 // ---------------------------
 /// Save the settings. A shorter delay of deletions needs the password again (the gateway
 /// checks one sent with any request and says so in HEADER_REAUTH); DELETE_DELAY_HOURS
-/// leaves it as it is.
+/// leaves it as it is. A body without the delay, or without a setting the file names,
+/// keeps the saved value: leaving one out is no way around its check.
 async fn put_settings(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
-    let data = match read_json(&body) {
+    let mut data = match read_json(&body) {
         Ok(data) => data,
         Err(response) => return response,
     };
+    let current = serde_json::to_value(&app.parts.store.config().settings).unwrap_or_default();
     let saved = app.parts.store.config().settings.delete_delay;
+    if let Some(body) = data.as_object_mut() {
+        body.entry("delete_delay").or_insert(json!(saved));
+        // The settings the file names keep its values: one left out or null stays as saved.
+        for key in app.parts.declared.settings() {
+            if let Some(value) = current.get(&key)
+                && body.get(&key).is_none_or(Value::is_null)
+            {
+                body.insert(key, value.clone());
+            }
+        }
+    }
     if let Some(delay) = data.get("delete_delay").and_then(Value::as_i64)
         && delay != saved
     {
@@ -649,8 +662,7 @@ async fn put_settings(State(app): State<App>, headers: HeaderMap, body: Bytes) -
             return error(403, "reauth_required");
         }
     }
-    // The settings the file names keep its values: one sent otherwise is refused.
-    let current = serde_json::to_value(&app.parts.store.config().settings).unwrap_or_default();
+    // One sent otherwise is refused.
     for key in app.parts.declared.settings() {
         if data.get(&key).is_some_and(|v| Some(v) != current.get(&key) && !v.is_null()) {
             return error(409, "managed_by_file");
@@ -4310,6 +4322,10 @@ pub mod tests {
         let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
         assert_eq!(parsed(&body)["delete_delay"], 2);
         assert_eq!(parsed(&body)["deletions"]["waiting"], 1);
+        // A body without the delay keeps it: leaving it out is no way to end it.
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "{}").await.0, 200);
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(parsed(&body)["delete_delay"], 2);
         // A shorter delay needs the password again; a longer one does not.
         let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &[], &delay(1)).await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
