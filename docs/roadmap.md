@@ -68,4 +68,10 @@
 
 - **Node mode** for a multi-node dashboard: headless, driven by a controller with revocable tokens, enrolled with a one-time code.
 - **Users with roles** (for example view and restore only).
+- **MCP server** for AI assistants, so that one can answer "which plan has had no good backup for three days, and why" or "which snapshot still had this file":
+  - In the gateway, at `/mcp`. Off by default. Reached only with an API token, so the token's roles, plans and end apply, and every call is in the audit log. Nothing new in the core.
+  - **First, read only:** plans and their state, the latest runs and how they ended, snapshots, the search of a file across snapshots, the log of an operation, the result of the checks.
+  - **Then, if wanted:** start a backup or a check, with the operator role.
+  - **Never:** restore, retention and prune, keys, people, tokens, configuration. Those stay with a person.
+  - File names and log lines are written by others, and a model that reads them can be led by them. So the limit is the token, not the model: whatever the model decides, a token that only reads can only read. Give it only the plans it needs.
 - **More languages** (the translations already made are set aside until the texts settle).
