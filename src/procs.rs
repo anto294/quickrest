@@ -170,6 +170,8 @@ pub struct LogBuffer {
     echo: Option<SyncSender<(String, String)>>,
     /// Lines that did not fit the queue since the last one that did.
     dropped: Mutex<u64>,
+    /// The queue of the audit's syslog server (time, text), when AUDIT_SYSLOG is set.
+    audit: std::sync::OnceLock<SyncSender<(String, String)>>,
 }
 
 // ---------------------------
@@ -206,7 +208,13 @@ impl LogBuffer {
             capacity,
             echo: sender,
             dropped: Mutex::new(0),
+            audit: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Send each line of the audit to queue too (a syslog server), from now on.
+    pub fn forward_audit(&self, queue: SyncSender<(String, String)>) {
+        let _ = self.audit.set(queue);
     }
 
     /// The buffer of the core: LOG_BUFFER_LINES lines, echoed to stdout and to file, if any.
@@ -236,6 +244,12 @@ impl LogBuffer {
                 source: source.to_string(),
                 text: text.to_string(),
             });
+        }
+        if source == crate::consts::SOURCE_AUDIT
+            && let Some(queue) = self.audit.get()
+        {
+            // A full queue: the syslog thread counts what it could not send, not this.
+            let _ = queue.try_send((time.clone(), text.to_string()));
         }
         if let Some(sender) = &self.echo {
             let mut dropped = lock(&self.dropped);
@@ -624,6 +638,14 @@ mod tests {
         let echoed = LogBuffer::new(10, true);
         echoed.add("x", "to stdout");
         assert_eq!(echoed.since(0).len(), 1);
+        // Only the audit goes to the syslog queue, from when it is set.
+        let (queue, sent) = std::sync::mpsc::sync_channel(4);
+        logs.add(crate::consts::SOURCE_AUDIT, "before");
+        logs.forward_audit(queue);
+        logs.add("x", "not audit");
+        logs.add(crate::consts::SOURCE_AUDIT, "PUT /x: 200 ");
+        let got: Vec<String> = sent.try_iter().map(|(_, text)| text).collect();
+        assert_eq!(got, vec!["PUT /x: 200"]);
     }
 
     #[test]

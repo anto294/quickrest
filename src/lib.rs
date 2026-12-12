@@ -37,6 +37,7 @@ pub mod scheduler;
 pub mod selfbackup;
 pub mod storage;
 pub mod store;
+pub mod syslog;
 pub mod text;
 pub mod tls;
 pub mod totp;

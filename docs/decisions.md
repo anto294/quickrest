@@ -208,3 +208,7 @@ restic sets its speed limits once, when it starts: a backup that runs all night 
 
 How many connections restic opens (`<backend>.connections`, 2 for a local folder and 5 for the others by default) is the storage's: on a distant cloud storage each upload waits on the network, and a few more at once fill the line. It is a number, checked (at most 64), never a free option.
 
+## The audit to a syslog server
+
+A company keeps its audit trails in one place (a SIEM), not on each machine. With `AUDIT_SYSLOG` every audit line also goes, as it is written, to a syslog server in the format of RFC 5424 (facility authpriv, severity notice, message ID `audit`), over UDP, TCP or TLS; TCP and TLS frame each message with its length (RFC 6587), and TLS checks the server against the system's certificate authorities, as the notifications do. The destination is set in the environment, never from the page: a gateway taken over must not be able to send the audit elsewhere, or stop it. A thread of its own sends, from a queue of 1000 lines: a slow or absent server never holds up the core, and what could not be sent is counted in the next line that goes.
+

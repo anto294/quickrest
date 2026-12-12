@@ -79,12 +79,26 @@ fn log_file(env: &Env) -> Result<Option<std::path::PathBuf>, String> {
 }
 
 // ---------------------------
+//   audit_syslog
+// ---------------------------
+/// The syslog server the audit also goes to (AUDIT_SYSLOG), if set.
+fn audit_syslog(env: &Env) -> Result<Option<quickrest::syslog::Destination>, String> {
+    match env_text(env, "AUDIT_SYSLOG") {
+        "" => Ok(None),
+        text => quickrest::syslog::Destination::parse(text).map(Some),
+    }
+}
+
+// ---------------------------
 //   run_core
 // ---------------------------
 /// Build the core and serve it until stop.
 async fn run_core(env: &Env, stop: CancellationToken) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|err| format!("cannot find this program: {err}"))?;
     let logs = LogBuffer::standard(log_file(env)?);
+    if let Some(destination) = audit_syslog(env)? {
+        logs.forward_audit(quickrest::syslog::start(destination));
+    }
     let core = core::build(env, &logs, &program)?;
     core::serve(core, stop).await
 }

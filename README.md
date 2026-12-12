@@ -131,6 +131,7 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `ENABLE_TLS` | `true` | HTTPS with `TLS_CERT` / `TLS_KEY` or a self-signed certificate |
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
+| `AUDIT_SYSLOG` | unset | Syslog server every line of the audit also goes to, for a SIEM: `udp://host:514`, `tcp://host:601` or `tls://host:6514` (RFC 5424; TLS checked against the system's certificate authorities) |
 | `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
 | `UPDATE_CHECK` | `true` | Ask GitHub once a day for the latest release, and say in the page when a newer one is out |

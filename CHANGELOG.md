@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- `AUDIT_SYSLOG`: every line of the audit also goes to a syslog server, for a SIEM, in the format of RFC 5424, over UDP, TCP or TLS (`tls://host:6514`, the server's certificate checked). Set in `/etc/quickrest/env`, never from the page.
 - Dashboard: each storage that can tell its room (a local folder, an rclone storage whose backend gives its total and free space) shows what is free and, at the pace it grows, in how many days it is full; under 30 days it is an alert. An rclone storage is asked (`rclone about`) after a measure of a repository on it, at most every 6 hours.
 - Plans, Maintenance: a prune can rewrite at most a number of GiB each time (restic's `--max-repack-size`); what is left waits for the next prune, so a large cleanup or a change of pack size is spread over several nights instead of locking the repository for a day.
 - Storages, Limits: the upload and download limits can hold only between two times of day (for example 08:00 to 23:00, full speed at night). A storage reached through rclone follows them while it runs, so a long backup slows down and speeds up on time; on the others a run keeps what holds when it starts. The download of a plan that backs up a folder of a storage follows the same window. Also there: how many connections restic opens at once to the storage (restic's own is 2 for a local folder, 5 for the others), more for a distant cloud storage.
