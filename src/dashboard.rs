@@ -215,8 +215,10 @@ fn plan_state(schedule: &str, enabled: bool, ended: Option<&Record>, good: Optio
     // A wall clock in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
     let due = cron::parse(schedule).ok().and_then(|c| c.previous(now as i64 - LATE_GRACE));
+    // A backup that was still running when the run was due covers it: that run would have
+    // found the plan busy. So the end counts, not when the backup was queued.
     #[allow(clippy::cast_precision_loss)]
-    let late = due.is_some_and(|due| good.is_none_or(|g| g.row.queued < due as f64));
+    let late = due.is_some_and(|due| good.is_none_or(|g| g.row.ended.unwrap_or(g.row.queued) < due as f64));
     if late { "late" } else { "ok" }
 }
 
@@ -304,6 +306,10 @@ mod tests {
             plan_state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 6, 1)),
             "late"
         );
+        // Queued before the run due at 03:00 and still running then: it covers it.
+        let mut long = backup("p", SUCCESS, at(2030, 5, 10, 0, 4), None);
+        long.row.ended = Some(at(2030, 5, 10, 7, 15));
+        assert_eq!(plan_state(daily, true, Some(&long), Some(&long), now), "ok");
     }
 
     #[tokio::test]

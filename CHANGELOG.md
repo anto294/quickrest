@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- A plan whose backup was still running when its next run was due (a long first backup, a backup resumed after a stop) is no longer shown late once that backup succeeds.
+
 ### Security
 
 - The engine is built with golang.org/x/net 0.64.0 and golang.org/x/crypto 0.60.0: GO-2026-7051 (CPU spent on crafted host names), GO-2026-7052 (CPU spent on HTTP/2 trailers) and GO-2026-5932 (the unmaintained openpgp package) no longer reach it. restic and rclone stay at 0.20.0 and 1.76.1.
