@@ -920,7 +920,7 @@ impl Engine {
             if let Some(name) = self.disk_not_mounted(&op.repo).await {
                 return Err(OpError::failed("disk_not_mounted", &name));
             }
-            self.wake(&op).await;
+            self.wake_repo(&op, &op.repo).await;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,
@@ -1445,6 +1445,7 @@ impl Engine {
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
         let _slot = self.slot(BACKUP, &[&storage.id], &op.cancel).await?;
+        self.wake(op, &storage.id).await;
         self.start(op);
         op.phase("download");
         self.log(
@@ -1738,6 +1739,7 @@ impl Engine {
                     return Err(OpError::failed("disk_not_mounted", &name));
                 }
                 let (replica, replica_target) = self.repo(replica_id)?;
+                self.wake(op, &replica.storage).await;
                 {
                     let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;
                     let _shared = self.shared(&[&repo.id, &replica.id], &op.cancel).await?;
@@ -2135,12 +2137,21 @@ impl Engine {
         Ok(())
     }
 
-    /// Wake the machine of the operation's storage (Wake-on-LAN), when it has a MAC and was not
-    /// woken in the last WAKE_FRESH, and wait until it answers (at most its wake_wait). A
-    /// machine that does not answer is logged; the operation goes on and fails if it must.
-    async fn wake(&self, op: &Operation) {
-        let config = self.store.config();
-        let Some(storage) = config.repo(&op.repo).and_then(|r| config.storage(&r.storage)).cloned() else {
+    /// Wake the machine of a repository's storage before the operation uses it (wake).
+    async fn wake_repo(&self, op: &Operation, repo_id: &str) {
+        let storage = self.store.config().repo(repo_id).map(|r| r.storage.clone());
+        if let Some(storage) = storage {
+            self.wake(op, &storage).await;
+        }
+    }
+
+    /// Wake the machine of a storage (Wake-on-LAN) before the operation uses it, when it has a
+    /// MAC and was not woken in the last WAKE_FRESH, and wait until it answers (at most its
+    /// wake_wait). A machine that does not answer is logged; the operation goes on and fails
+    /// if it must. Every storage an operation uses is woken: its repository's, the one a plan
+    /// reads its files from, and each replica's.
+    async fn wake(&self, op: &Operation, storage_id: &str) {
+        let Some(storage) = self.store.config().storage(storage_id).cloned() else {
             return;
         };
         let Some(mac) = crate::wake::parse_mac(&storage.wake_mac) else {
@@ -3050,6 +3061,28 @@ mod tests {
         );
         let again = run(&engine, UNLOCK, &repo, None, Value::Null).await;
         assert!(!again.with_log()["log"].to_string().contains("Waking"));
+    }
+
+    /// A replica on another storage with Wake-on-LAN: that storage is woken before the copy.
+    #[tokio::test]
+    async fn wakes_the_storage_of_a_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let nas = local_storage(&store, dir.path(), "nas").await;
+        let mut data = serde_json::to_value(store.config().storage(&nas).unwrap()).unwrap();
+        data["wake_mac"] = json!("02:00:00:00:00:02");
+        data["wake_broadcast"] = json!("127.0.0.1");
+        data["wake_wait"] = json!(10);
+        store.save_storage(Some(&nas), &data).await.unwrap();
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": nas, "path": "copy"}]);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        let log = op.with_log()["log"].to_string();
+        let (waking, copying) = (log.find("Waking nas (02:00:00:00:00:02)"), log.find("Copying to"));
+        assert!(waking.is_some() && waking < copying, "{log}");
+        assert!(!log.contains("Waking disk"), "{log}");
     }
 
     /// A plan of a database streams its dump into the repository as one file, with the
