@@ -250,6 +250,9 @@ body {
   color: var(--text);
   font-size: 15px;
   line-height: 1.45;
+  /* A word longer than its line (a path, an address) breaks where it must, instead of
+     running out of its box: a dialog's text on a phone, a banner's. */
+  overflow-wrap: break-word;
 }
 
 h1 {
