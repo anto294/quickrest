@@ -575,13 +575,11 @@ pub async fn take(tools: &Tools, paths: &[String], plan: &str, op: i64, nested: 
     let made = make(tools, &sources, &name, &mut undo, &mut described).await;
     let result = match made {
         Ok(excludes) => {
-            let reads: Vec<(PathBuf, PathBuf)> = sources
-                .iter()
-                .map(|(folder, source)| (read_from(folder, source, &name), folder.clone()))
-                .collect();
+            let (wanted, named) = (paths.to_vec(), name.clone());
             #[cfg(test)]
             let user_ns = tools.user_ns;
             tokio::task::spawn_blocking(move || {
+                let reads = binds_of(&sources, &wanted, &named)?;
                 let mut binds = Binds::default();
                 #[cfg(test)]
                 if user_ns {
@@ -617,6 +615,56 @@ pub async fn take(tools: &Tools, paths: &[String], plan: &str, op: i64, nested: 
             Err(err)
         }
     }
+}
+
+// ---------------------------
+//   binds_of
+// ---------------------------
+/// What to bind over what in restic's namespace, parents first: for each source, where it
+/// is read from (read_from) over its folder. A source at "/" is the exception: a mount over
+/// the root of a process is not what the process sees (its root stays the one it started
+/// with), so restic would read the live files. There each path of the plan on that
+/// filesystem gets its own folder of the snapshot bound over it (for a file, its folder).
+///
+/// # Errors
+/// `snapshot_unsupported`: "/" itself, or a file at the top of "/", has no folder to bind.
+fn binds_of(sources: &[(PathBuf, Source)], paths: &[String], name: &str) -> Result<Vec<(PathBuf, PathBuf)>, SnapError> {
+    let root = Path::new("/");
+    let mut reads: Vec<(PathBuf, PathBuf)> = Vec::new();
+    for (folder, source) in sources {
+        let from = read_from(folder, source, name);
+        if folder != root || *source == Source::Live {
+            reads.push((from, folder.clone()));
+            continue;
+        }
+        for path in paths.iter().map(Path::new) {
+            // The source of a path is the deepest one above it: only those of "/" here.
+            let deepest = sources
+                .iter()
+                .map(|(f, _)| f)
+                .filter(|f| path.starts_with(f))
+                .max_by_key(|f| f.components().count());
+            if deepest.is_some_and(|f| f != root) {
+                continue;
+            }
+            let onto = if path.is_dir() { path } else { path.parent().unwrap_or(root) };
+            let Ok(inside) = onto.strip_prefix(root) else { continue };
+            if inside.as_os_str().is_empty() {
+                return Err(SnapError::new(
+                    "snapshot_unsupported",
+                    format!(
+                        "{} cannot be read from a snapshot of the system's own filesystem: name folders inside /",
+                        path.display()
+                    ),
+                ));
+            }
+            if !reads.iter().any(|(_, o)| o == onto) {
+                reads.push((from.join(inside), onto.to_path_buf()));
+            }
+        }
+    }
+    reads.sort_by_key(|(_, onto)| onto.components().count());
+    Ok(reads)
 }
 
 /// Where restic reads a folder from: the snapshot's folder (ZFS's .zfs/snapshot, btrfs's in
@@ -782,6 +830,45 @@ bad line
             plan_sources(&[], &["/etc".to_string()], false).unwrap_err().code,
             "snapshot_unsupported"
         );
+        // What is bound: each source over its folder, parents first.
+        let reads = binds_of(&found, std::slice::from_ref(&data), "snap").unwrap();
+        assert_eq!(
+            reads,
+            vec![
+                (top.join(SNAPSHOT_DIR).join("snap"), top.clone()),
+                (top.join("data/inner/.zfs/snapshot/snap"), top.join("data/inner")),
+                (top.join("data/inner/proc"), top.join("data/inner/proc")),
+            ]
+        );
+        // The system's own filesystem: nothing is bound over "/" (restic would still read
+        // the live files); each path gets its folder of the snapshot, a file its folder's.
+        std::fs::write(top.join("data/file.txt"), "x").unwrap();
+        let system = vec![
+            (PathBuf::from("/"), Source::Zfs("rpool/root".into())),
+            (top.join("data/inner"), Source::Btrfs),
+        ];
+        let inside = |path: &Path| Path::new("/.zfs/snapshot/snap").join(path.strip_prefix("/").unwrap());
+        let wanted = [
+            top.join("data/file.txt"),
+            top.join("data"),
+            top.clone(),
+            top.join("data/inner/deep"),
+        ]
+        .map(|p| p.to_string_lossy().into_owned());
+        let reads = binds_of(&system, &wanted, "snap").unwrap();
+        assert_eq!(
+            reads,
+            vec![
+                (inside(&top), top.clone()),
+                (inside(&top.join("data")), top.join("data")),
+                (top.join("data/inner").join(SNAPSHOT_DIR).join("snap"), top.join("data/inner")),
+            ]
+        );
+        assert!(reads.iter().all(|(_, onto)| onto != Path::new("/")));
+        for path in ["/", "/no-such-file-at-the-top"] {
+            let err = binds_of(&system, &[path.to_string()], "snap").unwrap_err();
+            assert_eq!(err.code, "snapshot_unsupported", "{path}");
+        }
         assert_eq!(subvolume_of(&top.join("data/inner"), &top), top);
         assert_eq!(subvolume_of(Path::new("/"), Path::new("/x")), PathBuf::from("/"));
     }
