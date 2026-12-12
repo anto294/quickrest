@@ -53,6 +53,7 @@ use crate::procs::lock;
 use crate::random;
 use crate::roles;
 use crate::tls::ClientInfo;
+use crate::tokens::{TokenError, Tokens};
 use crate::totp;
 
 /// The header a change of the page carries ("fetch"): a page of another site cannot send it without a preflight.
@@ -142,6 +143,7 @@ pub const GATEWAY_API: &[&str] = &[
     "/api/v1/auth/totp/confirm",
     "/api/v1/auth/totp/disable",
     "/api/v1/users",
+    "/api/v1/tokens",
 ];
 /// The core must start answering, and keep sending, within this.
 pub const CORE_TIMEOUT: Duration = Duration::from_secs(120);
@@ -576,6 +578,8 @@ pub fn host_allowed(host: &str, names: Option<&[String]>) -> bool {
 pub struct Gateway {
     /// The credentials and sessions.
     pub auth: Arc<AuthStore>,
+    /// The API tokens.
+    pub tokens: Tokens,
     /// The counts of wrong passwords.
     pub logins: LoginLimiter,
     /// The first setup's code.
@@ -653,6 +657,7 @@ impl Gateway {
     /// A gateway around the core's socket.
     pub fn new(
         auth: AuthStore,
+        tokens: Tokens,
         core: PathBuf,
         log: Log,
         force_https: bool,
@@ -661,6 +666,7 @@ impl Gateway {
     ) -> Arc<Self> {
         Arc::new(Self {
             auth: Arc::new(auth),
+            tokens,
             logins: LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW, LOGIN_MAX_GLOBAL),
             setup: SetupCode::new(),
             password_checks: Semaphore::new(1),
@@ -944,6 +950,21 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, mut request: Reques
         return next.run(request).await;
     }
     let authorization = header_text(request.headers(), "authorization").to_string();
+    if authorization.starts_with(&format!("Bearer {}", crate::tokens::PREFIX)) {
+        let address = client_of(&request).addr.to_string();
+        if gateway.logins.blocked(&address) {
+            return error(429, "too_many_attempts");
+        }
+        if let Some(who) = gateway.tokens.check(&authorization) {
+            request.extensions_mut().insert(who);
+            return next.run(request).await;
+        }
+        // A guessed token counts like a wrong password.
+        gateway.failed_login(&address);
+        gateway.event(&address, "Wrong or ended API token");
+        tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+        return error(401, "unauthorized");
+    }
     if path == "/metrics" && request.method() == Method::GET && auth.check_metrics_token(&authorization) {
         request.extensions_mut().insert(Identity {
             name: "metrics".into(),
@@ -1002,6 +1023,14 @@ async fn csrf(request: Request, next: Next) -> Response {
         return error(403, "csrf");
     }
     if [Method::GET, Method::HEAD, Method::OPTIONS].contains(request.method()) {
+        return next.run(request).await;
+    }
+    // A token is sent by its script, never added by a browser on its own: no other site can use it.
+    if request
+        .extensions()
+        .get::<Identity>()
+        .is_some_and(|who| who.kind == Kind::Token)
+    {
         return next.run(request).await;
     }
     if header_text(headers, CSRF_HEADER) != "fetch" {
@@ -1771,6 +1800,99 @@ async fn delete_user(
 }
 
 // ---------------------------
+//   get_tokens
+// ---------------------------
+/// The API tokens (admins only), without their secrets.
+async fn get_tokens(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if let Err(response) = admin_request(&gateway, request).await {
+        return response;
+    }
+    axum::Json(json!({"tokens": gateway.tokens.list(), "broken": gateway.tokens.broken()})).into_response()
+}
+
+/// The answer of a change of the tokens that could not be made.
+fn token_failed(gateway: &Gateway, err: TokenError) -> Response {
+    match err {
+        TokenError::Code(code @ "not_found") => error(404, code),
+        TokenError::Code(code @ ("tokens_file_broken" | "too_many_tokens")) => error(409, code),
+        TokenError::Code(code) => error(400, code),
+        TokenError::Io(err) => save_failed(gateway, &err),
+    }
+}
+
+// ---------------------------
+//   post_token
+// ---------------------------
+/// Make a token: {name, roles, plans: [ids] or null, days: n or null}. The answer holds it
+/// whole, shown this once.
+async fn post_token(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (who, address, request) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let (Some(name), Some(roles)) = (field(&data, "name", false), roles_field(&data)) else {
+        return error(400, "invalid_document");
+    };
+    let plans = match data.get("plans") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(items)) => match items.iter().map(|p| p.as_str().map(str::to_string)).collect() {
+            Some(plans) => Some(plans),
+            None => return error(400, "invalid_document"),
+        },
+        Some(_) => return error(400, "invalid_document"),
+    };
+    let days = match data.get("days") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_i64() {
+            Some(days) => Some(days),
+            None => return error(400, "invalid_document"),
+        },
+    };
+    let scope = plans.as_ref().map_or_else(
+        || "every plan".to_string(),
+        |p: &Vec<String>| format!("plans {}", p.join(", ")),
+    );
+    let end = days.map_or_else(|| "never ends".to_string(), |d| format!("ends in {d} days"));
+    match gateway.tokens.create(name, &roles, plans, days, &who.audit_name()) {
+        Ok((token, id)) => {
+            gateway.audit(
+                &who.audit_name(),
+                &address,
+                &format!("API token {name:?} ({id}) made: {}, {scope}, {end}", roles.join(", ")),
+            );
+            axum::Json(json!({"token": token, "id": id})).into_response()
+        }
+        Err(err) => token_failed(&gateway, err),
+    }
+}
+
+// ---------------------------
+//   delete_token
+// ---------------------------
+/// Revoke a token: it no longer logs in.
+async fn delete_token(
+    State(gateway): State<Arc<Gateway>>,
+    axum::extract::Path(id): axum::extract::Path<String>,
+    request: Request,
+) -> Response {
+    let (who, address, _) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    match gateway.tokens.revoke(&id) {
+        Ok(name) => {
+            gateway.audit(&who.audit_name(), &address, &format!("API token {name:?} ({id}) revoked"));
+            axum::Json(json!({"ok": true})).into_response()
+        }
+        Err(err) => token_failed(&gateway, err),
+    }
+}
+
+// ---------------------------
 //   forward
 // ---------------------------
 /// Pass a request that got through the login to the core, with who sent it, and its answer back.
@@ -1890,6 +2012,8 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route("/api/v1/auth/totp/disable", post(post_totp_disable))
         .route("/api/v1/users", get(get_users).post(post_user))
         .route("/api/v1/users/{name}", axum::routing::put(put_user).delete(delete_user))
+        .route("/api/v1/tokens", get(get_tokens).post(post_token))
+        .route("/api/v1/tokens/{id}", axum::routing::delete(delete_token))
         .route("/static/{*path}", get(static_file))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
@@ -1975,7 +2099,20 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
     if auth.metrics_token_short {
         log("ERROR: METRICS_TOKEN is shorter than 24 characters: it is ignored");
     }
-    let gateway = Gateway::new(auth, socket, Arc::clone(log), force_https, allow, hosts);
+    let tokens = Tokens::new(&web_dir);
+    if tokens.broken() {
+        log(&format!(
+            "ERROR: {} cannot be read: no API token logs in until it is fixed or removed",
+            crate::tokens::TOKENS_FILE
+        ));
+    }
+    if auth.users_broken() {
+        log(&format!(
+            "ERROR: {} cannot be read: none of its people logs in until it is fixed or removed",
+            crate::auth::USERS_FILE
+        ));
+    }
+    let gateway = Gateway::new(auth, tokens, socket, Arc::clone(log), force_https, allow, hosts);
     let scheme = if tls.is_some() { "HTTPS and HTTP" } else { "HTTP" };
     let moved = if force_https { ", HTTP moved to HTTPS" } else { "" };
     log(&format!(
@@ -2693,5 +2830,146 @@ mod tests {
             assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted} in {lines:?}");
         }
         drop((gateway, core));
+    }
+
+    /// API tokens: made by an admin with the password again and shown once; a token kept to a
+    /// plan runs that plan without the page's header, nothing else; it never passes a
+    /// protected operation; revoked, it no longer logs in.
+    #[tokio::test]
+    async fn api_tokens() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_gateway, app, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+        let json_type = ("content-type", "application/json");
+        let login = json!({"username": "admin", "password": "admin-pass"}).to_string();
+        let (_, headers, _) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
+        let admin = session_of(&headers);
+        let reauth = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+        crate::store::tests::local_storage(&core.parts.store, &dir.path().join("core"), "Here").await;
+        let storage = core.parts.store.config().storages[0].id.clone();
+        let data = dir.path().join("core/data");
+        std::fs::create_dir_all(&data).unwrap();
+        let mut plans = Vec::new();
+        for name in ["One", "Two"] {
+            let plan = json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+            let (status, _, body) = send(
+                &app,
+                "POST",
+                "/api/v1/plans",
+                &[FETCH, json_type, ("cookie", admin.as_str())],
+                &plan,
+                LAN,
+            )
+            .await;
+            assert_eq!(status, 201, "{body}");
+            plans.push(
+                serde_json::from_str::<Value>(&body).unwrap()["plan"]["id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            );
+        }
+        let wanted = json!({"name": "ci", "roles": ["operator"], "plans": [plans[0]], "days": 30}).to_string();
+        let (status, _, body) = send(
+            &app,
+            "POST",
+            "/api/v1/tokens",
+            &[FETCH, json_type, ("cookie", admin.as_str())],
+            &wanted,
+            LAN,
+        )
+        .await;
+        assert_eq!((status, body.contains("reauth_required")), (403, true));
+        let (status, _, body) = send(&app, "POST", "/api/v1/tokens", &reauth, &wanted, LAN).await;
+        assert_eq!(status, 200, "{body}");
+        let made: Value = serde_json::from_str(&body).unwrap();
+        let bearer = format!("Bearer {}", made["token"].as_str().unwrap());
+        let (status, _, body) = send(&app, "GET", "/api/v1/tokens", &[FETCH, ("cookie", admin.as_str())], "", LAN).await;
+        assert_eq!(status, 200);
+        assert!(!body.contains(made["token"].as_str().unwrap()));
+        assert!(body.contains("\"ci\""));
+
+        // The script: no page header, no cookie.
+        let token = [("authorization", bearer.as_str())];
+        let (status, _, body) = send(&app, "POST", &format!("/api/v1/plans/{}/run", plans[0]), &token, "", LAN).await;
+        assert_eq!(status, 202, "{body}");
+        let op = serde_json::from_str::<Value>(&body).unwrap()["id"].as_i64().unwrap();
+        assert_eq!(
+            send(&app, "GET", &format!("/api/v1/operations/{op}"), &token, "", LAN)
+                .await
+                .0,
+            200
+        );
+        let (status, _, body) = send(&app, "POST", &format!("/api/v1/plans/{}/run", plans[1]), &token, "", LAN).await;
+        assert_eq!((status, body.contains("token_out_of_scope")), (403, true));
+        assert_eq!(send(&app, "GET", "/api/v1/status", &token, "", LAN).await.0, 403);
+        let (status, _, body) = send(&app, "POST", "/api/v1/key/reveal", &[token[0], json_type], "{}", LAN).await;
+        assert_eq!((status, body.contains("reauth_impossible")), (403, true));
+        let (status, _, body) = send(
+            &app,
+            "POST",
+            "/api/v1/tokens",
+            &[token[0], json_type, (REAUTH_PASSWORD, "admin-pass")],
+            &wanted,
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 403, "{body}");
+        assert_eq!(
+            send(
+                &app,
+                "POST",
+                "/api/v1/plans/x/run",
+                &[("authorization", "Bearer qrt_nope_nope")],
+                "",
+                LAN
+            )
+            .await
+            .0,
+            401
+        );
+
+        let id = made["id"].as_str().unwrap();
+        assert_eq!(
+            send(&app, "DELETE", &format!("/api/v1/tokens/{id}"), &reauth, "", LAN)
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            send(&app, "GET", &format!("/api/v1/operations/{op}"), &token, "", LAN)
+                .await
+                .0,
+            401
+        );
+        assert_eq!(
+            send(&app, "DELETE", &format!("/api/v1/tokens/{id}"), &reauth, "", LAN)
+                .await
+                .0,
+            404
+        );
+
+        let lines = lines.lock().unwrap().clone();
+        assert!(
+            lines.iter().any(|l| l.starts_with(&format!(
+                "AUDIT: API token \"ci\" ({id}) made: operator, plans {}, ends in 30 days by \"admin\"",
+                plans[0]
+            ))),
+            "{lines:?}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.starts_with(&format!("AUDIT: API token \"ci\" ({id}) revoked"))),
+            "{lines:?}"
+        );
+        let audit: Vec<String> = core
+            .parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == crate::consts::SOURCE_AUDIT)
+            .map(|l| l.text)
+            .collect();
+        assert!(audit.iter().any(|l| l.contains("/run by \"token:ci\"")), "{audit:?}");
     }
 }

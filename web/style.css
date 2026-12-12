@@ -3683,3 +3683,16 @@ dialog.dialog::backdrop {
   overflow-wrap: anywhere;
   color: var(--muted);
 }
+
+/* The plans a new API token is kept to: one checkbox per plan, scrolled past a dozen. */
+.token-plans {
+  max-height: 14rem;
+  overflow-y: auto;
+  padding-left: 0.25rem;
+}
+
+.token-plans .check {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}

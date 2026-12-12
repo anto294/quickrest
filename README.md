@@ -32,7 +32,7 @@ The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 - **USB disks**: a disk plugged in when needed is a storage of its own; plugging it in backs up the plans that write to it, and a notification says when it can be unplugged ([docs/storages.md](docs/storages.md#usb-disks)).
 - **Configuration as code**: plans, storages and settings can come from a YAML file kept in git and deployed with Ansible, applied at start and at each `systemctl reload`, checked first with `quickrest config check` ([docs/config-as-code.md](docs/config-as-code.md)). Without it, the page does everything.
 - **People and roles**: viewers, operators who run backups, restorers who browse and restore files, and admins, each with a password and a second factor of their own; the core checks the roles of every request.
-- **API first**: everything the page does goes through a versioned JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
+- **API first**: everything the page does goes through a versioned JSON API, open to scripts with **API tokens** that have roles of their own and can be kept to some plans, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
 
 Most of this is in place; the multi-node dashboard and the rest still to come are in the roadmap.
 

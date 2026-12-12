@@ -19,6 +19,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `main.rs` | Entry point: core, gateway or version |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
 | `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls) |
+| `tokens.rs` | API tokens: roles, plans they are kept to, end; only their hashes kept |
 | `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
 | `api.rs` | The core's JSON API |
 | `config.rs` | The configuration and the only place its values are checked |

@@ -1006,6 +1006,96 @@ function removePersonDialog(person, redraw) {
   });
 }
 
+// ---------------------------
+//   API tokens
+// ---------------------------
+
+// How long a new token lives: [days or "", label key]; "" never ends.
+const TOKEN_DAYS = [["30", "token.days_30"], ["90", "token.days_90"], ["365", "token.days_365"], ["", "token.days_never"]];
+
+// Show a token made just now, once, with how a script sends it.
+function showToken(token, plans) {
+  const out = el("input", { type: "text", readonly: true, class: "key-shown mono", value: token, spellcheck: "false" });
+  const plan = plans && plans.length ? plans[0] : "<plan>";
+  const example = `curl -X POST -H "Authorization: Bearer ${token}" ${location.origin}/api/v1/plans/${plan}/run`;
+  openDialog(t("token.shown_title"), el("div", { class: "stack" },
+    banner("warning", t("token.shown_once")),
+    out,
+    el("p", { class: "muted small", text: t("token.example") }),
+    el("pre", { class: "log", text: example }),
+    el("div", { class: "actions" },
+      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(token).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.close"), closeDialog))));
+  out.select();
+}
+
+// Make a token: what it is for, its roles, every plan or some, how long it lives; with the admin's password.
+function newTokenDialog(redraw) {
+  const name = textInput("", { maxlength: 64, placeholder: t("token.name_placeholder") });
+  const roles = rolesPicker(["operator"]);
+  const some = toggle(t("token.some_plans"), false, t("token.some_plans_help"));
+  const picks = STATE.config.plans.map((plan) => {
+    const box = el("input", { type: "checkbox", value: plan.id });
+    return [plan.id, box, el("label", { class: "check" }, box, el("span", { text: plan.name }))];
+  });
+  const list = el("div", { class: "stack-tight token-plans" }, picks.map(([, , node]) => node));
+  list.hidden = true;
+  some.input.addEventListener("change", () => (list.hidden = !some.input.checked));
+  const days = select(TOKEN_DAYS.map(([value, key]) => [value, t(key)]), "90");
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  openDialog(t("token.new_title"), el("div", { class: "stack" },
+    field(t("token.name"), name, t("token.name_help")),
+    field(t("people.roles"), roles),
+    some, list,
+    field(t("token.lives"), days),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.make_token"), async () => {
+      const plans = some.input.checked ? picks.filter(([, b]) => b.checked).map(([id]) => id) : null;
+      if (plans && !plans.length) {
+        error.textContent = t("error.token_plans_invalid");
+        return;
+      }
+      const body = { name: name.value.trim(), roles: roles.value(), plans, days: days.value ? Number(days.value) : null };
+      const answer = await api("POST", "/api/v1/tokens", body, box.headers());
+      if (!answer.ok) {
+        error.textContent = errorText(answer.data);
+        return;
+      }
+      redraw();
+      showToken(answer.data.token, plans);
+    }, "", "key"))));
+  name.focus();
+}
+
+// Revoke a token, with the admin's password.
+function revokeTokenDialog(token, redraw) {
+  withReauth(t("token.revoke_title", { name: token.name }), t("token.revoke_text"), t("action.revoke"), async (headers) => {
+    const answer = await api("DELETE", `/api/v1/tokens/${encodeURIComponent(token.id)}`, undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("token.revoked", { name: token.name }), "ok");
+    redraw();
+    return "";
+  });
+}
+
+// The tokens as a table: what each is for, may do, reaches, when it ends and was last used.
+function tokensTable(tokens, redraw) {
+  if (!tokens.length) return el("p", { class: "muted", text: t("token.none") });
+  const reach = (token) => (token.plans ? token.plans.map(planName).join(", ") : t("token.every_plan"));
+  const ends = (token) => (token.expired ? el("span", { class: "state bad", text: t("token.expired") }) : token.expires ? el("span", { title: when(token.expires), text: relative(token.expires) }) : t("token.days_never"));
+  return el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("token.name"), t("people.roles"), t("token.reach"), t("token.ends"), t("token.last_used"), ""].map((h) => el("th", { text: h })))),
+    el("tbody", {}, tokens.map((token) => el("tr", {},
+      el("td", { title: t("token.made_by", { by: token.by, time: when(token.created) }) }, el("strong", { text: token.name }), " ", el("span", { class: "mono small muted", text: token.id })),
+      el("td", { text: rolesText(token.roles) }),
+      el("td", { class: "small", text: reach(token) }),
+      el("td", {}, ends(token)),
+      el("td", { title: when(token.last_used), text: token.last_used ? relative(token.last_used) : t("token.never_used") }),
+      el("td", { class: "row-actions" }, iconButton("trash", t("action.revoke"), () => revokeTokenDialog(token, redraw), "ghost danger"))))));
+}
+
 // The second factor of a person, as a state.
 function totpState(on) {
   return on ? el("span", { class: "state ok" }, icon("shield"), t("security.totp_on_short")) : el("span", { class: "state late", text: t("security.totp_off_short") });
@@ -1015,9 +1105,9 @@ function totpState(on) {
 // and who is signed in now. What each role may do is said under the list.
 async function peoplePane(pane) {
   const redraw = () => peoplePane(clear(pane));
-  const answer = await api("GET", "/api/v1/users");
-  if (!answer.ok) {
-    pane.append(el("p", { class: "error", text: errorText(answer.data) }));
+  const [answer, tokens] = await Promise.all([api("GET", "/api/v1/users"), api("GET", "/api/v1/tokens")]);
+  if (!answer.ok || !tokens.ok) {
+    pane.append(el("p", { class: "error", text: errorText((answer.ok ? tokens : answer).data) }));
     return;
   }
   const data = answer.data;
@@ -1045,6 +1135,10 @@ async function peoplePane(pane) {
       el("p", { class: "muted small", text: t("people.help") }),
       people,
       el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus"))),
+    settingGroup("key", t("token.title"),
+      el("p", { class: "muted small", text: t("token.help") }),
+      tokens.data.broken ? banner("error", t("token.broken")) : tokensTable(tokens.data.tokens, redraw),
+      el("div", { class: "actions start" }, tokens.data.broken ? null : button(t("action.new_token"), () => newTokenDialog(redraw), "secondary", "plus"))),
     settingGroup("shield", t("people.roles_title"),
       facts(ROLES.map((role) => [t(`role.${role}`), t(`role.${role}_help`)]))),
     settingGroup("activity", t("people.sessions"), sessions)));

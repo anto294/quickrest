@@ -49,6 +49,7 @@ pub mod store;
 pub mod syslog;
 pub mod text;
 pub mod tls;
+pub mod tokens;
 pub mod totp;
 pub mod transit;
 pub mod updates;
