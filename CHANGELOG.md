@@ -64,6 +64,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Dialogs: the body under the title scrolls alone, never the whole dialog as well (a switch inside stretched it; a title of two lines on a phone pushed it); on a phone a dialog's list (found files, a snapshot's files and its changes) grows instead of scrolling in its own box, a snapshot's files are lines rather than cards, and its path no longer reads "/ / tmp". A long path in a dialog's text wraps instead of running out of it; the alerts' panel no longer runs past the screen's left edge.
+- Contrast in the light theme, in the dialogs and panels too: errors, warnings, banners, the log's failed lines, a danger's buttons and the fields' examples now read at 4.5:1 or more.
 - On a phone, the side menu now dims the page behind it, and a tap there closes it (the dimming was never shown); the calendar's days are tall enough for three bars and the count of the rest.
 - Contrast: in the light theme, the words of states and badges (On time, Failing, Success…) and the providers' initials now read on their tint at 4.5:1 or more; in the dark theme, the alerts' count and a failed run's name in the calendar are dark on their bright amber and red, no longer white.
 - On a phone, a long path in the settings, the search and Find a file dialogs no longer made the page wider than the screen; the side panel (a plan's editor) no longer starts off the screen's edge nor runs under the browser's bar; New plan no longer opens scrolled down to its first step.
