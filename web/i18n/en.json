@@ -236,6 +236,7 @@
   "dashboard.days_help": "one square a day: its worst backup",
   "dashboard.days_of": "The backups of {name}, a square a day",
   "dashboard.days_title": "Last {days} days",
+  "dashboard.group_count": "{count} runs",
   "dashboard.hero_bad": "A backup is failing",
   "dashboard.hero_last": "last backup {time}",
   "dashboard.hero_more": "and {count} more",

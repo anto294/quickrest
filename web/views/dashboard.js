@@ -190,6 +190,50 @@ function operationsTable(ops, selected = null, onselect = null) {
   return el("div", { class: "table-scroll" }, table);
 }
 
+// Runs that went well, of one kind, started within this many seconds of each other, show
+// as one row of the latest events.
+const GROUP_SECONDS = 600;
+
+// The latest operations, newest first, with the runs that went well of one kind at about the
+// same time (a retention on every plan) as one group; a failure is always a row of its own.
+function groupOps(ops) {
+  const groups = [];
+  for (const op of ops) {
+    const last = groups[groups.length - 1];
+    const head = last && last[0];
+    const time = op.started || op.queued;
+    if (head && op.status === "success" && head.status === "success" && head.kind === op.kind && Math.abs((head.started || head.queued) - time) < GROUP_SECONDS) last.push(op);
+    else groups.push([op]);
+  }
+  return groups;
+}
+
+// The latest events of the dashboard: a row each, or one for a group (groupOps()) that says
+// how many runs it holds (their targets in a tooltip) and opens the activity.
+function recentTable(ops, rows) {
+  if (!ops.length) return empty("activity", t("operation.none"));
+  const groups = groupOps(ops).slice(0, rows);
+  const headers = [t("operation.kind"), t("operation.target"), t("operation.status"), t("operation.when"), t("operation.duration")];
+  const target = (op) => (op.plan ? planName(op.plan) : repoName(op.repo));
+  const body = groups.map((group) => {
+    const op = group[0];
+    const open = group.length > 1 ? () => go("activity") : () => showOperation(op.id);
+    const longest = Math.max(...group.map((o) => (o.started && o.ended ? o.ended - o.started : 0)));
+    return el("tr", { class: "clickable", tabindex: 0, onclick: open, onkeydown: (e) => e.key === "Enter" && open() },
+      el("td", { text: t(`kind.${op.kind}`) }),
+      group.length > 1
+        ? el("td", { title: group.map(target).join("\n") }, el("span", { class: "badge", text: t("dashboard.group_count", { count: group.length }) }))
+        : el("td", { text: target(op) }),
+      el("td", {}, statusBadge(op.status), op.error_code ? el("small", { class: "muted block", text: t(`error.${op.error_code}`) }) : null),
+      el("td", { title: when(op.started || op.queued), text: relative(op.started || op.queued) }),
+      el("td", { text: longest ? duration(longest) : "—" }));
+  });
+  return el("div", { class: "table-scroll" }, el("table", { class: "list" }, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))), el("tbody", {}, body)));
+}
+
+// The rows of the latest events.
+const RECENT_ROWS = 8;
+
 // ---------------------------
 //   Status at a glance
 // ---------------------------
@@ -451,6 +495,7 @@ VIEWS.dashboard = async (view) => {
   const recent = el("div", {}, loading(5));
   const recentCard = card(t("dashboard.recent"), link("#/activity", t("action.see_all")), recent);
   view.append(STATE.config.storages.length ? el("div", { class: "grid two" }, storagesCard(board), recentCard) : recentCard);
-  const answer = await api("GET", "/api/v1/operations?limit=8");
-  clear(recent).append(answer.ok ? operationsTable(answer.data) : el("p", { class: "error", text: errorText(answer.data) }));
+  // More than the rows shown are read, for the groups to fill them.
+  const answer = await api("GET", `/api/v1/operations?limit=${RECENT_ROWS * 5}`);
+  clear(recent).append(answer.ok ? recentTable(answer.data, RECENT_ROWS) : el("p", { class: "error", text: errorText(answer.data) }));
 };
