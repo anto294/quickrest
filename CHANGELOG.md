@@ -82,6 +82,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 
+- Wrong one-time codes are counted for the account, not only for the address: after 5 sent with the right password (at the login, for a protected operation, when turning the second factor off), the account's six-digit codes are refused for 15 minutes, then twice as long each time up to a day, and the audit log says so. Someone with the password could otherwise guess codes from a new address every few tries. A recovery code is still accepted.
 - A log line is always one line: a line break or a control character in a text is written as its escape. An admin saving a single sign-on address with a line break in it, or a provider sending one in a group's name or in its error, could add an audit line nobody wrote. The address of the provider and of the return are also refused when they hold such a character.
 - The engine is built with golang.org/x/net 0.64.0 and golang.org/x/crypto 0.60.0: GO-2026-7051 (CPU spent on crafted host names), GO-2026-7052 (CPU spent on HTTP/2 trailers) and GO-2026-5932 (the unmaintained openpgp package) no longer reach it. restic and rclone stay at 0.20.0 and 1.76.1.
 

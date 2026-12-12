@@ -45,7 +45,7 @@ use tokio::sync::Semaphore;
 use crate::api::error;
 use crate::approvals::{self, Approvals, Gate};
 use crate::assets;
-use crate::auth::{AuthError, AuthStore, Identity, Kind, SESSION_COOKIE, SESSION_LIFETIME};
+use crate::auth::{AuthError, AuthStore, Code, Identity, Kind, SESSION_COOKIE, SESSION_LIFETIME};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, AUDIT_PREFIX, CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS,
     HEADER_REAUTH, HEADER_ROLES, HEADER_USER, REAUTH_PATTERN, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION, WEB_DIR_ENV,
@@ -727,6 +727,27 @@ impl Gateway {
         }
     }
 
+    /// A wrong one-time code of who, sent after the right password: counted for the address
+    /// like a wrong password, logged, and slowed down. When it is the one that makes the
+    /// account's codes refused for a while (auth::CodeFailures), that goes to the audit:
+    /// someone has the password and is guessing codes, or the owner's clock is wrong.
+    async fn wrong_code(&self, who: &Identity, address: &str, text: &str) {
+        self.failed_login(address);
+        self.event(address, &format!("{text} ({:?})", who.name));
+        if let Some(lock) = self.auth.take_code_lock(&who.name) {
+            self.audit(
+                &who.audit_name(),
+                address,
+                &format!(
+                    "Second factor: {} wrong codes after the right password; the one-time codes of this account are refused for {} minutes (a recovery code is still accepted)",
+                    crate::auth::CODE_MAX_FAILURES,
+                    lock.as_secs() / 60
+                ),
+            );
+        }
+        tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+    }
+
     /// Run a password check or change for the client of address off the event loop, one at a time.
     ///
     /// Each scrypt hash takes 16 MiB: one at a time keeps a burst of wrong logins from
@@ -1296,10 +1317,10 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
             if code.trim().is_empty() {
                 return Ok(Login::CodeRequired);
             }
-            Ok(if auth.check_code(&who.name, &code)? {
-                Login::Right(who)
-            } else {
-                Login::WrongCode
+            Ok(match auth.check_code(&who.name, &code)? {
+                Code::Right => Login::Right(who),
+                Code::Wrong => Login::WrongCode(who),
+                Code::Locked => Login::CodeLocked(who),
             })
         })
         .await;
@@ -1307,19 +1328,24 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
         Err(TooManyAttempts) => error(429, "too_many_attempts"),
         Ok(Err(err)) => save_failed(&gateway, &err),
         Ok(Ok(Login::CodeRequired)) => error(401, "code_required"),
-        Ok(Ok(wrong @ (Login::Wrong | Login::WrongCode))) => {
+        Ok(Ok(Login::Wrong)) => {
             gateway.failed_login(&address);
             let shown: String = username.chars().take(64).collect();
             gateway.event(&address, &format!("Wrong login for {shown:?}"));
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
-            error(
-                401,
-                if wrong == Login::WrongCode {
-                    "wrong_code"
-                } else {
-                    "wrong_credentials"
-                },
-            )
+            error(401, "wrong_credentials")
+        }
+        Ok(Ok(Login::WrongCode(who))) => {
+            gateway
+                .wrong_code(&who, &address, "Wrong code at the login, after the right password")
+                .await;
+            error(401, "wrong_code")
+        }
+        Ok(Ok(Login::CodeLocked(who))) => {
+            gateway
+                .wrong_code(&who, &address, "A code at the login while the codes are refused")
+                .await;
+            error(429, "code_locked")
         }
         Ok(Ok(Login::Right(who))) => {
             if !gateway.local_login() {
@@ -1334,14 +1360,15 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
 }
 
 /// What a login attempt gave.
-#[derive(Clone, PartialEq, Eq)]
 enum Login {
     /// Wrong username or password.
     Wrong,
     /// Right password, the second factor is on and no code came: ask for it.
     CodeRequired,
     /// Right password, wrong one-time code.
-    WrongCode,
+    WrongCode(Identity),
+    /// Right password, a one-time code not checked: the account's codes are refused for now.
+    CodeLocked(Identity),
     /// Everything right: who logged in.
     Right(Identity),
 }
@@ -1572,13 +1599,16 @@ async fn totp_change(gateway: Arc<Gateway>, request: Request, on: bool) -> Respo
     match gateway.password_work(&address, work).await {
         Err(TooManyAttempts) => error(429, "too_many_attempts"),
         Ok(Err(AuthError::Code(code))) => {
-            if code == "wrong_password" || code == "wrong_code" {
+            if code == "wrong_password" {
                 gateway.failed_login(&address);
-                let what = if code == "wrong_password" { "password" } else { "code" };
-                gateway.event(&address, &format!("Wrong {what} when changing the second factor"));
+                gateway.event(&address, "Wrong password when changing the second factor");
                 tokio::time::sleep(AUTH_FAILURE_DELAY).await;
+            } else if code == "wrong_code" || code == "code_locked" {
+                gateway
+                    .wrong_code(&who, &address, "Wrong code when changing the second factor")
+                    .await;
             }
-            error(400, code)
+            error(if code == "code_locked" { 429 } else { 400 }, code)
         }
         Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
         Ok(Ok(recovery)) => {
@@ -1644,27 +1674,38 @@ async fn reauthenticate(gateway: &Gateway, who: &Identity, headers: &HeaderMap, 
         return Some(error(429, "too_many_attempts"));
     }
     let (auth, name) = (Arc::clone(&gateway.auth), who.name.clone());
+    // None: the password was wrong. Else what the code was (right without a second factor).
     let checked = gateway
-        .password_work(address, move || {
+        .password_work(address, move || -> std::io::Result<Option<Code>> {
             if !auth.check(&name, &password) {
-                return Ok(false);
+                return Ok(None);
             }
             if auth.totp_enabled(&name) {
-                auth.check_code(&name, &code)
+                auth.check_code(&name, &code).map(Some)
             } else {
-                Ok(true)
+                Ok(Some(Code::Right))
             }
         })
         .await;
     match checked {
         Err(TooManyAttempts) => Some(error(429, "too_many_attempts")),
         Ok(Err(err)) => Some(save_failed(gateway, &err)),
-        Ok(Ok(true)) => None,
-        Ok(Ok(false)) => {
+        Ok(Ok(Some(Code::Right))) => None,
+        Ok(Ok(None)) => {
             gateway.failed_login(address);
-            gateway.event(address, "Wrong password or code for a protected operation");
+            gateway.event(address, "Wrong password for a protected operation");
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             Some(error(403, "reauth_wrong"))
+        }
+        Ok(Ok(Some(Code::Wrong))) => {
+            gateway.wrong_code(who, address, "Wrong code for a protected operation").await;
+            Some(error(403, "reauth_wrong"))
+        }
+        Ok(Ok(Some(Code::Locked))) => {
+            gateway
+                .wrong_code(who, address, "A code for a protected operation while the codes are refused")
+                .await;
+            Some(error(429, "code_locked"))
         }
     }
 }
@@ -3339,6 +3380,7 @@ mod tests {
                 .len(),
             totp::RECOVERY_CODES
         );
+        let recovery_body = body;
         // With the second factor on, the code is asked only after a right password.
         let two = |code: &str| json!({"username": "bob", "password": "another-password", "code": code}).to_string();
         let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two(""), LAN).await;
@@ -3381,6 +3423,32 @@ mod tests {
             200
         );
         assert_eq!(send(&router, "GET", "/api/v1/status", &[cookie], "", LAN).await.0, 401);
+        // Wrong codes after the right password count for the account, whatever the address:
+        // after CODE_MAX_FAILURES (two above), its codes are refused from a new address
+        // too, the audit says so once, and a recovery code still logs in.
+        for last in 6..9 {
+            let (status, _, body) = send(
+                &router,
+                "POST",
+                "/api/v1/login",
+                &[FETCH],
+                &two("000000"),
+                &format!("192.168.1.{last}"),
+            )
+            .await;
+            assert_eq!((status, body.contains("wrong_code")), (401, true), "{body}");
+        }
+        let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two("000000"), "192.168.1.9").await;
+        assert_eq!((status, body.contains("code_locked")), (429, true), "{body}");
+        let logged = lines.lock().unwrap().join("\n");
+        assert_eq!(logged.matches("AUDIT: Second factor: 5 wrong codes").count(), 1, "{logged}");
+        assert!(logged.contains("refused for 15 minutes"), "{logged}");
+        let recovery = serde_json::from_str::<Value>(&recovery_body).unwrap()["recovery"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (status, _, _) = send(&router, "POST", "/api/v1/login", &[FETCH], &two(&recovery), "192.168.1.10").await;
+        assert_eq!(status, 200);
         core.stop.cancel();
         // The core gone: 502, and an unhealthy check.
         tokio::time::sleep(Duration::from_millis(50)).await;

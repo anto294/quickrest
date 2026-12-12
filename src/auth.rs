@@ -55,6 +55,13 @@ pub const TOTP_FILE: &str = "totp.json";
 pub const USERS_FILE: &str = "users.json";
 /// A pending second factor (shown, not yet confirmed with a code) is dropped after this long.
 const TOTP_PENDING_LIFETIME: Duration = Duration::from_secs(600);
+/// Wrong one-time codes of one account, after its right password, before its codes are refused.
+pub const CODE_MAX_FAILURES: u32 = 5;
+/// How long an account's one-time codes are refused the first time: twice as long each time
+/// after, until a right code.
+pub const CODE_LOCK: Duration = Duration::from_secs(15 * 60);
+/// The longest an account's one-time codes are refused.
+pub const CODE_LOCK_MAX: Duration = Duration::from_secs(24 * 3600);
 /// A shorter METRICS_TOKEN is no token: it would be guessed.
 pub const MIN_METRICS_TOKEN: usize = 24;
 /// The name of the session cookie.
@@ -261,6 +268,63 @@ struct Accounts {
     users_broken: bool,
     /// name -> (secret, when it was made) of a second factor shown and not yet confirmed.
     pending: HashMap<String, (String, Instant)>,
+    /// name -> the wrong one-time codes since the last right one (in memory: a restart forgets them).
+    codes: HashMap<String, CodeFailures>,
+}
+
+// ---------------------------
+//   Code
+// ---------------------------
+/// What a one-time code was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Code {
+    /// Right (and used up).
+    Right,
+    /// Wrong.
+    Wrong,
+    /// Not checked: the account's one-time codes are refused for now (CodeFailures).
+    Locked,
+}
+
+// ---------------------------
+//   CodeFailures
+// ---------------------------
+/// The wrong one-time codes of one account since its last right one.
+///
+/// Whoever sends them has the password already: the limit by address (LoginLimiter) does
+/// not stop someone who changes address, and a code has six digits. Every CODE_MAX_FAILURES
+/// wrong codes, the account's codes of six digits are refused for a while, twice as long
+/// each time (CODE_LOCK to CODE_LOCK_MAX): a few guesses a day at most. A recovery code is
+/// too long to guess and is checked all the same, so the owner is never locked out.
+#[derive(Debug, Clone, Copy, Default)]
+struct CodeFailures {
+    /// Wrong codes since the last right one.
+    count: u32,
+    /// The codes of six digits are refused until then.
+    until: Option<Instant>,
+    /// A lock started that take_code_lock has not told yet: how long it lasts.
+    untold: Option<Duration>,
+}
+
+// ---------------------------
+//   CodeFailures impl
+// ---------------------------
+impl CodeFailures {
+    /// Whether the codes of six digits are refused at now.
+    fn locked(&self, now: Instant) -> bool {
+        self.until.is_some_and(|until| now < until)
+    }
+
+    /// Count a wrong code at now: every CODE_MAX_FAILURES, a lock starts.
+    fn failed(&mut self, now: Instant) {
+        self.count = self.count.saturating_add(1);
+        if self.count.is_multiple_of(CODE_MAX_FAILURES) {
+            let doublings = (self.count / CODE_MAX_FAILURES - 1).min(16);
+            let lock = CODE_LOCK.saturating_mul(1 << doublings).min(CODE_LOCK_MAX);
+            self.until = Some(now + lock);
+            self.untold = Some(lock);
+        }
+    }
 }
 
 // ---------------------------
@@ -401,6 +465,7 @@ impl AuthStore {
                 users,
                 users_broken,
                 pending: HashMap::new(),
+                codes: HashMap::new(),
             }),
             path,
             totp_path,
@@ -615,14 +680,22 @@ impl AuthStore {
 
     /// Whether a one-time code (or an unused recovery code) of name is right; uses it up. Blocking (writes a file).
     ///
-    /// False, never an error, when the second factor is off: callers ask only when it is on.
-    pub fn check_code(&self, name: &str, code: &str) -> io::Result<bool> {
+    /// Wrong, never an error, when the second factor is off: callers ask only when it is on.
+    /// Call it only after the account's right password: its wrong codes are counted, and
+    /// after CODE_MAX_FAILURES the codes of six digits are refused for a while (Locked),
+    /// while a recovery code is still checked. take_code_lock tells when that starts.
+    pub fn check_code(&self, name: &str, code: &str) -> io::Result<Code> {
+        let now = Instant::now();
         let mut accounts = lock(&self.accounts);
+        let timed = code.chars().filter(|c| !c.is_whitespace()).count() == totp::DIGITS;
+        if timed && accounts.codes.get(name).is_some_and(|failures| failures.locked(now)) {
+            return Ok(Code::Locked);
+        }
         let Some(Some(data)) = self.totp_of(&mut accounts, name) else {
-            return Ok(false);
+            return Ok(Code::Wrong);
         };
         if data.secret.is_empty() {
-            return Ok(false);
+            return Ok(Code::Wrong);
         }
         let right = if let Some(counter) = totp::verify(&data.secret, code, data.last, totp::now()) {
             data.last = counter;
@@ -638,9 +711,18 @@ impl AuthStore {
             }
         };
         if right {
+            accounts.codes.remove(name);
             self.save_totp(&accounts, name)?;
+            return Ok(Code::Right);
         }
-        Ok(right)
+        accounts.codes.entry(name.to_string()).or_default().failed(now);
+        Ok(Code::Wrong)
+    }
+
+    /// How long name's one-time codes are refused from now, when the last wrong code started
+    /// that: told once, for the audit.
+    pub fn take_code_lock(&self, name: &str) -> Option<Duration> {
+        lock(&self.accounts).codes.get_mut(name)?.untold.take()
     }
 
     /// Make a new secret for name to show (not yet in force), and return it.
@@ -701,8 +783,10 @@ impl AuthStore {
         if !self.check(name, current) {
             return Err(AuthError::Code("wrong_password"));
         }
-        if !self.check_code(name, code)? {
-            return Err(AuthError::Code("wrong_code"));
+        match self.check_code(name, code)? {
+            Code::Right => {}
+            Code::Wrong => return Err(AuthError::Code("wrong_code")),
+            Code::Locked => return Err(AuthError::Code("code_locked")),
         }
         self.remove_totp(name)?;
         Ok(Vec::new())
@@ -715,6 +799,7 @@ impl AuthStore {
             return Ok(false);
         };
         let had = slot.take();
+        accounts.codes.remove(name);
         if let Err(err) = self.save_totp(&accounts, name) {
             if let Some(slot) = self.totp_of(&mut accounts, name) {
                 *slot = had;
@@ -1178,7 +1263,7 @@ mod tests {
     fn second_factor() {
         let dir = tempfile::tempdir().unwrap();
         let store = AuthStore::new(dir.path(), &env(&[("WEBUI_PASSWORD", "pass-word")]));
-        assert!(!store.check_code("admin", "123456").unwrap());
+        assert_eq!(store.check_code("admin", "123456").unwrap(), Code::Wrong);
         assert!(matches!(
             store.confirm_totp("admin", "pass-word", "000000"),
             Err(AuthError::Code("totp_expired"))
@@ -1197,11 +1282,46 @@ mod tests {
         assert!(store.totp_enabled("admin"));
         assert!(store.check_basic("Basic YWRtaW46cGFzcy13b3Jk").is_none());
         assert!(matches!(store.begin_totp("admin"), Err(AuthError::Code("totp_already_on"))));
-        assert!(!store.check_code("admin", &code).unwrap(), "the same code twice");
-        assert!(store.check_code("admin", &recovery[0]).unwrap());
-        assert!(!store.check_code("admin", &recovery[0]).unwrap(), "a recovery code once");
+        assert_eq!(store.check_code("admin", &code).unwrap(), Code::Wrong, "the same code twice");
+        assert_eq!(store.check_code("admin", &recovery[0]).unwrap(), Code::Right);
+        assert_eq!(
+            store.check_code("admin", &recovery[0]).unwrap(),
+            Code::Wrong,
+            "a recovery code once"
+        );
         let reread = AuthStore::new(dir.path(), &env(&[("WEBUI_PASSWORD", "pass-word")]));
         assert!(reread.totp_enabled("admin"));
+        // After CODE_MAX_FAILURES wrong codes the codes of six digits are refused, whoever
+        // sends them, and it is told once; a recovery code is still checked, and ends it.
+        for _ in 1..CODE_MAX_FAILURES {
+            assert_eq!(reread.check_code("admin", "000000").unwrap(), Code::Wrong);
+            assert_eq!(reread.take_code_lock("admin"), None);
+        }
+        assert_eq!(reread.check_code("admin", "000000").unwrap(), Code::Wrong);
+        assert_eq!(reread.take_code_lock("admin"), Some(CODE_LOCK));
+        assert_eq!(reread.take_code_lock("admin"), None);
+        let now = totp::code_at(&secret, totp::now() / totp::STEP + 1).unwrap();
+        assert_eq!(reread.check_code("admin", &now).unwrap(), Code::Locked);
+        assert_eq!(reread.check_code("admin", " 000 000 ").unwrap(), Code::Locked);
+        assert!(matches!(
+            reread.disable_totp("admin", "pass-word", "000000"),
+            Err(AuthError::Code("code_locked"))
+        ));
+        assert_eq!(reread.check_code("admin", "not-a-code").unwrap(), Code::Wrong);
+        assert_eq!(reread.check_code("admin", &recovery[2]).unwrap(), Code::Right);
+        assert_eq!(reread.check_code("admin", "000000").unwrap(), Code::Wrong);
+        // Each lock lasts twice the one before, up to a day.
+        let mut failures = CodeFailures::default();
+        let start = Instant::now();
+        let mut locks = Vec::new();
+        for _ in 0..CODE_MAX_FAILURES * 9 {
+            failures.failed(start);
+            locks.extend(failures.untold.take());
+        }
+        assert_eq!(locks[..3], [CODE_LOCK, CODE_LOCK * 2, CODE_LOCK * 4]);
+        assert_eq!(locks[8], CODE_LOCK_MAX);
+        assert!(failures.locked(start + CODE_LOCK_MAX - Duration::from_secs(1)));
+        assert!(!failures.locked(start + CODE_LOCK_MAX));
         assert!(matches!(
             store.disable_totp("admin", "pass-word", "000000"),
             Err(AuthError::Code("wrong_code"))
@@ -1215,7 +1335,7 @@ mod tests {
         std::fs::write(dir.path().join(TOTP_FILE), "broken").unwrap();
         let broken = AuthStore::new(dir.path(), &env(&[("WEBUI_PASSWORD", "pass-word")]));
         assert!(broken.totp_enabled("admin"), "a broken file fails closed");
-        assert!(!broken.check_code("admin", "123456").unwrap());
+        assert_eq!(broken.check_code("admin", "123456").unwrap(), Code::Wrong);
         assert!(broken.reset_totp().unwrap());
         assert!(!broken.totp_enabled("admin"));
     }
