@@ -54,7 +54,6 @@ pub const GATEWAY_ENV: &[&str] = &[
     "WEBUI_HOST",
     "WEBUI_ALLOW",
     "WEBUI_HOSTS",
-    "WEBUI_ACCESS_LOG",
     "WEBUI_USERNAME",
     "WEBUI_PASSWORD",
     "ENABLE_TLS",
@@ -72,6 +71,7 @@ pub const GATEWAY_ENV: &[&str] = &[
     "OIDC_ROLES",
     "OIDC_ONLY",
     "FOUR_EYES",
+    "METRICS_TOKEN",
 ];
 /// A client secret file larger than this is not one.
 const MAX_SECRET_FILE: u64 = 64 * 1024;
@@ -746,6 +746,39 @@ mod tests {
         assert_eq!(result.get("HOME").map(String::as_str), Some(GATEWAY_HOME));
         assert_eq!(result.get("TLS_CERT").map(String::as_str), Some("/c"));
         assert!(!result.contains_key("TLS_KEY"));
+    }
+
+    /// Every variable the gateway's code reads must reach it: one read there and not given
+    /// (METRICS_TOKEN once) is a setting that silently never works.
+    #[test]
+    fn the_gateway_gets_every_variable_it_reads() {
+        let given: std::collections::BTreeSet<&str> = GATEWAY_ENV
+            .iter()
+            .copied()
+            .chain([CORE_SOCKET_ENV, WEB_DIR_ENV, "TLS_CERT", "TLS_KEY", "OIDC_CA"])
+            .collect();
+        let reads = regex::Regex::new(r#"(?:env_text\(env, |env_flag\(env, |\bget\()"([A-Z][A-Z0-9_]+)""#).unwrap();
+        let sources = [
+            include_str!("gateway.rs"),
+            include_str!("auth.rs"),
+            include_str!("oidc.rs"),
+            include_str!("approvals.rs"),
+            include_str!("tokens.rs"),
+        ];
+        let read: std::collections::BTreeSet<&str> = sources
+            .iter()
+            .flat_map(|source| reads.captures_iter(source))
+            .map(|found| found.get(1).unwrap().as_str())
+            .collect();
+        assert!(read.contains("METRICS_TOKEN") && read.contains("WEBUI_PORT"), "{read:?}");
+        let missing: Vec<&&str> = read.difference(&given).collect();
+        assert!(missing.is_empty(), "read by the gateway, not given to it: {missing:?}");
+        // And none is given that nothing reads.
+        let unread: Vec<&&str> = GATEWAY_ENV
+            .iter()
+            .filter(|name| !read.contains(**name) && !["PATH", "TZ", "LANG", "LC_ALL", "APP_VERSION"].contains(name))
+            .collect();
+        assert!(unread.is_empty(), "given to the gateway, read by nothing: {unread:?}");
     }
 
     #[test]

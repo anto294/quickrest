@@ -64,6 +64,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- `METRICS_TOKEN` works: the core never gave it to the gateway, which checks it, so `/metrics` refused every scraper's token. A test now fails when the gateway reads a variable it is not given.
 - A password with an accent or another character outside ASCII now confirms a protected operation (showing a key, the recovery kit, people, tokens): the page sent it as it was in a header, which carries ASCII only, and the answer was always that the password was needed.
 - A day nothing ran in "Last 14 days", and an empty place in a plan's last runs, now have a thin line around them: on the card they were almost invisible (about 1.2:1), so a day missed did not show.
 - Dialogs: the body under the title scrolls alone, never the whole dialog as well (a switch inside stretched it; a title of two lines on a phone pushed it); on a phone a dialog's list (found files, a snapshot's files and its changes) grows instead of scrolling in its own box, a snapshot's files are lines rather than cards, and its path no longer reads "/ / tmp". A long path in a dialog's text wraps instead of running out of it; the alerts' panel no longer runs past the screen's left edge.
