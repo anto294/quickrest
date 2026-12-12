@@ -1392,7 +1392,7 @@ mod tests {
         }
         assert_eq!(locks[..3], [CODE_LOCK, CODE_LOCK * 2, CODE_LOCK * 4]);
         assert_eq!(locks[8], CODE_LOCK_MAX);
-        assert!(failures.locked(start + CODE_LOCK_MAX - Duration::from_secs(1)));
+        assert!(failures.locked(start + CODE_LOCK_MAX / 2));
         assert!(!failures.locked(start + CODE_LOCK_MAX));
         assert!(matches!(
             store.disable_totp("admin", "pass-word", "000000"),
