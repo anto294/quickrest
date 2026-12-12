@@ -4244,6 +4244,36 @@ button.event.failed {
   font-weight: 700;
 }
 
+/* On a phone a day is too narrow for words: the month and Today keep to the card, and each
+   entry is a bar of its color (its time, kind and plan in its name, its operation on a tap). */
+@media (max-width: 640px) {
+  .calendar-head h3 {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .event,
+  button.event {
+    height: 0.7rem;
+    padding: 0;
+    font-size: 0;
+  }
+
+  .event.planned {
+    border: 1px solid var(--kind);
+  }
+
+  .calendar-day small {
+    font-size: 0.65rem;
+    line-height: 1;
+  }
+
+  /* Taller than on a tablet (style below): the count of the rest under three bars. */
+  .calendar-weekdays + .calendar {
+    grid-auto-rows: 5.25rem;
+  }
+}
+
 .legend .kind-backup {
   background: var(--kind-backup);
 }
