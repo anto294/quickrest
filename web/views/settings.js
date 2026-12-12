@@ -358,8 +358,9 @@ function notificationsPane(pane) {
     clear(details);
     if (format === "email") {
       details.append(
-        named("email_host", field(t("settings.email_host"), host, t("settings.email_host_help"))),
-        named("email_port", field(t("settings.email_port"), port)),
+        el("div", { class: "host-port" },
+          named("email_host", field(t("settings.email_host"), host, t("settings.email_host_help"))),
+          named("email_port", field(t("settings.email_port"), port))),
         named("email_security", field(t("settings.email_security"), segmented([["tls", t("settings.email_tls")], ["starttls", t("settings.email_starttls")]], security, (value) => {
           // The usual port of each, unless another was typed.
           if (["465", "587", ""].includes(port.value)) port.value = value === "tls" ? "465" : "587";
@@ -389,7 +390,7 @@ function notificationsPane(pane) {
     return saved;
   };
   root.append(
-    settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack narrow" },
+    settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack" },
       named("notify_format", field(t("settings.notify_format"), select(NOTIFY_SERVICES, format, { onchange: (e) => {
         format = e.target.value;
         draw();
@@ -1501,6 +1502,8 @@ function findSetting(body, words) {
 
 // Addresses that lead to another part: bringing a configuration back is in its configuration.
 const SETTINGS_MOVED = { "bring-back": "backup" };
+// The parts that are one form: their title and fields in a column of reading width, centred.
+const SETTINGS_FORMS = ["notifications"];
 
 // The settings in one card: on top the menu of its parts, grouped by section (named for a
 // screen reader; a row that scrolls on a narrow screen), then the part chosen: its title, a
@@ -1510,6 +1513,7 @@ function settingsPage(list, chosen, find = "") {
   const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
   const head = el("div", { class: "settings-head" });
   const body = el("div", { class: "settings-body" });
+  const page = el("section", { class: "card settings-page" });
   const show = async (key, words = "") => {
     const [, iconName, pane] = list.find(([k]) => k === key);
     for (const item of menu.querySelectorAll("button")) {
@@ -1523,6 +1527,7 @@ function settingsPage(list, chosen, find = "") {
         item.removeAttribute("aria-current");
       }
     }
+    page.classList.toggle("form-part", SETTINGS_FORMS.includes(key));
     clear(head).append(el("h2", {}, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })), el("p", { class: "muted", text: t(`settings.about_${key}`) }));
     STATE.pageLabel = `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`;
     await pane(clear(body));
@@ -1542,7 +1547,8 @@ function settingsPage(list, chosen, find = "") {
   // A setting asked for by the search (#/settings/<part>/<key>): lit up once drawn.
   const known = SETTINGS_INDEX.some(([part, keys]) => part === chosen && keys.includes(find));
   show(chosen, known ? t(find) : "");
-  return el("section", { class: "card settings-page" }, list.length > 1 ? menu : null, head, body);
+  page.append(...[list.length > 1 ? menu : null, head, body].filter(Boolean));
+  return page;
 }
 
 VIEWS.settings = async (view) => {

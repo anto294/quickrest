@@ -1083,6 +1083,19 @@ button.menu {
   gap: 0.8rem;
 }
 
+/* A server and its port on one line: the port as wide as five digits. */
+.host-port {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 7rem;
+  align-items: start;
+  gap: 0.8rem;
+}
+
+/* A choice of a few among fields: as wide as its choices, not as the column. */
+.field > .segmented {
+  align-self: flex-start;
+}
+
 .tiles {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
@@ -3708,9 +3721,12 @@ details.more > summary .more-title {
   margin: 0 0 0.4rem;
 }
 
-/* A form inside a group keeps a reading width; the group's title already draws its line. */
-.setting-block.narrow {
-  max-inline-size: 42rem;
+/* A part that is one form: its title and fields in a column of reading width, centred. */
+.settings-page.form-part .settings-head,
+.settings-page.form-part .settings-body {
+  inline-size: 100%;
+  max-inline-size: 46rem;
+  margin-inline: auto;
 }
 
 .setting-group > h3 + .setting-block {
