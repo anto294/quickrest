@@ -255,9 +255,9 @@ pub fn parse_roots(text: Option<&str>) -> Vec<String> {
 // ---------------------------
 //   clean_path
 // ---------------------------
-/// An absolute path, cleaned; None when it is not one, has "." or ".." parts, control characters or is too long.
+/// An absolute path, cleaned; None when it is not one, has "." or ".." parts, control characters (C0, DEL and C1: in a log read in a terminal, U+009B starts an escape) or is too long.
 pub fn clean_path(value: &str) -> Option<String> {
-    if !value.starts_with('/') || value.len() > MAX_PATH || value.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
+    if !value.starts_with('/') || value.len() > MAX_PATH || value.chars().any(char::is_control) {
         return None;
     }
     if value.split('/').any(|part| part == "." || part == "..") {
@@ -348,7 +348,7 @@ pub fn maintenance_address_problem(address: &str) -> Option<&'static str> {
 /// https address (restic's REST server).
 pub fn check_location(kind: &str, location: &str, repo_roots: Option<&[String]>) -> Option<&'static str> {
     const INVALID: Option<&str> = Some("location_invalid");
-    if location.is_empty() || location.len() > MAX_URL || location.chars().any(|c| (c as u32) < 32 || c as u32 == 127) {
+    if location.is_empty() || location.len() > MAX_URL || location.chars().any(char::is_control) {
         return INVALID;
     }
     match kind {
@@ -2346,6 +2346,7 @@ mod tests {
         assert_eq!(clean_path("/"), Some("/".into()));
         assert_eq!(clean_path("/a/./b"), None);
         assert_eq!(clean_path("/a/\u{7f}"), None);
+        assert_eq!(clean_path("/J2\u{93}"), None);
         assert_eq!(clean_path("a"), None);
         assert!(within("/data/x", &["/data"]));
         assert!(!within("/database", &["/data"]));
