@@ -948,7 +948,9 @@ button.menu {
   position: fixed;
   inset: 4.6rem 1.5rem auto auto;
   margin: 0;
-  width: min(30rem, calc(100vw - 2rem));
+  /* The screen less its scrollbar (100vw counts it) and a margin each side: on a phone it
+     no longer runs past the left edge. */
+  width: min(30rem, calc(100% - 2.5rem));
   max-height: min(75vh, 42rem);
   overflow: auto;
   padding: 1rem;
