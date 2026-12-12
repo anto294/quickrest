@@ -10,6 +10,8 @@ A backup tool runs as root on many kinds of hosts. Rust gives memory safety with
 
 Backing up and restoring a whole system needs root; serving a web page does not. The core runs as root without a port; the gateway, which everything from the network reaches first, runs unprivileged. A flaw before the login stays in a process that cannot read the secrets or start restic.
 
+The line is drawn around root, not around the admin. The core cannot check a password (the gateway holds the hashes, so that the core needs no login of its own and the gateway no root), so it believes the gateway's headers: who asks, with which roles, and whether they typed the password again. A gateway taken over is therefore an admin of the page: it can show a key, change a plan, start a restore inside the roots. What it cannot do is what no admin can from the page: read `secrets.json`, run a program, write outside the roots, delete where `PROTECT_SNAPSHOTS` or `DELETE_DELAY_HOURS` forbid it, or silence the audit that goes to a syslog server. Those limits are set in the environment for that reason, and SECURITY.md says so in as many words.
+
 ## The environment sets the roots
 
 A gateway taken over can send any configuration, so the folders the core may read and write (`BACKUP_ROOTS`, `RESTORE_ROOTS`, `REPO_ROOTS`) come from the environment of the core, never from the API.
