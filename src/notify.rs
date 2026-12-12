@@ -1,4 +1,4 @@
-//! Send a notification to ntfy, Gotify, Discord, Slack or any service that takes a JSON POST, and health check pings.
+//! Send a notification to ntfy, Gotify, Discord, Slack, Telegram or any service that takes a JSON POST, and health check pings.
 //!
 //! The address and the format come from the settings (the vault's notify_url,
 //! notify_format); the health check address of a plan gets a ping at the start, the end and
@@ -33,6 +33,8 @@ use url::{Host, Url};
 
 /// The whole notification (connection, TLS, answer) takes at most this long.
 pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
+/// The most of a server's answer to a notification that is read before it is dropped.
+const ANSWER_LIMIT: usize = 64 * 1024;
 /// The title of every message.
 const TITLE: &str = "quickrest";
 /// The code of a notification that could not be delivered.
@@ -41,6 +43,10 @@ pub const NOTIFY_FAILED: &str = "notify_failed";
 pub const NOTIFY_FORBIDDEN: &str = "notify_address_forbidden";
 /// The longest text a health check ping carries.
 const PING_TEXT: usize = 10_000;
+/// The longest text of a Telegram message, in characters (the Bot API's limit).
+const TELEGRAM_TEXT: usize = 4096;
+/// The code of a Telegram address that names no chat.
+pub const TELEGRAM_CHAT_MISSING: &str = "telegram_chat_missing";
 
 // ---------------------------
 //   NotifyError
@@ -177,13 +183,17 @@ pub fn forbidden_host(host: &str) -> bool {
 // ---------------------------
 //   send
 // ---------------------------
-/// Send message to url in the format fmt ("ntfy", "gotify", "discord", "slack" or "json").
+/// Send message to url in the format fmt ("ntfy", "gotify", "discord", "slack", "telegram" or "json").
 ///
 /// ntfy: the text as the body, with Title, Priority and Tags headers. gotify: JSON with
 /// title, message and priority (the token goes in the URL). discord: JSON with content (a
-/// webhook of a channel), mentioning nobody; slack: JSON with text. json: JSON with title,
-/// message and level ("alert" or "ok"), for webhooks.
+/// webhook of a channel), mentioning nobody; slack: JSON with text. telegram: see
+/// telegram(). json: JSON with title, message and level ("alert" or "ok"), for webhooks.
 pub async fn send(url: &str, fmt: &str, message: &str, urgent: bool) -> Result<(), NotifyError> {
+    if fmt == "telegram" {
+        let (address, body) = telegram(url, message, urgent)?;
+        return post(&address, body, "application/json", &[], forbidden_ip).await;
+    }
     let (body, content_type, headers): (Vec<u8>, &str, Vec<(&str, &str)>) = match fmt {
         "ntfy" => (
             message.as_bytes().to_vec(),
@@ -219,6 +229,52 @@ pub async fn send(url: &str, fmt: &str, message: &str, urgent: bool) -> Result<(
         ),
     };
     post(url, body, content_type, &headers, forbidden_ip).await
+}
+
+// ---------------------------
+//   telegram
+// ---------------------------
+/// The address and the JSON body of a Telegram message, from the bot's sendMessage address
+/// with the chat in its query (https://api.telegram.org/bot<token>/sendMessage?chat_id=…,
+/// and message_thread_id=… for a topic of a group).
+///
+/// The chat goes into the body and the query is dropped, so every parameter is sent one
+/// way. The text is plain (no parse_mode): what a backup's error says is never read as
+/// markup. It is cut at the Bot API's limit, and one that is not urgent makes no sound.
+fn telegram(url: &str, message: &str, urgent: bool) -> Result<(String, Vec<u8>), NotifyError> {
+    let mut address = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
+    let pair = |name: &str| {
+        address
+            .query_pairs()
+            .find(|(key, value)| key == name && !value.is_empty())
+            .map(|(_, value)| value.to_string())
+    };
+    let Some(chat) = pair("chat_id") else {
+        return Err(NotifyError {
+            text: "no chat_id in the address".into(),
+            code: TELEGRAM_CHAT_MISSING,
+        });
+    };
+    let text: String = format!("{TITLE}: {message}").chars().take(TELEGRAM_TEXT).collect();
+    let mut body = json!({
+        "chat_id": chat,
+        "text": text,
+        "disable_notification": !urgent,
+        "link_preview_options": {"is_disabled": true},
+    });
+    if let Some(topic) = pair("message_thread_id").and_then(|t| t.parse::<i64>().ok()) {
+        body["message_thread_id"] = json!(topic);
+    }
+    address.set_query(None);
+    Ok((address.to_string(), json_bytes(&body)))
+}
+
+// ---------------------------
+//   telegram_chat
+// ---------------------------
+/// Whether a Telegram address names its chat (chat_id in the query), for the check at save.
+pub fn telegram_chat(url: &str) -> bool {
+    telegram(url, "", false).is_ok()
 }
 
 // ---------------------------
@@ -363,7 +419,7 @@ where
 }
 
 /// The TLS client settings: the system's certificate authorities.
-static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
+pub static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -422,8 +478,10 @@ where
         .await
         .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
     let status = response.status();
-    // Read (and drop) a short answer, so the server is not cut off mid-write.
-    let _ = tokio::time::timeout(Duration::from_secs(2), response.into_body().collect()).await;
+    // Read (and drop) a short answer, so the server is not cut off mid-write: at most
+    // ANSWER_LIMIT of it, whatever the server sends.
+    let answer = http_body_util::Limited::new(response.into_body(), ANSWER_LIMIT);
+    let _ = tokio::time::timeout(Duration::from_secs(2), answer.collect()).await;
     driver.abort();
     if status.as_u16() >= 300 {
         return Err(NotifyError::failed(format!("HTTP {}", status.as_u16())));
@@ -654,6 +712,47 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.text.contains("cannot connect"), "{}", err.text);
+    }
+
+    #[test]
+    fn telegram_messages() {
+        let (address, body) = telegram(
+            "https://api.telegram.org/bot12:AB-c/sendMessage?chat_id=-1001234&message_thread_id=7",
+            "Backup of Docs failed",
+            true,
+        )
+        .unwrap();
+        // The token stays in the path, the chat moves into the body.
+        assert_eq!(address, "https://api.telegram.org/bot12:AB-c/sendMessage");
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["chat_id"], "-1001234");
+        assert_eq!(body["text"], "quickrest: Backup of Docs failed");
+        assert_eq!(body["disable_notification"], false);
+        assert_eq!(body["message_thread_id"], 7);
+        assert!(body.get("parse_mode").is_none());
+        // A long text is cut at the limit; a topic that is no number is left out.
+        let long = "è".repeat(5000);
+        let (_, body) = telegram(
+            "https://api.telegram.org/botX/sendMessage?chat_id=@news&message_thread_id=x",
+            &long,
+            false,
+        )
+        .unwrap();
+        let body: Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(body["chat_id"], "@news");
+        assert_eq!(body["text"].as_str().unwrap().chars().count(), TELEGRAM_TEXT);
+        assert_eq!(body["disable_notification"], true);
+        assert!(body.get("message_thread_id").is_none());
+        // No chat, no message.
+        for url in [
+            "https://api.telegram.org/botX/sendMessage",
+            "https://api.telegram.org/botX/sendMessage?chat_id=",
+        ] {
+            assert_eq!(telegram(url, "hi", false).unwrap_err().code, TELEGRAM_CHAT_MISSING);
+            assert!(!telegram_chat(url));
+        }
+        assert!(telegram_chat("https://api.telegram.org/botX/sendMessage?chat_id=5"));
+        assert_eq!(telegram("not a url", "hi", false).unwrap_err().code, NOTIFY_FAILED);
     }
 
     #[tokio::test]

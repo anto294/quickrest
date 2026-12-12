@@ -29,7 +29,13 @@ The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 - **Concurrency limits** per storage and for the whole node.
 - **One global encryption key**, which any plan can replace with its own, and a **recovery kit** to save at first start.
 - **Backups resumed** after a restart, rotating checks and automatic restore tests.
-- **API first**: everything the page does goes through a versioned JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
+- **USB disks**: a disk plugged in when needed is a storage of its own; plugging it in backs up the plans that write to it, and a notification says when it can be unplugged ([docs/storages.md](docs/storages.md#usb-disks)).
+- **Configuration as code**: plans, storages and settings can come from a YAML file kept in git and deployed with Ansible, applied at start and at each `systemctl reload`, checked first with `quickrest config check` ([docs/config-as-code.md](docs/config-as-code.md)). Without it, the page does everything.
+- **People and roles**: viewers, operators who run backups, restorers who browse and restore files, and admins, each with a password and a second factor of their own; the core checks the roles of every request.
+- **Delayed deletions**: a deletion of snapshots, chosen or by the retention, waits a delay set (off by default), with a notification and a button to keep them.
+- **Four-eyes approval**: deleting backups, changing keys, people or tokens waits for a second admin's approval of that very request.
+- **Single sign-on** with OpenID Connect (Keycloak, Authentik, Authelia, Entra ID, Oktaâ€¦): the provider's groups give the roles, and passwords can be turned off.
+- **API first**: everything the page does goes through a versioned JSON API, open to scripts with **API tokens** that have roles of their own and can be kept to some plans, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
 
 Most of this is in place; the multi-node dashboard and the rest still to come are in the roadmap.
 
@@ -97,6 +103,43 @@ In an LXC container, the service's sandboxing (`PrivateTmp`, `ProtectSystem`, â€
 nesting on (the default for new Proxmox containers); backing up the host's files needs
 them mounted into the container.
 
+### Backups from snapshots (ZFS, btrfs)
+
+A plan can read its folders from a snapshot of their filesystem, so files that change during
+a long backup (databases, virtual machines) are saved as they were at one moment. restic then
+runs in a mount namespace of its own, which needs `CAP_SYS_ADMIN`, and ZFS needs `/dev/zfs`:
+the packaged service's sandbox gives neither. The plan editor then says what is missing and
+keeps the option off. To allow it, add a drop-in (`sudo systemctl edit quickrest`) and
+restart the service:
+
+```ini
+[Service]
+# A mount namespace for restic alone, where each snapshot is bound over its folder.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+RestrictNamespaces=mnt
+# ZFS only: the zfs program reaches the kernel through /dev/zfs, the one device let in.
+PrivateDevices=false
+DevicePolicy=closed
+DeviceAllow=/dev/zfs rw
+```
+
+The lines add to the unit's own: every other protection stays. `CAP_SYS_ADMIN` is a wide
+capability (root in the service may then mount), so it is not given unless asked. The
+container image holds no `zfs` or `btrfs` program: backups from snapshots are for an install
+on the machine itself.
+
+### Databases in containers
+
+A plan of a database in a container runs the dump inside it, with the container's own tools.
+With Docker the daemon does it, so nothing more is needed. `podman exec` enters the
+container's namespaces itself, and the packaged service's sandbox forbids that (no
+`CAP_SYS_ADMIN`, `RestrictNamespaces=true`): the plan editor then says so when Podman is
+chosen, and the plan is not saved. Lifting it would take most of the sandbox away (entering
+every namespace, the container's control group, the capabilities to hand to the dump), so
+no drop-in is given for it. Reach the database through its port or its socket instead:
+publish the port on `127.0.0.1`, install the dump program of the same major version on the
+machine (`pg_dump`, `mariadb-dump`), and choose "On this machine" in the plan.
+
 ## Building from source
 
 You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).
@@ -126,11 +169,20 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `WEBUI_PORT` | `28470` | Port of the web UI |
 | `WEBUI_USER` | `quickrest` | Unprivileged user of the gateway |
 | `WEBUI_ALLOW` | private networks | Networks allowed to reach the port (`all` for any) |
+| `WEBUI_TRUSTED_PROXIES` | unset | Reverse proxies in front of QuickRest (addresses or networks): for a request that comes from one, the client's address is taken from its `X-Forwarded-For`, so `WEBUI_ALLOW`, the limit of wrong logins and the audit are about each person and not the proxy. Unset, the header is ignored |
 | `WEBUI_HOSTS` | LAN names | Host names accepted (DNS rebinding protection) |
 | `WEBUI_USERNAME` / `WEBUI_PASSWORD` | unset | Fixed credentials, not changeable from the web UI |
+| `OIDC_ISSUER` | unset | Single sign-on set by the environment (else in Settings, Sign-in and tokens): the provider's issuer. With `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET_FILE` (read as root; or `OIDC_CLIENT_SECRET`), `OIDC_REDIRECT_URL` (the address people open + `/login/oidc/callback`) and `OIDC_ROLES` (`group:admins=admin; group:ops=operator,restorer; user:anna=viewer; email:bo@example.com=viewer`; `user:` names a username or a subject, `email:` an email the provider checked). Optional: `OIDC_NAME`, `OIDC_SCOPES` (`openid profile email`), `OIDC_USERNAME_CLAIM` (`preferred_username`), `OIDC_GROUPS_CLAIM` (`groups`), `OIDC_CA_FILE` (the provider's own CA, PEM), `OIDC_ONLY=true` (passwords do not log in) |
+| `FOUR_EYES` | unset | `true`: protected operations always need another admin's approval (the page cannot turn it off); `false`: never (the way back when no second admin is left). Unset: Settings, Safeguards decides |
+| `WEBUI_LOCAL_LOGIN` | `false` | `true`: passwords log in even when single sign-on turned them off (a way back in when the provider fails) |
 | `ENABLE_TLS` | `true` | HTTPS with `TLS_CERT` / `TLS_KEY` or a self-signed certificate |
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
+| `DELETE_DELAY_HOURS` | unset | Hours a deletion of snapshots waits (0 to 720), the page cannot change it; a value that is not a number makes them wait 24 hours. Unset: Settings, Safeguards decides (off by default) |
+| `AUDIT_SYSLOG` | unset | Syslog server every line of the audit also goes to, for a SIEM: `udp://host:514`, `tcp://host:601` or `tls://host:6514` (RFC 5424; TLS checked against the system's certificate authorities) |
+| `SECRETS_KEY` | unset | Seal the secrets at rest (secrets.json, the copies of the state, rclone.conf) with a key kept elsewhere: `systemd-creds` (the service's credential `quickrest-secrets`, sealed by the TPM2 with `systemd-creds encrypt`), `file:/path` (a Docker or Kubernetes secret: 32 random bytes or more), `vault` (HashiCorp Vault's or OpenBao's transit engine), `none` to unseal. Unset, the files stay as they are. Settings, Keys shows the steps |
+| `VAULT_ADDR` | unset | For `SECRETS_KEY=vault`: Vault's address (https, or http to this machine only). With `VAULT_TOKEN_FILE`, or `VAULT_ROLE_ID` and `VAULT_SECRET_ID_FILE` (an AppRole: its token is revoked once the key is had); a file named without a leading `/` is a systemd credential. Optional: `VAULT_TRANSIT_MOUNT` (`transit`), `VAULT_TRANSIT_KEY` (`quickrest`), `VAULT_NAMESPACE`, `VAULT_AUTH_MOUNT` (`approle`), `VAULT_CACERT` |
+| `CONFIG_AS_CODE` | unset | A YAML file of plans, storages and settings, applied at start and at each reload (`systemctl reload quickrest`); what it names is read-only in the page. See [docs/config-as-code.md](docs/config-as-code.md) |
 | `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
 | `UPDATE_CHECK` | `true` | Ask GitHub once a day for the latest release, and say in the page when a newer one is out |

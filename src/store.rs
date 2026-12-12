@@ -42,6 +42,16 @@ pub const UNTESTED: &str = "untested";
 const MAX_FILE: u64 = 16 * 1024 * 1024;
 
 // ---------------------------
+//   minute_of_day
+// ---------------------------
+/// The minutes since midnight now, in the server's time zone.
+fn minute_of_day() -> u32 {
+    use chrono::Timelike;
+    let now = chrono::Local::now();
+    now.hour() * 60 + now.minute()
+}
+
+// ---------------------------
 //   StoreError
 // ---------------------------
 /// A change that was not made.
@@ -107,6 +117,9 @@ struct State {
     load_problems: Vec<Problem>,
 }
 
+/// The longest password of a database.
+const MAX_DB_PASSWORD: usize = 1024;
+
 // ---------------------------
 //   Store
 // ---------------------------
@@ -129,6 +142,10 @@ pub struct Store {
     /// Odd while save() puts a new vault, configuration and rclone.conf in force, one after
     /// the other: state_document reads them only while it is even and does not move.
     swaps: AtomicU64,
+    /// The programs and mount table of filesystem snapshots, when not the system's (tests).
+    snapshot_tools: std::sync::OnceLock<crate::fssnap::Tools>,
+    /// The programs of database dumps, when not the system's (tests).
+    dump_programs: std::sync::OnceLock<crate::dbdump::Programs>,
 }
 
 // ---------------------------
@@ -199,6 +216,8 @@ impl Store {
             }),
             save_lock: tokio::sync::Mutex::new(()),
             swaps: AtomicU64::new(0),
+            snapshot_tools: std::sync::OnceLock::new(),
+            dump_programs: std::sync::OnceLock::new(),
         }
     }
 
@@ -215,6 +234,21 @@ impl Store {
     /// The configuration in force.
     pub fn config(&self) -> Arc<Config> {
         Arc::clone(&self.read().config)
+    }
+
+    /// Change the configuration in force without its checks or a save: for the tests of what
+    /// the checks would refuse to make (a folder marked append-only).
+    #[cfg(test)]
+    pub(crate) fn edit_config(&self, edit: impl FnOnce(&mut Config)) {
+        let mut state = self.write();
+        let mut config = (*state.config).clone();
+        edit(&mut config);
+        state.config = Arc::new(config);
+    }
+
+    /// The copies of the state, sealed as the vault is.
+    pub fn copies(&self) -> crate::selfbackup::Copies {
+        crate::selfbackup::Copies::new(&self.dir()).sealed(self.read().vault.sealer())
     }
 
     /// A copy of the vault in force.
@@ -251,15 +285,62 @@ impl Store {
         if password.is_empty() {
             return Err(KeyMissing);
         }
+        let limits = config::limits_now(repo, minute_of_day());
         Ok(Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
-            options: Vec::new(),
-            limit_upload: repo.limit_upload,
-            limit_download: repo.limit_download,
+            options: config::connections_option(&repo.url, repo.connections).into_iter().collect(),
+            limit_upload: limits.upload,
+            limit_download: limits.download,
             pack_size: repo.pack_size,
+            bwlimit: limits.rclone,
+            ca_cert: self
+                .config()
+                .storage(&repo.storage)
+                .map(|s| self.ca_file(s))
+                .unwrap_or_default(),
+            low_priority: false,
         })
+    }
+
+    /// The programs and mount table filesystem snapshots are taken with.
+    pub fn snapshot_tools(&self) -> crate::fssnap::Tools {
+        self.snapshot_tools
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::fssnap::Tools::system)
+    }
+
+    /// Take snapshots with other programs and another mount table (tests).
+    pub fn set_snapshot_tools(&self, tools: crate::fssnap::Tools) {
+        let _ = self.snapshot_tools.set(tools);
+    }
+
+    /// The programs database dumps run.
+    pub fn dump_programs(&self) -> crate::dbdump::Programs {
+        self.dump_programs
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::dbdump::Programs::system)
+    }
+
+    /// Dump databases with other programs (tests).
+    pub fn set_dump_programs(&self, programs: crate::dbdump::Programs) {
+        let _ = self.dump_programs.set(programs);
+    }
+
+    /// The file of the certificates a storage trusts besides the system's, "" for none.
+    pub fn ca_file(&self, storage: &config::Storage) -> String {
+        if storage.ca_cert.is_empty() {
+            return String::new();
+        }
+        crate::certs::file_of(&self.dir(), &storage.id).to_string_lossy().into_owned()
+    }
+
+    /// Write the file of each storage's certificates, and remove those of no storage (blocking).
+    pub fn write_certs(&self) -> io::Result<()> {
+        crate::certs::write_all(&self.dir(), &self.config().storages)
     }
 
     /// A hash of what a repository or storage is now, with its secrets; "" when it does not exist.
@@ -309,6 +390,7 @@ impl Store {
                         .collect::<Vec<_>>()
                 );
                 data["tested"] = self.tested("storage", &storage.id);
+                data["ca_certs"] = json!(crate::certs::describe(&storage.ca_cert));
                 data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
                 data
             })
@@ -325,6 +407,7 @@ impl Store {
                         .unwrap_or_default();
                 data["problems"] = json!(problems);
                 data["healthcheck_set"] = json!(!vault.healthcheck_url(&plan.id).is_empty());
+                data["db_password_set"] = json!(!vault.db_password(&plan.id).is_empty());
                 data
             })
             .collect();
@@ -341,6 +424,8 @@ impl Store {
         let mut settings = serde_json::to_value(&config.settings).unwrap_or_default();
         settings["notify_set"] = json!(!vault.notify_url().is_empty());
         settings["email_password_set"] = json!(!vault.email_password().is_empty());
+        // Where the key of the secrets at rest comes from (never the key), null when not sealed.
+        settings["sealed_with"] = vault.sealer().map_or(Value::Null, |s| s.source().clone());
         settings["global_key_set"] = json!(!vault.global_password().is_empty());
         json!({
             "settings": settings,
@@ -353,7 +438,8 @@ impl Store {
         })
     }
 
-    /// Write the vault, then config.json, then (when storages changed) rclone.conf; then the new state is in force.
+    /// Write the vault, then config.json, the storages' certificates, then (when storages changed)
+    /// rclone.conf; then the new state is in force.
     async fn save(&self, config: Config, change: Change, remotes_changed: Option<BTreeSet<String>>) -> Result<(), StoreError> {
         if self.broken().is_some() {
             return Err(StoreError::Broken);
@@ -374,6 +460,12 @@ impl Store {
             .map_err(|err| StoreError::Io(io::Error::other(err)))?
             .map_err(StoreError::Io)?;
         self.write().config = Arc::new(config);
+        let dir = self.dir();
+        let storages = self.config().storages.clone();
+        tokio::task::spawn_blocking(move || crate::certs::write_all(&dir, &storages))
+            .await
+            .map_err(|err| StoreError::Io(io::Error::other(err)))?
+            .map_err(StoreError::Io)?;
         if let Some(changed) = remotes_changed {
             self.write_rclone(&changed).await.map_err(StoreError::Rclone)?;
         }
@@ -579,6 +671,9 @@ impl Store {
             if let Some(url) = secrets["healthchecks"][&plan.id].as_str() {
                 change.plans.insert(plan.id.clone(), Some(url.to_string()));
             }
+            if let Some(password) = secrets["db_passwords"][&plan.id].as_str() {
+                change.db_passwords.insert(plan.id.clone(), Some(password.to_string()));
+            }
         }
         let mut missing = Vec::new();
         for repo in restored.repos.iter().filter(|r| r.own_key) {
@@ -762,6 +857,49 @@ impl Store {
                 None
             }
         };
+        // A snapshot is taken of ZFS and btrfs only: said now, not at the first backup.
+        // Nor where this install cannot take or use one (the service's sandbox).
+        if let Some(plan) = plan.as_ref().filter(|p| p.fs_snapshot) {
+            let tools = self.snapshot_tools();
+            let mut filesystems = Vec::new();
+            for path in &plan.paths {
+                let found = crate::fssnap::filesystem_of(&tools, Path::new(path));
+                if matches!(found.as_str(), "zfs" | "btrfs") {
+                    filesystems.push(found);
+                } else {
+                    problems.push(Problem::new(
+                        "fs_snapshot",
+                        "snapshot_unsupported",
+                        json!({"text": format!("{path}: {}", if found.is_empty() { "?" } else { found.as_str() })}),
+                    ));
+                }
+            }
+            let problem = crate::fssnap::problem(&tools, &filesystems);
+            if !problem.is_empty() {
+                problems.push(Problem::new("fs_snapshot", problem, Value::Null));
+            }
+        }
+        // A dump inside a Podman container needs what the service's sandbox may forbid: said
+        // now, not at the first backup.
+        if plan.as_ref().is_some_and(|p| p.database.runtime == "podman") {
+            let problem = crate::dbdump::podman_problem();
+            if !problem.is_empty() {
+                problems.push(Problem::new("database.runtime", problem, Value::Null));
+            }
+        }
+        // The database's password: null or missing keeps it, "" removes it; none for a plan
+        // without a database.
+        let db_password = match data.get("db_password") {
+            _ if plan.as_ref().is_some_and(|p| !p.database.is_set()) => Some(String::new()),
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.chars().count() <= MAX_DB_PASSWORD && crate::text::printable(text) => {
+                Some(text.clone())
+            }
+            Some(_) => {
+                problems.push(Problem::new("db_password", "text_invalid", json!({"limit": MAX_DB_PASSWORD})));
+                None
+            }
+        };
         let mut change = Change::default();
         if let Some(plan) = &plan {
             let (keys, found) = plan_keys(plan, old.as_ref(), data, &vault);
@@ -784,6 +922,7 @@ impl Store {
         if health.is_some() {
             change.plans.insert(plan.id.clone(), health);
         }
+        change.db_passwords.insert(plan.id.clone(), db_password);
         self.save(next, change, None).await?;
         Ok(plan)
     }
@@ -829,6 +968,16 @@ impl Store {
                 None
             }
         };
+        // Telegram's address names the chat too: the address sent, or the one kept.
+        if let Some(settings) = &settings
+            && settings.notify_format == "telegram"
+            && !problems.iter().any(|p| p.field == "notify_url")
+        {
+            let address = url.clone().unwrap_or_else(|| self.vault().notify_url().to_string());
+            if !address.is_empty() && !crate::notify::telegram_chat(&address) {
+                problems.push(Problem::new("notify_url", crate::notify::TELEGRAM_CHAT_MISSING, Value::Null));
+            }
+        }
         // The email password: null or missing keeps it, "" removes it.
         let email_password = match data.get("email_password") {
             None | Some(Value::Null) => None,
@@ -1058,6 +1207,16 @@ pub mod tests {
         let store = store_in(&dir.path().join("a"));
         let disk = local_storage(&store, &dir.path().join("a"), "disk").await;
         let shared = plan_on(&store, &dir.path().join("a"), &disk, "one", json!({})).await;
+        let before = crate::recovery::bundle(&store.config(), &store.vault(), "h");
+        assert!(before["secrets"].get("db_passwords").is_none());
+        let db = plan_on(
+            &store,
+            &dir.path().join("a"),
+            &disk,
+            "db",
+            json!({"name": "Db", "database": {"kind": "postgresql"}, "db_password": "db-pw"}),
+        )
+        .await;
         let own = plan_on(
             &store,
             &dir.path().join("a"),
@@ -1072,8 +1231,9 @@ pub mod tests {
         let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
         let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
         let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys).await.unwrap();
-        assert_eq!(summary["plans"], 2);
+        assert_eq!(summary["plans"], 3);
         assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
+        assert_eq!(fresh.vault().db_password(&db.id), "db-pw");
         let config = fresh.config();
         assert!(config.storage(&temporary).is_none());
         assert!(config.plan(&shared.id).is_some());
@@ -1365,6 +1525,26 @@ pub mod tests {
             codes(store.save_settings(&json!({"notify_url": 1})).await.unwrap_err()),
             vec!["url_invalid"]
         );
+        // Telegram: the address kept (Gotify's) names no chat, nor does one sent without it.
+        assert_eq!(
+            codes(store.save_settings(&json!({"notify_format": "telegram"})).await.unwrap_err()),
+            vec!["telegram_chat_missing"]
+        );
+        let bot = "https://api.telegram.org/bot1:x/sendMessage";
+        assert_eq!(
+            codes(
+                store
+                    .save_settings(&json!({"notify_format": "telegram", "notify_url": bot}))
+                    .await
+                    .unwrap_err()
+            ),
+            vec!["telegram_chat_missing"]
+        );
+        store
+            .save_settings(&json!({"notify_format": "telegram", "notify_url": format!("{bot}?chat_id=42")}))
+            .await
+            .unwrap();
+        store.save_settings(&json!({"notify_format": "telegram"})).await.unwrap();
         // The email password: kept apart, kept when not sent, removed by "".
         let email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_from": "q@example.com", "email_to": ["me@example.com"]});
         let mut with_password = email.clone();

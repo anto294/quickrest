@@ -7,16 +7,21 @@
 //! but by the re-authenticated reveal: the API takes them write-only (a value sent replaces
 //! the saved one, null keeps it, "" removes it) and answers only whether each is set.
 //!
+//! When SECRETS_KEY seals the secrets at rest (sealing.rs), the file is sealed: read with the
+//! data key the start had, and written sealed again.
+//!
 //! A broken file is never written over: the secrets in it would be lost, and with them the
 //! way into the repositories. Changes are refused until it is fixed by hand.
 
 use std::collections::BTreeMap;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::sealing::{self, SECRETS_KIND, Sealer};
 use crate::storage;
 
 /// A secrets file larger than this is broken.
@@ -59,6 +64,9 @@ struct Data {
     kit_saved: String,
 }
 
+/// The key of a plan's database password in its secrets.
+const DB_PASSWORD: &str = "db_password";
+
 // ---------------------------
 //   StorageChange
 // ---------------------------
@@ -85,6 +93,8 @@ pub struct Change {
     pub kit_saved: Option<String>,
     /// Per plan: the health check address (None keeps it).
     pub plans: BTreeMap<String, Option<String>>,
+    /// Per plan: the password of its database (None keeps it, "" removes it).
+    pub db_passwords: BTreeMap<String, Option<String>>,
     /// Per storage.
     pub storages: BTreeMap<String, StorageChange>,
     /// The notification address (None keeps it).
@@ -138,6 +148,8 @@ pub struct Vault {
     pub error: Option<String>,
     /// What it holds.
     data: Data,
+    /// What seals the file, when the secrets at rest are sealed.
+    sealer: Option<Arc<Sealer>>,
 }
 
 // ---------------------------
@@ -201,12 +213,19 @@ fn data_of(value: &Value) -> Data {
 //   Vault impl
 // ---------------------------
 impl Vault {
-    /// Read the file; a missing one is empty, a broken one sets error.
+    /// Read the file, plain; a missing one is empty, a broken one sets error.
     pub fn new(path: &Path) -> Self {
+        Self::open(path, None)
+    }
+
+    /// Read the file, sealed when sealer is given; a missing one is empty, a broken one (or
+    /// one sealed with another key) sets error.
+    pub fn open(path: &Path, sealer: Option<Arc<Sealer>>) -> Self {
         let mut vault = Self {
             path: path.to_path_buf(),
             error: None,
             data: Data::default(),
+            sealer,
         };
         let raw = match storage::read_small(path, MAX_FILE) {
             Ok(None) => return vault,
@@ -215,6 +234,20 @@ impl Vault {
                 vault.error = Some(format!("{} cannot be read: {err}", path.display()));
                 return vault;
             }
+        };
+        let raw = match (&vault.sealer, sealing::is_sealed(&raw)) {
+            (Some(sealer), true) => match sealer.open(SECRETS_KIND, &raw) {
+                Ok(plain) => plain,
+                Err(err) => {
+                    vault.error = Some(format!("{} cannot be opened: {err}", path.display()));
+                    return vault;
+                }
+            },
+            (None, true) => {
+                vault.error = Some(format!("{} is sealed, and SECRETS_KEY gives no key", path.display()));
+                return vault;
+            }
+            (_, false) => raw,
         };
         let value: Value = match serde_json::from_slice(&raw) {
             Ok(value @ Value::Object(_)) => value,
@@ -283,6 +316,15 @@ impl Vault {
             .map_or("", String::as_str)
     }
 
+    /// The password of a plan's database, empty for none.
+    pub fn db_password(&self, plan_id: &str) -> &str {
+        self.data
+            .plans
+            .get(plan_id)
+            .and_then(|p| p.get(DB_PASSWORD))
+            .map_or("", String::as_str)
+    }
+
     /// The notification address, empty for none.
     pub fn notify_url(&self) -> &str {
         &self.data.notify_url
@@ -311,6 +353,11 @@ impl Vault {
         &self.path
     }
 
+    /// What seals the secrets at rest, when they are sealed.
+    pub fn sealer(&self) -> Option<Arc<Sealer>> {
+        self.sealer.clone()
+    }
+
     /// Apply a change and save it. Blocking.
     pub fn apply(&mut self, change: &Change) -> Result<(), VaultError> {
         if let Some(error) = &self.error {
@@ -318,7 +365,10 @@ impl Vault {
         }
         let backup = self.data.clone();
         self.apply_in_memory(change);
-        let text = serde_json::to_vec_pretty(&self.data).unwrap_or_default();
+        let mut text = serde_json::to_vec_pretty(&self.data).unwrap_or_default();
+        if let Some(sealer) = &self.sealer {
+            text = sealer.seal(SECRETS_KIND, &text);
+        }
         if let Err(err) = storage::write_atomic(&self.path, &text) {
             self.data = backup;
             return Err(VaultError::Io(err));
@@ -358,6 +408,10 @@ impl Vault {
                     .or_default()
                     .insert("healthcheck_url".into(), url.clone());
             }
+        }
+        for (plan_id, password) in &change.db_passwords {
+            let entry = self.data.plans.entry(plan_id.clone()).or_default();
+            apply_values(entry, &[(DB_PASSWORD.to_string(), password.clone())].into_iter().collect());
         }
         for (storage_id, storage) in &change.storages {
             let entry = self.data.storages.entry(storage_id.clone()).or_default();
@@ -414,6 +468,32 @@ mod tests {
         list.iter().map(|s| (*s).to_string()).collect()
     }
 
+    /// A sealed vault writes its file sealed and reads it back; without the key, or with
+    /// another, the file is broken and never written over.
+    #[test]
+    fn a_sealed_file_is_written_and_read_sealed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("secrets.json");
+        let sealer = Arc::new(Sealer::for_tests(1));
+        let mut vault = Vault::open(&path, Some(Arc::clone(&sealer)));
+        vault
+            .apply(&Change {
+                global_password: Some("global-key".into()),
+                ..Change::default()
+            })
+            .unwrap();
+        let raw = std::fs::read(&path).unwrap();
+        assert!(sealing::is_sealed(&raw));
+        assert!(!String::from_utf8_lossy(&raw).contains("global-key"));
+        assert_eq!(Vault::open(&path, Some(sealer)).global_password(), "global-key");
+        let mut plain = Vault::new(&path);
+        assert!(plain.error.as_deref().unwrap().contains("SECRETS_KEY"));
+        assert!(matches!(plain.apply(&Change::default()), Err(VaultError::Broken(_))));
+        let other = Vault::open(&path, Some(Arc::new(Sealer::for_tests(2))));
+        assert!(other.error.as_deref().unwrap().contains("another key"));
+        assert_eq!(std::fs::read(&path).unwrap(), raw);
+    }
+
     #[test]
     fn changes_are_saved_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
@@ -427,6 +507,7 @@ mod tests {
         };
         change.repos.insert("r1".into(), "own".into());
         change.plans.insert("p1".into(), Some("https://hc/1".into()));
+        change.db_passwords.insert("p1".into(), Some("db-secret".into()));
         change.storages.insert(
             "m1".into(),
             StorageChange {
@@ -444,6 +525,18 @@ mod tests {
         assert_eq!(read.key_of("r1", true), "own");
         assert_eq!(read.key_of("r1", false), "global-key");
         assert_eq!(read.healthcheck_url("p1"), "https://hc/1");
+        assert_eq!(read.db_password("p1"), "db-secret");
+        assert_eq!(read.db_password("p2"), "");
+        // Kept when not given, removed when emptied; the health check stays.
+        let mut kept = read.clone();
+        let mut again = Change::default();
+        again.db_passwords.insert("p1".into(), None);
+        kept.apply(&again).unwrap();
+        assert_eq!(kept.db_password("p1"), "db-secret");
+        again.db_passwords.insert("p1".into(), Some(String::new()));
+        kept.apply(&again).unwrap();
+        assert_eq!((kept.db_password("p1"), kept.healthcheck_url("p1")), ("", "https://hc/1"));
+        kept.apply(&change).unwrap();
         assert_eq!(read.notify_url(), "https://ntfy.sh/x");
         assert_eq!(read.storage_secrets("m1", &names(&["token", "x"])).len(), 1);
         // Recovery keys and the kit's fingerprint are kept apart from the keys.

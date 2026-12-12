@@ -29,7 +29,7 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::procs::{Line, Running, new_session, next_line};
+use crate::procs::{Line, Running, new_session, new_session_at, next_line};
 
 /// Done.
 pub const EXIT_OK: i32 = 0;
@@ -51,11 +51,16 @@ pub const LINE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 /// What a secret becomes in any text.
 const REDACTED: &str = "***";
+/// The items a dry run could not read that are told of, at most (the engine sends no more).
+const SCAN_UNREADABLE: usize = 20;
 
 /// A snapshot ID as restic writes it (short or long), or "latest".
 static SNAPSHOT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^(?:[0-9a-f]{8,64}|latest)$").expect("a valid pattern"));
 /// user:password@ in an address restic prints back (rest:https://user:pass@host/).
 static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/@\s]+@").expect("a valid pattern"));
+
+/// How long a dump may still run once restic ended.
+const FEED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 // ---------------------------
 //   code_of
@@ -184,12 +189,28 @@ pub struct Target {
     pub limit_download: i64,
     /// The pack size in MiB, 0 for restic's own.
     pub pack_size: i64,
+    /// The timetable rclone follows for its speed (RCLONE_BWLIMIT), "" for none: not a secret.
+    pub bwlimit: String,
+    /// The file of the certificates its storage trusts besides the system's, "" for none.
+    pub ca_cert: String,
+    /// restic starts at low priority (procs::LOW_NICE): the backups of a plan that asks for it.
+    pub low_priority: bool,
 }
 
 // ---------------------------
 //   Target impl
 // ---------------------------
 impl Target {
+    /// The file of its certificates when restic reads it itself (a REST server), else None.
+    fn restic_cert(&self) -> Option<&str> {
+        (!self.ca_cert.is_empty() && self.url.starts_with("rest:")).then_some(self.ca_cert.as_str())
+    }
+
+    /// The file of its certificates when rclone reads it (an rclone storage), else None.
+    fn rclone_cert(&self) -> Option<&str> {
+        (!self.ca_cert.is_empty() && self.url.starts_with("rclone:")).then_some(self.ca_cert.as_str())
+    }
+
     /// The values a log must never show.
     pub fn secrets(&self) -> Vec<String> {
         std::iter::once(self.password.clone())
@@ -219,7 +240,8 @@ impl Outcome {
     /// The last lines of stderr, for an error message.
     pub fn error_text(&self) -> String {
         let start = self.stderr.len().saturating_sub(10);
-        let text = self.stderr[start..].join("\n");
+        let lines: Vec<String> = self.stderr[start..].iter().map(|l| plain_error(l)).collect();
+        let text = lines.join("\n");
         if text.is_empty() {
             format!("restic exited with code {}", self.exit_code)
         } else {
@@ -228,10 +250,93 @@ impl Outcome {
     }
 }
 
+// ---------------------------
+//   plain_error
+// ---------------------------
+/// A line of restic's errors as a person reads it. Asked for JSON, restic writes its last
+/// error as an object ({"message_type": "exit_error", "code", "message"}): its message
+/// alone is kept. Any other line is kept as it is.
+fn plain_error(line: &str) -> String {
+    if !line.starts_with('{') {
+        return line.to_string();
+    }
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .filter(|data| data.get("message_type").and_then(Value::as_str) == Some("exit_error"))
+        .and_then(|data| data.get("message").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| line.to_string())
+}
+
 /// Called with each line restic writes that is not a JSON object (redacted).
 pub type OnText<'a> = &'a mut (dyn FnMut(&str) + Send);
 /// Called with each JSON object restic writes on stdout.
 pub type OnJson<'a> = &'a mut (dyn FnMut(&Value) + Send);
+
+// ---------------------------
+//   with_bundle
+// ---------------------------
+/// The files of certificates given, each once, and the system's bundle after them; none when
+/// none is given (restic and rclone then use the system's own).
+fn with_bundle<'a>(files: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    for file in files {
+        if !list.iter().any(|f| f == file) {
+            list.push(file.to_string());
+        }
+    }
+    if !list.is_empty()
+        && let Some(bundle) = crate::certs::system_bundle()
+    {
+        list.push(bundle);
+    }
+    list
+}
+
+// ---------------------------
+//   Counted
+// ---------------------------
+/// What a dry run counted in one folder of a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Counted {
+    /// The folder.
+    pub path: String,
+    /// The files a backup would take.
+    pub files: u64,
+    /// The folders, itself included.
+    pub dirs: u64,
+    /// What is neither (links, devices, sockets).
+    pub others: u64,
+    /// The size of the files.
+    pub bytes: u64,
+}
+
+// ---------------------------
+//   Unreadable
+// ---------------------------
+/// An item a dry run could not read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Unreadable {
+    /// Its path.
+    pub item: String,
+    /// Why, as the system said it.
+    pub error: String,
+}
+
+// ---------------------------
+//   Scan
+// ---------------------------
+/// What a dry run found: each folder's counts, what could not be read, whether it was cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Scan {
+    /// Each folder counted, in the order given (the last one as far as it got, when cut).
+    pub folders: Vec<Counted>,
+    /// How many items could not be read.
+    pub errors: u64,
+    /// The first of them.
+    pub unreadable: Vec<Unreadable>,
+    /// Whether the time ran out before the end.
+    pub truncated: bool,
+}
 
 // ---------------------------
 //   Restic
@@ -289,6 +394,15 @@ impl Restic {
         env.extend(target.env.clone());
         env.insert("RESTIC_REPOSITORY".into(), target.url.clone());
         env.insert("RESTIC_PASSWORD".into(), target.password.clone());
+        // rclone, started by restic, reads its timetable from the environment it inherits.
+        if !target.bwlimit.is_empty() {
+            env.insert("RCLONE_BWLIMIT".into(), target.bwlimit.clone());
+        }
+        // rclone trusts only the files it is given: the system's bundle goes with them.
+        let rclone_certs = with_bundle(std::iter::once(target).chain(source).filter_map(Target::rclone_cert));
+        if !rclone_certs.is_empty() {
+            env.insert("RCLONE_CA_CERT".into(), rclone_certs.join(","));
+        }
         if let Some(source) = source {
             env.extend(source.env.clone());
             env.insert("RESTIC_FROM_REPOSITORY".into(), source.url.clone());
@@ -314,15 +428,19 @@ impl Restic {
         if target.pack_size > 0 {
             args.push(format!("--pack-size={}", target.pack_size));
         }
+        // restic too trusts only the files given: the system's bundle goes with them.
+        let certs = with_bundle(std::iter::once(target).chain(source).filter_map(Target::restic_cert));
+        args.extend(certs.iter().map(|file| format!("--cacert={file}")));
         args
     }
 
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
-        self.spawn_with(target, args, source, false, Path::new("/"))
+        self.spawn_with(target, args, source, false, Path::new("/"), None)
     }
 
-    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in folder dir.
+    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in
+    /// folder dir, and in a mount namespace with binds when there are some.
     fn spawn_with(
         &self,
         target: &Target,
@@ -330,6 +448,7 @@ impl Restic {
         source: Option<&Target>,
         input: bool,
         dir: &Path,
+        binds: Option<&crate::fssnap::Binds>,
     ) -> std::io::Result<(Running, Redactor)> {
         let mut secrets = target.secrets();
         if let Some(source) = source {
@@ -347,9 +466,12 @@ impl Restic {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir(dir);
-        new_session(&mut command);
+        new_session_at(&mut command, target.low_priority);
         if input {
             command.stdin(std::process::Stdio::piped());
+        }
+        if let Some(binds) = binds {
+            binds.apply(command.as_std_mut());
         }
         Ok((Running::new(command.spawn()?), redact))
     }
@@ -368,11 +490,7 @@ impl Restic {
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         let mut stdout = running.child().stdout.take().expect("piped");
         let stderr = running.child().stderr.take().expect("piped");
-        let errors = tokio::spawn(async move {
-            let mut text = Vec::new();
-            let _ = stderr.take(64 * 1024).read_to_end(&mut text).await;
-            text
-        });
+        let errors = tokio::spawn(crate::procs::read_end(stderr, 64 * 1024));
         let mut hasher = Sha256::new();
         let mut size: u64 = 0;
         let mut buffer = vec![0u8; 64 * 1024];
@@ -417,7 +535,7 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut running, redact) = self
-            .spawn_with(target, args, None, true, Path::new("/"))
+            .spawn_with(target, args, None, true, Path::new("/"), None)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         let mut stdin = running.child().stdin.take().expect("piped");
         // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
@@ -463,9 +581,81 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (running, redact) = self
-            .spawn_with(target, args, None, false, dir)
+            .spawn_with(target, args, None, false, dir, None)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         self.run_spawned(running, redact, on_json, on_text, false, cancel).await
+    }
+
+    /// Run restic like run (stdout not kept, no source) in a mount namespace of its own where
+    /// binds put the snapshots of the filesystems over the folders they were taken of.
+    pub async fn run_bound(
+        &self,
+        target: &Target,
+        args: &[String],
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
+        binds: &crate::fssnap::Binds,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (running, redact) = self
+            .spawn_with(target, args, None, false, Path::new("/"), Some(binds))
+            .map_err(|err| ResticError::new(&format!("cannot start restic: {err}"), "snapshot_failed"))?;
+        self.run_spawned(running, redact, on_json, on_text, false, cancel).await
+    }
+
+    /// Run restic like run (stdout not kept, no source) with what dump writes on its stdin
+    /// (backup --stdin). stdin is closed only after a dump that ended well; when the dump
+    /// fails restic is stopped first, so it saves nothing, and the dump's error is given.
+    pub async fn run_fed(
+        &self,
+        target: &Target,
+        args: &[String],
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
+        dump: &crate::dbdump::Command,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut running, redact) = self
+            .spawn_with(target, args, None, true, Path::new("/"), None)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let stdin = running.child().stdin.take().expect("piped");
+        let abort = cancel.child_token();
+        let stop = abort.clone();
+        let dump = dump.clone();
+        let mut feeder = tokio::spawn(async move {
+            match crate::dbdump::feed(&dump, stdin).await {
+                Ok((_, stdin)) => {
+                    drop(stdin);
+                    Ok(())
+                }
+                Err((err, stdin)) => {
+                    // restic is stopped while its stdin is still open: it never sees an end.
+                    stop.cancel();
+                    Err((err, stdin))
+                }
+            }
+        });
+        let outcome = self.run_spawned(running, redact, on_json, on_text, false, &abort).await;
+        // A dump that gives nothing more after restic ended is stopped (dropped, it is killed).
+        let fed = if let Ok(Ok(fed)) = tokio::time::timeout(FEED_WAIT, &mut feeder).await {
+            fed.map_err(|(err, _)| err)
+        } else {
+            feeder.abort();
+            Err(crate::dbdump::DumpError {
+                code: "dump_failed",
+                text: "the dump did not end with restic".into(),
+            })
+        };
+        // The dump's error when it is why restic stopped; restic's own when it ended by itself
+        // (a wrong password: then the dump only saw restic stop reading).
+        let stopped_for_dump = match &outcome {
+            Err(err) => err.is_cancelled(),
+            Ok(outcome) => outcome.exit_code == EXIT_OK,
+        };
+        match fed {
+            Err(err) if stopped_for_dump && !cancel.is_cancelled() => Err(ResticError::new(&err.text, err.code)),
+            _ => outcome,
+        }
     }
 
     /// Follow a restic started by spawn to its end: see run.
@@ -600,6 +790,85 @@ impl Restic {
             Some(version) if status.success() => Ok(version),
             _ => Err(ResticError::new("restic version failed", "restic_missing")),
         }
+    }
+
+    /// What a backup of folders would hold, counted by the engine's scan program without a
+    /// repository and without reading a file: args are the filters of the backup, "--" and
+    /// the folders.
+    ///
+    /// It runs at the lowest priority and is stopped after limit: what it counted until
+    /// then is given, marked as cut. A program without scan (a plain restic) is the error
+    /// dry_run_unavailable.
+    pub async fn scan(&self, args: &[String], limit: Duration) -> Result<Scan, ResticError> {
+        (self.log)(&format!("scan {}", args.join(" ")));
+        let mut command = Command::new(&self.binary);
+        command
+            .arg("scan")
+            .args(args)
+            .env_clear()
+            .envs(self.base_env.clone())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .current_dir("/");
+        new_session_at(&mut command, true);
+        let mut running = Running::new(
+            command
+                .spawn()
+                .map_err(|err| ResticError::new(&format!("cannot run the engine: {err}"), "restic_missing"))?,
+        );
+        let mut reader = BufReader::new(running.child().stdout.take().expect("piped"));
+        let mut scan = Scan::default();
+        // The folder being counted, as far as the last line told.
+        let mut partial: Option<Counted> = None;
+        let mut ended = false;
+        let reading = async {
+            while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
+                let Line::Text(line) = line else { continue };
+                let Ok(data) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let number = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0);
+                if let Some(path) = data.get("path").and_then(Value::as_str) {
+                    let counted = Counted {
+                        path: path.to_string(),
+                        files: number("files"),
+                        dirs: number("dirs"),
+                        others: number("others"),
+                        bytes: number("bytes"),
+                    };
+                    if data.get("progress").and_then(Value::as_bool) == Some(true) {
+                        partial = Some(counted);
+                    } else {
+                        partial = None;
+                        scan.folders.push(counted);
+                    }
+                } else if let Some(item) = data.get("item").and_then(Value::as_str) {
+                    partial = None;
+                    if scan.unreadable.len() < SCAN_UNREADABLE {
+                        scan.unreadable.push(Unreadable {
+                            item: crate::text::clip(item, 300),
+                            error: crate::text::clip(data.get("error").and_then(Value::as_str).unwrap_or_default(), 300),
+                        });
+                    }
+                } else if data.get("errors").is_some() {
+                    scan.errors = number("errors");
+                    ended = true;
+                }
+            }
+        };
+        if tokio::time::timeout(limit, reading).await.is_err() {
+            running.stop(Signal::SIGINT).await;
+            scan.folders.extend(partial);
+            scan.errors = scan.errors.max(scan.unreadable.len() as u64);
+            scan.truncated = true;
+            return Ok(scan);
+        }
+        let status = running.wait().await.ok();
+        if !ended || !status.is_some_and(|s| s.success()) {
+            return Err(ResticError::new("the engine has no scan", "dry_run_unavailable"));
+        }
+        Ok(scan)
     }
 }
 
@@ -751,11 +1020,56 @@ pub mod tests {
         assert_eq!(env["RESTIC_FROM_PASSWORD"], "p2");
         assert_eq!(env["A"], "1");
         assert_eq!(env["PATH"], "/bin");
+        assert!(!env.contains_key("RCLONE_BWLIMIT"));
+        // rclone's timetable goes in its environment, and is not hidden as a secret.
+        let mut slowed = target("rclone:box:repo");
+        slowed.bwlimit = "08:00,512K:off 23:00,off".into();
+        assert_eq!(
+            restic.environment(&slowed, None)["RCLONE_BWLIMIT"],
+            "08:00,512K:off 23:00,off"
+        );
+        assert!(!slowed.secrets().contains(&slowed.bwlimit));
+        // A storage's certificates: to restic for a REST server, to rclone for an rclone
+        // storage, each once, the system's bundle with them; nothing for the others.
+        let bundle: Vec<String> = crate::certs::system_bundle().into_iter().collect();
+        let mut nas = target("rest:https://nas.lan/r");
+        nas.ca_cert = "/c/certs/nas.pem".into();
+        let mut also = nas.clone();
+        also.url = "rest:https://nas.lan/s".into();
+        let mut wanted: Vec<String> = vec!["--retry-lock=5m".into(), "--cacert=/c/certs/nas.pem".into()];
+        wanted.extend(bundle.iter().map(|b| format!("--cacert={b}")));
+        assert_eq!(restic.global_args(&nas, Some(&also)), wanted);
+        assert!(!restic.environment(&nas, None).contains_key("RCLONE_CA_CERT"));
+        let mut dav = target("rclone:dav:repo");
+        dav.ca_cert = "/c/certs/dav.pem".into();
+        assert_eq!(restic.global_args(&dav, None), vec!["--retry-lock=5m"]);
+        let mut files = vec!["/c/certs/dav.pem".to_string()];
+        files.extend(bundle);
+        assert_eq!(restic.environment(&dav, Some(&nas))["RCLONE_CA_CERT"], files.join(","));
+        let mut local = target("/r");
+        local.ca_cert = "/c/certs/x.pem".into();
+        assert_eq!(restic.global_args(&local, None), vec!["--retry-lock=5m"]);
+        assert!(!restic.environment(&local, None).contains_key("RCLONE_CA_CERT"));
         let outcome = Outcome {
             exit_code: 1,
             ..Outcome::default()
         };
         assert_eq!(outcome.error_text(), "restic exited with code 1");
+        // restic's own last error, asked for JSON: its message alone; any other line as it is.
+        let failed = Outcome {
+            exit_code: 12,
+            stdout: Vec::new(),
+            stderr: vec![
+                "unable to open the cache".into(),
+                r#"{"message_type":"exit_error","code":12,"message":"Fatal: wrong password or no key found"}"#.into(),
+                r#"{"message_type":"error","item":"/x"}"#.into(),
+                "{not json".into(),
+            ],
+        };
+        assert_eq!(
+            failed.error_text(),
+            "unable to open the cache\nFatal: wrong password or no key found\n{\"message_type\":\"error\",\"item\":\"/x\"}\n{not json"
+        );
     }
 
     #[tokio::test]
@@ -834,6 +1148,58 @@ pub mod tests {
     /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
     /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
+    async fn scans_what_a_backup_would_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("sub/cache")).unwrap();
+        std::fs::write(data.join("a.txt"), "12345").unwrap();
+        std::fs::write(data.join("sub/b.log"), "123").unwrap();
+        std::fs::write(data.join("sub/cache/c.bin"), "1234567").unwrap();
+        let folder = data.to_string_lossy().into_owned();
+        let (restic, lines) = fake_restic(dir.path());
+        std::fs::write(dir.path().join("priorities"), "").unwrap();
+        let args = |filters: &[&str]| -> Vec<String> {
+            filters
+                .iter()
+                .map(|f| (*f).to_string())
+                .chain(["--".to_string(), folder.clone(), format!("{folder}/gone")])
+                .collect()
+        };
+        // Everything, then what the filters leave: counted, never read; a folder that is not there is told.
+        let all = restic.scan(&args(&[]), Duration::from_secs(30)).await.unwrap();
+        assert_eq!(all.folders.len(), 1);
+        assert_eq!((all.folders[0].files, all.folders[0].dirs, all.folders[0].bytes), (3, 3, 15));
+        assert_eq!((all.errors, all.unreadable.len(), all.truncated), (1, 1, false));
+        assert!(all.unreadable[0].item.ends_with("/gone"));
+        let some = restic
+            .scan(&args(&["--exclude=cache", "--exclude=*.log"]), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            (some.folders[0].files, some.folders[0].dirs, some.folders[0].bytes),
+            (1, 2, 5)
+        );
+        // At the lowest priority, the command line in the log.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("priorities")).unwrap(),
+            "scan 19\nscan 19\n"
+        );
+        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with("scan --exclude=cache ")));
+        // Out of time: what was counted until then, marked as cut.
+        std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+        let cut = restic.scan(&args(&[]), Duration::from_millis(1500)).await.unwrap();
+        assert!(cut.truncated);
+        assert_eq!((cut.folders.len(), cut.folders[0].files), (1, 3));
+        std::fs::remove_file(dir.path().join("scan-slow")).unwrap();
+        // A program without scan (a plain restic).
+        let mut env = restic.base_env.clone();
+        env.insert("FAKE_RESTIC_FAIL".into(), "scan".into());
+        let plain = Restic::new(&fake(), env, Arc::new(|_: &str| {}));
+        let err = plain.scan(&args(&[]), Duration::from_secs(30)).await.unwrap_err();
+        assert_eq!(err.code, "dry_run_unavailable");
+    }
+
+    #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
             return;
@@ -858,6 +1224,16 @@ pub mod tests {
         assert!(rclone.version().await.unwrap().starts_with("v1."));
         let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
         assert!(restic.version().await.unwrap().starts_with("0."));
+        // A dry run counts with restic's own scanner and filters: the file, less what is left out.
+        std::fs::write(data.join("skipped.tmp"), "left out").unwrap();
+        let scan_args = [
+            "--exclude=*.tmp".to_string(),
+            "--".into(),
+            data.to_string_lossy().into_owned(),
+        ];
+        let scan = restic.scan(&scan_args, Duration::from_secs(60)).await.unwrap();
+        assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
+        std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();
         for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {
             let to = target(&url);

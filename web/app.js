@@ -11,13 +11,20 @@
 
 // STATE and VIEWS are in ui.js: the views, loaded before this file, fill VIEWS.
 // The sidebar: [route, icon].
-const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["settings", "settings"]];
+const NAV = [["dashboard", "dashboard"], ["plans", "plans"], ["storages", "storage"], ["activity", "activity"], ["report", "shield"], ["approvals", "people"], ["settings", "settings"]];
 // Where the browser keeps whether the sidebar shows icons only.
 const COLLAPSED_KEY = "nav-collapsed";
 // How often the status is read again.
 const POLL_MS = 4000;
+// How often the words of "3 minutes ago" move on.
+const TIMES_MS = 30000;
 // Where the browser keeps, for this session, the alerts already shown.
 const ALERTS_SEEN_KEY = "alerts-seen";
+// A page of this site, as the fragment of its address: only such a page is followed after
+// the login (login.js, the same).
+const ASKED_PAGE = /^#\/[A-Za-z0-9_\-/]{0,200}$/;
+// Where login.js keeps the page asked for while the provider's login goes elsewhere.
+const AFTER_LOGIN_KEY = "after-login";
 
 // ---------------------------
 //   Data
@@ -43,31 +50,153 @@ function showInstance() {
   const node = document.getElementById("instance");
   node.textContent = instanceName();
   node.hidden = !instanceName();
-  document.title = `${document.getElementById("title").textContent || "QuickRest"} · ${instanceName() || "QuickRest"}`;
+  STATE.titleBase = `${document.getElementById("title").textContent || "QuickRest"} · ${instanceName() || "QuickRest"}`;
+  showTabState();
 }
 
 // Read the status (operations, plans' last runs, kit, checks).
 async function loadStatus() {
+  STATE.lastTry = Date.now();
   const answer = await api("GET", "/api/v1/status");
-  if (!answer.ok) return false;
+  if (!answer.ok) {
+    if (answer.status === 0) connectionLost();
+    return false;
+  }
+  connectionBack();
   STATE.status = answer.data;
   document.getElementById("version").textContent = `v${answer.data.version}`;
   drawNav();
+  showTabState();
   return true;
+}
+
+// ---------------------------
+//   Connection
+// ---------------------------
+
+// The band that says the server answers no more: since when, and in how many seconds the
+// page asks again (every POLL_MS), with a button to ask now. null while it answers.
+let offlineBand = null;
+
+// The server did not answer: show the band (once), its seconds counted down.
+function connectionLost() {
+  if (offlineBand) return;
+  const since = Date.now();
+  const text = el("span");
+  const draw = () => {
+    const left = Math.max(1, Math.ceil(((STATE.lastTry || since) + POLL_MS - Date.now()) / 1000));
+    const at = new Date(since);
+    text.textContent = t("offline.text", { since: clock(at.getHours(), at.getMinutes()), seconds: left });
+  };
+  offlineBand = el("div", { class: "offline-band", role: "alert" }, icon("warning"), text,
+    button(t("action.try_now"), async () => {
+      if (await loadStatus()) await refresh();
+    }, "secondary small", "refresh"));
+  offlineBand.timer = setInterval(draw, 1000);
+  draw();
+  document.querySelector(".main").prepend(offlineBand);
+}
+
+// The server answers again: the band goes, a toast says so, and everything is read again.
+function connectionBack() {
+  if (!offlineBand) return;
+  clearInterval(offlineBand.timer);
+  offlineBand.remove();
+  offlineBand = null;
+  toast(t("offline.back"), "ok");
+  refresh();
+}
+
+// ---------------------------
+//   Configuration as code
+// ---------------------------
+
+// What the file of configuration as code made at its last reading; null without one.
+function declared() {
+  return (STATE.status && STATE.status.declared) || null;
+}
+
+// Whether the file names the item of kind ("plans", "storages") called name.
+function fromFile(kind, name) {
+  const status = declared();
+  return Boolean(status && (status[kind] || []).includes(name));
+}
+
+// The badge of an item the file names.
+function fromFileBadge() {
+  return el("span", { class: "badge info", title: t("declared.badge_help", { file: declared().file }), text: t("declared.badge") });
+}
+
+// The banner over an item of kind ("plan", "storage") the file names: changed there only.
+function fromFileBanner(kind) {
+  return banner("info", t(`declared.${kind}_banner`, { file: declared().file }));
+}
+
+// ---------------------------
+//   The browser's tab
+// ---------------------------
+
+// The tab icon, read once: a dot is drawn on it when a plan fails.
+let faviconText = null;
+
+// Say in the browser's tab what matters from another tab: while an operation runs, how far
+// it is ("45% · Backup · Documents"); else how many plans fail, "(2)", with a red dot on
+// the icon.
+async function showTabState() {
+  const ops = (STATE.status && STATE.status.operations) || [];
+  const running = ops.find((op) => op.status === "running");
+  const failing = ((STATE.board && STATE.board.plans) || []).filter((p) => p.state === "failing").length;
+  let prefix = "";
+  if (running) {
+    const done = running.progress && typeof running.progress.percent_done === "number" ? `${percent(running.progress.percent_done)} · ` : "";
+    prefix = `${done}${t(`kind.${running.kind}`)} · ${running.plan ? planName(running.plan) : repoName(running.repo)} — `;
+  } else if (failing) prefix = `(${failing}) `;
+  document.title = `${prefix}${STATE.titleBase || "QuickRest"}`;
+  const link = document.querySelector("link[rel=icon]");
+  if (!link) return;
+  if (!failing) {
+    link.href = "/static/favicon.svg";
+    return;
+  }
+  if (faviconText === null) {
+    const answer = await fetch("/static/favicon.svg").catch(() => null);
+    faviconText = answer && answer.ok ? await answer.text() : "";
+  }
+  if (!faviconText.includes("</svg>")) return;
+  // Our own icon (a 64 by 64 box) with a red dot in its corner, as a data: address.
+  const marked = faviconText.replace("</svg>", '<circle cx="50" cy="14" r="12" fill="#ff4d4d" stroke="#0b1528" stroke-width="4"/></svg>');
+  link.href = `data:image/svg+xml,${encodeURIComponent(marked)}`;
 }
 
 // Read the dashboard of the last 90 days.
 async function loadBoard() {
   const answer = await api("GET", "/api/v1/dashboard?days=90");
   if (answer.ok) STATE.board = answer.data;
+  showTabState();
   return answer.ok;
 }
 
-// Read the login: user name, where it comes from, whether the second factor is on.
+// Read the login: user name, where it comes from, whether the second factor is on, the roles.
 async function loadAuth() {
   const answer = await api("GET", "/api/v1/auth");
   if (answer.ok) STATE.auth = answer.data;
   return answer.ok;
+}
+
+// ---------------------------
+//   Roles
+// ---------------------------
+
+// Whether the person logged in may: "view", "run" (backups, checks, tests), "restore"
+// (browse the snapshots' files, restore, download) or "admin" (everything else). The core
+// decides again on every request: this only keeps out of sight what would be refused.
+function can(need) {
+  const roles = (STATE.auth && STATE.auth.roles) || [];
+  if (roles.includes("admin")) return true;
+  if (need === "view") return roles.length > 0;
+  if (need === "run") return roles.includes("operator");
+  if (need === "restore") return roles.includes("restorer");
+  return false;
 }
 
 // The rclone providers (web/providers.json) and their logos (web/brands.json), read once.
@@ -114,7 +243,7 @@ function statusPlan(id) {
 // Queue an operation; report it, a duplicate or an error.
 async function queue(path, body) {
   const answer = await api("POST", path, body);
-  if (answer.ok) toast(t("message.queued", { id: answer.data.id }), "ok");
+  if (answer.ok) queuedToast(answer.data.id);
   else toast(errorText(answer.data), "error");
   await loadStatus();
   return answer;
@@ -124,9 +253,19 @@ async function queue(path, body) {
 //   Routes
 // ---------------------------
 
+// A part of an address as written: its %xx read, or the part as it is when they are not
+// valid (an address typed by hand, "#/plans/%"), never an error that leaves the page empty.
+function addressPart(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
 // The route of the address: { name, id, tab }.
 function parseRoute() {
-  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent);
+  const parts = location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(addressPart);
   const name = NAV.some(([n]) => n === parts[0]) ? parts[0] : "dashboard";
   return { name, id: parts[1] || "", tab: parts[2] || "" };
 }
@@ -137,10 +276,16 @@ function go(path) {
   else location.hash = `#/${path}`;
 }
 
+// The page an address shows, without its tab: "#/plans/x/runs" is "plans/x".
+function pageOf(hash) {
+  return hash.replace(/^#\/?/, "").split("/").slice(0, 2).join("/");
+}
+
 // Set the title, the crumb and the actions of the top bar.
 function setHeader(title, crumb = null, ...actions) {
   document.getElementById("title").textContent = title;
-  document.title = `${title} · ${instanceName() || "QuickRest"}`;
+  STATE.titleBase = `${title} · ${instanceName() || "QuickRest"}`;
+  showTabState();
   const crumbNode = clear(document.getElementById("crumb"));
   if (crumb) crumbNode.append(link(`#/${crumb[0]}`, crumb[1]));
   clear(document.getElementById("actions")).append(...actions.filter(Boolean));
@@ -150,10 +295,14 @@ function setHeader(title, crumb = null, ...actions) {
 function drawNav() {
   const nav = clear(document.getElementById("nav"));
   const running = ((STATE.status && STATE.status.operations) || []).filter((o) => o.status === "running").length;
+  const waiting = (STATE.auth && STATE.auth.approvals_waiting) || 0;
   for (const [name, iconName] of NAV) {
+    // Approvals only with four eyes on, or while one of them is still listed.
+    if (name === "approvals" && !(STATE.auth && (STATE.auth.four_eyes || waiting))) continue;
     const current = STATE.route.name === name;
     const item = el("a", { href: `#/${name}`, class: `nav-item${current ? " on" : ""}`, title: t(`nav.${name}`), "aria-current": current ? "page" : null }, icon(iconName), el("span", { text: t(`nav.${name}`) }));
     if (name === "activity" && running) item.append(el("b", { class: "count", text: running, title: t("status.running_count", { count: running }) }));
+    if (name === "approvals" && waiting) item.append(el("b", { class: "count", text: waiting, title: t("approval.waiting_count", { count: waiting }) }));
     nav.append(item);
   }
 }
@@ -177,15 +326,90 @@ function setCollapsed(collapsed) {
   button.setAttribute("aria-expanded", String(!collapsed));
 }
 
-// Draw the view of the route.
+// Close the phone's side menu, its button told so too.
+function closeNav() {
+  document.body.classList.remove("nav-open");
+  document.getElementById("menu").setAttribute("aria-expanded", "false");
+}
+
+// The page being drawn (its promise), and whether another was asked for meanwhile.
+let drawing = null;
+let drawAgain = false;
+// How long a new page waits for the one still being drawn. A view that reads from the API
+// before it draws (the report) would else write its title, its buttons and its banners
+// into the page that came after it. Past this the new page is drawn anyway: a view whose
+// request never ends must not hold the whole page.
+const DRAW_WAIT_MS = 1500;
+
+// Draw the view of the route. One page is drawn at a time: asked for again while one is
+// being drawn, the route is drawn once more when that one is done (or late), as it is then.
 async function render() {
+  if (drawing) {
+    drawAgain = true;
+    return drawing;
+  }
+  drawing = (async () => {
+    do {
+      drawAgain = false;
+      await Promise.race([draw(), new Promise((resolve) => setTimeout(resolve, DRAW_WAIT_MS))]);
+    } while (drawAgain);
+  })();
+  try {
+    await drawing;
+  } finally {
+    drawing = null;
+  }
+  return undefined;
+}
+
+// Draw the view of the route, in a box of its own inside the view: a view still reading
+// from the API when the next page is drawn then writes into a box no longer in the page.
+async function draw() {
   STATE.route = parseRoute();
   drawNav();
-  document.body.classList.remove("nav-open");
-  const view = clear(document.getElementById("view"));
+  closeNav();
+  const view = el("div", { class: "view-page" });
+  clear(document.getElementById("view")).append(view);
   clear(document.getElementById("banners"));
   if (!STATE.config) return;
+  STATE.pageLabel = "";
   await VIEWS[STATE.route.name](view);
+  // Another page was drawn meanwhile: what follows is that page's to do.
+  if (!view.isConnected) return;
+  markChanges(view);
+  // A view may name its page more closely than its title (a part of the settings).
+  rememberPage(location.hash || "#/", STATE.pageLabel || document.getElementById("title").textContent);
+  approvalsBanner();
+  deletionsBanner();
+}
+
+// How long a change of page waits for the new view before it fades in what is drawn so far
+// (the rest of it, read from the API, comes in place after).
+const FADE_WAIT_MS = 80;
+
+// Draw a new page with a short cross-fade from the old one, where the browser can (the View
+// Transitions API); else at once. The fade does not wait for the API: the old page shows,
+// frozen, only until the new one is drawn or FADE_WAIT_MS has passed.
+function crossFade(draw) {
+  if (!document.startViewTransition || document.hidden) return draw();
+  let done;
+  document.startViewTransition(() => {
+    done = draw();
+    return Promise.race([done, new Promise((resolve) => setTimeout(resolve, FADE_WAIT_MS))]);
+  });
+  return done;
+}
+
+// For an admin, under the bell: requests of others wait for an approval.
+function approvalsBanner() {
+  const waiting = (STATE.auth && STATE.auth.approvals_waiting) || 0;
+  const banners = document.getElementById("banners");
+  const old = banners.querySelector("[data-approvals]");
+  if (old) old.remove();
+  if (!waiting || !can("admin") || STATE.route.name === "approvals") return;
+  const node = banner("warning", t("approval.waiting_banner", { count: waiting }), button(t("action.open"), () => go("approvals"), "secondary small"));
+  node.dataset.approvals = "";
+  banners.append(node);
 }
 
 // Read everything again and redraw.
@@ -195,20 +419,64 @@ async function refresh() {
   else await render();
 }
 
+// The operations that were queued or running before and have ended now: each said to a
+// screen reader and kept under the bell ("Backup · Documents: Success").
+function tellEnded(before) {
+  const was = new Map(before);
+  for (const op of (STATE.status && STATE.status.operations) || []) {
+    if (!["queued", "running"].includes(was.get(op.id)) || ["queued", "running"].includes(op.status)) continue;
+    const text = `${t(`kind.${op.kind}`)} · ${op.plan ? planName(op.plan) : repoName(op.repo)}: ${t(`status.${op.status}`)}`;
+    announce(text);
+    remember(text, { success: "ok", warning: "warning", failed: "error" }[op.status] || "info", [t("action.open"), () => showOperation(op.id)]);
+  }
+}
+
 // Every POLL_MS: the status; the views that follow operations live redraw.
 async function tick() {
   if (document.hidden) return;
   const before = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
-  await loadStatus();
+  const readBefore = declared() && declared().at;
+  const waitingBefore = STATE.auth && STATE.auth.approvals_waiting;
+  await Promise.all([loadStatus(), STATE.auth && STATE.auth.four_eyes ? loadAuth() : null]);
+  deletionsBanner();
+  if (STATE.auth && STATE.auth.approvals_waiting !== waitingBefore) {
+    drawNav();
+    approvalsBanner();
+  }
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
-  if (before !== after) await Promise.all([loadBoard(), loadConfig()]);
+  if (before !== after) tellEnded(JSON.parse(before));
+  // The file of configuration as code read again (a reload) may have changed anything.
+  const reread = (declared() && declared().at) !== readBefore;
+  if (before !== after || reread) await Promise.all([loadBoard(), loadConfig()]);
   if (busy()) return;
+  if (reread) {
+    await render();
+    return;
+  }
   // The plan list redraws its own rows (data-live), so a search being typed keeps its focus.
   if (before !== after && (STATE.route.name === "dashboard" || (STATE.route.name === "plans" && STATE.route.id))) {
     await render();
     return;
   }
   for (const live of document.querySelectorAll("[data-live]")) if (live.refresh) await live.refresh();
+  markChanges(document.getElementById("view"));
+}
+
+// ---------------------------
+//   Page asked for
+// ---------------------------
+
+// Back from the provider's login, on the dashboard: go on to the page asked for before it,
+// once (the key is removed), and only to a page of this site.
+function pageAfterLogin() {
+  let page = "";
+  try {
+    page = sessionStorage.getItem(AFTER_LOGIN_KEY) || "";
+    sessionStorage.removeItem(AFTER_LOGIN_KEY);
+  } catch {
+    return;
+  }
+  if (ASKED_PAGE.test(page) && (!location.hash || location.hash === "#/")) history.replaceState(null, "", page);
 }
 
 // ---------------------------
@@ -239,15 +507,19 @@ function updateAlerts() {
   const list = [...document.getElementById("banners").children];
   const bell = document.getElementById("alerts-button");
   const popover = document.getElementById("alerts");
-  bell.hidden = !list.length;
+  drawMessages();
+  bell.hidden = !list.length && !STATE.messages.length;
+  document.getElementById("alerts-title").hidden = !list.length;
+  bell.classList.remove("error", "warning", "info");
+  document.getElementById("alerts-count").textContent = list.length ? String(list.length) : "";
   if (!list.length) {
-    if (popover.matches(":popover-open")) popover.hidePopover();
+    // Only messages: a plain bell, without a count.
+    bell.title = t("alerts.recent");
+    bell.setAttribute("aria-label", t("alerts.recent"));
     return;
   }
   const worst = list.some((n) => n.classList.contains("error")) ? "error" : list.some((n) => n.classList.contains("warning")) ? "warning" : "info";
-  bell.classList.remove("error", "warning", "info");
   bell.classList.add(worst);
-  document.getElementById("alerts-count").textContent = String(list.length);
   const label = t("alerts.count", { count: list.length });
   bell.title = label;
   bell.setAttribute("aria-label", label);
@@ -258,6 +530,17 @@ function updateAlerts() {
     keepSeenAlerts(seen);
     if (!popover.matches(":popover-open") && !document.getElementById("dialog").open) popover.showPopover();
   }
+}
+
+// The messages of this page under the alerts, newest first, each with when and its button.
+function drawMessages() {
+  const box = document.getElementById("recent-messages");
+  box.hidden = !STATE.messages.length;
+  clear(document.getElementById("messages")).append(...STATE.messages.map((message) => el("li", { class: `message ${message.kind}` },
+    icon(message.kind === "error" ? "error" : message.kind === "warning" ? "warning" : message.kind === "ok" ? "check" : "info"),
+    el("span", { class: "message-text", text: message.text }),
+    ticking(el("small", { class: "muted", title: when(message.at), text: relative(message.at) }), message.at),
+    message.action ? button(message.action[0], message.action[1], "link small") : null)));
 }
 
 // Follow what the views put in the alerts, and close them when one of their buttons is used.
@@ -288,6 +571,7 @@ function watchAlerts() {
 // ---------------------------
 
 document.addEventListener("DOMContentLoaded", async () => {
+  pageAfterLogin();
   await loadI18n();
   applyIcons(document);
   for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
@@ -296,9 +580,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     node.setAttribute("aria-label", t(label));
   }
   document.getElementById("dialog-close").addEventListener("click", closeDialog);
-  document.getElementById("panel-close").addEventListener("click", closePanel);
+  document.getElementById("panel-close").addEventListener("click", leavePanel);
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !document.getElementById("dialog").open) closePanel();
+    if (event.key === "Escape" && !document.getElementById("dialog").open) leavePanel();
+  });
+  // Typing or choosing in the side panel makes it hold changes not saved (ui.js, leavePanel()).
+  for (const kind of ["input", "change"]) {
+    document.getElementById("panel-body").addEventListener(kind, (event) => {
+      // A search only filters what is shown: nothing to lose.
+      if (event.target.type === "search") return;
+      document.getElementById("panel").dataset.dirty = "1";
+    });
+  }
+  // Leaving or reloading the page with them asks the browser's own question.
+  window.addEventListener("beforeunload", (event) => {
+    if (panelDirty() || viewDirty()) event.preventDefault();
   });
   document.getElementById("menu").addEventListener("click", () => {
     const open = document.body.classList.toggle("nav-open");
@@ -306,6 +602,19 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   watchAlerts();
   watchPaletteKey();
+  watchShortcuts();
+  document.body.classList.toggle("compact", savedDensity() === "compact");
+  // The tables drawn in the view, now or once read, get their cells named.
+  const view = document.getElementById("view");
+  let labelling = false;
+  new MutationObserver(() => {
+    if (labelling) return;
+    labelling = true;
+    requestAnimationFrame(() => {
+      labelling = false;
+      labelCells(view);
+    });
+  }).observe(view, { childList: true, subtree: true });
   document.getElementById("search-button").addEventListener("click", openPalette);
   setCollapsed(savedCollapsed());
   document.getElementById("collapse").addEventListener("click", () => {
@@ -317,18 +626,36 @@ document.addEventListener("DOMContentLoaded", async () => {
       // Nothing to keep it in: it lasts for this page.
     }
   });
-  document.getElementById("scrim").addEventListener("click", () => document.body.classList.remove("nav-open"));
+  document.getElementById("scrim").addEventListener("click", closeNav);
+  // The top bar shades once the page is scrolled under it.
+  const topbar = document.querySelector(".topbar");
+  window.addEventListener("scroll", () => topbar.classList.toggle("scrolled", window.scrollY > 0), { passive: true });
   document.getElementById("logout").addEventListener("click", async () => {
     await api("POST", "/api/v1/logout");
     location.href = "/login";
   });
-  window.addEventListener("hashchange", () => {
+  window.addEventListener("hashchange", async (event) => {
+    // Going to another page with changes not saved: asked first; kept, the address goes back.
+    if (panelDirty() || viewDirty()) {
+      const to = location.hash;
+      history.replaceState(null, "", new URL(event.oldURL).hash);
+      if (!(await leavePanel()) || !(await leaveView())) return;
+      history.pushState(null, "", to);
+    }
     closePanel();
-    render();
+    // Another page, or another plan, starts at its top; a tab of the same one keeps the place.
+    const fresh = pageOf(new URL(event.oldURL).hash) !== pageOf(location.hash);
+    // The keyboard and a screen reader start on the new page's title.
+    crossFade(async () => {
+      if (fresh) window.scrollTo(0, 0);
+      await render();
+      document.getElementById("title").focus({ preventScroll: true });
+    });
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);
-  if (STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
+  setInterval(tickTimes, TIMES_MS);
+  if (can("admin") && STATE.config && STATE.config.settings && !STATE.config.settings.ui_mode) chooseMode();
 });
 
 // ---------------------------

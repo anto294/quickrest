@@ -1,0 +1,6 @@
+# What the scanners of known vulnerabilities (OSV-Scanner, and the OpenSSF Scorecard that
+# uses it) leave out, each with its reason: the same list as deny.toml's [advisories].
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0543"
+reason = "chrono is unmaintained, with no known vulnerability; it is to be replaced with jiff"

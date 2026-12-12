@@ -1,0 +1,56 @@
+#!/usr/bin/env python3
+"""A fake btrfs for the tests: subvolume snapshot -r, delete and list, property get ro.
+
+Started with an empty environment, it appends each command line to tools.log beside
+itself. A snapshot is a copy of the folder (without .quickrest-snapshots and .zfs) with
+BTRFS.txt added, and the subvolumes inside it left empty, as btrfs leaves them. The
+subvolumes are the lines of subvolumes.txt beside itself, written as btrfs lists them; one
+is read-only when it holds a file named .readonly.
+"""
+
+import shutil
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def main():
+    args = sys.argv[1:]
+    with open(HERE / "tools.log", "a") as log:
+        log.write("btrfs " + " ".join(args) + "\n")
+    listed = HERE / "subvolumes.txt"
+    subvolumes = listed.read_text() if listed.exists() else ""
+    if args[:3] == ["subvolume", "snapshot", "-r"]:
+        source, target = Path(args[3]), Path(args[4])
+        if (source / ".readonly").exists():
+            sys.exit("ERROR: cannot snapshot into a read-only subvolume")
+        inner = [line.split(" path ", 1)[1] for line in subvolumes.splitlines() if " path " in line]
+
+        empty = []
+
+        def ignore(folder, names):
+            skipped = {n for n in names if n in (".quickrest-snapshots", ".zfs")}
+            for name in names:
+                found = Path(folder) / name
+                if any(found.as_posix().endswith("/" + path) for path in inner):
+                    # A subvolume inside this one: an empty folder in the snapshot.
+                    skipped.add(name)
+                    empty.append(found.relative_to(source))
+            return skipped
+
+        shutil.copytree(source, target, ignore=ignore)
+        for folder in empty:
+            (target / folder).mkdir(parents=True, exist_ok=True)
+        (target / "BTRFS.txt").write_text("from the btrfs snapshot")
+    elif args[:2] == ["subvolume", "list"]:
+        sys.stdout.write(subvolumes)
+    elif args[:3] == ["property", "get", "-ts"]:
+        print("ro=true" if (Path(args[3]) / ".readonly").exists() else "ro=false")
+    elif args[:2] == ["subvolume", "delete"]:
+        shutil.rmtree(args[2])
+    else:
+        sys.exit(2)
+
+
+main()

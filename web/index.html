@@ -26,7 +26,10 @@
   <script src="/static/views/editor.js" defer></script>
   <script src="/static/views/storages.js" defer></script>
   <script src="/static/views/activity.js" defer></script>
+  <script src="/static/views/report.js" defer></script>
+  <script src="/static/views/deletions.js" defer></script>
   <script src="/static/views/settings.js" defer></script>
+  <script src="/static/views/approvals.js" defer></script>
   <script src="/static/app.js" defer></script>
 </head>
 <body class="app">
@@ -53,19 +56,24 @@
       <button type="button" class="icon-only menu" id="menu" data-icon="menu" aria-controls="sidebar" aria-expanded="false"></button>
       <div class="topbar-title">
         <p class="crumb" id="crumb"></p>
-        <h1 id="title"></h1>
+        <h1 id="title" tabindex="-1"></h1>
       </div>
       <div class="topbar-actions" id="actions"></div>
       <button type="button" class="ghost search-button" id="search-button" data-icon="search"><span class="search-label" data-i18n="palette.button"></span><kbd>Ctrl K</kbd></button>
       <button type="button" class="icon-only ghost alerts-button" id="alerts-button" data-icon="bell" popovertarget="alerts" hidden><span class="alerts-count" id="alerts-count"></span></button>
     </header>
     <div class="alerts" id="alerts" popover>
-      <h2 class="alerts-title" data-i18n="alerts.title"></h2>
+      <h2 class="alerts-title" id="alerts-title" data-i18n="alerts.title"></h2>
       <div id="banners"></div>
+      <section class="recent-messages" id="recent-messages" hidden>
+        <h2 class="alerts-title" data-i18n="alerts.recent"></h2>
+        <ul class="plain-list messages" id="messages"></ul>
+      </section>
     </div>
     <main id="view" tabindex="-1"></main>
   </div>
-  <div class="scrim" id="scrim" hidden></div>
+  <div class="visually-hidden" id="live" aria-live="polite"></div>
+  <div class="scrim" id="scrim"></div>
   <aside class="panel" id="panel" hidden aria-labelledby="panel-title" role="dialog" aria-modal="true">
     <div class="panel-head">
       <h2 id="panel-title"></h2>

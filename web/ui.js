@@ -8,7 +8,7 @@
 // ---------------------------
 
 // What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set() };
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), messages: [] };
 // The views: route name -> render(view).
 const VIEWS = {};
 
@@ -64,11 +64,44 @@ function clear(node) {
   return node;
 }
 
-// A button: label, action, classes, icon.
+// A button: label, action, classes, icon. An action that returns a promise keeps the button
+// busy until it settles (a spinner after a moment, no second click meanwhile); one that ends
+// with an answer that went well (queue(), api()) ticks the button for a moment.
 function button(label, onclick, cls = "", iconName = "") {
-  const node = el("button", { type: "button", class: cls, onclick }, label);
+  const node = el("button", { type: "button", class: cls, onclick: onclick ? (event) => {
+    const result = onclick(event);
+    if (result && typeof result.then === "function") working(node, result);
+  } : null }, label);
   if (iconName) node.prepend(icon(iconName));
   return node;
+}
+
+// The wait before a button shows it is busy: a quick action shows nothing.
+const BUSY_AFTER_MS = 150;
+// How long a button stays ticked once its action went well.
+const DONE_FOR_MS = 1200;
+
+// Keep a button busy while promise runs; tick it when it ends with an answer that went well.
+function working(node, promise) {
+  let ours = false;
+  const timer = setTimeout(() => {
+    if (node.disabled) return;
+    ours = true;
+    node.disabled = true;
+    node.classList.add("working");
+    node.setAttribute("aria-busy", "true");
+  }, BUSY_AFTER_MS);
+  const settle = (value) => {
+    clearTimeout(timer);
+    node.classList.remove("working");
+    node.removeAttribute("aria-busy");
+    if (ours) node.disabled = false;
+    if (value && typeof value === "object" && value.ok === true && "status" in value && node.isConnected) {
+      node.classList.add("done");
+      setTimeout(() => node.classList.remove("done"), DONE_FOR_MS);
+    }
+  };
+  promise.then(settle, () => settle(null));
 }
 
 // A button with an icon only, its label for screen readers and as a tooltip.
@@ -96,6 +129,27 @@ function day(seconds) {
   return new Date(seconds * 1000).toLocaleDateString(I18N.locale, { day: "numeric", month: "short" });
 }
 
+// When something comes, short: "today 03:00", "tomorrow 03:00", the day of the week within
+// a week, else the date and time.
+function soonText(seconds) {
+  if (!seconds) return "—";
+  const date = new Date(seconds * 1000);
+  const start = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((start(date) - start(new Date())) / 86400000);
+  const time = date.toLocaleTimeString(I18N.locale, { hour: "2-digit", minute: "2-digit" });
+  if (days === 0) return t("time.today_at", { time });
+  if (days === 1) return t("time.tomorrow_at", { time });
+  if (days > 1 && days < 7) return `${date.toLocaleDateString(I18N.locale, { weekday: "short" })} ${time}`;
+  return when(seconds);
+}
+
+// A long path shortened to its last folders ("…/data/docs"), for a line with no room; the
+// whole path goes in a title.
+function shortPath(path, keep = 2) {
+  const parts = String(path).split("/").filter(Boolean);
+  return parts.length > keep + 1 ? `…/${parts.slice(-keep).join("/")}` : path;
+}
+
 // The time zone the server runs the schedules in, as words.
 function zoneText() {
   const zone = (STATE.status && STATE.status.zone) || {};
@@ -114,6 +168,18 @@ function relative(seconds) {
     if (Math.abs(diff) < limit) return format.format(Math.round(diff / sizes[unit]), unit);
   }
   return when(seconds);
+}
+
+// A node that says how long ago (or in how long) a time is: its words follow the clock
+// (app.js moves them on every half minute, without drawing the page again).
+function ticking(node, seconds) {
+  if (seconds) node.dataset.at = String(seconds);
+  return node;
+}
+
+// Move on the words of every node that says how long ago a time is.
+function tickTimes() {
+  for (const node of document.querySelectorAll("[data-at]")) node.textContent = relative(Number(node.dataset.at));
 }
 
 // A size in bytes, binary units.
@@ -159,8 +225,21 @@ function percent(fraction) {
 //   API
 // ---------------------------
 
-// Call the API: { ok, status, data }. A 401 means the session is over: back to the login.
+// Call the API: { ok, status, data }. With four eyes on, a protected request may wait for
+// another admin's approval (approvals.js): then it is sent again once approved, and this
+// is its answer. What proved the person the first time may be over by then (a one-time
+// code is used, a sign-in at the provider is no longer fresh): the wait asks for it again
+// and gives the new headers to send.
 async function api(method, path, body, headers = {}) {
+  const answer = await apiOnce(method, path, body, headers);
+  if (answer.status === 403 && answer.data.error === "approval_pending" && answer.data.approval && typeof waitForApproval === "function") {
+    return waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
+  }
+  return answer;
+}
+
+// Call the API once: { ok, status, data }. A 401 means the session is over: back to the login.
+async function apiOnce(method, path, body, headers = {}) {
   const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
@@ -173,7 +252,8 @@ async function api(method, path, body, headers = {}) {
     return { ok: false, status: 0, data: { error: "network", problems: [] } };
   }
   if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
-    location.href = "/login";
+    // The session ended: after the login again, back to this page.
+    location.href = `/login${location.hash}`;
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
   const data = await response.json().catch(() => ({}));
@@ -232,15 +312,54 @@ function datedName(base, extension) {
 //   Toasts
 // ---------------------------
 
-// A message in the corner; errors stay until closed.
-function toast(text, kind = "info") {
+// A message in the corner; errors stay until closed. action: [label, run], a button in it
+// that runs and takes the message away.
+function toast(text, kind = "info", action = null) {
+  remember(text, kind, action);
   const box = document.getElementById("toasts");
   const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
     icon(kind === "error" ? "error" : kind === "warning" ? "warning" : kind === "ok" ? "check" : "info"),
     el("p", { text }),
-    iconButton("close", t("action.close"), () => node.remove(), "ghost"));
+    action ? button(action[0], () => {
+      dismiss(node);
+      action[1]();
+    }, "link small") : null,
+    iconButton("close", t("action.close"), () => dismiss(node), "ghost"));
   box.append(node);
-  if (kind !== "error") setTimeout(() => node.remove(), 6000);
+  if (kind !== "error") setTimeout(() => dismiss(node), 6000);
+}
+
+// The toast of an operation queued, with a button to open it.
+function queuedToast(id) {
+  toast(t("message.queued", { id }), "ok", [t("action.open"), () => showOperation(id)]);
+}
+
+// The messages kept for the bell, newest first: a toast gone too soon can be read again.
+const MESSAGES_KEPT = 15;
+
+// Keep a message for the bell (app.js, updateAlerts()), with its button if it has one.
+function remember(text, kind, action = null) {
+  STATE.messages.unshift({ at: Date.now() / 1000, text, kind, action });
+  STATE.messages.length = Math.min(STATE.messages.length, MESSAGES_KEPT);
+  if (typeof updateAlerts === "function") updateAlerts();
+}
+
+// Say a short line to a screen reader, without showing it (the page's polite live region).
+function announce(text) {
+  const live = document.getElementById("live");
+  if (!live) return;
+  live.textContent = "";
+  // Written on the next frame, so that the same words said twice are said again.
+  requestAnimationFrame(() => (live.textContent = text));
+}
+
+// Take a toast away: it fades out first (none when the system asks for less motion).
+function dismiss(node) {
+  if (node.classList.contains("leaving")) return;
+  node.classList.add("leaving");
+  node.addEventListener("animationend", () => node.remove(), { once: true });
+  // No animation ran (none supported, or the toast is not shown): it goes anyway.
+  setTimeout(() => node.remove(), 400);
 }
 
 // A banner at the top of a view.
@@ -295,6 +414,7 @@ function openPanel(title, body, onclose) {
   document.getElementById("panel-title").textContent = title;
   clear(document.getElementById("panel-body")).append(body);
   panel.onclose = onclose || null;
+  delete panel.dataset.dirty;
   panel.hidden = false;
   document.body.classList.add("panel-open");
   requestAnimationFrame(() => panel.classList.add("open"));
@@ -307,12 +427,101 @@ function closePanel() {
   if (panel.hidden) return;
   panel.classList.remove("open");
   document.body.classList.remove("panel-open");
+  delete panel.dataset.dirty;
   panel.hidden = true;
   clear(document.getElementById("panel-body"));
   const done = panel.onclose;
   panel.onclose = null;
   if (done) done();
   redrawIfStale();
+}
+
+// Whether the side panel holds changes not saved: something was typed or chosen in it.
+function panelDirty() {
+  const panel = document.getElementById("panel");
+  return !panel.hidden && Boolean(panel.dataset.dirty);
+}
+
+// Close the side panel as a person asks to (its close button, Escape, Cancel, another page):
+// with changes not saved, once they confirm to lose them. Whether it closed.
+async function leavePanel() {
+  if (panelDirty() && !(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
+  closePanel();
+  return true;
+}
+
+// ---------------------------
+//   Density and narrow tables
+// ---------------------------
+
+// Where this browser keeps how close the rows are: "" (comfortable) or "compact".
+const DENSITY_KEY = "density";
+
+// How close the rows are in this browser.
+function savedDensity() {
+  try {
+    return localStorage.getItem(DENSITY_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+// Set how close the rows are, and keep it in this browser.
+function setDensity(density) {
+  document.body.classList.toggle("compact", density === "compact");
+  try {
+    localStorage.setItem(DENSITY_KEY, density);
+  } catch {
+    // Nothing to keep it in: it lasts for this page.
+  }
+}
+
+// Name each cell of the tables in root after its column, for a narrow screen where a row
+// shows as a card of "name: value" lines (style.css).
+function labelCells(root) {
+  for (const table of root.querySelectorAll("table.list")) {
+    const heads = [...table.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    for (const row of table.querySelectorAll("tbody tr")) {
+      [...row.children].forEach((cell, i) => {
+        if (heads[i] && !cell.dataset.label) cell.dataset.label = heads[i];
+      });
+    }
+  }
+}
+
+// ---------------------------
+//   Forms in the page
+// ---------------------------
+
+// A form of the page itself (not the side panel): typing or choosing in it marks it as
+// holding changes not saved, until formSaved(). Leaving the page then asks first (app.js).
+function guardForm(root) {
+  for (const kind of ["input", "change"]) {
+    root.addEventListener(kind, (event) => {
+      // A search only filters what is shown: nothing to lose.
+      if (event.target.type !== "search") root.dataset.dirty = "1";
+    });
+  }
+  return root;
+}
+
+// The form's changes are saved: leaving it asks no more.
+function formSaved(root) {
+  delete root.dataset.dirty;
+}
+
+// Whether a form of the page holds changes not saved.
+function viewDirty() {
+  return Boolean(document.querySelector("#view [data-dirty]"));
+}
+
+// Leave the page's forms: with changes not saved, once the person confirms to lose them.
+// Whether one may go.
+async function leaveView() {
+  if (!viewDirty()) return true;
+  if (!(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
+  for (const node of document.querySelectorAll("#view [data-dirty]")) formSaved(node);
+  return true;
 }
 
 // Whether a dialog or the side panel is open (the views do not redraw under them).
@@ -469,12 +678,39 @@ function dot(tested) {
   let title = t(`tested.${state}`);
   if (tested && tested.at) title += ` · ${when(tested.at)}`;
   if (tested && tested.code) title += ` · ${t(`error.${tested.code}`)}`;
-  return el("span", { class: `dot ${state}`, title, role: "img", "aria-label": title });
+  return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
+}
+
+// The values watched for a change, by key: the value shown last.
+const WATCHED = new Map();
+
+// Watch a node's value under key (a time in seconds, a size, a state: not its words, which
+// change with the clock): when it shows another value later, it lights up once.
+function watched(key, value, node) {
+  node.dataset.watch = key;
+  node.dataset.value = String(value ?? "");
+  return node;
+}
+
+// Light up, once, the watched nodes under root whose value changed since they last showed.
+function markChanges(root = document) {
+  for (const node of root.querySelectorAll("[data-watch]")) {
+    const { watch, value } = node.dataset;
+    if (WATCHED.has(watch) && WATCHED.get(watch) !== value) node.classList.add("changed");
+    WATCHED.set(watch, value);
+  }
+}
+
+// The dot of something tested with a word next to it (works, fails, not checked), for a
+// place with room for it; the long text stays in the dot's tooltip.
+function testedChip(tested) {
+  const state = (tested && tested.state) || "untested";
+  return el("span", { class: `tested-chip ${state}` }, dot(tested), el("span", { text: t(`tested.short_${state}`) }));
 }
 
 // The badge of an operation's status.
 function statusBadge(status) {
-  const kind = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted", interrupted: "bad", running: "info", queued: "muted" }[status] || "";
+  const kind = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted", interrupted: "bad", running: "info busy", queued: "muted" }[status] || "";
   return el("span", { class: `badge ${kind}`, text: t(`status.${status}`) });
 }
 
@@ -485,9 +721,24 @@ function card(title, actions, ...content) {
     ...content);
 }
 
+// A long table in a box of its own height: its header stays on top while its rows scroll,
+// with a shade under it once they did.
+function stickyHead(table) {
+  const box = el("div", { class: "table-scroll long" }, table);
+  box.addEventListener("scroll", () => box.classList.toggle("scrolled", box.scrollTop > 0), { passive: true });
+  return box;
+}
+
 // A row of key and value pairs.
 function facts(pairs) {
   return el("dl", { class: "facts" }, pairs.filter(Boolean).map(([key, value]) => [el("dt", { text: key }), el("dd", {}, value ?? "—")]));
+}
+
+// What shows while something is read: grey bars where its lines will be, a light sweeping
+// over them; the text is for screen readers. lines: how many bars; tall: a block (a chart).
+function loading(lines = 3, text = t("message.loading"), tall = false) {
+  const bars = Array.from({ length: lines }, () => el("i", { class: tall ? "tall" : "" }));
+  return el("div", { class: "skeleton", role: "status", "aria-busy": "true" }, el("span", { class: "visually-hidden", text }), bars);
 }
 
 // An empty state: an icon, a text and an action.
@@ -516,12 +767,31 @@ function tabs(list, chosen, onchoose) {
       bar.append(el("button", { type: "button", role: "tab", "aria-selected": String(k === key), class: k === key ? "on" : "", onclick: () => {
         show(k);
         if (onchoose) onchoose(k);
+        // Tabs that scroll (a phone): the one chosen in sight, the page where it is.
+        const on = bar.querySelector("button.on");
+        if (on) on.scrollIntoView({ block: "nearest", inline: "nearest" });
       } }, label));
     }
     clear(pane);
     const found = list.find(([k]) => k === key) || list[0];
     found[2](pane);
+    requestAnimationFrame(ink);
   };
+  // The line under the tab chosen: where it is and how wide, measured once drawn; it slides
+  // only after its first place is set. In a right-to-left page it is placed from the right.
+  const ink = () => {
+    const on = bar.querySelector("button.on");
+    if (!on || !bar.isConnected || !on.offsetWidth) return;
+    const x = document.documentElement.dir === "rtl" ? -(bar.scrollWidth - on.offsetLeft - on.offsetWidth) : on.offsetLeft;
+    bar.style.setProperty("--ink-x", `${x}px`);
+    bar.style.setProperty("--ink-width", `${on.offsetWidth}px`);
+    if (bar.classList.contains("inked")) bar.classList.add("sliding");
+    else bar.classList.add("inked");
+  };
+  new ResizeObserver(() => {
+    bar.classList.remove("sliding");
+    ink();
+  }).observe(bar);
   show(chosen);
   return el("div", { class: "tabs" }, bar, pane);
 }
@@ -530,32 +800,45 @@ function tabs(list, chosen, onchoose) {
 //   Charts
 // ---------------------------
 
-// Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]].
-function stackedBars(columns, keys, title) {
+// Stacked bars: columns [{label, tip?, parts: {key: n}}] (tip: a longer name for the tooltip),
+// keys [[key, label, class]]. The newest
+// column is on the right, as on a time line: with few columns the room on the left stays
+// empty. The tallest total is written over the chart; each column has its values in a tooltip,
+// written by format. A part too small to see keeps a sliver, so it is not taken for nothing.
+function stackedBars(columns, keys, title, format = number) {
   const height = 120;
   const width = Math.max(columns.length * 14, 140);
+  const offset = width - columns.length * 14;
   const max = Math.max(1, ...columns.map((c) => keys.reduce((sum, [k]) => sum + (c.parts[k] || 0), 0)));
   const chart = svg("svg", { viewBox: `0 0 ${width} ${height + 16}`, class: "chart", role: "img", "aria-label": title, preserveAspectRatio: "none" });
   chart.append(svg("line", { x1: 0, x2: width, y1: height, y2: height, class: "axis" }));
+  chart.append(svg("line", { x1: 0, x2: width, y1: 6, y2: 6, class: "grid" }));
   columns.forEach((column, i) => {
     let y = height;
-    const tip = [column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${column.parts[k]}`)].join("\n");
-    const group = svg("g", {}, svg("title", { text: tip }));
+    const tip = [column.tip || column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${format(column.parts[k])}`)].join("\n");
+    const x = offset + i * 14;
+    const group = svg("g", { class: "bar" }, svg("title", { text: tip }), svg("rect", { x, y: 0, width: 14, height, class: "hit" }));
     for (const [k, , cls] of keys) {
       const n = column.parts[k] || 0;
       if (!n) continue;
-      const h = (n / max) * (height - 6);
+      const h = Math.max(2, (n / max) * (height - 6));
       y -= h;
-      group.append(svg("rect", { x: i * 14 + 2, y, width: 10, height: h, rx: 2, class: cls }));
+      group.append(svg("rect", { x: x + 2, y, width: 10, height: h, rx: 2, class: cls }));
     }
-    if (y === height) group.append(svg("rect", { x: i * 14 + 2, y: height - 2, width: 10, height: 2, class: "bar-empty" }));
+    if (y === height) group.append(svg("rect", { x: x + 2, y: height - 2, width: 10, height: 2, class: "bar-empty" }));
     chart.append(group);
   });
   const legend = el("div", { class: "legend" }, keys.map(([, label, cls]) => el("span", {}, el("i", { class: cls }), label)));
-  return el("figure", { class: "figure" }, chart, legend);
+  const axis = columns.length ? el("div", { class: "axis-labels" }, el("span", { text: columns.length > 1 ? columns[0].label : "" }), el("span", { text: columns[columns.length - 1].label })) : null;
+  // The labels under the bars, not under the empty room on their left.
+  if (axis) axis.style.paddingInlineStart = `${((offset / width) * 100).toFixed(1)}%`;
+  return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: format(max) }), chart, axis, legend);
 }
 
-// Lines over days: series [{label, values: [n|null]}] over labels.
+// Lines over days: series [{label, values: [n|null], dashed?}] over labels. The first series is
+// drawn on top (two series of the same values show the first); a dashed one lets the line
+// under it show, as a sum over its parts. The top of the scale is written
+// over the chart, its middle by its line; each point has its values in a tooltip.
 function lines(labels, series, title, format = bytes) {
   const height = 140;
   const width = 600;
@@ -566,7 +849,7 @@ function lines(labels, series, title, format = bytes) {
   const y = (v) => height - (v / max) * height;
   const chart = svg("svg", { viewBox: `0 0 ${width} ${height + 4}`, class: "chart", role: "img", "aria-label": title, preserveAspectRatio: "none" });
   for (const fraction of [0.25, 0.5, 0.75]) chart.append(svg("line", { x1: 0, x2: width, y1: height * fraction, y2: height * fraction, class: "grid" }));
-  series.forEach((s, n) => {
+  [...series.entries()].reverse().forEach(([n, s]) => {
     let d = "";
     s.values.forEach((v, i) => {
       if (typeof v !== "number") return;
@@ -575,14 +858,21 @@ function lines(labels, series, title, format = bytes) {
       // A point alone is drawn as a dot (a round cap on a tiny step).
       if (!joined && typeof s.values[i + 1] !== "number") d += "h0.1";
     });
-    chart.append(svg("path", { d, class: `line c${(n % 8) + 1}` }, svg("title", { text: s.label })));
+    chart.append(svg("path", { d, class: `line c${(n % 8) + 1}${s.dashed ? " dashed" : ""}` }, svg("title", { text: s.label })));
+  });
+  // A band over each point, for its tooltip: the label and every series' value there.
+  const step = labels.length > 1 ? width / (labels.length - 1) : width;
+  labels.forEach((label, i) => {
+    const tip = [label, ...series.map((s) => `${s.label}: ${format(s.values[i])}`)].join("\n");
+    chart.append(svg("rect", { x: Math.max(0, x(i) - step / 2), y: 0, width: step, height, class: "hit" }, svg("title", { text: tip })));
   });
   const legend = el("div", { class: "legend" }, series.map((s, n) => {
     const last = [...s.values].reverse().find((v) => typeof v === "number");
     return el("span", {}, el("i", { class: `c${(n % 8) + 1}` }), `${s.label} · ${format(last)}`);
   }));
-  const axis = el("div", { class: "axis-labels" }, el("span", { text: labels[0] || "" }), el("span", { text: labels[labels.length - 1] || "" }));
-  return el("figure", { class: "figure" }, chart, axis, legend);
+  const axis = el("div", { class: "axis-labels" }, el("span", { text: labels[0] || "" }), el("span", { text: labels.length > 1 ? labels[labels.length - 1] : "" }));
+  const middle = el("span", { class: "axis-middle", text: format(max / 2) });
+  return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: format(max) }), el("div", { class: "chart-box" }, chart, middle), axis, legend);
 }
 
 // A strip of the last runs: green, amber, red squares, oldest first.
@@ -592,9 +882,17 @@ function runStrip(recent, size = RECENT_RUNS) {
   for (let i = runs.length; i < size; i += 1) box.append(el("i", { class: "none" }));
   for (const run of runs) {
     const cls = { success: "ok", warning: "warn", failed: "bad" }[run.status] || "muted";
-    box.append(el("i", { class: cls, title: `${t(`status.${run.status}`)} · ${when(run.at)}` }));
+    box.append(el("i", { class: `${cls}${justNow(run.at) ? " fresh" : ""}`, title: `${t(`status.${run.status}`)} · ${when(run.at)}` }));
   }
   return box;
+}
+
+// The seconds a result counts as just in: its square or dot pops once as it shows.
+const FRESH_SECONDS = 20;
+
+// Whether a time (seconds) is within the last FRESH_SECONDS.
+function justNow(seconds) {
+  return typeof seconds === "number" && Date.now() / 1000 - seconds < FRESH_SECONDS;
 }
 
 // The runs a strip shows.

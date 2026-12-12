@@ -10,6 +10,11 @@
 //! file keeps the token found there for a remote whose token was not changed in the page:
 //! the vault's may be older, and an old refresh token can be refused.
 //!
+//! When the secrets at rest are sealed (sealing.rs), the file is encrypted the way rclone
+//! itself does (`rclone config encryption`: XSalsa20-Poly1305, its key the SHA-256 of the
+//! password), with a password derived from the data key and given to rclone and restic as
+//! RCLONE_CONFIG_PASS: rclone reads it, and writes its refreshed tokens back encrypted.
+//!
 //! The sftp type always gets known_hosts_file (the known_hosts of quickrest's home): without
 //! it rclone accepts any host key. A host must be added there before its remote can work.
 //!
@@ -28,9 +33,12 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+use crypto_secretbox::aead::{Aead as _, KeyInit as _};
 use nix::sys::signal::Signal;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use sha2::Digest as _;
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
@@ -40,6 +48,12 @@ use crate::providers;
 use crate::restic::Redactor;
 use crate::storage;
 
+/// The head of an encrypted rclone.conf, as rclone writes it.
+const ENCRYPTED_HEAD: &str = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\n";
+/// The mark of an encrypted rclone.conf's data.
+const ENCRYPTED_MARK: &str = "RCLONE_ENCRYPT_V0:";
+/// The bytes of a nonce of XSalsa20.
+const XSALSA_NONCE: usize = 24;
 /// A run of rclone takes at most this long.
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// The name of the OAuth token option.
@@ -113,6 +127,61 @@ pub struct Rclone {
     pub conf: PathBuf,
     /// The known_hosts every sftp remote checks host keys against.
     known_hosts: PathBuf,
+    /// The configuration folder, where certs::file_of finds a remote's certificates.
+    certs_dir: PathBuf,
+    /// The password rclone.conf is encrypted with, when it is.
+    conf_password: Option<String>,
+    /// The password it was encrypted with before, to read its tokens once.
+    old_password: Option<String>,
+}
+
+// ---------------------------
+//   conf_key
+// ---------------------------
+/// The key of an encrypted rclone.conf: SHA-256 of "[password][rclone-config]", as rclone makes it.
+fn conf_key(password: &str) -> crypto_secretbox::Key {
+    let digest = sha2::Sha256::digest(format!("[{password}][rclone-config]").as_bytes());
+    crypto_secretbox::Key::clone_from_slice(&digest)
+}
+
+// ---------------------------
+//   encrypt_conf
+// ---------------------------
+/// The text of rclone.conf encrypted with password, as `rclone config encryption` writes it.
+pub fn encrypt_conf(plain: &[u8], password: &str) -> Vec<u8> {
+    let nonce = crate::random::bytes(XSALSA_NONCE);
+    let sealed = crypto_secretbox::XSalsa20Poly1305::new(&conf_key(password))
+        .encrypt(crypto_secretbox::Nonce::from_slice(&nonce), plain)
+        .unwrap_or_default();
+    let data = base64::engine::general_purpose::STANDARD.encode([nonce, sealed].concat());
+    format!("{ENCRYPTED_HEAD}{data}\n").into_bytes()
+}
+
+// ---------------------------
+//   decrypt_conf
+// ---------------------------
+/// The text of an encrypted rclone.conf, opened with password: None when it is not one, or
+/// not of this password.
+pub fn decrypt_conf(data: &[u8], password: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (_, encoded) = text.split_once(ENCRYPTED_MARK)?;
+    let encoded: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let boxed = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    if boxed.len() < XSALSA_NONCE {
+        return None;
+    }
+    let (nonce, sealed) = boxed.split_at(XSALSA_NONCE);
+    crypto_secretbox::XSalsa20Poly1305::new(&conf_key(password))
+        .decrypt(crypto_secretbox::Nonce::from_slice(nonce), sealed)
+        .ok()
+}
+
+// ---------------------------
+//   is_encrypted_conf
+// ---------------------------
+/// Whether the text of rclone.conf is encrypted.
+fn is_encrypted_conf(data: &[u8]) -> bool {
+    String::from_utf8_lossy(data).lines().any(|l| l.trim() == ENCRYPTED_MARK)
 }
 
 // ---------------------------
@@ -127,7 +196,48 @@ impl Rclone {
             env,
             conf,
             known_hosts,
+            certs_dir: PathBuf::new(),
+            conf_password: None,
+            old_password: None,
         }
+    }
+
+    /// Encrypt rclone.conf with password (rclone and restic get it as RCLONE_CONFIG_PASS in
+    /// their environment); read it once with old, the password of before, when it changed.
+    #[must_use]
+    pub fn conf_passwords(mut self, password: Option<String>, old: Option<String>) -> Self {
+        self.conf_password = password;
+        self.old_password = old;
+        self
+    }
+
+    /// Find the certificates of the remotes that have some in dir (the configuration folder).
+    #[must_use]
+    pub fn certs(mut self, dir: PathBuf) -> Self {
+        self.certs_dir = dir;
+        self
+    }
+
+    /// The environment that makes rclone trust a remote's certificates, with the system's
+    /// (rclone trusts only the files it is given); none when it has none.
+    fn cert_env(&self, remote: &Remote) -> Vec<(String, String)> {
+        if !remote.ca_cert || self.certs_dir.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let mut files = vec![
+            crate::certs::file_of(&self.certs_dir, &remote.id)
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        files.extend(crate::certs::system_bundle());
+        vec![("RCLONE_CA_CERT".to_string(), files.join(","))]
+    }
+
+    /// Run rclone on remote: with its certificates.
+    async fn run_on(&self, remote: &Remote, args: &[&str]) -> Result<(i32, String, String), RcloneError> {
+        let env = self.cert_env(remote);
+        let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.run_with(args, None, &pairs).await
     }
 
     /// Run rclone through the engine binary: "<engine> rclone ...".
@@ -159,6 +269,10 @@ impl Rclone {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
+        // An empty value takes the variable away.
+        for (name, _) in more_env.iter().filter(|(_, v)| v.is_empty()) {
+            command.env_remove(name);
+        }
         new_session(&mut command);
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());
@@ -169,15 +283,18 @@ impl Rclone {
                 .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
         );
         let input = running.child().stdin.take();
-        let mut stdout = running.child().stdout.take().expect("piped").take(OUTPUT_LIMIT);
-        let mut stderr = running.child().stderr.take().expect("piped").take(OUTPUT_LIMIT);
+        let stdout = running.child().stdout.take().expect("piped");
+        let stderr = running.child().stderr.take().expect("piped");
+        let limit = usize::try_from(OUTPUT_LIMIT).unwrap_or(usize::MAX);
         let work = async {
             if let (Some(mut pipe), Some(data)) = (input, stdin) {
                 let _ = pipe.write_all(data).await;
                 drop(pipe);
             }
-            let (mut out, mut err) = (Vec::new(), Vec::new());
-            let _ = tokio::join!(stdout.read_to_end(&mut out), stderr.read_to_end(&mut err));
+            let (out, err) = tokio::join!(
+                crate::procs::read_start(stdout, limit),
+                crate::procs::read_start(stderr, limit)
+            );
             let status = running.wait().await;
             (status, out, err)
         };
@@ -240,8 +357,12 @@ impl Rclone {
             }
             text.push('\n');
         }
+        let bytes = match &self.conf_password {
+            Some(password) => encrypt_conf(text.as_bytes(), password),
+            None => text.into_bytes(),
+        };
         let conf = self.conf.clone();
-        tokio::task::spawn_blocking(move || storage::write_atomic(&conf, text.as_bytes()))
+        tokio::task::spawn_blocking(move || storage::write_atomic(&conf, &bytes))
             .await
             .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))?
             .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))
@@ -249,9 +370,19 @@ impl Rclone {
 
     /// The OAuth token of each remote in the current file (rclone may have refreshed them).
     pub fn tokens(&self) -> BTreeMap<String, String> {
-        let Ok(Some(data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
+        let Ok(Some(mut data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
             return BTreeMap::new();
         };
+        if is_encrypted_conf(&data) {
+            let Some(plain) = [&self.conf_password, &self.old_password]
+                .into_iter()
+                .flatten()
+                .find_map(|password| decrypt_conf(&data, password))
+            else {
+                return BTreeMap::new();
+            };
+            data = plain;
+        }
         let mut tokens = BTreeMap::new();
         let mut section = String::new();
         for line in String::from_utf8_lossy(&data).lines() {
@@ -273,7 +404,8 @@ impl Rclone {
     pub async fn test(&self, remote: &Remote) -> Result<(), RcloneError> {
         let target = format!("{}:", remote.name);
         let (code, _, err) = self
-            .run(
+            .run_on(
+                remote,
                 &[
                     "lsjson",
                     "--max-depth=1",
@@ -282,7 +414,6 @@ impl Rclone {
                     "--retries=1",
                     &target,
                 ],
-                None,
             )
             .await?;
         if code != 0 {
@@ -296,12 +427,32 @@ impl Rclone {
         Ok(())
     }
 
+    /// The space of a remote as its backend tells it: total, used and free bytes, each only
+    /// when the backend gives it (some give only what is used).
+    pub async fn about(&self, remote: &Remote) -> Result<serde_json::Map<String, serde_json::Value>, RcloneError> {
+        let target = format!("{}:", remote.name);
+        let (code, out, err) = self
+            .run_on(remote, &["about", "--json", "--low-level-retries=1", "--retries=1", &target])
+            .await?;
+        if code != 0 {
+            let last = err.trim().lines().last().unwrap_or_default().to_string();
+            return Err(RcloneError::new(last, "rclone_failed"));
+        }
+        let data: serde_json::Value =
+            serde_json::from_str(&out).map_err(|_| RcloneError::new("rclone about gave no JSON", "rclone_failed"))?;
+        Ok(["total", "used", "free"]
+            .into_iter()
+            .filter_map(|key| data.get(key).filter(|v| v.is_u64()).map(|v| (key.to_string(), v.clone())))
+            .collect())
+    }
+
     /// What is directly in path (clean, relative) of a remote: (name, is a folder), at most
     /// limit; true with them when there were more.
     pub async fn list(&self, remote: &Remote, path: &str, limit: usize) -> Result<(Vec<(String, bool)>, bool), RcloneError> {
         let target = format!("{}:{path}", remote.name);
         let (code, out, err) = self
-            .run(
+            .run_on(
+                remote,
                 &[
                     "lsjson",
                     "--max-depth=1",
@@ -311,7 +462,6 @@ impl Rclone {
                     "--retries=1",
                     &target,
                 ],
-                None,
             )
             .await?;
         if code != 0 {
@@ -331,7 +481,7 @@ impl Rclone {
 
     /// Bring path (clean, relative) of remote into dest, a folder of this machine, as it is
     /// there: new and changed files downloaded, those gone from the remote deleted from dest.
-    /// bwlimit is KiB/s (0 for none). Statistics go to on_stats, other messages (redacted) to
+    /// bwlimit is rclone's --bwlimit ("" for none): a speed or a timetable. Statistics go to on_stats, other messages (redacted) to
     /// on_message. A cancel stops rclone and gives the code "cancelled".
     // The parts of a download: all needed, none worth a struct.
     #[allow(clippy::too_many_arguments)]
@@ -340,7 +490,7 @@ impl Rclone {
         remote: &Remote,
         path: &str,
         dest: &Path,
-        bwlimit: i64,
+        bwlimit: &str,
         redact: &Redactor,
         on_stats: OnStats<'_>,
         on_message: OnMessage<'_>,
@@ -353,8 +503,8 @@ impl Rclone {
             "--stats-log-level=NOTICE".into(),
             "--create-empty-src-dirs".into(),
         ];
-        if bwlimit > 0 {
-            args.push(format!("--bwlimit={bwlimit}K"));
+        if !bwlimit.is_empty() {
+            args.push(format!("--bwlimit={bwlimit}"));
         }
         // After "--" neither address is read as an option.
         args.extend([
@@ -368,6 +518,7 @@ impl Rclone {
             .args(&args)
             .env_clear()
             .envs(self.env.clone())
+            .envs(self.cert_env(remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
@@ -454,7 +605,8 @@ impl Rclone {
                     &file_text,
                 ],
                 Some(answer.as_bytes()),
-                &[("QR_ARGS_STDIN", "1")],
+                // A file of its own, read back here: never encrypted.
+                &[("QR_ARGS_STDIN", "1"), ("RCLONE_CONFIG_PASS", "")],
             )
             .await;
         let read = tokio::fs::read_to_string(&file).await.unwrap_or_default();
@@ -523,7 +675,75 @@ pub mod tests {
             kind: kind.into(),
             options: BTreeMap::new(),
             secret_names: Vec::new(),
+            ca_cert: false,
         }
+    }
+
+    #[test]
+    fn certificates_of_a_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dav = remote("dav00000", "dav00000", "webdav");
+        // None without certificates, or without the folder they are in.
+        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        dav.ca_cert = true;
+        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        let rclone = fake_rclone(dir.path()).certs(dir.path().to_path_buf());
+        let env = rclone.cert_env(&dav);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "RCLONE_CA_CERT");
+        let file = crate::certs::file_of(dir.path(), "dav00000").to_string_lossy().into_owned();
+        let mut files = vec![file];
+        files.extend(crate::certs::system_bundle());
+        assert_eq!(env[0].1, files.join(","));
+    }
+
+    /// rclone.conf encrypted as rclone does: a file rclone 1.76 encrypted opens, ours open
+    /// with their password only.
+    #[test]
+    fn encrypts_as_rclone_does() {
+        let by_rclone = b"# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nVDKVTHCbB2Xr7YjtgD1U/KdW3gBqKJtY4AJCsgVOkc8IX9petguZv9QcSu0c65shV0HZJiidRKGK+aY9SQ==\n";
+        assert!(is_encrypted_conf(by_rclone));
+        assert_eq!(decrypt_conf(by_rclone, "test-pass").unwrap(), b"[mem]\ntype = memory\n\n");
+        assert!(decrypt_conf(by_rclone, "wrong").is_none());
+        let ours = encrypt_conf(b"[a]\ntype = local\n", "p");
+        assert!(ours.starts_with(ENCRYPTED_HEAD.as_bytes()));
+        assert_ne!(ours, encrypt_conf(b"[a]\ntype = local\n", "p"));
+        assert_eq!(decrypt_conf(&ours, "p").unwrap(), b"[a]\ntype = local\n");
+        assert!(decrypt_conf(&ours, "q").is_none());
+        assert!(!is_encrypted_conf(b"[a]\ntype = local\n"));
+        assert!(decrypt_conf(b"RCLONE_ENCRYPT_V0:\nAAAA\n", "p").is_none());
+    }
+
+    /// An encrypted file is written encrypted; its tokens are read with the password, or the
+    /// old one once, and the file of before (plain) still gives its tokens.
+    #[tokio::test]
+    async fn writes_an_encrypted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drive = remote("drive000", "drive000", "drive");
+        drive.secret_names = vec![TOKEN.into()];
+        let secrets: BTreeMap<String, BTreeMap<String, String>> = [(
+            "drive000".to_string(),
+            [(TOKEN.to_string(), "{\"t\":1}".to_string())].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+        let plain = fake_rclone(dir.path());
+        plain
+            .write(std::slice::from_ref(&drive), &secrets, &BTreeSet::new())
+            .await
+            .unwrap();
+        let sealed = fake_rclone(dir.path()).conf_passwords(Some("new".into()), None);
+        assert_eq!(sealed.tokens()["drive000"], "{\"t\":1}");
+        sealed
+            .write(std::slice::from_ref(&drive), &secrets, &BTreeSet::new())
+            .await
+            .unwrap();
+        let raw = std::fs::read(&sealed.conf).unwrap();
+        assert!(is_encrypted_conf(&raw) && !String::from_utf8_lossy(&raw).contains("drive"));
+        assert_eq!(sealed.tokens()["drive000"], "{\"t\":1}");
+        assert!(plain.tokens().is_empty());
+        let moved = fake_rclone(dir.path()).conf_passwords(None, Some("new".into()));
+        assert_eq!(moved.tokens()["drive000"], "{\"t\":1}");
     }
 
     #[tokio::test]
@@ -578,6 +798,13 @@ pub mod tests {
         assert_eq!(entries.len(), 1);
         assert!(more);
         assert_eq!(listing.list(&box_, "", 10).await.unwrap_err().code, "rclone_failed");
+        // The space, only what the backend gives (not the trash).
+        let space = rclone.about(&drive).await.unwrap();
+        assert_eq!(
+            serde_json::Value::Object(space),
+            serde_json::json!({"total": 1000, "used": 400, "free": 600})
+        );
+        assert_eq!(rclone.about(&box_).await.unwrap_err().code, "rclone_failed");
         let err = rclone.test(&box_).await.unwrap_err();
         assert!(err.text.contains("access denied"), "{}", err.text);
         let absent = Rclone::new(
@@ -618,7 +845,7 @@ pub mod tests {
                 &cloud,
                 "Photos",
                 &copy,
-                512,
+                "512K",
                 &redact,
                 &mut |s| stats.push(s.clone()),
                 &mut |m| messages.push(m.to_string()),
@@ -633,7 +860,7 @@ pub mod tests {
         // The remote is only read: nothing is written there.
         assert!(!root.join("Photos/stale.txt").exists());
         let err = rclone
-            .sync_into(&cloud, "Missing", &copy, 0, &redact, &mut |_| {}, &mut |_| {}, &cancel)
+            .sync_into(&cloud, "Missing", &copy, "", &redact, &mut |_| {}, &mut |_| {}, &cancel)
             .await
             .unwrap_err();
         assert_eq!(err.code, "download_failed");
@@ -645,7 +872,7 @@ pub mod tests {
             dir.path().join("k"),
         );
         let err = absent
-            .sync_into(&cloud, "", &copy, 0, &redact, &mut |_| {}, &mut |_| {}, &cancel)
+            .sync_into(&cloud, "", &copy, "", &redact, &mut |_| {}, &mut |_| {}, &cancel)
             .await
             .unwrap_err();
         assert_eq!(err.code, "rclone_missing");

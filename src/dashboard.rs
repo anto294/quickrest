@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::cron;
-use crate::history::{CANCELLED, FAILED, Record, SUCCESS, WARNING};
+use crate::engine::BACKUP;
+use crate::history::{CANCELLED, DONE, FAILED, History, Record, SUCCESS, WARNING};
 use crate::scheduler::schedules_of;
 
 /// The most days the dashboard looks back.
@@ -30,6 +31,25 @@ pub const CALENDAR_LIMIT: usize = 5000;
 pub const RECENT: usize = 12;
 /// A scheduled run is overdue this long after it was due (a queue, a slow storage).
 pub const LATE_GRACE: i64 = 3 * 3600;
+/// The most backups read for a summary.
+const ROWS: i64 = 50_000;
+
+// ---------------------------
+//   collect
+// ---------------------------
+/// The summary of the last days, read from the history (blocking): see summary.
+pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusqlite::Result<Value> {
+    #[allow(clippy::cast_precision_loss)]
+    let since = now - (days * 86400) as f64;
+    let backups = history.ended_since(BACKUP, since, ROWS)?;
+    let mut last = BTreeMap::new();
+    for plan in &config.plans {
+        let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
+        let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
+        last.insert(plan.id.clone(), (ended, good));
+    }
+    Ok(summary(config, &backups, &last, now, days))
+}
 
 // ---------------------------
 //   day_of
@@ -103,8 +123,16 @@ pub fn summary(
                     .iter()
                     .map(|b| json!({"id": b.id, "status": b.row.status, "at": b.row.queued}))
                     .collect();
+                // Within its recovery point objective: its newest good backup started at most
+                // that long ago (null without an objective or a backup).
+                #[allow(clippy::cast_precision_loss)]
+                let objective = plan.rpo_hours as f64 * 3600.0;
+                let rpo_met = (objective > 0.0)
+                    .then(|| good.as_ref().map(|g| now - g.row.started.unwrap_or(g.row.queued) <= objective))
+                    .flatten();
                 json!({
                     "id": plan.id,
+                    "rpo_met": rpo_met,
                     "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now),
                     "recent": recent,
                     "days": plan_days,
@@ -215,8 +243,10 @@ fn plan_state(schedule: &str, enabled: bool, ended: Option<&Record>, good: Optio
     // A wall clock in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
     let due = cron::parse(schedule).ok().and_then(|c| c.previous(now as i64 - LATE_GRACE));
+    // A backup that was still running when the run was due covers it: that run would have
+    // found the plan busy. So the end counts, not when the backup was queued.
     #[allow(clippy::cast_precision_loss)]
-    let late = due.is_some_and(|due| good.is_none_or(|g| g.row.queued < due as f64));
+    let late = due.is_some_and(|due| good.is_none_or(|g| g.row.ended.unwrap_or(g.row.queued) < due as f64));
     if late { "late" } else { "ok" }
 }
 
@@ -304,6 +334,10 @@ mod tests {
             plan_state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 6, 1)),
             "late"
         );
+        // Queued before the run due at 03:00 and still running then: it covers it.
+        let mut long = backup("p", SUCCESS, at(2030, 5, 10, 0, 4), None);
+        long.row.ended = Some(at(2030, 5, 10, 7, 15));
+        assert_eq!(plan_state(daily, true, Some(&long), Some(&long), now), "ok");
     }
 
     #[tokio::test]

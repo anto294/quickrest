@@ -13,10 +13,22 @@ function attentionBanners() {
   const list = [];
   const status = STATE.status || {};
   if (status.broken) list.push(banner("error", t("check.broken")));
-  for (const check of status.checks || []) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
+  // A quiet check is one to know, not to act on at every visit: it stays in Settings, System.
+  for (const check of status.checks || []) if (!check.quiet) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
+  const file = declared();
+  if (file && ["refused", "failed", "missing"].includes(file.state)) {
+    list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/backup"), "secondary")));
+  }
   const update = updateBanner();
   if (update) list.push(update);
+  // The plans out of their recovery point objective, with the report.
+  for (const plan of STATE.config.plans || []) {
+    if (plan.enabled && boardPlan(plan.id).rpo_met === false) {
+      list.push(banner("warning", t("dashboard.rpo_missed", { name: plan.name, rpo: rpoText(plan.rpo_hours) }), button(t("action.open_report"), () => go("report"), "secondary")));
+    }
+  }
+  if (!can("admin")) return list;
   if (!STATE.config.settings.global_key_set) {
     list.push(banner("info", t("help.global_key_first"), button(t("action.open_settings"), () => go("settings/keys"), "secondary")));
   } else if (status.recovery_kit && status.recovery_kit.state !== "saved" && STATE.config.repos.length) {
@@ -41,7 +53,7 @@ function operationRow(op) {
       progress.phase ? el("span", { class: "muted small", text: t(`phase.${progress.phase}`) }) : null,
       el("span", { class: "spacer" }),
       button(t("action.details"), () => showOperation(op.id), "link"),
-      iconButton("close", t("action.cancel"), async () => {
+      !can("run") ? null : iconButton("close", t("action.cancel"), async () => {
         if (!(await confirmDialog(t("operation.cancel_title"), t("operation.cancel_text", { kind: t(`kind.${op.kind}`), target }), t("action.cancel_operation"), true))) return;
         const answer = await api("POST", `/api/v1/operations/${op.id}/cancel`);
         if (!answer.ok) toast(errorText(answer.data), "error");
@@ -51,6 +63,9 @@ function operationRow(op) {
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
     row.querySelector(".progress i").style.width = `${Math.round(fraction * 100)}%`;
+  } else if (op.status === "running") {
+    // Running with no share known yet: a bar that sweeps.
+    row.append(el("div", { class: "progress unknown", "aria-hidden": "true" }, el("i")));
   }
   const details = [];
   if (fraction !== null) details.push(percent(fraction));
@@ -93,7 +108,70 @@ function runningCard(filter) {
 //   Operation details
 // ---------------------------
 
-// The details of an operation: status, summary and log.
+// The fields of a summary not shown: they say how it ran, not what it did.
+const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current"];
+
+// A field of an operation's summary in words: its name and its value, read for a person (a
+// size, a duration, a time, the copies made).
+function summaryPair(key, value) {
+  const named = I18N.strings[`summary.${key}`];
+  const label = named || key.replace(/_/g, " ").replace(/^./, (c) => c.toUpperCase());
+  let shown;
+  if (typeof value === "number" && /bytes|size|data_added|uncompressed/.test(key)) shown = bytes(value);
+  else if (typeof value === "number" && key === "total_duration") shown = duration(value);
+  else if (typeof value === "string" && /^backup_(start|end)$/.test(key)) shown = when(Date.parse(value) / 1000);
+  else if (key === "resumed_from") shown = `#${value}`;
+  else if (key === "replicas" && Array.isArray(value)) shown = value.map((r) => `${repoName(r.repo)}: ${r.ok ? t("status.success") : t(`error.${r.code || "unknown"}`)}`).join("\n");
+  else if (typeof value === "number") shown = number(value);
+  else if (typeof value === "object") shown = JSON.stringify(value);
+  else shown = String(value);
+  return [label, shown];
+}
+
+// What the log of a failed operation suggests to do, from what it says: a text and, when
+// there is one, a button to do it. Null when nothing known is in it.
+function errorHint(op) {
+  if (op.status !== "failed") return null;
+  const text = (op.log || []).join("\n");
+  const repo = (STATE.config.repos || []).find((r) => r.id === op.repo || r.id === op.plan);
+  const storage = repo ? storageOf(repo.storage) : null;
+  const openStorage = storage ? button(t("action.open_storage"), () => {
+    closeDialog();
+    go(`storages/${storage.id}`);
+  }, "secondary small", "storage") : null;
+  const hints = [
+    [/connection refused|no route to host|i\/o timeout|network is unreachable|no such host|dial tcp/i, "hint.unreachable", openStorage],
+    [/x509|certificate/i, "hint.certificate", openStorage],
+    [/permission denied|access denied|403 forbidden/i, "hint.permission", null],
+    [/no space left|quota exceeded|insufficient storage/i, "hint.no_space", openStorage],
+    [/wrong password|ciphertext verification failed|no key found/i, "hint.key", null],
+    [/already locked|unable to create lock/i, "hint.locked", repo && can("run") ? button(t("action.unlock"), () => queue(`/api/v1/repos/${repo.id}/unlock`), "secondary small", "refresh") : null],
+  ];
+  const found = hints.find(([pattern]) => pattern.test(text));
+  return found ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(found[1]) }), found[2]) : null;
+}
+
+// A log as lines, those that say something failed in red and those that warn in amber.
+function logLines(lines) {
+  const pre = el("pre", { class: "log" });
+  if (!lines.length) pre.textContent = "—";
+  for (const line of lines) {
+    const tone = /\b(fail(ed|ure)?|error|fatal|refused|denied|panic)\b/i.test(line) ? "log-bad" : /\bwarn(ing)?\b/i.test(line) ? "log-warn" : "";
+    pre.append(tone ? el("span", { class: tone, text: line }) : line, "\n");
+  }
+  return pre;
+}
+
+// Run an operation again: a plan's backup, or the check, prune or restore test of a repository.
+function againButton(op) {
+  if (!can("run") || !OPERATION_DONE.includes(op.status)) return null;
+  const path = op.kind === "backup" && op.plan ? `/api/v1/plans/${op.plan}/run`
+    : ["check", "prune", "verify"].includes(op.kind) && op.repo ? `/api/v1/repos/${op.repo}/${op.kind}` : null;
+  return path ? button(t("action.run_again"), () => queue(path), "secondary small", "play") : null;
+}
+
+// The details of an operation: status, what to do when it failed, the summary in words, the
+// log (copied in one click) and a way to run it again.
 async function showOperation(id) {
   const answer = await api("GET", `/api/v1/operations/${id}`);
   if (!answer.ok) {
@@ -111,22 +189,24 @@ async function showOperation(id) {
     op.error_code ? [t("operation.error"), t(`error.${op.error_code}`)] : null,
   ];
   for (const [key, value] of Object.entries(op.summary || {})) {
-    const shown = /bytes|size|data_added|uncompressed/.test(key) && typeof value === "number" ? bytes(value) : typeof value === "object" ? JSON.stringify(value) : String(value);
-    pairs.push([key, shown]);
+    if (!SUMMARY_HIDDEN.includes(key) && value !== null && value !== undefined) pairs.push(summaryPair(key, value));
   }
-  const remove = OPERATION_DONE.includes(op.status)
-    ? el("div", { class: "actions" }, button(t("action.remove_from_history"), async () => {
+  const lines = op.log || [];
+  const copy = lines.length ? button(t("action.copy_log"), () => navigator.clipboard && navigator.clipboard.writeText(lines.join("\n")).then(() => toast(t("message.copied"), "ok")), "ghost small", "copy") : null;
+  const remove = OPERATION_DONE.includes(op.status) && can("admin")
+    ? button(t("action.remove_from_history"), async () => {
       if (await removeOperations([op.id])) {
         closeDialog();
         await render();
       }
-    }, "secondary small danger", "trash"))
+    }, "secondary small danger", "trash")
     : null;
   openDialog(`${t(`kind.${op.kind}`)} #${op.id}`, el("div", { class: "stack" },
     el("p", {}, statusBadge(op.status), " ", op.error || ""),
+    errorHint(op),
     facts(pairs),
-    el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("pre", { class: "log", text: (op.log || []).join("\n") || "—" })),
-    remove));
+    el("details", { open: op.status === "failed" }, el("summary", { text: t("operation.log") }), el("div", { class: "log-tools" }, copy), logLines(lines)),
+    el("div", { class: "actions" }, remove, el("span", { class: "spacer" }), againButton(op))));
 }
 
 // ---------------------------
@@ -163,17 +243,154 @@ function operationsTable(ops, selected = null, onselect = null) {
     box.checked = selected.has(op.id);
     return el("td", { class: "pick" }, box);
   };
-  const headers = [t("operation.kind"), t("operation.target"), t("operation.status"), t("operation.when"), t("operation.duration")];
+  // The kind, the result, the time and the duration as narrow as they are; the room goes to
+  // the target (an error under a result wraps). Rows all of one plan (a plan's own runs) say
+  // it once, in the page: no column then, and the room goes to the kind.
+  const target = (op) => (op.plan ? planName(op.plan) : repoName(op.repo));
+  const oneTarget = ops.length > 1 && new Set(ops.map(target)).size === 1;
+  const headers = [[t("operation.kind"), oneTarget ? "" : "fit"], oneTarget ? null : [t("operation.target"), ""], [t("operation.status"), "fit"], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]].filter(Boolean);
   const table = el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, selected ? el("th") : null, headers.map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, selected ? el("th", { class: "fit" }) : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
       pick(op),
+      el("td", { class: oneTarget ? null : "fit", text: t(`kind.${op.kind}`) }),
+      oneTarget ? null : el("td", { text: target(op) }),
+      el("td", { class: "fit" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
+      ticking(el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
+      el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
+  return stickyHead(table);
+}
+
+// Runs that went well, of one kind, started within this many seconds of each other, show
+// as one row of the latest events.
+const GROUP_SECONDS = 600;
+
+// The latest operations, newest first, with the runs that went well of one kind at about the
+// same time (a retention on every plan) as one group; a failure is always a row of its own.
+function groupOps(ops) {
+  const groups = [];
+  for (const op of ops) {
+    const last = groups[groups.length - 1];
+    const head = last && last[0];
+    const time = op.started || op.queued;
+    if (head && op.status === "success" && head.status === "success" && head.kind === op.kind && Math.abs((head.started || head.queued) - time) < GROUP_SECONDS) last.push(op);
+    else groups.push([op]);
+  }
+  return groups;
+}
+
+// The latest events of the dashboard: a row each, or one for a group (groupOps()) that says
+// how many runs it holds (their targets in a tooltip) and opens the activity.
+function recentTable(ops, rows) {
+  if (!ops.length) return empty("activity", t("operation.none"));
+  const groups = groupOps(ops).slice(0, rows);
+  const headers = [t("operation.kind"), t("operation.target"), t("operation.status"), t("operation.when"), t("operation.duration")];
+  const target = (op) => (op.plan ? planName(op.plan) : repoName(op.repo));
+  const body = groups.map((group) => {
+    const op = group[0];
+    const open = group.length > 1 ? () => go("activity") : () => showOperation(op.id);
+    const longest = Math.max(...group.map((o) => (o.started && o.ended ? o.ended - o.started : 0)));
+    return el("tr", { class: "clickable", tabindex: 0, onclick: open, onkeydown: (e) => e.key === "Enter" && open() },
       el("td", { text: t(`kind.${op.kind}`) }),
-      el("td", { text: op.plan ? planName(op.plan) : repoName(op.repo) }),
+      group.length > 1
+        ? el("td", { title: group.map(target).join("\n") }, el("span", { class: "badge", text: t("dashboard.group_count", { count: group.length }) }))
+        : el("td", { text: target(op) }),
       el("td", {}, statusBadge(op.status), op.error_code ? el("small", { class: "muted block", text: t(`error.${op.error_code}`) }) : null),
-      el("td", { title: when(op.started || op.queued), text: relative(op.started || op.queued) }),
-      el("td", { text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
-  return el("div", { class: "table-scroll" }, table);
+      ticking(el("td", { title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
+      el("td", { text: longest ? duration(longest) : "—" }));
+  });
+  return el("div", { class: "table-scroll" }, el("table", { class: "list" }, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))), el("tbody", {}, body)));
+}
+
+// For whoever may run operations: a button that tests a restore of each plan not tested lately.
+function testButton() {
+  const untested = untestedPlans();
+  if (!can("run") || !untested.length) return null;
+  return el("div", { class: "actions start" }, button(t("dashboard.test_untested", { count: untested.length }), () => testPlans(untested), "secondary small", "restore"));
+}
+
+// The rows of the latest events.
+const RECENT_ROWS = 8;
+
+// ---------------------------
+//   First steps
+// ---------------------------
+
+// Where the browser keeps the steps left when the list was put aside: it comes back only
+// when another step is left.
+const CHECKLIST_KEY = "checklist-hidden";
+
+// Whether notifications reach someone: a service set, or an email server and its recipients.
+function notifyReady() {
+  const s = STATE.config.settings;
+  if (s.notify_on === "never") return false;
+  return s.notify_format === "email" ? Boolean(s.email_host && (s.email_to || []).length) : Boolean(s.notify_set);
+}
+
+// The plans whose backups were not restored in a test lately, among those with a backup.
+function untestedPlans() {
+  const since = Date.now() / 1000 - TESTED_RECENTLY_DAYS * 86400;
+  return STATE.config.plans.filter((plan) => {
+    const info = statusPlan(plan.id);
+    return info.last_good && !(info.verified && info.verified.time >= since);
+  });
+}
+
+// Queue a restore test of each plan given, one after the other; one toast says how many.
+async function testPlans(plans) {
+  let queued = 0;
+  const failed = [];
+  for (const plan of plans) {
+    const answer = await api("POST", `/api/v1/repos/${plan.id}/verify`);
+    if (answer.ok) queued += 1;
+    else failed.push(`${plan.name}: ${errorText(answer.data)}`);
+  }
+  if (queued) toast(t("dashboard.tests_queued", { count: queued }), "ok", [t("action.open"), () => go("activity")]);
+  if (failed.length) toast(failed.join("\n"), "error");
+  await loadStatus();
+}
+
+// The steps that make the backups safe, for an admin: each done or with a way to do it,
+// and how many are done. Gone once all are; put aside, it comes back with a new step left.
+function setupChecklist() {
+  const s = STATE.config.settings;
+  const kit = (STATE.status && STATE.status.recovery_kit) || {};
+  const steps = [
+    ["key", s.global_key_set, () => go("settings/keys")],
+    ["kit", kit.state === "saved", () => showRecoveryKit()],
+    ["notify", notifyReady(), () => go("settings/notifications")],
+    ["test", ((STATE.status && STATE.status.plans) || []).some((p) => p.verified), () => testPlans(untestedPlans())],
+    ["totp", Boolean(STATE.auth && STATE.auth.totp), () => go("settings/security")],
+    // Sealing the secrets at rest is of advanced mode.
+    advancedMode() ? ["sealed", Boolean(s.sealed_with), () => go("settings/keys")] : null,
+  ].filter(Boolean);
+  const left = steps.filter(([, done]) => !done).map(([key]) => key);
+  let hidden = "";
+  try {
+    hidden = localStorage.getItem(CHECKLIST_KEY) || "";
+  } catch {
+    // Nothing to keep it in: the list shows.
+  }
+  if (!left.length || hidden === left.join(",")) return null;
+  const done = steps.length - left.length;
+  const bar = el("div", { class: "progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(steps.length), "aria-valuenow": String(done) }, el("i"));
+  bar.firstChild.style.width = `${Math.round((done / steps.length) * 100)}%`;
+  const node = card(t("checklist.title"), button(t("action.not_now"), () => {
+    try {
+      localStorage.setItem(CHECKLIST_KEY, left.join(","));
+    } catch {
+      // Nothing to keep it in: it goes for this page only.
+    }
+    node.remove();
+  }, "link small"),
+  el("div", { class: "checklist-head" }, el("span", { class: "muted", text: t("checklist.done", { done, count: steps.length }) }), bar),
+  el("ul", { class: "checklist" }, steps.map(([key, isDone, act]) => el("li", { class: isDone ? "done" : "" },
+    // Done: a tick; still to do: an empty ring, as a box not ticked yet.
+    isDone ? icon("check") : el("span", { class: "check-ring", "aria-hidden": "true" }),
+    el("div", { class: "checklist-text" }, el("strong", { text: t(`checklist.${key}`) }), isDone ? null : el("small", { class: "muted", text: t(`checklist.${key}_help`) })),
+    isDone ? null : button(t(`checklist.${key}_action`), act, "secondary small")))));
+  node.classList.add("checklist-card");
+  return node;
 }
 
 // ---------------------------
@@ -204,14 +421,37 @@ function statusHero(board) {
     t("dashboard.hero_tested", { tested, count: plans.length, days: TESTED_RECENTLY_DAYS }),
   ].join(" · ");
   const protectedBytes = (board.plans || []).reduce((sum, p) => sum + (p.size || 0), 0);
-  const stat = (label, value) => el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value }));
+  const stat = (label, value) => watched(`hero:${label}`, value, el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value })));
+  // The plans behind the title, each with why and a way to open it.
+  const state = { bad: "failing", warn: "late", never: "never", off: "off" }[why];
+  const named = state ? (board.plans || []).filter((p) => p.state === state) : [];
+  const shown = named.slice(0, HERO_PLANS);
+  const list = shown.length ? el("ul", { class: "hero-plans" }, shown.map((entry) => el("li", {},
+    link(`#/plans/${entry.id}`, el("strong", { text: planName(entry.id) })),
+    el("span", { class: "muted", text: heroReason(entry.id, state) })))) : null;
+  const more = named.length > shown.length ? el("p", { class: "muted small", text: t("dashboard.hero_more", { count: named.length - shown.length }) }) : null;
   return el("section", { class: `hero ${level}` },
     el("span", { class: "hero-icon" }, icon(level === "ok" ? "shield" : level === "warn" ? "warning" : "error")),
-    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), el("p", { text: line })),
+    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), list, more, el("p", { class: "hero-line", text: line }), testButton()),
     el("div", { class: "hero-stats" },
       stat(t("dashboard.stat_success"), percent(board.success_rate)),
       stat(t("dashboard.stat_protected"), bytes(protectedBytes)),
       stat(t("dashboard.stat_next"), Number.isFinite(next) ? clockOrDay(next) : "—")));
+}
+
+// The plans the status names under its title, at most.
+const HERO_PLANS = 3;
+
+// Why a plan in state (failing, late, never, off) is named under the status: its last
+// error, when it last backed up, or nothing more to say.
+function heroReason(id, state) {
+  const info = statusPlan(id);
+  if (state === "failing" && info.last) {
+    const error = info.last.error_code ? t(`error.${info.last.error_code}`) : t("status.failed");
+    return `${error} · ${relative(info.last.ended)}`;
+  }
+  if (state === "late") return info.last_good ? t("dashboard.hero_last", { time: relative(info.last_good.ended) }) : t("dashboard.hero_no_backup");
+  return "";
 }
 
 // The hour of a time within the next day, else its date.
@@ -224,22 +464,37 @@ function clockOrDay(seconds) {
 //   Days
 // ---------------------------
 
+// The fewest days the squares show, however short the history.
+const MIN_DAYS = 14;
+
+// The first of the days to show: a couple before the first backup of any plan, so a young
+// install shows its few days in wide squares, not a long row of empty ones.
+function firstDay(board) {
+  const days = (board.days || []).length;
+  const firsts = (board.plans || []).map((entry) => (entry.days || []).findIndex(Boolean)).filter((i) => i >= 0);
+  if (!firsts.length) return Math.max(0, days - MIN_DAYS);
+  return Math.max(0, Math.min(Math.min(...firsts) - 2, days - MIN_DAYS));
+}
+
 // A row of squares for each plan, one a day: the worst backup of that day.
 function daysCard(board) {
-  const days = board.days || [];
+  const from = firstDay(board);
+  const days = (board.days || []).slice(from);
   const tone = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted" };
   const rows = (board.plans || []).map((entry) => el("div", { class: "heat-row" },
     link(`#/plans/${entry.id}`, planName(entry.id)),
     el("div", { class: "heat", role: "img", "aria-label": t("dashboard.days_of", { name: planName(entry.id) }) },
-      (entry.days || []).map((status, i) => el("i", {
+      (entry.days || []).slice(from).map((status, i) => el("i", {
         class: status ? tone[status] : "none",
         title: `${days[i] ? days[i].day : ""} · ${status ? t(`status.${status}`) : t("dashboard.no_run")}`,
       })))));
   const legend = el("div", { class: "legend" },
     [["ok", t("status.success")], ["warn", t("status.warning")], ["bad", t("status.failed")], ["none", t("dashboard.no_run")]]
       .map(([cls, label]) => el("span", {}, el("i", { class: `heat-key ${cls}` }), label)));
-  return card(t("dashboard.days_title", { days: days.length }), el("span", { class: "muted small", text: t("dashboard.days_help") }),
+  const node = card(t("dashboard.days_title", { days: days.length }), el("span", { class: "muted small", text: t("dashboard.days_help") }),
     rows.length ? el("div", { class: "heat-rows" }, rows) : empty("history", t("chart.no_data")), legend);
+  node.classList.add("days-card");
+  return node;
 }
 
 // ---------------------------
@@ -250,7 +505,7 @@ function daysCard(board) {
 // What runs in the next 24 hours: a line with a dot for each run, then the list.
 function nextCard() {
   const span = 86400;
-  const body = el("div", { class: "stack" }, el("p", { class: "muted", text: t("message.loading") }));
+  const body = el("div", { class: "stack" }, loading(4));
   const node = card(t("dashboard.next_title"), el("span", { class: "muted small", text: t("dashboard.zone", { zone: zoneText() }) }), body);
   (async () => {
     const from = Math.floor(Date.now() / 1000);
@@ -273,54 +528,123 @@ function nextCard() {
       dot.style.left = `${(((run.at - from) / span) * 100).toFixed(2)}%`;
       track.append(dot);
     }
-    const shown = runs.slice(0, NEXT_SHOWN);
-    body.append(track, el("ul", { class: "next-list" }, shown.map((run) => el("li", {},
-      el("i", { class: `kind-${run.kind}`, "aria-hidden": "true" }),
-      el("span", { class: "num", text: clockOrDay(run.at) }),
-      el("span", { class: "grow" }, t(`kind.${run.kind}`), " · ", run.plan ? link(`#/plans/${run.plan}`, name(run)) : name(run)),
-      el("span", { class: "muted small", text: relative(run.at) })))));
-    if (runs.length > shown.length) body.append(el("p", { class: "muted small", text: t("dashboard.more_runs", { count: runs.length - shown.length }) }));
+    // The runs of one kind at the same minute in one line: "03:00 · Backup · 6 plans".
+    const lines = [];
+    for (const run of runs) {
+      const last = lines[lines.length - 1];
+      if (last && last[0].kind === run.kind && Math.floor(last[0].at / 60) === Math.floor(run.at / 60)) last.push(run);
+      else lines.push([run]);
+    }
+    const shown = lines.slice(0, NEXT_SHOWN);
+    body.append(track, el("ul", { class: "next-list" }, shown.map((group) => {
+      const run = group[0];
+      const what = group.length > 1
+        ? el("span", { class: "badge", title: group.map(name).join("\n"), text: t("dashboard.group_plans", { count: group.length }) })
+        : run.plan ? link(`#/plans/${run.plan}`, name(run)) : name(run);
+      return el("li", {},
+        el("i", { class: `kind-${run.kind}`, "aria-hidden": "true" }),
+        el("span", { class: "num", text: clockOrDay(run.at) }),
+        el("span", { class: "grow" }, t(`kind.${run.kind}`), " · ", what),
+        ticking(el("span", { class: "muted small", text: relative(run.at) }), run.at));
+    })));
+    const rest = lines.slice(NEXT_SHOWN).reduce((sum, group) => sum + group.length, 0);
+    if (rest) body.append(el("p", { class: "muted small", text: t("dashboard.more_runs", { count: rest }) }));
   })();
   return node;
 }
 
-// The runs the list under the line shows.
+// The lines the list under the line shows (a line may hold several runs).
 const NEXT_SHOWN = 6;
 
 // ---------------------------
 //   Storages
 // ---------------------------
 
-// The storages in one card: a row each, its size, a line of the last days and how fast it grows.
+// A storage's growth a month from its sizes over the days (null where unknown), or null
+// when measured fewer than two days.
+function monthlyGrowth(values) {
+  const known = values.map((v, i) => [i, v]).filter(([, v]) => typeof v === "number");
+  if (known.length < 2) return null;
+  const [i0, v0] = known[0];
+  const [i1, v1] = known[known.length - 1];
+  return ((v1 - v0) / Math.max(1, i1 - i0)) * 30;
+}
+
+// In how many days a storage with free bytes is full at monthly growth; null when it does not grow.
+function daysLeft(free, monthly) {
+  if (monthly === null || monthly < 1048576 || typeof free !== "number") return null;
+  return Math.max(0, Math.floor(free / (monthly / 30)));
+}
+
+// A storage full within this many days is an alert.
+const FULL_SOON_DAYS = 30;
+
+// The storages in one card: a row each, its size, a line of the last days, how fast it grows
+// and, when it can tell its free room, when it is full at that pace.
 function storagesCard(board) {
-  const days = board.days || [];
   const rows = STATE.config.storages.map((storage) => {
     const values = (board.sizes || {})[storage.id] || [];
-    const known = values.map((v, i) => [i, v]).filter(([, v]) => typeof v === "number");
-    const last = known.length ? known[known.length - 1][1] : null;
+    const known = values.filter((v) => typeof v === "number");
+    const last = known.length ? known[known.length - 1] : null;
+    const monthly = monthlyGrowth(values);
     let trend = t("dashboard.storage_unknown");
-    if (known.length > 1) {
-      const [i0, v0] = known[0];
-      const [i1, v1] = known[known.length - 1];
-      const monthly = ((v1 - v0) / Math.max(1, i1 - i0)) * 30;
+    if (monthly !== null) {
       trend = Math.abs(monthly) < 1048576 ? t("dashboard.storage_flat") : t(monthly > 0 ? "dashboard.storage_grows" : "dashboard.storage_shrinks", { size: bytes(Math.abs(monthly)) });
     } else if (last !== null) trend = t("dashboard.storage_one");
+    const space = (board.space || {})[storage.id];
+    const left = space ? daysLeft(space.free, monthly) : null;
+    const room = space ? (left !== null && left < 3650 ? t("dashboard.storage_full_in", { free: bytes(space.free), count: left }) : t("dashboard.storage_free", { free: bytes(space.free) })) : null;
     return el("a", { class: "storage-row", href: `#/storages/${storage.id}` },
-      el("span", { class: "storage-row-name" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: storage.kind === "rclone" ? storage.rclone_type : storage.kind })),
-      spark(values, days.length),
-      el("span", { class: "storage-row-size" }, el("strong", { class: "num", text: last === null ? "—" : bytes(last) }), el("span", { class: "muted small", text: trend })));
+      el("span", { class: "storage-row-name" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: kindOf(storage).name })),
+      spark(values),
+      el("span", { class: "storage-row-size" }, el("strong", { class: "num", text: last === null ? "—" : bytes(last) }), el("span", { class: "muted small", text: trend }),
+        room ? el("span", { class: `small ${left !== null && left < FULL_SOON_DAYS ? "warn-text" : "muted"}`, text: room }) : null));
   });
   return card(t("nav.storages"), link("#/storages", t("action.see_all")), el("div", { class: "storage-rows" }, rows));
 }
 
 
-// A small line of values (null where unknown), with no axes.
-function spark(values, length) {
+// A day of the board ("2026-12-12") as the page writes dates; noon keeps it on its day.
+function boardDay(text) {
+  const at = Date.parse(`${text}T12:00:00`);
+  return Number.isNaN(at) ? text : day(at / 1000);
+}
+
+// The sum of the values of several lines at each point; null where none is known.
+function sumLines(series, length) {
+  return Array.from({ length }, (_, i) => {
+    const known = series.map((s) => s.values[i]).filter((v) => typeof v === "number");
+    return known.length ? known.reduce((a, b) => a + b, 0) : null;
+  });
+}
+
+// What the repositories take over the days: a line for each storage measured, and their sum,
+// dashed, when there are several. From the day before the first measure, so a young install
+// spreads its few days over the width.
+function spaceCard(board) {
+  const all = STATE.config.storages
+    .map((storage) => ({ label: storage.name, values: (board.sizes || {})[storage.id] || [] }))
+    .filter((line) => line.values.some((v) => typeof v === "number"));
+  const firsts = all.map((line) => line.values.findIndex((v) => typeof v === "number"));
+  const from = firsts.length ? Math.max(0, Math.min(...firsts) - 1) : 0;
+  const labels = (board.days || []).slice(from).map((d) => boardDay(d.day));
+  const measured = all.map((line) => ({ ...line, values: line.values.slice(from) }));
+  const series = measured.length > 1 ? [{ label: t("dashboard.space_all"), values: sumLines(measured, labels.length), dashed: true }, ...measured] : measured;
+  return card(t("dashboard.space_title"), el("span", { class: "muted small", text: t("dashboard.space_help") }),
+    series.length ? lines(labels, series, t("dashboard.space_title")) : empty("storage", t("dashboard.space_none")));
+}
+
+// A small line of values (null where unknown), with no axes: from the day before the first
+// value known, and only once two are (one alone would be a dash at the edge).
+function spark(all) {
   const width = 200;
   const height = 40;
+  const first = all.findIndex((v) => typeof v === "number");
+  const values = first < 0 ? [] : all.slice(Math.max(0, first - 1));
+  const length = values.length;
   const known = values.filter((v) => typeof v === "number");
   const chart = svg("svg", { viewBox: `0 0 ${width} ${height}`, class: "spark", preserveAspectRatio: "none", "aria-hidden": "true" });
-  if (!known.length) return chart;
+  if (known.length < 2) return chart;
   const low = Math.min(...known);
   const high = Math.max(...known);
   const y = (v) => height - 3 - ((v - low) / (high - low || 1)) * (height - 6);
@@ -344,11 +668,11 @@ function plansCard(board) {
       el("td", {}, el("strong", { class: "block", text: plan.name }), el("span", { class: "muted small", text: planWhere(plan) })),
       el("td", {}, stateChip(plan.id)),
       el("td", {}, runStrip(entry.recent)),
-      el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" }),
+      watched(`board:last:${plan.id}`, info.last_good && info.last_good.ended, ticking(el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" }), info.last_good && info.last_good.ended)),
       el("td", {}, info.verified
         ? el("span", { class: "ok" }, icon("shield"), " ", day(info.verified.time))
         : el("span", { class: "muted", text: t("dashboard.tested_never") })),
-      el("td", {}, el("span", { class: "block", text: entry.size ? bytes(entry.size) : "—" }), saved ? el("span", { class: "muted small", text: t("dashboard.saved", { saved }) }) : null));
+      watched(`board:size:${plan.id}`, entry.size, el("td", {}, el("span", { class: "block", text: entry.size ? bytes(entry.size) : "—" }), saved ? el("span", { class: "muted small", text: t("dashboard.saved", { saved }) }) : null)));
   });
   const head = ["plan", "state", "runs", "last", "tested", "size"].map((k) => el("th", { text: t(`dashboard.col_${k}`) }));
   return card(t("dashboard.plans_title"), link("#/plans", t("action.see_all")),
@@ -361,10 +685,18 @@ function plansCard(board) {
 
 VIEWS.dashboard = async (view) => {
   setHeader(t("nav.dashboard"), null,
-    STATE.config.plans.length ? button(t("action.find_file"), () => findFile(), "secondary", "search") : null,
-    button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
+    STATE.config.plans.length && can("restore") ? button(t("action.find_file"), () => findFile(), "secondary", "search") : null,
+    can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null);
   document.getElementById("banners").append(...attentionBanners());
   const board = STATE.board || { days: [], plans: [], sizes: {} };
+  // A storage full within FULL_SOON_DAYS at its pace.
+  for (const storage of STATE.config.storages) {
+    const space = (board.space || {})[storage.id];
+    const left = space ? daysLeft(space.free, monthlyGrowth((board.sizes || {})[storage.id] || [])) : null;
+    if (left !== null && left < FULL_SOON_DAYS) {
+      document.getElementById("banners").append(banner("warning", t("dashboard.storage_full_soon", { name: storage.name, count: left })));
+    }
+  }
   const plans = STATE.config.plans;
   if (!STATE.config.storages.length && !plans.length) {
     view.append(el("section", { class: "welcome card" },
@@ -374,16 +706,20 @@ VIEWS.dashboard = async (view) => {
         el("li", {}, el("strong", { text: t("welcome.step_storage") }), el("span", { class: "muted", text: t("welcome.step_storage_help") })),
         el("li", {}, el("strong", { text: t("welcome.step_plan") }), el("span", { class: "muted", text: t("welcome.step_plan_help") })),
         el("li", {}, el("strong", { text: t("welcome.step_kit") }), el("span", { class: "muted", text: t("welcome.step_kit_help") }))),
-      el("div", { class: "actions" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+      can("admin") ? el("div", { class: "actions" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus")) : null));
     return;
   }
   if (plans.length) view.append(statusHero(board));
+  const checklist = plans.length && can("admin") ? setupChecklist() : null;
+  if (checklist) view.append(checklist);
   view.append(runningCard((op) => Boolean(op)));
   view.append(el("div", { class: "grid two" }, daysCard(board), nextCard()));
   if (plans.length) view.append(plansCard(board));
-  const recent = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  if (STATE.config.storages.length) view.append(spaceCard(board));
+  const recent = el("div", {}, loading(5));
   const recentCard = card(t("dashboard.recent"), link("#/activity", t("action.see_all")), recent);
   view.append(STATE.config.storages.length ? el("div", { class: "grid two" }, storagesCard(board), recentCard) : recentCard);
-  const answer = await api("GET", "/api/v1/operations?limit=8");
-  clear(recent).append(answer.ok ? operationsTable(answer.data) : el("p", { class: "error", text: errorText(answer.data) }));
+  // More than the rows shown are read, for the groups to fill them.
+  const answer = await api("GET", `/api/v1/operations?limit=${RECENT_ROWS * 5}`);
+  clear(recent).append(answer.ok ? recentTable(answer.data, RECENT_ROWS) : el("p", { class: "error", text: errorText(answer.data) }));
 };

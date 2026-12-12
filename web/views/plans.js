@@ -2,7 +2,8 @@
 
 // The plans: one row each, with its state, what it backs up and where, its schedule, its
 // last and next run, the strip of its last runs and its size; actions to run it now, pause
-// it, edit or delete it. #/plans/new opens the editor in steps, #/plans/<id> the plan's page.
+// it, edit or delete it. #/plans/new opens the editor in steps, #/plans/import the import of
+// a repository that is already there, #/plans/<id> the plan's page.
 
 // ---------------------------
 //   Pieces
@@ -15,17 +16,21 @@ function planWhere(plan) {
   return plan.replicas.length ? `${main} ${t("plan.and_replicas", { count: plan.replicas.length })}` : main;
 }
 
-// What a plan backs up, short.
-function planWhat(plan) {
+// What a plan backs up, short; with short, each path to its last folders.
+function planWhat(plan, short = false) {
+  if (dumpsDatabase(plan)) return databaseText(plan);
   if (plan.source) return sourceText(plan);
   if (!plan.paths.length) return "—";
-  return plan.paths.length > 2 ? `${plan.paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: plan.paths.length - 2 })}` : plan.paths.join(", ");
+  const paths = short ? plan.paths.map((p) => shortPath(p)) : plan.paths;
+  return paths.length > 2 ? `${paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: paths.length - 2 })}` : paths.join(", ");
 }
 
-// The state chip of a plan, from the dashboard.
+// The state chip of a plan, from the dashboard; a dot beats in it while one of the plan's
+// operations runs.
 function stateChip(id) {
   const state = boardPlan(id).state || "never";
-  return el("span", { class: `state ${state}`, text: t(`plan_state.${state}`) });
+  const running = ((STATE.status && STATE.status.operations) || []).some((op) => op.plan === id && op.status === "running");
+  return el("span", { class: `state ${state}${running ? " busy" : ""}`, title: running ? t("status.running") : null, text: t(`plan_state.${state}`) });
 }
 
 // Pause or resume a plan's schedule: save it with enabled flipped.
@@ -89,7 +94,7 @@ function menu(label, items) {
 // ---------------------------
 
 // The orders of the list: [key, label key].
-const PLAN_SORTS = [["name", "plan.sort_name"], ["state", "plan.sort_state"], ["last", "plan.sort_last"], ["next", "plan.sort_next"], ["size", "plan.sort_size"]];
+const PLAN_SORTS = [["name", "plan.sort_name"], ["state", "plan.sort_state"], ["last", "plan.sort_last"], ["next", "plan.sort_next"], ["size", "plan.sort_size"], ["tag", "plan.sort_tag"]];
 // The states a plan can be in, worst first: the order of sorting by state.
 const PLAN_STATES = ["failing", "late", "never", "ok", "manual", "off"];
 
@@ -97,7 +102,7 @@ const PLAN_STATES = ["failing", "late", "never", "ok", "manual", "off"];
 function planMatches(plan, filter) {
   const words = filter.text.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const storages = [plan.storage, ...plan.replicas.map((r) => r.storage)];
-  const haystack = [plan.name, ...plan.paths, plan.source ? sourceText(plan) : "", ...storages.map((id) => (storageOf(id) || {}).name || id), plan.path, ...(plan.tags || [])].join("\n").toLowerCase();
+  const haystack = [plan.name, ...plan.paths, plan.source ? sourceText(plan) : "", dumpsDatabase(plan) ? databaseText(plan) : "", ...storages.map((id) => (storageOf(id) || {}).name || id), plan.path, ...(plan.tags || [])].join("\n").toLowerCase();
   if (!words.every((w) => haystack.includes(w))) return false;
   if (filter.state && (boardPlan(plan.id).state || "never") !== filter.state) return false;
   if (filter.tag && !(plan.tags || []).includes(filter.tag)) return false;
@@ -140,11 +145,33 @@ function planTools(draw, count) {
     ? select([["", t("plan.all_tags")], ...tags.map((tag) => [tag, tag])], filter.tag, { onchange: set("tag"), "aria-label": t("plan.filter_tag") })
     : null;
   const sort = select(PLAN_SORTS.map(([k, label]) => [k, t(label)]), filter.sort, { onchange: set("sort"), "aria-label": t("plan.sort") });
+  // Choose every plan shown at once (advanced mode, as choosing one).
+  const all = advancedMode() && can("run")
+    ? el("label", { class: "choose-all" }, el("input", { type: "checkbox", "aria-label": t("plan.choose_all"), onchange: (e) => {
+      for (const plan of STATE.config.plans.filter((p) => planMatches(p, filter))) {
+        if (e.target.checked) STATE.planChosen.add(plan.id);
+        else STATE.planChosen.delete(plan.id);
+      }
+      draw();
+    } }), el("span", { class: "small", text: t("plan.choose_all") }))
+    : null;
   return el("div", { class: "list-tools" },
+    all,
     el("label", { class: "search" }, icon("search"), search),
     states, storages, tagSelect,
     el("label", { class: "sort" }, icon("sort"), sort),
     count);
+}
+
+// The plans under a heading for each of their tags, by name; a plan with two tags shows
+// under both, those without any last.
+function byTag(plans) {
+  const groups = planTags().map((tag) => [tag, plans.filter((p) => (p.tags || []).includes(tag))]);
+  groups.push([t("plan.no_tag"), plans.filter((p) => !(p.tags || []).length)]);
+  return groups.filter(([, list]) => list.length).flatMap(([tag, list]) => [
+    el("h3", { class: "plan-group" }, icon("tag"), el("span", { text: tag }), el("small", { class: "muted", text: String(list.length) })),
+    ...list.map(planRow),
+  ]);
 }
 
 // ---------------------------
@@ -169,7 +196,7 @@ function planRow(plan) {
   const chosen = STATE.planChosen.has(plan.id);
   // Choosing several plans at once is of advanced mode.
   return el("article", { class: `plan-row${plan.enabled ? "" : " paused"}${chosen ? " chosen" : ""}${advancedMode() ? "" : " no-pick"}`, onclick: openFromRow(plan) },
-    advancedMode() && el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
+    advancedMode() && can("run") && el("input", { type: "checkbox", class: "plan-pick", checked: chosen, "aria-label": t("plan.choose", { name: plan.name }), onchange: (e) => {
       if (e.target.checked) STATE.planChosen.add(plan.id);
       else STATE.planChosen.delete(plan.id);
       e.target.closest(".plan-row").classList.toggle("chosen", e.target.checked);
@@ -177,21 +204,32 @@ function planRow(plan) {
     } }),
     el("div", { class: "plan-main" },
       el("div", { class: "plan-title" }, link(`#/plans/${plan.id}`, el("strong", { text: plan.name })), stateChip(plan.id),
-        ...(plan.tags || []).map((tag) => el("span", { class: "tag", text: tag })),
-        plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null),
-      el("p", { class: "muted small ellipsis" }, icon("folder"), planWhat(plan), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.schedule") }), el("span", { text: plan.enabled ? schedule : t("plan.paused_short") })),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.last") }), el("span", { title: when(info.last && info.last.ended), text: info.last ? relative(info.last.ended) : t("plan.never_run") })),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.next") }), el("span", { title: when(info.next), text: info.next ? relative(info.next) : "—" })),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.size") }), el("span", { text: bytes(board.size) })),
+        // A tag shows only the plans that have it.
+        ...(plan.tags || []).map((tag) => el("button", { type: "button", class: "tag", title: t("plan.only_tag", { tag }), text: tag, onclick: () => {
+          STATE.planFilter.tag = tag;
+          render();
+        } })),
+        fromFile("plans", plan.name) ? fromFileBadge() : null,
+        plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null,
+        boardPlan(plan.id).rpo_met === false ? el("span", { class: "badge warn", title: t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }), text: t("plan.rpo_missed_badge") }) : null),
+      el("p", { class: "muted small ellipsis", title: `${planWhat(plan)} → ${planWhere(plan)}` }, icon("folder"), planWhat(plan, true), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
+    // When it runs next, and under it the schedule it follows.
+    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.next") }),
+      el("span", { title: when(info.next), text: !plan.enabled ? t("plan.paused_short") : info.next ? soonText(info.next) : "—" }),
+      plan.enabled ? el("span", { class: "muted small ellipsis", title: schedule, text: schedule }) : null),
+    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.last") }), watched(`plans:last:${plan.id}`, info.last && info.last.ended, ticking(el("span", { title: when(info.last && info.last.ended), text: info.last ? relative(info.last.ended) : t("plan.never_run") }), info.last && info.last.ended))),
+    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.size") }), watched(`plans:size:${plan.id}`, board.size, el("span", { text: bytes(board.size) }))),
     el("div", { class: "plan-cell strip-cell" }, runStrip(board.recent)),
     el("div", { class: "plan-actions" },
-      button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "secondary small", "play"),
+      can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "secondary small", "play") : null,
       menu(t("action.more"), [
         [t("action.open"), "eye", () => go(`plans/${plan.id}`)],
-        [t("action.edit"), "edit", () => editPlanPanel(plan)],
-        plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
-        [t("action.delete"), "trash", () => deletePlan(plan), "danger"],
+        // A plan of the file of configuration as code is changed there only.
+        ...(fromFile("plans", plan.name) || !can("admin") ? [] : [
+          [t("action.edit"), "edit", () => editPlanPanel(plan)],
+          plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
+          [t("action.delete"), "trash", () => deletePlan(plan), "danger"],
+        ]),
       ])));
 }
 
@@ -221,16 +259,18 @@ function chosenBar(redraw) {
   const bar = el("div", { class: "chosen-bar", role: "toolbar", "aria-label": t("plan.chosen_actions") });
   bar.hidden = !count;
   if (!count) return bar;
-  bar.append(
+  bar.append(...[
     el("strong", { text: t("plan.chosen", { count }) }),
-    button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play"),
-    button(t("action.pause"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: false }), "plan.chosen_paused"), "secondary small", "pause"),
-    button(t("action.resume"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: true }), "plan.chosen_resumed"), "secondary small", "play"),
+    can("run") ? button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play") : null,
+    can("run") ? button(t("action.verify_now"), () => onChosen((p) => api("POST", `/api/v1/repos/${p.id}/verify`), "plan.chosen_tested"), "secondary small", "restore") : null,
+    can("admin") ? button(t("action.pause"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: false }), "plan.chosen_paused"), "secondary small", "pause") : null,
+    can("admin") ? button(t("action.resume"), () => onChosen((p) => api("PUT", `/api/v1/plans/${p.id}`, { ...p, enabled: true }), "plan.chosen_resumed"), "secondary small", "play") : null,
     el("span", { class: "spacer" }),
     button(t("action.choose_none"), () => {
       STATE.planChosen.clear();
       redraw();
-    }, "link small"));
+    }, "link small"),
+  ].filter(Boolean));
   return bar;
 }
 
@@ -246,7 +286,7 @@ function exportPlans() {
       board.state || "never",
       plan.enabled ? "yes" : "no",
       (plan.tags || []).join(" "),
-      plan.source ? sourceText(plan) : plan.paths.join(" "),
+      planWhat(plan),
       (storageOf(plan.storage) || {}).name || plan.storage,
       plan.path,
       plan.replicas.map((r) => `${(storageOf(r.storage) || {}).name || r.storage}:${r.path}`).join(" "),
@@ -269,8 +309,12 @@ function exportPlans() {
 
 VIEWS.plans = async (view) => {
   const route = STATE.route;
-  if (route.id === "new") {
+  if (route.id === "new" && can("admin")) {
     await planEditorPage(view);
+    return;
+  }
+  if (route.id === "import" && can("admin")) {
+    await planImportPage(view);
     return;
   }
   if (route.id) {
@@ -280,11 +324,12 @@ VIEWS.plans = async (view) => {
   const plans = STATE.config.plans;
   setHeader(t("nav.plans"), null,
     plans.length && advancedMode() ? button(t("action.export_csv"), exportPlans, "secondary", "download") : null,
-    button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
+    can("admin") && STATE.config.storages.length ? button(t("action.import_repository"), () => go("plans/import"), "secondary", "upload") : null,
+    can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null);
   if (!plans.length) {
     view.append(card(null, null, STATE.config.storages.length
-      ? empty("plans", t("plan.none"), button(t("action.new_plan"), () => go("plans/new"), "", "plus"))
-      : empty("storage", t("plan.storage_first"), button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+      ? empty("plans", t("plan.none"), can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null)
+      : empty("storage", t("plan.storage_first"), can("admin") ? button(t("action.add_storage"), () => go("storages/new"), "", "plus") : null)));
     return;
   }
   const filter = STATE.planFilter;
@@ -308,7 +353,7 @@ VIEWS.plans = async (view) => {
     seen = JSON.stringify([STATE.config.plans, STATE.status && STATE.status.plans, STATE.board && STATE.board.plans]);
     const shown = sortPlans(STATE.config.plans.filter((plan) => planMatches(plan, filter)), filter.sort);
     count.textContent = t(shown.length === STATE.config.plans.length ? "plan.count_all" : "plan.count_shown", { n: shown.length, total: STATE.config.plans.length });
-    clear(list).append(...(shown.length ? shown.map(planRow) : [el("p", { class: "muted", text: t("plan.none_match") })]));
+    clear(list).append(...(shown.length ? (filter.sort === "tag" ? byTag(shown) : shown.map(planRow)) : [el("p", { class: "muted", text: t("plan.none_match") })]));
     drawBar();
   };
   // On each status the rows are drawn again only if a plan, its state or its runs changed.

@@ -70,8 +70,9 @@ use tokio::process::Command;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{self, CONFIG_TAG, Plan, Repo};
-use crate::consts::{SOURCE_HOOK, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
+use crate::consts::{SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
@@ -81,7 +82,7 @@ use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
-    EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
+    EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of, snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 
@@ -107,6 +108,19 @@ pub const RECOVERY: &str = "recovery";
 pub const VERIFY: &str = "verify";
 /// A command of the restic console (params "args", checked by console::check_command).
 pub const COMMAND: &str = "command";
+/// A snapshot pinned or unpinned (params "snapshot", "pinned"), in every repository of its plan.
+pub const PIN: &str = "pin";
+/// The snapshots of an imported repository made the plan's own (its tag added to them).
+pub const ADOPT: &str = "adopt";
+/// Snapshots given a tag in one run of restic, at most: their IDs are its arguments.
+const ADOPT_CHUNK: usize = 500;
+/// The retention and prune of a repository on an append-only storage, with a login typed in
+/// the page (params "login", "address", "retention", "prune"; never kept).
+pub const MAINTAIN: &str = "maintain";
+/// A storage woken this recently is not woken again.
+const WAKE_FRESH: Duration = Duration::from_secs(600);
+/// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
+const SPACE_EVERY: f64 = 6.0 * 3600.0;
 /// The kinds that take a place among max_concurrent.
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
@@ -339,7 +353,8 @@ pub struct Operation {
     state: Mutex<OpState>,
     /// Stops it.
     cancel: CancellationToken,
-    /// True once it ended and was recorded.
+    /// True once it ended and was recorded. Set with send_replace: send drops the value
+    /// when nobody listens yet, and a wait that starts after the end would never end.
     done: watch::Sender<bool>,
 }
 
@@ -418,6 +433,9 @@ type Shared = OwnedRwLockReadGuard<()>;
 type Exclusive = OwnedRwLockWriteGuard<()>;
 /// Called with each operation that ended.
 pub type OnDone = Box<dyn Fn(&Operation) + Send + Sync>;
+/// Called when snapshots of a repository start to wait to be deleted: its name, how many,
+/// and when they are due (the notification).
+pub type OnDelayed = Box<dyn Fn(&str, usize, i64) + Send + Sync>;
 
 // ---------------------------
 //   Engine
@@ -440,6 +458,12 @@ pub struct Engine {
     pub protect_snapshots: bool,
     /// Called with each operation that ended.
     on_done: Mutex<Option<OnDone>>,
+    /// Called when snapshots start to wait to be deleted.
+    on_delayed: Mutex<Option<OnDelayed>>,
+    /// The deletions that wait (settings.delete_delay).
+    pub deletions: Deletions,
+    /// DELETE_DELAY_HOURS: the delay, over the setting's.
+    delay_forced: OnceLock<i64>,
     /// The queued and running operations.
     active: Mutex<BTreeMap<i64, Arc<Operation>>>,
     /// The lock of each repository.
@@ -460,6 +484,10 @@ pub struct Engine {
     /// Counts the times cached snapshot lists were dropped: a list read before a drop is
     /// never kept after it (see keep_snapshot_list).
     lists: Arc<Mutex<u64>>,
+    /// When each storage with Wake-on-LAN was last woken.
+    woken: Mutex<HashMap<String, std::time::Instant>>,
+    /// Which disks plugged in when needed are there; unset, every storage is.
+    disks: OnceLock<Arc<crate::disks::Watch>>,
 }
 
 // ---------------------------
@@ -492,6 +520,13 @@ impl Engine {
         protect_snapshots: bool,
     ) -> Arc<Self> {
         let size = store.config().settings.max_concurrent;
+        let (deletions, problem) = Deletions::open(&store.dir());
+        if let Some(problem) = problem {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: the list of deletions that wait cannot be read, it was set aside: {problem}"),
+            );
+        }
         Arc::new(Self {
             history: Arc::clone(&store.history),
             store,
@@ -501,6 +536,9 @@ impl Engine {
             tmp_dir,
             protect_snapshots,
             on_done: Mutex::new(None),
+            on_delayed: Mutex::new(None),
+            deletions,
+            delay_forced: OnceLock::new(),
             active: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
@@ -510,6 +548,8 @@ impl Engine {
             gate: RwLock::new(()),
             sources: OnceLock::new(),
             lists: Arc::new(Mutex::new(0)),
+            woken: Mutex::new(HashMap::new()),
+            disks: OnceLock::new(),
         })
     }
 
@@ -574,7 +614,7 @@ impl Engine {
     /// only reads; else its own and the others of its plan (a backup copies to replicas).
     fn changed_repos(&self, op: &Operation) -> Vec<String> {
         let changes = match op.kind.as_str() {
-            BACKUP | FORGET => true,
+            BACKUP | FORGET | MAINTAIN | PIN | ADOPT => true,
             COMMAND => {
                 let words: Vec<String> = lock(&op.params)
                     .get("args")
@@ -641,6 +681,56 @@ impl Engine {
     /// Call on_done with each operation that ended (the notifications).
     pub fn set_on_done(&self, on_done: OnDone) {
         *lock(&self.on_done) = Some(on_done);
+    }
+
+    /// Call on_delayed when snapshots start to wait to be deleted (the notifications).
+    pub fn set_on_delayed(&self, on_delayed: OnDelayed) {
+        *lock(&self.on_delayed) = Some(on_delayed);
+    }
+
+    /// Say that count snapshots of a repository wait to be deleted until due.
+    pub fn delayed(&self, repo: &Repo, count: usize, due: i64) {
+        if let Some(on_delayed) = lock(&self.on_delayed).as_ref() {
+            on_delayed(&repo.name, count, due);
+        }
+    }
+
+    /// Set the delay of deletions from DELETE_DELAY_HOURS: the page cannot change it then.
+    pub fn force_delete_delay(&self, hours: i64) {
+        let _ = self.delay_forced.set(hours.clamp(0, MAX_DELAY_HOURS));
+    }
+
+    /// The delay set by DELETE_DELAY_HOURS, if any.
+    pub fn delete_delay_forced(&self) -> Option<i64> {
+        self.delay_forced.get().copied()
+    }
+
+    /// How long a deletion of snapshots waits, in hours (0: none).
+    pub fn delete_delay(&self) -> i64 {
+        self.delete_delay_forced()
+            .unwrap_or_else(|| self.store.config().settings.delete_delay)
+    }
+
+    /// Tell which disks plugged in when needed are there.
+    pub fn set_disks(&self, disks: Arc<crate::disks::Watch>) {
+        let _ = self.disks.set(disks);
+    }
+
+    /// The name of the storage of a repository when it is on a disk that is not plugged in.
+    pub fn waits_for_disk(&self, repo_id: &str) -> Option<String> {
+        let disks = self.disks.get()?;
+        let config = self.store.config();
+        let storage = config.repo(repo_id).and_then(|r| config.storage(&r.storage))?;
+        (!disks.present(storage)).then(|| storage.name.clone())
+    }
+
+    /// The name of the storage of a repository when its disk is plugged in but not mounted
+    /// at the storage's folder (disks::Watch::not_mounted): nothing may be written there.
+    pub async fn disk_not_mounted(&self, repo_id: &str) -> Option<String> {
+        let disks = self.disks.get()?;
+        let config = self.store.config();
+        let storage = config.repo(repo_id).and_then(|r| config.storage(&r.storage))?;
+        disks.not_mounted(storage).await.then(|| storage.name.clone())
     }
 
     /// The lock of a repository.
@@ -830,10 +920,17 @@ impl Engine {
     async fn run(self: Arc<Self>, op: Arc<Operation>) {
         let work = async {
             self.wait_delay(&op).await?;
+            if let Some(name) = self.waits_for_disk(&op.repo) {
+                return Err(OpError::failed("disk_absent", &name));
+            }
+            if let Some(name) = self.disk_not_mounted(&op.repo).await {
+                return Err(OpError::failed("disk_not_mounted", &name));
+            }
+            self.wake_repo(&op, &op.repo).await;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,
-                PRUNE => self.simple(&op, PRUNE, &["prune"], true).await,
+                PRUNE => self.prune(&op).await,
                 CHECK => self.check(&op).await,
                 RESTORE => self.restore(&op).await,
                 UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
@@ -842,6 +939,9 @@ impl Engine {
                 RECOVERY => self.recovery(&op).await,
                 VERIFY => self.verify(&op).await,
                 COMMAND => self.command(&op).await,
+                PIN => self.pin(&op).await,
+                ADOPT => self.adopt(&op).await,
+                MAINTAIN => self.maintain(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
@@ -865,7 +965,7 @@ impl Engine {
             *lock(&op.params) = Value::Null;
             lock(&self.active).remove(&op.id);
             self.record_interrupted(&op).await;
-            let _ = op.done.send(true);
+            op.done.send_replace(true);
             return;
         }
         {
@@ -904,7 +1004,7 @@ impl Engine {
         if let Some(on_done) = lock(&self.on_done).as_ref() {
             on_done(&op);
         }
-        let _ = op.done.send(true);
+        op.done.send_replace(true);
     }
 
     /// Wait the random delay of a scheduled run (params "delay", in seconds), still queued;
@@ -1056,6 +1156,20 @@ impl Engine {
         }
     }
 
+    /// Why nothing may be removed from a repository here: snapshots_protected
+    /// (PROTECT_SNAPSHOTS), storage_append_only (its storage refuses deletions); None when
+    /// its snapshots may be forgotten and its packs pruned.
+    pub fn keeps_all(&self, repo: &Repo) -> Option<&'static str> {
+        if self.protect_snapshots {
+            return Some("snapshots_protected");
+        }
+        let config = self.store.config();
+        config
+            .storage(&repo.storage)
+            .is_some_and(|s| s.append_only)
+            .then_some("storage_append_only")
+    }
+
     /// A repository and how to reach it; a failure when it is gone or local outside REPO_ROOTS.
     fn repo(&self, id: &str) -> OpResult<(Repo, Target)> {
         let repo = self
@@ -1114,6 +1228,31 @@ impl Engine {
         Ok(outcome.exit_code)
     }
 
+    /// Run restic with binds (snapshots over the folders) for op; its exit code (an error past
+    /// the codes of a finished backup, as restic_in).
+    async fn restic_bound(
+        &self,
+        op: &Operation,
+        target: &Target,
+        args: &[String],
+        on_json: crate::restic::OnJson<'_>,
+        binds: &crate::fssnap::Binds,
+    ) -> OpResult<i32> {
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run_bound(target, args, Some(on_json), Some(&mut on_text), binds, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
+        }
+        Ok(outcome.exit_code)
+    }
+
     /// Record that an operation reached a repository (or could not); never fails.
     async fn tested(&self, repo: &Repo, ok: bool, code: &str) {
         let store = Arc::clone(&self.store);
@@ -1145,7 +1284,8 @@ impl Engine {
             let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
             return Err(OpError::failed("plan_invalid", &text.join("; ")));
         }
-        let (repo, target) = self.repo(&plan.id)?;
+        let (repo, mut target) = self.repo(&plan.id)?;
+        target.low_priority = plan.low_priority;
         self.prepare_backup(op, &plan).await;
         let health = self.store.vault().healthcheck_url(&plan.id).to_string();
         self.ping(op, &health, "start", "").await;
@@ -1314,6 +1454,7 @@ impl Engine {
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
         let _slot = self.slot(BACKUP, &[&storage.id], &op.cancel).await?;
+        self.wake(op, &storage.id).await;
         self.start(op);
         op.phase("download");
         self.log(
@@ -1345,7 +1486,7 @@ impl Engine {
                 &remote,
                 &plan.source_path,
                 &copy,
-                storage.limit_download,
+                &config::download_limit(&storage),
                 &redact,
                 &mut on_stats,
                 &mut on_message,
@@ -1399,6 +1540,9 @@ impl Engine {
         target: &Target,
         copy: Option<PathBuf>,
     ) -> OpResult<()> {
+        if plan.database.is_set() {
+            return self.backup_dump(op, plan, repo, target).await;
+        }
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
         let present = if copy.is_some() {
@@ -1420,17 +1564,23 @@ impl Engine {
             format!("--compression={}", repo.compression),
         ];
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
-        args.extend(plan.excludes.iter().map(|p| format!("--exclude={p}")));
-        args.extend(plan.iexcludes.iter().map(|p| format!("--iexclude={p}")));
-        if plan.exclude_caches {
-            args.push("--exclude-caches".into());
-        }
-        if plan.one_file_system {
-            args.push("--one-file-system".into());
-        }
-        if !plan.exclude_larger_than.is_empty() {
-            args.push(format!("--exclude-larger-than={}", plan.exclude_larger_than));
-        }
+        args.extend(plan.sources().filter_args());
+        // The folders read from snapshots of their filesystems, taken now (not for a local copy).
+        let taken = if plan.fs_snapshot && copy.is_none() {
+            op.phase("snapshot");
+            let tools = self.store.snapshot_tools();
+            let taken = crate::fssnap::take(&tools, &present, &plan.id, op.id, !plan.one_file_system)
+                .await
+                .map_err(|err| OpError::failed(err.code, &err.text))?;
+            for line in &taken.described {
+                self.log(op, line, SOURCE_RESTIC);
+            }
+            op.phase("backup");
+            args.extend(taken.excludes.iter().map(|p| format!("--exclude={p}")));
+            Some(taken)
+        } else {
+            None
+        };
         args.push("--".into());
         args.extend(present.iter().cloned());
         let mut file_errors: u64 = 0;
@@ -1450,9 +1600,24 @@ impl Engine {
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
-        let exit_code = self
-            .restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
-            .await?;
+        let exit_code = match taken {
+            Some(taken) => {
+                let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
+                // Removed whatever restic did, even after a cancel.
+                let failed = taken.release().await;
+                if failed.is_empty() {
+                    self.log(op, "Snapshots removed", SOURCE_RESTIC);
+                }
+                for text in failed {
+                    self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_RESTIC);
+                }
+                ran?
+            }
+            None => {
+                self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
+                    .await?
+            }
+        };
         let missing = plan.paths.iter().filter(|p| !present.contains(p)).count();
         op.summary(|summary| {
             if file_errors > 0 {
@@ -1473,13 +1638,83 @@ impl Engine {
         Ok(())
     }
 
+    /// One run of restic backup of a plan's database: its dump, streamed into the repository
+    /// as one file (Database::file_name). A dump that fails saves nothing.
+    async fn backup_dump(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+        let db = &plan.database;
+        let password = self.store.vault().db_password(&plan.id).to_string();
+        let redact = Redactor::new(vec![password.clone()]);
+        let dump = crate::dbdump::command(db, &password, &self.store.dump_programs())
+            .map_err(|err| OpError::failed(err.code, &err.text))?;
+        let what = if db.name.is_empty() {
+            "every database".to_string()
+        } else {
+            db.name.clone()
+        };
+        let place = if db.container.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", db.container)
+        };
+        self.log(
+            op,
+            &format!("Dumping {what} ({}{place}) into {}", db.kind, db.file_name()),
+            SOURCE_RESTIC,
+        );
+        let mut args = vec![
+            "backup".to_string(),
+            "--json".into(),
+            format!("--host={}", self.host),
+            format!("--tag={}", plan.tag()),
+            format!("--compression={}", repo.compression),
+        ];
+        args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
+        args.extend(["--stdin".to_string(), format!("--stdin-filename={}", db.file_name())]);
+        let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+            Some("status") => op.progress(progress_of(data)),
+            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            _ => {}
+        };
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run_fed(target, &args, Some(&mut on_json), Some(&mut on_text), &dump, &op.cancel)
+            .await
+            .map_err(|err| {
+                if err.code.starts_with("dump_") {
+                    // A database that does not answer may answer at the next try.
+                    OpError::Failed {
+                        code: err.code.clone(),
+                        text: redact.apply(&err.text),
+                        retry: err.code == "dump_failed",
+                    }
+                } else {
+                    OpError::from(err)
+                }
+            })?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
+        }
+        Ok(())
+    }
+
     /// Retention on the repository, then copy to each replica and retention there; a replica's failure is a warning.
     async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         let forget = plan.forget && !self.protect_snapshots;
-        if forget {
+        if forget && self.keeps_all(repo).is_some() {
+            self.log(
+                op,
+                &format!("Retention not applied in {}: its storage is append-only", repo.name),
+                SOURCE_RESTIC,
+            );
+        } else if forget {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             op.phase("retention");
-            let removed = self.forget(op, plan, target).await?;
+            let removed = self.forget(op, plan, repo, target).await?;
             op.summary(|s| {
                 s.insert("forgot".into(), json!(removed));
             });
@@ -1488,8 +1723,23 @@ impl Engine {
         self.measure(op, repo, target).await?;
         let mut replicas = Vec::new();
         for replica_id in plan.replicas.iter().map(|r| &r.id) {
+            // A copy on a disk that is away waits for it to be plugged in: not a failure.
+            if let Some(name) = self.waits_for_disk(replica_id) {
+                self.log(
+                    op,
+                    &format!("Not copied to {name}: its disk is not plugged in"),
+                    SOURCE_RESTIC,
+                );
+                replicas.push(json!({"repo": replica_id, "ok": true, "waiting": "disk_absent"}));
+                continue;
+            }
             let result = async {
-                let (replica, replica_target) = self.repo(replica_id)?;
+                if let Some(name) = self.disk_not_mounted(replica_id).await {
+                    return Err(OpError::failed("disk_not_mounted", &name));
+                }
+                let (replica, mut replica_target) = self.repo(replica_id)?;
+                replica_target.low_priority = plan.low_priority;
+                self.wake(op, &replica.storage).await;
                 {
                     let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;
                     let _shared = self.shared(&[&repo.id, &replica.id], &op.cancel).await?;
@@ -1514,9 +1764,9 @@ impl Engine {
                     )
                     .await?;
                 }
-                if forget {
+                if forget && self.keeps_all(&replica).is_none() {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;
-                    self.forget(op, plan, &replica_target).await?;
+                    self.forget(op, plan, &replica, &replica_target).await?;
                 }
                 self.save_config(op, &replica, &replica_target).await?;
                 self.tested(&replica, true, "").await;
@@ -1626,7 +1876,7 @@ impl Engine {
                     ));
                 }
             }
-            if !self.protect_snapshots {
+            if self.keeps_all(repo).is_none() {
                 let _alone = self.exclusive(&repo.id, &op.cancel).await?;
                 let args = vec![
                     "forget".to_string(),
@@ -1670,12 +1920,19 @@ impl Engine {
     }
 
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    async fn forget(&self, op: &Operation, plan: &Plan, target: &Target) -> OpResult<u64> {
+    /// With deletions that wait (or some written down before), delayed_forget does it.
+    async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        let delay = self.delete_delay();
+        if delay > 0 || self.deletions.has(&repo.id) {
+            return self.delayed_forget(op, plan, repo, target, delay).await;
+        }
         let mut args = vec![
             "forget".to_string(),
             "--json".into(),
             format!("--tag={}", plan.tag()),
             "--group-by=".into(),
+            // A pinned snapshot is kept, whatever the counts.
+            format!("--keep-tag={PIN_TAG}"),
         ];
         args.extend(plan.retention.args());
         let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
@@ -1700,24 +1957,155 @@ impl Engine {
         Ok(removed)
     }
 
+    /// The retention when deletions wait: what restic would remove (a dry run) is written
+    /// down, due delay hours from now; only what waited its time, and was not kept, is
+    /// forgotten. How many were removed; the summary says how many wait.
+    async fn delayed_forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target, delay: i64) -> OpResult<u64> {
+        let mut args = vec![
+            "forget".to_string(),
+            "--json".into(),
+            "--dry-run".into(),
+            format!("--tag={}", plan.tag()),
+            "--group-by=".into(),
+            // A pinned snapshot is kept, whatever the counts.
+            format!("--keep-tag={PIN_TAG}"),
+        ];
+        args.extend(plan.retention.args());
+        let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(
+                &code_of(outcome.exit_code, "forget_failed"),
+                &outcome.error_text(),
+            ));
+        }
+        let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
+        let remove: Vec<String> = groups
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.get("remove").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let now = now_seconds();
+        let marked = self
+            .deletions
+            .retention(&repo.id, &plan.id, &remove, now, delay)
+            .await
+            .map_err(|failure| OpError::failed(failure.code, &failure.text))?;
+        if !marked.now.is_empty() {
+            let mut args = vec!["forget".to_string(), "--".into()];
+            args.extend(marked.now.iter().cloned());
+            self.restic(op, target, &args, None, None).await?;
+            if let Err(err) = self.deletions.done(&repo.id, &marked.now).await {
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+            }
+        }
+        let removed = marked.now.len() as u64;
+        let text = match marked.next {
+            Some(next) => format!(
+                "Retention: {removed} snapshots removed, {} waiting to be deleted (the first after {})",
+                marked.waiting,
+                local_time(next)
+            ),
+            None => format!("Retention: {removed} snapshots removed"),
+        };
+        self.log(op, &text, SOURCE_RESTIC);
+        if marked.added > 0 && delay > 0 {
+            self.delayed(repo, marked.added, now + delay * 3600);
+        }
+        op.summary(|s| {
+            s.insert("delayed".into(), json!(marked.waiting));
+        });
+        Ok(removed)
+    }
+
+    /// Of the snapshots ids that a queued deletion names, those still to delete: their wait
+    /// is over, nobody kept them, and they are in the repository (the deletions of those
+    /// gone end here).
+    async fn chosen_due(&self, op: &Operation, repo: &Repo, target: &Target, ids: &[String]) -> OpResult<Vec<String>> {
+        let due: Vec<String> = self
+            .deletions
+            .chosen_due(&repo.id, now_seconds())
+            .into_iter()
+            .filter(|d| ids.iter().any(|i| same_snapshot(d, i)))
+            .collect();
+        if due.is_empty() {
+            return Ok(due);
+        }
+        let listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        // A pinned snapshot is not deleted: its deletion ends here, as that of one gone.
+        let there: Vec<&str> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| !is_pinned(s))
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .collect();
+        let (present, gone): (Vec<String>, Vec<String>) =
+            due.into_iter().partition(|d| there.iter().any(|t| same_snapshot(d, t)));
+        if !gone.is_empty() {
+            self.log(
+                op,
+                &format!("{} snapshots to delete are no longer there, or are pinned", gone.len()),
+                SOURCE_RESTIC,
+            );
+            if let Err(err) = self.deletions.done(&repo.id, &gone).await {
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+            }
+        }
+        Ok(present)
+    }
+
     // ---- other operations ----
 
-    /// forget with a plan's retention, alone; or of the snapshots chosen in the page (params snapshots).
+    /// forget with a plan's retention, alone; or of the snapshots chosen in the page (params
+    /// snapshots), at once, or when they waited their time (params delayed: those not kept).
     async fn forget_op(&self, op: &Operation) -> OpResult<()> {
         if self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
         }
-        let chosen: Option<Vec<String>> = lock(&op.params)
+        let params = lock(&op.params).clone();
+        let chosen: Option<Vec<String>> = params
             .get("snapshots")
             .and_then(Value::as_array)
             .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect());
         if let Some(ids) = chosen {
+            let delayed = params.get("delayed").and_then(Value::as_bool).unwrap_or(false);
+            // Deletions wait: one chosen in the page is written down first (the API does).
+            if !delayed && self.delete_delay() > 0 {
+                return Err(OpError::failed("deletions_delayed", ""));
+            }
             let (repo, target) = self.repo(&op.repo)?;
+            if let Some(code) = self.keeps_all(&repo) {
+                return Err(OpError::failed(code, ""));
+            }
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             self.start(op);
-            let mut args = vec!["forget".to_string(), "--".into()];
-            args.extend(ids.iter().cloned());
-            self.restic(op, &target, &args, None, None).await?;
+            let ids = if delayed {
+                self.chosen_due(op, &repo, &target, &ids).await?
+            } else {
+                let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+                let pinned = listed.as_array().into_iter().flatten().any(|s| {
+                    is_pinned(s)
+                        && s.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| ids.iter().any(|i| same_snapshot(i, id)))
+                });
+                if pinned {
+                    return Err(OpError::failed("snapshot_pinned", ""));
+                }
+                ids
+            };
+            if !ids.is_empty() {
+                let mut args = vec!["forget".to_string(), "--".into()];
+                args.extend(ids.iter().cloned());
+                self.restic(op, &target, &args, None, None).await?;
+                if let Err(err) = self.deletions.done(&repo.id, &ids).await {
+                    self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+                }
+            }
             op.summary(|s| {
                 s.insert("forgot".into(), json!(ids.len()));
             });
@@ -1737,12 +2125,185 @@ impl Engine {
             return Err(OpError::failed("retention_empty", ""));
         }
         let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);
-        let removed = self.forget(op, &plan, &target).await?;
+        let removed = self.forget(op, &plan, &repo, &target).await?;
         op.summary(|s| {
             s.insert("forgot".into(), json!(removed));
         });
+        Ok(())
+    }
+
+    /// Pin or unpin a snapshot (params snapshot, pinned): the tag config::PIN_TAG is added
+    /// to it, or taken away, in the repository asked and in the others of its plan, where
+    /// the same backup was copied.
+    ///
+    /// restic writes a snapshot with another tag as a new one (a new ID, its first ID kept
+    /// as "original") and removes the old; a copy keeps the first ID of its source the same
+    /// way. So the same backup is found in each repository by that first ID. A replica left
+    /// as it was would get the snapshot copied again at the next backup, as a second one.
+    /// A repository that cannot be changed now (its storage refuses deletions, its disk is
+    /// away, it does not answer) is a warning, never a failure of the one asked.
+    async fn pin(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let params = lock(&op.params).clone();
+        let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+        let asked = snapshot_id(params.get("snapshot").and_then(Value::as_str))
+            .filter(|id| id != "latest")
+            .ok_or_else(|| OpError::failed("snapshot_invalid", ""))?;
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let first = {
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            self.start(op);
+            let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+            let found = listed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|s| {
+                    s.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| same_snapshot(id, &asked))
+                })
+                .cloned()
+                .ok_or_else(|| OpError::failed("snapshot_unknown", &asked))?;
+            // The configuration's own snapshots are not a plan's: nothing to keep or let go.
+            if has_tag(&found, CONFIG_TAG) {
+                return Err(OpError::failed("snapshot_invalid", ""));
+            }
+            let first = first_id(&found).to_string();
+            self.set_pin(op, &target, &[found], pinned).await?;
+            first
+        };
+        let mut changed = 1;
+        let others: Vec<Repo> = self
+            .store
+            .config()
+            .repos
+            .iter()
+            .filter(|r| r.plan == repo.plan && r.id != repo.id)
+            .cloned()
+            .collect();
+        for other in others {
+            let result = async {
+                if let Some(name) = self.waits_for_disk(&other.id) {
+                    return Err(OpError::failed("disk_absent", &name));
+                }
+                if let Some(code) = self.keeps_all(&other) {
+                    return Err(OpError::failed(code, ""));
+                }
+                let (other, other_target) = self.repo(&other.id)?;
+                self.wake(op, &other.storage).await;
+                let _alone = self.exclusive(&other.id, &op.cancel).await?;
+                let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
+                let same: Vec<Value> = listed
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| first_id(s) == first && !has_tag(s, CONFIG_TAG))
+                    .cloned()
+                    .collect();
+                self.set_pin(op, &other_target, &same, pinned).await?;
+                Ok(same.len())
+            }
+            .await;
+            match result {
+                Ok(count) => changed += count,
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    self.log(
+                        op,
+                        &format!("Not done in {}: {} {}", other.name, err.code(), err.text()),
+                        SOURCE_RESTIC,
+                    );
+                    op.warn("pin_replica_failed", &other.name);
+                }
+            }
+        }
+        op.summary(|s| {
+            s.insert("pinned".into(), json!(pinned));
+            s.insert("snapshots".into(), json!(changed));
+        });
+        Ok(())
+    }
+
+    /// Make the plan's own the snapshots of its repository that it did not make (those of an
+    /// imported repository): its tag is added to them, and the tag of another QuickRest
+    /// plan taken away, so its retention counts them and its copies take them. Until then
+    /// they are left alone: no retention removes them. How many, in the summary.
+    ///
+    /// restic writes each again with a new ID and removes the old, so nothing is adopted
+    /// where nothing may be removed. The configuration's own snapshots are no plan's.
+    async fn adopt(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+        let others: Vec<&Value> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag))
+            .collect();
+        // The tags of plans that are no more (another install's), taken away with it.
+        let mut stale: Vec<&str> = others
+            .iter()
+            .filter_map(|s| s.get("tags").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|t| t.starts_with(config::PLAN_TAG_PREFIX))
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        let ids: Vec<&str> = others.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect();
+        for chunk in ids.chunks(ADOPT_CHUNK) {
+            let mut args = vec!["tag".to_string(), format!("--add={tag}")];
+            args.extend(stale.iter().map(|t| format!("--remove={t}")));
+            args.push("--".into());
+            args.extend(chunk.iter().map(|id| (*id).to_string()));
+            self.restic(op, &target, &args, None, None).await?;
+        }
+        self.log(op, &format!("{} snapshots are now the plan's", ids.len()), SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("adopted".into(), json!(ids.len()));
+        });
+        Ok(())
+    }
+
+    /// Add the pin tag to snapshots of a repository, or take it away; those that have it
+    /// already (or not) are left as they are, so their IDs do not change for nothing.
+    async fn set_pin(&self, op: &Operation, target: &Target, snapshots: &[Value], pinned: bool) -> OpResult<()> {
+        let ids: Vec<String> = snapshots
+            .iter()
+            .filter(|s| is_pinned(s) != pinned)
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec![
+            "tag".to_string(),
+            format!("--{}={PIN_TAG}", if pinned { "add" } else { "remove" }),
+            "--".into(),
+        ];
+        args.extend(ids);
+        self.restic(op, target, &args, None, None).await?;
         Ok(())
     }
 
@@ -1762,6 +2323,149 @@ impl Engine {
         Ok(())
     }
 
+    /// Wake the machine of a repository's storage before the operation uses it (wake).
+    async fn wake_repo(&self, op: &Operation, repo_id: &str) {
+        let storage = self.store.config().repo(repo_id).map(|r| r.storage.clone());
+        if let Some(storage) = storage {
+            self.wake(op, &storage).await;
+        }
+    }
+
+    /// Wake the machine of a storage (Wake-on-LAN) before the operation uses it, when it has a
+    /// MAC and was not woken in the last WAKE_FRESH, and wait until it answers (at most its
+    /// wake_wait). A machine that does not answer is logged; the operation goes on and fails
+    /// if it must. Every storage an operation uses is woken: its repository's, the one a plan
+    /// reads its files from, and each replica's.
+    async fn wake(&self, op: &Operation, storage_id: &str) {
+        let Some(storage) = self.store.config().storage(storage_id).cloned() else {
+            return;
+        };
+        let Some(mac) = crate::wake::parse_mac(&storage.wake_mac) else {
+            return;
+        };
+        if lock(&self.woken).get(&storage.id).is_some_and(|at| at.elapsed() < WAKE_FRESH) {
+            return;
+        }
+        let broadcast = storage.wake_broadcast.parse().unwrap_or(std::net::Ipv4Addr::BROADCAST);
+        if let Err(err) = crate::wake::send(mac, broadcast) {
+            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_RESTIC);
+            return;
+        }
+        self.log(op, &format!("Waking {} ({})", storage.name, storage.wake_mac), SOURCE_RESTIC);
+        let wait = Duration::from_secs(u64::try_from(storage.wake_wait).unwrap_or(0));
+        if crate::wake::wait_for(storage.wake_address(), wait, &op.cancel).await {
+            lock(&self.woken).insert(storage.id.clone(), std::time::Instant::now());
+            self.log(op, &format!("{} is awake", storage.name), SOURCE_RESTIC);
+        } else {
+            self.log(
+                op,
+                &format!("{} did not answer within {}s", storage.name, storage.wake_wait),
+                SOURCE_RESTIC,
+            );
+        }
+    }
+
+    /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
+    async fn prune(&self, op: &Operation) -> OpResult<()> {
+        if let Some(code) = self.store.config().repo(&op.repo).and_then(|r| self.keeps_all(r)) {
+            return Err(OpError::failed(code, ""));
+        }
+        let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
+        let args = prune_args(budget);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.simple(op, PRUNE, &args, true).await
+    }
+
+    /// The maintenance of a repository on an append-only storage: the plan's retention and a
+    /// prune, through a login that may delete, typed in the page and kept in memory only. A
+    /// REST server is reached at the maintenance address (a second server without
+    /// --append-only) with that login; an rclone storage with the options typed over its own
+    /// (RCLONE_CONFIG_<REMOTE>_<OPTION>, which rclone reads before rclone.conf).
+    async fn maintain(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, mut target) = self.repo(&op.repo)?;
+        let config = self.store.config();
+        let storage = config
+            .storage(&repo.storage)
+            .cloned()
+            .ok_or_else(|| OpError::failed("storage_unknown", ""))?;
+        let plan = config
+            .plan(&repo.plan)
+            .cloned()
+            .ok_or_else(|| OpError::failed("plan_unknown", ""))?;
+        let params = lock(&op.params).clone();
+        let login: BTreeMap<String, String> = params
+            .get("login")
+            .and_then(Value::as_object)
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let login = self.maintenance_login(&storage, login).await?;
+        maintenance_target(
+            &storage,
+            &repo,
+            &mut target,
+            params.get("address").and_then(Value::as_str),
+            &login,
+        )?;
+        let retention =
+            params.get("retention").and_then(Value::as_bool).unwrap_or(false) && plan.forget && !plan.retention.empty();
+        let prune = params.get("prune").and_then(Value::as_bool).unwrap_or(false);
+        let _slot = self.slot(PRUNE, &[&repo.storage], &op.cancel).await?;
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        self.log(
+            op,
+            &format!("Maintenance of {} with a login typed now", repo.name),
+            SOURCE_RESTIC,
+        );
+        if retention {
+            op.phase("retention");
+            let removed = self.forget(op, &plan, &repo, &target).await?;
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(removed));
+            });
+        }
+        if prune {
+            op.phase("prune");
+            self.restic(op, &target, &prune_args(repo.prune_budget), None, None).await?;
+        }
+        Ok(())
+    }
+
+    /// The login typed for a maintenance as the storage's programs want it: for an rclone
+    /// storage, each option rclone keeps obscured (its passwords: SFTP's, WebDAV's, SMB's)
+    /// is obscured. rclone reveals such a value wherever it reads it, its environment
+    /// included: given as typed, the login would never work.
+    async fn maintenance_login(
+        &self,
+        storage: &crate::config::Storage,
+        mut login: BTreeMap<String, String>,
+    ) -> OpResult<BTreeMap<String, String>> {
+        if storage.kind != "rclone" {
+            return Ok(login);
+        }
+        for (name, value) in &mut login {
+            if value.is_empty() || !crate::providers::obscured(&storage.rclone_type, name) {
+                continue;
+            }
+            let (rclone, _) = self
+                .sources
+                .get()
+                .ok_or_else(|| OpError::failed("rclone_failed", "rclone is not set"))?;
+            *value = rclone
+                .obscure(value)
+                .await
+                .map_err(|err| OpError::failed(err.code, "rclone cannot obscure the password typed"))?;
+        }
+        Ok(login)
+    }
+
     /// A command of the restic console on a repository, alone on it. The words are checked
     /// again here, whoever queued them. Its output goes to the operation's log only (the
     /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
@@ -1777,6 +2481,13 @@ impl Engine {
             return Err(OpError::failed("snapshots_protected", ""));
         }
         let (repo, target) = self.repo(&op.repo)?;
+        if writes && let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        // Deletions wait: the console deletes no snapshot, it would not wait.
+        if crate::console::deletes_snapshots(&args) && self.delete_delay() > 0 {
+            return Err(OpError::failed("deletions_delayed", ""));
+        }
         // A prune or a check typed here keeps to the storage's places, as a queued one does.
         let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
         let _slot = self.slot(heavy, &[&repo.storage], &op.cancel).await?;
@@ -1866,7 +2577,41 @@ impl Engine {
         let history = Arc::clone(&self.history);
         let key = format!("stats:{}", repo.id);
         let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(stored).to_string())).await;
+        self.measure_space(&repo.storage).await;
         Ok(())
+    }
+
+    /// Ask an rclone storage how much room it has (rclone about), at most every SPACE_EVERY,
+    /// for the forecast of when it is full: kept in history.db as space:<storage>, with when.
+    /// A backend that cannot tell, or a failure, leaves the last measure as it is.
+    async fn measure_space(&self, storage: &str) {
+        let Some((rclone, _)) = self.sources.get().cloned() else {
+            return;
+        };
+        let Some(remote) = self.store.config().remote(storage).cloned() else {
+            return;
+        };
+        let key = format!("space:{storage}");
+        let history = Arc::clone(&self.history);
+        let read = key.clone();
+        let last = tokio::task::spawn_blocking(move || history.get_meta(&read))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if last
+            .and_then(|l| l.get("at").and_then(Value::as_f64))
+            .is_some_and(|at| history::now() - at < SPACE_EVERY)
+        {
+            return;
+        }
+        let Ok(mut space) = rclone.about(&remote).await else {
+            return;
+        };
+        space.insert("at".into(), json!(history::now()));
+        let history = Arc::clone(&self.history);
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(space).to_string())).await;
     }
 
     /// restic restore of paths of a snapshot into a new folder inside a restore root.
@@ -2314,6 +3059,39 @@ fn estimate(data: &Value, files: &str, bytes: &str) -> Option<Map<String, Value>
 }
 
 // ---------------------------
+//   has_tag
+// ---------------------------
+/// Whether a snapshot, as restic lists it, has a tag.
+fn has_tag(snapshot: &Value, tag: &str) -> bool {
+    snapshot
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().any(|t| t == tag))
+}
+
+// ---------------------------
+//   is_pinned
+// ---------------------------
+/// Whether a snapshot, as restic lists it, is pinned.
+pub fn is_pinned(snapshot: &Value) -> bool {
+    has_tag(snapshot, PIN_TAG)
+}
+
+// ---------------------------
+//   first_id
+// ---------------------------
+/// The ID a snapshot had when its backup was made: restic keeps it as "original" when the
+/// snapshot is written again (a tag changed) or copied to another repository; else its ID.
+fn first_id(snapshot: &Value) -> &str {
+    snapshot
+        .get("original")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| snapshot.get("id").and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
+// ---------------------------
 //   snapshot_list_key
 // ---------------------------
 /// The meta key of a repository's cached snapshot list in history.db.
@@ -2366,6 +3144,79 @@ fn progress_of(data: &Value) -> Map<String, Value> {
     progress
 }
 
+// ---------------------------
+//   maintenance_target
+// ---------------------------
+/// Point target, a repository's own, at where its storage lets a maintenance delete: a REST
+/// server's maintenance address (address, else the one saved, else its own) with the login
+/// typed (user, password); an rclone storage with the provider's options typed (its
+/// credentials) over its own. The code of what is wrong with the login otherwise.
+fn maintenance_target(
+    storage: &crate::config::Storage,
+    repo: &Repo,
+    target: &mut Target,
+    address: Option<&str>,
+    login: &BTreeMap<String, String>,
+) -> OpResult<()> {
+    let invalid = |code: &str| OpError::failed(code, "");
+    if !storage.append_only {
+        return Err(invalid("not_append_only"));
+    }
+    match storage.kind.as_str() {
+        "rest" => {
+            let address = address
+                .filter(|a| !a.is_empty())
+                .or(Some(storage.maintenance_location.as_str()).filter(|a| !a.is_empty()))
+                .unwrap_or(&storage.location);
+            if crate::config::maintenance_address_problem(address).is_some() {
+                return Err(invalid("location_invalid"));
+            }
+            let base = format!("rest:{}/", storage.location.trim_end_matches('/'));
+            let path = repo.url.strip_prefix(&base).ok_or_else(|| invalid("location_invalid"))?;
+            target.url = format!("rest:{}/{path}", address.trim_end_matches('/'));
+            for name in crate::config::REST_ENV {
+                target.env.remove(*name);
+            }
+            for (key, name) in [("user", crate::config::REST_ENV[0]), ("password", crate::config::REST_ENV[1])] {
+                if let Some(value) = login.get(key).filter(|v| !v.is_empty()) {
+                    target.env.insert((*name).to_string(), value.clone());
+                }
+            }
+        }
+        "rclone" => {
+            let provider = crate::providers::find(&storage.rclone_type).ok_or_else(|| invalid("storage_unknown"))?;
+            let allowed: Vec<&str> = provider.plain().into_iter().chain(provider.secrets()).collect();
+            for (name, value) in login {
+                if !allowed.contains(&name.as_str()) {
+                    return Err(invalid("option_not_allowed"));
+                }
+                target.env.insert(
+                    format!(
+                        "RCLONE_CONFIG_{}_{}",
+                        storage.id.to_ascii_uppercase(),
+                        name.to_ascii_uppercase()
+                    ),
+                    value.clone(),
+                );
+            }
+        }
+        _ => return Err(invalid("append_only_not_here")),
+    }
+    Ok(())
+}
+
+// ---------------------------
+//   prune_args
+// ---------------------------
+/// restic's words for a prune that rewrites at most budget GiB (0: no limit).
+fn prune_args(budget: i64) -> Vec<String> {
+    let mut args = vec!["prune".to_string()];
+    if budget > 0 {
+        args.push(format!("--max-repack-size={budget}G"));
+    }
+    args
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2386,7 +3237,7 @@ mod tests {
             dir,
             &disk,
             "main",
-            json!({"retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}}),
+            json!({"retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "prune_budget": 50}),
         )
         .await;
         let repo = store.config().repo(&plan.id).unwrap().clone();
@@ -2437,6 +3288,369 @@ mod tests {
             other.push_log(&n.to_string(), false);
         }
         assert!(!other.summary.contains_key("log_dropped"));
+    }
+
+    /// A storage with Wake-on-LAN is woken before an operation, then not again for WAKE_FRESH.
+    #[tokio::test]
+    async fn wakes_the_storage_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, _) = setup(dir.path()).await;
+        let storage = engine.store.config().repo(&repo).unwrap().storage.clone();
+        let mut data = serde_json::to_value(engine.store.config().storage(&storage).unwrap()).unwrap();
+        data["wake_mac"] = json!("02:00:00:00:00:01");
+        data["wake_broadcast"] = json!("127.0.0.1");
+        data["wake_wait"] = json!(10);
+        engine.store.save_storage(Some(&storage), &data).await.unwrap();
+        let first = run(&engine, UNLOCK, &repo, None, Value::Null).await;
+        let log = first.with_log()["log"].to_string();
+        assert!(
+            log.contains("Waking disk (02:00:00:00:00:01)") && log.contains("disk is awake"),
+            "{log}"
+        );
+        let again = run(&engine, UNLOCK, &repo, None, Value::Null).await;
+        assert!(!again.with_log()["log"].to_string().contains("Waking"));
+    }
+
+    /// A replica on another storage with Wake-on-LAN: that storage is woken before the copy.
+    #[tokio::test]
+    async fn wakes_the_storage_of_a_replica() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let nas = local_storage(&store, dir.path(), "nas").await;
+        let mut data = serde_json::to_value(store.config().storage(&nas).unwrap()).unwrap();
+        data["wake_mac"] = json!("02:00:00:00:00:02");
+        data["wake_broadcast"] = json!("127.0.0.1");
+        data["wake_wait"] = json!(10);
+        store.save_storage(Some(&nas), &data).await.unwrap();
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": nas, "path": "copy"}]);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        let log = op.with_log()["log"].to_string();
+        let (waking, copying) = (log.find("Waking nas (02:00:00:00:00:02)"), log.find("Copying to"));
+        assert!(waking.is_some() && waking < copying, "{log}");
+        assert!(!log.contains("Waking disk"), "{log}");
+    }
+
+    /// A plan of a database streams its dump into the repository as one file, with the
+    /// password in the dump's environment only; a dump that fails saves nothing.
+    #[tokio::test]
+    async fn backs_up_database_dumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+        for (name, from) in [
+            ("pg_dump", "pg_dump"),
+            ("pg_dumpall", "pg_dump"),
+            ("mysqldump", "pg_dump"),
+            ("runuser", "runuser"),
+            ("docker", "docker"),
+        ] {
+            std::fs::copy(fakes.join(from), bin.join(name)).unwrap();
+        }
+        let at = |name: &str| bin.join(name).to_string_lossy().into_owned();
+        engine.store.set_dump_programs(crate::dbdump::Programs {
+            pg_dump: at("pg_dump"),
+            pg_dumpall: at("pg_dumpall"),
+            mysqldump: at("mysqldump"),
+            docker: at("docker"),
+            runuser: at("runuser"),
+            ..crate::dbdump::Programs::default()
+        });
+        let disk = engine.store.config().storages[0].id.clone();
+        let plan = crate::store::tests::plan_on(
+            &engine.store,
+            dir.path(),
+            &disk,
+            "db",
+            json!({"database": {"kind": "postgresql", "name": "nextcloud", "os_user": "postgres"}, "db_password": "db-pw-123"}),
+        )
+        .await;
+        assert!(plan.paths.is_empty());
+        assert_eq!(engine.store.vault().db_password(&plan.id), "db-pw-123");
+        let repo = plan.id.clone();
+        let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+        let init = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        assert!(
+            log.contains("Dumping nextcloud (postgresql) into postgresql-nextcloud.sql"),
+            "{log}"
+        );
+        assert!(!log.contains("db-pw-123"), "{log}");
+        let stored = |name: &str| {
+            std::fs::read_dir(dir.path().join("repos/disk/db/data"))
+                .unwrap()
+                .map(|e| e.unwrap().path().join(name))
+                .filter(|p| p.exists())
+                .map(|p| std::fs::read_to_string(p).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let dumps = stored("postgresql-nextcloud.sql");
+        assert_eq!(dumps.len(), 1);
+        // As postgres, the password in its environment only, never restic's.
+        assert!(
+            dumps[0].starts_with(
+                "-- as postgres\n-- pg_dump --no-password --dbname=nextcloud\n-- environment: PGPASSWORD db-pw-123"
+            ),
+            "{}",
+            dumps[0]
+        );
+        assert!(dumps[0].contains("INSERT INTO t VALUES (99);"));
+        // The restore test reads the dump back (there is no file here to compare it with).
+        let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+
+        // A dump that fails half-way: nothing saved, the server's words in the error.
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan.id).unwrap()).unwrap();
+        document["database"]["name"] = json!("broken");
+        document["retries"] = json!(0);
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("dump_failed"), "{:?}", op.with_log());
+        assert!(
+            op.with_log()["error"]
+                .as_str()
+                .unwrap()
+                .contains("database \"broken\" does not exist")
+        );
+        assert!(stored("postgresql-broken.sql").is_empty());
+
+        // MySQL in a Docker container: every database, the password passed by name.
+        document["database"] = json!({"kind": "mysql", "runtime": "docker", "container": "db-1", "user": "root"});
+        document["db_password"] = json!("my-pw");
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let dumps = stored("mysql-db-1-all-databases.sql");
+        assert!(
+            dumps[0].starts_with("-- container db-1 \n-- mysqldump --single-transaction"),
+            "{}",
+            dumps[0]
+        );
+        assert!(
+            dumps[0].contains("--all-databases\n-- environment: MYSQL_PWD my-pw"),
+            "{}",
+            dumps[0]
+        );
+        // A container that is not running.
+        document["database"]["container"] = json!("stopped");
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert!(op.with_log()["error"].as_str().unwrap().contains("is not running"));
+        // No program to dump with.
+        document["database"] = json!({"kind": "mariadb"});
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(
+            op.status(),
+            SUCCESS,
+            "mysqldump stands in for mariadb-dump: {:?}",
+            op.with_log()
+        );
+        // Back to folders: the password is dropped.
+        document["database"] = Value::Null;
+        document["paths"] = json!([dir.path().join("data").to_string_lossy()]);
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        assert_eq!(engine.store.vault().db_password(&plan.id), "");
+    }
+
+    /// Whether this machine lets a user make a mount namespace in a user namespace of its own
+    /// (some systems forbid it): the backups from snapshots run in one in the tests.
+    async fn user_namespaces() -> bool {
+        let mut command = tokio::process::Command::new("/bin/true");
+        crate::fssnap::tests::user_binds().apply(command.as_std_mut());
+        command.status().await.is_ok_and(|s| s.success())
+    }
+
+    /// A backup reads its folders from snapshots of their filesystems, bound over them in
+    /// restic's namespace: the paths in the repository are the folders', the leftovers of an
+    /// interrupted run are removed first, and the snapshots after.
+    #[tokio::test]
+    async fn backs_up_from_snapshots() {
+        if !user_namespaces().await {
+            eprintln!("no user namespaces here: the backup from snapshots is not tried");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let data = dir.path().join("data");
+        let pool = data.join("pool");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join("db.bin"), "live").unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+        for name in ["zfs", "btrfs"] {
+            std::fs::copy(fakes.join(name), bin.join(name)).unwrap();
+        }
+        std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
+        // Two subvolumes inside the btrfs folder, one read-only: a snapshot of the folder
+        // leaves them empty, so each is read from its own (or, read-only, as it is).
+        for (name, file) in [("nested", "file.txt"), ("frozen", "old.txt"), ("frozen", ".readonly")] {
+            std::fs::create_dir_all(data.join(name)).unwrap();
+            std::fs::write(data.join(name).join(file), "inside").unwrap();
+        }
+        std::fs::write(
+            bin.join("subvolumes.txt"),
+            format!(
+                "ID 257 gen 9 top level 5 path nested\nID 258 gen 9 top level 5 path frozen\n\
+                 ID 259 gen 9 top level 5 path {}/quickrest-{plan}-7\n",
+                crate::fssnap::SNAPSHOT_DIR
+            ),
+        )
+        .unwrap();
+        let mountinfo = dir.path().join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n3 2 0:3 / {} rw - zfs tank/pool rw\n",
+                data.display(),
+                pool.display()
+            ),
+        )
+        .unwrap();
+        engine.store.set_snapshot_tools(crate::fssnap::Tools {
+            zfs: bin.join("zfs").to_string_lossy().into_owned(),
+            btrfs: bin.join("btrfs").to_string_lossy().into_owned(),
+            mountinfo,
+            namespace: true,
+            zfs_device: bin.clone(),
+            user_ns: true,
+            plain_subvolumes: true,
+        });
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["fs_snapshot"] = json!(true);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        // Left by a backup cut by a crash.
+        let left = data.join(crate::fssnap::SNAPSHOT_DIR).join(format!("quickrest-{plan}-7"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(pool.join(format!(".zfs/snapshot/quickrest-{plan}-6"))).unwrap();
+
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Removed 2 snapshots left by an interrupted backup"), "{log}");
+        assert!(
+            log.contains("from the btrfs snapshot") && log.contains("from the ZFS snapshot tank/pool@"),
+            "{log}"
+        );
+        assert!(log.contains("Snapshots removed"), "{log}");
+        // Read from the snapshots, at the folders' own paths.
+        let snapshot = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.join(data.strip_prefix("/").unwrap()).exists())
+            .unwrap();
+        let stored = |path: &std::path::Path| snapshot.join(path.strip_prefix("/").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(stored(&data.join("BTRFS.txt"))).unwrap(),
+            "from the btrfs snapshot"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stored(&pool.join("ZFS.txt"))).unwrap(),
+            "from the zfs snapshot"
+        );
+        assert_eq!(std::fs::read_to_string(stored(&pool.join("db.bin"))).unwrap(), "live");
+        // The subvolumes inside are in the backup: one from its own snapshot, the
+        // read-only one as it is.
+        assert_eq!(
+            std::fs::read_to_string(stored(&data.join("nested/file.txt"))).unwrap(),
+            "inside"
+        );
+        assert!(stored(&data.join("nested/BTRFS.txt")).exists());
+        assert_eq!(
+            std::fs::read_to_string(stored(&data.join("frozen/old.txt"))).unwrap(),
+            "inside"
+        );
+        assert!(!stored(&data.join("frozen/BTRFS.txt")).exists());
+        assert!(log.contains("a read-only subvolume does not change"), "{log}");
+        assert_eq!(
+            std::fs::read_dir(data.join("nested").join(crate::fssnap::SNAPSHOT_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
+        // Nothing left, nothing changed outside restic's namespace.
+        assert_eq!(std::fs::read_dir(data.join(crate::fssnap::SNAPSHOT_DIR)).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(pool.join(".zfs/snapshot")).unwrap().count(), 0);
+        assert!(!data.join("BTRFS.txt").exists());
+        let calls = std::fs::read_to_string(bin.join("tools.log")).unwrap();
+        assert!(
+            calls.contains(&format!("zfs snapshot tank/pool@quickrest-{plan}-{}", op.id)),
+            "{calls}"
+        );
+        assert!(calls.contains("btrfs subvolume snapshot -r"), "{calls}");
+
+        // Staying on one filesystem: the ZFS dataset inside is not snapshotted.
+        document["one_file_system"] = json!(true);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        std::fs::remove_file(bin.join("tools.log")).unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert!(
+            !std::fs::read_to_string(bin.join("tools.log"))
+                .unwrap()
+                .contains("zfs snapshot")
+        );
+
+        // A snapshot that cannot be taken fails the backup, and what was taken is removed.
+        std::fs::write(bin.join("zfs.json"), json!({"fail": pool}).to_string()).unwrap();
+        let info = dir.path().join("mountinfo");
+        let text = std::fs::read_to_string(&info).unwrap().replace("tank/pool", "fail");
+        std::fs::write(&info, text).unwrap();
+        document["one_file_system"] = json!(false);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"));
+        assert!(op.with_log()["log"].to_string().contains("dataset is busy"));
+
+        // A folder on a filesystem without snapshots: refused when saved.
+        std::fs::write(&info, "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
+        assert!(format!("{err:?}").contains("snapshot_unsupported"), "{err:?}");
+    }
+
+    /// A plan that backs up from snapshots is refused when saved where the service may not
+    /// make a mount namespace (the packaged sandbox): said then, not at the first backup.
+    #[tokio::test]
+    async fn snapshots_need_what_the_install_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let data = dir.path().join("data");
+        let mountinfo = dir.path().join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n",
+                data.display()
+            ),
+        )
+        .unwrap();
+        engine.store.set_snapshot_tools(crate::fssnap::Tools {
+            btrfs: "/bin/btrfs".into(),
+            mountinfo,
+            ..Default::default()
+        });
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["fs_snapshot"] = json!(true);
+        let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
+        assert!(format!("{err:?}").contains("snapshot_no_namespace"), "{err:?}");
+    }
+
+    #[test]
+    fn prune_budget() {
+        assert_eq!(prune_args(0), vec!["prune"]);
+        assert_eq!(prune_args(50), vec!["prune", "--max-repack-size=50G"]);
     }
 
     /// A repository's snapshot list is kept until an operation that may change it ends;
@@ -2541,6 +3755,351 @@ mod tests {
         assert_eq!(chosen.row().summary.unwrap()["forgot"], 1);
     }
 
+    /// A pinned snapshot outlives the retention in the plan's repository and in its replica,
+    /// where it is the same snapshot and not a second copy; it is not deleted by hand; once
+    /// unpinned the retention removes it. Nothing is pinned with PROTECT_SNAPSHOTS.
+    #[tokio::test]
+    async fn pinned_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+        let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+        let replica = saved.replicas[0].id.clone();
+        let target_of = |id: &str| store.target(store.config().repo(id).unwrap(), None).unwrap();
+        let init = engine
+            .restic
+            .run(
+                &target_of(&replica),
+                &["init".into()],
+                None,
+                None,
+                None,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        // The plan's snapshots of a repository: (ID, first ID, pinned), oldest first.
+        let listed = async |id: &str| {
+            let list = engine
+                .restic
+                .json(&target_of(id), &["snapshots"], &CancellationToken::new())
+                .await
+                .unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| !has_tag(s, CONFIG_TAG))
+                .map(|s| (s["id"].as_str().unwrap().to_string(), first_id(s).to_string(), is_pinned(s)))
+                .collect::<Vec<_>>()
+        };
+        let backup = async || {
+            let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        };
+        backup().await;
+        let first = listed(&repo).await[0].0.clone();
+        // Pinned in both repositories; a second time changes nothing.
+        let op = run(&engine, PIN, &repo, None, json!({"snapshot": &first[..8], "pinned": true})).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap(), json!({"pinned": true, "snapshots": 2}));
+        let pinned = listed(&repo).await[0].clone();
+        assert_eq!((pinned.1.as_str(), pinned.2), (first.as_str(), true));
+        assert_ne!(pinned.0, first);
+        let again = run(&engine, PIN, &repo, None, json!({"snapshot": pinned.0, "pinned": true})).await;
+        assert_eq!(again.status(), SUCCESS);
+        assert_eq!(listed(&repo).await[0].0, pinned.0);
+        // The retention keeps two, and the pinned one besides, here and in the replica.
+        for _ in 0..3 {
+            backup().await;
+        }
+        for id in [&repo, &replica] {
+            let now = listed(id).await;
+            assert_eq!(now.len(), 3, "{id}: {now:?}");
+            assert_eq!(now.iter().filter(|s| s.2).count(), 1, "{id}: {now:?}");
+            assert!(now[0].2 && now[0].1 == first, "{id}: {now:?}");
+        }
+        // Not deleted by hand, alone or among others.
+        let other = listed(&repo).await[1].0.clone();
+        let forget = run(&engine, FORGET, &repo, None, json!({"snapshots": [other, pinned.0]})).await;
+        assert_eq!(forget.error_code().as_deref(), Some("snapshot_pinned"));
+        assert!(listed(&repo).await.iter().any(|s| s.0 == pinned.0));
+        // A snapshot that is not there, and the configuration's own.
+        let unknown = run(
+            &engine,
+            PIN,
+            &repo,
+            None,
+            json!({"snapshot": "0123456789abcdef", "pinned": true}),
+        )
+        .await;
+        assert_eq!(unknown.error_code().as_deref(), Some("snapshot_unknown"));
+        let list = engine
+            .restic
+            .json(&target_of(&repo), &["snapshots"], &CancellationToken::new())
+            .await
+            .unwrap();
+        let config = list.as_array().unwrap().iter().find(|s| has_tag(s, CONFIG_TAG)).unwrap();
+        let own = run(&engine, PIN, &repo, None, json!({"snapshot": config["id"], "pinned": true})).await;
+        assert_eq!(own.error_code().as_deref(), Some("snapshot_invalid"));
+        // Unpinned (asked on the replica, with the ID it has there): the retention removes it.
+        let there = listed(&replica).await[0].0.clone();
+        let op = run(&engine, PIN, &replica, None, json!({"snapshot": there, "pinned": false})).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap(), json!({"pinned": false, "snapshots": 2}));
+        backup().await;
+        for id in [&repo, &replica] {
+            let now = listed(id).await;
+            assert_eq!(now.len(), 2, "{id}: {now:?}");
+            assert!(now.iter().all(|s| !s.2 && s.1 != first), "{id}: {now:?}");
+        }
+        // With deletions that wait, the retention never writes a pinned snapshot down.
+        let oldest = listed(&repo).await[0].0.clone();
+        let op = run(&engine, PIN, &repo, None, json!({"snapshot": oldest, "pinned": true})).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let oldest = listed(&repo).await[0].clone();
+        assert!(oldest.2);
+        store.save_settings(&json!({"delete_delay": 24})).await.unwrap();
+        backup().await;
+        backup().await;
+        let waiting = engine.deletions.list();
+        assert_eq!(waiting.iter().filter(|d| d.repo == repo).count(), 1, "{waiting:?}");
+        assert!(waiting.iter().all(|d| d.snapshot != oldest.0), "{waiting:?}");
+        assert!(listed(&repo).await.iter().any(|s| s.0 == oldest.0));
+        // Where nothing may be removed, nothing is pinned: restic removes the old snapshot.
+        let protected = Engine::new(
+            Arc::clone(&store),
+            Arc::clone(&engine.restic),
+            LogBuffer::new(100, false),
+            "testhost",
+            dir.path().join("tmp2"),
+            true,
+        );
+        let newest = listed(&repo).await[0].0.clone();
+        let op = run(&protected, PIN, &repo, None, json!({"snapshot": newest, "pinned": true})).await;
+        assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
+    }
+
+    /// The snapshots a plan did not make (an imported repository's) are left alone by its
+    /// retention until they are adopted; then they count as its own.
+    #[tokio::test]
+    async fn adopts_imported_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        // Made before the plan: by restic alone, and by a plan of an install that is no more.
+        for tag in ["--tag=mine", "--tag=qr-plan-gone0000"] {
+            let made = engine
+                .restic
+                .run(
+                    &target,
+                    &["backup".into(), tag.into(), "--".into(), data.clone()],
+                    None,
+                    None,
+                    None,
+                    false,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(made.exit_code, 0);
+        }
+        let tags = async || {
+            let list = engine
+                .restic
+                .json(&target, &["snapshots"], &CancellationToken::new())
+                .await
+                .unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| !has_tag(s, CONFIG_TAG))
+                .map(|s| {
+                    s["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t.as_str().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The plan keeps two of its own: the two that were there stay.
+        for _ in 0..3 {
+            let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        }
+        let own = format!("qr-plan-{plan}");
+        let before = tags().await;
+        assert_eq!(before.len(), 4, "{before:?}");
+        assert_eq!(before.iter().filter(|t| t.contains(&own)).count(), 2, "{before:?}");
+        // Adopted: the plan's tag on each, the other plan's gone, the user's own kept.
+        let op = run(&engine, ADOPT, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap()["adopted"], 2);
+        let after = tags().await;
+        assert!(after.iter().all(|t| t.contains(&own)), "{after:?}");
+        assert!(after.iter().all(|t| !t.iter().any(|x| x == "qr-plan-gone0000")), "{after:?}");
+        assert!(after.iter().any(|t| t.iter().any(|x| x == "mine")), "{after:?}");
+        // A second time finds none; the retention now counts them all.
+        let again = run(&engine, ADOPT, &repo, None, Value::Null).await;
+        assert_eq!(again.row().summary.unwrap()["adopted"], 0);
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(tags().await.len(), 2);
+    }
+
+    /// A plan at low priority: restic runs at the lowest niceness for its backup, its
+    /// retention and the copy to its replica; a check of the same repository does not.
+    #[tokio::test]
+    async fn low_priority_plans() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let own = rustix::process::getpriority_process(None).unwrap();
+        let priorities = dir.path().join("priorities");
+        let said = || {
+            let text = std::fs::read_to_string(&priorities).unwrap();
+            std::fs::write(&priorities, "").unwrap();
+            text.lines()
+                .map(|l| {
+                    l.split_once(' ')
+                        .map(|(c, n)| (c.to_string(), n.parse::<i32>().unwrap()))
+                        .unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+        let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+        let replica = store.config().repo(&saved.replicas[0].id).unwrap().clone();
+        let target = store.target(&replica, None).unwrap();
+        let init = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        std::fs::write(&priorities, "").unwrap();
+        // As saved: every restic at the niceness quickrest itself has.
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let usual = said();
+        assert!(
+            usual.iter().any(|(c, _)| c == "backup") && usual.iter().any(|(c, _)| c == "copy"),
+            "{usual:?}"
+        );
+        assert!(usual.iter().all(|(_, n)| *n == own), "{usual:?}");
+        // At low priority: the backup, the retention, the copy.
+        document["low_priority"] = json!(true);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let low = said();
+        for command in ["backup", "forget", "copy"] {
+            assert!(low.iter().any(|(c, _)| c == command), "{command}: {low:?}");
+        }
+        assert!(low.iter().all(|(_, n)| *n == crate::procs::LOW_NICE), "{low:?}");
+        // A check is not the plan's backup.
+        assert_eq!(run(&engine, CHECK, &repo, None, Value::Null).await.status(), SUCCESS);
+        let check = said();
+        assert!(!check.is_empty() && check.iter().all(|(_, n)| *n == own), "{check:?}");
+    }
+
+    /// With a delay, the retention writes down what it would remove and deletes it once due,
+    /// never what was kept; a deletion chosen in the page runs only once it waited, and the
+    /// console deletes nothing.
+    #[tokio::test]
+    async fn deletions_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        engine.set_on_delayed(Box::new(move |repo, count, _| {
+            told.lock().unwrap().push((repo.to_string(), count));
+        }));
+        assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (0, None));
+        engine.force_delete_delay(2);
+        assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (2, Some(2)));
+        let mut last = None;
+        for _ in 0..3 {
+            let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+            last = Some(op);
+        }
+        let summary = last.unwrap().row().summary.unwrap();
+        assert_eq!((summary["forgot"].clone(), summary["delayed"].clone()), (json!(0), json!(1)));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+        let ids = |engine: Arc<Engine>, target: Target| async move {
+            let listed = engine
+                .restic
+                .json(&target, &["snapshots"], &CancellationToken::new())
+                .await
+                .unwrap();
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| !s["tags"].to_string().contains(CONFIG_TAG))
+                .map(|s| s["id"].as_str().unwrap().to_string())
+                .collect::<Vec<String>>()
+        };
+        let before = ids(Arc::clone(&engine), target.clone()).await;
+        assert_eq!(before.len(), 3);
+        // Kept: the retention never deletes it.
+        let first = engine.deletions.list()[0].clone();
+        assert_eq!(
+            (first.snapshot.as_str(), first.by.as_str()),
+            (before[0].as_str(), "retention")
+        );
+        engine.deletions.keep(&[first.id], "ann").await.unwrap();
+        // A fourth: the second waits too; made due now, the retention deletes it.
+        run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        engine.deletions.done(&repo, &[before[1].clone()]).await.unwrap();
+        engine
+            .deletions
+            .retention(&repo, &plan, &[before[0].clone(), before[1].clone()], 0, 0)
+            .await
+            .unwrap();
+        let forget = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(forget.row().summary.unwrap()["forgot"], 1, "{:?}", forget.with_log());
+        let after = ids(Arc::clone(&engine), target.clone()).await;
+        assert!(after.contains(&before[0]) && !after.contains(&before[1]));
+        // Chosen in the page: refused unless it waited its time.
+        let chosen = json!({"snapshots": [before[2]]});
+        let op = run(&engine, FORGET, &repo, None, chosen).await;
+        assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
+        let gone = "deadbeefdeadbeef".to_string();
+        engine
+            .deletions
+            .ask(&repo, &[before[2].clone(), gone.clone()], "ann", 0, 0)
+            .await
+            .unwrap();
+        let due = json!({"snapshots": [before[2], gone], "delayed": true});
+        let op = run(&engine, FORGET, &repo, None, due).await;
+        assert_eq!(op.row().summary.unwrap()["forgot"], 1, "{:?}", op.with_log());
+        assert!(!ids(Arc::clone(&engine), target).await.contains(&before[2]));
+        assert!(engine.deletions.list().iter().all(|d| d.plan.is_some()));
+        // Nothing left to delete: nothing runs.
+        let op = run(
+            &engine,
+            FORGET,
+            &repo,
+            None,
+            json!({"snapshots": [before[2]], "delayed": true}),
+        )
+        .await;
+        assert_eq!(op.row().summary.unwrap()["forgot"], 0);
+        let console = json!({"args": ["forget", before[0]]});
+        let op = run(&engine, COMMAND, &repo, Some(&plan), console).await;
+        assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
+    }
+
     /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
     /// up; an empty copy fails; a copy not kept is removed after the backup.
     #[tokio::test]
@@ -2595,6 +4154,30 @@ mod tests {
             (summary["downloaded_files"].clone(), summary["total_files_processed"].clone()),
             (json!(2), json!(2))
         );
+        // The room of an rclone storage: measured, then kept for SPACE_EVERY.
+        engine.measure_space(&cloud).await;
+        let space: Value =
+            serde_json::from_str(&engine.history.get_meta(&format!("space:{cloud}")).unwrap().unwrap()).unwrap();
+        assert_eq!((space["total"].clone(), space["free"].clone()), (json!(1000), json!(600)));
+        engine
+            .history
+            .set_meta(
+                &format!("space:{cloud}"),
+                &json!({"free": 1, "at": history::now()}).to_string(),
+            )
+            .unwrap();
+        engine.measure_space(&cloud).await;
+        assert!(
+            engine
+                .history
+                .get_meta(&format!("space:{cloud}"))
+                .unwrap()
+                .unwrap()
+                .contains("\"free\":1")
+        );
+        // A local storage is not asked: the page reads its filesystem.
+        engine.measure_space(&disk).await;
+        assert!(engine.history.get_meta(&format!("space:{disk}")).unwrap().is_none());
         let copy = staging.join(&plan.id);
         assert_eq!(std::fs::read_to_string(copy.join("2024/b.jpg")).unwrap(), "bb");
         let log = op.with_log()["log"].to_string();
@@ -2916,6 +4499,170 @@ mod tests {
         assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
         let op = run(&protected, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
         assert_eq!(op.status(), SUCCESS);
+    }
+
+    /// On a storage that refuses deletions, a backup leaves the retention to it, and a forget,
+    /// a prune or a console command that writes is refused; reading still runs.
+    #[tokio::test]
+    async fn append_only_storages_are_never_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let storage = engine.store.config().repo(&repo).unwrap().storage.clone();
+        let prunes = |engine: &Arc<Engine>| {
+            crate::scheduler::schedules_of(&engine.store.config())
+                .iter()
+                .any(|s| s.repo == repo && s.kind == PRUNE)
+        };
+        engine.store.edit_config(|config| {
+            for r in &mut config.repos {
+                r.prune_schedule = "0 4 * * 0".into();
+            }
+        });
+        assert!(prunes(&engine));
+        engine.store.edit_config(|config| {
+            for s in &mut config.storages {
+                if s.id == storage {
+                    s.append_only = true;
+                }
+            }
+        });
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS);
+        assert!(op.row().summary.unwrap().get("forgot").is_none());
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Retention not applied in"), "{log}");
+        for (kind, params) in [
+            (FORGET, Value::Null),
+            (FORGET, json!({"snapshots": ["abcdef12"]})),
+            (PRUNE, Value::Null),
+            (COMMAND, json!({"args": ["tag", "--add", "x", "latest"]})),
+        ] {
+            let op = run(&engine, kind, &repo, Some(&plan), params).await;
+            assert_eq!(op.error_code().as_deref(), Some("storage_append_only"), "{kind}");
+        }
+        let op = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+        assert_eq!(op.status(), SUCCESS);
+        // The scheduler leaves its prune out.
+        assert!(!prunes(&engine));
+    }
+
+    /// The maintenance of an append-only REST server goes to its maintenance address with the
+    /// login typed, applies the retention and prunes; the storage's own login is refused there.
+    #[tokio::test]
+    async fn maintains_append_only_storages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, local_repo, _) = setup(dir.path()).await;
+        let nas = engine
+            .store
+            .save_storage(
+                None,
+                &json!({"name": "nas", "kind": "rest", "location": "http://nas.test:8000/", "append_only": true,
+                    "maintenance_location": "http://nas.test:8001/",
+                    "secrets": {"RESTIC_REST_USERNAME": "writer", "RESTIC_REST_PASSWORD": "writer-pass"}}),
+            )
+            .await
+            .unwrap()
+            .id;
+        let plan = plan_on(
+            &engine.store,
+            dir.path(),
+            &nas,
+            "docs",
+            json!({"name": "Docs", "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}}),
+        )
+        .await;
+        let repo = engine.store.config().repo(&plan.id).unwrap().clone();
+        let target = engine.store.target(&repo, None).unwrap();
+        assert_eq!(target.env["RESTIC_REST_USERNAME"], "writer");
+        let init = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        std::fs::write(dir.path().join("rest-deleters"), "admin").unwrap();
+        for _ in 0..2 {
+            let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        }
+        let maintain = |login: Value| json!({"login": login, "retention": true, "prune": true});
+        // Its own login cannot delete there.
+        let op = run(
+            &engine,
+            MAINTAIN,
+            &repo.id,
+            None,
+            maintain(json!({"user": "writer", "password": "w"})),
+        )
+        .await;
+        assert_eq!(op.status(), crate::history::FAILED);
+        let op = run(
+            &engine,
+            MAINTAIN,
+            &repo.id,
+            None,
+            maintain(json!({"user": "admin", "password": "secret-typed"})),
+        )
+        .await;
+        assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        assert_eq!(op.row().summary.unwrap()["forgot"], json!(1));
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Maintenance of Docs") && !log.contains("secret-typed"), "{log}");
+        // Only for an append-only storage, and only the provider's own options for rclone.
+        let op = run(&engine, MAINTAIN, &local_repo, None, maintain(json!({}))).await;
+        assert_eq!(op.error_code().as_deref(), Some("not_append_only"));
+        let storage = crate::config::storage_from_json(
+            &json!({"name": "S3", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}, "append_only": true}),
+            "bkt00000",
+            None,
+        )
+        .unwrap();
+        let mut target = Target::default();
+        let login = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        maintenance_target(
+            &storage,
+            &repo,
+            &mut target,
+            None,
+            &login(&[("secret_access_key", "s"), ("access_key_id", "a")]),
+        )
+        .unwrap();
+        assert_eq!(target.env["RCLONE_CONFIG_BKT00000_SECRET_ACCESS_KEY"], "s");
+        assert_eq!(target.env["RCLONE_CONFIG_BKT00000_ACCESS_KEY_ID"], "a");
+        let refused = maintenance_target(&storage, &repo, &mut target, None, &login(&[("type", "local")]));
+        assert_eq!(refused.unwrap_err().code(), "option_not_allowed");
+        // A password of rclone is given obscured, as rclone reads it; a key as it is.
+        engine.set_sources(
+            Arc::new(crate::rclone::tests::fake_rclone(dir.path())),
+            dir.path().join("staging"),
+        );
+        let sftp = crate::config::storage_from_json(
+            &json!({"name": "Sftp", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.test"}, "append_only": true}),
+            "sftp0000",
+            None,
+        )
+        .unwrap();
+        let typed = engine
+            .maintenance_login(&sftp, login(&[("user", "admin"), ("pass", "hunter2")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (typed["user"].as_str(), typed["pass"].as_str()),
+            ("admin", "obscured-2retnuh")
+        );
+        let typed = engine
+            .maintenance_login(&storage, login(&[("secret_access_key", "s")]))
+            .await
+            .unwrap();
+        assert_eq!(typed["secret_access_key"], "s");
+        // A REST address with a login in it is refused; one of its own is used.
+        let nas = engine.store.config().storage(&repo.storage).unwrap().clone();
+        let mut target = Target::default();
+        let refused = maintenance_target(&nas, &repo, &mut target, Some("http://u:p@nas.test:9/"), &login(&[]));
+        assert_eq!(refused.unwrap_err().code(), "location_invalid");
+        maintenance_target(&nas, &repo, &mut target, Some("https://other.test/"), &login(&[])).unwrap();
+        assert_eq!(target.url, "rest:https://other.test/docs");
+        assert!(!target.env.contains_key("RESTIC_REST_USERNAME"));
     }
 
     #[tokio::test]

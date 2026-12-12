@@ -127,23 +127,62 @@ function retentionTimeline(policy) {
 }
 
 // ---------------------------
+//   The snapshots there are
+// ---------------------------
+
+// The snapshots drawn at most, the newest: older ones are counted, not drawn.
+const ACTUAL_SHOWN = 240;
+
+// The times of a plan's snapshots in its repository, newest first; null when they cannot be
+// read. A pinned snapshot's time says so (its property pinned): no policy removes it.
+async function snapshotTimes(planId) {
+  const answer = await api("GET", `/api/v1/repos/${planId}/snapshots`);
+  if (!answer.ok || !Array.isArray(answer.data)) return null;
+  return answer.data.filter((s) => !s.plan || s.plan === planId).map((s) => Object.assign(new Date(s.time), { pinned: Boolean(s.pinned) })).sort((a, b) => b - a);
+}
+
+// What a policy would do to the snapshots there are (times newest first): a square each,
+// oldest on the start, those it removes struck out, and how many stay and go.
+function actualPreview(policy, forever, times) {
+  if (!times.length) return el("p", { class: "muted small", text: t("retention.actual_none") });
+  const kept = forever || keepsAll(policy) ? new Set(times.map((_, i) => i)) : keptBy(policy, times);
+  // The pinned ones stay besides: restic counts them as any other, and keeps them anyway.
+  times.forEach((time, i) => time.pinned && kept.add(i));
+  const gone = times.length - kept.size;
+  const shown = times.slice(0, ACTUAL_SHOWN).map((time, i) => [time, kept.has(i)]).reverse();
+  const strip = el("div", { class: "actual-strip", role: "img", "aria-label": t("retention.actual", { count: times.length, kept: kept.size, gone }) },
+    shown.map(([time, stays]) => el("i", { class: stays ? "kept" : "gone", title: `${time.toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" })} · ${t(stays ? "retention.stays" : "retention.goes")}` })));
+  return el("div", { class: "actual" },
+    el("p", { class: "small" }, el("strong", { text: t("retention.actual_title") }), " ", t("retention.actual", { count: times.length, kept: kept.size, gone })),
+    strip,
+    el("div", { class: "actual-key small muted" }, el("span", {}, el("i", { class: "kept" }), t("retention.stays")), el("span", {}, el("i", { class: "gone" }), t("retention.goes"))),
+    times.length > ACTUAL_SHOWN ? el("p", { class: "muted small", text: t("retention.actual_more", { count: times.length - ACTUAL_SHOWN }) }) : null,
+    el("p", { class: "muted small", text: t("retention.actual_note") }));
+}
+
+// ---------------------------
 //   Editor
 // ---------------------------
 
 // The editor of a retention policy; the node's value() gives it.
 // forget false is "forever": no snapshot is ever removed (the counts stay, unused, for a
 // later change of mind). box.value() gives the counts, box.forever() the choice.
-function retentionEditor(retention, forget = true) {
+// With the times of the snapshots there are (a promise, for a plan saved), it shows too
+// what the policy would do to them.
+function retentionEditor(retention, forget = true, snapshots = null) {
   const policy = { ...RETENTION_PRESETS[1][1], ...(retention || {}) };
   let forever = !forget;
   const box = el("div", { class: "retention" });
   const timeline = el("div");
+  const actual = el("div");
+  let times = null;
   const foreverNote = el("p", { class: "muted small", text: t("retention.forever_note") });
   const inputs = {};
   const redraw = () => {
     grid.hidden = forever;
     foreverNote.hidden = !forever;
     clear(timeline).append(forever ? el("p", { class: "muted", text: t("retention.keeps_all") }) : retentionTimeline(policy));
+    if (times) clear(actual).append(actualPreview(policy, forever, times));
     const match = forever ? ["forever"] : RETENTION_PRESETS.find(([, p]) => RETENTION_COUNTS.every((n) => Number(p[n]) === Number(policy[n])) && p.keep_within === policy.keep_within);
     for (const node of presets.querySelectorAll("button")) node.classList.toggle("on", Boolean(match) && node.dataset.preset === match[0]);
   };
@@ -170,9 +209,18 @@ function retentionEditor(retention, forget = true) {
     policy.keep_within = e.target.value.trim();
     redraw();
   } });
-  grid.append(named("retention.keep_within", field(t("retention.keep_within"), inputs.keep_within, t("retention.keep_within_help"))));
-  box.append(presets, grid, foreverNote, timeline);
+  // A row of its own: its name and help are longer than a count's.
+  grid.append(named("retention.keep_within", field(t("retention.keep_within"), inputs.keep_within, t("retention.keep_within_help"), true)));
+  box.append(presets, grid, foreverNote, timeline, actual);
   redraw();
+  if (snapshots) {
+    actual.append(loading(1, t("message.loading")));
+    snapshots.then((read) => {
+      times = read;
+      if (times) redraw();
+      else clear(actual);
+    });
+  }
   box.value = () => ({ ...policy });
   box.forever = () => forever;
   return box;

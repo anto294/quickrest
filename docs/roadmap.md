@@ -12,7 +12,7 @@
 - **Concurrency limits:** a maximum of plans at once for each storage (for example 2 on one S3 bucket, 1 on another, 5 on a local disk), plus a global maximum. A plan waits in a queue until both have room. Operations on the same plan never overlap.
 - **Versioned API:** every route moves under `/api/v1/`.
 
-## 2. Reliability (done; the web UI for them comes with phase 3)
+## 2. Reliability (done)
 
 - **Progress saved, backups resumed.** The progress of a running backup (phase, totals, bytes done) is saved every few seconds. After a restart, an interrupted backup is queued again first. Data restic already uploaded is not uploaded again. The previous scan's totals give an estimate until the new scan ends. Per-plan option, on by default.
 - **Recovery kit.** At first start, quickrest creates the global key and has you download or print a recovery sheet (key, storages, plans), and confirm you saved it.
@@ -42,30 +42,38 @@
 - **Plan page:** sources → storage, size over time, recent runs, snapshots with new, changed and removed files.
 - **Mobile friendly** (installable web app), light and dark theme.
 
-## 4. Restore and convenience
+## 4. Restore and convenience (done)
 
-- Search a file across every snapshot, compare two snapshots, restore to the original place or elsewhere, download a folder as a zip.
-- **Dry run** of a plan before saving it: what would be included, and how big it is.
-- **Exclude presets:** caches, `node_modules`, trash folders, temporary files.
-- **Pinned snapshots** that retention never removes (for example "before the upgrade").
-- **Import** existing restic repositories.
+- **Find a lost file** by a part of its name across every snapshot of a plan, **compare two snapshots**, download a file, or a folder as a zip or tar archive.
+- **Exclude presets** in the plan editor, a click each: caches, downloaded packages (`node_modules` and the like), trash folders, temporary files, desktop system files.
+- **Dry run** of a plan before saving it: the files and the size a backup would take, folder by folder, counted with restic's own filters.
+- **Pinned snapshots** that no retention removes (for example "before the upgrade"), in the plan's repository and in its copies.
+- **Import** of a restic repository that is already in a storage: it becomes a plan, and its snapshots become the plan's when asked.
+- **Restore into a new folder** under `RESTORE_ROOTS`. Never over the files in place: root writes there, so a restore never overwrites.
 
-## 5. Operations
+## 5. Operations (done)
 
-- **Notifications:** ntfy, Gotify, Telegram, SMTP email, webhooks; a weekly summary; "plan not run for N days".
-- **Bandwidth limits by time of day.**
-- **Low priority:** backups run with `nice` / `ionice`.
-- **Storage forecast:** "at this rate, this storage is full in about N days".
-- **Ransomware protection:** append-only storages (S3 Object Lock, REST server `--append-only`), and separate credentials used only for pruning.
+- **Notifications:** ntfy, Gotify, Discord, Slack, Telegram, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back.
+- **Bandwidth limits by time of day:** upload and download, for each storage, within a window of the day.
+- **Low priority**, for each plan: its backups give way to the other programs, for the processors and the disks.
+- **Storage forecast:** "at this pace, this storage is full in about N days".
+- **Ransomware protection:** append-only storages (a REST server with `--append-only`, a bucket with Object Lock, a key that cannot delete). Their retention and prune run as a maintenance, with a login that may delete typed for it and never kept.
 
-## 6. Distribution
+## 6. Distribution (done)
 
-- **All in one:** install and it runs. `.deb`, `.rpm`, Arch package, tarball with `install.sh`, and a Docker image. Each one ships the engine, creates the `quickrest` user, starts the systemd service, and prints the address and the setup code.
-- **Signed releases** with an SBOM.
-- **Update notice** in the web UI; never an automatic install.
+- **All in one:** install and it runs. `.deb`, `.rpm`, Arch package, tarball with `install.sh`, a Docker image, and an APT repository. Each package ships the engine, creates the `quickrest` user, starts the systemd service, and prints the address and the setup code.
+- **Signed releases:** checksums, SBOMs and build provenance (Sigstore) for every file and for the image.
+- **Update notice** in the web UI, never an automatic install. An install from the APT repository can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
+
+What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest) is in the [changelog](../CHANGELOG.md).
 
 ## After v1
 
 - **Node mode** for a multi-node dashboard: headless, driven by a controller with revocable tokens, enrolled with a one-time code.
-- **Users with roles** (for example view and restore only).
+- **MCP server** for AI assistants, so that one can answer "which plan has had no good backup for three days, and why" or "which snapshot still had this file":
+  - In the gateway, at `/mcp`. Off by default. Reached only with an API token, so the token's roles, plans and end apply, and every call is in the audit log. Nothing new in the core.
+  - **First, read only:** plans and their state, the latest runs and how they ended, snapshots, the search of a file across snapshots, the log of an operation, the result of the checks.
+  - **Then, if wanted:** start a backup or a check, with the operator role.
+  - **Never:** restore, retention and prune, keys, people, tokens, configuration. Those stay with a person.
+  - File names and log lines are written by others, and a model that reads them can be led by them. So the limit is the token, not the model: whatever the model decides, a token that only reads can only read. Give it only the plans it needs.
 - **More languages** (the translations already made are set aside until the texts settle).

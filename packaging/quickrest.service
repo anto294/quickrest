@@ -12,6 +12,8 @@ Environment=LOG_FILE=/var/log/quickrest/quickrest.log
 # Values in this file win over the ones above.
 EnvironmentFile=-/etc/quickrest/env
 ExecStart=/usr/bin/quickrest
+# The configuration as code (CONFIG_AS_CODE) is read again; nothing else restarts.
+ExecReload=/bin/kill -HUP $MAINPID
 StateDirectory=quickrest
 # 0711: the gateway's user may reach its own folder (web/), nothing else.
 StateDirectoryMode=0711

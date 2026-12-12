@@ -24,7 +24,7 @@ use std::path::{Path, PathBuf};
 
 use nix::unistd::{Gid, Uid, User, chown, geteuid, getuid};
 
-use crate::consts::{CORE_SOCKET_ENV, DEFAULT_WEB_USER, Env, WEB_DIR, WEB_DIR_ENV};
+use crate::consts::{CORE_SOCKET_ENV, DEFAULT_WEB_USER, Env, WEB_DIR, WEB_DIR_ENV, env_text};
 use crate::storage::write_atomic;
 
 /// The socket of the core, in its folder.
@@ -53,14 +53,29 @@ pub const GATEWAY_ENV: &[&str] = &[
     "WEBUI_PORT",
     "WEBUI_HOST",
     "WEBUI_ALLOW",
+    "WEBUI_TRUSTED_PROXIES",
     "WEBUI_HOSTS",
-    "WEBUI_ACCESS_LOG",
     "WEBUI_USERNAME",
     "WEBUI_PASSWORD",
     "ENABLE_TLS",
     "FORCE_HTTPS",
     "WEBUI_RESET_2FA",
+    "WEBUI_LOCAL_LOGIN",
+    "OIDC_ISSUER",
+    "OIDC_CLIENT_ID",
+    "OIDC_CLIENT_SECRET",
+    "OIDC_REDIRECT_URL",
+    "OIDC_NAME",
+    "OIDC_SCOPES",
+    "OIDC_USERNAME_CLAIM",
+    "OIDC_GROUPS_CLAIM",
+    "OIDC_ROLES",
+    "OIDC_ONLY",
+    "FOUR_EYES",
+    "METRICS_TOKEN",
 ];
+/// A client secret file larger than this is not one.
+const MAX_SECRET_FILE: u64 = 64 * 1024;
 /// The mode bits of a file a user could write besides its owner.
 const OTHERS_WRITE: u32 = 0o022;
 
@@ -511,6 +526,39 @@ pub fn gateway_env(env: &Env, socket_path: &Path, web_dir: &Path, cert: &str, ke
     result
 }
 
+// ---------------------------
+//   oidc_files
+// ---------------------------
+/// The files of single sign-on, read as root for the gateway (which may not reach them):
+/// OIDC_CLIENT_SECRET_FILE as OIDC_CLIENT_SECRET, OIDC_CA_FILE (PEM) as OIDC_CA. A file
+/// that cannot be read is reported and left out: the gateway then reports the settings as
+/// incomplete, and single sign-on stays off.
+pub fn oidc_files(env: &Env, log: Log<'_>) -> Env {
+    let mut result = Env::new();
+    let secret = env_text(env, "OIDC_CLIENT_SECRET_FILE").trim();
+    if !secret.is_empty() {
+        match crate::storage::read_small(Path::new(secret), MAX_SECRET_FILE) {
+            Ok(Some(data)) => {
+                result.insert("OIDC_CLIENT_SECRET".into(), String::from_utf8_lossy(&data).trim().to_string());
+            }
+            Ok(None) => log(&format!(
+                "OIDC_CLIENT_SECRET_FILE {secret} is missing, not a regular file, or too large"
+            )),
+            Err(err) => log(&format!("OIDC_CLIENT_SECRET_FILE {secret} cannot be read: {err}")),
+        }
+    }
+    let ca = env_text(env, "OIDC_CA_FILE").trim();
+    if !ca.is_empty() {
+        match read_pem(ca) {
+            Ok(data) => {
+                result.insert("OIDC_CA".into(), String::from_utf8_lossy(&data).into_owned());
+            }
+            Err(err) => log(&format!("OIDC_CA_FILE cannot be used: {err}")),
+        }
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -699,5 +747,70 @@ mod tests {
         assert_eq!(result.get("HOME").map(String::as_str), Some(GATEWAY_HOME));
         assert_eq!(result.get("TLS_CERT").map(String::as_str), Some("/c"));
         assert!(!result.contains_key("TLS_KEY"));
+    }
+
+    /// Every variable the gateway's code reads must reach it: one read there and not given
+    /// (METRICS_TOKEN once) is a setting that silently never works.
+    #[test]
+    fn the_gateway_gets_every_variable_it_reads() {
+        let given: std::collections::BTreeSet<&str> = GATEWAY_ENV
+            .iter()
+            .copied()
+            .chain([CORE_SOCKET_ENV, WEB_DIR_ENV, "TLS_CERT", "TLS_KEY", "OIDC_CA"])
+            .collect();
+        let reads = regex::Regex::new(r#"(?:env_text\(env, |env_flag\(env, |\bget\()"([A-Z][A-Z0-9_]+)""#).unwrap();
+        let sources = [
+            include_str!("gateway.rs"),
+            include_str!("auth.rs"),
+            include_str!("oidc.rs"),
+            include_str!("approvals.rs"),
+            include_str!("tokens.rs"),
+        ];
+        let read: std::collections::BTreeSet<&str> = sources
+            .iter()
+            .flat_map(|source| reads.captures_iter(source))
+            .map(|found| found.get(1).unwrap().as_str())
+            .collect();
+        assert!(read.contains("METRICS_TOKEN") && read.contains("WEBUI_PORT"), "{read:?}");
+        let missing: Vec<&&str> = read.difference(&given).collect();
+        assert!(missing.is_empty(), "read by the gateway, not given to it: {missing:?}");
+        // And none is given that nothing reads.
+        let unread: Vec<&&str> = GATEWAY_ENV
+            .iter()
+            .filter(|name| !read.contains(**name) && !["PATH", "TZ", "LANG", "LC_ALL", "APP_VERSION"].contains(name))
+            .collect();
+        assert!(unread.is_empty(), "given to the gateway, read by nothing: {unread:?}");
+    }
+
+    #[test]
+    fn single_sign_on_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (secret, ca, plain) = (dir.path().join("secret"), dir.path().join("ca.pem"), dir.path().join("plain"));
+        fs::write(&secret, "s3cret\n").unwrap();
+        fs::write(&ca, "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n").unwrap();
+        fs::write(&plain, "root's text").unwrap();
+        let lines = Lines::default();
+        let log = |line: &str| lines.borrow_mut().push(line.to_string());
+        let env = |pairs: &[(&str, &Path)]| -> Env {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.to_string_lossy().into_owned()))
+                .collect()
+        };
+        let found = oidc_files(&env(&[("OIDC_CLIENT_SECRET_FILE", &secret), ("OIDC_CA_FILE", &ca)]), &log);
+        assert_eq!(found.get("OIDC_CLIENT_SECRET").map(String::as_str), Some("s3cret"));
+        assert!(found["OIDC_CA"].contains("BEGIN CERTIFICATE"));
+        assert!(lines.borrow().is_empty());
+        // Another file of root's is never handed over as a certificate.
+        let found = oidc_files(
+            &env(&[
+                ("OIDC_CA_FILE", &plain),
+                ("OIDC_CLIENT_SECRET_FILE", &dir.path().join("none")),
+            ]),
+            &log,
+        );
+        assert!(found.is_empty());
+        assert_eq!(lines.borrow().len(), 2);
+        assert!(oidc_files(&Env::new(), &log).is_empty());
     }
 }

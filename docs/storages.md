@@ -18,6 +18,35 @@ A storage's **grade** is a judgement of the backend for restic repositories (con
 
 Every other kind has not been tried with QuickRest yet. A report of a kind that works (or does not) is welcome.
 
+## USB disks
+
+A disk plugged in when needed (USB, eSATA, a hot-swap bay) is a local storage found by its
+filesystem's UUID: **Storages, Add a storage, USB disk**, plug it in and pick it. The usual
+use is a copy kept away from the machine: a plan backs up to a NAS or a cloud and copies to
+the disk (a replica), or two disks are swapped each week, each a storage of its own.
+
+1. Give the disk a filesystem first: ext4 is best (exFAT, NTFS and FAT work: restic needs no
+   permissions nor links).
+2. Pick the disk in the page and the folder it is mounted at (under `REPO_ROOTS`).
+3. Add the line the page gives to `/etc/fstab` and start its automount: the system then
+   mounts the disk when QuickRest writes there and unmounts it a minute after, with
+   `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
+   Until the disk is mounted at that folder, QuickRest writes nothing there (the folder
+   would be a plain one of the system disk): tests and backups fail, saying the disk is
+   plugged in but not mounted.
+
+Then, each time the disk is plugged in, the plans that write to it back up (with
+**Back up when it is plugged in**, on by default), and a notification says when it can be
+unplugged: after the backups, once the writes are flushed and the system unmounted it. While
+it is away, its scheduled runs are not queued, a copy to it waits for the next plug, and its
+plans are late only by their recovery point objective, which says when it is time to bring
+it back.
+
+In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
+have the host mount the disk at the folder given to the container (in Docker, with
+`bind-propagation=rslave`, so that the mount reaches it). The disk is then plugged in when its
+folder is a mount point.
+
 ## Every kind
 
 | Kind | Grade | Notes |

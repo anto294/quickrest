@@ -149,70 +149,81 @@ function flag(code) {
   return node;
 }
 
+// A list that opens under (or over) a button, of entries [code, nodes...]: the one in use
+// marked, arrows to move, Enter or a click to choose, Escape or a click away to close.
+// choose(code) gets the code chosen. Returns the button and the list, to put in the box.
+function listPicker(box, button, entries, current, label, choose) {
+  button.setAttribute("aria-haspopup", "listbox");
+  button.setAttribute("aria-expanded", "false");
+  const list = document.createElement("ul");
+  list.className = "lang-list";
+  list.setAttribute("role", "listbox");
+  list.setAttribute("aria-label", label);
+  list.hidden = true;
+  const options = entries.map(([code, ...nodes]) => {
+    const item = document.createElement("li");
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", String(code === current()));
+    item.tabIndex = -1;
+    item.dataset.code = code;
+    item.append(...nodes);
+    item.addEventListener("click", () => pick(code));
+    list.append(item);
+    return item;
+  });
+  const open = () => {
+    for (const o of options) o.setAttribute("aria-selected", String(o.dataset.code === current()));
+    list.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    (options.find((o) => o.dataset.code === current()) || options[0]).focus();
+  };
+  const close = () => {
+    list.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+  };
+  const pick = (code) => {
+    close();
+    button.focus();
+    if (code !== current()) choose(code);
+  };
+  button.addEventListener("click", () => (list.hidden ? open() : close()));
+  list.addEventListener("keydown", (event) => {
+    const index = options.indexOf(document.activeElement);
+    if (event.key === "ArrowDown") options[Math.min(options.length - 1, index + 1)].focus();
+    else if (event.key === "ArrowUp") options[Math.max(0, index - 1)].focus();
+    else if (event.key === "Enter" || event.key === " ") pick(document.activeElement.dataset.code);
+    else if (event.key === "Escape") {
+      close();
+      button.focus();
+    } else return;
+    event.preventDefault();
+  });
+  document.addEventListener("click", (event) => {
+    if (!box.contains(event.target)) close();
+  });
+  box.replaceChildren(button, list);
+}
+
 // Fill every <div class="lang">: a button with the flag of the language in
 // use, and a list of the languages; choosing one reloads the page in it.
 function setupLanguagePicker() {
   const names = { "": t("lang.auto"), ...LANGUAGE_NAMES };
-  for (const box of document.querySelectorAll("div.lang")) {
+  for (const box of document.querySelectorAll("div.lang:not(.theme-pick)")) {
     const current = savedLanguage();
     const button = document.createElement("button");
     button.type = "button";
     button.className = "lang-button";
-    button.setAttribute("aria-haspopup", "listbox");
-    button.setAttribute("aria-expanded", "false");
     button.setAttribute("aria-label", `${t("lang.label")}: ${names[current]}`);
     button.title = t("lang.label");
     const name = document.createElement("span");
     name.className = "lang-name";
     name.textContent = current ? current.toUpperCase() : names[""];
     button.append(flag(current), name);
-    const list = document.createElement("ul");
-    list.className = "lang-list";
-    list.setAttribute("role", "listbox");
-    list.setAttribute("aria-label", t("lang.label"));
-    list.hidden = true;
-    const options = ["", ...LANGUAGES].map((code) => {
-      const item = document.createElement("li");
-      item.setAttribute("role", "option");
-      item.setAttribute("aria-selected", String(code === current));
-      item.tabIndex = -1;
-      item.dataset.code = code;
-      item.append(flag(code), document.createTextNode(names[code]));
-      item.addEventListener("click", () => choose(code));
-      list.append(item);
-      return item;
-    });
-    const choose = (code) => {
-      close();
-      if (code === current) return;
+    const entries = ["", ...LANGUAGES].map((code) => [code, flag(code), document.createTextNode(names[code])]);
+    listPicker(box, button, entries, () => current, t("lang.label"), (code) => {
       saveLanguage(code);
       location.reload();
-    };
-    const open = () => {
-      list.hidden = false;
-      button.setAttribute("aria-expanded", "true");
-      (options.find((o) => o.dataset.code === current) || options[0]).focus();
-    };
-    const close = () => {
-      list.hidden = true;
-      button.setAttribute("aria-expanded", "false");
-    };
-    button.addEventListener("click", () => (list.hidden ? open() : close()));
-    list.addEventListener("keydown", (event) => {
-      const index = options.indexOf(document.activeElement);
-      if (event.key === "ArrowDown") options[Math.min(options.length - 1, index + 1)].focus();
-      else if (event.key === "ArrowUp") options[Math.max(0, index - 1)].focus();
-      else if (event.key === "Enter" || event.key === " ") choose(document.activeElement.dataset.code);
-      else if (event.key === "Escape") {
-        close();
-        button.focus();
-      } else return;
-      event.preventDefault();
     });
-    document.addEventListener("click", (event) => {
-      if (!box.contains(event.target)) close();
-    });
-    box.replaceChildren(button, list);
   }
 }
 
@@ -242,42 +253,64 @@ function applyTheme(theme) {
 
 applyTheme(savedTheme());
 
-// A button before every language picker that goes auto → light → dark.
-function setupThemeToggle() {
+// The icon of a theme, as an SVG node.
+function themeIcon(theme) {
   const NS = "http://www.w3.org/2000/svg";
-  for (const box of document.querySelectorAll("div.lang")) {
-    if (box.previousElementSibling && box.previousElementSibling.classList.contains("theme-button")) continue;
+  const node = document.createElementNS(NS, "svg");
+  node.setAttribute("viewBox", "0 0 24 24");
+  node.setAttribute("aria-hidden", "true");
+  node.classList.add("theme-icon");
+  for (const d of THEME_ICONS[theme]) {
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", d);
+    node.append(path);
+  }
+  return node;
+}
+
+// Before every language picker, a button with the icon of the theme in use that opens a
+// list of the three, each named: the same as the system, light, dark.
+function setupThemeToggle() {
+  for (const box of document.querySelectorAll("div.lang:not(.theme-pick)")) {
+    if (box.previousElementSibling && box.previousElementSibling.classList.contains("theme-pick")) continue;
+    const pickBox = document.createElement("div");
+    pickBox.className = "lang theme-pick";
     const button = document.createElement("button");
     button.type = "button";
     button.className = "theme-button";
     const show = (theme) => {
-      const node = document.createElementNS(NS, "svg");
-      node.setAttribute("viewBox", "0 0 24 24");
-      node.setAttribute("aria-hidden", "true");
-      for (const d of THEME_ICONS[theme]) {
-        const path = document.createElementNS(NS, "path");
-        path.setAttribute("d", d);
-        node.append(path);
-      }
-      button.replaceChildren(node);
+      button.replaceChildren(themeIcon(theme));
       const text = t(`theme.${theme}`);
       button.title = text;
       button.setAttribute("aria-label", text);
     };
     show(savedTheme());
-    button.addEventListener("click", () => {
-      const next = THEMES[(THEMES.indexOf(savedTheme()) + 1) % THEMES.length];
+    const entries = THEMES.map((theme) => [theme, themeIcon(theme), document.createTextNode(t(`theme.choice_${theme}`))]);
+    listPicker(pickBox, button, entries, savedTheme, t("theme.label"), (theme) => {
       try {
-        localStorage.setItem(THEME_KEY, next);
+        localStorage.setItem(THEME_KEY, theme);
       } catch {
         // Nothing to keep it in: it lasts for this page.
       }
-      applyTheme(next);
-      for (const other of document.querySelectorAll(".theme-button")) other.dispatchEvent(new CustomEvent("theme", { detail: next }));
+      applyTheme(theme);
+      for (const other of document.querySelectorAll(".theme-button")) other.dispatchEvent(new CustomEvent("theme", { detail: theme }));
     });
     button.addEventListener("theme", (event) => show(event.detail));
-    box.before(button);
+    box.before(pickBox);
   }
+}
+
+// A locale that writes the hours as this browser does (a page in English on a browser that
+// counts 0 to 23 shows 15:00, not 3:00 PM): its hour cycle added as a Unicode extension.
+function withHourCycle(locale) {
+  let cycle = "";
+  try {
+    cycle = new Intl.DateTimeFormat(navigator.language, { hour: "numeric" }).resolvedOptions().hourCycle || "";
+  } catch {
+    return locale;
+  }
+  if (!/^h(11|12|23|24)$/.test(cycle)) return locale;
+  return locale.includes("-u-") ? `${locale}-hc-${cycle}` : `${locale}-u-hc-${cycle}`;
 }
 
 async function loadI18n() {
@@ -287,7 +320,7 @@ async function loadI18n() {
   const en = await load("en");
   I18N.strings = lang === "en" ? en : Object.assign({}, en, await load(lang));
   I18N.lang = lang;
-  I18N.locale = LOCALES[lang] || lang;
+  I18N.locale = withHourCycle(LOCALES[lang] || lang);
   document.documentElement.lang = lang;
   document.documentElement.dir = RTL_LANGUAGES.includes(lang) ? "rtl" : "ltr";
   applyI18n(document);

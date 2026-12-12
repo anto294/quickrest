@@ -26,7 +26,7 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
@@ -170,6 +170,8 @@ pub struct LogBuffer {
     echo: Option<SyncSender<(String, String)>>,
     /// Lines that did not fit the queue since the last one that did.
     dropped: Mutex<u64>,
+    /// The queue of the audit's syslog server (time, text), when AUDIT_SYSLOG is set.
+    audit: std::sync::OnceLock<SyncSender<(String, String)>>,
 }
 
 // ---------------------------
@@ -206,7 +208,13 @@ impl LogBuffer {
             capacity,
             echo: sender,
             dropped: Mutex::new(0),
+            audit: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Send each line of the audit to queue too (a syslog server), from now on.
+    pub fn forward_audit(&self, queue: SyncSender<(String, String)>) {
+        let _ = self.audit.set(queue);
     }
 
     /// The buffer of the core: LOG_BUFFER_LINES lines, echoed to stdout and to file, if any.
@@ -221,7 +229,8 @@ impl LogBuffer {
 
     /// Add a line. Safe from any thread, never waits for stdout.
     pub fn add(&self, source: &str, text: &str) {
-        let text = text.trim_end();
+        let text = crate::text::one_line(text.trim_end());
+        let text = text.as_ref();
         let time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
         {
             let mut inner = lock(&self.inner);
@@ -236,6 +245,12 @@ impl LogBuffer {
                 source: source.to_string(),
                 text: text.to_string(),
             });
+        }
+        if source == crate::consts::SOURCE_AUDIT
+            && let Some(queue) = self.audit.get()
+        {
+            // A full queue: the syslog thread counts what it could not send, not this.
+            let _ = queue.try_send((time.clone(), text.to_string()));
         }
         if let Some(sender) = &self.echo {
             let mut dropped = lock(&self.dropped);
@@ -256,18 +271,43 @@ impl LogBuffer {
     }
 }
 
+/// The niceness of a child started at low priority: the lowest. The kernel takes the I/O
+/// priority of a process that asked for none from its niceness (best effort, level
+/// (nice + 20) / 5: the last one here), so the disks give way too, without ioprio_set.
+pub const LOW_NICE: i32 = 19;
+
 // ---------------------------
 //   new_session
 // ---------------------------
 /// Start the child in a session (and process group) of its own, with no stdin, killed by nothing but us.
-#[allow(unsafe_code)]
 pub fn new_session(command: &mut Command) -> &mut Command {
+    new_session_at(command, false)
+}
+
+// ---------------------------
+//   new_session_at
+// ---------------------------
+/// new_session, and with low the child starts at LOW_NICE: it gives way to every other
+/// program for the processors and the disks.
+///
+/// The niceness is set before the exec, so every thread the program starts has it (set
+/// from outside afterwards, it would reach only the thread that was there). It is kept by
+/// what the child starts in turn (the rclone of restic). Lowering one's own priority
+/// needs no capability; where it is refused all the same the child runs as usual.
+#[allow(unsafe_code)]
+pub fn new_session_at(command: &mut Command, low: bool) -> &mut Command {
     command.stdin(std::process::Stdio::null()).kill_on_drop(false);
     // SAFETY: the closure runs in the child between fork and exec, where only
-    // async-signal-safe calls are allowed: setsid(2) is one, and the closure allocates
-    // nothing and touches no lock.
+    // async-signal-safe calls are allowed: setsid(2) and setpriority(2) are system calls
+    // made directly, and the closure allocates nothing and touches no lock.
     unsafe {
-        command.pre_exec(|| nix::unistd::setsid().map(|_| ()).map_err(std::io::Error::from));
+        command.pre_exec(move || {
+            nix::unistd::setsid().map_err(std::io::Error::from)?;
+            if low {
+                let _ = rustix::process::setpriority_process(None, LOW_NICE);
+            }
+            Ok(())
+        });
     }
     command
 }
@@ -367,6 +407,48 @@ pub enum Line {
 }
 
 // ---------------------------
+//   read_start, read_end
+// ---------------------------
+/// The bytes read from a child's pipe at a time.
+const PIPE_CHUNK: usize = 16 * 1024;
+
+/// What a child said on a pipe, read to its end: the first limit bytes are kept, the rest is
+/// read and dropped. A pipe read only up to a limit and then left makes the child wait
+/// forever on a full pipe; one closed there ends it with a broken pipe. Neither here.
+pub async fn read_start<R: AsyncRead + Unpin>(mut pipe: R, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; PIPE_CHUNK];
+    while let Ok(count) = pipe.read(&mut chunk).await {
+        if count == 0 {
+            break;
+        }
+        let room = limit.saturating_sub(kept.len());
+        kept.extend_from_slice(&chunk[..count.min(room)]);
+    }
+    kept
+}
+
+/// Like read_start, but the last limit bytes are kept: a program says why it failed last.
+pub async fn read_end<R: AsyncRead + Unpin>(mut pipe: R, limit: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let mut chunk = vec![0u8; PIPE_CHUNK];
+    while let Ok(count) = pipe.read(&mut chunk).await {
+        if count == 0 {
+            break;
+        }
+        kept.extend_from_slice(&chunk[..count]);
+        // Dropped from the front only now and then, not at every read.
+        if kept.len() > limit.saturating_mul(2).max(PIPE_CHUNK) {
+            kept.drain(..kept.len() - limit);
+        }
+    }
+    if kept.len() > limit {
+        kept.drain(..kept.len() - limit);
+    }
+    kept
+}
+
+// ---------------------------
 //   next_line
 // ---------------------------
 /// The next line of reader, keeping at most limit bytes of it; None at the end.
@@ -416,7 +498,11 @@ async fn pump<R: AsyncRead + Unpin>(stream: R, logs: &LogBuffer, source: &str) {
     let mut reader = BufReader::new(stream);
     loop {
         match next_line(&mut reader, 64 * 1024).await {
-            Ok(Some(Line::Text(text))) => logs.add(source, &text),
+            Ok(Some(Line::Text(text))) => match text.strip_prefix(crate::consts::AUDIT_PREFIX) {
+                // The gateway's audit lines (people, tokens, logins) join the core's audit.
+                Some(rest) if source == crate::consts::SOURCE_GATEWAY => logs.add(crate::consts::SOURCE_AUDIT, rest),
+                _ => logs.add(source, &text),
+            },
             Ok(Some(Line::TooLong)) => logs.add(source, "(line too long, skipped)"),
             Ok(None) | Err(_) => return,
         }
@@ -610,6 +696,19 @@ impl Daemon {
 mod tests {
     use super::*;
 
+    /// A pipe is read to its end whatever the limit: the start or the end of it is kept.
+    #[tokio::test]
+    async fn pipes_are_read_to_their_end() {
+        let said: Vec<u8> = (0..100_000u32).flat_map(|n| format!("{n}\n").into_bytes()).collect();
+        let start = read_start(&said[..], 10).await;
+        assert_eq!(start, b"0\n1\n2\n3\n4\n");
+        let end = read_end(&said[..], 12).await;
+        assert_eq!(end, b"99998\n99999\n");
+        assert_eq!(read_end(&b"short"[..], 100).await, b"short");
+        assert_eq!(read_start(&b"short"[..], 100).await, b"short");
+        assert!(read_end(&said[..], 0).await.is_empty() && read_start(&said[..], 0).await.is_empty());
+    }
+
     #[test]
     fn the_buffer_keeps_the_last_lines() {
         let logs = LogBuffer::new(3, false);
@@ -621,9 +720,21 @@ mod tests {
         assert_eq!(lines.len(), 3);
         assert_eq!(lines[0].text, "line 2");
         assert_eq!(logs.since(4).len(), 1);
+        // A text is one line, whatever is in it.
+        logs.add("x", "one\n[audit] two\u{1b}[2J");
+        assert_eq!(logs.since(5)[0].text, "one\\n[audit] two\\u{1b}[2J");
+        assert_eq!(logs.last_seq(), 6);
         let echoed = LogBuffer::new(10, true);
         echoed.add("x", "to stdout");
         assert_eq!(echoed.since(0).len(), 1);
+        // Only the audit goes to the syslog queue, from when it is set.
+        let (queue, sent) = std::sync::mpsc::sync_channel(4);
+        logs.add(crate::consts::SOURCE_AUDIT, "before");
+        logs.forward_audit(queue);
+        logs.add("x", "not audit");
+        logs.add(crate::consts::SOURCE_AUDIT, "PUT /x: 200 ");
+        let got: Vec<String> = sent.try_iter().map(|(_, text)| text).collect();
+        assert_eq!(got, vec!["PUT /x: 200"]);
     }
 
     #[test]
@@ -693,6 +804,20 @@ mod tests {
         assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("next".into())));
         assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("last".into())));
         assert_eq!(next_line(&mut reader, 10).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn low_priority_is_kept_by_what_the_child_starts() {
+        let own = rustix::process::getpriority_process(None).unwrap();
+        for (low, expected) in [(true, LOW_NICE), (false, own)] {
+            let mut command = Command::new("sh");
+            // The shell's niceness, then that of a program it starts.
+            command.args(["-c", "nice; sh -c nice"]).stdout(std::process::Stdio::piped());
+            new_session_at(&mut command, low);
+            let output = command.spawn().unwrap().wait_with_output().await.unwrap();
+            let said = String::from_utf8_lossy(&output.stdout).to_string();
+            assert_eq!(said, format!("{expected}\n{expected}\n"), "low {low}");
+        }
     }
 
     #[tokio::test]

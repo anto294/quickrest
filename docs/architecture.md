@@ -9,7 +9,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 ```
 
 - **`quickrest`** starts the **core** as root. The core loads the configuration and the secrets, starts the scheduler, opens a Unix socket that only `WEBUI_USER` can open, and starts the gateway as that user. If the gateway dies it is started again after a growing delay.
-- **`quickrest gateway`** runs the **gateway**. Its middleware, in order: network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session in a header the core trusts only from its socket.
+- **`quickrest gateway`** runs the **gateway**. Its middleware, in order: network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session and their roles in headers the core trusts only from its socket; the core checks the roles against the route the request matched (`roles.rs`), and a route not listed there is for admins only.
 - **`quickrest --version`** prints the version.
 
 ## Modules (`src/`)
@@ -18,7 +18,11 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 |---|---|
 | `main.rs` | Entry point: core, gateway or version |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
-| `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, sessions, TOTP, TLS (rustls) |
+| `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls) |
+| `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |
+| `oidc.rs` | Single sign-on: the provider's discovery and keys, the login with PKCE, the ID token checked, roles from rules |
+| `tokens.rs` | API tokens: roles, plans they are kept to, end; only their hashes kept |
+| `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
 | `api.rs` | The core's JSON API |
 | `config.rs` | The configuration and the only place its values are checked |
 | `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |
@@ -29,10 +33,22 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
+| `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
+| `syslog.rs` | The audit sent to a syslog server (`AUDIT_SYSLOG`) |
+| `wake.rs` | Wake-on-LAN of a storage's machine before an operation |
+| `dbdump.rs` | Database dumps (PostgreSQL, MySQL, MariaDB, here or in a container): the dump's command, and its output fed into restic's stdin |
+| `fssnap.rs` | Backups from snapshots of the filesystem (ZFS, btrfs), bound over the folders in restic's own mount namespace |
+| `appendonly.rs` | Whether a REST server refuses deletions (append-only), asked without deleting anything |
+| `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
+| `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
+| `disks.rs` | Disks plugged in when needed: the disks read from sysfs and udev's database, the line of /etc/fstab, whether a storage's disk is there, and the watch that backs up on a plug and says when to unplug |
+| `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
+| `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
+| `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
@@ -46,15 +62,15 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 
 ## Engine (`engine/`)
 
-restic with rclone built in, one Go binary (`quickrest-engine`) built from pinned sources by `engine/build.sh`: `quickrest-engine restic …` and `quickrest-engine rclone …`. The core starts it as a child process for every restic or rclone run, never links it. See [decisions.md](decisions.md).
+restic with rclone built in, one Go binary (`quickrest-engine`) built from pinned sources by `engine/build.sh`: `quickrest-engine restic …`, `quickrest-engine rclone …` and `quickrest-engine scan …` (what a backup would hold, counted with restic's scanner and filters, for a plan's dry run). The core starts it as a child process for every restic or rclone run, never links it. See [decisions.md](decisions.md).
 
 ## Web UI (`web/`)
 
-Plain JavaScript files loaded in order, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages), a strict Content Security Policy (no inline script or style). Texts come from `web/i18n/en.json`; only English is shipped for now.
+Plain JavaScript files loaded in order, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages), a strict Content Security Policy (no inline script or style). Texts come from `web/i18n/en.json`; only English is shipped for now. Motion is CSS only (and the View Transitions API for a change of page), and stops when the system asks for less motion.
 
 | File | Holds |
 |---|---|
-| `i18n.js` | Texts, language and theme pickers (shared with the login page) |
+| `i18n.js` | Texts, language and theme pickers, the hours as the browser writes them (shared with the login page) |
 | `icons.js` | SVG icons |
 | `ui.js` | Shared state, DOM helpers, the API, formats, toasts, dialog, side panel, fields, charts |
 | `schedule.js` | The schedule picker and schedules in words |

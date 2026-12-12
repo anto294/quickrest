@@ -48,10 +48,14 @@ use crate::{cron, notify, providers, random, text};
 pub const REST_ENV: &[&str] = &["RESTIC_REST_USERNAME", "RESTIC_REST_PASSWORD"];
 /// The kinds of storage.
 pub const STORAGE_KINDS: &[&str] = &["local", "rest", "rclone"];
+/// The databases a plan can dump.
+pub const DB_KINDS: &[&str] = &["postgresql", "mysql", "mariadb"];
+/// Where a database runs: this machine (""), or a container of Docker or Podman.
+pub const DB_RUNTIMES: &[&str] = &["", "docker", "podman"];
 /// restic's compression modes.
 const COMPRESSION: &[&str] = &["auto", "off", "max"];
 /// The notification formats.
-pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slack", "email"];
+pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slack", "telegram", "email"];
 /// How an email server is reached: TLS from the start (465), or STARTTLS, always required (587).
 pub const EMAIL_SECURITY: &[&str] = &["tls", "starttls"];
 /// Recipients of the emails, at most.
@@ -60,6 +64,8 @@ const MAX_EMAIL_TO: usize = 10;
 const MAX_INSTANCE_NAME: usize = 60;
 /// When the copies of quickrest's own state are made, by default: every night at 00:15.
 pub const STATE_COPY_SCHEDULE: &str = "15 0 * * *";
+/// When the summary of the week is sent where the notifications go: Mondays at 08:00.
+pub const SUMMARY_SCHEDULE: &str = "0 8 * * 1";
 /// How many copies of the state are kept, by default.
 pub const STATE_COPIES: i64 = 14;
 /// The most copies of the state kept.
@@ -99,6 +105,8 @@ const MAX_RETRIES: i64 = 5;
 const MAX_RETRY_DELAY: i64 = 24 * 60;
 /// The longest random delay of a scheduled backup, in minutes.
 pub const MAX_START_DELAY: i64 = 120;
+/// The longest recovery point objective, in hours: a year, as long as the history is kept.
+pub const MAX_RPO_HOURS: i64 = 8760;
 /// The largest keep-* count.
 const MAX_KEEP: i64 = 100_000;
 /// The longest address.
@@ -107,6 +115,15 @@ const MAX_URL: usize = 1024;
 pub const MAX_SECRET: usize = 4096;
 /// The largest upload or download limit (KiB/s).
 const MAX_RATE: i64 = 10_000_000;
+/// The most connections restic may open to one storage (0 leaves restic's own: 2 for a
+/// local folder, 5 for the others).
+const MAX_CONNECTIONS: i64 = 64;
+/// How long an operation waits at most for a storage it woke, in seconds.
+const WAKE_WAIT_DEFAULT: i64 = 120;
+const WAKE_WAIT_MIN: i64 = 10;
+const WAKE_WAIT_MAX: i64 = 900;
+/// The most a prune may rewrite in one run, in GiB (0: no limit).
+const MAX_PRUNE_BUDGET: i64 = 100_000;
 /// The pack sizes restic accepts, in MiB (0 leaves restic's own, 16).
 const PACK_SIZE_MIN: i64 = 4;
 const PACK_SIZE_MAX: i64 = 128;
@@ -124,6 +141,9 @@ pub const DEFAULT_VERIFY_SCHEDULE: &str = "@weekly";
 pub const RESERVED_TAG_PREFIX: &str = "qr-";
 /// The tag of the snapshots that hold quickrest's configuration (recovery.rs).
 pub const CONFIG_TAG: &str = "qr-config";
+/// The tag of a pinned snapshot: no retention removes it, and it is not deleted by hand
+/// until it is unpinned. It lives in the repository, so it outlives this install.
+pub const PIN_TAG: &str = "qr-pin";
 
 // ---------------------------
 //   regex
@@ -151,6 +171,12 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A host name or an IPv4 address.
 static HOST: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"));
+/// A database, a database user, a container: what a dump names, never an option (no leading -).
+static DB_NAME: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}"));
+/// A user of this machine a dump runs as (runuser).
+static OS_USER: LazyLock<Regex> = LazyLock::new(|| whole("[a-z_][a-z0-9_-]{0,31}"));
+/// Where a database server is: a host name, an IPv4 or IPv6 address, or the folder of its socket.
+static DB_HOST: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}|/[A-Za-z0-9._/-]{1,200}"));
 /// --read-data-subset.
 static SUBSET: LazyLock<Regex> =
     LazyLock::new(|| whole(r"[0-9]{1,3}(?:\.[0-9]{1,3})?%|[1-9][0-9]{0,4}/[1-9][0-9]{0,4}|\*/[1-9][0-9]{0,2}"));
@@ -296,6 +322,20 @@ fn http_url(text: &str) -> Option<url::Url> {
     let parsed = url::Url::parse(text).ok()?;
     let ok = matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some_and(|h| !h.is_empty());
     ok.then_some(parsed)
+}
+
+// ---------------------------
+//   maintenance_address_problem
+// ---------------------------
+/// The code of what is wrong with the address of a REST server for a maintenance, or None:
+/// an http or https address, with no login in it (the login is typed each time).
+pub fn maintenance_address_problem(address: &str) -> Option<&'static str> {
+    if let Some(code) = check_location("rest", address, None) {
+        return Some(code);
+    }
+    http_url(address)
+        .is_none_or(|url| !url.username().is_empty() || url.password().is_some())
+        .then_some("location_invalid")
 }
 
 // ---------------------------
@@ -483,12 +523,75 @@ pub struct Storage {
     pub limit_upload: i64,
     /// KiB/s, 0 for no limit.
     pub limit_download: i64,
+    /// "HH:MM", or "" (with limit_to): the limits hold only from this time of day to limit_to.
+    pub limit_from: String,
+    /// "HH:MM", or "" (with limit_from): the end of the window of the limits.
+    pub limit_to: String,
+    /// Connections restic opens to it at once, 0 for restic's own.
+    pub connections: i64,
+    /// The MAC address that wakes its machine (Wake-on-LAN) before an operation; "" for none.
+    pub wake_mac: String,
+    /// The IPv4 broadcast address the magic packet goes to; "" for 255.255.255.255.
+    pub wake_broadcast: String,
+    /// How long an operation waits at most for the woken machine to answer, in seconds.
+    pub wake_wait: i64,
+    /// rest (https) and rclone: PEM certificates trusted besides the system's (a server's own,
+    /// or its authority's); "" for none. Not a secret.
+    pub ca_cert: String,
+    /// rest and rclone: the storage refuses deletions (a REST server started with
+    /// --append-only, a bucket with Object Lock): QuickRest never forgets nor prunes there.
+    pub append_only: bool,
+    /// rest, append-only: the address of the same repositories where deletions are allowed
+    /// (a second server without --append-only), offered for a maintenance; "" for none.
+    pub maintenance_location: String,
+    /// local: the UUID of the filesystem of the disk it is on, a disk plugged in when
+    /// needed (a USB disk); "" for a folder always there.
+    pub disk_uuid: String,
+    /// With disk_uuid: back up the plans that write to it as soon as its disk is plugged in.
+    pub on_plug: bool,
 }
 
 // ---------------------------
 //   Storage impl
 // ---------------------------
 impl Storage {
+    /// Where its machine answers once awake: a REST server's address, or the host and port of an
+    /// rclone storage on the network (SFTP, FTP, SMB, WebDAV); None for the others.
+    pub fn wake_address(&self) -> Option<(String, u16)> {
+        let from_url = |url: &str| {
+            let (scheme, rest) = url.split_once("://")?;
+            let authority = rest.split(['/', '?', '#']).next()?;
+            let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+            let default = if scheme == "https" { 443 } else { 80 };
+            if let Some(v6) = authority.strip_prefix('[') {
+                let (host, after) = v6.split_once(']')?;
+                let port = after.strip_prefix(':').map_or(Some(default), |p| p.parse().ok())?;
+                return Some((host.to_string(), port));
+            }
+            match authority.rsplit_once(':') {
+                Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
+                None => Some((authority.to_string(), default)),
+            }
+        };
+        match self.kind.as_str() {
+            "rest" => from_url(&self.location),
+            "rclone" if self.rclone_type == "webdav" => from_url(self.options.get("url")?),
+            "rclone" => {
+                let default = match self.rclone_type.as_str() {
+                    "sftp" => 22,
+                    "ftp" => 21,
+                    "smb" => 445,
+                    _ => return None,
+                };
+                let host = self.options.get("host")?.clone();
+                let port = self.options.get("port").map_or(Some(default), |p| p.parse().ok())?;
+                Some((host, port))
+            }
+            _ => None,
+        }
+        .filter(|(host, port)| !host.is_empty() && *port > 0)
+    }
+
     /// What restic is given as the repository at path (clean) inside this storage.
     pub fn repo_url(&self, path: &str) -> String {
         match self.kind.as_str() {
@@ -534,6 +637,8 @@ pub struct Repo {
     pub pack_size: i64,
     /// Cron expressions (local time), empty for never.
     pub prune_schedule: String,
+    /// The most a prune rewrites in one run, GiB; 0 for no limit.
+    pub prune_budget: i64,
     /// When to check it.
     pub check_schedule: String,
     /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
@@ -545,6 +650,12 @@ pub struct Repo {
     pub limit_upload: i64,
     /// KiB/s, 0 for no limit (the storage's).
     pub limit_download: i64,
+    /// The window of the limits, "HH:MM" each, or both "" (the storage's).
+    pub limit_from: String,
+    /// The end of the window of the limits (the storage's).
+    pub limit_to: String,
+    /// Connections at once, 0 for restic's own (the storage's).
+    pub connections: i64,
 }
 
 // ---------------------------
@@ -564,6 +675,8 @@ pub struct Remote {
     pub options: BTreeMap<String, String>,
     /// The secret options set (names only).
     pub secret_names: Vec<String>,
+    /// Its storage trusts certificates besides the system's (certs::file_of).
+    pub ca_cert: bool,
 }
 
 // ---------------------------
@@ -578,6 +691,53 @@ pub struct Hooks {
     pub after: String,
     /// After a failed one.
     pub failure: String,
+}
+
+// ---------------------------
+//   Database
+// ---------------------------
+/// The database a plan dumps into its repository (its password is in the vault); kind ""
+/// for a plan of folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Database {
+    /// One of DB_KINDS, or "".
+    pub kind: String,
+    /// One of DB_RUNTIMES: "" runs the dump program of this machine, docker or podman the one
+    /// in container.
+    pub runtime: String,
+    /// The container (docker, podman).
+    pub container: String,
+    /// The server: a host, or its socket's folder; "" for the program's own.
+    pub host: String,
+    /// Its port, 0 for the program's own.
+    pub port: i64,
+    /// The user the dump logs in as, "" for the program's own.
+    pub user: String,
+    /// The database, "" for all of them.
+    pub name: String,
+    /// The user of this machine (or of the container) the dump runs as, "" for root: a
+    /// PostgreSQL server lets its own user in without a password.
+    pub os_user: String,
+}
+
+// ---------------------------
+//   Database impl
+// ---------------------------
+impl Database {
+    /// Whether the plan dumps a database.
+    pub fn is_set(&self) -> bool {
+        !self.kind.is_empty()
+    }
+
+    /// The name of the dump in the snapshots: the same at every backup, so each finds its parent.
+    pub fn file_name(&self) -> String {
+        let name = if self.name.is_empty() { "all-databases" } else { &self.name };
+        if self.container.is_empty() {
+            format!("{}-{name}.sql", self.kind)
+        } else {
+            format!("{}-{}-{name}.sql", self.kind, self.container)
+        }
+    }
 }
 
 // ---------------------------
@@ -605,6 +765,9 @@ pub struct Plan {
     pub pack_size: i64,
     /// When to prune its repositories (cron, local time), empty for never.
     pub prune_schedule: String,
+    /// The most a prune rewrites in one run, in GiB (restic's --max-repack-size); 0 for no
+    /// limit. A large rewrite is then spread over the next prunes.
+    pub prune_budget: i64,
     /// When to check them.
     pub check_schedule: String,
     /// --read-data-subset of the scheduled check ("" reads the structure only; "*/m" reads the
@@ -632,6 +795,10 @@ pub struct Plan {
     pub exclude_caches: bool,
     /// --one-file-system.
     pub one_file_system: bool,
+    /// Read the folders from a snapshot of their filesystem (ZFS, btrfs) taken just before.
+    pub fs_snapshot: bool,
+    /// The database it dumps instead of folders (kind "" for none).
+    pub database: Database,
     /// --exclude-larger-than.
     pub exclude_larger_than: String,
     /// Tags of its snapshots, besides the plan's own.
@@ -643,6 +810,11 @@ pub struct Plan {
     /// A scheduled backup starts after a random delay of up to this many minutes, so plans
     /// scheduled at the same minute do not all start at once; 0 starts on the minute.
     pub start_delay: i64,
+    /// The recovery point objective: the most hours of changes the plan may lose, that is the
+    /// oldest its newest good backup may be; 0 for none.
+    pub rpo_hours: i64,
+    /// Its backups (restic, and the copies to its replicas) run at low priority.
+    pub low_priority: bool,
     /// What forget keeps.
     pub retention: Retention,
     /// Run forget with the retention after each successful backup (and on each replica).
@@ -693,6 +865,18 @@ impl Plan {
         format!("{PLAN_TAG_PREFIX}{}", self.id)
     }
 
+    /// The folders it reads and what it leaves out of them.
+    pub fn sources(&self) -> Sources {
+        Sources {
+            paths: self.paths.clone(),
+            excludes: self.excludes.clone(),
+            iexcludes: self.iexcludes.clone(),
+            exclude_caches: self.exclude_caches,
+            one_file_system: self.one_file_system,
+            exclude_larger_than: self.exclude_larger_than.clone(),
+        }
+    }
+
     /// (repository ID, storage, path, own_key) of its own repository, then of each replica.
     pub fn places(&self) -> Vec<(&str, &str, &str, bool)> {
         let mut places = vec![(self.id.as_str(), self.storage.as_str(), self.path.as_str(), self.own_key)];
@@ -737,6 +921,11 @@ pub struct Settings {
     pub state_copy_schedule: String,
     /// How many of those copies are kept; 0 makes none.
     pub state_copies: i64,
+    /// When a summary of the last week is sent where the notifications go (cron), empty for never.
+    pub summary_schedule: String,
+    /// How long a deletion of snapshots waits, in hours, kept until then if someone wants
+    /// (deletions.rs); 0 deletes at once.
+    pub delete_delay: i64,
     /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
     /// "advanced" (every option), or "" until chosen at the first login.
     pub ui_mode: String,
@@ -763,6 +952,8 @@ impl Default for Settings {
             email_to: Vec::new(),
             state_copy_schedule: STATE_COPY_SCHEDULE.into(),
             state_copies: STATE_COPIES,
+            summary_schedule: SUMMARY_SCHEDULE.into(),
+            delete_delay: 0,
             ui_mode: String::new(),
         }
     }
@@ -815,6 +1006,7 @@ impl Config {
                 kind: s.rclone_type.clone(),
                 options: s.options.clone(),
                 secret_names: s.secret_names.clone(),
+                ca_cert: !s.ca_cert.is_empty(),
             })
             .collect();
         let mut repos = Vec::new();
@@ -837,11 +1029,15 @@ impl Config {
                     compression: plan.compression.clone(),
                     pack_size: plan.pack_size,
                     prune_schedule: plan.prune_schedule.clone(),
+                    prune_budget: plan.prune_budget,
                     check_schedule: plan.check_schedule.clone(),
                     check_subset: plan.check_subset.clone(),
                     verify_schedule: plan.verify_schedule.clone(),
                     limit_upload: storage.limit_upload,
                     limit_download: storage.limit_download,
+                    limit_from: storage.limit_from.clone(),
+                    limit_to: storage.limit_to.clone(),
+                    connections: storage.connections,
                 });
             }
         }
@@ -1095,6 +1291,35 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         secret_names = secret_names_of(&mut check, allowed);
     }
     let default_concurrent = if kind == "local" { 4 } else { 2 };
+    let (limit_from, limit_to) = limit_window_of(&mut check);
+    let wake_mac = check.text("wake_mac", "", false, 17).to_ascii_lowercase();
+    if !wake_mac.is_empty() && crate::wake::parse_mac(&wake_mac).is_none() {
+        check.problem("wake_mac", "mac_invalid", Value::Null);
+    }
+    let wake_broadcast = check.text("wake_broadcast", "", false, 15);
+    if !wake_broadcast.is_empty() && wake_broadcast.parse::<std::net::Ipv4Addr>().is_err() {
+        check.problem("wake_broadcast", "ipv4_invalid", Value::Null);
+    }
+    let ca_cert = ca_cert_of(&mut check, &kind, &location);
+    // A folder of this machine refuses nothing to root: only a server can keep what it got.
+    let append_only = check.flag("append_only", false);
+    if append_only && kind == "local" {
+        check.problem("append_only", "append_only_not_here", Value::Null);
+    }
+    let maintenance_location = check.text("maintenance_location", "", false, MAX_URL);
+    if !maintenance_location.is_empty() {
+        if kind != "rest" {
+            check.problem("maintenance_location", "location_invalid", Value::Null);
+        } else if let Some(code) = maintenance_address_problem(&maintenance_location) {
+            check.problem("maintenance_location", code, Value::Null);
+        }
+    }
+    // A disk plugged in when needed is a folder of this machine, found by its filesystem's UUID.
+    let disk_uuid = check.text("disk_uuid", "", false, 64);
+    if !disk_uuid.is_empty() && (kind != "local" || !crate::disks::uuid_valid(&disk_uuid)) {
+        check.problem("disk_uuid", "disk_uuid_invalid", Value::Null);
+    }
+    let on_plug = check.flag("on_plug", true) && !disk_uuid.is_empty();
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1106,12 +1331,192 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         max_concurrent: check.number("max_concurrent", default_concurrent, 1, MAX_STORAGE_CONCURRENT),
         limit_upload: check.number("limit_upload", 0, 0, MAX_RATE),
         limit_download: check.number("limit_download", 0, 0, MAX_RATE),
+        limit_from,
+        limit_to,
+        connections: check.number("connections", 0, 0, MAX_CONNECTIONS),
+        wake_mac,
+        wake_broadcast,
+        wake_wait: check.number("wake_wait", WAKE_WAIT_DEFAULT, WAKE_WAIT_MIN, WAKE_WAIT_MAX),
+        ca_cert,
+        append_only,
+        maintenance_location,
+        disk_uuid,
+        on_plug,
     };
     if check.problems.is_empty() {
         Ok(storage)
     } else {
         Err(check.problems)
     }
+}
+
+// ---------------------------
+//   ca_cert_of
+// ---------------------------
+/// The certificates a storage trusts, as PEM text written again (only the certificates): none
+/// for a local folder, and for a REST server only at an https address.
+fn ca_cert_of(check: &mut Checker<'_>, kind: &str, location: &str) -> String {
+    let text = match check.data.get("ca_cert") {
+        None | Some(Value::Null) => return String::new(),
+        Some(Value::String(text)) => text.trim(),
+        Some(_) => {
+            check.problem("ca_cert", "not_text", Value::Null);
+            return String::new();
+        }
+    };
+    if text.is_empty() {
+        return String::new();
+    }
+    let code = match kind {
+        "local" => Some("cert_not_here"),
+        "rest" if !location.starts_with("https://") => Some("cert_needs_https"),
+        _ => None,
+    };
+    let parsed = code.map_or_else(|| crate::certs::parse(text), Err);
+    match parsed {
+        Ok(certs) => crate::certs::to_pem(&certs),
+        Err(code) => {
+            check.problem("ca_cert", code, Value::Null);
+            String::new()
+        }
+    }
+}
+
+// ---------------------------
+//   limit_window_of
+// ---------------------------
+/// The window of a storage's limits: two different "HH:MM" times, or both empty (always).
+fn limit_window_of(check: &mut Checker<'_>) -> (String, String) {
+    let from = check.text("limit_from", "", false, 5);
+    let to = check.text("limit_to", "", false, 5);
+    if from.is_empty() && to.is_empty() {
+        return (from, to);
+    }
+    let mut good = true;
+    for (key, value) in [("limit_from", &from), ("limit_to", &to)] {
+        if clock_minutes(value).is_none() {
+            check.problem(key, "time_invalid", Value::Null);
+            good = false;
+        }
+    }
+    if good && from == to {
+        check.problem("limit_to", "window_empty", Value::Null);
+        good = false;
+    }
+    if good { (from, to) } else { (String::new(), String::new()) }
+}
+
+// ---------------------------
+//   clock_minutes
+// ---------------------------
+/// The minutes since midnight of a time of day written "HH:MM" (24 hours).
+pub fn clock_minutes(text: &str) -> Option<u32> {
+    let (hours, minutes) = text.split_once(':')?;
+    if hours.len() != 2 || minutes.len() != 2 || !(hours.bytes().chain(minutes.bytes())).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (hours, minutes): (u32, u32) = (hours.parse().ok()?, minutes.parse().ok()?);
+    (hours < 24 && minutes < 60).then_some(hours * 60 + minutes)
+}
+
+// ---------------------------
+//   Limits
+// ---------------------------
+/// The speed limits of a run: restic's own, fixed for the whole run, and the timetable rclone
+/// follows while it runs (RCLONE_BWLIMIT), which changes the limit at the window's edges.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// KiB/s, 0 for none.
+    pub upload: i64,
+    /// KiB/s, 0 for none.
+    pub download: i64,
+    /// rclone's --bwlimit timetable, "" for none.
+    pub rclone: String,
+}
+
+// ---------------------------
+//   limits_now
+// ---------------------------
+/// The limits of a run that starts at minute now of the day, on a repository of the storage.
+///
+/// Without a window the limits always hold, as restic's. With one, an rclone storage gets a
+/// timetable rclone follows while it runs (a long backup slows down when the window opens and
+/// speeds up when it closes); restic alone cannot change its limits once started, so on the
+/// other kinds the limits hold for a whole run that starts inside the window, and not at all
+/// for one that starts outside it.
+pub fn limits_now(repo: &Repo, now: u32) -> Limits {
+    let (Some(from), Some(to)) = (clock_minutes(&repo.limit_from), clock_minutes(&repo.limit_to)) else {
+        return Limits {
+            upload: repo.limit_upload,
+            download: repo.limit_download,
+            rclone: String::new(),
+        };
+    };
+    if repo.limit_upload == 0 && repo.limit_download == 0 {
+        return Limits::default();
+    }
+    if repo.url.starts_with("rclone:") {
+        let rate = |kib: i64| if kib > 0 { format!("{kib}K") } else { "off".to_string() };
+        return Limits {
+            upload: 0,
+            download: 0,
+            rclone: format!(
+                "{},{}:{} {},off",
+                repo.limit_from,
+                rate(repo.limit_upload),
+                rate(repo.limit_download),
+                repo.limit_to
+            ),
+        };
+    }
+    let inside = if from < to {
+        (from..to).contains(&now)
+    } else {
+        now >= from || now < to
+    };
+    if inside {
+        Limits {
+            upload: repo.limit_upload,
+            download: repo.limit_download,
+            rclone: String::new(),
+        }
+    } else {
+        Limits::default()
+    }
+}
+
+// ---------------------------
+//   download_limit
+// ---------------------------
+/// rclone's --bwlimit for a download from the storage: its download limit, only inside its
+/// window when it has one (a timetable rclone follows while it runs); "" for none.
+pub fn download_limit(storage: &Storage) -> String {
+    if storage.limit_download <= 0 {
+        return String::new();
+    }
+    if storage.limit_from.is_empty() {
+        format!("{}K", storage.limit_download)
+    } else {
+        format!("{},{}K {},off", storage.limit_from, storage.limit_download, storage.limit_to)
+    }
+}
+
+// ---------------------------
+//   connections_option
+// ---------------------------
+/// restic's "-o" option for the connections to a repository at url, or None for restic's own.
+pub fn connections_option(url: &str, connections: i64) -> Option<String> {
+    if connections <= 0 {
+        return None;
+    }
+    let backend = if url.starts_with("rclone:") {
+        "rclone"
+    } else if url.starts_with("rest:") {
+        "rest"
+    } else {
+        "local"
+    };
+    Some(format!("{backend}.connections={connections}"))
 }
 
 // ---------------------------
@@ -1172,6 +1577,131 @@ pub fn check_rclone_secret(value: &str) -> bool {
 }
 
 // ---------------------------
+//   Sources
+// ---------------------------
+/// The folders of this machine a plan reads and what it leaves out of them: what a backup
+/// and a dry run are both given, so that the two cannot differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The folders, each inside the backup roots.
+    pub paths: Vec<String>,
+    /// The patterns left out.
+    pub excludes: Vec<String>,
+    /// The patterns left out whatever their case.
+    pub iexcludes: Vec<String>,
+    /// Whether a folder marked as a cache (CACHEDIR.TAG) is left out.
+    pub exclude_caches: bool,
+    /// Whether the other filesystems mounted below the folders are left out.
+    pub one_file_system: bool,
+    /// The size above which a file is left out, or empty.
+    pub exclude_larger_than: String,
+}
+
+// ---------------------------
+//   Sources impl
+// ---------------------------
+impl Sources {
+    /// The arguments of restic that leave out what the plan leaves out.
+    pub fn filter_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = self.excludes.iter().map(|p| format!("--exclude={p}")).collect();
+        args.extend(self.iexcludes.iter().map(|p| format!("--iexclude={p}")));
+        if self.exclude_caches {
+            args.push("--exclude-caches".into());
+        }
+        if self.one_file_system {
+            args.push("--one-file-system".into());
+        }
+        if !self.exclude_larger_than.is_empty() {
+            args.push(format!("--exclude-larger-than={}", self.exclude_larger_than));
+        }
+        args
+    }
+}
+
+// ---------------------------
+//   folders_of
+// ---------------------------
+/// The folders of a plan's document (paths): each a clean absolute path inside the backup
+/// roots (when roots are given), none twice; at least one is required.
+fn folders_of(check: &mut Checker<'_>, roots: Option<&Roots>) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let raw_paths = check.items("paths", MAX_PATHS);
+    if raw_paths.is_empty() {
+        check.problem("paths", "required", Value::Null);
+    }
+    for raw in raw_paths {
+        match raw.as_str().and_then(clean_path) {
+            None => check.problem("paths", "path_invalid", json!({"path": short(raw, 200)})),
+            Some(_) if roots.is_some_and(|r| r.backup.is_empty()) => check.problem("paths", "backup_roots_unset", Value::Null),
+            Some(path) if roots.is_some_and(|r| !within(&path, &r.backup)) => {
+                check.problem("paths", "path_outside_roots", json!({"path": text::clip(&path, 200)}));
+            }
+            Some(path) => {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+// ---------------------------
+//   patterns_of
+// ---------------------------
+/// The patterns a plan's document leaves out (excludes, then iexcludes), each a short printable text.
+fn patterns_of(check: &mut Checker<'_>) -> [Vec<String>; 2] {
+    let mut patterns: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for (index, key) in ["excludes", "iexcludes"].iter().enumerate() {
+        for raw in check.items(key, MAX_EXCLUDES) {
+            match raw.as_str() {
+                Some(text_) if !text_.trim().is_empty() && text_.chars().count() <= MAX_PATTERN && text::printable(text_) => {
+                    patterns[index].push(text_.trim().to_string());
+                }
+                _ => check.problem(key, "pattern_invalid", json!({"pattern": short(raw, 200)})),
+            }
+        }
+    }
+    patterns
+}
+
+// ---------------------------
+//   sources_from_json
+// ---------------------------
+/// The folders and filters of a plan's document, checked as plan_from_json checks them and
+/// nothing else of it: what a dry run needs of a plan that is still being written.
+///
+/// A plan of a storage's folder or of a database reads no folder of this machine: it is
+/// the problem dry_run_folders_only.
+pub fn sources_from_json(data: &Value, roots: &Roots) -> Result<Sources, Vec<Problem>> {
+    let data = object(data)?;
+    let mut check = Checker::new(data, "");
+    let from_storage = data.get("source").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let database = data
+        .get("database")
+        .and_then(|d| d.get("kind"))
+        .is_some_and(|k| k.as_str() != Some(""));
+    if from_storage || database {
+        return Err(vec![Problem::new("paths", "dry_run_folders_only", Value::Null)]);
+    }
+    let paths = folders_of(&mut check, Some(roots));
+    let [excludes, iexcludes] = patterns_of(&mut check);
+    let sources = Sources {
+        paths,
+        excludes,
+        iexcludes,
+        exclude_caches: check.flag("exclude_caches", true),
+        one_file_system: check.flag("one_file_system", false),
+        exclude_larger_than: check.pattern("exclude_larger_than", &SIZE),
+    };
+    if check.problems.is_empty() {
+        Ok(sources)
+    } else {
+        Err(check.problems)
+    }
+}
+
+// ---------------------------
 //   plan_from_json
 // ---------------------------
 /// A plan from the page's document, or its problems.
@@ -1218,37 +1748,18 @@ pub fn plan_from_json(
     } else {
         String::new()
     };
-    let mut paths: Vec<String> = Vec::new();
-    // A plan backing up a storage has no folders of this machine: its paths are not read.
-    let raw_paths: &[Value] = if from_storage { &[] } else { check.items("paths", MAX_PATHS) };
-    if raw_paths.is_empty() && !from_storage {
-        check.problem("paths", "required", Value::Null);
+    let database = database_of(data.get("database"), &mut check);
+    if database.is_set() && from_storage {
+        check.problem("database", "source_one", Value::Null);
     }
-    for raw in raw_paths {
-        match raw.as_str().and_then(clean_path) {
-            None => check.problem("paths", "path_invalid", json!({"path": short(raw, 200)})),
-            Some(_) if roots.is_some_and(|r| r.backup.is_empty()) => check.problem("paths", "backup_roots_unset", Value::Null),
-            Some(path) if roots.is_some_and(|r| !within(&path, &r.backup)) => {
-                check.problem("paths", "path_outside_roots", json!({"path": text::clip(&path, 200)}));
-            }
-            Some(path) => {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-    let mut patterns: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-    for (index, key) in ["excludes", "iexcludes"].iter().enumerate() {
-        for raw in check.items(key, MAX_EXCLUDES) {
-            match raw.as_str() {
-                Some(text_) if !text_.trim().is_empty() && text_.chars().count() <= MAX_PATTERN && text::printable(text_) => {
-                    patterns[index].push(text_.trim().to_string());
-                }
-                _ => check.problem(key, "pattern_invalid", json!({"pattern": short(raw, 200)})),
-            }
-        }
-    }
+    // A plan backing up a storage or a database has no folders of this machine: its paths are not read.
+    let no_folders = from_storage || database.is_set();
+    let paths = if no_folders {
+        Vec::new()
+    } else {
+        folders_of(&mut check, roots)
+    };
+    let patterns = patterns_of(&mut check);
     let mut tags: Vec<String> = Vec::new();
     for raw in check.items("tags", MAX_TAGS) {
         match raw.as_str() {
@@ -1315,6 +1826,7 @@ pub fn plan_from_json(
         compression: check.choice("compression", "auto", COMPRESSION),
         pack_size: pack_size_of(&mut check),
         prune_schedule: check.cron("prune_schedule"),
+        prune_budget: check.number("prune_budget", 0, 0, MAX_PRUNE_BUDGET),
         check_schedule: check.cron("check_schedule"),
         check_subset: subset_of(&mut check),
         // Restore tests run weekly unless the plan says otherwise ("" turns them off).
@@ -1332,11 +1844,16 @@ pub fn plan_from_json(
         iexcludes,
         exclude_caches: check.flag("exclude_caches", true),
         one_file_system: check.flag("one_file_system", false),
+        // A folder of a storage is a local copy: nothing to snapshot.
+        fs_snapshot: check.flag("fs_snapshot", false) && !no_folders,
+        database,
         exclude_larger_than: check.pattern("exclude_larger_than", &SIZE),
         tags,
         schedule: check.cron("schedule"),
         run_missed: check.flag("run_missed", true),
         start_delay: check.number("start_delay", 0, 0, MAX_START_DELAY),
+        rpo_hours: check.number("rpo_hours", 0, 0, MAX_RPO_HOURS),
+        low_priority: check.flag("low_priority", false),
         retention,
         forget,
         hooks: Hooks { before, after, failure },
@@ -1353,6 +1870,64 @@ pub fn plan_from_json(
     } else {
         Err(check.problems)
     }
+}
+
+// ---------------------------
+//   database_of
+// ---------------------------
+/// The database of a plan's document: none when it has none, else each value checked.
+fn database_of(data: Option<&Value>, parent: &mut Checker<'_>) -> Database {
+    let data = match data {
+        None | Some(Value::Null) => return Database::default(),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            parent.problem("database", "invalid_document", Value::Null);
+            return Database::default();
+        }
+    };
+    // No kind, or an empty one: a plan of folders.
+    if data.get("kind").is_none_or(|k| k.as_str() == Some("")) {
+        return Database::default();
+    }
+    let mut check = Checker::new(data, "database.");
+    let kind = check.choice("kind", "", DB_KINDS);
+    if kind.is_empty() {
+        parent.problems.append(&mut check.problems);
+        return Database::default();
+    }
+    let runtime = check.choice("runtime", "", DB_RUNTIMES);
+    let named = |check: &mut Checker<'_>, key: &str, pattern: &Regex, limit: usize| {
+        let value = check.text(key, "", false, limit);
+        if !value.is_empty() && !pattern.is_match(&value) {
+            check.problem(key, "format_invalid", Value::Null);
+            return String::new();
+        }
+        value
+    };
+    let container = named(&mut check, "container", &DB_NAME, 128);
+    if runtime.is_empty() != container.is_empty() {
+        check.problem(
+            "container",
+            if runtime.is_empty() {
+                "container_not_here"
+            } else {
+                "required"
+            },
+            Value::Null,
+        );
+    }
+    let database = Database {
+        host: named(&mut check, "host", &DB_HOST, 253),
+        port: check.number("port", 0, 0, 65_535),
+        user: named(&mut check, "user", &DB_NAME, 128),
+        name: named(&mut check, "name", &DB_NAME, 128),
+        os_user: named(&mut check, "os_user", &OS_USER, 32),
+        kind,
+        runtime,
+        container,
+    };
+    parent.problems.append(&mut check.problems);
+    database
 }
 
 // ---------------------------
@@ -1588,6 +2163,12 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
             STATE_COPY_SCHEDULE.into()
         },
         state_copies: check.number("state_copies", STATE_COPIES, 0, MAX_STATE_COPIES),
+        summary_schedule: if data.contains_key("summary_schedule") {
+            check.cron("summary_schedule")
+        } else {
+            SUMMARY_SCHEDULE.into()
+        },
+        delete_delay: check.number("delete_delay", 0, 0, crate::deletions::MAX_DELAY_HOURS),
         ui_mode: check.choice("ui_mode", "", UI_MODES),
     };
     if !settings.email_host.is_empty()
@@ -1803,6 +2384,214 @@ mod tests {
     }
 
     #[test]
+    fn limits_and_connections() {
+        assert_eq!(clock_minutes("00:00"), Some(0));
+        assert_eq!(clock_minutes("23:59"), Some(1439));
+        for bad in ["24:00", "12:60", "7:00", "07:0", "ab:cd", "0700", "", "+1:00"] {
+            assert_eq!(clock_minutes(bad), None, "{bad}");
+        }
+        let storage = |extra: Value| {
+            let mut data = json!({"name": "Box", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}});
+            data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            storage_from_json(&data, "cccc0000", None)
+        };
+        let cloud =
+            storage(json!({"limit_upload": 512, "limit_from": "08:00", "limit_to": "23:00", "connections": 16})).unwrap();
+        assert_eq!(
+            (cloud.limit_from.as_str(), cloud.limit_to.as_str(), cloud.connections),
+            ("08:00", "23:00", 16)
+        );
+        let plain = storage(json!({})).unwrap();
+        assert_eq!((plain.limit_from.as_str(), plain.connections), ("", 0));
+        let codes_of = |extra: Value| {
+            let problems = storage(extra).unwrap_err();
+            problems.iter().map(|p| format!("{} {}", p.field, p.code)).collect::<Vec<_>>()
+        };
+        assert_eq!(codes_of(json!({"limit_from": "08:00"})), vec!["limit_to time_invalid"]);
+        assert_eq!(
+            codes_of(json!({"limit_from": "25:00", "limit_to": "x"})),
+            vec!["limit_from time_invalid", "limit_to time_invalid"]
+        );
+        assert_eq!(
+            codes_of(json!({"limit_from": "08:00", "limit_to": "08:00"})),
+            vec!["limit_to window_empty"]
+        );
+        assert_eq!(codes_of(json!({"connections": 65})), vec!["connections number_range"]);
+
+        let repo = |url: &str, from: &str, to: &str| Repo {
+            id: "r".into(),
+            plan: "p".into(),
+            storage: "s".into(),
+            name: "n".into(),
+            url: url.into(),
+            own_key: false,
+            env_names: Vec::new(),
+            compression: "auto".into(),
+            pack_size: 0,
+            prune_schedule: String::new(),
+            prune_budget: 0,
+            check_schedule: String::new(),
+            check_subset: String::new(),
+            verify_schedule: String::new(),
+            limit_upload: 512,
+            limit_download: 0,
+            limit_from: from.into(),
+            limit_to: to.into(),
+            connections: 0,
+        };
+        let fixed = |u, d| Limits {
+            upload: u,
+            download: d,
+            rclone: String::new(),
+        };
+        // No window: restic's limits, always.
+        assert_eq!(limits_now(&repo("/r", "", ""), 0), fixed(512, 0));
+        assert_eq!(limits_now(&repo("rclone:c:r", "", ""), 0), fixed(512, 0));
+        // An rclone storage: a timetable rclone follows, whenever the run starts.
+        let timed = Limits {
+            upload: 0,
+            download: 0,
+            rclone: "08:00,512K:off 23:00,off".into(),
+        };
+        assert_eq!(limits_now(&repo("rclone:c:r", "08:00", "23:00"), 0), timed);
+        // The others: the limits for a run that starts inside the window, none outside.
+        let day = repo("rest:https://b/r", "08:00", "23:00");
+        assert_eq!(limits_now(&day, 8 * 60), fixed(512, 0));
+        assert_eq!(limits_now(&day, 23 * 60), fixed(0, 0));
+        assert_eq!(limits_now(&day, 7 * 60), fixed(0, 0));
+        let night = repo("/r", "22:00", "06:00");
+        assert_eq!(limits_now(&night, 23 * 60), fixed(512, 0));
+        assert_eq!(limits_now(&night, 60), fixed(512, 0));
+        assert_eq!(limits_now(&night, 12 * 60), fixed(0, 0));
+        let mut none = repo("rclone:c:r", "08:00", "23:00");
+        none.limit_upload = 0;
+        assert_eq!(limits_now(&none, 0), Limits::default());
+
+        assert_eq!(connections_option("rclone:c:r", 16).as_deref(), Some("rclone.connections=16"));
+        assert_eq!(
+            connections_option("rest:https://b/r", 8).as_deref(),
+            Some("rest.connections=8")
+        );
+        assert_eq!(connections_option("/r", 4).as_deref(), Some("local.connections=4"));
+        assert_eq!(connections_option("/r", 0), None);
+
+        let mut down = storage(json!({"limit_download": 1024})).unwrap();
+        assert_eq!(download_limit(&down), "1024K");
+        down.limit_from = "08:00".into();
+        down.limit_to = "18:00".into();
+        assert_eq!(download_limit(&down), "08:00,1024K 18:00,off");
+        assert_eq!(download_limit(&cloud), "");
+    }
+
+    #[test]
+    fn certificates() {
+        let make = |data: Value| storage_from_json(&data, "cccc0000", None);
+        let mut params = rcgen::CertificateParams::new(vec!["nas.lan".to_string()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "nas.lan");
+        let pem = params.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().pem();
+        // Kept written again, only the certificate (openssl's text before it goes).
+        let rest = make(json!({"name": "Nas", "kind": "rest", "location": "https://nas.lan:8000/", "ca_cert": format!("Subject: nas\n{pem}")})).unwrap();
+        assert!(rest.ca_cert.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(
+            crate::certs::parse(&rest.ca_cert).unwrap(),
+            crate::certs::parse(&pem).unwrap()
+        );
+        let dav = make(json!({"name": "D", "kind": "rclone", "rclone_type": "webdav", "options": {"url": "https://dav.lan/"}, "ca_cert": pem})).unwrap();
+        assert!(!dav.ca_cert.is_empty());
+        let none = make(json!({"name": "Nas", "kind": "rest", "location": "https://nas.lan/", "ca_cert": "  "})).unwrap();
+        assert!(none.ca_cert.is_empty());
+        let codes = |data: Value| {
+            make(data)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| (p.field, p.code))
+                .collect::<Vec<_>>()
+        };
+        let pair = |code: &str| vec![("ca_cert".to_string(), code.to_string())];
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "rest", "location": "http://nas.lan/", "ca_cert": pem})),
+            pair("cert_needs_https")
+        );
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "local", "location": "/r", "ca_cert": pem})),
+            pair("cert_not_here")
+        );
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "rest", "location": "https://nas.lan/", "ca_cert": "x"})),
+            pair("cert_invalid")
+        );
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "rest", "location": "https://nas.lan/", "ca_cert": 3})),
+            pair("not_text")
+        );
+    }
+
+    #[test]
+    fn wake_on_lan() {
+        let make = |data: Value| storage_from_json(&data, "wwww0000", None);
+        let rest = make(json!({"name": "Nas", "kind": "rest", "location": "https://u@nas.lan:8000/x", "wake_mac": "AA:bb:cc:dd:ee:ff", "wake_broadcast": "192.168.1.255", "wake_wait": 60})).unwrap();
+        assert_eq!(
+            (rest.wake_mac.as_str(), rest.wake_broadcast.as_str(), rest.wake_wait),
+            ("aa:bb:cc:dd:ee:ff", "192.168.1.255", 60)
+        );
+        assert_eq!(rest.wake_address(), Some(("nas.lan".to_string(), 8000)));
+        let plain = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/"})).unwrap();
+        assert_eq!((plain.wake_mac.as_str(), plain.wake_wait), ("", WAKE_WAIT_DEFAULT));
+        assert_eq!(plain.wake_address(), Some(("nas.lan".to_string(), 80)));
+        let v6 = make(json!({"name": "Nas", "kind": "rest", "location": "https://[fd00::2]/r"})).unwrap();
+        assert_eq!(v6.wake_address(), Some(("fd00::2".to_string(), 443)));
+        let sftp =
+            make(json!({"name": "S", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.lan"}})).unwrap();
+        assert_eq!(sftp.wake_address(), Some(("nas.lan".to_string(), 22)));
+        let smb =
+            make(json!({"name": "S", "kind": "rclone", "rclone_type": "smb", "options": {"host": "nas.lan", "port": "4445"}}))
+                .unwrap();
+        assert_eq!(smb.wake_address(), Some(("nas.lan".to_string(), 4445)));
+        let dav = make(json!({"name": "D", "kind": "rclone", "rclone_type": "webdav", "options": {"url": "https://dav.lan:8443/remote.php"}})).unwrap();
+        assert_eq!(dav.wake_address(), Some(("dav.lan".to_string(), 8443)));
+        let s3 = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}})).unwrap();
+        assert_eq!(s3.wake_address(), None);
+        // Only a server can refuse deletions.
+        assert!(
+            make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": true}))
+                .unwrap()
+                .append_only
+        );
+        assert!(!plain.append_only);
+        let problems = make(json!({"name": "D", "kind": "local", "location": "/repos", "append_only": true})).unwrap_err();
+        assert_eq!(problems[0].code, "append_only_not_here");
+        let problems =
+            make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": "yes"})).unwrap_err();
+        assert_eq!(problems[0].code, "not_bool");
+        // A maintenance address: a REST server's, without a login in it.
+        let kept = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": true, "maintenance_location": "http://nas.lan:8001/"})).unwrap();
+        assert_eq!(kept.maintenance_location, "http://nas.lan:8001/");
+        for (data, field) in [
+            (
+                json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "maintenance_location": "http://u:p@nas.lan/"}),
+                "maintenance_location",
+            ),
+            (
+                json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "maintenance_location": "ftp://nas.lan/"}),
+                "maintenance_location",
+            ),
+            (
+                json!({"name": "S", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}, "maintenance_location": "http://nas.lan/"}),
+                "maintenance_location",
+            ),
+        ] {
+            let problems = make(data).unwrap_err();
+            assert_eq!(
+                (problems[0].field.as_str(), problems[0].code.as_str()),
+                (field, "location_invalid")
+            );
+        }
+        let problems = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "wake_mac": "nope", "wake_broadcast": "x", "wake_wait": 5})).unwrap_err();
+        let fields: Vec<&str> = problems.iter().map(|p| p.field.as_str()).collect();
+        assert_eq!(fields, ["wake_mac", "wake_broadcast", "wake_wait"]);
+    }
+
+    #[test]
     fn storages() {
         let r = roots(&[], &[], &["/repos"]);
         let disk = storage_from_json(
@@ -1877,6 +2666,88 @@ mod tests {
         );
         assert!(check_rclone_secret("{\"token\": 1}"));
         assert!(!check_rclone_secret("a\nb"));
+    }
+
+    #[test]
+    fn databases() {
+        let storages = vec![local("ssss0000")];
+        let make = |database: Value| {
+            plan_from_json(
+                &json!({"name": "Db", "storage": "ssss0000", "path": "db", "database": database, "fs_snapshot": true}),
+                "pppp0000",
+                None,
+                &storages,
+                &[],
+                None,
+            )
+        };
+        // No folders needed, and none read; no snapshot of folders.
+        let plan = make(
+            json!({"kind": "postgresql", "name": "nextcloud", "os_user": "postgres", "host": "/run/postgresql", "port": 5432}),
+        )
+        .unwrap();
+        assert!(plan.database.is_set() && plan.paths.is_empty() && !plan.fs_snapshot);
+        assert_eq!(plan.database.file_name(), "postgresql-nextcloud.sql");
+        let docker = make(json!({"kind": "mariadb", "runtime": "docker", "container": "maria-1", "host": "fd00::5"})).unwrap();
+        assert_eq!(docker.database.file_name(), "mariadb-maria-1-all-databases.sql");
+        // None: a plan of folders, which needs them.
+        let fields = |data: Value| {
+            make(data)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| (p.field, p.code))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(json!({"kind": ""})), [("paths".to_string(), "required".to_string())]);
+        assert_eq!(
+            fields(json!(3)),
+            [
+                ("database".to_string(), "invalid_document".to_string()),
+                ("paths".to_string(), "required".to_string())
+            ]
+        );
+        let pair = |field: &str, code: &str| vec![(format!("database.{field}"), code.to_string())];
+        assert_eq!(
+            fields(json!({"kind": "oracle"})).first().cloned(),
+            pair("kind", "choice_invalid").first().cloned()
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "runtime": "docker"})),
+            pair("container", "required")
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "container": "x"})),
+            pair("container", "container_not_here")
+        );
+        // Nothing that could be read as an option or leave its argument.
+        assert_eq!(
+            fields(json!({"kind": "mysql", "name": "--all"})),
+            pair("name", "format_invalid")
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "user": "a b"})),
+            pair("user", "format_invalid")
+        );
+        assert_eq!(fields(json!({"kind": "mysql", "host": "-h"})), pair("host", "format_invalid"));
+        assert_eq!(
+            fields(json!({"kind": "mysql", "os_user": "Root"})),
+            pair("os_user", "format_invalid")
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "port": 70000})).first().map(|p| p.0.clone()),
+            Some("database.port".to_string())
+        );
+        // A plan dumps a database or backs up a storage, not both.
+        let both = plan_from_json(
+            &json!({"name": "Db", "storage": "ssss0000", "path": "db", "source": "ssss0000", "source_path": "x", "database": {"kind": "mysql"}}),
+            "pppp0000",
+            None,
+            &storages,
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(both.iter().any(|p| p.code == "source_one"));
     }
 
     #[test]
@@ -1972,6 +2843,67 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(codes(&many), vec!["not_list", "required", "too_many"]);
+    }
+
+    #[test]
+    fn sources_of_a_draft() {
+        let roots = roots(&["/srv"], &[], &[]);
+        // Only the folders and the filters are read: no name, no storage, no schedule yet.
+        let draft = json!({
+            "paths": ["/srv/data", "/srv/data", "/srv/photos/"],
+            "excludes": [" *.tmp "],
+            "iexcludes": ["thumbs.db"],
+            "one_file_system": true,
+            "exclude_larger_than": "2G",
+        });
+        let sources = sources_from_json(&draft, &roots).unwrap();
+        assert_eq!(sources.paths, ["/srv/data", "/srv/photos"]);
+        assert_eq!(
+            sources.filter_args(),
+            [
+                "--exclude=*.tmp",
+                "--iexclude=thumbs.db",
+                "--exclude-caches",
+                "--one-file-system",
+                "--exclude-larger-than=2G"
+            ]
+        );
+        // Checked as a saved plan's are.
+        let refused = |draft: Value| -> Vec<String> {
+            sources_from_json(&draft, &roots)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| format!("{}:{}", p.field, p.code))
+                .collect()
+        };
+        assert_eq!(refused(json!({})), ["paths:required"]);
+        assert_eq!(refused(json!({"paths": ["/etc"]})), ["paths:path_outside_roots"]);
+        assert_eq!(refused(json!({"paths": ["/srv/../etc"]})), ["paths:path_invalid"]);
+        assert_eq!(
+            refused(json!({"paths": ["/srv"], "excludes": [""], "exclude_larger_than": "big"})),
+            ["excludes:pattern_invalid", "exclude_larger_than:format_invalid"]
+        );
+        // A plan of a storage's folder or of a database reads no folder of this machine.
+        assert_eq!(
+            refused(json!({"source": "abcd1234", "source_path": "x"})),
+            ["paths:dry_run_folders_only"]
+        );
+        assert_eq!(
+            refused(json!({"database": {"kind": "postgres"}})),
+            ["paths:dry_run_folders_only"]
+        );
+        assert!(sources_from_json(&json!({"paths": ["/srv"], "database": {"kind": ""}, "source": ""}), &roots).is_ok());
+        // The backup is given the same arguments.
+        let saved = plan_from_json(
+            &json!({"name": "P", "storage": "ssss0000", "path": "p", "paths": ["/srv/data"], "excludes": ["*.tmp"]}),
+            "abcd1234",
+            Some(&roots),
+            &[local("ssss0000")],
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.sources().filter_args(), ["--exclude=*.tmp", "--exclude-caches"]);
     }
 
     #[test]
@@ -2211,11 +3143,18 @@ mod tests {
             (settings.state_copy_schedule.as_str(), settings.state_copies),
             (STATE_COPY_SCHEDULE, STATE_COPIES)
         );
-        let never = settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0})).unwrap();
+        assert_eq!(settings.summary_schedule, SUMMARY_SCHEDULE);
+        let never =
+            settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0, "summary_schedule": ""})).unwrap();
         assert_eq!((never.state_copy_schedule.as_str(), never.state_copies), ("", 0));
-        let wrong = settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366})).unwrap_err();
+        assert_eq!(never.summary_schedule, "");
+        let wrong =
+            settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366, "delete_delay": 721}))
+                .unwrap_err();
         let fields: Vec<&str> = wrong.iter().map(|p| p.field.as_str()).collect();
-        assert_eq!(fields, ["state_copy_schedule", "state_copies"]);
+        assert_eq!(fields, ["state_copy_schedule", "state_copies", "delete_delay"]);
+        assert_eq!(settings.delete_delay, 0);
+        assert_eq!(settings_from_json(&json!({"delete_delay": 48})).unwrap().delete_delay, 48);
         assert_eq!(settings.ui_mode, "");
         assert_eq!(settings_from_json(&json!({"ui_mode": "basic"})).unwrap().ui_mode, "basic");
         let problems = settings_from_json(&json!({"ui_mode": "expert"})).unwrap_err();

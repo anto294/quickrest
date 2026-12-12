@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::connect_info::Connected;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Extension, MatchedPath, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -36,15 +36,16 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
+use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
-    HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
-    STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
+    APPROVAL_NOTICE_PATH, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
+    REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
 use crate::dashboard;
 use crate::engine::{
-    BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY,
+    ADOPT, BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, MAINTAIN, PIN, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK,
+    VERIFY,
 };
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
@@ -54,7 +55,8 @@ use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
-use crate::selfbackup::{self, Copies, STATE_SEAL};
+use crate::roles;
+use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
 use crate::updates::Updates;
 
@@ -76,6 +78,8 @@ const FIND_BATCH: usize = 10;
 /// How long a search may take in all, from its request on, under the gateway's own
 /// limit (CORE_TIMEOUT).
 const FIND_TIME: Duration = Duration::from_secs(90);
+/// The longest value of a maintenance's login.
+const MAX_LOGIN_VALUE: usize = 1024;
 /// How long a read of the page waits for a repository held alone (a prune, a check, a
 /// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
@@ -89,10 +93,15 @@ const AUDIT_IDS: usize = 20;
 pub const FORGET_MAX: usize = 200;
 /// A test of a repository takes at most this long.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a dry run of a plan may count, under the gateway's own limit (CORE_TIMEOUT):
+/// what it counted until then is given, marked as cut.
+const DRY_RUN_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+/// One dry run at a time: it walks whole folders as root.
+static DRY_RUN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+/// The hosts, the folders and the patterns of a repository about to be imported that are told, at most.
+const PROBE_NAMES: usize = 50;
 /// The largest request body.
 pub const MAX_BODY: usize = 256 * 1024;
-/// Most backups the dashboard reads.
-const DASHBOARD_ROWS: i64 = 50_000;
 /// The latest timestamp the calendar takes (year 9999).
 const MAX_STAMP: i64 = 253_402_300_799;
 /// Most entries a storage's folder listing reads.
@@ -133,6 +142,10 @@ pub struct Parts {
     pub config_dir: PathBuf,
     /// When the core started (seconds).
     pub started: f64,
+    /// The configuration as code (CONFIG_AS_CODE) and its last reading.
+    pub declared: Arc<crate::declared::Declared>,
+    /// The disks plugged in when needed.
+    pub disks: Arc<crate::disks::Watch>,
 }
 
 // ---------------------------
@@ -298,21 +311,115 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
     if REAUTH_PATHS.is_match(&path) && request.headers().get(HEADER_REAUTH).is_none_or(|v| v != "1") {
         return error(403, "reauth_required");
     }
+    let caller = Caller::of(request.headers());
+    let template = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or_else(String::new, |m| m.as_str().to_string());
+    // A refusal is audited whatever the method: someone tried what their roles do not allow.
+    let refused = |code: &str| {
+        app.audit.write(&format!(
+            "{} {path} by {:?} from {:?}: 403 ({code})",
+            request.method(),
+            header_name(request.headers(), HEADER_USER),
+            header_text(request.headers(), HEADER_CLIENT),
+        ));
+    };
+    if !roles::allows(&caller.roles, roles::need(request.method(), &template, &path)) {
+        refused("role_forbidden");
+        return error(403, "role_forbidden");
+    }
+    if let Some(plans) = &caller.plans {
+        let config = app.parts.store.config();
+        let plan_of_repo = |repo: &str| {
+            config
+                .plans
+                .iter()
+                .find(|p| p.places().iter().any(|(r, ..)| *r == repo))
+                .map(|p| p.id.clone())
+        };
+        if !roles::in_scope(&template, &path, plans, plan_of_repo) {
+            refused("token_out_of_scope");
+            return error(403, "token_out_of_scope");
+        }
+    }
+    let mut request = request;
+    request.extensions_mut().insert(caller);
     let method = request.method().clone();
     if method == Method::GET || method == Method::HEAD {
         return next.run(request).await;
     }
+    // The gateway's notice of a request for approval: the gateway audits the request itself.
+    if path == APPROVAL_NOTICE_PATH {
+        return next.run(request).await;
+    }
     let (user, client) = (
-        header_text(request.headers(), HEADER_USER),
+        header_name(request.headers(), HEADER_USER),
         header_text(request.headers(), HEADER_CLIENT),
     );
+    let approved = request
+        .headers()
+        .get(HEADER_APPROVER)
+        .and_then(|v| v.to_str().ok())
+        .map(crate::text::name_of_header)
+        .map_or_else(String::new, |approver| format!(", approved by {approver:?}"));
     let response = next.run(request).await;
     // The path keeps %0A encoded, and the user is quoted: a client cannot add lines of its own to the log.
     app.audit.write(&format!(
-        "{method} {path} by {user:?} from {client:?}: {}",
+        "{method} {path} by {user:?}{approved} from {client:?}: {}",
         response.status().as_u16()
     ));
     response
+}
+
+// ---------------------------
+//   Caller
+// ---------------------------
+/// Who sent a request, as the gateway says: the roles, and the plans of a token kept to some.
+#[derive(Debug, Clone)]
+pub struct Caller {
+    /// The roles (roles.rs).
+    pub roles: Vec<String>,
+    /// The plans a token is kept to; None: every plan.
+    pub plans: Option<Vec<String>>,
+}
+
+// ---------------------------
+//   Caller impl
+// ---------------------------
+impl Caller {
+    /// The caller of a request's headers.
+    ///
+    /// Without HEADER_ROLES an admin: only the gateway and root reach the socket, and the
+    /// gateway always sends the header (built from scratch, never the client's). A header
+    /// that names no role gives no role.
+    fn of(headers: &HeaderMap) -> Self {
+        let roles = match headers.get(HEADER_ROLES).map(|v| v.to_str().unwrap_or_default()) {
+            None => vec![roles::ADMIN.to_string()],
+            Some(text) => roles::parse(text.split(',')).unwrap_or_default(),
+        };
+        let plans = headers.get(HEADER_PLANS).map(|v| {
+            v.to_str()
+                .unwrap_or_default()
+                .split(',')
+                .filter(|p| ID.is_match(p))
+                .map(str::to_string)
+                .collect()
+        });
+        Self { roles, plans }
+    }
+
+    /// Whether the caller may see the repository's operations: always, unless it is a token
+    /// kept to plans that do not hold it.
+    fn sees_repo(&self, config: &crate::config::Config, repo: &str) -> bool {
+        let Some(plans) = &self.plans else {
+            return true;
+        };
+        config
+            .plans
+            .iter()
+            .any(|p| plans.contains(&p.id) && p.places().iter().any(|(r, ..)| *r == repo))
+    }
 }
 
 // ---------------------------
@@ -321,6 +428,12 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
 /// A header's value as text, or "?".
 fn header_text(headers: &HeaderMap, name: &str) -> String {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("?").to_string()
+}
+
+/// The name in a header the gateway set (HEADER_USER, HEADER_APPROVER), as it was before
+/// text::header_name encoded it; "?" when there is none.
+fn header_name(headers: &HeaderMap, name: &str) -> String {
+    crate::text::name_of_header(&header_text(headers, name))
 }
 
 // ---------------------------
@@ -343,10 +456,18 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/storages/{storage}", put(save_storage).delete(delete_storage))
         .route("/api/v1/storages/{storage}/test", post(test_storage))
         .route("/api/v1/storages/{storage}/folders", get(get_storage_folders))
+        .route("/api/v1/storages/{storage}/repository", post(post_probe_repository))
+        .route("/api/v1/certificates", post(post_certificates))
         .route("/api/v1/repos/{repo}/test", post(test_repo))
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
         .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
+        .route("/api/v1/repos/{repo}/snapshots/pin", post(post_pin_snapshot))
+        .route("/api/v1/repos/{repo}/snapshots/unpin", post(post_unpin_snapshot))
+        .route("/api/v1/repos/{repo}/snapshots/adopt", post(post_adopt_snapshots))
+        .route("/api/v1/deletions", get(get_deletions))
+        .route("/api/v1/deletions/keep", post(post_keep_deletions))
+        .route("/api/v1/repos/{repo}/maintain", post(post_maintain))
         .route("/api/v1/repos/{repo}/ls", get(get_ls))
         .route("/api/v1/repos/{repo}/diff", get(get_diff))
         .route("/api/v1/repos/{repo}/find", get(get_find))
@@ -354,6 +475,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/restore", post(post_restore))
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
         .route("/api/v1/plans", post(save_new_plan))
+        .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
         .route("/api/v1/plans/{plan}/command/write", post(plan_write_command))
@@ -363,8 +485,12 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/operations/{op}/cancel", post(cancel_operation))
         .route("/api/v1/logs", get(get_logs))
         .route("/api/v1/notify/test", post(post_notify_test))
+        .route(APPROVAL_NOTICE_PATH, post(post_approval_notice))
         .route("/api/v1/cron", get(get_cron))
         .route("/api/v1/dashboard", get(get_dashboard))
+        .route("/api/v1/report", get(get_report))
+        .route("/api/v1/declared/export", get(get_declared_export))
+        .route("/api/v1/disks", get(get_disks))
         .route("/api/v1/calendar", get(get_calendar))
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
@@ -457,10 +583,14 @@ async fn get_status(State(app): State<App>) -> Response {
         "checks": checks_now(&parts),
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
+        "delete_delay": parts.engine.delete_delay(),
+        "deletions": deletions_waiting(&parts),
         "recovery_kit": kit,
         "log_seq": parts.logs.last_seq(),
         "zone": zone,
         "update": update,
+        "declared": parts.declared.status(),
+        "disks": parts.disks.status(&parts.store.config()),
     }))
     .into_response()
 }
@@ -494,6 +624,20 @@ async fn get_config(State(app): State<App>) -> Response {
     let parts = &app.parts;
     let roots = &parts.store.roots;
     data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
+    // Whether a plan can read its folders from snapshots: some ZFS or btrfs in BACKUP_ROOTS;
+    // and what this install lacks to take and use one (its sandbox), "" when nothing.
+    let (store, backup) = (Arc::clone(&parts.store), roots.backup.clone());
+    let (possible, problem) = blocking(move || {
+        let tools = store.snapshot_tools();
+        let filesystems = crate::fssnap::filesystems(&tools, &backup);
+        (!filesystems.is_empty(), crate::fssnap::problem(&tools, &filesystems))
+    })
+    .await
+    .unwrap_or((false, ""));
+    data["snapshots_possible"] = json!(possible);
+    data["snapshots_problem"] = json!(problem);
+    // What this install lacks to dump a database inside a Podman container, "" when nothing.
+    data["podman_problem"] = json!(crate::dbdump::podman_problem());
     // Where the local copies of storage folders go, and the room there, for the plan editor.
     data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
         Some(path) => {
@@ -513,12 +657,44 @@ async fn get_config(State(app): State<App>) -> Response {
 // ---------------------------
 //   put_settings
 // ---------------------------
-/// Save the settings.
-async fn put_settings(State(app): State<App>, body: Bytes) -> Response {
-    let data = match read_json(&body) {
+/// Save the settings. A shorter delay of deletions needs the password again (the gateway
+/// checks one sent with any request and says so in HEADER_REAUTH); DELETE_DELAY_HOURS
+/// leaves it as it is. A body without the delay, or without a setting the file names,
+/// keeps the saved value: leaving one out is no way around its check.
+async fn put_settings(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let mut data = match read_json(&body) {
         Ok(data) => data,
         Err(response) => return response,
     };
+    let current = serde_json::to_value(&app.parts.store.config().settings).unwrap_or_default();
+    let saved = app.parts.store.config().settings.delete_delay;
+    if let Some(body) = data.as_object_mut() {
+        body.entry("delete_delay").or_insert(json!(saved));
+        // The settings the file names keep its values: one left out or null stays as saved.
+        for key in app.parts.declared.settings() {
+            if let Some(value) = current.get(&key)
+                && body.get(&key).is_none_or(Value::is_null)
+            {
+                body.insert(key, value.clone());
+            }
+        }
+    }
+    if let Some(delay) = data.get("delete_delay").and_then(Value::as_i64)
+        && delay != saved
+    {
+        if app.parts.engine.delete_delay_forced().is_some() {
+            return error(409, "delete_delay_forced");
+        }
+        if delay < saved && headers.get(HEADER_REAUTH).is_none_or(|v| v != "1") {
+            return error(403, "reauth_required");
+        }
+    }
+    // One sent otherwise is refused.
+    for key in app.parts.declared.settings() {
+        if data.get(&key).is_some_and(|v| Some(v) != current.get(&key) && !v.is_null()) {
+            return error(409, "managed_by_file");
+        }
+    }
     match app.parts.store.save_settings(&data).await {
         Ok(settings) => {
             app.parts.engine.resize();
@@ -589,13 +765,34 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
     }
 }
 
+/// The history.db meta key (with a repository's ID) of a repository to create when its disk
+/// is plugged in: its plan was saved while it was away.
+pub const CREATE_ON_PLUG: &str = "create_on_plug:";
+
 // ---------------------------
 //   test_and_record
 // ---------------------------
-/// Test a repository, record the outcome with the fingerprint from before the test, and return its state.
-async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value {
+/// Test a repository, record the outcome with the fingerprint from before the test, and return
+/// its state. One on a disk that is not plugged in is not tested: its state stays, with
+/// "waiting": "disk_absent", and one to create is created when the disk is plugged in.
+pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value {
+    if parts.engine.waits_for_disk(repo_id).is_some() {
+        if init {
+            let _ = parts.history.set_meta(&format!("{CREATE_ON_PLUG}{repo_id}"), "1");
+        }
+        let mut state = parts.store.tested("repo", repo_id);
+        if let Value::Object(map) = &mut state {
+            map.insert("waiting".into(), json!("disk_absent"));
+        }
+        return state;
+    }
     let fingerprint = parts.store.fingerprint("repo", repo_id);
-    let code = run_test(parts, repo_id, init).await;
+    // Plugged in but not mounted: nothing is created in the empty folder under it.
+    let code = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
+        "disk_not_mounted".to_string()
+    } else {
+        run_test(parts, repo_id, init).await
+    };
     let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
     blocking(move || {
         store.record_test("repo", &id, code.is_empty(), &code, Some(fingerprint));
@@ -636,6 +833,9 @@ async fn test_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) 
 // ---------------------------
 /// Queue an operation: 202 with it, 409 when the same one is queued or running.
 async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Response {
+    if parts.engine.waits_for_disk(repo).is_some() {
+        return error(409, "disk_absent");
+    }
     match parts.engine.submit(kind, repo, plan, "manual", params).await {
         Ok(op) => (StatusCode::ACCEPTED, Json(op.public())).into_response(),
         Err(SubmitError::Duplicate(op)) => (
@@ -663,10 +863,25 @@ async fn repo_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "verify" => VERIFY,
         _ => return error(404, "not_found"),
     };
-    if app.parts.store.config().repo(&id).is_none() {
+    let config = app.parts.store.config();
+    if config.repo(&id).is_none() {
         return error(404, "not_found");
     }
+    if kind == PRUNE && append_only(&config, &id) {
+        return error(409, "storage_append_only");
+    }
     submit(&app.parts, kind, &id, None, Value::Null).await
+}
+
+// ---------------------------
+//   append_only
+// ---------------------------
+/// Whether the repository's storage refuses deletions: nothing is forgotten nor pruned there.
+fn append_only(config: &crate::config::Config, repo: &str) -> bool {
+    config
+        .repo(repo)
+        .and_then(|r| config.storage(&r.storage))
+        .is_some_and(|s| s.append_only)
 }
 
 // ---------------------------
@@ -683,7 +898,8 @@ async fn read_repo(parts: &Parts, id: &str) -> Result<tokio::sync::OwnedRwLockRe
 // ---------------------------
 //   repo_target
 // ---------------------------
-/// The ID and target of a repository, or an error answer.
+/// The ID and target of a repository, or an error answer (409 disk_absent on a disk that
+/// is not plugged in: never read, which would only try to mount it).
 async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
     let repo = parts
         .store
@@ -691,6 +907,12 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
         .repo(id)
         .cloned()
         .ok_or_else(|| error(404, "not_found"))?;
+    if parts.engine.waits_for_disk(id).is_some() {
+        return Err(error(409, "disk_absent"));
+    }
+    if parts.engine.disk_not_mounted(id).await.is_some() {
+        return Err(error(409, "disk_not_mounted"));
+    }
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
     blocking(move || check_local_repo(&url, &roots))
         .await?
@@ -720,10 +942,6 @@ async fn get_snapshots(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let parts = &app.parts;
-    let target = match repo_target(parts, &id).await {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
     let meta = self::query(&query, "meta") == "1";
     // The list alone, or with when it was read and whether it is the kept one.
     let answer = |mut list: Value, cached: bool| {
@@ -732,6 +950,16 @@ async fn get_snapshots(
         }
         list["cached"] = json!(cached);
         Json(list).into_response()
+    };
+    // A disk that is away: the list read when it was last there, however old.
+    if parts.engine.waits_for_disk(&id).is_some()
+        && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
+    {
+        return answer(kept, true);
+    }
+    let target = match repo_target(parts, &id).await {
+        Ok(target) => target,
+        Err(response) => return response,
     };
     if self::query(&query, "refresh") != "1"
         && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
@@ -778,7 +1006,7 @@ async fn get_snapshots(
 //   snapshot_view
 // ---------------------------
 /// A snapshot as restic lists it, as the page shows it: the plan it belongs to (its tag)
-/// apart from its other tags.
+/// and whether it is pinned (another tag of QuickRest's) apart from its other tags.
 fn snapshot_view(item: &Value) -> Value {
     let tags: Vec<&str> = item
         .get("tags")
@@ -794,8 +1022,12 @@ fn snapshot_view(item: &Value) -> Value {
         "time": item.get("time"),
         "host": item.get("hostname"),
         "paths": item.get("paths").cloned().unwrap_or_else(|| json!([])),
-        "tags": tags.iter().filter(|t| !t.starts_with(PLAN_TAG_PREFIX)).collect::<Vec<_>>(),
+        "tags": tags
+            .iter()
+            .filter(|t| !t.starts_with(PLAN_TAG_PREFIX) && **t != PIN_TAG)
+            .collect::<Vec<_>>(),
         "plan": plan,
+        "pinned": tags.contains(&PIN_TAG),
         "summary": item.get("summary"),
     })
 }
@@ -1121,14 +1353,18 @@ async fn post_restore(State(app): State<App>, Path(id): Path<String>, body: Byte
 // ---------------------------
 //   post_forget_snapshots
 // ---------------------------
-/// Queue the removal of snapshots chosen in the page (refused with PROTECT_SNAPSHOTS).
-async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+/// Queue the removal of snapshots chosen in the page (refused with PROTECT_SNAPSHOTS); with a
+/// delay of deletions, write it down instead, due then, and say so ({delayed, due}).
+async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     let parts = &app.parts;
     if parts.store.config().repo(&id).is_none() {
         return error(404, "not_found");
     }
     if parts.protect {
         return error(403, "snapshots_protected");
+    }
+    if append_only(&parts.store.config(), &id) {
+        return error(409, "storage_append_only");
     }
     let data = match read_json(&body) {
         Ok(data) => data,
@@ -1145,7 +1381,245 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
     let Some(checked) = checked else {
         return error(400, "snapshot_invalid");
     };
-    submit(parts, FORGET, &id, None, json!({"snapshots": checked})).await
+    let delay = parts.engine.delete_delay();
+    if delay == 0 {
+        return submit(parts, FORGET, &id, None, json!({"snapshots": checked})).await;
+    }
+    let who = header_name(&headers, HEADER_USER);
+    match parts
+        .engine
+        .deletions
+        .ask(&id, &checked, &who, crate::deletions::now(), delay)
+        .await
+    {
+        Ok((added, due)) => {
+            let repo = parts.store.config().repo(&id).cloned();
+            if let Some(repo) = repo.filter(|_| added > 0) {
+                parts.logs.add(
+                    SOURCE_AUDIT,
+                    &format!(
+                        "Deletion of {added} snapshots of {} by {who:?} waits until {}",
+                        repo.name,
+                        crate::deletions::local_time(due)
+                    ),
+                );
+                parts.engine.delayed(&repo, added, due);
+            }
+            Json(json!({"delayed": added, "due": due})).into_response()
+        }
+        Err(failure) => {
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: deletions not written down: {}", failure.text),
+            );
+            error(if failure.code == "deletions_full" { 409 } else { 500 }, failure.code)
+        }
+    }
+}
+
+// ---------------------------
+//   post_pin_snapshot
+// ---------------------------
+/// Queue the pinning of a snapshot ({snapshot}): no retention removes it and it is not
+/// deleted by hand, in every repository of its plan, until it is unpinned. It keeps more,
+/// never less: for whoever may run the plan's operations.
+async fn post_pin_snapshot(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    set_pin(&app.parts, &id, &headers, &body, true).await
+}
+
+// ---------------------------
+//   post_unpin_snapshot
+// ---------------------------
+/// Queue the unpinning of a snapshot ({snapshot}): the retention may remove it at its next
+/// run. Its path is in REAUTH_PATHS, as every change that lets snapshots go.
+async fn post_unpin_snapshot(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    set_pin(&app.parts, &id, &headers, &body, false).await
+}
+
+// ---------------------------
+//   set_pin
+// ---------------------------
+/// Queue a snapshot's pin or unpin, noted in the audit log. Refused with PROTECT_SNAPSHOTS
+/// and on a storage that refuses deletions: nothing is forgotten there, and restic writes
+/// a snapshot with another tag as a new one, removing the old.
+async fn set_pin(parts: &Parts, id: &str, headers: &HeaderMap, body: &Bytes, pinned: bool) -> Response {
+    let Some(repo) = parts.store.config().repo(id).cloned() else {
+        return error(404, "not_found");
+    };
+    if parts.protect {
+        return error(403, "snapshots_protected");
+    }
+    if append_only(&parts.store.config(), id) {
+        return error(409, "storage_append_only");
+    }
+    let data = match read_json(body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let Some(snapshot) = snapshot_id(data.get("snapshot").and_then(Value::as_str)).filter(|s| s != "latest") else {
+        return error(400, "snapshot_invalid");
+    };
+    let who = header_name(headers, HEADER_USER);
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!(
+            "Snapshot {snapshot} of {} {} by {who:?}",
+            repo.name,
+            if pinned { "pinned" } else { "unpinned" }
+        ),
+    );
+    submit(parts, PIN, id, None, json!({"snapshot": snapshot, "pinned": pinned})).await
+}
+
+// ---------------------------
+//   post_adopt_snapshots
+// ---------------------------
+/// Queue the adoption of the snapshots a plan did not make (an imported repository's):
+/// they become the plan's, so its retention counts them, and may remove them. Its path is
+/// in REAUTH_PATHS, as every change that lets snapshots go; noted in the audit log.
+async fn post_adopt_snapshots(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap) -> Response {
+    let parts = &app.parts;
+    let Some(repo) = parts.store.config().repo(&id).cloned() else {
+        return error(404, "not_found");
+    };
+    if parts.protect {
+        return error(403, "snapshots_protected");
+    }
+    if append_only(&parts.store.config(), &id) {
+        return error(409, "storage_append_only");
+    }
+    let who = header_name(&headers, HEADER_USER);
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!("Snapshots of {} not made by its plan made the plan's by {who:?}", repo.name),
+    );
+    submit(parts, ADOPT, &id, None, Value::Null).await
+}
+
+// ---------------------------
+//   deletions_waiting
+// ---------------------------
+/// For the status: how many deletions wait, and when the first is due.
+fn deletions_waiting(parts: &Parts) -> Value {
+    let (waiting, next) = parts.engine.deletions.waiting();
+    json!({"waiting": waiting, "next": next})
+}
+
+// ---------------------------
+//   get_deletions
+// ---------------------------
+/// The deletions that wait ({delay, forced, deletions: [...]}), the first due first. A
+/// token kept to some plans is refused (roles::in_scope): the list is of every plan.
+async fn get_deletions(State(app): State<App>) -> Response {
+    let parts = &app.parts;
+    let list = parts.engine.deletions.list();
+    Json(json!({
+        "delay": parts.engine.delete_delay(),
+        "forced": parts.engine.delete_delay_forced().is_some(),
+        "deletions": list,
+    }))
+    .into_response()
+}
+
+// ---------------------------
+//   post_keep_deletions
+// ---------------------------
+/// Keep the snapshots of some deletions that wait ({ids}): written to the audit log, one
+/// line each. How many were kept; not_found when none was waiting.
+async fn post_keep_deletions(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ids: Vec<String> = data
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if ids.is_empty() || ids.len() > crate::deletions::MAX_DELETIONS {
+        return error(400, "deletions_invalid");
+    }
+    let who = header_name(&headers, HEADER_USER);
+    match parts.engine.deletions.keep(&ids, &who).await {
+        Ok(kept) if kept.is_empty() => error(404, "not_found"),
+        Ok(kept) => {
+            let config = parts.store.config();
+            for (repo, snapshot) in &kept {
+                let name = config.repo(repo).map_or(repo.as_str(), |r| r.name.as_str());
+                parts.logs.add(
+                    SOURCE_AUDIT,
+                    &format!("Snapshot {snapshot} of {name} kept by {who:?}: not deleted"),
+                );
+            }
+            Json(json!({"kept": kept.len()})).into_response()
+        }
+        Err(err) => {
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: the list of deletions was not saved: {err}"),
+            );
+            error(500, "save_failed")
+        }
+    }
+}
+
+// ---------------------------
+//   post_maintain
+// ---------------------------
+/// Queue the maintenance of a repository on an append-only storage ({login: {name: value},
+/// address, retention, prune}): the login is typed now and kept in memory only. Its path is
+/// in REAUTH_PATHS, and it goes to the audit log (never the login).
+async fn post_maintain(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let config = parts.store.config();
+    if config.repo(&id).is_none() {
+        return error(404, "not_found");
+    }
+    if parts.protect {
+        return error(403, "snapshots_protected");
+    }
+    if !append_only(&config, &id) {
+        return error(409, "not_append_only");
+    }
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let mut login = serde_json::Map::new();
+    for (name, value) in data.get("login").and_then(Value::as_object).into_iter().flatten() {
+        let Some(value) = value.as_str() else {
+            return error(400, "login_invalid");
+        };
+        let named = name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !named || value.len() > MAX_LOGIN_VALUE || !crate::text::printable(value) {
+            return error(400, "login_invalid");
+        }
+        login.insert(name.clone(), json!(value));
+    }
+    let address = data
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !address.is_empty() && crate::config::maintenance_address_problem(&address).is_some() {
+        return error(400, "location_invalid");
+    }
+    let flag = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let (retention, prune) = (flag("retention"), flag("prune"));
+    if !retention && !prune {
+        return error(400, "maintenance_empty");
+    }
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!("Maintenance of {id} queued (retention: {retention}, prune: {prune})"),
+    );
+    let params = json!({"login": login, "address": address, "retention": retention, "prune": prune});
+    submit(parts, MAINTAIN, &id, None, params).await
 }
 
 // ---------------------------
@@ -1154,14 +1628,25 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
 /// Reach a storage; record and return the outcome.
 ///
 /// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
-/// TCP connection. rclone: rclone lists its top.
+/// TCP connection, and at an https address a TLS handshake (its certificate trusted, by the
+/// system or by the storage's own). rclone: rclone lists its top.
 async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     let config = parts.store.config();
     let Some(storage) = config.storage(storage_id).cloned() else {
         return json!({"state": "failed", "code": "not_found"});
     };
+    // A disk that is away is not tested (its folder would be empty, or mount it in vain).
+    if !parts.disks.present(&storage) {
+        let mut state = parts.store.tested("storage", storage_id);
+        if let Value::Object(map) = &mut state {
+            map.insert("waiting".into(), json!("disk_absent"));
+        }
+        return state;
+    }
     let fingerprint = parts.store.fingerprint("storage", storage_id);
     let result: Result<(), (String, String)> = match storage.kind.as_str() {
+        // Plugged in but not mounted: the folder is not the disk.
+        _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
         "local" => {
             let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
             match blocking(move || {
@@ -1182,7 +1667,19 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
                 Err(_) => Err(("internal_error".into(), String::new())),
             }
         }
-        "rest" => reach(&storage.location).await,
+        // At an https address, a handshake: the server's certificate is trusted, for its name.
+        // Then whether it refuses deletions, as the storage says.
+        "rest" => {
+            let reached = if storage.location.starts_with("https://") {
+                crate::certs::check(&storage.location, &storage.ca_cert).await
+            } else {
+                reach(&storage.location).await
+            };
+            match reached {
+                Ok(()) => append_only_agrees(parts, &storage).await,
+                failed => failed,
+            }
+        }
         _ => match config.remote(&storage.id) {
             Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
                 let secrets: Vec<String> = parts
@@ -1212,6 +1709,27 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     })
     .await
     .unwrap_or_default()
+}
+
+// ---------------------------
+//   append_only_agrees
+// ---------------------------
+/// Whether a REST server refuses deletions as its storage says: append_only_refuted when it
+/// is marked append-only and deletes, append_only_unmarked when it refuses them unmarked
+/// (each retention would fail). A server that does not tell is the storage's failure only
+/// when marked.
+async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
+    let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
+    let login = crate::appendonly::Login {
+        user: secrets.get(crate::config::REST_ENV[0]).cloned().unwrap_or_default(),
+        password: secrets.get(crate::config::REST_ENV[1]).cloned().unwrap_or_default(),
+    };
+    match crate::appendonly::probe(&storage.location, &storage.ca_cert, &login).await {
+        Ok(true) if !storage.append_only => Err(("append_only_unmarked".into(), String::new())),
+        Ok(false) if storage.append_only => Err(("append_only_refuted".into(), String::new())),
+        Err(failure) if storage.append_only => Err(failure),
+        _ => Ok(()),
+    }
 }
 
 // ---------------------------
@@ -1257,17 +1775,49 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(data) => data,
         Err(response) => return response,
     };
+    let named = |name: &str| app.parts.declared.names("storages", name);
+    let current = id.and_then(|id| app.parts.store.config().storage(id).map(|s| s.name.clone()));
+    if current.as_deref().is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
+        return error(409, "managed_by_file");
+    }
     let data = match sign_in(&app.parts, data).await {
         Ok(data) => data,
         Err(response) => return response,
     };
+    // A disk's storage is where the disk is mounted: a folder inside that place would
+    // count as not mounted for ever. Said now, with where the disk is.
+    let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (uuid, folder, disks) = (text("disk_uuid"), text("location"), Arc::clone(&app.parts.disks));
+    if !uuid.is_empty() {
+        let inside = blocking(move || {
+            disks
+                .disks()
+                .and_then(|found| crate::disks::folder_inside(&found, &uuid, &folder))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(point) = inside {
+            let problem = crate::config::Problem::new("location", "disk_folder_inside", json!({"point": point}));
+            return error_with(400, "invalid_config", &json!([problem]));
+        }
+    }
     let storage = match app.parts.store.save_storage(id, &data).await {
         Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
     };
-    // Its repositories may now be somewhere else (a new location, other options).
-    let repos: Vec<String> = app
-        .parts
+    let tested = storage_saved(&app.parts, &storage).await;
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
+}
+
+// ---------------------------
+//   storage_saved
+// ---------------------------
+/// After a storage is saved (from the page or the file): its repositories' snapshots read
+/// again (they may be somewhere else now), and the storage tested: the test's result.
+pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Value {
+    let repos: Vec<String> = parts
         .store
         .config()
         .repos
@@ -1275,10 +1825,8 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         .filter(|r| r.storage == storage.id)
         .map(|r| r.id.clone())
         .collect();
-    app.parts.engine.drop_snapshot_lists(repos).await;
-    let tested = test_storage_now(&app.parts, &storage.id).await;
-    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
+    parts.engine.drop_snapshot_lists(repos).await;
+    test_storage_now(parts, &storage.id).await
 }
 
 // ---------------------------
@@ -1338,6 +1886,162 @@ async fn test_storage(State(app): State<App>, Path(id): Path<String>) -> Respons
 }
 
 // ---------------------------
+//   post_certificates
+// ---------------------------
+/// Certificates for a storage to trust, before it is saved: those of "pem" (pasted or read
+/// from a file) written again, or those an https server at "address" shows, for the user to
+/// compare their fingerprints before trusting them. Each with its subject, issuer, end and
+/// SHA-256.
+async fn post_certificates(body: Bytes) -> Response {
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let pem = match (
+        data.get("pem").and_then(Value::as_str),
+        data.get("address").and_then(Value::as_str),
+    ) {
+        (Some(pem), None) => match crate::certs::parse(pem) {
+            Ok(certs) => crate::certs::to_pem(&certs),
+            Err(code) => return error_with(400, code, &json!([{"field": "ca_cert", "code": code}])),
+        },
+        (None, Some(address)) => match crate::certs::fetch(address.trim()).await {
+            Ok(pem) => pem,
+            Err((code, text)) => {
+                return error_with(502, &code, &json!([{"field": "", "code": code, "params": {"text": text}}]));
+            }
+        },
+        _ => return error(400, "invalid_json"),
+    };
+    let certs = crate::certs::describe(&pem);
+    Json(json!({"pem": pem, "certs": certs})).into_response()
+}
+
+// ---------------------------
+//   post_probe_repository
+// ---------------------------
+/// What a repository that is already in a storage holds, opened with the password typed
+/// ({path, password}), before it is imported as a plan: {snapshots, first, last, hosts,
+/// paths and excludes of the newest, plans (those made by a QuickRest plan), config
+/// (whether it holds a QuickRest configuration)}.
+///
+/// Nothing is saved and nothing is written: restic lists the snapshots without a lock of
+/// its own (--no-lock), so a repository that only lets itself be read answers too. The
+/// password travels as a plan's own key does, and is kept nowhere.
+async fn post_probe_repository(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let config = parts.store.config();
+    let Some(storage) = config.storage(&id).cloned() else {
+        return error(404, "not_found");
+    };
+    if !parts.disks.present(&storage) {
+        return error(409, "disk_absent");
+    }
+    if parts.disks.not_mounted(&storage).await {
+        return error(409, "disk_not_mounted");
+    }
+    let data = match read_json(&body) {
+        Ok(data) if data.is_object() => data,
+        Ok(_) => return error(400, "invalid_document"),
+        Err(response) => return response,
+    };
+    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
+        Ok(path) => path,
+        Err(code) => return error_with(400, "invalid_config", &json!([{"field": "path", "code": code, "params": {}}])),
+    };
+    let password = data.get("password").and_then(Value::as_str).unwrap_or_default();
+    if password.is_empty() || !crate::config::check_secret(password) {
+        return error_with(
+            400,
+            "invalid_config",
+            &json!([{"field": "password", "code": if password.is_empty() { "required" } else { "secret_invalid" }, "params": {"limit": crate::config::MAX_SECRET}}]),
+        );
+    }
+    let url = storage.repo_url(&path);
+    // A folder that is a plan's repository already is not imported twice.
+    if config.repos.iter().any(|r| r.url == url) {
+        return error_with(
+            409,
+            "invalid_config",
+            &json!([{"field": "path", "code": "repo_path_taken", "params": {}}]),
+        );
+    }
+    let target = Target {
+        url,
+        password: password.to_string(),
+        env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
+        options: Vec::new(),
+        limit_upload: storage.limit_upload,
+        limit_download: storage.limit_download,
+        pack_size: 0,
+        bwlimit: String::new(),
+        ca_cert: parts.store.ca_file(&storage),
+        low_priority: false,
+    };
+    let (address, roots) = (target.url.clone(), parts.store.roots.repo.clone());
+    match blocking(move || check_local_repo(&address, &roots)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return error(409, err.code),
+        Err(response) => return response,
+    }
+    let cancel = CancellationToken::new();
+    let listed =
+        match tokio::time::timeout(TEST_TIMEOUT, parts.restic.json(&target, &["snapshots", "--no-lock"], &cancel)).await {
+            Ok(Ok(listed)) => listed,
+            Ok(Err(err)) => return restic_error(&err.code, &err.text),
+            Err(_) => {
+                cancel.cancel();
+                return error(504, "test_timeout");
+            }
+        };
+    Json(repository_summary(&listed)).into_response()
+}
+
+// ---------------------------
+//   repository_summary
+// ---------------------------
+/// What the snapshots of a repository say of it, for an import: how many there are (the
+/// configuration's own left out), the first and the last time, the hosts (at most
+/// PROBE_NAMES), the folders and the patterns left out of the newest, how many were made by
+/// a QuickRest plan, and whether a QuickRest configuration is there.
+fn repository_summary(listed: &Value) -> Value {
+    let has = |snapshot: &Value, wanted: &dyn Fn(&str) -> bool| {
+        snapshot["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(wanted))
+    };
+    let all: Vec<&Value> = listed.as_array().into_iter().flatten().collect();
+    let config = all.iter().any(|s| has(s, &|t| t == CONFIG_TAG));
+    let mut snapshots: Vec<&Value> = all.into_iter().filter(|s| !has(s, &|t| t == CONFIG_TAG)).collect();
+    snapshots.sort_by_key(|s| s["time"].as_str().unwrap_or_default().to_string());
+    let mut hosts: Vec<&str> = snapshots.iter().filter_map(|s| s["hostname"].as_str()).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts.truncate(PROBE_NAMES);
+    let texts = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(PROBE_NAMES)
+            .map(str::to_string)
+            .collect()
+    };
+    let newest = snapshots.last();
+    json!({
+        "snapshots": snapshots.len(),
+        "first": snapshots.first().map(|s| s["time"].clone()),
+        "last": newest.map(|s| s["time"].clone()),
+        "hosts": hosts,
+        "paths": newest.map(|s| texts(&s["paths"])).unwrap_or_default(),
+        "excludes": newest.map(|s| texts(&s["excludes"])).unwrap_or_default(),
+        "plans": snapshots.iter().filter(|s| has(s, &|t| t.starts_with(PLAN_TAG_PREFIX))).count(),
+        "config": config,
+    })
+}
+
+// ---------------------------
 //   get_storage_folders
 // ---------------------------
 /// The folders directly in a path of a storage ("" for its top), for the plan's path picker,
@@ -1351,6 +2055,12 @@ async fn get_storage_folders(
     let Some(storage) = config.storage(&id).cloned() else {
         return error(404, "not_found");
     };
+    if !app.parts.disks.present(&storage) {
+        return error(409, "disk_absent");
+    }
+    if app.parts.disks.not_mounted(&storage).await {
+        return error(409, "disk_not_mounted");
+    }
     let path = match self::query(&query, "path") {
         "" => String::new(),
         wanted => match check_repo_path(wanted) {
@@ -1401,6 +2111,11 @@ async fn get_storage_folders(
 // ---------------------------
 /// Remove a storage; its data stays.
 async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if let Some(storage) = app.parts.store.config().storage(&id)
+        && app.parts.declared.names("storages", &storage.name)
+    {
+        return error(409, "managed_by_file");
+    }
     match app.parts.store.delete_storage(&id).await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
         Err(err) => store_error(&app.parts, err),
@@ -1413,6 +2128,66 @@ async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Respo
 /// Add a plan.
 async fn save_new_plan(State(app): State<App>, body: Bytes) -> Response {
     write_plan(&app, None, &body, false).await
+}
+
+// ---------------------------
+//   post_plan_dry_run
+// ---------------------------
+/// What a backup of a plan that is still being written would hold: the document's folders
+/// and filters alone are read (checked as a saved plan's are), nothing is saved and no
+/// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
+/// others, bytes}], missing: the folders that are not there, errors, unreadable: [{item,
+/// error}], truncated}.
+///
+/// The engine counts with restic's own scanner and the filters of the backup, without
+/// reading a file. One at a time (dry_run_busy), at the lowest priority, for DRY_RUN_TIME
+/// at most.
+async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let sources = match crate::config::sources_from_json(&data, &parts.store.roots) {
+        Ok(sources) => sources,
+        Err(problems) => return error_with(400, "invalid_config", &serde_json::to_value(problems).unwrap_or_default()),
+    };
+    let (wanted, roots) = (sources.paths.clone(), parts.store.roots.backup.clone());
+    let present = match blocking(move || paths::check_sources(&wanted, &roots)).await {
+        Ok(Ok(present)) => present,
+        Ok(Err(err)) => {
+            return error_with(
+                409,
+                "invalid_config",
+                &json!([{"field": "paths", "code": err.code, "params": {"path": crate::text::clip(&err.path, 200)}}]),
+            );
+        }
+        Err(response) => return response,
+    };
+    let Ok(_one) = DRY_RUN.try_acquire() else {
+        return error(409, "dry_run_busy");
+    };
+    let mut args = sources.filter_args();
+    args.push("--".into());
+    args.extend(present.iter().cloned());
+    let scan = match parts.restic.scan(&args, DRY_RUN_TIME).await {
+        Ok(scan) => scan,
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let total = |of: fn(&crate::restic::Counted) -> u64| scan.folders.iter().map(of).sum::<u64>();
+    let missing: Vec<&String> = sources.paths.iter().filter(|p| !present.contains(p)).collect();
+    Json(json!({
+        "files": total(|c| c.files),
+        "dirs": total(|c| c.dirs),
+        "others": total(|c| c.others),
+        "bytes": total(|c| c.bytes),
+        "folders": scan.folders,
+        "missing": missing,
+        "errors": scan.errors,
+        "unreadable": scan.unreadable,
+        "truncated": scan.truncated,
+    }))
+    .into_response()
 }
 
 // ---------------------------
@@ -1439,17 +2214,47 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: 
         Ok(data) => data,
         Err(response) => return response,
     };
-    let before: HashMap<String, String> = parts
+    let named = |name: &str| parts.declared.names("plans", name);
+    let current = id.and_then(|id| parts.store.config().plan(id).map(|p| p.name.clone()));
+    if current.as_deref().is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
+        return error(409, "managed_by_file");
+    }
+    let before = repo_urls(parts);
+    let plan = match parts.store.save_plan_as(id, &data, reauthenticated).await {
+        Ok(plan) => plan,
+        Err(err) => return store_error(parts, err),
+    };
+    let tested = plan_saved(parts, &plan, &before).await;
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
+}
+
+// ---------------------------
+//   repo_urls
+// ---------------------------
+/// The address of each repository in force (ID -> URL): taken before a plan is saved, to
+/// tell its new repositories after.
+pub fn repo_urls(parts: &Parts) -> HashMap<String, String> {
+    parts
         .store
         .config()
         .repos
         .iter()
         .map(|r| (r.id.clone(), r.url.clone()))
-        .collect();
-    let plan = match parts.store.save_plan_as(id, &data, reauthenticated).await {
-        Ok(plan) => plan,
-        Err(err) => return store_error(parts, err),
-    };
+        .collect()
+}
+
+// ---------------------------
+//   plan_saved
+// ---------------------------
+/// After a plan is saved (from the page or the file): its local copy dropped when it no
+/// longer needs one, its snapshots read again, and its repositories tested, a new one (or one
+/// at a new address, not in before) created when there is none. The tests' results.
+pub async fn plan_saved<S: std::hash::BuildHasher>(
+    parts: &Arc<Parts>,
+    plan: &crate::config::Plan,
+    before: &HashMap<String, String, S>,
+) -> Value {
     // A plan back to folders of this machine needs its local copy no more.
     parts.engine.tidy_copies(None).await;
     let repos: Vec<(String, String)> = parts
@@ -1470,8 +2275,7 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: 
         let init = before.get(&repo_id) != Some(&url);
         tested.insert(repo_id.clone(), test_and_record(parts, &repo_id, init).await);
     }
-    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
+    Value::Object(tested)
 }
 
 // ---------------------------
@@ -1479,8 +2283,24 @@ async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: 
 // ---------------------------
 /// Remove a plan; its snapshots stay.
 async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response {
-    let repos: Vec<String> = app
-        .parts
+    if let Some(plan) = app.parts.store.config().plan(&id)
+        && app.parts.declared.names("plans", &plan.name)
+    {
+        return error(409, "managed_by_file");
+    }
+    match plan_deleted(&app.parts, &id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => store_error(&app.parts, err),
+    }
+}
+
+// ---------------------------
+//   plan_deleted
+// ---------------------------
+/// Remove a plan (from the page or the file), and what it kept here: its snapshot lists, its
+/// local copy. Its snapshots stay.
+pub async fn plan_deleted(parts: &Arc<Parts>, id: &str) -> Result<(), StoreError> {
+    let repos: Vec<String> = parts
         .store
         .config()
         .repos
@@ -1488,14 +2308,10 @@ async fn delete_plan(State(app): State<App>, Path(id): Path<String>) -> Response
         .filter(|r| r.plan == id)
         .map(|r| r.id.clone())
         .collect();
-    match app.parts.store.delete_plan(&id).await {
-        Ok(()) => {
-            app.parts.engine.drop_snapshot_lists(repos).await;
-            app.parts.engine.tidy_copies(Some(&id)).await;
-            Json(json!({"ok": true})).into_response()
-        }
-        Err(err) => store_error(&app.parts, err),
-    }
+    parts.store.delete_plan(id).await?;
+    parts.engine.drop_snapshot_lists(repos).await;
+    parts.engine.tidy_copies(Some(id)).await;
+    Ok(())
 }
 
 // ---------------------------
@@ -1512,9 +2328,13 @@ async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "command" => return console_command(&app, &id, &body, false).await,
         _ => return error(404, "not_found"),
     };
-    let Some(plan) = app.parts.store.config().plan(&id).cloned() else {
+    let config = app.parts.store.config();
+    let Some(plan) = config.plan(&id).cloned() else {
         return error(404, "not_found");
     };
+    if kind == FORGET && append_only(&config, &plan.id) {
+        return error(409, "storage_append_only");
+    }
     submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
 }
 
@@ -1552,7 +2372,11 @@ async fn console_command(app: &App, id: &str, body: &[u8], reauthenticated: bool
         .unwrap_or_default();
     match crate::console::check_command(&words) {
         Ok((_, true)) if app.parts.protect => error(403, "snapshots_protected"),
+        Ok((_, true)) if append_only(&config, &repo) => error(409, "storage_append_only"),
         Ok((_, true)) if !reauthenticated => error(403, "reauth_required"),
+        Ok((args, true)) if crate::console::deletes_snapshots(&args) && app.parts.engine.delete_delay() > 0 => {
+            error(409, "deletions_delayed")
+        }
         Ok((args, writes)) => {
             if writes {
                 // Debug quoting: a word cannot add a line of its own to the log.
@@ -1630,15 +2454,22 @@ async fn post_remove_operations(State(app): State<App>, body: Bytes) -> Response
 //   get_operation
 // ---------------------------
 /// One operation with its log; a running one with its live log and progress.
-async fn get_operation(State(app): State<App>, Path(op): Path<String>) -> Response {
+async fn get_operation(State(app): State<App>, Extension(caller): Extension<Caller>, Path(op): Path<String>) -> Response {
     let Ok(id) = op.parse::<i64>() else {
         return error(400, "invalid_query");
     };
+    let config = app.parts.store.config();
     if let Some(op) = app.parts.engine.active(id) {
+        if !caller.sees_repo(&config, &op.repo) {
+            return error(404, "not_found");
+        }
         return Json(op.with_log()).into_response();
     }
     let history = Arc::clone(&app.parts.history);
     match blocking(move || history.get(id)).await {
+        Ok(Ok(Some(record))) if !caller.sees_repo(&config, record.row.repo.as_deref().unwrap_or_default()) => {
+            error(404, "not_found")
+        }
         Ok(Ok(Some(record))) => Json(record).into_response(),
         Ok(Ok(None)) => error(404, "not_found"),
         _ => error(500, "internal_error"),
@@ -1649,10 +2480,19 @@ async fn get_operation(State(app): State<App>, Path(op): Path<String>) -> Respon
 //   cancel_operation
 // ---------------------------
 /// Cancel a queued or running operation.
-async fn cancel_operation(State(app): State<App>, Path(op): Path<String>) -> Response {
+async fn cancel_operation(State(app): State<App>, Extension(caller): Extension<Caller>, Path(op): Path<String>) -> Response {
     let Ok(id) = op.parse::<i64>() else {
         return error(400, "invalid_query");
     };
+    let config = app.parts.store.config();
+    if app
+        .parts
+        .engine
+        .active(id)
+        .is_some_and(|op| !caller.sees_repo(&config, &op.repo))
+    {
+        return error(404, "not_found");
+    }
     if app.parts.engine.cancel(id).await {
         Json(json!({"ok": true})).into_response()
     } else {
@@ -1669,6 +2509,19 @@ async fn get_logs(State(app): State<App>, Query(query): Query<HashMap<String, St
         return error(400, "invalid_query");
     };
     Json(app.parts.logs.since(since)).into_response()
+}
+
+// ---------------------------
+//   post_approval_notice
+// ---------------------------
+/// The gateway asks to tell the admins that someone waits for an approval ({who, what, reason}).
+async fn post_approval_notice(State(app): State<App>, body: Bytes) -> Response {
+    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+        return error(400, "invalid_json");
+    };
+    let text = |name: &str| crate::text::clip(data[name].as_str().unwrap_or_default(), 300);
+    app.parts.notifier.approval(&text("who"), &text("what"), &text("reason"));
+    Json(json!({"ok": true})).into_response()
 }
 
 // ---------------------------
@@ -2035,6 +2888,102 @@ async fn get_cron(Query(query): Query<HashMap<String, String>>) -> Response {
 }
 
 // ---------------------------
+//   storage_space
+// ---------------------------
+/// The room of a storage, {total, free, at}: a local folder's filesystem now, an rclone
+/// storage as it last told (rclone about, when the backend gives both), a disk plugged in
+/// when needed as it was when last mounted (never read otherwise: that would mount it, and
+/// keep it mounted); null when unknown.
+fn storage_space(storage: &crate::config::Storage, history: &History, disks: &crate::disks::Watch) -> rusqlite::Result<Value> {
+    let on_disk = !storage.disk_uuid.is_empty();
+    if storage.kind == "local" && (!on_disk || disks.mounted(&storage.location)) {
+        let Ok(stat) = nix::sys::statvfs::statvfs(storage.location.as_str()) else {
+            return Ok(Value::Null);
+        };
+        let size = stat.fragment_size();
+        let found = json!({
+            "total": stat.blocks().saturating_mul(size),
+            "free": stat.blocks_available().saturating_mul(size),
+            "at": history::now(),
+        });
+        if on_disk {
+            history.set_meta(&format!("space:{}", storage.id), &found.to_string())?;
+        }
+        return Ok(found);
+    }
+    let told = history
+        .get_meta(&format!("space:{}", storage.id))?
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    Ok(if told.get("total").is_some() && told.get("free").is_some() {
+        told
+    } else {
+        Value::Null
+    })
+}
+
+// ---------------------------
+//   get_disks
+// ---------------------------
+/// The disks that could hold a storage plugged in when needed, USB first, each with the
+/// storage on it if one is: {disks (null without udev's database, in a container), roots
+/// (REPO_ROOTS, under which its folder goes)}.
+async fn get_disks(State(app): State<App>) -> Response {
+    let disks = Arc::clone(&app.parts.disks);
+    let Ok(found) = tokio::task::spawn_blocking(move || disks.disks()).await else {
+        return error(500, "internal_error");
+    };
+    let config = app.parts.store.config();
+    let found = found.map(|list| {
+        list.into_iter()
+            .map(|disk| {
+                let used = config
+                    .storages
+                    .iter()
+                    .find(|s| s.disk_uuid.eq_ignore_ascii_case(&disk.uuid))
+                    .map(|s| s.id.clone());
+                let mut value = serde_json::to_value(&disk).unwrap_or_default();
+                value["storage"] = json!(used);
+                value
+            })
+            .collect::<Vec<_>>()
+    });
+    Json(json!({"disks": found, "roots": app.parts.store.roots.repo})).into_response()
+}
+
+// ---------------------------
+//   get_declared_export
+// ---------------------------
+/// The configuration in force as the YAML of a file of configuration as code (no secret).
+async fn get_declared_export(State(app): State<App>) -> Response {
+    let config = app.parts.store.config();
+    let text = crate::declared::export(&config, &config.settings.instance_name);
+    ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], text).into_response()
+}
+
+// ---------------------------
+//   get_report
+// ---------------------------
+/// The compliance report of the last days (days, 1 to rpo::MAX_DAYS, 30 by default): each
+/// plan's recovery point objective and how it was kept, its backups, restore tests, checks,
+/// copies and retention.
+async fn get_report(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let days = match self::query(&query, "days") {
+        "" => 30,
+        text => match text.parse::<i64>() {
+            Ok(days) if (1..=crate::rpo::MAX_DAYS).contains(&days) => days,
+            _ => return error(400, "days_invalid"),
+        },
+    };
+    let config = app.parts.store.config();
+    let history = Arc::clone(&app.parts.history);
+    match blocking(move || crate::rpo::report(&config, &history, history::now(), days)).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        _ => error(500, "internal_error"),
+    }
+}
+
+// ---------------------------
 //   get_dashboard
 // ---------------------------
 /// The dashboard over the last days (1 to dashboard::MAX_DAYS, 30 by default).
@@ -2048,18 +2997,10 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
     };
     let config = app.parts.store.config();
     let history = Arc::clone(&app.parts.history);
+    let disks = Arc::clone(&app.parts.disks);
     let now = history::now();
     let found = blocking(move || {
-        #[allow(clippy::cast_precision_loss)]
-        let since = now - (days * 86400) as f64;
-        let backups = history.ended_since(BACKUP, since, DASHBOARD_ROWS)?;
-        let mut last = BTreeMap::new();
-        for plan in &config.plans {
-            let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
-            let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
-            last.insert(plan.id.clone(), (ended, good));
-        }
-        let mut summary = dashboard::summary(&config, &backups, &last, now, days);
+        let mut summary = dashboard::collect(&config, &history, now, days)?;
         // The last size measured of each plan's repository, older than the range too, and
         // what it would take without compression.
         for entry in summary["plans"].as_array_mut().into_iter().flatten() {
@@ -2071,6 +3012,15 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
             entry["size"] = stats.get("total_size").cloned().unwrap_or(Value::Null);
             entry["uncompressed"] = stats.get("total_uncompressed_size").cloned().unwrap_or(Value::Null);
         }
+        // The room of each storage that can tell, for the forecast of when it is full.
+        let mut space = serde_json::Map::new();
+        for storage in &config.storages {
+            let found = storage_space(storage, &history, &disks)?;
+            if !found.is_null() {
+                space.insert(storage.id.clone(), found);
+            }
+        }
+        summary["space"] = Value::Object(space);
         Ok::<_, rusqlite::Error>(summary)
     })
     .await;
@@ -2304,6 +3254,9 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
         limit_upload: storage.limit_upload,
         limit_download: storage.limit_download,
         pack_size: 0,
+        bwlimit: String::new(),
+        ca_cert: parts.store.ca_file(&storage),
+        low_priority: false,
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {
@@ -2427,7 +3380,7 @@ async fn post_state_export(State(app): State<App>, body: Bytes) -> Response {
     let what = copy.clone();
     let sealed = blocking(move || {
         let document = match &what {
-            Some(name) => Copies::new(&store.dir()).read(name)?,
+            Some(name) => store.copies().read(name)?,
             None => store.state_document(&host, "export"),
         };
         Ok::<_, &'static str>(recovery::seal_as(&STATE_SEAL, &document, &passphrase))
@@ -2501,7 +3454,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
 // ---------------------------
 /// The copies of the state, newest first, and where they are.
 async fn get_state_copies(State(app): State<App>) -> Response {
-    let copies = Copies::new(&app.parts.store.dir());
+    let copies = app.parts.store.copies();
     let dir = copies.dir().display().to_string();
     match blocking(move || copies.list()).await {
         Ok(list) => Json(json!({"dir": dir, "copies": list})).into_response(),
@@ -2538,7 +3491,7 @@ async fn post_state_copy(State(app): State<App>) -> Response {
 /// Remove a copy of the state.
 async fn delete_state_copy(State(app): State<App>, Path(name): Path<String>) -> Response {
     let parts = Arc::clone(&app.parts);
-    let copies = Copies::new(&parts.store.dir());
+    let copies = parts.store.copies();
     let target = name.clone();
     match blocking(move || copies.remove(&target)).await {
         Ok(Ok(true)) => {
@@ -2571,7 +3524,7 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
         Ok(hold) => hold,
         Err(busy) => return busy,
     };
-    let copies = Copies::new(&parts.store.dir());
+    let copies = parts.store.copies();
     let (reader, target) = (copies.clone(), name.clone());
     let document = match blocking(move || reader.read(&target)).await {
         Ok(Ok(document)) => document,
@@ -2863,6 +3816,11 @@ pub mod tests {
 
     /// Start a core API on a store in dir (global key set), with peers.
     pub async fn start(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool) -> Core {
+        start_with(dir, peers, protect, None).await
+    }
+
+    /// Start a core API as start does, its configuration as code in declared.
+    pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
         let store = Arc::new(store_in(dir));
         if store.broken().is_none() {
             store.set_global_key("global-key-123").await.unwrap();
@@ -2880,6 +3838,9 @@ pub mod tests {
         );
         std::fs::create_dir_all(dir.join("staging")).unwrap();
         engine.set_sources(Arc::clone(&store.rclone), dir.join("staging"));
+        // The disks of a test: none plugged in, until a test says so (crate::disks::tests).
+        let disks = Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir)));
+        engine.set_disks(Arc::clone(&disks));
         let notifier = Notifier::start(Arc::clone(&store), Arc::clone(&logs));
         let parts = Arc::new(Parts {
             rclone: Arc::clone(&store.rclone),
@@ -2902,6 +3863,8 @@ pub mod tests {
             ),
             config_dir: dir.to_path_buf(),
             started: history::now(),
+            declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
+            disks,
         });
         let socket = dir.join("core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -3042,6 +4005,52 @@ pub mod tests {
         assert_eq!(lines, vec!["a", "a (and 2 more like it)", "b"]);
     }
 
+    /// DELETE_DELAY_HOURS: the page cannot change the delay.
+    #[tokio::test]
+    async fn forced_delete_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        core.parts.engine.force_delete_delay(5);
+        let (status, _, body) = call(&core.socket, "PUT", "/api/v1/settings", &[], "{\"delete_delay\": 1}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("delete_delay_forced")));
+        assert_eq!(
+            call(&core.socket, "PUT", "/api/v1/settings", &[], "{\"delete_delay\": 0}")
+                .await
+                .0,
+            200
+        );
+        let (_, _, body) = call(&core.socket, "GET", "/api/v1/deletions", &[], "").await;
+        assert_eq!(
+            (parsed(&body)["delay"].clone(), parsed(&body)["forced"].clone()),
+            (json!(5), json!(true))
+        );
+    }
+
+    #[tokio::test]
+    async fn approval_notice() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let notice = json!({"who": "anna", "what": "POST /api/v1/key", "reason": "rotation"}).to_string();
+        assert_eq!(call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &[], &notice).await.0, 200);
+        assert_eq!(call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &[], "{").await.0, 400);
+        // Asked by the gateway alone, which audits the request itself.
+        let notice_role = [(HEADER_ROLES, "operator")];
+        assert_eq!(
+            call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &notice_role, &notice)
+                .await
+                .0,
+            403
+        );
+        assert!(
+            !core
+                .parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.source == SOURCE_AUDIT && l.text.contains("notice: 200"))
+        );
+    }
+
     #[tokio::test]
     async fn repositories_plans_and_operations() {
         let dir = tempfile::tempdir().unwrap();
@@ -3133,6 +4142,28 @@ pub mod tests {
         );
         assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
         assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
+        // The room of a local storage is its filesystem's; an rclone one's, what it last told.
+        assert!(board["space"][&storage]["total"].as_u64().unwrap() > 0);
+        let mut cloud = core.parts.store.config().storage(&storage).unwrap().clone();
+        cloud.kind = "rclone".into();
+        let history = &core.parts.history;
+        assert_eq!(
+            storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+            Value::Null
+        );
+        history
+            .set_meta(&format!("space:{storage}"), &json!({"used": 5, "at": 1.0}).to_string())
+            .unwrap();
+        assert_eq!(
+            storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+            Value::Null
+        );
+        let told = json!({"total": 10, "free": 4, "used": 6, "at": 1.0});
+        history.set_meta(&format!("space:{storage}"), &told.to_string()).unwrap();
+        assert_eq!(
+            storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+            told
+        );
         #[allow(clippy::cast_possible_truncation)]
         let now = history::now() as i64;
         let (status, _, body) = call(
@@ -3593,6 +4624,175 @@ pub mod tests {
         )
         .await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        // With a delay, a deletion waits: written down, listed, kept by an operator.
+        let delay = |hours: i64| json!({"delete_delay": hours}).to_string();
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(2)).await.0, 200);
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1"), (HEADER_USER, "sso:j%C3%BCrgen")],
+            &forget(json!([snapshot])),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["delayed"].clone()), (200, json!(1)));
+        let viewer = [(HEADER_ROLES, "viewer")];
+        let (status, _, body) = call(socket, "GET", "/api/v1/deletions", &viewer, "").await;
+        let list = parsed(&body);
+        assert_eq!(
+            (status, list["delay"].clone(), list["forced"].clone()),
+            (200, json!(2), json!(false))
+        );
+        assert_eq!(list["deletions"][0]["by"], "sso:jürgen", "a name the gateway encoded");
+        let deletion = list["deletions"][0]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(parsed(&body)["delete_delay"], 2);
+        assert_eq!(parsed(&body)["deletions"]["waiting"], 1);
+        // A body without the delay keeps it: leaving it out is no way to end it.
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "{}").await.0, 200);
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(parsed(&body)["delete_delay"], 2);
+        // A shorter delay needs the password again; a longer one does not.
+        let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &[], &delay(1)).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(3)).await.0, 200);
+        let keep = json!({"ids": [deletion]}).to_string();
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &viewer, &keep).await.0, 403);
+        let operator = [(HEADER_ROLES, "operator"), (HEADER_USER, "olga")];
+        let (status, _, body) = call(socket, "POST", "/api/v1/deletions/keep", &operator, &keep).await;
+        assert_eq!((status, parsed(&body)["kept"].clone()), (200, json!(1)));
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, &keep).await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, "{}").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, "[").await.0, 400);
+        assert!(core.parts.logs.since(0).iter().any(|l| l.source == SOURCE_AUDIT
+            && l.text.contains(&format!("Snapshot {snapshot}"))
+            && l.text.contains("kept by \"olga\"")));
+        assert!(core.parts.engine.deletions.list().is_empty());
+        let reauth = [(HEADER_REAUTH, "1")];
+        // Nor from the console: it would not wait.
+        let typed = json!({"args": ["forget", snapshot]}).to_string();
+        let write = format!("/api/v1/plans/{plan}/command/write");
+        let (status, _, body) = call(socket, "POST", &write, &reauth, &typed).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("deletions_delayed")));
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &reauth, &delay(0)).await.0, 200);
+        // Pinning a snapshot: an operator may, a viewer may not; the list says it is pinned,
+        // under its new ID, and leaves QuickRest's tag out of its tags.
+        let pin = format!("/api/v1/repos/{id}/snapshots/pin");
+        let unpin = format!("/api/v1/repos/{id}/snapshots/unpin");
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let snapshot = parsed(&body)[0]["id"].as_str().unwrap().to_string();
+        let one = json!({"snapshot": snapshot}).to_string();
+        assert_eq!(call(socket, "POST", &pin, &viewer, &one).await.0, 403);
+        assert_eq!(call(socket, "POST", &pin, &operator, "{}").await.0, 400);
+        assert_eq!(
+            call(socket, "POST", &pin, &operator, r#"{"snapshot": "latest"}"#).await.0,
+            400
+        );
+        assert_eq!(
+            call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/pin", &operator, &one)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(call(socket, "POST", &pin, &operator, &one).await.0, 202);
+        idle(&core).await;
+        assert!(core.parts.logs.since(0).iter().any(|l| l.source == SOURCE_AUDIT
+            && l.text.contains(&format!("Snapshot {snapshot}"))
+            && l.text.contains("pinned by \"olga\"")));
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let listed = parsed(&body);
+        let pinned: Vec<&Value> = listed.as_array().unwrap().iter().filter(|s| s["pinned"] == true).collect();
+        assert_eq!(pinned.len(), 1, "{listed}");
+        assert_ne!(pinned[0]["id"], snapshot);
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["tags"].as_array().unwrap().iter().all(|t| t != "qr-pin")),
+            "{listed}"
+        );
+        let snapshot = pinned[0]["id"].as_str().unwrap().to_string();
+        let one = json!({"snapshot": snapshot}).to_string();
+        // Unpinning lets the retention remove it: the password again, and an admin.
+        let (status, _, body) = call(socket, "POST", &unpin, &[], &one).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        let operator_again = [(HEADER_ROLES, "operator"), (HEADER_REAUTH, "1")];
+        assert_eq!(call(socket, "POST", &unpin, &operator_again, &one).await.0, 403);
+        assert_eq!(call(socket, "POST", &unpin, &reauth, &one).await.0, 202);
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let listed = parsed(&body);
+        assert!(listed.as_array().unwrap().iter().all(|s| s["pinned"] == false), "{listed}");
+        let snapshot = listed[0]["id"].as_str().unwrap().to_string();
+        // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
+        core.parts.store.edit_config(|config| {
+            for s in &mut config.storages {
+                s.append_only = true;
+            }
+        });
+        for path in [format!("/api/v1/plans/{plan}/forget"), format!("/api/v1/repos/{id}/prune")] {
+            let (status, _, body) = call(socket, "POST", &path, &[], "").await;
+            assert_eq!(
+                (status, parsed(&body)["error"].clone()),
+                (409, json!("storage_append_only")),
+                "{path}"
+            );
+        }
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1")],
+            &forget(json!([snapshot])),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+        // Nor pinned: restic removes the snapshot it writes again.
+        let (status, _, body) = call(socket, "POST", &pin, &operator, &json!({"snapshot": snapshot}).to_string()).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/plans/{plan}/command/write"),
+            &[(HEADER_REAUTH, "1")],
+            &json!({"args": ["tag", "--add", "x", "latest"]}).to_string(),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
+            202
+        );
+        // Its maintenance takes a login typed now, behind the password.
+        let maintain = format!("/api/v1/repos/{id}/maintain");
+        let reauth = [(HEADER_REAUTH, "1")];
+        assert_eq!(call(socket, "POST", &maintain, &[], "{}").await.0, 403);
+        for (document, code) in [
+            (json!({"login": {"user": 3}, "prune": true}), "login_invalid"),
+            (json!({"login": {"User": "x"}, "prune": true}), "login_invalid"),
+            (json!({"login": {"user": "a\nb"}, "prune": true}), "login_invalid"),
+            (json!({"address": "ftp://x/", "prune": true}), "location_invalid"),
+            (json!({"address": "http://u:p@nas/", "prune": true}), "location_invalid"),
+            (json!({"login": {}}), "maintenance_empty"),
+        ] {
+            let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (400, json!(code)), "{document}");
+        }
+        let document =
+            json!({"login": {"user": "admin", "password": "pw"}, "address": "http://nas.lan:8001/", "retention": true});
+        assert_eq!(call(socket, "POST", &maintain, &reauth, &document.to_string()).await.0, 202);
+        assert_eq!(
+            call(socket, "POST", "/api/v1/repos/zzzz9999/maintain", &reauth, "{}").await.0,
+            404
+        );
+        core.parts.store.edit_config(|config| {
+            for s in &mut config.storages {
+                s.append_only = false;
+            }
+        });
+        let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("not_append_only")));
         // Delete: plan first (a storage in use cannot go).
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);
@@ -3892,12 +5092,259 @@ pub mod tests {
             "/api/v1/state/copies/state-20261211T001500Z/restore",
             "/api/v1/state/copies/state-20261211T001500Z-2/restore",
             "/api/v1/state/copies/state-20261211T001500Z",
+            "/api/v1/repos/abcd1234/snapshots/unpin",
+            "/api/v1/repos/abcd1234/snapshots/adopt",
         ] {
             assert!(REAUTH_PATHS.is_match(path), "{path}");
         }
-        for path in ["/api/v1/state/copies", "/api/v1/state/export/x"] {
+        for path in [
+            "/api/v1/state/copies",
+            "/api/v1/state/export/x",
+            "/api/v1/repos/abcd1234/snapshots/pin",
+        ] {
             assert!(!REAUTH_PATHS.is_match(path), "{path}");
         }
+    }
+
+    /// A repository that is already in a storage is opened with its password, imported as
+    /// a plan with a key of its own, and its snapshots made the plan's when asked.
+    #[tokio::test]
+    async fn dry_run_of_a_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("docs/cache")).unwrap();
+        std::fs::create_dir_all(data.join("photos")).unwrap();
+        std::fs::write(data.join("docs/a.txt"), "12345").unwrap();
+        std::fs::write(data.join("docs/cache/b.tmp"), "123").unwrap();
+        std::fs::write(data.join("photos/c.jpg"), "1234567").unwrap();
+        let at = |name: &str| data.join(name).to_string_lossy().into_owned();
+        let dry = "/api/v1/plans/dry-run";
+        // A draft: no name, no storage yet. Each folder counted, the one that is not there told.
+        let draft = json!({"paths": [at("docs"), at("photos"), at("gone")]});
+        let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+        let found = parsed(&body);
+        assert_eq!(status, 200, "{found}");
+        assert_eq!((found["files"].clone(), found["bytes"].clone()), (json!(3), json!(15)));
+        assert_eq!(found["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            found["folders"][0],
+            json!({"path": at("docs"), "files": 2, "dirs": 2, "others": 0, "bytes": 8})
+        );
+        assert_eq!(found["missing"], json!([at("gone")]));
+        assert_eq!(
+            (found["errors"].clone(), found["truncated"].clone()),
+            (json!(0), json!(false))
+        );
+        // What the filters leave out is not counted.
+        let draft = json!({"paths": [at("docs"), at("photos")], "excludes": ["*.tmp"]});
+        let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+        assert_eq!(
+            (parsed(&body)["files"].clone(), parsed(&body)["bytes"].clone()),
+            (json!(2), json!(12))
+        );
+        // Nothing was saved and no operation was started.
+        assert!(core.parts.store.config().plans.is_empty());
+        let (_, _, body) = call(socket, "GET", "/api/v1/operations", &[], "").await;
+        assert_eq!(parsed(&body), json!([]));
+        // Only an admin.
+        for roles in ["viewer", "operator", "restorer"] {
+            assert_eq!(
+                call(socket, "POST", dry, &[(HEADER_ROLES, roles)], &draft.to_string())
+                    .await
+                    .0,
+                403
+            );
+        }
+        // Folders checked as a saved plan's are; none of this machine in a plan of a database.
+        for (draft, code) in [
+            (json!({}), "required"),
+            (json!({"paths": ["/etc"]}), "path_outside_roots"),
+            (json!({"paths": [at("docs")], "excludes": [""]}), "pattern_invalid"),
+            (json!({"database": {"kind": "postgres"}}), "dry_run_folders_only"),
+        ] {
+            let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+            assert_eq!(
+                (status, parsed(&body)["problems"][0]["code"].clone()),
+                (400, json!(code)),
+                "{draft}"
+            );
+        }
+        let (status, _, body) = call(socket, "POST", dry, &[], &json!({"paths": [at("gone")]}).to_string()).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (409, json!("paths_missing"))
+        );
+        // A link out of the roots is not followed.
+        std::os::unix::fs::symlink("/etc", data.join("out")).unwrap();
+        let (status, _, body) = call(socket, "POST", dry, &[], &json!({"paths": [at("out")]}).to_string()).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (409, json!("path_outside_roots"))
+        );
+        // Out of time: what was counted until then; one at a time.
+        std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+        let draft = json!({"paths": [at("docs")]}).to_string();
+        let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            call(socket, "POST", dry, &[], &draft).await
+        });
+        assert_eq!((second.0, parsed(&second.2)["error"].clone()), (409, json!("dry_run_busy")));
+        assert_eq!(
+            (
+                first.0,
+                parsed(&first.2)["truncated"].clone(),
+                parsed(&first.2)["files"].clone()
+            ),
+            (200, json!(true), json!(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn imports_a_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        let location = dir.path().join("repos/disk");
+        std::fs::create_dir_all(location.join("old")).unwrap();
+        let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        assert_eq!(status, 201);
+        let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        // Made by restic alone, long before: two snapshots, one with a tag of the user's.
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let old = Target {
+            url: location.join("old").to_string_lossy().into_owned(),
+            password: "old-secret".into(),
+            ..Target::default()
+        };
+        for args in [
+            vec!["init"],
+            vec!["backup", "--host=nas", "--", &data],
+            vec!["backup", "--host=nas", "--tag=mine", "--", &data],
+        ] {
+            let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+            let made = core
+                .parts
+                .restic
+                .run(&old, &args, None, None, None, false, &CancellationToken::new())
+                .await
+                .unwrap();
+            assert_eq!(made.exit_code, 0, "{args:?}");
+        }
+        let probe = format!("/api/v1/storages/{storage}/repository");
+        let ask = |path: &str, password: &str| json!({"path": path, "password": password}).to_string();
+        // Only an admin; a path and a password; the right password; a repository there.
+        for roles in ["viewer", "operator", "restorer"] {
+            assert_eq!(
+                call(socket, "POST", &probe, &[(HEADER_ROLES, roles)], &ask("old", "old-secret"))
+                    .await
+                    .0,
+                403
+            );
+        }
+        let (status, _, body) = call(socket, "POST", &probe, &[], &ask("", "old-secret")).await;
+        assert_eq!((status, parsed(&body)["problems"][0]["field"].clone()), (400, json!("path")));
+        let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "")).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (400, json!("required"))
+        );
+        let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "wrong")).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("repo_wrong_password")));
+        let (status, _, body) = call(socket, "POST", &probe, &[], &ask("nothing", "old-secret")).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("repo_missing")));
+        assert_eq!(
+            call(socket, "POST", "/api/v1/storages/zzzz9999/repository", &[], &ask("old", "x"))
+                .await
+                .0,
+            404
+        );
+        let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "old-secret")).await;
+        let found = parsed(&body);
+        assert_eq!(status, 200, "{found}");
+        assert_eq!(
+            (found["snapshots"].clone(), found["hosts"].clone(), found["paths"].clone()),
+            (json!(2), json!(["nas"]), json!([data]))
+        );
+        assert_eq!((found["plans"].clone(), found["config"].clone()), (json!(0), json!(false)));
+        assert!(found["first"].as_str().unwrap() < found["last"].as_str().unwrap(), "{found}");
+        // Imported: a plan with that password as its own key; the repository is not made anew.
+        let plan = json!({"name": "Old", "storage": storage, "path": "old", "own_key": true, "password": "old-secret", "paths": [data], "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}});
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+        let saved = parsed(&body);
+        assert_eq!(status, 201, "{saved}");
+        let id = saved["plan"]["id"].as_str().unwrap().to_string();
+        assert_eq!(saved["tested"][&id]["state"], "ok", "{saved}");
+        assert!(
+            !core
+                .parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.text.contains("Repository Old created"))
+        );
+        let snapshots = format!("/api/v1/repos/{id}/snapshots");
+        let listed = parsed(&call(socket, "GET", &snapshots, &[], "").await.2);
+        assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+        assert!(listed.as_array().unwrap().iter().all(|s| s["plan"].is_null()), "{listed}");
+        // The folder is a plan's now: not imported a second time.
+        let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "old-secret")).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (409, json!("repo_path_taken"))
+        );
+        // Its backups keep one; the two that were there are left alone.
+        for _ in 0..2 {
+            assert_eq!(call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await.0, 202);
+            idle(&core).await;
+        }
+        let listed = parsed(&call(socket, "GET", &snapshots, &[], "").await.2);
+        assert_eq!(
+            listed.as_array().unwrap().iter().filter(|s| s["plan"].is_null()).count(),
+            2,
+            "{listed}"
+        );
+        assert_eq!(
+            listed.as_array().unwrap().iter().filter(|s| s["plan"] == id.as_str()).count(),
+            1,
+            "{listed}"
+        );
+        // Adopted (the password again, an admin): the plan's, with the user's tag kept.
+        let adopt = format!("/api/v1/repos/{id}/snapshots/adopt");
+        let (status, _, body) = call(socket, "POST", &adopt, &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        let operator = [(HEADER_ROLES, "operator"), (HEADER_REAUTH, "1")];
+        assert_eq!(call(socket, "POST", &adopt, &operator, "").await.0, 403);
+        let admin = [(HEADER_REAUTH, "1"), (HEADER_USER, "anna")];
+        assert_eq!(call(socket, "POST", &adopt, &admin, "").await.0, 202);
+        idle(&core).await;
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.source == SOURCE_AUDIT && l.text.contains("made the plan's by \"anna\""))
+        );
+        let listed = parsed(&call(socket, "GET", &snapshots, &[], "").await.2);
+        assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+        assert!(
+            listed.as_array().unwrap().iter().all(|s| s["plan"] == id.as_str()),
+            "{listed}"
+        );
+        assert!(
+            listed.as_array().unwrap().iter().any(|s| s["tags"] == json!(["mine"])),
+            "{listed}"
+        );
+        assert_eq!(
+            call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/adopt", &admin, "")
+                .await
+                .0,
+            404
+        );
     }
 
     #[tokio::test]
@@ -4007,7 +5454,7 @@ pub mod tests {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert_eq!(core.parts.store.config().plans.len(), 2);
         // A history that does not open stops the restore before anything changes.
-        let copies = Copies::new(&core.parts.store.dir());
+        let copies = core.parts.store.copies();
         std::fs::write(copies.history_path(&manual).unwrap(), "not a database").unwrap();
         let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_history_invalid")));
@@ -4192,6 +5639,137 @@ pub mod tests {
             .map(|l| l.text)
             .collect();
         assert!(audit.iter().any(|l| l.contains("Configuration restored from Disk (s)")));
+        core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn storage_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let (cert, key) = crate::certs::tests::self_signed("localhost");
+        let address = crate::certs::tests::server(cert, key).await;
+        // The certificate the server shows, to compare before trusting it.
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/certificates",
+            &[],
+            &json!({"address": address}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let shown = parsed(&body);
+        let pem = shown["pem"].as_str().unwrap().to_string();
+        assert_eq!(shown["certs"][0]["subject"], "Test server");
+        assert_eq!(shown["certs"][0]["sha256"].as_str().unwrap().len(), 95);
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/certificates",
+            &[],
+            &json!({"pem": format!("x\n{pem}")}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(parsed(&body)["pem"], pem.as_str());
+        let (status, _, body) = call(socket, "POST", "/api/v1/certificates", &[], "{\"pem\": \"x\"}").await;
+        assert_eq!((status, parsed(&body)["error"].as_str()), (400, Some("cert_invalid")));
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/certificates",
+            &[],
+            "{\"address\": \"http://localhost:1/\"}",
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].as_str()), (502, Some("cert_needs_https")));
+        assert_eq!(call(socket, "POST", "/api/v1/certificates", &[], "{}").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/v1/certificates", &[], "[").await.0, 400);
+
+        // Without it the server is not trusted; with it, it is, and its file is written.
+        let document = json!({"name": "Nas", "kind": "rest", "location": address});
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["code"], "cert_untrusted", "{}", String::from_utf8_lossy(&body));
+        let mut document = document;
+        document["ca_cert"] = json!(pem);
+        let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["state"], "ok", "{}", String::from_utf8_lossy(&body));
+        let file = crate::certs::file_of(&core.parts.store.dir(), &id);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), pem);
+        let (_, _, body) = call(socket, "GET", "/api/v1/config", &[], "").await;
+        let config = parsed(&body);
+        let saved = config["storages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(saved["ca_certs"][0]["subject"], "Test server");
+        assert!(saved["ca_certs"][0]["self_signed"].as_bool().unwrap());
+        // Taken away: so is its file.
+        document["ca_cert"] = json!("");
+        assert_eq!(
+            call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string())
+                .await
+                .0,
+            200
+        );
+        assert!(!file.exists());
+    }
+
+    /// The compliance report, over the days asked for.
+    #[tokio::test]
+    async fn compliance_report() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/report?days=90", &[], "").await;
+        assert_eq!(status, 200);
+        assert_eq!(parsed(&body)["days"], 90);
+        for days in ["0", "366", "x"] {
+            let (status, _, body) = call(&core.socket, "GET", &format!("/api/v1/report?days={days}"), &[], "").await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("days_invalid")));
+        }
+        assert_eq!(
+            parsed(&call(&core.socket, "GET", "/api/v1/report", &[], "").await.2)["days"],
+            30
+        );
+        core.stop.cancel();
+    }
+
+    /// A REST server's test says whether it refuses deletions as its storage says.
+    #[tokio::test]
+    async fn storage_append_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let test = |address: String, append_only: bool| async move {
+            let document = json!({"name": "Nas", "kind": "rest", "location": address, "append_only": append_only});
+            let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+            assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+            let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+            let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+            let answer = parsed(&body);
+            (
+                answer["state"].as_str().unwrap_or_default().to_string(),
+                answer["code"].as_str().unwrap_or_default().to_string(),
+            )
+        };
+        let (refuses, _) = crate::appendonly::tests::server(403).await;
+        let (deletes, _) = crate::appendonly::tests::server(404).await;
+        let (odd, _) = crate::appendonly::tests::server(500).await;
+        assert_eq!(test(refuses.clone(), true).await.0, "ok");
+        assert_eq!(test(deletes.clone(), false).await.0, "ok");
+        assert_eq!(test(refuses, false).await.1, "append_only_unmarked");
+        assert_eq!(test(deletes, true).await.1, "append_only_refuted");
+        assert_eq!(test(odd.clone(), true).await.1, "append_only_unknown");
+        assert_eq!(test(odd, false).await.0, "ok");
         core.stop.cancel();
     }
 
@@ -4394,8 +5972,411 @@ pub mod tests {
         assert_eq!(config["protect"], true);
         assert_eq!(config["host"], "testhost");
         assert!(config["roots"]["backup"].is_array());
+        assert!(config["snapshots_possible"].is_boolean());
+        assert!(config["snapshots_problem"].is_string());
+        assert!(config["podman_problem"].is_string());
         assert!(config["staging"]["path"].as_str().unwrap().ends_with("/staging"));
         assert!(config["staging"]["free"].as_u64().is_some());
         core.stop.cancel();
+    }
+
+    /// The file of the configuration as code is applied through the page's saves, again to
+    /// no change; what it names is refused from the page; a problem applies nothing;
+    /// exclusive mode removes what it does not name.
+    #[tokio::test]
+    async fn configuration_as_code() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("quickrest.yaml");
+        let ntfy = dir.path().join("ntfy");
+        std::fs::write(&ntfy, "https://ntfy.example/backups\n").unwrap();
+        let disk = dir.path().join("repos/disk");
+        std::fs::create_dir_all(&disk).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let write = |schedule: &str, extra: &str| {
+            std::fs::write(
+                &file,
+                format!(
+                    "version: 1\n{extra}settings:\n  instance_name: Office\n  notify_url: {{file: {}}}\nstorages:\n  - name: Disk\n    kind: local\n    location: {}\nplans:\n  - name: Docs\n    storage: Disk\n    path: docs\n    paths: [{data}]\n    schedule: \"{schedule}\"\n    retention: {{keep_daily: 3}}\n",
+                    ntfy.display(),
+                    disk.display()
+                ),
+            )
+            .unwrap();
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        };
+        write("0 3 * * *", "");
+        let core = start_with(dir.path(), None, false, Some(file.clone())).await;
+        let declared = Arc::clone(&core.parts.declared);
+        declared.run(&core.parts, "test").await;
+        assert_eq!(declared.status()["state"], "applied", "{}", declared.status());
+        let config = core.parts.store.config();
+        let storage = config.storages.iter().find(|s| s.name == "Disk").unwrap().clone();
+        let plan = config.plans.iter().find(|p| p.name == "Docs").unwrap().clone();
+        assert_eq!((plan.storage.as_str(), plan.retention.keep_daily), (storage.id.as_str(), 3));
+        assert_eq!(config.settings.instance_name, "Office");
+        assert_eq!(core.parts.store.vault().notify_url(), "https://ntfy.example/backups");
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.text.contains("Configuration as code applied"))
+        );
+
+        // Again: nothing changes.
+        declared.run(&core.parts, "test").await;
+        assert_eq!(declared.status()["state"], "unchanged");
+
+        // The page may not change what the file names.
+        let (status, _, body) = call(
+            &core.socket,
+            "PUT",
+            &format!("/api/v1/plans/{}", plan.id),
+            &[],
+            &json!({"name": "Docs", "storage": storage.id, "path": "docs", "paths": [data]}).to_string(),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("managed_by_file")));
+        assert_eq!(
+            call(&core.socket, "DELETE", &format!("/api/v1/storages/{}", storage.id), &[], "")
+                .await
+                .0,
+            409
+        );
+        assert_eq!(
+            call(
+                &core.socket,
+                "PUT",
+                "/api/v1/settings",
+                &[],
+                &json!({"instance_name": "Home"}).to_string()
+            )
+            .await
+            .0,
+            409
+        );
+        assert_eq!(
+            call(
+                &core.socket,
+                "PUT",
+                "/api/v1/settings",
+                &[],
+                &json!({"instance_name": "Office", "ui_mode": "advanced"}).to_string()
+            )
+            .await
+            .0,
+            200
+        );
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/declared/export", &[], "").await;
+        assert_eq!(status, 200);
+        assert!(String::from_utf8_lossy(&body).contains("name: Docs"));
+
+        // A change of the file changes the plan, its ID kept.
+        write("0 2 * * *", "");
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "applied");
+        let changed = core.parts.store.config().plan(&plan.id).unwrap().clone();
+        assert_eq!(changed.schedule, "0 2 * * *");
+
+        // A problem: nothing is applied.
+        write("0 1 * * *", "colour: blue\n");
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "refused");
+        assert_eq!(core.parts.store.config().plan(&plan.id).unwrap().schedule, "0 2 * * *");
+        // A file that does not read keeps what it named its own.
+        std::fs::write(&file, "plans: [\n").unwrap();
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "refused");
+        assert!(
+            declared.names("plans", "Docs") && declared.names("storages", "Disk"),
+            "{}",
+            declared.status()
+        );
+
+        // Exclusive: a plan made in the page goes, its backups stay.
+        let other =
+            crate::store::tests::plan_on(&core.parts.store, dir.path(), &storage.id, "other", json!({"name": "Other"})).await;
+        write("0 2 * * *", "mode: exclusive\n");
+        declared.run(&core.parts, "reload").await;
+        assert_eq!(declared.status()["state"], "applied", "{}", declared.status());
+        assert!(core.parts.store.config().plan(&other.id).is_none());
+        assert!(core.parts.store.config().plan(&plan.id).is_some());
+
+        // A file others may write is refused.
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+        declared.run(&core.parts, "reload").await;
+        assert!(
+            declared.status()["problems"][0]
+                .as_str()
+                .unwrap()
+                .contains("written by others")
+        );
+        core.stop.cancel();
+    }
+
+    /// A storage on a disk plugged in when needed: away, its runs are refused, its plan's
+    /// repository waits to be made and a copy to it waits; plugged in, the repository is made
+    /// and the plans that write to it back up.
+    #[tokio::test]
+    async fn disk_plugged_in_when_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        let paths = crate::disks::tests::paths_in(dir.path());
+        let location = dir.path().join("repos/usb");
+        std::fs::create_dir_all(&location).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
+        let document =
+            json!({"name": "Usb", "kind": "local", "location": location.to_string_lossy(), "disk_uuid": "2f6c1b2e-9a7d"})
+                .to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let body = parsed(&body);
+        assert_eq!(body["tested"]["waiting"], "disk_absent");
+        let usb = body["storage"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["storage"]["on_plug"], true);
+        let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "Here").await;
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let plan_on = |name: &str, storage: &str, replicas: Value| {
+            json!({"name": name, "storage": storage, "path": name.to_lowercase(), "paths": [data], "replicas": replicas})
+                .to_string()
+        };
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan_on("Docs", &usb, json!([]))).await;
+        assert_eq!(status, 201);
+        let docs = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        assert_eq!(parsed(&body)["tested"][&docs]["waiting"], "disk_absent");
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/plans",
+            &[],
+            &plan_on("Mail", &disk, json!([{"storage": usb, "path": "mail"}])),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let mail = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        // Away: a run is refused, a backup copies nowhere and says so, the disks are listed.
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{docs}/run"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")));
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{mail}/run"), &[], "").await;
+        assert_eq!(status, 202);
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        idle(&core).await;
+        let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
+        assert_eq!(op["status"], SUCCESS, "{op}");
+        assert_eq!(op["summary"]["replicas"][0]["waiting"], "disk_absent");
+        let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
+        assert_eq!(listed["disks"], Value::Null);
+        for uri in [
+            format!("/api/v1/repos/{docs}/snapshots"),
+            format!("/api/v1/storages/{usb}/folders"),
+        ] {
+            let (status, _, body) = call(socket, "GET", &uri, &[], "").await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")), "{uri}");
+        }
+        // Plugged in: listed with its storage, its plan's repository made, both plans backed up.
+        crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+        let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
+        assert_eq!(
+            (listed["disks"][0]["uuid"].clone(), listed["disks"][0]["storage"].clone()),
+            (json!("2f6c1b2e-9a7d"), json!(usb))
+        );
+        // Plugged in but not mounted at its folder: nothing is tested, created or written there.
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{usb}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["code"], "disk_not_mounted", "{}", parsed(&body));
+        let (_, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{docs}/test"),
+            &[],
+            "{\"create\": true}",
+        )
+        .await;
+        assert_eq!(parsed(&body)["code"], "disk_not_mounted");
+        assert!(!location.join("docs/config").exists());
+        let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{usb}/folders"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_not_mounted")));
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{docs}/run"), &[], "").await;
+        assert_eq!(status, 202);
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        idle(&core).await;
+        let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
+        assert_eq!(op["error_code"], "disk_not_mounted", "{op}");
+        // Mounted.
+        std::fs::write(
+            &paths.mountinfo,
+            format!("81 1 8:17 / {} rw - ext4 /dev/sdb1 rw\n", location.to_string_lossy()),
+        )
+        .unwrap();
+        let storage = core.parts.store.config().storage(&usb).unwrap().clone();
+        Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+        assert_eq!(core.parts.store.tested("repo", &docs)["state"], "ok");
+        idle(&core).await;
+        let ops = parsed(&call(socket, "GET", "/api/v1/operations?limit=10", &[], "").await.2);
+        let plugged: Vec<(Value, Value)> = ops
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["trigger"] == "plug")
+            .map(|o| (o["plan"].clone(), o["status"].clone()))
+            .collect();
+        assert_eq!(plugged.len(), 2, "{ops}");
+        assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
+        // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        for _ in 0..500 {
+            if !core.parts.disks.status(&core.parts.store.config())[&usb]["last"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+        assert_eq!(status["disks"][&usb]["last"]["ok"], 2, "{}", status["disks"]);
+        assert_eq!(status["disks"][&usb]["last"]["unmounted"], true);
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.text.contains("Usb: 2 backups done, 0 failed; it can be unplugged"))
+        );
+    }
+
+    /// Roles: a viewer reads and changes nothing, an operator runs, a restorer browses, and a
+    /// token kept to one plan reaches that plan's paths and operations only.
+    #[tokio::test]
+    async fn roles_and_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        crate::store::tests::local_storage(&core.parts.store, dir.path(), "Here").await;
+        let storage = core.parts.store.config().storages[0].id.clone();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let plan = |name: &str| json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan("One")).await;
+        assert_eq!(status, 201);
+        let one = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan("Two")).await;
+        let two = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+
+        let viewer = [(HEADER_ROLES, "viewer")];
+        assert_eq!(call(socket, "GET", "/api/v1/status", &viewer, "").await.0, 200);
+        assert_eq!(call(socket, "GET", "/api/v1/config", &viewer, "").await.0, 200);
+        let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &viewer, "{}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("role_forbidden")));
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &viewer, "").await.0,
+            403
+        );
+        assert_eq!(call(socket, "GET", "/api/v1/browse?path=/", &viewer, "").await.0, 403);
+        assert_eq!(
+            call(
+                socket,
+                "GET",
+                &format!("/api/v1/repos/{one}/ls?snapshot=abcdef12&path=/"),
+                &viewer,
+                ""
+            )
+            .await
+            .0,
+            403
+        );
+        // A header naming no role gives none.
+        assert_eq!(
+            call(socket, "GET", "/api/v1/status", &[(HEADER_ROLES, "root")], "").await.0,
+            403
+        );
+
+        let operator = [(HEADER_ROLES, "operator")];
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &operator, "").await;
+        assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{one}/command"), &operator, "{}")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            call(socket, "DELETE", &format!("/api/v1/plans/{two}"), &operator, "").await.0,
+            403
+        );
+        let restorer = [(HEADER_ROLES, "viewer,restorer")];
+        assert_ne!(
+            call(
+                socket,
+                "GET",
+                &format!("/api/v1/repos/{one}/ls?snapshot=abcdef12&path=/"),
+                &restorer,
+                ""
+            )
+            .await
+            .0,
+            403
+        );
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &restorer, "")
+                .await
+                .0,
+            403
+        );
+
+        // A token kept to plan one.
+        let token = [(HEADER_ROLES, "operator"), (HEADER_PLANS, one.as_str())];
+        assert_eq!(call(socket, "GET", "/api/v1/status", &token, "").await.0, 403);
+        assert_eq!(call(socket, "GET", "/api/v1/operations", &token, "").await.0, 403);
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{two}/run"), &token, "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("token_out_of_scope")));
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/repos/{two}/snapshots"), &token, "")
+                .await
+                .0,
+            403
+        );
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/repos/{one}/snapshots"), &token, "")
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/operations/{op}"), &token, "").await.0,
+            200
+        );
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{two}/run"), &operator, "").await;
+        assert_eq!(status, 202);
+        let other = parsed(&body)["id"].as_i64().unwrap();
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/operations/{other}"), &token, "")
+                .await
+                .0,
+            404
+        );
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/operations/{other}/cancel"), &token, "")
+                .await
+                .0,
+            404
+        );
+        // Every change is audited with who sent it.
+        let (status, ..) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/operations/{other}/cancel"),
+            &[(HEADER_ROLES, "operator"), (HEADER_USER, "token:ci")],
+            "",
+        )
+        .await;
+        assert!(status == 200 || status == 404);
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
+        );
     }
 }

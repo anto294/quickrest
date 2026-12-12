@@ -34,6 +34,8 @@ use crate::vault::Vault;
 
 /// The oldest restic quickrest works with.
 pub const MIN_RESTIC: (u32, u32) = (0, 17);
+/// The hours deletions wait when DELETE_DELAY_HOURS is set to something that is not a number.
+pub const FORCED_DELAY_FALLBACK: i64 = 24;
 
 // ---------------------------
 //   Core
@@ -103,10 +105,31 @@ fn engine_path(env: &Env, program: &Path) -> Result<String, String> {
 }
 
 // ---------------------------
+//   forced_delay
+// ---------------------------
+/// DELETE_DELAY_HOURS: how long deletions wait, the page cannot change it; None when unset.
+/// A value that is not a number of hours keeps deletions waiting FORCED_DELAY_FALLBACK
+/// hours (logged): a typo never turns the protection off. Past MAX_DELAY_HOURS it is that.
+fn forced_delay(env: &Env, logs: &LogBuffer) -> Option<i64> {
+    let text = env.get("DELETE_DELAY_HOURS").map(|v| v.trim()).filter(|v| !v.is_empty())?;
+    let hours = text.parse::<i64>().ok().filter(|h| *h >= 0).unwrap_or_else(|| {
+        logs.add(
+            SOURCE_QUICKREST,
+            &format!("ERROR: DELETE_DELAY_HOURS is not a number of hours: deletions wait {FORCED_DELAY_FALLBACK} hours"),
+        );
+        FORCED_DELAY_FALLBACK
+    });
+    Some(hours.min(crate::deletions::MAX_DELAY_HOURS))
+}
+
+// ---------------------------
 //   build
 // ---------------------------
 /// Build the core and its gateway from the environment; program runs the gateway (the binary itself).
-pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
+///
+/// The secrets at rest are opened (and sealed, or unsealed, as SECRETS_KEY asks) before
+/// anything reads them: without their key the core does not start.
+pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
     let config_dir = path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
     let config_dir = folder(config_dir, logs);
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
@@ -121,6 +144,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     if let Some(parent) = rclone_conf.parent() {
         folder(parent.to_path_buf(), logs);
     }
+    let settled = crate::sealing::settle(env, &config_dir, &log).await?;
     let tmp = folder(config_dir.join(TMP_DIR), logs);
     let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs);
     let host = match env_text(env, "BACKUP_HOST") {
@@ -145,6 +169,12 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     if let Some(tz) = env.get("TZ").filter(|t| !t.is_empty()) {
         base_env.insert("TZ".into(), tz.clone());
     }
+    // rclone.conf encrypted with the data key: rclone reads it (restic's rclone too), never asks.
+    let rclone_password = settled.sealer.as_ref().map(|s| s.rclone_password());
+    if let Some(password) = &rclone_password {
+        base_env.insert("RCLONE_CONFIG_PASS".into(), password.clone());
+        base_env.insert("RCLONE_ASK_PASSWORD".into(), "false".into());
+    }
     let restic_log = Arc::clone(logs);
     let engine_bin = engine_path(env, program)?;
     let restic = Arc::new(
@@ -155,12 +185,17 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         )
         .engine(),
     );
-    let rclone = Arc::new(Rclone::new(&engine_bin, base_env, rclone_conf, home.join(".ssh/known_hosts")).engine());
+    let rclone = Arc::new(
+        Rclone::new(&engine_bin, base_env, rclone_conf, home.join(".ssh/known_hosts"))
+            .engine()
+            .certs(config_dir.clone())
+            .conf_passwords(rclone_password, settled.old_rclone_password),
+    );
     let history =
         Arc::new(History::open(&config_dir.join(HISTORY_DB)).map_err(|err| format!("cannot open {HISTORY_DB}: {err}"))?);
     let store = Arc::new(Store::new(
         &config_dir.join(CONFIG_FILE),
-        Vault::new(&config_dir.join(SECRETS_FILE)),
+        Vault::open(&config_dir.join(SECRETS_FILE), settled.sealer),
         roots,
         hooks_dir,
         Arc::clone(&history),
@@ -171,7 +206,15 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     engine.set_sources(Arc::clone(&rclone), staging);
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
+    let waiting = Arc::clone(&notifier);
+    engine.set_on_delayed(Box::new(move |repo, count, due| waiting.deletions(repo, count, due)));
+    if let Some(hours) = forced_delay(env, logs) {
+        engine.force_delete_delay(hours);
+    }
+    let disks = Arc::new(crate::disks::Watch::new(crate::disks::Paths::system()));
+    engine.set_disks(Arc::clone(&disks));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
+    scheduler.set_notifier(Arc::clone(&notifier));
     let updates = Updates::new(env, Arc::clone(&history), program, &config_dir);
     let parts = Arc::new(Parts {
         store,
@@ -187,6 +230,13 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         updates,
         config_dir: config_dir.clone(),
         started: crate::history::now(),
+        declared: Arc::new(crate::declared::Declared::new(
+            declared_path(env)?,
+            crate::declared::Secrets {
+                credentials: env.get("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()).map(PathBuf::from),
+            },
+        )),
+        disks,
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -200,7 +250,9 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         let path = privsep::socket_dir(user)
             .map_err(|err| format!("cannot make the socket's folder: {err}"))?
             .join(SOCKET_FILE);
-        let gateway_env: Vec<(String, String)> = privsep::gateway_env(env, &path, web_dir, &cert, &key).into_iter().collect();
+        let mut gateway_env = privsep::gateway_env(env, &path, web_dir, &cert, &key);
+        gateway_env.extend(privsep::oidc_files(env, &log));
+        let gateway_env: Vec<(String, String)> = gateway_env.into_iter().collect();
         let ids = user.uid.zip(user.gid);
         gateway = Some(Daemon::new(
             SOURCE_GATEWAY,
@@ -223,9 +275,48 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
 }
 
 // ---------------------------
+//   declared_path
+// ---------------------------
+/// The file of the configuration as code (CONFIG_AS_CODE), if set: an absolute path.
+fn declared_path(env: &Env) -> Result<Option<PathBuf>, String> {
+    match env_text(env, "CONFIG_AS_CODE") {
+        "" => Ok(None),
+        path if path.starts_with('/') && !path.ends_with('/') => Ok(Some(PathBuf::from(path))),
+        path => Err(format!("CONFIG_AS_CODE must be the absolute path of a file, not {path}")),
+    }
+}
+
+// ---------------------------
+//   follow_declared
+// ---------------------------
+/// Apply the configuration as code now, then at each SIGHUP (systemctl reload), until stop.
+async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
+    let mut hangups = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+    if parts.declared.path.is_none() {
+        // Without a file a reload has nothing to read: it is only logged.
+        loop {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                Some(()) = async { hangups.as_mut()?.recv().await } => {
+                    parts.logs.add(SOURCE_QUICKREST, "Reload asked: CONFIG_AS_CODE is not set, nothing to read");
+                }
+            }
+        }
+    }
+    parts.declared.run(&parts, "start").await;
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            Some(()) = async { hangups.as_mut()?.recv().await } => parts.declared.run(&parts, "reload").await,
+        }
+    }
+}
+
+// ---------------------------
 //   startup_checks
 // ---------------------------
-/// What the host lacks, as banners of the page: each {code, params}, translated as check.<code>.
+/// What the host lacks, as banners of the page: each {code, params}, translated as
+/// check.<code>; one with quiet is listed in the settings and the log only.
 pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     let mut found = Vec::new();
     if !nix::unistd::geteuid().is_root() {
@@ -250,6 +341,28 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     for (name, value) in [("BACKUP_ROOTS", &roots.backup), ("RESTORE_ROOTS", &roots.restore)] {
         if value.is_empty() {
             found.push(json!({"code": "roots_unset", "params": {"name": name}}));
+        }
+    }
+    // Root writes a restore and a local repository: a folder on the way there that another
+    // user can change lets that user have root write elsewhere. Said in the log and in the
+    // settings (quiet: no banner on the dashboard, a share a person owns is a choice).
+    if nix::unistd::geteuid().is_root() {
+        let named = [("RESTORE_ROOTS", roots.restore.clone()), ("REPO_ROOTS", roots.repo.clone())];
+        let open = tokio::task::spawn_blocking(move || {
+            let mut open = Vec::new();
+            for (name, folders) in named {
+                for folder in folders {
+                    if let Some((path, who)) = crate::paths::open_to_others(std::path::Path::new(&folder)) {
+                        open.push((name, path.to_string_lossy().into_owned(), who));
+                    }
+                }
+            }
+            open
+        })
+        .await
+        .unwrap_or_default();
+        for (name, path, who) in open {
+            found.push(json!({"code": "roots_open", "quiet": true, "params": {"name": name, "path": path, "who": who}}));
         }
     }
     if let Some(text) = parts.store.broken() {
@@ -300,10 +413,19 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
             logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot write rclone.conf: {}", err.code));
         }
+        let store = Arc::clone(&parts.store);
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || store.write_certs()).await {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: cannot write the certificates of the storages: {err}"),
+            );
+        }
         // Before the scheduler: the interrupted backups take the first places.
         parts.engine.resume().await;
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
+    let declared = tokio::spawn(follow_declared(Arc::clone(&parts), stop.clone()));
+    let disks = tokio::spawn(Arc::clone(&parts.disks).run(Arc::clone(&parts), stop.clone()));
     let releases = tokio::spawn(Arc::clone(&parts.updates).run(Arc::clone(&parts.logs), stop.clone()));
     let mut server = None;
     if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
@@ -319,6 +441,8 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     }
     let _ = scheduled.await;
     let _ = releases.await;
+    let _ = declared.await;
+    let _ = disks.await;
     parts.engine.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {
@@ -337,6 +461,28 @@ mod tests {
     use crate::restic::tests::fake;
     use std::os::unix::fs::PermissionsExt;
 
+    /// DELETE_DELAY_HOURS: unset, a number of hours (at most MAX_DELAY_HOURS), or a typo
+    /// that keeps deletions waiting FORCED_DELAY_FALLBACK hours.
+    #[test]
+    fn forced_delays() {
+        let logs = LogBuffer::new(10, false);
+        let of = |value: Option<&str>| {
+            let env: Env = value
+                .map(|v| ("DELETE_DELAY_HOURS".to_string(), v.to_string()))
+                .into_iter()
+                .collect();
+            forced_delay(&env, &logs)
+        };
+        assert_eq!(of(None), None);
+        assert_eq!(of(Some(" ")), None);
+        assert_eq!(of(Some("0")), Some(0));
+        assert_eq!(of(Some("48")), Some(48));
+        assert_eq!(of(Some("100000")), Some(crate::deletions::MAX_DELAY_HOURS));
+        assert_eq!(of(Some("2d")), Some(FORCED_DELAY_FALLBACK));
+        assert_eq!(of(Some("-1")), Some(FORCED_DELAY_FALLBACK));
+        assert_eq!(logs.since(0).len(), 2);
+    }
+
     #[tokio::test]
     async fn builds_serves_and_stops() {
         let dir = tempfile::tempdir().unwrap();
@@ -354,7 +500,7 @@ mod tests {
         .collect();
         let logs = LogBuffer::new(500, false);
         // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
-        let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
+        let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         assert_eq!(core.parts.host, "box");
         let socket = core.socket.clone().unwrap();
         assert!(config.join("web").is_dir());
@@ -400,14 +546,14 @@ mod tests {
             "/a b/engine".into(),
         ] {
             env.insert("ENGINE_BIN".into(), bad);
-            assert!(build(&env, &logs, Path::new("/bin/true")).is_err());
+            assert!(build(&env, &logs, Path::new("/bin/true")).await.is_err());
         }
         env.remove("ENGINE_BIN");
-        assert!(build(&env, &logs, &open.join("quickrest")).is_err());
+        assert!(build(&env, &logs, &open.join("quickrest")).await.is_err());
         // A missing engine is reported.
         env.insert("ENGINE_BIN".into(), "/nonexistent/quickrest-engine".into());
         env.insert("CONFIG_DIR".into(), dir.path().join("other").to_string_lossy().into_owned());
-        let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
+        let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         let codes: Vec<String> = startup_checks(&core.parts)
             .await
             .iter()

@@ -13,7 +13,9 @@
 // ---------------------------
 
 // The notification services: [format, label].
-const NOTIFY_SERVICES = [["ntfy", "ntfy"], ["gotify", "Gotify"], ["discord", "Discord"], ["slack", "Slack"], ["json", "Webhook (JSON)"], ["email", "Email"]];
+const NOTIFY_SERVICES = [["ntfy", "ntfy"], ["gotify", "Gotify"], ["discord", "Discord"], ["slack", "Slack"], ["telegram", "Telegram"], ["json", "Webhook (JSON)"], ["email", "Email"]];
+// The address of a Telegram bot's sendMessage, before its token and after it.
+const TELEGRAM_API = ["https://api.telegram.org/bot", "/sendMessage?chat_id="];
 // Seconds to read the warning before the global key can be changed.
 const KEY_CHANGE_WAIT = 10;
 // The phrase the core wants typed to change a global key that is set (keys.rs CHANGE_PHRASE).
@@ -46,22 +48,82 @@ function inline(...nodes) {
 //   Re-authentication
 // ---------------------------
 
-// The password field, and the code field when the second factor is on; headers() gives them.
-function reauthBox() {
+// How often the page asks whether the sign-in again at the provider is done (ms), and for how long.
+const SSO_CHECK_EVERY = 1500;
+const SSO_CHECK_FOR = 10 * 60 * 1000;
+
+// For a person of single sign-on: a button that opens the provider in a window of its own
+// to sign in again, and a line that says when it is done (the session may then do
+// protected operations for a few minutes). The page cannot watch that window (it is of
+// another site): it asks the gateway instead. headers() asks the gateway to check.
+function ssoReauthBox(askReason = true) {
+  const status = el("span", { class: "muted small", role: "status" });
+  let timer = null;
+  const fresh = async () => {
+    const answer = await api("GET", "/api/v1/auth");
+    return answer.ok && answer.data.fresh === true;
+  };
+  const done = () => {
+    clearInterval(timer);
+    status.textContent = t("reauth.sso_done");
+    status.className = "ok small";
+    again.hidden = true;
+  };
+  const again = button(t("action.sign_in_again"), () => {
+    const popup = window.open("/login/oidc?reauth=1", "quickrest-sso", "popup,width=520,height=700");
+    if (!popup) {
+      status.textContent = t("reauth.sso_blocked");
+      return;
+    }
+    status.textContent = t("reauth.sso_waiting");
+    const started = Date.now();
+    clearInterval(timer);
+    timer = setInterval(async () => {
+      if (!box.isConnected || Date.now() - started > SSO_CHECK_FOR) {
+        clearInterval(timer);
+        if (box.isConnected) status.textContent = t("reauth.sso_not_done");
+        return;
+      }
+      if (await fresh()) done();
+    }, SSO_CHECK_EVERY);
+  }, "secondary", "people");
+  const name = STATE.auth?.sso?.name || t("login.sso");
+  const reason = askReason ? approvalReasonField() : null;
+  const box = el("div", { class: "stack reauth" },
+    reason,
+    el("p", { class: "muted small", text: t("reauth.sso_help", { name }) }),
+    el("div", { class: "inline-fields sso-test" }, again, status));
+  fresh().then((yes) => yes && done());
+  box.headers = () => ({ "X-Reauth-Sso": "1", ...(reason ? reason.header() : {}) });
+  box.first = () => again;
+  return box;
+}
+
+// The password field, and the code field when the second factor is on; headers() gives
+// them, percent-encoded (a header carries ASCII only: a password with an accent would
+// not get through). A person of single sign-on signs in again at the provider instead (ssoReauthBox).
+// first() is the control to focus. With four eyes on, also why (for the approver), unless
+// the action never waits for one (askReason false: approving, turning four eyes on).
+function reauthBox(askReason = true) {
+  if (STATE.auth?.kind === "sso") return ssoReauthBox(askReason);
   const password = el("input", { type: "password", autocomplete: "current-password" });
   const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
   const totp = Boolean(STATE.auth && STATE.auth.totp);
+  const reason = askReason ? approvalReasonField() : null;
   const box = el("div", { class: "grid-fields reauth" },
+    reason,
     field(t("security.current_password"), password),
     totp ? field(t("security.code"), code) : null);
-  box.headers = () => ({ "X-Reauth-Password": password.value, "X-Reauth-Code": code.value.trim() });
+  box.headers = () => ({ "X-Reauth-Password": encodeURIComponent(password.value), "X-Reauth-Code": encodeURIComponent(code.value.trim()), ...(reason ? reason.header() : {}) });
+  box.first = () => password;
   return box;
 }
 
 // Ask for the password again, then run action(headers): it returns an error text or "".
 // text is a line of help, or the nodes to show above the password (fields of the action).
-function withReauth(title, text, actionLabel, action) {
-  const box = reauthBox();
+// askReason: whether the action may wait for an approval (reauthBox).
+function withReauth(title, text, actionLabel, action, askReason = true) {
+  const box = reauthBox(askReason);
   const error = el("p", { class: "error", role: "alert" });
   const go_ = button(actionLabel, async () => {
     go_.disabled = true;
@@ -70,7 +132,7 @@ function withReauth(title, text, actionLabel, action) {
   }, "", "key");
   const intro = typeof text === "string" ? (text ? el("p", { class: "muted", text }) : null) : text;
   openDialog(title, el("div", { class: "stack" }, intro, box, error, el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), go_)));
-  box.querySelector("input").focus();
+  box.first().focus();
 }
 
 // Show a key once, with a warning to keep it.
@@ -228,17 +290,23 @@ function showRecoveryKit() {
 //   Notifications
 // ---------------------------
 
-// Save settings: the whole document, so that nothing falls back to its default.
-async function saveSettings(changes, root, error) {
+// The whole document of the settings with changes over those in force, so that nothing
+// falls back to its default.
+function settingsBody(changes) {
   const s = STATE.config.settings;
-  const body = {
+  return {
     instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
+    summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT, delete_delay: s.delete_delay ?? 0,
     ...changes,
   };
-  const answer = await api("PUT", "/api/v1/settings", body);
+}
+
+// Save settings: the whole document (settingsBody).
+async function saveSettings(changes, root, error) {
+  const answer = await api("PUT", "/api/v1/settings", settingsBody(changes));
   if (!answer.ok) {
     showProblems(root, answer.data, error);
     return false;
@@ -247,6 +315,16 @@ async function saveSettings(changes, root, error) {
   for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
   await refresh();
   return true;
+}
+
+// When the summary of the week goes, unless the settings say otherwise: Mondays at 08:00.
+const SUMMARY_DEFAULT = "0 8 * * 1";
+
+// The choices of when the summary goes: weekly, daily, never, and the one saved if another.
+function summaryChoices(saved) {
+  const choices = [SUMMARY_DEFAULT, "0 8 * * *", ""];
+  if (!choices.includes(saved)) choices.unshift(saved);
+  return choices.map((cron) => [cron, cron ? describeSchedule(cron) : t("schedule.never")]);
 }
 
 // Where notifications go now, in a few words.
@@ -260,13 +338,17 @@ function notifySummary() {
   return `${where} · ${t(`settings.notify_on_${s.notify_on}`)}`;
 }
 
-// The notification settings, in the side panel: a service and its address, or an email
-// server; when; a test.
-function notifyPanel() {
+// The notifications: where they go now, then a service and its address, or an email
+// server; when; the summary of the week; a test.
+function notificationsPane(pane) {
   const s = STATE.config.settings;
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
+  const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
   const url = secretInput(s.notify_set);
+  // Telegram: the bot's token and the chat, put together into the address at save.
+  const token = secretInput(s.notify_set && s.notify_format === "telegram");
+  const chat = textInput("", { class: "mono", placeholder: "-1001234567890", autocomplete: "off", spellcheck: "false" });
   const host = textInput(s.email_host || "", { placeholder: "smtp.example.com", spellcheck: "false" });
   const port = numberInput(s.email_port || 465, 1, 65535);
   let security = s.email_security || "tls";
@@ -282,8 +364,9 @@ function notifyPanel() {
     clear(details);
     if (format === "email") {
       details.append(
-        named("email_host", field(t("settings.email_host"), host, t("settings.email_host_help"))),
-        named("email_port", field(t("settings.email_port"), port)),
+        el("div", { class: "host-port" },
+          named("email_host", field(t("settings.email_host"), host, t("settings.email_host_help"))),
+          named("email_port", field(t("settings.email_port"), port))),
         named("email_security", field(t("settings.email_security"), segmented([["tls", t("settings.email_tls")], ["starttls", t("settings.email_starttls")]], security, (value) => {
           // The usual port of each, unless another was typed.
           if (["465", "587", ""].includes(port.value)) port.value = value === "tls" ? "465" : "587";
@@ -295,28 +378,42 @@ function notifyPanel() {
           named("email_password", field(t("security.password"), password, t("help.secret_keep")))),
         named("email_from", field(t("settings.email_from"), from)),
         named("email_to", field(t("settings.email_to"), to, t("settings.email_to_help"), true)));
+    } else if (format === "telegram") {
+      details.append(named("notify_url", el("div", { class: "stack" },
+        el("div", { class: "grid-fields" },
+          field(t("settings.telegram_token"), token, t("settings.telegram_token_help")),
+          field(t("settings.telegram_chat"), chat, t("settings.telegram_chat_help"))))));
     } else {
       details.append(named("notify_url", field(t("settings.notify_url"), url, t(`settings.notify_url_help_${format}`), true)));
     }
   };
   draw();
   const save = async () => {
-    const changes = { notify_format: format, notify_on: on.value };
+    const changes = { notify_format: format, notify_on: on.value, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
       if (password.value) changes.email_password = password.value;
+    } else if (format === "telegram") {
+      // Both typed make the address; neither keeps the one saved (the core says if it names no chat).
+      const typed = [token.value.trim(), chat.value.trim()];
+      if (typed[0] || typed[1]) changes.notify_url = typed[0] && typed[1] ? `${TELEGRAM_API[0]}${typed[0]}${TELEGRAM_API[1]}${encodeURIComponent(typed[1])}` : TELEGRAM_API[0];
     } else if (url.value) {
       changes.notify_url = url.value;
     }
-    return saveSettings(changes, root, error);
+    const saved = await saveSettings(changes, root, error);
+    if (saved) formSaved(root);
+    return saved;
   };
   root.append(
-    named("notify_format", field(t("settings.notify_format"), select(NOTIFY_SERVICES, format, { onchange: (e) => {
-      format = e.target.value;
-      draw();
-    } }))),
-    details,
-    named("notify_on", field(t("settings.notify_on"), on)),
+    settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack" },
+      named("notify_format", field(t("settings.notify_format"), select(NOTIFY_SERVICES, format, { onchange: (e) => {
+        format = e.target.value;
+        draw();
+      } }))),
+      details)),
+    settingGroup("calendar", t("settings.notify_when"),
+      settingRow(t("settings.notify_on"), "", on, "notify_on"),
+      settingRow(t("settings.summary_schedule"), t("settings.summary_schedule_help"), summary, "summary_schedule")),
     error,
     el("div", { class: "actions" },
       button(t("action.notify_test"), async () => {
@@ -327,16 +424,57 @@ function notifyPanel() {
       button(t("action.save"), async () => {
         if (!(await save())) return;
         toast(t("message.saved"), "ok");
-        closePanel();
+        now.textContent = notifySummary();
       }, "", "check")));
-  openPanel(t("settings.notifications"), root);
+  const now = el("strong", { text: notifySummary() });
+  guardForm(root);
+  pane.append(el("p", { class: "settings-now" }, el("span", { class: "muted", text: t("settings.notify_now") }), " ", now), root);
 }
 
 // ---------------------------
 //   Tabs
 // ---------------------------
 
-// General: operations at once, notifications; what the environment sets, folded.
+// Download the configuration in force as the YAML of a file of configuration as code.
+async function downloadDeclared() {
+  let response;
+  try {
+    response = await fetch("/api/v1/declared/export", { headers: { "X-Requested-With": "fetch" } });
+  } catch {
+    response = null;
+  }
+  if (!response || !response.ok) {
+    toast(t("error.network"), "error");
+    return;
+  }
+  saveFile(await response.text(), "quickrest.yaml", "application/yaml");
+}
+
+// The class of the state of the last reading of the file.
+function declaredClass(state) {
+  if (state === "applied" || state === "unchanged") return "ok";
+  return state === "pending" || state === "applying" ? "late" : "failing";
+}
+
+// Configuration as code: the file, what its last reading made, and the configuration in
+// force as YAML to start one from.
+function declaredGroup() {
+  const status = declared();
+  const download = button(t("action.download_yaml"), downloadDeclared, "secondary small", "download");
+  if (!status) return settingGroup("file", t("declared.title"), settingRow(t("declared.title"), t("declared.help_unset"), download));
+  const at = status.at ? el("span", { title: when(status.at), text: `${t(`declared.why_${status.why}`)} · ${relative(status.at)}` }) : null;
+  return settingGroup("file", t("declared.title"),
+    settingRow(t("declared.file"), t("declared.help_set"), inline(
+      el("span", { class: "mono small", text: status.file }),
+      el("span", { class: `state ${declaredClass(status.state)}`, text: t(`declared.state_${status.state}`) }),
+      download)),
+    at ? settingRow(t("declared.last"), t("declared.reload"), at) : null,
+    (status.problems || []).length ? banner("error", status.problems.join("\n")) : null,
+    (status.changes || []).length ? more(t("declared.changes", { count: status.changes.length }), "", el("pre", { class: "log", text: status.changes.join("\n") })) : null);
+}
+
+// General: this install's name and mode, operations at once, updates; what the environment
+// sets, folded.
 function generalPane(pane) {
   const s = STATE.config.settings;
   const roots = STATE.config.roots;
@@ -363,8 +501,6 @@ function generalPane(pane) {
       settingRow(t("mode.title"), t("mode.help"), mode, "ui_mode")),
     advanced && settingGroup("activity", t("settings.operations"),
       settingRow(t("settings.max_concurrent"), t("settings.max_concurrent_help"), concurrent, "max_concurrent")),
-    settingGroup("bell", t("settings.notifications"),
-      settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
     settingGroup("download", t("settings.updates"), updateRow()),
     error,
     advanced && more(t("settings.environment"), t("help.environment"),
@@ -385,8 +521,10 @@ function generalPane(pane) {
 function securityPane(pane) {
   const auth = STATE.auth || {};
   // Change the user name or the password, in a dialog.
+  // The main account changes its name too; a person added by an admin only the password.
+  const owner = auth.kind === "owner";
   const credentialsDialog = () => {
-    const username = textInput(auth.username || "", { autocomplete: "username" });
+    const username = textInput(auth.username || "", { autocomplete: "username", readonly: !owner });
     const password = el("input", { type: "password", autocomplete: "new-password" });
     const current = el("input", { type: "password", autocomplete: "current-password" });
     const error = el("p", { class: "error", role: "alert" });
@@ -396,7 +534,7 @@ function securityPane(pane) {
       field(t("security.current_password"), current),
       error,
       el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
-        const answer = await api("PUT", "/api/v1/auth", { username: username.value, password: password.value, current: current.value });
+        const answer = await api("PUT", "/api/v1/auth", { username: owner ? username.value : "", password: password.value, current: current.value });
         if (!answer.ok) {
           error.textContent = errorText(answer.data);
           return;
@@ -445,15 +583,83 @@ function securityPane(pane) {
         el("p", { class: "small muted mono", text: answer.data.uri }),
         confirmBox(true)));
     }, "small", "shield");
-  const login = auth.source === "environment"
+  const login = owner && auth.source === "environment"
     ? settingRow(t("security.credentials"), t("security.from_env"), el("span", { class: "mono", text: auth.username || "" }))
     : settingRow(t("security.credentials"), t("security.credentials_help"), inline(el("span", { class: "mono", text: auth.username || "" }), button(t("action.change"), credentialsDialog, "secondary small", "edit")));
+  const roles = settingRow(t("people.your_roles"), t("people.your_roles_help"), el("span", { text: rolesText(auth.roles || []) }));
+  // How close the rows are: of this browser, not of the account.
+  const density = select([["", t("density.comfortable")], ["compact", t("density.compact")]], savedDensity(), { onchange: (e) => setDensity(e.target.value) });
   pane.append(el("div", { class: "stack" },
-    settingGroup("key", t("security.credentials"), login),
-    settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction)))));
+    settingGroup("key", t("security.credentials"), roles, login),
+    settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction))),
+    settingGroup("rows", t("density.group"), settingRow(t("density.title"), t("density.help"), density))));
 }
 
-// The keys: the global key and the recovery kit.
+// ---------------------------
+//   Secrets at rest
+// ---------------------------
+
+// How to seal the secrets at rest, by method: the commands to run on the machine, as root.
+const SEALING_STEPS = {
+  tpm: [
+    "systemd-creds has-tpm2",
+    "install -d -m 0700 /etc/credstore.encrypted\nhead -c 32 /dev/urandom | systemd-creds encrypt --with-key=auto --name=quickrest-secrets - /etc/credstore.encrypted/quickrest-secrets",
+    "mkdir -p /etc/systemd/system/quickrest.service.d\ncat > /etc/systemd/system/quickrest.service.d/secrets.conf <<'EOF'\n[Service]\nLoadCredentialEncrypted=quickrest-secrets:/etc/credstore.encrypted/quickrest-secrets\nEnvironment=SECRETS_KEY=systemd-creds\nEOF\nsystemctl daemon-reload\nsystemctl restart quickrest",
+  ],
+  file: [
+    "umask 077\nhead -c 32 /dev/urandom > quickrest-secrets.key",
+    "services:\n  quickrest:\n    environment:\n      SECRETS_KEY: file:/run/secrets/quickrest-secrets\n    secrets:\n      - quickrest-secrets\nsecrets:\n  quickrest-secrets:\n    file: ./quickrest-secrets.key",
+    "docker compose up -d",
+  ],
+  vault: [
+    "vault secrets enable transit\nvault write -f transit/keys/quickrest\nvault policy write quickrest - <<'EOF'\npath \"transit/encrypt/quickrest\" { capabilities = [\"update\"] }\npath \"transit/decrypt/quickrest\" { capabilities = [\"update\"] }\npath \"transit/rewrap/quickrest\" { capabilities = [\"update\"] }\nEOF",
+    "vault auth enable approle\nvault write auth/approle/role/quickrest token_policies=quickrest token_ttl=5m\nvault read -field=role_id auth/approle/role/quickrest/role-id\n(umask 077; vault write -f -field=secret_id auth/approle/role/quickrest/secret-id > /etc/quickrest/vault-secret-id)",
+    "cat >> /etc/quickrest/env <<'EOF'\nSECRETS_KEY=vault\nVAULT_ADDR=https://vault.example.com:8200\nVAULT_ROLE_ID=<role_id>\nVAULT_SECRET_ID_FILE=/etc/quickrest/vault-secret-id\nEOF\nsystemctl restart quickrest",
+  ],
+};
+
+// Where the key of the secrets at rest comes from, in words; null when they are not sealed.
+function sealedText(source) {
+  if (!source) return null;
+  if (source.kind === "systemd-creds") return t("sealing.with_creds");
+  if (source.kind === "file") return t("sealing.with_file", { path: source.path });
+  return t("sealing.with_vault", { key: `${source.mount}/${source.key}`, addr: source.addr });
+}
+
+// A step: its text, then its commands with a copy button.
+function sealingStep(text, command) {
+  return el("div", { class: "stack" },
+    el("p", { text }),
+    el("pre", { class: "log", text: command }),
+    el("div", { class: "actions" }, button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary small", "copy")));
+}
+
+// How to seal the secrets at rest: one tab a method, each its steps.
+function sealingDialog() {
+  const pane = (method) => (node) => node.append(el("div", { class: "stack" },
+    el("p", { class: "muted", text: t(`sealing.${method}_intro`) }),
+    ...SEALING_STEPS[method].map((command, i) => sealingStep(t(`sealing.${method}_step${i + 1}`), command)),
+    el("p", { class: "muted small", text: t(`sealing.${method}_after`) })));
+  openDialog(t("sealing.how_title"), el("div", { class: "stack" },
+    banner("warning", t("sealing.kit_first")),
+    tabs([
+      ["tpm", t("sealing.tab_tpm"), pane("tpm")],
+      ["file", t("sealing.tab_file"), pane("file")],
+      ["vault", t("sealing.tab_vault"), pane("vault")],
+    ], "tpm"),
+    el("p", { class: "muted small", text: t("sealing.undo") })));
+}
+
+// The secrets at rest: sealed or not, and how.
+function sealingRow() {
+  const sealed = sealedText(STATE.config.settings.sealed_with);
+  const state = sealed
+    ? el("span", { class: "state ok" }, icon("shield"), t("sealing.sealed"))
+    : el("span", { class: "state late", text: t("sealing.not_sealed") });
+  return settingRow(t("sealing.title"), sealed || t("sealing.help"), inline(state, button(t(sealed ? "action.how_change" : "action.how_seal"), sealingDialog, "secondary small", "security")));
+}
+
+// The keys: the global key, the recovery kit and the secrets at rest.
 function keysPane(pane) {
   const set = STATE.config.settings.global_key_set;
   const kit = (STATE.status && STATE.status.recovery_kit) || {};
@@ -473,7 +679,8 @@ function keysPane(pane) {
       settingRow(t("key.global_title"), set ? t("help.key_global_short") : t("help.global_key_first"), inline(keyState, reveal, change))),
     settingGroup("shield", t("kit.title"),
       settingRow(t("kit.title"), t("kit.help"), inline(kitState, button(t("action.show_kit"), showRecoveryKit, "secondary small", "shield"))),
-      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "")));
+      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : ""),
+    settingGroup("security", t("sealing.title"), sealingRow())));
 }
 
 // ---------------------------
@@ -632,10 +839,10 @@ function copiesDialog(done) {
   openDialog(t("selfbackup.auto_title"), body);
 }
 
-// QuickRest's own state: copies on this machine, a file to take away or bring in, and a
-// configuration brought back from a repository on a new install.
+// QuickRest's own state: copies on this machine, a file to take away or bring in, a
+// configuration brought back from a repository on a new install, and configuration as code.
 async function backupPane(pane) {
-  const list = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  const list = el("div", {}, loading());
   const where = el("p", { class: "muted small" });
   const redraw = async () => {
     const answer = await api("GET", "/api/v1/state/copies");
@@ -669,21 +876,22 @@ async function backupPane(pane) {
     el("div", { class: "setting-text" }, el("span", { class: "setting-label", text: t("selfbackup.auto_title") }), auto),
     el("div", { class: "setting-control" }, inline(change, copyNow)));
   pane.append(el("div", { class: "stack" },
-    el("p", { class: "muted small", text: t("selfbackup.help") }),
     settingGroup("backup", t("selfbackup.copies_title"),
       automatic,
       el("div", { class: "setting-block stack" }, list, where)),
     settingGroup("file", t("selfbackup.file_title"),
       settingRow(t("selfbackup.export_title"), t("selfbackup.export_help"), button(t("action.export_state"), () => exportState(), "secondary small", "download")),
       settingRow(t("selfbackup.import_title"), t("selfbackup.import_help"), [bringIn, file])),
-    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository))));
+    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository)),
+    // Configuration as code is of advanced mode, unless a file is in force.
+    (advancedMode() || declared()) ? declaredGroup() : null));
   await redraw();
 }
 
 // Bring a configuration back from a repository on a storage (a new install).
 function bringBackFromRepository(pane) {
   if (STATE.config.plans.length) {
-    pane.append(el("p", { class: "muted", text: t("bring_back.not_empty") }));
+    pane.append(el("p", { class: "muted small", text: t("bring_back.not_empty") }));
     return;
   }
   if (!STATE.config.storages.length) {
@@ -788,18 +996,593 @@ async function systemPane(pane) {
 }
 
 // ---------------------------
+//   People
+// ---------------------------
+
+// The roles, in the order the page shows them (roles.rs).
+const ROLES = ["viewer", "operator", "restorer", "admin"];
+
+// Roles in words: "Viewer, Operator".
+function rolesText(roles) {
+  return roles.length ? roles.map((r) => t(`role.${r}`)).join(", ") : "—";
+}
+
+// Choose roles: everyone sees; on top, run, restore, or everything. value() gives the list.
+function rolesPicker(current = ["viewer"]) {
+  const switches = ["operator", "restorer", "admin"].map((role) => [role, toggle(t(`role.${role}`), current.includes(role), t(`role.${role}_help`))]);
+  const admin = switches[2][1].input;
+  // An admin does everything: the other two say nothing more.
+  const follow = () => {
+    for (const [, node] of switches.slice(0, 2)) node.input.disabled = admin.checked;
+  };
+  admin.addEventListener("change", follow);
+  follow();
+  const node = el("div", { class: "stack-tight" },
+    el("p", { class: "muted small", text: t("role.viewer_always") }),
+    ...switches.map(([, node]) => node));
+  node.value = () => {
+    if (admin.checked) return ["admin"];
+    const chosen = switches.filter(([, n]) => n.input.checked).map(([role]) => role);
+    return chosen.length ? chosen : ["viewer"];
+  };
+  return node;
+}
+
+// Add a person: a name, a first password to give them, and roles; with the admin's password.
+function addPersonDialog(redraw) {
+  const name = textInput("", { autocomplete: "off", maxlength: 64 });
+  const password = el("input", { type: "password", autocomplete: "new-password" });
+  const roles = rolesPicker();
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  openDialog(t("people.add_title"), el("div", { class: "stack" },
+    field(t("people.name"), name, t("people.name_help")),
+    field(t("people.first_password"), password, t("people.first_password_help")),
+    field(t("people.roles"), roles),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.add_person"), async () => {
+      const answer = await api("POST", "/api/v1/users", { name: name.value.trim(), password: password.value, roles: roles.value() }, box.headers());
+      if (!answer.ok) {
+        error.textContent = errorText(answer.data);
+        return;
+      }
+      closeDialog();
+      toast(t("people.added", { name: name.value.trim() }), "ok");
+      redraw();
+    }, "", "plus"))));
+  name.focus();
+}
+
+// Change a person: roles, a new password, the second factor removed (a lost phone).
+function changePersonDialog(person, redraw) {
+  const roles = rolesPicker(person.roles);
+  const password = el("input", { type: "password", autocomplete: "new-password", placeholder: t("people.password_keep") });
+  const totpOff = person.totp ? toggle(t("people.totp_off"), false, t("people.totp_off_help")) : null;
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  openDialog(t("people.change_title", { name: person.name }), el("div", { class: "stack" },
+    field(t("people.roles"), roles),
+    field(t("people.new_password"), password, t("people.new_password_help")),
+    totpOff,
+    el("p", { class: "muted small", text: t("people.sessions_end") }),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
+      const body = { roles: roles.value() };
+      if (password.value) body.password = password.value;
+      if (totpOff && totpOff.input.checked) body.totp_off = true;
+      const answer = await api("PUT", `/api/v1/users/${encodeURIComponent(person.name)}`, body, box.headers());
+      if (!answer.ok) {
+        error.textContent = errorText(answer.data);
+        return;
+      }
+      closeDialog();
+      toast(t("message.saved"), "ok");
+      redraw();
+    }, "", "check"))));
+}
+
+// Remove a person, with the admin's password.
+function removePersonDialog(person, redraw) {
+  withReauth(t("people.remove_title", { name: person.name }), t("people.remove_text"), t("action.remove"), async (headers) => {
+    const answer = await api("DELETE", `/api/v1/users/${encodeURIComponent(person.name)}`, undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("people.removed", { name: person.name }), "ok");
+    redraw();
+    return "";
+  });
+}
+
+// ---------------------------
+//   API tokens
+// ---------------------------
+
+// How long a new token lives: [days or "", label key]; "" never ends.
+const TOKEN_DAYS = [["30", "token.days_30"], ["90", "token.days_90"], ["365", "token.days_365"], ["", "token.days_never"]];
+
+// Show a token made just now, once, with how a script sends it.
+function showToken(token, plans) {
+  const out = el("input", { type: "text", readonly: true, class: "key-shown mono", value: token, spellcheck: "false" });
+  const plan = plans && plans.length ? plans[0] : "<plan>";
+  const example = `curl -X POST -H "Authorization: Bearer ${token}" ${location.origin}/api/v1/plans/${plan}/run`;
+  openDialog(t("token.shown_title"), el("div", { class: "stack" },
+    banner("warning", t("token.shown_once")),
+    out,
+    el("p", { class: "muted small", text: t("token.example") }),
+    el("pre", { class: "log", text: example }),
+    el("div", { class: "actions" },
+      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(token).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.close"), closeDialog))));
+  out.select();
+}
+
+// Make a token: what it is for, its roles, every plan or some, how long it lives; with the admin's password.
+function newTokenDialog(redraw) {
+  const name = textInput("", { maxlength: 64, placeholder: t("token.name_placeholder") });
+  const roles = rolesPicker(["operator"]);
+  const some = toggle(t("token.some_plans"), false, t("token.some_plans_help"));
+  const picks = STATE.config.plans.map((plan) => {
+    const box = el("input", { type: "checkbox", value: plan.id });
+    return [plan.id, box, el("label", { class: "check" }, box, el("span", { text: plan.name }))];
+  });
+  const list = el("div", { class: "stack-tight token-plans" }, picks.map(([, , node]) => node));
+  list.hidden = true;
+  some.input.addEventListener("change", () => (list.hidden = !some.input.checked));
+  const days = select(TOKEN_DAYS.map(([value, key]) => [value, t(key)]), "90");
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  openDialog(t("token.new_title"), el("div", { class: "stack" },
+    field(t("token.name"), name, t("token.name_help")),
+    field(t("people.roles"), roles),
+    some, list,
+    field(t("token.lives"), days),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.make_token"), async () => {
+      const plans = some.input.checked ? picks.filter(([, b]) => b.checked).map(([id]) => id) : null;
+      if (plans && !plans.length) {
+        error.textContent = t("error.token_plans_invalid");
+        return;
+      }
+      const body = { name: name.value.trim(), roles: roles.value(), plans, days: days.value ? Number(days.value) : null };
+      const answer = await api("POST", "/api/v1/tokens", body, box.headers());
+      if (!answer.ok) {
+        error.textContent = errorText(answer.data);
+        return;
+      }
+      redraw();
+      showToken(answer.data.token, plans);
+    }, "", "key"))));
+  name.focus();
+}
+
+// Revoke a token, with the admin's password.
+function revokeTokenDialog(token, redraw) {
+  withReauth(t("token.revoke_title", { name: token.name }), t("token.revoke_text"), t("action.revoke"), async (headers) => {
+    const answer = await api("DELETE", `/api/v1/tokens/${encodeURIComponent(token.id)}`, undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("token.revoked", { name: token.name }), "ok");
+    redraw();
+    return "";
+  });
+}
+
+// The tokens as a table: what each is for, may do, reaches, when it ends and was last used.
+function tokensTable(tokens, redraw) {
+  if (!tokens.length) return el("p", { class: "muted", text: t("token.none") });
+  const reach = (token) => (token.plans ? token.plans.map(planName).join(", ") : t("token.every_plan"));
+  const ends = (token) => (token.expired ? el("span", { class: "state bad", text: t("token.expired") }) : token.expires ? el("span", { title: when(token.expires), text: relative(token.expires) }) : t("token.days_never"));
+  return el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("token.name"), t("people.roles"), t("token.reach"), t("token.ends"), t("token.last_used"), ""].map((h) => el("th", { text: h })))),
+    el("tbody", {}, tokens.map((token) => el("tr", {},
+      el("td", { title: t("token.made_by", { by: token.by, time: when(token.created) }) }, el("strong", { text: token.name }), " ", el("span", { class: "mono small muted", text: token.id })),
+      el("td", { text: rolesText(token.roles) }),
+      el("td", { class: "small", text: reach(token) }),
+      el("td", {}, ends(token)),
+      el("td", { title: when(token.last_used), text: token.last_used ? relative(token.last_used) : t("token.never_used") }),
+      el("td", { class: "row-actions" }, iconButton("trash", t("action.revoke"), () => revokeTokenDialog(token, redraw), "ghost danger"))))));
+}
+
+// The second factor of a person, as a state.
+function totpState(on) {
+  return on ? el("span", { class: "state ok" }, icon("shield"), t("security.totp_on_short")) : el("span", { class: "state late", text: t("security.totp_off_short") });
+}
+
+// Read what a pane shows, from one or more addresses; null, with the error said in the
+// pane, when one of them fails.
+async function paneData(pane, ...paths) {
+  pane.append(loading());
+  const answers = await Promise.all(paths.map((path) => api("GET", path)));
+  clear(pane);
+  const failed = answers.find((answer) => !answer.ok);
+  if (failed) {
+    pane.append(el("p", { class: "error", text: errorText(failed.data) }));
+    return null;
+  }
+  return answers.map((answer) => answer.data);
+}
+
+// The people who log in here: the main account, those an admin added (with their roles),
+// what each role may do (folded), and who is signed in now.
+async function peoplePane(pane) {
+  const redraw = () => peoplePane(clear(pane));
+  const read = await paneData(pane, "/api/v1/users");
+  if (!read) return;
+  const [data] = read;
+  const row = (name, badges, roles, totp, ...actions) => el("tr", {},
+    el("td", {}, el("strong", { text: name }), " ", ...badges),
+    el("td", { text: roles }),
+    el("td", {}, totp),
+    el("td", { class: "row-actions" }, ...actions));
+  const people = el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("people.name"), t("people.roles"), t("security.totp"), ""].map((h) => el("th", { text: h })))),
+    el("tbody", {},
+      row(data.owner.name, [el("span", { class: "badge info", title: t("people.owner_help"), text: t("people.owner") })], rolesText(["admin"]), totpState(data.owner.totp)),
+      data.users.map((person) => row(person.name, [], rolesText(person.roles), totpState(person.totp),
+        button(t("action.change"), () => changePersonDialog(person, redraw), "secondary small", "edit"),
+        iconButton("trash", t("action.remove"), () => removePersonDialog(person, redraw), "ghost danger")))));
+  const sessions = el("table", { class: "list" },
+    el("thead", {}, el("tr", {}, [t("people.name"), t("people.kind"), t("people.last_seen")].map((h) => el("th", { text: h })))),
+    el("tbody", {}, data.sessions.map((s) => el("tr", {},
+      el("td", { text: s.name }),
+      el("td", { text: t(`people.kind_${s.kind}`) }),
+      el("td", { text: relative(Date.now() / 1000 - s.idle) })))));
+  pane.append(el("div", { class: "stack" },
+    data.broken ? banner("error", t("people.broken")) : null,
+    settingGroup("people", t("people.title"),
+      el("p", { class: "muted small", text: t("people.help") }),
+      people,
+      el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus")),
+      more(t("people.roles_title"), "", facts(ROLES.map((role) => [t(`role.${role}`), t(`role.${role}_help`)])))),
+    settingGroup("activity", t("people.sessions"), sessions)));
+}
+
+// Signing in from elsewhere: single sign-on through a provider, and the API tokens of
+// scripts and monitoring.
+async function accessPane(pane) {
+  const redraw = () => accessPane(clear(pane));
+  const read = await paneData(pane, "/api/v1/oidc", "/api/v1/tokens");
+  if (!read) return;
+  const [sso, tokens] = read;
+  pane.append(el("div", { class: "stack" },
+    ssoGroup(sso, redraw),
+    settingGroup("key", t("token.title"),
+      el("p", { class: "muted small", text: t("token.help") }),
+      tokens.broken ? banner("error", t("token.broken")) : tokensTable(tokens.tokens, redraw),
+      el("div", { class: "actions start" }, tokens.broken ? null : button(t("action.new_token"), () => newTokenDialog(redraw), "secondary", "plus")))));
+}
+
+// The safeguards against a mistake or an intruder: a second admin approves what can destroy,
+// and deletions of snapshots wait.
+async function safeguardsPane(pane) {
+  const redraw = () => safeguardsPane(clear(pane));
+  const read = await paneData(pane, "/api/v1/approvals");
+  if (!read) return;
+  const [eyes] = read;
+  const error = el("p", { class: "error", role: "alert" });
+  const root = el("div", { class: "stack" }, fourEyesGroup(eyes, redraw));
+  const deletions = await deletionsGroup(root, error);
+  root.append(...[deletions, error].filter(Boolean));
+  pane.append(root);
+}
+
+// ---------------------------
+//   Single sign-on
+// ---------------------------
+
+// The roles a rule can give, from the least: a select is enough (an admin does everything).
+const SSO_ROLE_SETS = [["viewer"], ["operator"], ["restorer"], ["operator", "restorer"], ["admin"]];
+
+// The address the provider sends the browser back to: this page's, as the browser sees it.
+function ssoCallback() {
+  return `${location.origin}/login/oidc/callback`;
+}
+
+// A rule in words: "Group admins → Admin".
+function ssoRuleText(rule) {
+  const who = rule.group ? t("sso.rule_group_named", { name: rule.group })
+    : rule.email ? t("sso.rule_email_named", { name: rule.email }) : t("sso.rule_user_named", { name: rule.user });
+  return `${who} → ${rolesText(rule.roles)}`;
+}
+
+// The roles of a rule; roles() gives the list.
+function ssoRolesSelect(current) {
+  const keys = SSO_ROLE_SETS.map((r) => r.join(","));
+  const key = (current && current.length ? current : ["viewer"]).join(",");
+  if (!keys.includes(key)) keys.push(key);
+  const node = select(keys.map((k) => [k, rolesText(k.split(","))]), key);
+  node.roles = () => node.value.split(",");
+  return node;
+}
+
+// One rule of the editor: a group, a username or an email, its name, the roles; value()
+// gives the rule. What it names says which claim it is compared with: an address typed
+// as a username is offered as an email, which is what it most likely is.
+function ssoRuleRow(rule) {
+  const kind = select([["group", t("sso.rule_group")], ["user", t("sso.rule_user")], ["email", t("sso.rule_email")]],
+    rule.email ? "email" : rule.user ? "user" : "group", { "aria-label": t("sso.rule_kind") });
+  const name = textInput(rule.group || rule.user || rule.email || "", { maxlength: 256, placeholder: t("sso.rule_placeholder"), "aria-label": t("sso.rule_name") });
+  name.addEventListener("change", () => {
+    if (kind.value === "user" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(name.value.trim())) kind.value = "email";
+  });
+  const roles = ssoRolesSelect(rule.roles);
+  roles.setAttribute("aria-label", t("people.roles"));
+  const row = el("div", { class: "inline-fields sso-rule" }, kind, name, roles,
+    iconButton("trash", t("action.remove"), () => row.remove(), "ghost danger"));
+  row.value = () => {
+    const text = name.value.trim();
+    return { group: "", user: "", email: "", [kind.value]: text, roles: roles.roles() };
+  };
+  return row;
+}
+
+// Set up or change single sign-on: the provider, QuickRest's client there, who gets which
+// roles, and whether passwords still log in; checked with the provider before saving.
+function ssoDialog(status, redraw) {
+  const s = status.settings || {};
+  const name = textInput(s.name || "", { maxlength: 64, placeholder: "Keycloak" });
+  const issuer = textInput(s.issuer || "", { class: "mono", placeholder: "https://id.example.com/realms/home" });
+  const clientId = textInput(s.client_id || "", { class: "mono", placeholder: "quickrest" });
+  const secret = secretInput(s.secret_set);
+  const noSecret = s.secret_set ? toggle(t("sso.secret_remove"), false, t("sso.secret_remove_help")) : null;
+  const redirect = textInput(s.redirect_url || ssoCallback(), { class: "mono" });
+  const scopes = textInput(s.scopes || "openid profile email", { class: "mono" });
+  const userClaim = textInput(s.username_claim || "preferred_username", { class: "mono" });
+  const groupsClaim = textInput(s.groups_claim || "groups", { class: "mono" });
+  const ca = el("textarea", { class: "mono small", rows: "4", spellcheck: "false", placeholder: "-----BEGIN CERTIFICATE-----" });
+  ca.value = s.ca || "";
+  const rules = el("div", { class: "stack-tight" });
+  for (const rule of s.rules && s.rules.length ? s.rules : [{ group: "", user: "", email: "", roles: ["admin"] }]) rules.append(ssoRuleRow(rule));
+  const addRule = button(t("action.add_rule"), () => rules.append(ssoRuleRow({ group: "", user: "", email: "", roles: ["viewer"] })), "secondary small", "plus");
+  // Passwords go off only from a session of the provider: proof that its login works.
+  const viaSso = STATE.auth?.kind === "sso";
+  const local = toggle(t("sso.local_login"), s.local_login !== false, t(viaSso ? "sso.local_login_help" : "sso.local_login_untested"));
+  local.input.disabled = !viaSso && local.input.checked;
+  const tested = el("p", { class: "small", role: "status" });
+  const test = button(t("action.test"), async () => {
+    test.disabled = true;
+    tested.className = "muted small";
+    tested.textContent = t("sso.testing");
+    const answer = await api("POST", "/api/v1/oidc/test", { issuer: issuer.value.trim(), ca: ca.value });
+    test.disabled = false;
+    const ok = answer.ok && answer.data.ok;
+    tested.className = ok ? "ok small" : "error small";
+    tested.textContent = !answer.ok ? errorText(answer.data) : ok ? t("sso.test_ok") : t("sso.test_failed", { detail: answer.data.detail });
+  }, "secondary", "check");
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  const save = button(t("action.save"), async () => {
+    const body = {
+      name: name.value.trim(), issuer: issuer.value.trim(), client_id: clientId.value.trim(),
+      client_secret: secret.value ? secret.value : noSecret && noSecret.input.checked ? "" : null,
+      redirect_url: redirect.value.trim(), scopes: scopes.value.trim(), username_claim: userClaim.value.trim(),
+      groups_claim: groupsClaim.value.trim(), rules: [...rules.children].map((row) => row.value()),
+      ca: ca.value.trim(), local_login: local.input.checked,
+    };
+    save.disabled = true;
+    const answer = await api("PUT", "/api/v1/oidc", body, box.headers());
+    save.disabled = false;
+    if (!answer.ok) {
+      error.textContent = errorText(answer.data);
+      return;
+    }
+    closeDialog();
+    toast(t("message.saved"), "ok");
+    redraw();
+  }, "", "check");
+  openDialog(t("sso.dialog_title"), el("div", { class: "stack" },
+    el("p", { class: "muted small", text: t("sso.dialog_help") }),
+    field(t("sso.redirect"), redirect, t("sso.redirect_help"), true),
+    field(t("sso.name"), name, t("sso.name_help")),
+    field(t("sso.issuer"), issuer, t("sso.issuer_help"), true),
+    el("div", { class: "inline-fields sso-test" }, test, tested),
+    field(t("sso.client_id"), clientId),
+    field(t("sso.client_secret"), secret, t("sso.client_secret_help")),
+    noSecret,
+    el("div", { class: "field wide" }, el("span", { class: "setting-label", text: t("sso.rules") }),
+      el("small", { class: "muted", text: t("sso.rules_help") }), rules, el("div", { class: "actions start" }, addRule)),
+    local,
+    el("details", { class: "advanced" }, el("summary", { text: t("sso.advanced") }),
+      el("div", { class: "stack" },
+        field(t("sso.scopes"), scopes, t("sso.scopes_help")),
+        field(t("sso.username_claim"), userClaim, t("sso.username_claim_help")),
+        field(t("sso.groups_claim"), groupsClaim, t("sso.groups_claim_help")),
+        field(t("sso.ca"), ca, t("sso.ca_help"), true))),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), save)));
+  (s.issuer ? name : issuer).focus();
+}
+
+// Turn single sign-on off: passwords log in again, the provider's sessions end.
+function removeSsoDialog(redraw) {
+  withReauth(t("sso.remove_title"), t("sso.remove_text"), t("action.remove"), async (headers) => {
+    const answer = await api("DELETE", "/api/v1/oidc", undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("sso.removed"), "ok");
+    redraw();
+    return "";
+  });
+}
+
+// The group of single sign-on in the sign-in tab: what is set, and the address to give the provider.
+function ssoGroup(status, redraw) {
+  const s = status.settings;
+  const callback = el("code", { class: "mono", text: s ? s.redirect_url : ssoCallback() });
+  const copy = iconButton("copy", t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(callback.textContent).then(() => toast(t("message.copied"), "ok")), "ghost");
+  const actions = status.from_env ? null : el("div", { class: "actions start" },
+    button(s ? t("action.change") : t("action.set_up_sso"), () => ssoDialog(status, redraw), s ? "secondary" : "", s ? "edit" : "plus"),
+    s ? button(t("action.remove"), () => removeSsoDialog(redraw), "secondary danger", "trash") : null);
+  return settingGroup("shield", t("sso.title"),
+    el("p", { class: "muted small", text: t("sso.help") }),
+    status.problem ? banner("error", t("sso.broken", { problem: status.problem })) : null,
+    status.from_env ? banner("info", t("sso.from_env")) : null,
+    status.forced_local ? banner("info", t("sso.forced_local")) : null,
+    s ? facts([
+      [t("sso.name"), s.name],
+      [t("sso.issuer"), el("span", { class: "mono", text: s.issuer })],
+      [t("sso.client_id"), el("span", { class: "mono", text: s.client_id })],
+      [t("sso.client_secret"), s.secret_set ? t("sso.secret_set") : t("sso.public_client")],
+      [t("sso.rules"), el("div", { class: "stack-tight" }, s.rules.map((rule) => el("span", { text: ssoRuleText(rule) })))],
+      [t("sso.local_login"), status.local_login ? t("value.yes") : t("value.no")],
+    ]) : null,
+    settingRow(t("sso.redirect"), t("sso.redirect_help"), inline(callback, copy)),
+    actions);
+}
+
+// ---------------------------
+//   Four eyes
+// ---------------------------
+
+// Turn four-eyes approval on or off: on with one's password again; off waits itself for
+// another admin's approval.
+function fourEyesDialog(on, redraw) {
+  withReauth(t(on ? "four_eyes.on_title" : "four_eyes.off_title"), t(on ? "four_eyes.on_text" : "four_eyes.off_text"), t(on ? "action.turn_on" : "action.turn_off"), async (headers) => {
+    const answer = await api("PUT", "/api/v1/approvals/settings", { enabled: on }, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    await loadAuth();
+    drawNav();
+    toast(t(on ? "four_eyes.turned_on" : "four_eyes.turned_off"), "ok");
+    redraw();
+    return "";
+  }, !on);
+}
+
+// The group of four-eyes approval in the safeguards' tab: what it does, whether it is on, and
+// whether a second admin exists to approve.
+function fourEyesGroup(data, redraw) {
+  const state = toggle("", data.enabled);
+  state.input.setAttribute("aria-label", t("four_eyes.toggle"));
+  // Its name is the row's: the switch alone on the right, as every other control.
+  state.querySelector(".toggle-text").remove();
+  state.input.disabled = data.forced || (!data.enabled && data.admins < 2);
+  state.input.addEventListener("change", () => {
+    state.input.checked = data.enabled;
+    fourEyesDialog(!data.enabled, redraw);
+  });
+  return settingGroup("people", t("four_eyes.title"),
+    el("p", { class: "muted small", text: t("four_eyes.help") }),
+    data.forced ? banner("info", t(data.enabled ? "four_eyes.forced_on" : "four_eyes.forced_off")) : null,
+    !data.enabled && data.admins < 2 ? banner("info", t("four_eyes.needs_two")) : null,
+    data.enabled && data.admins < 2 ? banner("error", t("four_eyes.alone")) : null,
+    settingRow(t("four_eyes.toggle"), t("four_eyes.toggle_help"), state, "four_eyes"),
+    data.enabled ? el("div", { class: "actions start" }, button(t("nav.approvals"), () => go("approvals"), "secondary", "people")) : null);
+}
+
+// ---------------------------
 //   View
 // ---------------------------
 
+// The parts of the settings this person sees: [key, icon, pane, section], in the order of
+// the menu. Someone who is not an admin sees their own account only; the health of the
+// install is of advanced mode.
+function settingsTabs() {
+  if (!can("admin")) return [["security", "security", securityPane, "access"]];
+  return [
+    ["general", "settings", generalPane, "install"],
+    ["notifications", "bell", notificationsPane, "install"],
+    ["backup", "restore", backupPane, "install"],
+    advancedMode() ? ["system", "server", systemPane, "install"] : null,
+    ["security", "security", securityPane, "access"],
+    ["people", "people", peoplePane, "access"],
+    ["access", "key", accessPane, "access"],
+    ["keys", "key", keysPane, "protection"],
+    ["safeguards", "shield", safeguardsPane, "protection"],
+  ].filter(Boolean);
+}
+
+// The settings the search finds, by part: [part, key of the words shown]. Opening one goes
+// to its part and lights it up (settingsPage).
+const SETTINGS_INDEX = [
+  ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "settings.updates", "settings.environment"]],
+  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.summary_schedule"]],
+  ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
+  ["system", ["system.programs", "system.server", "system.space"]],
+  ["security", ["security.credentials", "security.totp", "density.title"]],
+  ["people", ["people.title", "people.roles_title", "people.sessions"]],
+  ["access", ["sso.title", "token.title"]],
+  ["keys", ["key.global_title", "kit.title", "sealing.title"]],
+  ["safeguards", ["four_eyes.title", "deletions.title", "deletions.delay"]],
+];
+
+// The settings this person may open, for the search: [part, key].
+function settingsIndex() {
+  const parts = new Set(settingsTabs().map(([key]) => key));
+  return SETTINGS_INDEX.filter(([part]) => parts.has(part)).flatMap(([part, keys]) => keys.map((key) => [part, key]));
+}
+
+// Light up the setting named words in a part drawn: its row, group or field, scrolled into
+// sight (a folded part opens). Nothing when the part does not show it (basic mode).
+function findSetting(body, words) {
+  const names = body.querySelectorAll(".setting-group h3 span, .setting-label, .field > label, .more-title, h4");
+  const name = [...names].find((node) => node.textContent.trim() === words);
+  if (!name) return;
+  const place = name.closest(".setting-row, .field, details, .setting-group") || name;
+  if (place.tagName === "DETAILS") place.open = true;
+  place.scrollIntoView({ block: "center" });
+  place.classList.remove("changed");
+  requestAnimationFrame(() => place.classList.add("changed"));
+}
+
+// Addresses that lead to another part: bringing a configuration back is in its configuration.
+const SETTINGS_MOVED = { "bring-back": "backup" };
+// The parts that are one form: their title and fields in a column of reading width, centred.
+const SETTINGS_FORMS = ["notifications"];
+
+// The settings in one card: on top the menu of its parts, grouped by section (named for a
+// screen reader; a row that scrolls on a narrow screen), then the part chosen: its title, a
+// line on what it holds, its groups.
+// Choosing another part changes the address, not the history.
+function settingsPage(list, chosen, find = "") {
+  const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
+  const head = el("div", { class: "settings-head" });
+  const body = el("div", { class: "settings-body" });
+  const page = el("section", { class: "card settings-page" });
+  const show = async (key, words = "") => {
+    const [, iconName, pane] = list.find(([k]) => k === key);
+    for (const item of menu.querySelectorAll("button")) {
+      const on = item.dataset.key === key;
+      item.classList.toggle("on", on);
+      if (on) {
+        item.setAttribute("aria-current", "page");
+        // Once drawn: on a narrow screen the row scrolls to the part chosen.
+        requestAnimationFrame(() => item.scrollIntoView({ block: "nearest", inline: "nearest" }));
+      } else {
+        item.removeAttribute("aria-current");
+      }
+    }
+    page.classList.toggle("form-part", SETTINGS_FORMS.includes(key));
+    clear(head).append(el("h2", {}, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })), el("p", { class: "muted", text: t(`settings.about_${key}`) }));
+    STATE.pageLabel = `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`;
+    await pane(clear(body));
+    if (words) findSetting(body, words);
+  };
+  const sections = [...new Set(list.map(([, , , section]) => section))];
+  for (const section of sections) {
+    const items = list.filter(([, , , part]) => part === section).map(([key, iconName]) =>
+      el("button", { type: "button", class: "settings-item", "data-key": key, onclick: async () => {
+        if (!(await leaveView())) return;
+        history.replaceState(null, "", `#/settings/${key}`);
+        rememberPage(location.hash, `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`);
+        show(key);
+      } }, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })));
+    menu.append(el("div", { class: "settings-menu-group", role: "group", "aria-label": t(`settings.section_${section}`) }, ...items));
+  }
+  // A setting asked for by the search (#/settings/<part>/<key>): lit up once drawn.
+  const known = SETTINGS_INDEX.some(([part, keys]) => part === chosen && keys.includes(find));
+  show(chosen, known ? t(find) : "");
+  page.append(...[list.length > 1 ? menu : null, head, body].filter(Boolean));
+  return page;
+}
+
 VIEWS.settings = async (view) => {
   setHeader(t("nav.settings"));
-  const tab = (iconName, key) => [icon(iconName), el("span", { text: t(key) })];
-  view.append(card(null, null, tabs([
-    ["general", tab("settings", "settings.tab_general"), generalPane],
-    ["security", tab("security", "settings.tab_security"), securityPane],
-    ["keys", tab("key", "settings.tab_keys"), keysPane],
-    ["backup", tab("restore", "settings.tab_backup"), backupPane],
-    // The health of the install is of advanced mode.
-    advancedMode() ? ["system", tab("server", "settings.tab_system"), systemPane] : null,
-  ].filter(Boolean), STATE.route.id === "bring-back" ? "backup" : STATE.route.id === "system" && !advancedMode() ? "general" : STATE.route.id || "general", (key) => history.replaceState(null, "", `#/settings/${key}`))));
+  const list = settingsTabs();
+  const wanted = SETTINGS_MOVED[STATE.route.id] || STATE.route.id;
+  const chosen = list.some(([key]) => key === wanted) ? wanted : list[0][0];
+  const find = STATE.route.tab;
+  // The address keeps the part only: the setting asked for is lit up once, not remembered.
+  if (find || wanted !== STATE.route.id) history.replaceState(null, "", `#/settings/${chosen}`);
+  view.append(settingsPage(list, chosen, find));
 };

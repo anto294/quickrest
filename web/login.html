@@ -39,6 +39,10 @@
         <input type="password" name="confirm" autocomplete="new-password"></label>
       <p class="error" id="login-error" role="alert"></p>
       <button type="submit" id="login-button" data-i18n="action.login"></button>
+      <div id="sso" class="login-sso" hidden>
+        <p class="login-or muted small" id="sso-or" data-i18n="login.or"></p>
+        <a id="sso-link" class="button secondary" href="/login/oidc"></a>
+      </div>
       <div class="page-prefs">
         <div class="lang"></div>
       </div>

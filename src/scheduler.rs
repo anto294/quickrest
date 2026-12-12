@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
+use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, SubmitError, VERIFY};
 use crate::random::below as random_below;
 use crate::selfbackup;
 
@@ -34,6 +34,8 @@ pub const CATCH_UP: i64 = 10;
 pub const MISSED_WINDOW: i64 = 24 * 3600;
 /// Seconds between two purges of the history.
 pub const HOUSEKEEPING_PERIOD: i64 = 3600;
+/// How often the plans' recovery point objectives are looked at, in seconds.
+pub const OBJECTIVES_PERIOD: i64 = 300;
 
 /// The wall clock, in seconds (tests replace it).
 pub type Clock = Arc<dyn Fn() -> f64 + Send + Sync>;
@@ -84,7 +86,9 @@ pub fn schedules_of(config: &Config) -> Vec<Schedule> {
             (CHECK, &repo.check_schedule),
             (VERIFY, &repo.verify_schedule),
         ] {
-            if !expression.is_empty() {
+            // A storage that refuses deletions is pruned by its own server, never from here.
+            let kept = kind == PRUNE && config.storage(&repo.storage).is_some_and(|s| s.append_only);
+            if !expression.is_empty() && !kept {
                 result.push(Schedule {
                     key: format!("{kind}:{}", repo.id),
                     cron: expression.clone(),
@@ -111,6 +115,8 @@ pub struct Scheduler {
     clock: Clock,
     /// When the history was last purged.
     last_purge: AtomicI64,
+    /// Where the summary of the week goes, once set.
+    notifier: std::sync::OnceLock<Arc<crate::alerts::Notifier>>,
 }
 
 // ---------------------------
@@ -124,7 +130,13 @@ impl Scheduler {
             engine,
             clock,
             last_purge: AtomicI64::new(0),
+            notifier: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Send the summary of the week through notifier, when settings.summary_schedule says so.
+    pub fn set_notifier(&self, notifier: Arc<crate::alerts::Notifier>) {
+        let _ = self.notifier.set(notifier);
     }
 
     /// The current time, in whole seconds.
@@ -168,6 +180,11 @@ impl Scheduler {
     async fn queue(&self, schedule: &Schedule, trigger: &str, at: i64) {
         self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
         let key = &schedule.key;
+        // A disk that is away: its plug runs the backups, never a failure each night.
+        if let Some(name) = self.engine.waits_for_disk(&schedule.repo) {
+            self.log(&format!("{key}: not queued ({name}: its disk is not plugged in)"));
+            return;
+        }
         let params = if schedule.delay > 0 && trigger == "schedule" {
             json!({"delay": random_below(u64::try_from(schedule.delay).unwrap_or(0) + 1)})
         } else {
@@ -263,6 +280,15 @@ impl Scheduler {
         if settings.state_copies > 0 && cron::parse(&settings.state_copy_schedule).is_ok_and(|c| c.matches(minute)) {
             let _ = self.copy_state("schedule").await;
         }
+        if let Some(notifier) = self.notifier.get()
+            && cron::parse(&settings.summary_schedule).is_ok_and(|c| c.matches(minute))
+        {
+            notifier.summary(Arc::clone(&self.engine.history)).await;
+        }
+        if minute % OBJECTIVES_PERIOD == 0 {
+            self.watch_objectives(minute).await;
+        }
+        self.queue_deletions(minute).await;
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
             let history = Arc::clone(&self.engine.history);
@@ -273,6 +299,79 @@ impl Scheduler {
                 Ok(Ok(0)) => {}
                 Ok(Ok(gone)) => self.log(&format!("History: {gone} old operations removed")),
                 _ => self.log("ERROR: cannot purge the history"),
+            }
+        }
+    }
+
+    /// Queue the deletions whose wait is over (deletions.rs): those chosen in the page, by
+    /// repository, and a plan's retention, which deletes what waited. On a storage that
+    /// refuses deletions they wait for its next maintenance; a plan no longer kept by a
+    /// retention (gone, or keeping everything) drops its own.
+    async fn queue_deletions(&self, now: i64) {
+        let engine = &self.engine;
+        let config = engine.store.config();
+        let due = match engine.deletions.due(now, |repo| config.repo(repo).is_some()).await {
+            Ok(due) => due,
+            Err(err) => {
+                self.log(&format!("ERROR: the list of deletions was not saved: {err}"));
+                return;
+            }
+        };
+        for due in due {
+            let Some(repo) = config.repo(&due.repo) else { continue };
+            // A disk that is away: tried again within the hour.
+            if engine.keeps_all(repo).is_some() || engine.waits_for_disk(&repo.id).is_some() {
+                continue;
+            }
+            if let Some(plan) = &due.plan
+                && !config.plan(plan).is_some_and(|p| p.forget && !p.retention.empty())
+            {
+                let _ = engine.deletions.retention(&repo.id, plan, &[], now, 0).await;
+                self.log(&format!("{}: no retention any more, its deletions are dropped", repo.name));
+                continue;
+            }
+            let params = if due.plan.is_none() {
+                json!({"snapshots": due.snapshots, "delayed": true})
+            } else {
+                Value::Null
+            };
+            let what = format!("{}: deletions due", repo.name);
+            match engine.submit(FORGET, &repo.id, due.plan.as_deref(), "delayed", params).await {
+                Ok(op) => self.log(&format!("{what}, queued #{}", op.id)),
+                Err(SubmitError::Duplicate(op)) => self.log(&format!("{what}, #{} is still queued or running", op["id"])),
+                Err(err) => self.log(&format!("{what}, not queued ({err:?})")),
+            }
+        }
+    }
+
+    /// Log, and notify, each plan that broke its recovery point objective since the last look,
+    /// or is back within it.
+    async fn watch_objectives(&self, minute: i64) {
+        let (config, history) = (self.engine.store.config(), Arc::clone(&self.engine.history));
+        #[allow(clippy::cast_precision_loss)]
+        let now = minute as f64;
+        let found = tokio::task::spawn_blocking(move || crate::rpo::watch(&config, &history, now)).await;
+        let Ok(Ok(changes)) = found else {
+            self.log("ERROR: cannot read the history for the recovery point objectives");
+            return;
+        };
+        let config = self.engine.store.config();
+        for change in changes {
+            let Some(plan) = config.plan(&change.plan) else {
+                continue;
+            };
+            if change.breached {
+                self.log(&format!(
+                    "{}: no backup within its objective of {} h (the last one is {:.0} h old)",
+                    plan.name,
+                    plan.rpo_hours,
+                    change.age / 3600.0
+                ));
+            } else {
+                self.log(&format!("{}: back within its objective of {} h", plan.name, plan.rpo_hours));
+            }
+            if let Some(notifier) = self.notifier.get() {
+                notifier.objective(&plan.name, plan.rpo_hours, &change);
             }
         }
     }
@@ -409,6 +508,87 @@ mod tests {
         assert!(engine.logs.since(0).iter().any(|l| l.text.contains("shutting_down")));
     }
 
+    /// The deletions whose wait is over are queued, once within RETRY_AFTER; those of a plan
+    /// without a retention any more are dropped.
+    #[tokio::test]
+    async fn queues_the_deletions_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let scheduler = Scheduler::new(Arc::clone(&engine), None);
+        let deletions = &engine.deletions;
+        deletions.ask(&repo, &["aaaaaaaa11111111".into()], "ann", 0, 0).await.unwrap();
+        deletions
+            .retention(&repo, &plan, &["bbbbbbbb22222222".into()], 0, 0)
+            .await
+            .unwrap();
+        deletions
+            .retention(&repo, "gone0000", &["cccccccc33333333".into()], 0, 0)
+            .await
+            .unwrap();
+        scheduler.tick(at(5, 7)).await;
+        let queued = |engine: &Engine| {
+            engine
+                .logs
+                .since(0)
+                .iter()
+                .filter(|l| l.text.contains("deletions due"))
+                .count()
+        };
+        assert_eq!(queued(&engine), 2);
+        let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(logs.iter().any(|l| l.contains("no retention any more")), "{logs:?}");
+        assert!(deletions.list().iter().all(|d| d.plan.as_deref() != Some("gone0000")));
+        scheduler.tick(at(5, 8)).await;
+        assert_eq!(queued(&engine), 2, "queued once within RETRY_AFTER");
+        engine.stop().await;
+    }
+
+    /// Every OBJECTIVES_PERIOD, a plan that broke its recovery point objective is logged once.
+    #[tokio::test]
+    async fn watches_objectives() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["rpo_hours"] = json!(1);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        let minute = at(2, 5);
+        #[allow(clippy::cast_precision_loss)]
+        let started = (minute - 3 * 3600) as f64;
+        engine
+            .history
+            .add(&crate::history::OpRow {
+                kind: BACKUP.into(),
+                plan: Some(plan.clone()),
+                repo: Some(plan.clone()),
+                trigger: "schedule".into(),
+                status: crate::history::SUCCESS.into(),
+                queued: started,
+                started: Some(started),
+                ended: Some(started + 60.0),
+                attempt: 1,
+                ..crate::history::OpRow::default()
+            })
+            .unwrap();
+        let (clock, _) = clock(minute);
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        scheduler.tick(minute + 60).await;
+        scheduler.tick(minute).await;
+        scheduler.tick(minute + OBJECTIVES_PERIOD).await;
+        let lines: Vec<String> = engine
+            .logs
+            .since(0)
+            .into_iter()
+            .map(|l| l.text)
+            .filter(|l| l.contains("objective"))
+            .collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("no backup within its objective of 1 h (the last one is 3 h old)"),
+            "{lines:?}"
+        );
+    }
+
     #[tokio::test]
     async fn copies_the_state_on_its_schedule() {
         let dir = tempfile::tempdir().unwrap();
@@ -421,7 +601,13 @@ mod tests {
         // Every night at 00:15 by default, the newest two kept here.
         let mut settings = serde_json::to_value(&engine.store.config().settings).unwrap();
         settings["state_copies"] = json!(2);
+        // The summary of the week on the same minute, where the notifications go.
+        settings["summary_schedule"] = json!("15 0 * * *");
+        settings["notify_format"] = json!("json");
+        settings["notify_url"] = json!("https://notify.invalid/hook");
         engine.store.save_settings(&settings).await.unwrap();
+        let notifier = crate::alerts::Notifier::start(Arc::clone(&engine.store), Arc::clone(&engine.logs));
+        scheduler.set_notifier(Arc::clone(&notifier));
         for _ in 0..3 {
             scheduler.tick(at(0, 15)).await;
         }
@@ -442,6 +628,8 @@ mod tests {
         let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(logs.iter().any(|l| l.contains("older removed")), "{logs:?}");
         assert!(logs.iter().any(|l| l.contains("cannot copy the state")), "{logs:?}");
+        assert!(logs.iter().any(|l| l == "Summary of the week sent"), "{logs:?}");
+        notifier.stop().await;
         engine.stop().await;
     }
 

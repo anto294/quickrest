@@ -29,28 +29,55 @@ function exportOperations(ops) {
   saveFile(csvText([head, ...rows]), datedName("quickrest-activity", "csv"), "text/csv");
 }
 
-// The operations, a page at a time; the finished ones can be chosen and removed, the ones loaded exported.
+// The states an operation's filter offers.
+const OPERATION_STATES = ["success", "warning", "failed", "cancelled", "interrupted", "running", "queued"];
+
+// The operations, a page at a time, filtered by kind, result and plan among those loaded;
+// the finished ones can be chosen and removed (the bar for it shows once one is), the ones
+// loaded exported.
 async function operationsPane(pane) {
   const body = el("div");
   const more = button(t("action.load_more"), () => load(), "secondary");
   const selected = new Set();
+  const filter = { kind: "", status: "", plan: "" };
   const removeChosen = button(t("action.remove_from_history"), async () => {
     if (!(await removeOperations([...selected]))) return;
     all = all.filter((op) => !selected.has(op.id));
     selected.clear();
     draw();
   }, "secondary small danger", "trash");
-  const chosen = el("span", { class: "muted small" });
-  const exportAll = button(t("action.export_csv"), () => exportOperations(all), "secondary small", "download");
-  // Removing from the history and the CSV are of advanced mode.
-  const toolbar = el("div", { class: "actions start" }, removeChosen, chosen, el("span", { class: "spacer" }), exportAll);
-  toolbar.hidden = !advancedMode();
+  const chosen = el("span", { class: "muted small grow" });
+  const exportAll = button(t("action.export_csv"), () => exportOperations(shown()), "secondary small", "download");
+  const pick = (key, options) => select([["", t(`activity.filter_${key}_all`)], ...options], "", { "aria-label": t(`activity.filter_${key}`), onchange: (e) => {
+    filter[key] = e.target.value;
+    draw();
+  } });
+  const kinds = () => [...new Set(all.map((op) => op.kind))].sort().map((k) => [k, t(`kind.${k}`)]);
+  let kindSelect = pick("kind", []);
+  const filters = el("div", { class: "list-tools" },
+    kindSelect,
+    pick("status", OPERATION_STATES.map((st) => [st, t(`status.${st}`)])),
+    pick("plan", (STATE.config.plans || []).map((p) => [p.id, p.name])),
+    el("span", { class: "spacer" }),
+    // The CSV is of advanced mode.
+    advancedMode() ? exportAll : null);
+  // Removing from the history is of advanced mode, for admins.
+  const bar = el("div", { class: "actions chosen-actions", hidden: true }, chosen, removeChosen);
   const counted = () => {
-    removeChosen.disabled = !selected.size;
+    bar.hidden = !selected.size;
     chosen.textContent = selected.size ? t("operation.chosen", { count: selected.size }) : "";
   };
+  const shown = () => all.filter((op) => (!filter.kind || op.kind === filter.kind) && (!filter.status || op.status === filter.status) && (!filter.plan || op.plan === filter.plan));
   const draw = () => {
-    clear(body).append(operationsTable(all, advancedMode() ? selected : null, counted));
+    // The kinds offered are those loaded so far.
+    const fresh = pick("kind", kinds());
+    fresh.value = filter.kind;
+    kindSelect.replaceWith(fresh);
+    kindSelect = fresh;
+    const ops = shown();
+    clear(body).append(all.length && !ops.length
+      ? empty("activity", t("activity.filter_none"))
+      : operationsTable(ops, advancedMode() && can("admin") ? selected : null, counted));
     counted();
   };
   let before = 0;
@@ -68,7 +95,7 @@ async function operationsPane(pane) {
     more.hidden = answer.data.length < 100;
     draw();
   };
-  pane.append(toolbar, body, el("div", { class: "actions" }, more));
+  pane.append(filters, bar, body, el("div", { class: "actions" }, more));
   await load();
 }
 
@@ -76,31 +103,53 @@ async function operationsPane(pane) {
 //   Calendar
 // ---------------------------
 
-// The calendar of a month: scheduled runs ahead, operations made before.
+// The lines a day of the calendar has room for; past them, the last line counts the rest.
+const DAY_ENTRIES = 4;
+
+// The runs of a day in entries: the planned ones of one kind at the same minute as one ("03:00
+// · 5 plans"), the ones that went well likewise; a failure always alone.
+function dayEntries(items) {
+  const entries = new Map();
+  for (const item of items) {
+    const minute = Math.floor(item.stamp / 60);
+    const key = item.status === "failed" ? `f${item.id}` : `${item.planned ? "p" : "d"}${minute}${item.kind}${item.status || ""}`;
+    if (!entries.has(key)) entries.set(key, []);
+    entries.get(key).push(item);
+  }
+  return [...entries.values()];
+}
+
+// The calendar of a month: scheduled runs ahead, operations made before. The arrows slide
+// the month in from their side.
 async function calendarPane(pane) {
   let month = new Date();
   month = new Date(month.getFullYear(), month.getMonth(), 1);
   const head = el("div", { class: "calendar-head" });
+  const weekdays = el("div", { class: "calendar-weekdays" }, WEEKDAYS.map(([, key]) => el("div", { class: "calendar-weekday", text: t(`schedule.day_${key}`) })));
   const grid = el("div", { class: "calendar" });
-  const legend = el("div", { class: "legend" }, ["backup", "prune", "check", "verify"].map((k) => el("span", {}, el("i", { class: `kind-${k}` }), t(`kind.${k}`))));
-  pane.append(head, legend, grid);
-  const draw = async () => {
+  const legend = el("div", { class: "legend" },
+    ["backup", "prune", "check", "verify"].map((k) => el("span", {}, el("i", { class: `kind-${k}` }), t(`kind.${k}`))),
+    el("span", {}, el("i", { class: "event-key planned" }), t("calendar.key_planned")),
+    el("span", {}, el("i", { class: "event-key failed" }), t("status.failed")));
+  const truncated = el("p", { class: "warning small", hidden: true, text: t("calendar.truncated") });
+  pane.append(head, legend, weekdays, grid, truncated);
+  const draw = async (way = "") => {
     const first = new Date(month);
     const last = new Date(month.getFullYear(), month.getMonth() + 1, 0, 23, 59, 59);
+    const step = (by) => {
+      month = new Date(month.getFullYear(), month.getMonth() + by, 1);
+      draw(by > 0 ? "next" : "previous");
+    };
     clear(head).append(
-      iconButton("arrow_left", t("calendar.previous"), () => {
-        month = new Date(month.getFullYear(), month.getMonth() - 1, 1);
-        draw();
-      }, "ghost"),
+      iconButton("arrow_left", t("calendar.previous"), () => step(-1), "ghost"),
       el("h3", { text: first.toLocaleDateString(I18N.locale, { month: "long", year: "numeric" }) }),
-      iconButton("arrow_right", t("calendar.next"), () => {
-        month = new Date(month.getFullYear(), month.getMonth() + 1, 1);
-        draw();
-      }, "ghost"),
+      iconButton("arrow_right", t("calendar.next"), () => step(1), "ghost"),
       button(t("calendar.today"), () => {
         const now = new Date();
-        month = new Date(now.getFullYear(), now.getMonth(), 1);
-        draw();
+        const target = new Date(now.getFullYear(), now.getMonth(), 1);
+        const way = target > month ? "next" : target < month ? "previous" : "";
+        month = target;
+        draw(way);
       }, "secondary small"));
     const now = Math.floor(Date.now() / 1000);
     const from = Math.max(now, Math.floor(first / 1000));
@@ -123,30 +172,41 @@ async function calendarPane(pane) {
       }
     }
     clear(grid);
+    grid.classList.remove("slide-next", "slide-previous");
+    if (way) {
+      // Read the layout once, so the animation starts again.
+      void grid.offsetWidth;
+      grid.classList.add(`slide-${way}`);
+    }
     // Monday first.
-    for (const [, key] of WEEKDAYS) grid.append(el("div", { class: "calendar-weekday", text: t(`schedule.day_${key}`) }));
     const offset = (first.getDay() + 6) % 7;
     for (let i = 0; i < offset; i += 1) grid.append(el("div", { class: "calendar-day blank" }));
     const today = new Date();
+    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
     for (let d = 1; d <= last.getDate(); d += 1) {
-      const items = (byDay.get(d) || []).sort((a, b) => a.stamp - b.stamp);
-      const isToday = today.getFullYear() === month.getFullYear() && today.getMonth() === month.getMonth() && today.getDate() === d;
-      const counts = new Map();
-      for (const item of items) counts.set(item.stamp, (counts.get(item.stamp) || 0) + 1);
-      const cell = el("div", { class: `calendar-day${isToday ? " today" : ""}` }, el("span", { class: "calendar-date", text: d }));
-      for (const item of items.slice(0, 6)) {
+      const entries = dayEntries((byDay.get(d) || []).sort((a, b) => a.stamp - b.stamp));
+      const date = new Date(month.getFullYear(), month.getMonth(), d);
+      const isToday = date.getTime() === todayStart.getTime();
+      const cell = el("div", { class: `calendar-day${isToday ? " today" : ""}${date < todayStart ? " past" : ""}` }, el("span", { class: "calendar-date", text: d }));
+      // A failure shows first: it is what one looks for.
+      const ordered = [...entries.filter((e) => e[0].status === "failed"), ...entries.filter((e) => e[0].status !== "failed")];
+      // Room for DAY_ENTRIES lines: with more, one of them counts the rest.
+      const fits = ordered.length > DAY_ENTRIES ? DAY_ENTRIES - 1 : DAY_ENTRIES;
+      for (const group of ordered.slice(0, fits)) {
+        const item = group[0];
         const time = new Date(item.stamp * 1000).toLocaleTimeString(I18N.locale, { hour: "2-digit", minute: "2-digit" });
-        const crowded = counts.get(item.stamp) > 1;
-        const title = `${time} · ${t(`kind.${item.kind}`)} · ${planName(item.plan)}${item.status ? ` · ${t(`status.${item.status}`)}` : ""}${crowded ? ` · ${t("calendar.same_time", { count: counts.get(item.stamp) })}` : ""}`;
-        const cls = `event kind-${item.kind}${item.planned ? " planned" : ""}${item.status === "failed" ? " failed" : ""}${crowded ? " crowded" : ""}`;
-        cell.append(item.id
-          ? el("button", { type: "button", class: cls, title, onclick: () => showOperation(item.id) }, el("span", { text: time }), " ", planName(item.plan))
-          : el("span", { class: cls, title }, el("span", { text: time }), " ", planName(item.plan)));
+        const names = group.map((g) => planName(g.plan));
+        const label = group.length > 1 ? t("calendar.plans_count", { count: group.length }) : names[0];
+        const title = `${time} · ${t(`kind.${item.kind}`)}${item.status ? ` · ${t(`status.${item.status}`)}` : ""}\n${names.join("\n")}`;
+        const cls = `event kind-${item.kind}${item.planned ? " planned" : ""}${item.status === "failed" ? " failed" : ""}${group.length > 1 ? " grouped" : ""}`;
+        cell.append(item.id && group.length === 1
+          ? el("button", { type: "button", class: cls, title, onclick: () => showOperation(item.id) }, el("span", { text: time }), " ", label)
+          : el("span", { class: cls, title }, el("span", { text: time }), " ", label));
       }
-      if (items.length > 6) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: items.length - 6 }) }));
+      if (ordered.length > fits) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: ordered.length - fits }) }));
       grid.append(cell);
     }
-    if (planned.ok && planned.data.truncated) grid.after(el("p", { class: "warning small", text: t("calendar.truncated") }));
+    truncated.hidden = !(planned.ok && planned.data.truncated);
   };
   await draw();
 }
@@ -154,6 +214,12 @@ async function calendarPane(pane) {
 // ---------------------------
 //   Log
 // ---------------------------
+
+// When a line of the log was written, in ms: the core sends an RFC 3339 text (a number of
+// seconds is read too).
+function logTime(line) {
+  return typeof line.time === "number" ? line.time * 1000 : Date.parse(line.time);
+}
 
 // The live log: new lines every few seconds while it is shown.
 async function logPane(pane) {
@@ -168,7 +234,7 @@ async function logPane(pane) {
     return lines.filter((l) => (!sources.value || l.source === sources.value) && (!wanted || l.shown.toLowerCase().includes(wanted)));
   };
   const exportLines = button(t("action.export_csv"), () => {
-    const rows = shown().map((l) => [new Date(l.time * 1000).toISOString(), l.source, l.text]);
+    const rows = shown().map((l) => [Number.isNaN(logTime(l)) ? String(l.time) : new Date(logTime(l)).toISOString(), l.source, l.text]);
     saveFile(csvText([["time", "source", "text"], ...rows]), datedName(`quickrest-log${sources.value ? `-${sources.value}` : ""}`, "csv"), "text/csv");
   }, "secondary small", "download");
   const holder = el("div", { class: "stack" }, el("div", { class: "list-tools" }, el("label", { class: "search" }, icon("search"), filter), sources, el("span", { class: "spacer" }), exportLines), pre);
@@ -182,7 +248,9 @@ async function logPane(pane) {
     const answer = await api("GET", `/api/v1/logs?since=${seq}`);
     if (!answer.ok) return;
     for (const line of answer.data) {
-      lines.push({ ...line, shown: `${new Date(line.time * 1000).toLocaleTimeString(I18N.locale)} [${line.source}] ${line.text}` });
+      const at = logTime(line);
+      const time = Number.isNaN(at) ? String(line.time) : new Date(at).toLocaleTimeString(I18N.locale);
+      lines.push({ ...line, shown: `${time} [${line.source}] ${line.text}` });
       seq = Math.max(seq, line.seq);
     }
     lines = lines.slice(-LOG_KEPT);
@@ -201,7 +269,8 @@ async function logPane(pane) {
 
 VIEWS.activity = async (view) => {
   setHeader(t("nav.activity"));
-  view.append(runningCard());
+  // What runs now shows only while something does.
+  view.append(runningCard(() => true));
   view.append(card(null, null, tabs([
     ["operations", t("activity.operations"), operationsPane],
     ["calendar", t("activity.calendar"), calendarPane],

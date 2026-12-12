@@ -51,11 +51,13 @@ async fn main() -> ExitCode {
             gateway::run(&env, &log, stop).await
         }
         ["update"] => quickrest::updates::run_update(&env, "apt-get").await,
+        ["config", "check", file] => config_check(&env, file),
+        ["config", "export"] => config_export(&env),
         ["--version"] => {
             println!("quickrest {}", *VERSION);
             Ok(())
         }
-        _ => Err("usage: quickrest [gateway | update | --version]".to_string()),
+        _ => Err("usage: quickrest [gateway | update | config check FILE | config export | --version]".to_string()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -64,6 +66,72 @@ async fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+// ---------------------------
+//   config_in_force
+// ---------------------------
+/// The configuration in force, read from config.json in CONFIG_DIR (the packages' folder
+/// when unset and it is there): empty when there is none yet.
+fn config_in_force(env: &Env) -> Result<quickrest::config::Config, String> {
+    let dir = match env_text(env, "CONFIG_DIR") {
+        "" if std::path::Path::new("/var/lib/quickrest/config.json").exists() => "/var/lib/quickrest".to_string(),
+        "" => quickrest::consts::DEFAULT_CONFIG_DIR.to_string(),
+        dir => dir.to_string(),
+    };
+    let path = std::path::Path::new(&dir).join(quickrest::consts::CONFIG_FILE);
+    match quickrest::storage::read_small(&path, 64 * 1024 * 1024) {
+        Ok(None) => Ok(quickrest::config::Config::default()),
+        Ok(Some(raw)) => {
+            let value: serde_json::Value =
+                serde_json::from_slice(&raw).map_err(|err| format!("{} cannot be read: {err}", path.display()))?;
+            Ok(quickrest::config::from_json(&value).0)
+        }
+        Err(err) => Err(format!("{} cannot be read: {err}", path.display())),
+    }
+}
+
+// ---------------------------
+//   config_check
+// ---------------------------
+/// Check a file of configuration as code, and say what it would change in the configuration
+/// in force (its secrets are not compared: they are the core's). Fails on a problem, so that
+/// Ansible's template refuses the file (validate: quickrest config check %s).
+fn config_check(env: &Env, file: &str) -> Result<(), String> {
+    let document = quickrest::declared::read_file(std::path::Path::new(file))?;
+    let config = config_in_force(env)?;
+    // The roots are the service's: checked here only when they are in this environment.
+    let roots = (!env_text(env, "BACKUP_ROOTS").is_empty()).then(|| quickrest::config::Roots::from_env(env));
+    let secrets = quickrest::declared::Secrets {
+        credentials: env.get("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()).map(Into::into),
+    };
+    let review = quickrest::declared::review(&document, &secrets, &config, None, roots.as_ref());
+    for change in &review.changes {
+        println!("{change}");
+    }
+    if review.changes.is_empty() && review.problems.is_empty() {
+        println!("{file}: no change");
+    }
+    if roots.is_none() {
+        println!("(the folders were not checked against BACKUP_ROOTS: the service checks them when it applies the file)");
+    }
+    if review.problems.is_empty() {
+        return Ok(());
+    }
+    for problem in &review.problems {
+        eprintln!("{problem}");
+    }
+    Err(format!("{file}: {} problems", review.problems.len()))
+}
+
+// ---------------------------
+//   config_export
+// ---------------------------
+/// Print the configuration in force as a file of configuration as code (no secret).
+fn config_export(env: &Env) -> Result<(), String> {
+    let config = config_in_force(env)?;
+    print!("{}", quickrest::declared::export(&config, &config.settings.instance_name));
+    Ok(())
 }
 
 // ---------------------------
@@ -79,12 +147,26 @@ fn log_file(env: &Env) -> Result<Option<std::path::PathBuf>, String> {
 }
 
 // ---------------------------
+//   audit_syslog
+// ---------------------------
+/// The syslog server the audit also goes to (AUDIT_SYSLOG), if set.
+fn audit_syslog(env: &Env) -> Result<Option<quickrest::syslog::Destination>, String> {
+    match env_text(env, "AUDIT_SYSLOG") {
+        "" => Ok(None),
+        text => quickrest::syslog::Destination::parse(text).map(Some),
+    }
+}
+
+// ---------------------------
 //   run_core
 // ---------------------------
 /// Build the core and serve it until stop.
 async fn run_core(env: &Env, stop: CancellationToken) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|err| format!("cannot find this program: {err}"))?;
     let logs = LogBuffer::standard(log_file(env)?);
-    let core = core::build(env, &logs, &program)?;
+    if let Some(destination) = audit_syslog(env)? {
+        logs.forward_audit(quickrest::syslog::start(destination));
+    }
+    let core = core::build(env, &logs, &program).await?;
     core::serve(core, stop).await
 }

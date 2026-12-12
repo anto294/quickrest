@@ -5,7 +5,9 @@ The repository is a folder with repo.json ({password, keys, snapshots}: keys are
 the passwords added with key add) and the
 backed up files under data/<snapshot>/<path>. Environment knobs for the
 tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
-(a file each command line and its environment names are appended to).
+(a file each command line and its environment names are appended to). With a
+file priorities in FAKE_RESTIC_STATE, each command and the niceness it runs
+at are appended to it. scan is the engine's own program, answered here too.
 """
 
 import json
@@ -62,6 +64,46 @@ def find(data, ident, tags=()):
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
+def scan(opts, pos):
+    """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names alone.
+
+    With a file scan-slow in FAKE_RESTIC_STATE, it tells how far it is in the first folder and then hangs.
+    """
+    from fnmatch import fnmatch
+    excluded = opts.get("exclude", [])
+    larger = opts.get("exclude-larger-than", [""])[0]
+    limit = int(larger) if larger.isdigit() else None
+    slow = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "scan-slow").exists()
+    failed = 0
+    for source in pos:
+        if not os.path.lexists(source):
+            out({"error": f"lstat {source}: no such file or directory", "item": source})
+            failed += 1
+            continue
+        files, dirs, size = 0, 1, 0
+        for root, folders, names in os.walk(source):
+            folders[:] = [f for f in folders if not any(fnmatch(f, p) for p in excluded)]
+            dirs += len(folders)
+            for name in names:
+                if any(fnmatch(name, p) for p in excluded):
+                    continue
+                try:
+                    length = (Path(root) / name).lstat().st_size
+                except OSError as err:
+                    out({"error": str(err), "item": str(Path(root) / name)})
+                    failed += 1
+                    continue
+                if limit is not None and length > limit:
+                    continue
+                files += 1
+                size += length
+        if slow:
+            out({"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size, "progress": True})
+            time.sleep(60)
+        out({"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size})
+    out({"errors": failed})
+
+
 def main():
     args = sys.argv[1:]
     while args and args[0].startswith("--"):
@@ -71,14 +113,34 @@ def main():
         with open(os.environ["FAKE_RESTIC_LOG"], "a") as handle:
             names = sorted(k for k in os.environ if k.startswith(("RESTIC_", "AWS_", "B2_", "RCLONE_")))
             handle.write(json.dumps({"argv": sys.argv[1:], "env": names}) + "\n")
+    priorities = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "priorities"
+    if priorities.exists():
+        with open(priorities, "a") as handle:
+            handle.write(f"{command} {os.nice(0)}\n")
     if command == "version":
         print("restic 0.18.0 compiled with go1.24 on linux/amd64")
         return
     if os.environ.get("FAKE_RESTIC_FAIL") == command:
         print(f"Fatal: {command} failed on purpose", file=sys.stderr)
         sys.exit(1)
+    if command == "scan":
+        # The engine's own program: what a backup would hold, counted without a repository.
+        scan(*options(args[1:]))
+        return
     url = os.environ.get("RESTIC_REPOSITORY", "")
     password = os.environ.get("RESTIC_PASSWORD", "")
+    if url.startswith("rest:"):
+        # A REST server: the repository is a folder of FAKE_RESTIC_STATE named by the path
+        # alone, whatever the server's address. With a file rest-deleters there, the server
+        # is append-only for every user it does not list (a forget or a prune is refused).
+        from urllib.parse import urlparse
+        state = Path(os.environ.get("FAKE_RESTIC_STATE", "."))
+        deleters = state / "rest-deleters"
+        if command in ("forget", "prune") and deleters.exists():
+            if os.environ.get("RESTIC_REST_USERNAME", "") not in deleters.read_text().split():
+                print("Fatal: unexpected HTTP response (403): 403 Forbidden", file=sys.stderr)
+                sys.exit(1)
+        url = str(state / "rest" / urlparse(url[5:]).path.strip("/"))
     rest = args[1:]
     opts, pos = options(rest)
     if command == "init":
@@ -107,9 +169,11 @@ def main():
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
+        now = time.time_ns()
         snap = {
             "id": secrets.token_hex(32),
-            "time": time.strftime("%Y-%m-%dT%H:%M:%S.000000000+00:00", time.gmtime()),
+            # To the nanosecond, as restic: two backups in one second are still in their order.
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now // 10**9)) + ".%09d+00:00" % (now % 10**9),
             "hostname": opts.get("host", ["?"])[0],
             "paths": pos,
             "tags": opts.get("tag", []),
@@ -288,20 +352,51 @@ def main():
         mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
         keep_last = int(opts.get("keep-last", ["0"])[0] or 0)
         keep = mine[-keep_last:] if keep_last else mine
+        # As restic: a snapshot with a tag of --keep-tag is kept whatever the counts.
+        kept_tags = opts.get("keep-tag", [])
+        keep = [s for s in mine if s in keep or any(t in s["tags"] for t in kept_tags)]
         remove = [s for s in mine if s not in keep]
-        data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
-        save(folder, data)
+        if "dry-run" not in opts:
+            data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
+            save(folder, data)
         out([{"tags": None, "host": "", "paths": None, "keep": keep, "remove": remove or None, "reasons": []}])
     elif command == "copy":
         source_folder, source = load(os.environ["RESTIC_FROM_REPOSITORY"], os.environ.get("RESTIC_FROM_PASSWORD", ""))
         tags = opts.get("tag", [])
-        have = {s["id"] for s in data["snapshots"]}
+        # As restic: a snapshot is there already when one with the same first ID (its
+        # "original", else its ID) and the same tags is; a tag changed makes it copied again.
+        first = lambda s: (s.get("original") or s["id"], tuple(sorted(s["tags"])))
+        have = {first(s) for s in data["snapshots"]}
         for snap in source["snapshots"]:
-            if all(t in snap["tags"] for t in tags) and snap["id"] not in have:
+            if all(t in snap["tags"] for t in tags) and first(snap) not in have:
                 data["snapshots"].append(snap)
                 shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
                 print(f"snapshot {snap['id'][:8]} copied")
         save(folder, data)
+    elif command == "tag":
+        # As restic: a snapshot whose tags change is written as a new one (a new ID, its
+        # first ID kept as "original") and the old one removed; one that has the tag
+        # already (or not) is left as it is.
+        add, remove = opts.get("add", []), opts.get("remove", [])
+        changed = 0
+        for ident in pos:
+            snap = find(data, ident)
+            if snap is None:
+                print(f'Fatal: no matching ID found for prefix "{ident}"', file=sys.stderr)
+                sys.exit(1)
+            new_tags = [t for t in snap["tags"] if t not in remove] + [t for t in add if t not in snap["tags"]]
+            if new_tags == snap["tags"]:
+                continue
+            old = snap["id"]
+            snap["original"] = snap.get("original") or old
+            snap["tags"] = new_tags
+            snap["id"] = secrets.token_hex(32)
+            snap["short_id"] = snap["id"][:8]
+            if (folder / "data" / old).exists():
+                (folder / "data" / old).rename(folder / "data" / snap["id"])
+            changed += 1
+        save(folder, data)
+        print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "stats":
         out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
     elif command in ("prune", "check", "unlock"):

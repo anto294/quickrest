@@ -160,6 +160,28 @@ function sourceText(plan) {
   return `${storage ? storage.name : plan.source}: /${plan.source_path || ""}`;
 }
 
+// The names of the databases a plan can dump.
+const DB_KINDS = { postgresql: "PostgreSQL", mysql: "MySQL", mariadb: "MariaDB" };
+
+// Whether a plan (or a draft) dumps a database.
+function dumpsDatabase(plan) {
+  return Boolean(plan.database && plan.database.kind);
+}
+
+// A plan's database, short: "PostgreSQL nextcloud in db-1".
+function databaseText(plan) {
+  const db = plan.database;
+  const name = db.name || t("db.all");
+  const where = db.container ? ` ${t("db.in_container", { container: db.container })}` : "";
+  return `${DB_KINDS[db.kind] || db.kind} ${name}${where}`;
+}
+
+// The file a plan's dump is in the snapshots, as the core names it.
+function dumpFileName(db) {
+  const name = db.name || "all-databases";
+  return db.container ? `${db.kind}-${db.container}-${name}.sql` : `${db.kind}-${name}.sql`;
+}
+
 // The local copy of a plan's storage folder: STAGING_DIR/<plan ID>.
 function copyPath(draft) {
   const staging = STATE.config.staging;
@@ -212,4 +234,20 @@ function storageSourcePart(draft) {
       how,
       el("p", { class: "muted small", text: room })),
     keep);
+}
+
+// Whether the repository's storage refuses deletions (append-only): nothing is forgotten nor
+// pruned there from QuickRest.
+function appendOnlyRepo(repoId) {
+  const repo = STATE.config.repos.find((r) => r.id === repoId);
+  const storage = repo && STATE.config.storages.find((s) => s.id === repo.storage);
+  return Boolean(storage && storage.append_only);
+}
+
+// A recovery point objective in words: none, hours, days or weeks.
+function rpoText(hours) {
+  if (!hours) return t("rpo.none");
+  if (hours % 168 === 0) return t("rpo.weeks", { count: hours / 168 });
+  if (hours % 24 === 0) return t("rpo.days", { count: hours / 24 });
+  return t("rpo.hours", { count: hours });
 }

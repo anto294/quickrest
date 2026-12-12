@@ -20,19 +20,86 @@ function planHead(plan) {
     stateChip(plan.id),
     verified
       ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), files: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
-      : el("span", { class: "state never", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
+      : el("span", { class: "state warn", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
     el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
     el("span", { class: "spacer" }),
     runStrip(boardPlan(plan.id).recent));
+}
+
+// Under the line of a failing plan: what went wrong in its last backup, when, and a way to
+// read its log and to run it again. Nothing when its last backup went well.
+function planError(plan) {
+  const last = statusPlan(plan.id).last;
+  if (!last || last.status !== "failed" || boardPlan(plan.id).state !== "failing") return null;
+  const error = last.error_code ? t(`error.${last.error_code}`) : t("status.failed");
+  return el("div", { class: "plan-error", role: "alert" },
+    icon("error"),
+    el("div", { class: "grow" },
+      el("strong", { text: error }),
+      el("span", { class: "muted small block", title: when(last.ended), text: t("plan.failed_at", { time: relative(last.ended) }) })),
+    button(t("action.details"), () => showOperation(last.id), "secondary small", "logs"),
+    can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "small", "play") : null);
 }
 
 // One fact of a plan in a card: what it is, its value and a note, and a link to change it
 // in the editor's section.
 function factCard(plan, section, label, value, note) {
   return el("section", { class: "card fact" },
-    el("div", { class: "fact-head" }, el("span", { text: label }), section ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
+    // A plan of the file of configuration as code is changed there only.
+    el("div", { class: "fact-head" }, el("span", { text: label }), section && !fromFile("plans", plan.name) && can("admin") ? button(t("action.change"), () => editPlanPanel(plan, section), "link small") : null),
     el("div", { class: "fact-value" }, value),
     note ? el("div", { class: "muted small fact-note" }, note) : null);
+}
+
+// A repository's check in words: when it last answered, or why not, or never checked.
+function testedText(tested) {
+  const state = (tested && tested.state) || "untested";
+  if (state === "ok") return tested.at ? t("where.checked_at", { relative: relative(tested.at) }) : t("tested.ok");
+  if (state === "failed") return tested.code ? t(`error.${tested.code}`) : t("tested.failed");
+  return t("tested.untested");
+}
+
+// The limits of a storage in a few words: operations at once, connections, speeds and when.
+function storageLimits(storage) {
+  const parts = [t("where.at_once", { count: storage.max_concurrent, n: number(storage.max_concurrent) })];
+  if (storage.connections) parts.push(t("where.connections", { count: storage.connections, n: number(storage.connections) }));
+  const speeds = [
+    storage.limit_upload ? `↑ ${bytes(storage.limit_upload * 1024)}/s` : null,
+    storage.limit_download ? `↓ ${bytes(storage.limit_download * 1024)}/s` : null,
+  ].filter(Boolean);
+  if (speeds.length) parts.push(storage.limit_from ? `${speeds.join(" ")} ${storage.limit_from}–${storage.limit_to}` : speeds.join(" "));
+  if (storage.wake_mac) parts.push(t("where.woken"));
+  return parts.join(" · ");
+}
+
+// A row of a fact card: a label and its value (text or a node).
+function factRow(label, ...value) {
+  return el("div", { class: "fact-row" }, el("span", { class: "muted", text: label }), el("span", {}, ...value));
+}
+
+// Where a plan's backups go: the storage with its logo and the folder of the repository, then
+// whether it answered, the key, how restic writes it, the storage's limits, and the copies.
+function whereValue(plan) {
+  const storage = storageOf(plan.storage);
+  const repos = STATE.config.repos.filter((r) => r.plan === plan.id);
+  const main = repos.find((r) => r.id === plan.id);
+  const head = el("div", { class: "where-head" },
+    storage ? kindTile(kindOf(storage), storage) : null,
+    el("div", {},
+      storage ? link(`#/storages/${storage.id}`, storage.name) : el("span", { text: plan.storage }),
+      el("small", { class: "muted mono block", text: plan.path })));
+  const format = [t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) }), plan.pack_size ? t("where.packs", { size: `${plan.pack_size} MiB` }) : t("where.packs", { size: "16 MiB" })];
+  const rows = el("div", { class: "fact-rows" },
+    factRow(t("where.repository"), main ? dot(main.tested) : null, " ", main ? testedText(main.tested) : "—"),
+    factRow(t("where.key"), plan.own_key ? t("plan.own_key") : t("plan.global_key_used")),
+    factRow(t("where.format"), format.join(" · ")),
+    storage ? factRow(t("where.storage"), storageLimits(storage)) : null,
+    storage && storage.disk_uuid ? factRow(t("disk.title"), diskState(storage)) : null,
+    ...repos.filter((r) => r.id !== plan.id).map((r) => {
+      const away = storageOf(r.storage);
+      return factRow(t("plan.replica"), dot(r.tested), " ", r.name.split(" → ").pop(), away && away.disk_uuid ? el("span", {}, " ", diskState(away)) : null);
+    }));
+  return el("div", { class: "stack-tight" }, head, rows);
 }
 
 // The facts of a plan: what, where, when, how long it keeps it, its maintenance and size.
@@ -41,22 +108,38 @@ function planFacts(plan) {
   const info = statusPlan(plan.id);
   const board = boardPlan(plan.id);
   const excludes = (plan.excludes || []).length + (plan.iexcludes || []).length;
-  const whatNote = [
+  // A dump has no filters: the What card says how it is reached instead.
+  const whatNote = dumpsDatabase(plan) ? [
+    plan.database.runtime ? t(`db.runtime_${plan.database.runtime}`) : t("db.runtime_here"),
+    plan.database.os_user ? t("db.as_user", { user: plan.database.os_user }) : null,
+    plan.database.user ? t("db.login_as", { user: plan.database.user }) : null,
+  ].filter(Boolean).join(" · ") : [
     excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
     plan.exclude_caches ? t("plan.caches_left_out") : null,
     plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
+    plan.fs_snapshot && !plan.source ? t("plan.fs_snapshot_short") : null,
   ].filter(Boolean).join(" · ");
   // A storage's folder is backed up through its local copy: the card says where that is.
-  const whatValue = plan.source
-    ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
-    : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
-  const whereNote = plan.own_key ? t("plan.own_key") : t("plan.global_key_used");
+  const whatValue = dumpsDatabase(plan)
+    ? el("span", {}, el("span", { text: databaseText(plan) }), el("small", { class: "muted block", text: t("db.file", { file: dumpFileName(plan.database) }) }))
+    : plan.source
+      ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
+      : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
-  const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
+  // The objective, and whether it is kept now (a backup started within it).
+  // Out of it is said in amber, as the plans' list says it.
+  const objective = plan.rpo_hours ? [t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }),
+    board.rpo_met === false ? el("span", { class: "warn-text", text: t("plan.rpo_missed") }) : board.rpo_met ? t("plan.rpo_met") : null] : [];
+  const noteParts = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, ...objective, plan.low_priority ? t("plan.low_priority") : null, zoneText()].filter(Boolean);
+  const whenNote = el("span", {}, ...noteParts.flatMap((part, i) => (i ? [" · ", part] : [part])));
+  // A storage that refuses deletions keeps every snapshot: neither retention nor prune run here.
+  const keptAll = appendOnlyRepo(plan.id);
+  // Each task of maintenance a row: its name, then when it runs.
   const checks = [
-    plan.verify_schedule ? `${t("kind.verify")}: ${describeSchedule(plan.verify_schedule)}` : null,
-    plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null,
-    plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}` : null,
+    plan.verify_schedule ? [t("kind.verify"), describeSchedule(plan.verify_schedule)] : null,
+    plan.check_schedule ? [t("kind.check"), describeSchedule(plan.check_schedule)] : null,
+    keptAll ? [t("kind.prune"), t("plan.pruned_by_server")]
+      : plan.prune_schedule ? [t("kind.prune"), `${describeSchedule(plan.prune_schedule)}${plan.prune_budget ? ` (${t("plan.prune_budget_is", { n: number(plan.prune_budget) })})` : ""}`] : null,
   ].filter(Boolean);
   const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
   const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
@@ -64,10 +147,10 @@ function planFacts(plan) {
   const files = el("span");
   const grid = el("div", { class: "facts-grid" },
     factCard(plan, "what", t("plan.what"), whatValue, [files, whatNote]),
-    factCard(plan, "where", t("plan.where"), planWhere(plan), whereNote),
+    factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
-    factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
-    factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
+    factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), keptAll && plan.forget ? t("plan.retention_append_only") : null),
+    factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? el("div", { class: "fact-rows" }, checks.map(([kind, when]) => factRow(kind, when))) : t("plan.no_checks"), null),
     factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
   grid.files = files;
   return grid;
@@ -86,12 +169,17 @@ function lastFiles(ops) {
 function planCharts(ops) {
   const backups = ops.filter((o) => o.kind === "backup" && o.summary && ["success", "warning"].includes(o.status)).reverse();
   if (!backups.length) return [card(t("plan.repo_size"), null, el("p", { class: "muted", text: t("chart.no_data") }))];
-  const labels = backups.map((o) => day(o.ended || o.queued));
+  // All on one day: the hour tells them apart, not the day.
+  const first = backups[0].ended || backups[0].queued;
+  const last = backups[backups.length - 1].ended || backups[backups.length - 1].queued;
+  const labels = backups.map((o) => (day(first) === day(last) ? when(o.ended || o.queued) : day(o.ended || o.queued)));
   const size = lines(labels, [
     { label: t("plan.size_stored"), values: backups.map((o) => o.summary.repo_size ?? null) },
     { label: t("plan.size_raw"), values: backups.map((o) => o.summary.repo_uncompressed ?? null) },
   ], t("plan.repo_size"));
-  const added = stackedBars(backups.slice(-ADDED_SHOWN).map((o) => ({ label: when(o.ended), parts: { added: Math.max(1, Math.round((o.summary.data_added || 0) / 1048576)) } })), [["added", t("plan.data_added_mib"), "fill-accent"]], t("plan.data_added_mib"));
+  // Named as the size's line names them: the day, or the hour when all are on one day.
+  const shownLabels = labels.slice(-ADDED_SHOWN);
+  const added = stackedBars(backups.slice(-ADDED_SHOWN).map((o, i) => ({ label: shownLabels[i], tip: when(o.ended), parts: { added: o.summary.data_added || 0 } })), [["added", t("plan.data_added"), "fill-accent"]], t("plan.data_added"), bytes);
   return [card(t("plan.repo_size"), null, size), card(t("plan.data_added_title"), null, added)];
 }
 
@@ -114,7 +202,7 @@ async function snapshotsPane(pane, plan) {
   pane.append(...[picker, body].filter(Boolean));
   // fresh: read the list from the repository again (and its size), not the one kept.
   const load = async (fresh = false) => {
-    clear(body).append(el("p", { class: "muted", text: t(fresh ? "snapshot.reading" : "message.loading") }));
+    clear(body).append(loading(3, t(fresh ? "snapshot.reading" : "message.loading")));
     const answer = await api("GET", `/api/v1/repos/${repo}/snapshots?meta=1${fresh ? "&refresh=1" : ""}`);
     clear(body);
     if (!answer.ok) {
@@ -125,27 +213,56 @@ async function snapshotsPane(pane, plan) {
     // changed from outside QuickRest (another machine, restic by hand) shows then.
     const reread = button(t("action.reread"), async () => {
       reread.disabled = true;
-      api("POST", `/api/v1/repos/${repo}/stats`);
+      if (can("run")) api("POST", `/api/v1/repos/${repo}/stats`);
       await load(true);
     }, "secondary small", "refresh");
     body.append(el("div", { class: "snapshot-source" },
       el("span", { class: "muted small", title: t("snapshot.read_help"), text: t("snapshot.read_at", { time: relative(answer.data.at) }) }),
       reread));
     const snaps = answer.data.snapshots.filter((s) => !s.plan || s.plan === plan.id);
+    // Snapshots the plan did not make (an imported repository's): its retention leaves them
+    // alone until an admin makes them the plan's, with the password again.
+    const foreign = answer.data.snapshots.filter((s) => s.plan !== plan.id).length;
+    if (foreign) {
+      const adopt = () => withReauth(t("snapshot.adopt_title"), t("snapshot.adopt_text", { count: foreign, n: number(foreign) }), t("action.adopt"), async (headers) => {
+        const sent = await api("POST", `/api/v1/repos/${repo}/snapshots/adopt`, undefined, headers);
+        if (!sent.ok) return errorText(sent.data);
+        closeDialog();
+        queuedToast(sent.data.id);
+        await loadStatus();
+        return "";
+      });
+      const may = can("admin") && !(STATE.status && STATE.status.protect) && !appendOnlyRepo(repo);
+      body.append(banner("info", t("snapshot.foreign", { count: foreign, n: number(foreign) }), ...(may ? [button(t("action.adopt"), adopt, "secondary small")] : [])));
+    }
     if (!snaps.length) {
       body.append(empty("history", t("snapshot.none")));
       return;
     }
+    // The deletions that wait in this repository, by snapshot.
+    const waiting = await api("GET", "/api/v1/deletions");
+    const delay = waiting.ok ? waiting.data.delay : 0;
+    const deletions = waiting.ok ? waiting.data.deletions.filter((d) => d.repo === repo) : [];
+    const deletionOf = (snap) => deletions.find((d) => snap.id.startsWith(d.snapshot) || d.snapshot.startsWith(snap.id));
     const chosen = new Set();
     const protect = STATE.status && STATE.status.protect;
     // Deleting snapshots asks for the password (and the code) again, each time.
     const forget = button(t("action.forget_chosen"), () => {
       if (!chosen.size) return;
-      withReauth(t("snapshot.forget_title"), t("snapshot.forget_text", { count: chosen.size }), t("action.delete"), async (headers) => {
+      const text = delay
+        ? t("snapshot.forget_text_delayed", { count: chosen.size, delay: delayText(delay) })
+        : t("snapshot.forget_text", { count: chosen.size });
+      withReauth(t("snapshot.forget_title"), text, t("action.delete"), async (headers) => {
         const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
         if (!answer.ok) return errorText(answer.data);
         closeDialog();
-        toast(t("message.queued", { id: answer.data.id }), "ok");
+        if (answer.data.due) {
+          toast(t("snapshot.forget_delayed", { count: chosen.size, time: when(answer.data.due) }), "ok");
+          await loadStatus();
+          await load();
+          return "";
+        }
+        queuedToast(answer.data.id);
         await loadStatus();
         return "";
       });
@@ -159,32 +276,71 @@ async function snapshotsPane(pane, plan) {
     compare.disabled = true;
     const ordered = [...snaps].sort((a, b) => a.time.localeCompare(b.time));
     const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
+    // Comparing reads the files' names (restorers); deleting is for admins; with neither, nothing to choose.
+    const canCompare = can("restore") && !protect;
+    const canForget = can("admin") && !protect && !appendOnlyRepo(repo);
+    const choosing = canCompare || canForget;
+    // Pinning keeps more (whoever runs the plan's operations); unpinning lets the retention
+    // remove the snapshot: an admin, with the password again. Not where nothing is removed.
+    const canPin = can("run") && !protect && !appendOnlyRepo(repo);
+    const unpin = (snap) => withReauth(t("snapshot.unpin_title"), t("snapshot.unpin_text"), t("action.unpin"), async (headers) => {
+      const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/unpin`, { snapshot: snap.id }, headers);
+      if (!answer.ok) return errorText(answer.data);
+      closeDialog();
+      queuedToast(answer.data.id);
+      await loadStatus();
+      return "";
+    });
+    const pinButton = (snap) => {
+      if (!canPin) return null;
+      if (!snap.pinned) return button(t("action.pin"), () => queue(`/api/v1/repos/${repo}/snapshots/pin`, { snapshot: snap.id }), "secondary small", "pin");
+      return can("admin") ? button(t("action.unpin"), () => unpin(snap), "secondary small", "pin") : null;
+    };
     const table = el("table", { class: "list" },
-      el("thead", {}, el("tr", {}, protect ? null : el("th"), [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
-      el("tbody", {}, [...snaps].reverse().map((snap) => {
+      el("thead", {}, el("tr", {}, choosing ? el("th") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
+      // Newest first.
+      el("tbody", {}, [...ordered].reverse().map((snap) => {
         const s = snap.summary || {};
         const box = el("input", { type: "checkbox", "aria-label": snap.short_id, onchange: (e) => {
           if (e.target.checked) chosen.add(snap.id);
           else chosen.delete(snap.id);
-          forget.disabled = !chosen.size;
-          compare.disabled = chosen.size !== 2;
+          showChosen();
         } });
         const changes = s.files_new !== undefined
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
           : "—";
+        const deletion = deletionOf(snap);
         return el("tr", {},
-          protect ? null : el("td", {}, box),
-          el("td", { title: snap.time, text: new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }) }),
+          choosing ? el("td", { class: "pick" }, box) : null,
+          el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
+            snap.pinned ? el("div", { class: "small" }, el("span", { class: "state ok", title: t("snapshot.pinned_help") }, icon("pin"), t("snapshot.pinned"))) : null,
+            deletion ? el("div", { class: "small" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
           el("td", { text: bytes(s.total_bytes_processed) }),
           el("td", { class: "row-actions" },
-            previous(snap) ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
-            button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
+            pinButton(snap),
+            deletion && !deletion.kept_by && can("run") ? button(t("action.keep"), () => keepDeletions([deletion.id], load), "secondary small", "shield") : null,
+            previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "secondary small", "file") : null,
+            can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
       })));
     body.append(el("div", { class: "table-scroll" }, table));
-    body.append(el("div", { class: "actions" }, protect ? null : compare, protect ? null : forget));
+    // What to do with the snapshots chosen shows once one is: before, a line says how.
+    const hint = el("p", { class: "muted small", text: t(canCompare && canForget ? "snapshot.choose_hint" : canForget ? "snapshot.choose_hint_delete" : "snapshot.choose_hint_compare") });
+    const count = el("span", { class: "muted small grow" });
+    const bar = el("div", { class: "actions chosen-actions", hidden: true }, count, canCompare ? compare : null, canForget ? forget : null);
+    const showChosen = () => {
+      // A pinned snapshot is not deleted: it is unpinned first.
+      const pinned = snaps.some((snap) => snap.pinned && chosen.has(snap.id));
+      forget.disabled = !chosen.size || pinned;
+      forget.title = pinned ? t("error.snapshot_pinned") : "";
+      compare.disabled = chosen.size !== 2;
+      bar.hidden = !chosen.size;
+      hint.hidden = Boolean(chosen.size);
+      count.textContent = t("snapshot.chosen_count", { count: chosen.size, n: number(chosen.size) });
+    };
+    if (choosing) body.append(hint, bar);
   };
   await load();
 }
@@ -270,13 +426,15 @@ async function browseSnapshot(repo, plan, snap, path) {
   const crumbs = el("nav", { class: "path-crumbs" }, button("/", () => browseSnapshot(repo, plan, snap, "/"), "link"));
   let walked = "";
   for (const part of path.split("/").filter(Boolean)) {
+    // No line after the root's own "/": "/ tmp / docs", not "/ / tmp / docs".
+    const after = walked ? el("span", { class: "muted", text: "/" }) : null;
     walked += `/${part}`;
     const target = walked;
-    crumbs.append(el("span", { class: "muted", text: "/" }), button(part, () => browseSnapshot(repo, plan, snap, target), "link"));
+    crumbs.append(...[after, button(part, () => browseSnapshot(repo, plan, snap, target), "link")].filter(Boolean));
   }
   openDialog(t("snapshot.browse_title", { id: snap.short_id, time: new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }) }), el("div", { class: "stack" },
     crumbs,
-    el("div", { class: "table-scroll tall" }, el("table", { class: "list" },
+    el("div", { class: "table-scroll tall" }, el("table", { class: "list files" },
       parent ? el("tr", {}, el("td"), el("td", {}, button("..", () => browseSnapshot(repo, plan, snap, parent), "link", "arrow_left")), el("td"), el("td"), el("td")) : null,
       rows)),
     answer.data.truncated ? el("p", { class: "warning small", text: t("snapshot.truncated") }) : null,
@@ -294,11 +452,12 @@ function repositoriesPane(pane, plan) {
     const stats = repo.id === plan.id ? boardPlan(plan.id).size : null;
     pane.append(el("article", { class: "repo-row" },
       el("div", { class: "repo-main" },
-        el("div", { class: "plan-title" }, dot(repo.tested), el("strong", { text: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica") }), repo.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null),
+        el("div", { class: "plan-title" }, dot(repo.tested), el("strong", { text: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica") }), repo.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null,
+          appendOnlyRepo(repo.id) ? el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") }) : null),
         el("p", { class: "mono small muted ellipsis", text: repo.url }),
         stats ? el("p", { class: "small muted", text: t("plan.repo_size_is", { size: bytes(stats) }) }) : null),
       el("div", { class: "repo-actions" },
-        button(t("action.test"), async () => {
+        !can("run") ? null : button(t("action.test"), async () => {
           const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
           toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`), answer.ok && answer.data.state === "ok" ? "ok" : "error");
           await refresh();
@@ -306,12 +465,62 @@ function repositoriesPane(pane, plan) {
         menu(t("action.more"), [
           [t("action.check_now"), "shield", () => queue(`/api/v1/repos/${repo.id}/check`)],
           [t("action.verify_now"), "restore", () => queue(`/api/v1/repos/${repo.id}/verify`)],
-          [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
+          appendOnlyRepo(repo.id) ? [t("action.maintain"), "key", () => maintenanceDialog(repo, plan)] : [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
           [t("action.stats_now"), "history", () => queue(`/api/v1/repos/${repo.id}/stats`)],
           [t("action.unlock"), "refresh", () => queue(`/api/v1/repos/${repo.id}/unlock`)],
           [t("action.change_key"), "key", () => repoKeyDialog(repo)],
         ]))));
   }
+}
+
+// The names of the options of an rclone storage that log in: its secrets set, and the plain
+// ones that name who logs in; a maintenance types them again, with rights to delete.
+function loginOptions(storage) {
+  const backend = (STATE.providers || []).find((p) => p.name === storage.rclone_type);
+  const secrets = new Set(storage.secret_set || []);
+  const names = backend ? backend.options.filter((o) => o.secret ? secrets.has(o.name) : /^(user|username|account)$/.test(o.name) && storage.options[o.name]).map((o) => o.name) : [];
+  return [...new Set(names)];
+}
+
+// The maintenance of a repository on an append-only storage: its retention and a prune, with
+// a login that may delete, typed now and never kept (and QuickRest's password, as for any
+// deletion).
+async function maintenanceDialog(repo, plan) {
+  await loadProviders();
+  const storage = STATE.config.storages.find((s) => s.id === repo.storage);
+  const inputs = {};
+  let address = null;
+  const fields = el("div", { class: "grid-fields" });
+  if (storage.kind === "rest") {
+    address = textInput(storage.maintenance_location || storage.location, { class: "mono" });
+    inputs.user = textInput("");
+    inputs.password = el("input", { type: "password", autocomplete: "new-password" });
+    fields.append(field(t("maintain.address"), address, t("maintain.address_help"), true),
+      field(t("maintain.user"), inputs.user), field(t("maintain.password"), inputs.password));
+  } else {
+    for (const name of loginOptions(storage)) {
+      inputs[name] = el("input", { type: "password", autocomplete: "new-password", spellcheck: "false" });
+      fields.append(field(name, inputs[name]));
+    }
+  }
+  const retention = plan.forget ? toggle(t("maintain.retention"), true, describeRetention(plan.retention, plan.forget)) : null;
+  const prune = toggle(t("maintain.prune"), true, t("maintain.prune_help"));
+  const intro = el("div", { class: "stack" },
+    el("p", { class: "muted", text: t(storage.kind === "rest" ? "maintain.text_rest" : "maintain.text_rclone") }),
+    fields, retention, prune,
+    el("p", { class: "muted small", text: t("maintain.reauth") }));
+  withReauth(t("maintain.title", { name: plan.name }), intro, t("action.maintain_run"), async (headers) => {
+    const login = {};
+    for (const [name, input] of Object.entries(inputs)) if (input.value) login[name] = input.value;
+    const body = { login, retention: Boolean(retention && retention.input.checked), prune: prune.input.checked };
+    if (address) body.address = address.value.trim();
+    const answer = await api("POST", `/api/v1/repos/${repo.id}/maintain`, body, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    queuedToast(answer.data.id);
+    await refresh();
+    return "";
+  });
 }
 
 // Create a repository that went missing, once confirmed: never done unasked, the place may
@@ -337,30 +546,39 @@ async function planPage(view, id, tab) {
     view.append(empty("plans", t("plan.not_found")));
     return;
   }
+  const declaredPlan = fromFile("plans", plan.name);
   setHeader(plan.name, ["plans", t("nav.plans")],
-    button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play"),
-    button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
-    button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
-    menu(t("action.more"), [
-      plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
-      plan.forget ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
-      advancedMode() ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
-      [t("action.delete"), "trash", async () => {
+    can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play") : null,
+    declaredPlan || !can("admin") ? null : button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
+    can("restore") ? button(t("action.find_file"), () => findFile(plan.id), "secondary", "search") : null,
+    can("run") ? menu(t("action.more"), [
+      declaredPlan || !can("admin") ? null : plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
+      plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
+      advancedMode() && can("admin") ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
+      declaredPlan || !can("admin") ? null : [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],
-    ]));
+    ]) : null);
+  // Its state next to the way back, in the top bar that stays while the page scrolls.
+  document.getElementById("crumb").append(" ", stateChip(plan.id));
   const banners = document.getElementById("banners");
-  if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
+  if (fromFile("plans", plan.name)) banners.append(fromFileBanner("plan"));
+  // Its storage is a disk that is away: the backups wait for it, not a failure.
+  const onDisk = storageOf(plan.storage);
+  if (onDisk && onDisk.disk_uuid && diskState(onDisk) && !STATE.status.disks[onDisk.id].present) {
+    banners.append(banner("info", t(onDisk.on_plug ? "disk.plan_away_plug" : "disk.plan_away", { name: onDisk.name })));
+  }
+  if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan || !can("admin") ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
   for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {
     banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
-      button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus")));
+      can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
-  const charts = el("div", { class: "grid two" }, card(null, null, el("p", { class: "muted", text: t("message.loading") })));
+  const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);
-  view.append(planHead(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
+  view.append(planHead(plan), planError(plan) || "", runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);

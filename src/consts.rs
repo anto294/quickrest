@@ -115,13 +115,25 @@ pub const WEB_DIR_ENV: &str = "QR_WEB_DIR";
 pub const HEADER_USER: &str = "x-quickrest-user";
 /// Set by the gateway: the client address.
 pub const HEADER_CLIENT: &str = "x-quickrest-client";
+/// A line of the gateway that starts with this goes to the audit log (who changed the people, the tokens, single sign-on; who logged in).
+pub const AUDIT_PREFIX: &str = "AUDIT: ";
+/// Set by the gateway: the roles of the session or token, comma separated (roles.rs).
+pub const HEADER_ROLES: &str = "x-quickrest-roles";
+/// Set by the gateway for a token kept to some plans: their IDs, comma separated.
+pub const HEADER_PLANS: &str = "x-quickrest-plans";
 /// The paths whose requests carry the password again (and a code): the keys, the recovery
 /// kit, a configuration brought back, quickrest's own state taken away or brought back,
-/// and a copy of it removed (the copies are what undoes a mistake).
-pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore|/api/v1/state/(?:export|import)|/api/v1/state/copies/state-[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?(?:/restore)?|/api/v1/update/install|/api/v1/plans/[a-z0-9]{8}/command/write|/api/v1/repos/[a-z0-9]{8}/snapshots/forget)$";
+/// a copy of it removed (the copies are what undoes a mistake), the console's writes,
+/// snapshots deleted, unpinned or made a plan's own, a maintenance.
+pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore|/api/v1/state/(?:export|import)|/api/v1/state/copies/state-[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?(?:/restore)?|/api/v1/update/install|/api/v1/plans/[a-z0-9]{8}/command/write|/api/v1/repos/[a-z0-9]{8}/snapshots/(?:forget|unpin|adopt)|/api/v1/repos/[a-z0-9]{8}/maintain)$";
 /// Where a sealed state is brought in: the one request whose body may be larger.
 pub const STATE_IMPORT_PATH: &str = "/api/v1/state/import";
 /// The largest body of STATE_IMPORT_PATH.
 pub const STATE_MAX_BODY: usize = 8 * 1024 * 1024;
+/// Set by the gateway on a protected request another admin approved: who (four eyes).
+pub const HEADER_APPROVER: &str = "x-quickrest-approved-by";
+/// The core's path where the gateway asks to notify the admins of a request for approval
+/// (the gateway refuses every /api/v1/approvals path from a browser: they are its own).
+pub const APPROVAL_NOTICE_PATH: &str = "/api/v1/approvals/notice";
 /// Set by the gateway on a request whose password (and code) it checked just now.
 pub const HEADER_REAUTH: &str = "x-quickrest-reauth";
