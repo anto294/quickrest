@@ -133,6 +133,11 @@ mod tests {
         let port = listener.local_addr().unwrap().port();
         assert!(wait_for(Some(("127.0.0.1".into(), port)), Duration::from_secs(1), &cancel).await);
         drop(listener);
+        // A port nothing listens on, kept taken: the one just freed could be opened by
+        // another test meanwhile, and would then answer.
+        let taken = tokio::net::TcpSocket::new_v4().unwrap();
+        taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let port = taken.local_addr().unwrap().port();
         assert!(!wait_for(Some(("127.0.0.1".into(), port)), Duration::from_millis(10), &cancel).await);
         assert!(!wait_for(Some(("name.invalid".into(), 1)), Duration::from_millis(10), &cancel).await);
         assert!(wait_for(None, Duration::from_millis(10), &cancel).await);

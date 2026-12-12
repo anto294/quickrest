@@ -119,9 +119,11 @@ def main():
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
+        now = time.time_ns()
         snap = {
             "id": secrets.token_hex(32),
-            "time": time.strftime("%Y-%m-%dT%H:%M:%S.000000000+00:00", time.gmtime()),
+            # To the nanosecond, as restic: two backups in one second are still in their order.
+            "time": time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(now // 10**9)) + ".%09d+00:00" % (now % 10**9),
             "hostname": opts.get("host", ["?"])[0],
             "paths": pos,
             "tags": opts.get("tag", []),
