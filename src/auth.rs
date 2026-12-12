@@ -703,12 +703,13 @@ impl AuthStore {
         self.login(username, password).is_some()
     }
 
-    /// Who an "Authorization: Basic ..." header is; never someone whose second factor is on. Blocking.
+    /// Who an "Authorization: Basic ..." header is; never someone whose second factor is on,
+    /// nor credentials without the ":" between name and password (RFC 7617). Blocking.
     pub fn check_basic(&self, header: &str) -> Option<Identity> {
         let encoded = header.strip_prefix("Basic ")?;
         let decoded = base64::engine::general_purpose::STANDARD.decode(encoded.trim()).ok()?;
         let text = String::from_utf8(decoded).ok()?;
-        let (username, password) = text.split_once(':').unwrap_or((&text, ""));
+        let (username, password) = text.split_once(':')?;
         let who = self.login(username, password)?;
         (!self.totp_enabled(&who.name)).then_some(who)
     }
@@ -1194,6 +1195,8 @@ mod tests {
         assert_eq!(store.check_basic("Basic Ym9iOnNlY3JldC1wYXNz"), Some(owner("bob")));
         assert!(store.check_basic("Basic !!!").is_none());
         assert!(store.check_basic("Bearer x").is_none());
+        // "bob" alone: no ":" and so no password, refused before any check.
+        assert!(store.check_basic("Basic Ym9i").is_none());
         assert!(matches!(
             store.set_credentials("x", "yyyyyyyy", ""),
             Err(AuthError::Code("auth_from_env"))
