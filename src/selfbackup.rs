@@ -7,7 +7,8 @@
 //!
 //! A copy is the state as a JSON file, with a copy of history.db next to it (made whole by
 //! SQLite, while the core runs), in backups/ inside the configuration folder: root's, 0700,
-//! the files 0600, like secrets.json itself. The scheduler makes one on the settings'
+//! the files 0600, like secrets.json itself, and sealed like it when SECRETS_KEY seals the
+//! secrets at rest (sealing.rs). The scheduler makes one on the settings'
 //! schedule and keeps the newest ones; one is made before every import or restore, so a
 //! mistaken one can be undone. A copy can be brought back, with or without its history.
 //!
@@ -22,7 +23,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 
 use regex::Regex;
 use serde_json::{Value, json};
@@ -31,6 +32,7 @@ use crate::config::{self, Config, Problem};
 use crate::consts::VERSION;
 use crate::history::{self, History};
 use crate::recovery::Seal;
+use crate::sealing::{self, STATE_KIND, Sealer};
 use crate::storage;
 use crate::store::Store;
 use crate::vault::Vault;
@@ -101,6 +103,8 @@ pub fn read_document(document: &Value) -> Result<(Config, Value, Vec<Problem>), 
 pub struct Copies {
     /// backups/ of the configuration folder.
     dir: PathBuf,
+    /// What seals the copies, when the secrets at rest are sealed.
+    sealer: Option<Arc<Sealer>>,
 }
 
 // ---------------------------
@@ -111,7 +115,15 @@ impl Copies {
     pub fn new(config_dir: &Path) -> Self {
         Self {
             dir: config_dir.join(COPIES_DIR),
+            sealer: None,
         }
+    }
+
+    /// The copies sealed by sealer, when given.
+    #[must_use]
+    pub fn sealed(mut self, sealer: Option<Arc<Sealer>>) -> Self {
+        self.sealer = sealer;
+        self
     }
 
     /// The folder of the copies.
@@ -173,7 +185,10 @@ impl Copies {
                 return Err(err);
             }
         }
-        let text = serde_json::to_vec_pretty(document).unwrap_or_default();
+        let mut text = serde_json::to_vec_pretty(document).unwrap_or_default();
+        if let Some(sealer) = &self.sealer {
+            text = sealer.seal(STATE_KIND, &text);
+        }
         if let Err(err) = storage::write_atomic(&self.dir.join(format!("{name}.json")), &text) {
             let _ = fs::remove_file(&db);
             return Err(err);
@@ -230,6 +245,11 @@ impl Copies {
         let raw = storage::read_small(&path, MAX_COPY)
             .map_err(|_| "state_invalid")?
             .ok_or("copy_unknown")?;
+        let raw = match (&self.sealer, sealing::is_sealed(&raw)) {
+            (Some(sealer), true) => sealer.open(STATE_KIND, &raw).map_err(|_| "copy_sealed")?,
+            (None, true) => return Err("copy_sealed"),
+            (_, false) => raw,
+        };
         let document: Value = serde_json::from_slice(&raw).map_err(|_| "state_invalid")?;
         read_document(&document)?;
         Ok(document)
@@ -297,7 +317,7 @@ pub fn copy_state(
     keep: Option<usize>,
     spare: Option<&str>,
 ) -> io::Result<(String, usize)> {
-    let copies = Copies::new(&store.dir());
+    let copies = store.copies();
     // The history can be large: the nightly copies leave it out, those made by hand or
     // before a change keep it.
     let history = (reason != "schedule").then_some(history);
@@ -326,6 +346,23 @@ mod tests {
     use super::*;
     use crate::recovery::{SealError, seal_as, unseal_as};
     use crate::store::tests::{local_storage, plan_on, store_in};
+
+    /// Sealed copies are written sealed and read with their key only.
+    #[test]
+    fn sealed_copies_open_with_their_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let document =
+            json!({"format": STATE_FORMAT, "version": STATE_VERSION, "config": {}, "secrets": {"global_password": "g-key"}});
+        let copies = Copies::new(dir.path()).sealed(Some(Arc::new(Sealer::for_tests(1))));
+        let name = copies.make(&document, None).unwrap();
+        let raw = fs::read(dir.path().join(COPIES_DIR).join(format!("{name}.json"))).unwrap();
+        assert!(sealing::is_sealed(&raw) && !String::from_utf8_lossy(&raw).contains("g-key"));
+        assert_eq!(copies.read(&name).unwrap()["secrets"]["global_password"], "g-key");
+        assert_eq!(Copies::new(dir.path()).read(&name).unwrap_err(), "copy_sealed");
+        let other = Copies::new(dir.path()).sealed(Some(Arc::new(Sealer::for_tests(2))));
+        assert_eq!(other.read(&name).unwrap_err(), "copy_sealed");
+        assert_eq!(other.list()[0]["error"], "copy_sealed");
+    }
 
     /// A copy holds the state and the history; it lists, reads, prunes and removes.
     #[tokio::test]

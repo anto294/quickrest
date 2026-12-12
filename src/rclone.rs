@@ -10,6 +10,11 @@
 //! file keeps the token found there for a remote whose token was not changed in the page:
 //! the vault's may be older, and an old refresh token can be refused.
 //!
+//! When the secrets at rest are sealed (sealing.rs), the file is encrypted the way rclone
+//! itself does (`rclone config encryption`: XSalsa20-Poly1305, its key the SHA-256 of the
+//! password), with a password derived from the data key and given to rclone and restic as
+//! RCLONE_CONFIG_PASS: rclone reads it, and writes its refreshed tokens back encrypted.
+//!
 //! The sftp type always gets known_hosts_file (the known_hosts of quickrest's home): without
 //! it rclone accepts any host key. A host must be added there before its remote can work.
 //!
@@ -28,8 +33,11 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use base64::Engine as _;
+use crypto_secretbox::aead::{Aead as _, KeyInit as _};
 use nix::sys::signal::Signal;
 use serde_json::Value;
+use sha2::Digest as _;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
@@ -40,6 +48,12 @@ use crate::providers;
 use crate::restic::Redactor;
 use crate::storage;
 
+/// The head of an encrypted rclone.conf, as rclone writes it.
+const ENCRYPTED_HEAD: &str = "# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\n";
+/// The mark of an encrypted rclone.conf's data.
+const ENCRYPTED_MARK: &str = "RCLONE_ENCRYPT_V0:";
+/// The bytes of a nonce of XSalsa20.
+const XSALSA_NONCE: usize = 24;
 /// A run of rclone takes at most this long.
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// The name of the OAuth token option.
@@ -115,6 +129,59 @@ pub struct Rclone {
     known_hosts: PathBuf,
     /// The configuration folder, where certs::file_of finds a remote's certificates.
     certs_dir: PathBuf,
+    /// The password rclone.conf is encrypted with, when it is.
+    conf_password: Option<String>,
+    /// The password it was encrypted with before, to read its tokens once.
+    old_password: Option<String>,
+}
+
+// ---------------------------
+//   conf_key
+// ---------------------------
+/// The key of an encrypted rclone.conf: SHA-256 of "[password][rclone-config]", as rclone makes it.
+fn conf_key(password: &str) -> crypto_secretbox::Key {
+    let digest = sha2::Sha256::digest(format!("[{password}][rclone-config]").as_bytes());
+    crypto_secretbox::Key::clone_from_slice(&digest)
+}
+
+// ---------------------------
+//   encrypt_conf
+// ---------------------------
+/// The text of rclone.conf encrypted with password, as `rclone config encryption` writes it.
+pub fn encrypt_conf(plain: &[u8], password: &str) -> Vec<u8> {
+    let nonce = crate::random::bytes(XSALSA_NONCE);
+    let sealed = crypto_secretbox::XSalsa20Poly1305::new(&conf_key(password))
+        .encrypt(crypto_secretbox::Nonce::from_slice(&nonce), plain)
+        .unwrap_or_default();
+    let data = base64::engine::general_purpose::STANDARD.encode([nonce, sealed].concat());
+    format!("{ENCRYPTED_HEAD}{data}\n").into_bytes()
+}
+
+// ---------------------------
+//   decrypt_conf
+// ---------------------------
+/// The text of an encrypted rclone.conf, opened with password: None when it is not one, or
+/// not of this password.
+pub fn decrypt_conf(data: &[u8], password: &str) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(data).ok()?;
+    let (_, encoded) = text.split_once(ENCRYPTED_MARK)?;
+    let encoded: String = encoded.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let boxed = base64::engine::general_purpose::STANDARD.decode(encoded).ok()?;
+    if boxed.len() < XSALSA_NONCE {
+        return None;
+    }
+    let (nonce, sealed) = boxed.split_at(XSALSA_NONCE);
+    crypto_secretbox::XSalsa20Poly1305::new(&conf_key(password))
+        .decrypt(crypto_secretbox::Nonce::from_slice(nonce), sealed)
+        .ok()
+}
+
+// ---------------------------
+//   is_encrypted_conf
+// ---------------------------
+/// Whether the text of rclone.conf is encrypted.
+fn is_encrypted_conf(data: &[u8]) -> bool {
+    String::from_utf8_lossy(data).lines().any(|l| l.trim() == ENCRYPTED_MARK)
 }
 
 // ---------------------------
@@ -130,7 +197,18 @@ impl Rclone {
             conf,
             known_hosts,
             certs_dir: PathBuf::new(),
+            conf_password: None,
+            old_password: None,
         }
+    }
+
+    /// Encrypt rclone.conf with password (rclone and restic get it as RCLONE_CONFIG_PASS in
+    /// their environment); read it once with old, the password of before, when it changed.
+    #[must_use]
+    pub fn conf_passwords(mut self, password: Option<String>, old: Option<String>) -> Self {
+        self.conf_password = password;
+        self.old_password = old;
+        self
     }
 
     /// Find the certificates of the remotes that have some in dir (the configuration folder).
@@ -191,6 +269,10 @@ impl Rclone {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
+        // An empty value takes the variable away.
+        for (name, _) in more_env.iter().filter(|(_, v)| v.is_empty()) {
+            command.env_remove(name);
+        }
         new_session(&mut command);
         if stdin.is_some() {
             command.stdin(std::process::Stdio::piped());
@@ -272,8 +354,12 @@ impl Rclone {
             }
             text.push('\n');
         }
+        let bytes = match &self.conf_password {
+            Some(password) => encrypt_conf(text.as_bytes(), password),
+            None => text.into_bytes(),
+        };
         let conf = self.conf.clone();
-        tokio::task::spawn_blocking(move || storage::write_atomic(&conf, text.as_bytes()))
+        tokio::task::spawn_blocking(move || storage::write_atomic(&conf, &bytes))
             .await
             .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))?
             .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))
@@ -281,9 +367,19 @@ impl Rclone {
 
     /// The OAuth token of each remote in the current file (rclone may have refreshed them).
     pub fn tokens(&self) -> BTreeMap<String, String> {
-        let Ok(Some(data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
+        let Ok(Some(mut data)) = storage::read_small(&self.conf, OUTPUT_LIMIT) else {
             return BTreeMap::new();
         };
+        if is_encrypted_conf(&data) {
+            let Some(plain) = [&self.conf_password, &self.old_password]
+                .into_iter()
+                .flatten()
+                .find_map(|password| decrypt_conf(&data, password))
+            else {
+                return BTreeMap::new();
+            };
+            data = plain;
+        }
         let mut tokens = BTreeMap::new();
         let mut section = String::new();
         for line in String::from_utf8_lossy(&data).lines() {
@@ -506,7 +602,8 @@ impl Rclone {
                     &file_text,
                 ],
                 Some(answer.as_bytes()),
-                &[("QR_ARGS_STDIN", "1")],
+                // A file of its own, read back here: never encrypted.
+                &[("QR_ARGS_STDIN", "1"), ("RCLONE_CONFIG_PASS", "")],
             )
             .await;
         let read = tokio::fs::read_to_string(&file).await.unwrap_or_default();
@@ -595,6 +692,55 @@ pub mod tests {
         let mut files = vec![file];
         files.extend(crate::certs::system_bundle());
         assert_eq!(env[0].1, files.join(","));
+    }
+
+    /// rclone.conf encrypted as rclone does: a file rclone 1.76 encrypted opens, ours open
+    /// with their password only.
+    #[test]
+    fn encrypts_as_rclone_does() {
+        let by_rclone = b"# Encrypted rclone configuration File\n\nRCLONE_ENCRYPT_V0:\nVDKVTHCbB2Xr7YjtgD1U/KdW3gBqKJtY4AJCsgVOkc8IX9petguZv9QcSu0c65shV0HZJiidRKGK+aY9SQ==\n";
+        assert!(is_encrypted_conf(by_rclone));
+        assert_eq!(decrypt_conf(by_rclone, "test-pass").unwrap(), b"[mem]\ntype = memory\n\n");
+        assert!(decrypt_conf(by_rclone, "wrong").is_none());
+        let ours = encrypt_conf(b"[a]\ntype = local\n", "p");
+        assert!(ours.starts_with(ENCRYPTED_HEAD.as_bytes()));
+        assert_ne!(ours, encrypt_conf(b"[a]\ntype = local\n", "p"));
+        assert_eq!(decrypt_conf(&ours, "p").unwrap(), b"[a]\ntype = local\n");
+        assert!(decrypt_conf(&ours, "q").is_none());
+        assert!(!is_encrypted_conf(b"[a]\ntype = local\n"));
+        assert!(decrypt_conf(b"RCLONE_ENCRYPT_V0:\nAAAA\n", "p").is_none());
+    }
+
+    /// An encrypted file is written encrypted; its tokens are read with the password, or the
+    /// old one once, and the file of before (plain) still gives its tokens.
+    #[tokio::test]
+    async fn writes_an_encrypted_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut drive = remote("drive000", "drive000", "drive");
+        drive.secret_names = vec![TOKEN.into()];
+        let secrets: BTreeMap<String, BTreeMap<String, String>> = [(
+            "drive000".to_string(),
+            [(TOKEN.to_string(), "{\"t\":1}".to_string())].into_iter().collect(),
+        )]
+        .into_iter()
+        .collect();
+        let plain = fake_rclone(dir.path());
+        plain
+            .write(std::slice::from_ref(&drive), &secrets, &BTreeSet::new())
+            .await
+            .unwrap();
+        let sealed = fake_rclone(dir.path()).conf_passwords(Some("new".into()), None);
+        assert_eq!(sealed.tokens()["drive000"], "{\"t\":1}");
+        sealed
+            .write(std::slice::from_ref(&drive), &secrets, &BTreeSet::new())
+            .await
+            .unwrap();
+        let raw = std::fs::read(&sealed.conf).unwrap();
+        assert!(is_encrypted_conf(&raw) && !String::from_utf8_lossy(&raw).contains("drive"));
+        assert_eq!(sealed.tokens()["drive000"], "{\"t\":1}");
+        assert!(plain.tokens().is_empty());
+        let moved = fake_rclone(dir.path()).conf_passwords(None, Some("new".into()));
+        assert_eq!(moved.tokens()["drive000"], "{\"t\":1}");
     }
 
     #[tokio::test]

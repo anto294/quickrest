@@ -39,6 +39,8 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `fssnap.rs` | Backups from snapshots of the filesystem (ZFS, btrfs), bound over the folders in restic's own mount namespace |
 | `appendonly.rs` | Whether a REST server refuses deletions (append-only), asked without deleting anything |
 | `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
+| `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
+| `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |

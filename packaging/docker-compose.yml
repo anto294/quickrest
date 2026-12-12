@@ -12,6 +12,10 @@ services:
       TZ: Europe/Rome
       # Networks allowed to reach the port (private networks by default).
       # WEBUI_ALLOW: 192.168.1.0/24
+      # Seal the secrets at rest with the key of a secret (head -c 32 /dev/urandom > quickrest-secrets.key),
+      # with the secrets: lines below.
+      # SECRETS_KEY: file:/run/secrets/quickrest-secrets
+    # secrets: [quickrest-secrets]
     volumes:
       - ./config:/config
       - /home:/source/home:ro
@@ -26,3 +30,6 @@ services:
     read_only: true
     tmpfs:
       - /tmp
+# secrets:
+#   quickrest-secrets:
+#     file: ./quickrest-secrets.key

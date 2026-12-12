@@ -466,7 +466,71 @@ function securityPane(pane) {
     settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction)))));
 }
 
-// The keys: the global key and the recovery kit.
+// ---------------------------
+//   Secrets at rest
+// ---------------------------
+
+// How to seal the secrets at rest, by method: the commands to run on the machine, as root.
+const SEALING_STEPS = {
+  tpm: [
+    "systemd-creds has-tpm2",
+    "install -d -m 0700 /etc/credstore.encrypted\nhead -c 32 /dev/urandom | systemd-creds encrypt --with-key=auto --name=quickrest-secrets - /etc/credstore.encrypted/quickrest-secrets",
+    "mkdir -p /etc/systemd/system/quickrest.service.d\ncat > /etc/systemd/system/quickrest.service.d/secrets.conf <<'EOF'\n[Service]\nLoadCredentialEncrypted=quickrest-secrets:/etc/credstore.encrypted/quickrest-secrets\nEnvironment=SECRETS_KEY=systemd-creds\nEOF\nsystemctl daemon-reload\nsystemctl restart quickrest",
+  ],
+  file: [
+    "umask 077\nhead -c 32 /dev/urandom > quickrest-secrets.key",
+    "services:\n  quickrest:\n    environment:\n      SECRETS_KEY: file:/run/secrets/quickrest-secrets\n    secrets:\n      - quickrest-secrets\nsecrets:\n  quickrest-secrets:\n    file: ./quickrest-secrets.key",
+    "docker compose up -d",
+  ],
+  vault: [
+    "vault secrets enable transit\nvault write -f transit/keys/quickrest\nvault policy write quickrest - <<'EOF'\npath \"transit/encrypt/quickrest\" { capabilities = [\"update\"] }\npath \"transit/decrypt/quickrest\" { capabilities = [\"update\"] }\npath \"transit/rewrap/quickrest\" { capabilities = [\"update\"] }\nEOF",
+    "vault auth enable approle\nvault write auth/approle/role/quickrest token_policies=quickrest token_ttl=5m\nvault read -field=role_id auth/approle/role/quickrest/role-id\n(umask 077; vault write -f -field=secret_id auth/approle/role/quickrest/secret-id > /etc/quickrest/vault-secret-id)",
+    "cat >> /etc/quickrest/env <<'EOF'\nSECRETS_KEY=vault\nVAULT_ADDR=https://vault.example.com:8200\nVAULT_ROLE_ID=<role_id>\nVAULT_SECRET_ID_FILE=/etc/quickrest/vault-secret-id\nEOF\nsystemctl restart quickrest",
+  ],
+};
+
+// Where the key of the secrets at rest comes from, in words; null when they are not sealed.
+function sealedText(source) {
+  if (!source) return null;
+  if (source.kind === "systemd-creds") return t("sealing.with_creds");
+  if (source.kind === "file") return t("sealing.with_file", { path: source.path });
+  return t("sealing.with_vault", { key: `${source.mount}/${source.key}`, addr: source.addr });
+}
+
+// A step: its text, then its commands with a copy button.
+function sealingStep(text, command) {
+  return el("div", { class: "stack" },
+    el("p", { text }),
+    el("pre", { class: "log", text: command }),
+    el("div", { class: "actions" }, button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary small", "copy")));
+}
+
+// How to seal the secrets at rest: one tab a method, each its steps.
+function sealingDialog() {
+  const pane = (method) => (node) => node.append(el("div", { class: "stack" },
+    el("p", { class: "muted", text: t(`sealing.${method}_intro`) }),
+    ...SEALING_STEPS[method].map((command, i) => sealingStep(t(`sealing.${method}_step${i + 1}`), command)),
+    el("p", { class: "muted small", text: t(`sealing.${method}_after`) })));
+  openDialog(t("sealing.how_title"), el("div", { class: "stack" },
+    banner("warning", t("sealing.kit_first")),
+    tabs([
+      ["tpm", t("sealing.tab_tpm"), pane("tpm")],
+      ["file", t("sealing.tab_file"), pane("file")],
+      ["vault", t("sealing.tab_vault"), pane("vault")],
+    ], "tpm"),
+    el("p", { class: "muted small", text: t("sealing.undo") })));
+}
+
+// The secrets at rest: sealed or not, and how.
+function sealingRow() {
+  const sealed = sealedText(STATE.config.settings.sealed_with);
+  const state = sealed
+    ? el("span", { class: "state ok" }, icon("shield"), t("sealing.sealed"))
+    : el("span", { class: "state late", text: t("sealing.not_sealed") });
+  return settingRow(t("sealing.title"), sealed || t("sealing.help"), inline(state, button(t(sealed ? "action.how_change" : "action.how_seal"), sealingDialog, "secondary small", "security")));
+}
+
+// The keys: the global key, the recovery kit and the secrets at rest.
 function keysPane(pane) {
   const set = STATE.config.settings.global_key_set;
   const kit = (STATE.status && STATE.status.recovery_kit) || {};
@@ -486,7 +550,8 @@ function keysPane(pane) {
       settingRow(t("key.global_title"), set ? t("help.key_global_short") : t("help.global_key_first"), inline(keyState, reveal, change))),
     settingGroup("shield", t("kit.title"),
       settingRow(t("kit.title"), t("kit.help"), inline(kitState, button(t("action.show_kit"), showRecoveryKit, "secondary small", "shield"))),
-      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : "")));
+      (kit.missing_recovery_keys || []).length ? banner("warning", t("kit.missing_recovery", { names: kit.missing_recovery_keys.map(repoName).join(", ") })) : ""),
+    settingGroup("security", t("sealing.title"), sealingRow())));
 }
 
 // ---------------------------

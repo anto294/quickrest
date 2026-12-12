@@ -246,6 +246,11 @@ impl Store {
         state.config = Arc::new(config);
     }
 
+    /// The copies of the state, sealed as the vault is.
+    pub fn copies(&self) -> crate::selfbackup::Copies {
+        crate::selfbackup::Copies::new(&self.dir()).sealed(self.read().vault.sealer())
+    }
+
     /// A copy of the vault in force.
     pub fn vault(&self) -> Vault {
         self.read().vault.clone()
@@ -418,6 +423,8 @@ impl Store {
         let mut settings = serde_json::to_value(&config.settings).unwrap_or_default();
         settings["notify_set"] = json!(!vault.notify_url().is_empty());
         settings["email_password_set"] = json!(!vault.email_password().is_empty());
+        // Where the key of the secrets at rest comes from (never the key), null when not sealed.
+        settings["sealed_with"] = vault.sealer().map_or(Value::Null, |s| s.source().clone());
         settings["global_key_set"] = json!(!vault.global_password().is_empty());
         json!({
             "settings": settings,

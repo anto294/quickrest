@@ -106,7 +106,10 @@ fn engine_path(env: &Env, program: &Path) -> Result<String, String> {
 //   build
 // ---------------------------
 /// Build the core and its gateway from the environment; program runs the gateway (the binary itself).
-pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
+///
+/// The secrets at rest are opened (and sealed, or unsealed, as SECRETS_KEY asks) before
+/// anything reads them: without their key the core does not start.
+pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
     let config_dir = path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
     let config_dir = folder(config_dir, logs);
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
@@ -121,6 +124,7 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     if let Some(parent) = rclone_conf.parent() {
         folder(parent.to_path_buf(), logs);
     }
+    let settled = crate::sealing::settle(env, &config_dir, &log).await?;
     let tmp = folder(config_dir.join(TMP_DIR), logs);
     let staging = folder(path_of(env, "STAGING_DIR", config_dir.join(STAGING_DIR)), logs);
     let host = match env_text(env, "BACKUP_HOST") {
@@ -145,6 +149,12 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     if let Some(tz) = env.get("TZ").filter(|t| !t.is_empty()) {
         base_env.insert("TZ".into(), tz.clone());
     }
+    // rclone.conf encrypted with the data key: rclone reads it (restic's rclone too), never asks.
+    let rclone_password = settled.sealer.as_ref().map(|s| s.rclone_password());
+    if let Some(password) = &rclone_password {
+        base_env.insert("RCLONE_CONFIG_PASS".into(), password.clone());
+        base_env.insert("RCLONE_ASK_PASSWORD".into(), "false".into());
+    }
     let restic_log = Arc::clone(logs);
     let engine_bin = engine_path(env, program)?;
     let restic = Arc::new(
@@ -158,13 +168,14 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
     let rclone = Arc::new(
         Rclone::new(&engine_bin, base_env, rclone_conf, home.join(".ssh/known_hosts"))
             .engine()
-            .certs(config_dir.clone()),
+            .certs(config_dir.clone())
+            .conf_passwords(rclone_password, settled.old_rclone_password),
     );
     let history =
         Arc::new(History::open(&config_dir.join(HISTORY_DB)).map_err(|err| format!("cannot open {HISTORY_DB}: {err}"))?);
     let store = Arc::new(Store::new(
         &config_dir.join(CONFIG_FILE),
-        Vault::new(&config_dir.join(SECRETS_FILE)),
+        Vault::open(&config_dir.join(SECRETS_FILE), settled.sealer),
         roots,
         hooks_dir,
         Arc::clone(&history),
@@ -366,7 +377,7 @@ mod tests {
         .collect();
         let logs = LogBuffer::new(500, false);
         // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
-        let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
+        let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         assert_eq!(core.parts.host, "box");
         let socket = core.socket.clone().unwrap();
         assert!(config.join("web").is_dir());
@@ -412,14 +423,14 @@ mod tests {
             "/a b/engine".into(),
         ] {
             env.insert("ENGINE_BIN".into(), bad);
-            assert!(build(&env, &logs, Path::new("/bin/true")).is_err());
+            assert!(build(&env, &logs, Path::new("/bin/true")).await.is_err());
         }
         env.remove("ENGINE_BIN");
-        assert!(build(&env, &logs, &open.join("quickrest")).is_err());
+        assert!(build(&env, &logs, &open.join("quickrest")).await.is_err());
         // A missing engine is reported.
         env.insert("ENGINE_BIN".into(), "/nonexistent/quickrest-engine".into());
         env.insert("CONFIG_DIR".into(), dir.path().join("other").to_string_lossy().into_owned());
-        let core = build(&env, &logs, Path::new("/bin/true")).unwrap();
+        let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         let codes: Vec<String> = startup_checks(&core.parts)
             .await
             .iter()

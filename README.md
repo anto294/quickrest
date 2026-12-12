@@ -132,6 +132,8 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |
 | `AUDIT_SYSLOG` | unset | Syslog server every line of the audit also goes to, for a SIEM: `udp://host:514`, `tcp://host:601` or `tls://host:6514` (RFC 5424; TLS checked against the system's certificate authorities) |
+| `SECRETS_KEY` | unset | Seal the secrets at rest (secrets.json, the copies of the state, rclone.conf) with a key kept elsewhere: `systemd-creds` (the service's credential `quickrest-secrets`, sealed by the TPM2 with `systemd-creds encrypt`), `file:/path` (a Docker or Kubernetes secret: 32 random bytes or more), `vault` (HashiCorp Vault's or OpenBao's transit engine), `none` to unseal. Unset, the files stay as they are. Settings, Keys shows the steps |
+| `VAULT_ADDR` | unset | For `SECRETS_KEY=vault`: Vault's address (https, or http to this machine only). With `VAULT_TOKEN_FILE`, or `VAULT_ROLE_ID` and `VAULT_SECRET_ID_FILE` (an AppRole: its token is revoked once the key is had); a file named without a leading `/` is a systemd credential. Optional: `VAULT_TRANSIT_MOUNT` (`transit`), `VAULT_TRANSIT_KEY` (`quickrest`), `VAULT_NAMESPACE`, `VAULT_AUTH_MOUNT` (`approle`), `VAULT_CACERT` |
 | `LOG_FILE` | unset (`/var/log/quickrest/quickrest.log` in the packages) | File the log is also written to, `0640` with group `adm`; reopened when logrotate moves it |
 | `METRICS_TOKEN` | unset | Bearer token for `/metrics` (24 characters or more) |
 | `UPDATE_CHECK` | `true` | Ask GitHub once a day for the latest release, and say in the page when a newer one is out |

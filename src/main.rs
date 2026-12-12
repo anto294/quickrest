@@ -99,6 +99,6 @@ async fn run_core(env: &Env, stop: CancellationToken) -> Result<(), String> {
     if let Some(destination) = audit_syslog(env)? {
         logs.forward_audit(quickrest::syslog::start(destination));
     }
-    let core = core::build(env, &logs, &program)?;
+    let core = core::build(env, &logs, &program).await?;
     core::serve(core, stop).await
 }

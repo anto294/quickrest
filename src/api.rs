@@ -54,7 +54,7 @@ use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
 use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
-use crate::selfbackup::{self, Copies, STATE_SEAL};
+use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
 use crate::updates::Updates;
 
@@ -2636,7 +2636,7 @@ async fn post_state_export(State(app): State<App>, body: Bytes) -> Response {
     let what = copy.clone();
     let sealed = blocking(move || {
         let document = match &what {
-            Some(name) => Copies::new(&store.dir()).read(name)?,
+            Some(name) => store.copies().read(name)?,
             None => store.state_document(&host, "export"),
         };
         Ok::<_, &'static str>(recovery::seal_as(&STATE_SEAL, &document, &passphrase))
@@ -2710,7 +2710,7 @@ async fn post_state_import(State(app): State<App>, body: Bytes) -> Response {
 // ---------------------------
 /// The copies of the state, newest first, and where they are.
 async fn get_state_copies(State(app): State<App>) -> Response {
-    let copies = Copies::new(&app.parts.store.dir());
+    let copies = app.parts.store.copies();
     let dir = copies.dir().display().to_string();
     match blocking(move || copies.list()).await {
         Ok(list) => Json(json!({"dir": dir, "copies": list})).into_response(),
@@ -2747,7 +2747,7 @@ async fn post_state_copy(State(app): State<App>) -> Response {
 /// Remove a copy of the state.
 async fn delete_state_copy(State(app): State<App>, Path(name): Path<String>) -> Response {
     let parts = Arc::clone(&app.parts);
-    let copies = Copies::new(&parts.store.dir());
+    let copies = parts.store.copies();
     let target = name.clone();
     match blocking(move || copies.remove(&target)).await {
         Ok(Ok(true)) => {
@@ -2780,7 +2780,7 @@ async fn post_state_copy_restore(State(app): State<App>, Path(name): Path<String
         Ok(hold) => hold,
         Err(busy) => return busy,
     };
-    let copies = Copies::new(&parts.store.dir());
+    let copies = parts.store.copies();
     let (reader, target) = (copies.clone(), name.clone());
     let document = match blocking(move || reader.read(&target)).await {
         Ok(Ok(document)) => document,
@@ -4294,7 +4294,7 @@ pub mod tests {
         assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
         assert_eq!(core.parts.store.config().plans.len(), 2);
         // A history that does not open stops the restore before anything changes.
-        let copies = Copies::new(&core.parts.store.dir());
+        let copies = core.parts.store.copies();
         std::fs::write(copies.history_path(&manual).unwrap(), "not a database").unwrap();
         let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_history_invalid")));
