@@ -698,7 +698,9 @@ async function planEditorPage(view, template = "") {
     back.hidden = current === 0;
     next.hidden = current === steps.length - 1;
     save.hidden = saveRun.hidden = current !== steps.length - 1;
-    body.focus();
+    // The keyboard on the step; the page scrolled to it only from another step (the new page
+    // stays at its top).
+    body.focus({ preventScroll: seen.size === 1 });
   };
   const finish = async (run) => {
     errorBox.textContent = "";
