@@ -33,6 +33,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
+| `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |

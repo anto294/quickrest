@@ -48,6 +48,7 @@ function approvalWhat(a) {
   if (what === "tokens" && a.method === "DELETE") return named("token_revoke", { id });
   if (what === "oidc") return named(a.method === "DELETE" ? "sso_off" : "sso");
   if (what === "approvals" && id === "settings") return named("four_eyes_off");
+  if (what === "settings") return named("delete_delay", { delay: delayText(body.delete_delay) });
   return `${a.method} ${a.path}`;
 }
 

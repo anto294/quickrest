@@ -301,8 +301,9 @@ def main():
         keep_last = int(opts.get("keep-last", ["0"])[0] or 0)
         keep = mine[-keep_last:] if keep_last else mine
         remove = [s for s in mine if s not in keep]
-        data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
-        save(folder, data)
+        if "dry-run" not in opts:
+            data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
+            save(folder, data)
         out([{"tags": None, "host": "", "paths": None, "keep": keep, "remove": remove or None, "reasons": []}])
     elif command == "copy":
         source_folder, source = load(os.environ["RESTIC_FROM_REPOSITORY"], os.environ.get("RESTIC_FROM_PASSWORD", ""))

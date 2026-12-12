@@ -118,6 +118,7 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/calendar"
             | "/api/v1/disks"
             | "/api/v1/system"
+            | "/api/v1/deletions"
             | "/api/v1/repos/{repo}/snapshots",
         ) => Need::View,
         (
@@ -128,9 +129,14 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/repos/{repo}/download",
         )
         | ("POST", "/api/v1/repos/{repo}/restore") => Need::Restore,
-        ("POST", "/api/v1/storages/{storage}/test" | "/api/v1/repos/{repo}/test" | "/api/v1/operations/{op}/cancel") => {
-            Need::Run
-        }
+        // Keeping a snapshot that waits to be deleted deletes nothing.
+        (
+            "POST",
+            "/api/v1/storages/{storage}/test"
+            | "/api/v1/repos/{repo}/test"
+            | "/api/v1/operations/{op}/cancel"
+            | "/api/v1/deletions/keep",
+        ) => Need::Run,
         // A backup now and the plan's retention; the console is for admins (it reads files).
         ("POST", "/api/v1/plans/{plan}/{op}") if matches!(last, "run" | "forget") => Need::Run,
         // A new recovery key changes the keys of the repository.

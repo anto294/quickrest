@@ -232,6 +232,7 @@ async function render() {
   if (!STATE.config) return;
   await VIEWS[STATE.route.name](view);
   approvalsBanner();
+  deletionsBanner();
 }
 
 // For an admin, under the bell: requests of others wait for an approval.
@@ -260,6 +261,7 @@ async function tick() {
   const readBefore = declared() && declared().at;
   const waitingBefore = STATE.auth && STATE.auth.approvals_waiting;
   await Promise.all([loadStatus(), STATE.auth && STATE.auth.four_eyes ? loadAuth() : null]);
+  deletionsBanner();
   if (STATE.auth && STATE.auth.approvals_waiting !== waitingBefore) {
     drawNav();
     approvalsBanner();

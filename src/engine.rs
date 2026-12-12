@@ -71,7 +71,8 @@ use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePer
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, CONFIG_TAG, Plan, Repo};
-use crate::consts::{SOURCE_HOOK, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::consts::{SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
 use crate::keys;
 use crate::notify;
@@ -426,6 +427,9 @@ type Shared = OwnedRwLockReadGuard<()>;
 type Exclusive = OwnedRwLockWriteGuard<()>;
 /// Called with each operation that ended.
 pub type OnDone = Box<dyn Fn(&Operation) + Send + Sync>;
+/// Called when snapshots of a repository start to wait to be deleted: its name, how many,
+/// and when they are due (the notification).
+pub type OnDelayed = Box<dyn Fn(&str, usize, i64) + Send + Sync>;
 
 // ---------------------------
 //   Engine
@@ -448,6 +452,12 @@ pub struct Engine {
     pub protect_snapshots: bool,
     /// Called with each operation that ended.
     on_done: Mutex<Option<OnDone>>,
+    /// Called when snapshots start to wait to be deleted.
+    on_delayed: Mutex<Option<OnDelayed>>,
+    /// The deletions that wait (settings.delete_delay).
+    pub deletions: Deletions,
+    /// DELETE_DELAY_HOURS: the delay, over the setting's.
+    delay_forced: OnceLock<i64>,
     /// The queued and running operations.
     active: Mutex<BTreeMap<i64, Arc<Operation>>>,
     /// The lock of each repository.
@@ -504,6 +514,13 @@ impl Engine {
         protect_snapshots: bool,
     ) -> Arc<Self> {
         let size = store.config().settings.max_concurrent;
+        let (deletions, problem) = Deletions::open(&store.dir());
+        if let Some(problem) = problem {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: the list of deletions that wait cannot be read, it was set aside: {problem}"),
+            );
+        }
         Arc::new(Self {
             history: Arc::clone(&store.history),
             store,
@@ -513,6 +530,9 @@ impl Engine {
             tmp_dir,
             protect_snapshots,
             on_done: Mutex::new(None),
+            on_delayed: Mutex::new(None),
+            deletions,
+            delay_forced: OnceLock::new(),
             active: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
@@ -655,6 +675,34 @@ impl Engine {
     /// Call on_done with each operation that ended (the notifications).
     pub fn set_on_done(&self, on_done: OnDone) {
         *lock(&self.on_done) = Some(on_done);
+    }
+
+    /// Call on_delayed when snapshots start to wait to be deleted (the notifications).
+    pub fn set_on_delayed(&self, on_delayed: OnDelayed) {
+        *lock(&self.on_delayed) = Some(on_delayed);
+    }
+
+    /// Say that count snapshots of a repository wait to be deleted until due.
+    pub fn delayed(&self, repo: &Repo, count: usize, due: i64) {
+        if let Some(on_delayed) = lock(&self.on_delayed).as_ref() {
+            on_delayed(&repo.name, count, due);
+        }
+    }
+
+    /// Set the delay of deletions from DELETE_DELAY_HOURS: the page cannot change it then.
+    pub fn force_delete_delay(&self, hours: i64) {
+        let _ = self.delay_forced.set(hours.clamp(0, MAX_DELAY_HOURS));
+    }
+
+    /// The delay set by DELETE_DELAY_HOURS, if any.
+    pub fn delete_delay_forced(&self) -> Option<i64> {
+        self.delay_forced.get().copied()
+    }
+
+    /// How long a deletion of snapshots waits, in hours (0: none).
+    pub fn delete_delay(&self) -> i64 {
+        self.delete_delay_forced()
+            .unwrap_or_else(|| self.store.config().settings.delete_delay)
     }
 
     /// Tell which disks plugged in when needed are there.
@@ -1091,7 +1139,7 @@ impl Engine {
     /// Why nothing may be removed from a repository here: snapshots_protected
     /// (PROTECT_SNAPSHOTS), storage_append_only (its storage refuses deletions); None when
     /// its snapshots may be forgotten and its packs pruned.
-    fn keeps_all(&self, repo: &Repo) -> Option<&'static str> {
+    pub fn keeps_all(&self, repo: &Repo) -> Option<&'static str> {
         if self.protect_snapshots {
             return Some("snapshots_protected");
         }
@@ -1654,7 +1702,7 @@ impl Engine {
         } else if forget {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             op.phase("retention");
-            let removed = self.forget(op, plan, target).await?;
+            let removed = self.forget(op, plan, repo, target).await?;
             op.summary(|s| {
                 s.insert("forgot".into(), json!(removed));
             });
@@ -1701,7 +1749,7 @@ impl Engine {
                 }
                 if forget && self.keeps_all(&replica).is_none() {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;
-                    self.forget(op, plan, &replica_target).await?;
+                    self.forget(op, plan, &replica, &replica_target).await?;
                 }
                 self.save_config(op, &replica, &replica_target).await?;
                 self.tested(&replica, true, "").await;
@@ -1855,7 +1903,12 @@ impl Engine {
     }
 
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    async fn forget(&self, op: &Operation, plan: &Plan, target: &Target) -> OpResult<u64> {
+    /// With deletions that wait (or some written down before), delayed_forget does it.
+    async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        let delay = self.delete_delay();
+        if delay > 0 || self.deletions.has(&repo.id) {
+            return self.delayed_forget(op, plan, repo, target, delay).await;
+        }
         let mut args = vec![
             "forget".to_string(),
             "--json".into(),
@@ -1885,27 +1938,141 @@ impl Engine {
         Ok(removed)
     }
 
+    /// The retention when deletions wait: what restic would remove (a dry run) is written
+    /// down, due delay hours from now; only what waited its time, and was not kept, is
+    /// forgotten. How many were removed; the summary says how many wait.
+    async fn delayed_forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target, delay: i64) -> OpResult<u64> {
+        let mut args = vec![
+            "forget".to_string(),
+            "--json".into(),
+            "--dry-run".into(),
+            format!("--tag={}", plan.tag()),
+            "--group-by=".into(),
+        ];
+        args.extend(plan.retention.args());
+        let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(
+                &code_of(outcome.exit_code, "forget_failed"),
+                &outcome.error_text(),
+            ));
+        }
+        let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
+        let remove: Vec<String> = groups
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.get("remove").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let now = now_seconds();
+        let marked = self
+            .deletions
+            .retention(&repo.id, &plan.id, &remove, now, delay)
+            .await
+            .map_err(|failure| OpError::failed(failure.code, &failure.text))?;
+        if !marked.now.is_empty() {
+            let mut args = vec!["forget".to_string(), "--".into()];
+            args.extend(marked.now.iter().cloned());
+            self.restic(op, target, &args, None, None).await?;
+            if let Err(err) = self.deletions.done(&repo.id, &marked.now).await {
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+            }
+        }
+        let removed = marked.now.len() as u64;
+        let text = match marked.next {
+            Some(next) => format!(
+                "Retention: {removed} snapshots removed, {} waiting to be deleted (the first after {})",
+                marked.waiting,
+                local_time(next)
+            ),
+            None => format!("Retention: {removed} snapshots removed"),
+        };
+        self.log(op, &text, SOURCE_RESTIC);
+        if marked.added > 0 && delay > 0 {
+            self.delayed(repo, marked.added, now + delay * 3600);
+        }
+        op.summary(|s| {
+            s.insert("delayed".into(), json!(marked.waiting));
+        });
+        Ok(removed)
+    }
+
+    /// Of the snapshots ids that a queued deletion names, those still to delete: their wait
+    /// is over, nobody kept them, and they are in the repository (the deletions of those
+    /// gone end here).
+    async fn chosen_due(&self, op: &Operation, repo: &Repo, target: &Target, ids: &[String]) -> OpResult<Vec<String>> {
+        let due: Vec<String> = self
+            .deletions
+            .chosen_due(&repo.id, now_seconds())
+            .into_iter()
+            .filter(|d| ids.iter().any(|i| same_snapshot(d, i)))
+            .collect();
+        if due.is_empty() {
+            return Ok(due);
+        }
+        let listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        let there: Vec<&str> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .collect();
+        let (present, gone): (Vec<String>, Vec<String>) =
+            due.into_iter().partition(|d| there.iter().any(|t| same_snapshot(d, t)));
+        if !gone.is_empty() {
+            self.log(
+                op,
+                &format!("{} snapshots to delete are no longer there", gone.len()),
+                SOURCE_RESTIC,
+            );
+            if let Err(err) = self.deletions.done(&repo.id, &gone).await {
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+            }
+        }
+        Ok(present)
+    }
+
     // ---- other operations ----
 
-    /// forget with a plan's retention, alone; or of the snapshots chosen in the page (params snapshots).
+    /// forget with a plan's retention, alone; or of the snapshots chosen in the page (params
+    /// snapshots), at once, or when they waited their time (params delayed: those not kept).
     async fn forget_op(&self, op: &Operation) -> OpResult<()> {
         if self.protect_snapshots {
             return Err(OpError::failed("snapshots_protected", ""));
         }
-        let chosen: Option<Vec<String>> = lock(&op.params)
+        let params = lock(&op.params).clone();
+        let chosen: Option<Vec<String>> = params
             .get("snapshots")
             .and_then(Value::as_array)
             .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect());
         if let Some(ids) = chosen {
+            let delayed = params.get("delayed").and_then(Value::as_bool).unwrap_or(false);
+            // Deletions wait: one chosen in the page is written down first (the API does).
+            if !delayed && self.delete_delay() > 0 {
+                return Err(OpError::failed("deletions_delayed", ""));
+            }
             let (repo, target) = self.repo(&op.repo)?;
             if let Some(code) = self.keeps_all(&repo) {
                 return Err(OpError::failed(code, ""));
             }
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             self.start(op);
-            let mut args = vec!["forget".to_string(), "--".into()];
-            args.extend(ids.iter().cloned());
-            self.restic(op, &target, &args, None, None).await?;
+            let ids = if delayed {
+                self.chosen_due(op, &repo, &target, &ids).await?
+            } else {
+                ids
+            };
+            if !ids.is_empty() {
+                let mut args = vec!["forget".to_string(), "--".into()];
+                args.extend(ids.iter().cloned());
+                self.restic(op, &target, &args, None, None).await?;
+                if let Err(err) = self.deletions.done(&repo.id, &ids).await {
+                    self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+                }
+            }
             op.summary(|s| {
                 s.insert("forgot".into(), json!(ids.len()));
             });
@@ -1930,7 +2097,7 @@ impl Engine {
         }
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);
-        let removed = self.forget(op, &plan, &target).await?;
+        let removed = self.forget(op, &plan, &repo, &target).await?;
         op.summary(|s| {
             s.insert("forgot".into(), json!(removed));
         });
@@ -2046,7 +2213,7 @@ impl Engine {
         );
         if retention {
             op.phase("retention");
-            let removed = self.forget(op, &plan, &target).await?;
+            let removed = self.forget(op, &plan, &repo, &target).await?;
             op.summary(|s| {
                 s.insert("forgot".into(), json!(removed));
             });
@@ -2075,6 +2242,10 @@ impl Engine {
         let (repo, target) = self.repo(&op.repo)?;
         if writes && let Some(code) = self.keeps_all(&repo) {
             return Err(OpError::failed(code, ""));
+        }
+        // Deletions wait: the console deletes no snapshot, it would not wait.
+        if crate::console::deletes_snapshots(&args) && self.delete_delay() > 0 {
+            return Err(OpError::failed("deletions_delayed", ""));
         }
         // A prune or a check typed here keeps to the storage's places, as a queued one does.
         let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
@@ -3222,6 +3393,96 @@ mod tests {
         let id = snapshots[0]["id"].as_str().unwrap().to_string();
         let chosen = run(&engine, FORGET, &repo, None, json!({"snapshots": [id]})).await;
         assert_eq!(chosen.row().summary.unwrap()["forgot"], 1);
+    }
+
+    /// With a delay, the retention writes down what it would remove and deletes it once due,
+    /// never what was kept; a deletion chosen in the page runs only once it waited, and the
+    /// console deletes nothing.
+    #[tokio::test]
+    async fn deletions_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let told = Arc::clone(&seen);
+        engine.set_on_delayed(Box::new(move |repo, count, _| {
+            told.lock().unwrap().push((repo.to_string(), count));
+        }));
+        assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (0, None));
+        engine.force_delete_delay(2);
+        assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (2, Some(2)));
+        let mut last = None;
+        for _ in 0..3 {
+            let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+            last = Some(op);
+        }
+        let summary = last.unwrap().row().summary.unwrap();
+        assert_eq!((summary["forgot"].clone(), summary["delayed"].clone()), (json!(0), json!(1)));
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+        let ids = |engine: Arc<Engine>, target: Target| async move {
+            let listed = engine
+                .restic
+                .json(&target, &["snapshots"], &CancellationToken::new())
+                .await
+                .unwrap();
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| !s["tags"].to_string().contains(CONFIG_TAG))
+                .map(|s| s["id"].as_str().unwrap().to_string())
+                .collect::<Vec<String>>()
+        };
+        let before = ids(Arc::clone(&engine), target.clone()).await;
+        assert_eq!(before.len(), 3);
+        // Kept: the retention never deletes it.
+        let first = engine.deletions.list()[0].clone();
+        assert_eq!(
+            (first.snapshot.as_str(), first.by.as_str()),
+            (before[0].as_str(), "retention")
+        );
+        engine.deletions.keep(&[first.id], "ann").await.unwrap();
+        // A fourth: the second waits too; made due now, the retention deletes it.
+        run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        engine.deletions.done(&repo, &[before[1].clone()]).await.unwrap();
+        engine
+            .deletions
+            .retention(&repo, &plan, &[before[0].clone(), before[1].clone()], 0, 0)
+            .await
+            .unwrap();
+        let forget = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(forget.row().summary.unwrap()["forgot"], 1, "{:?}", forget.with_log());
+        let after = ids(Arc::clone(&engine), target.clone()).await;
+        assert!(after.contains(&before[0]) && !after.contains(&before[1]));
+        // Chosen in the page: refused unless it waited its time.
+        let chosen = json!({"snapshots": [before[2]]});
+        let op = run(&engine, FORGET, &repo, None, chosen).await;
+        assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
+        let gone = "deadbeefdeadbeef".to_string();
+        engine
+            .deletions
+            .ask(&repo, &[before[2].clone(), gone.clone()], "ann", 0, 0)
+            .await
+            .unwrap();
+        let due = json!({"snapshots": [before[2], gone], "delayed": true});
+        let op = run(&engine, FORGET, &repo, None, due).await;
+        assert_eq!(op.row().summary.unwrap()["forgot"], 1, "{:?}", op.with_log());
+        assert!(!ids(Arc::clone(&engine), target).await.contains(&before[2]));
+        assert!(engine.deletions.list().iter().all(|d| d.plan.is_some()));
+        // Nothing left to delete: nothing runs.
+        let op = run(
+            &engine,
+            FORGET,
+            &repo,
+            None,
+            json!({"snapshots": [before[2]], "delayed": true}),
+        )
+        .await;
+        assert_eq!(op.row().summary.unwrap()["forgot"], 0);
+        let console = json!({"args": ["forget", before[0]]});
+        let op = run(&engine, COMMAND, &repo, Some(&plan), console).await;
+        assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
     }
 
     /// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed

@@ -287,18 +287,23 @@ function showRecoveryKit() {
 //   Notifications
 // ---------------------------
 
-// Save settings: the whole document, so that nothing falls back to its default.
-async function saveSettings(changes, root, error) {
+// The whole document of the settings with changes over those in force, so that nothing
+// falls back to its default.
+function settingsBody(changes) {
   const s = STATE.config.settings;
-  const body = {
+  return {
     instance_name: s.instance_name || "", max_concurrent: s.max_concurrent, notify_format: s.notify_format, notify_on: s.notify_on, notify_language: s.notify_language,
     email_host: s.email_host || "", email_port: s.email_port || 465, email_security: s.email_security || "tls",
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
-    summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT,
+    summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT, delete_delay: s.delete_delay ?? 0,
     ...changes,
   };
-  const answer = await api("PUT", "/api/v1/settings", body);
+}
+
+// Save settings: the whole document (settingsBody).
+async function saveSettings(changes, root, error) {
+  const answer = await api("PUT", "/api/v1/settings", settingsBody(changes));
   if (!answer.ok) {
     showProblems(root, answer.data, error);
     return false;
@@ -466,6 +471,11 @@ function generalPane(pane) {
     if (await saveSettings({ ui_mode: e.target.value }, root, error)) toast(t("message.saved"), "ok");
   } });
   const advanced = advancedMode();
+  // The delayed deletions read their list: in place once it is there.
+  const deletions = el("div");
+  deletionsGroup(root, error).then((group) => {
+    if (group) deletions.replaceWith(group);
+  });
   // A part of advanced mode is false in basic mode: left out.
   root.append(...[
     settingGroup("server", t("settings.instance"),
@@ -476,6 +486,7 @@ function generalPane(pane) {
     settingGroup("bell", t("settings.notifications"),
       settingRow(t("settings.notifications"), notifySummary(), button(t("action.configure"), notifyPanel, "secondary small", "edit"))),
     settingGroup("download", t("settings.updates"), updateRow()),
+    deletions,
     // Configuration as code is of advanced mode, unless a file is in force.
     (advanced || declared()) && declaredGroup(),
     error,

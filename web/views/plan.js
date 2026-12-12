@@ -200,15 +200,29 @@ async function snapshotsPane(pane, plan) {
       body.append(empty("history", t("snapshot.none")));
       return;
     }
+    // The deletions that wait in this repository, by snapshot.
+    const waiting = await api("GET", "/api/v1/deletions");
+    const delay = waiting.ok ? waiting.data.delay : 0;
+    const deletions = waiting.ok ? waiting.data.deletions.filter((d) => d.repo === repo) : [];
+    const deletionOf = (snap) => deletions.find((d) => snap.id.startsWith(d.snapshot) || d.snapshot.startsWith(snap.id));
     const chosen = new Set();
     const protect = STATE.status && STATE.status.protect;
     // Deleting snapshots asks for the password (and the code) again, each time.
     const forget = button(t("action.forget_chosen"), () => {
       if (!chosen.size) return;
-      withReauth(t("snapshot.forget_title"), t("snapshot.forget_text", { count: chosen.size }), t("action.delete"), async (headers) => {
+      const text = delay
+        ? t("snapshot.forget_text_delayed", { count: chosen.size, delay: delayText(delay) })
+        : t("snapshot.forget_text", { count: chosen.size });
+      withReauth(t("snapshot.forget_title"), text, t("action.delete"), async (headers) => {
         const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
         if (!answer.ok) return errorText(answer.data);
         closeDialog();
+        if (answer.data.due) {
+          toast(t("snapshot.forget_delayed", { count: chosen.size, time: when(answer.data.due) }), "ok");
+          await loadStatus();
+          await load();
+          return "";
+        }
         toast(t("message.queued", { id: answer.data.id }), "ok");
         await loadStatus();
         return "";
@@ -240,14 +254,17 @@ async function snapshotsPane(pane, plan) {
         const changes = s.files_new !== undefined
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
           : "—";
+        const deletion = deletionOf(snap);
         return el("tr", {},
           choosing ? el("td", {}, box) : null,
-          el("td", { title: snap.time, text: new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }) }),
+          el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
+            deletion ? el("div", { class: "small" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
           el("td", { text: bytes(s.total_bytes_processed) }),
           el("td", { class: "row-actions" },
+            deletion && !deletion.kept_by && can("run") ? button(t("action.keep"), () => keepDeletions([deletion.id], load), "secondary small", "shield") : null,
             previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
             can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
       })));

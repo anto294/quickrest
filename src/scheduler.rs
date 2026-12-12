@@ -24,7 +24,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::Config;
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
-use crate::engine::{BACKUP, CHECK, Engine, PRUNE, SubmitError, VERIFY};
+use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, SubmitError, VERIFY};
 use crate::random::below as random_below;
 use crate::selfbackup;
 
@@ -288,6 +288,7 @@ impl Scheduler {
         if minute % OBJECTIVES_PERIOD == 0 {
             self.watch_objectives(minute).await;
         }
+        self.queue_deletions(minute).await;
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
             let history = Arc::clone(&self.engine.history);
@@ -298,6 +299,47 @@ impl Scheduler {
                 Ok(Ok(0)) => {}
                 Ok(Ok(gone)) => self.log(&format!("History: {gone} old operations removed")),
                 _ => self.log("ERROR: cannot purge the history"),
+            }
+        }
+    }
+
+    /// Queue the deletions whose wait is over (deletions.rs): those chosen in the page, by
+    /// repository, and a plan's retention, which deletes what waited. On a storage that
+    /// refuses deletions they wait for its next maintenance; a plan no longer kept by a
+    /// retention (gone, or keeping everything) drops its own.
+    async fn queue_deletions(&self, now: i64) {
+        let engine = &self.engine;
+        let config = engine.store.config();
+        let due = match engine.deletions.due(now, |repo| config.repo(repo).is_some()).await {
+            Ok(due) => due,
+            Err(err) => {
+                self.log(&format!("ERROR: the list of deletions was not saved: {err}"));
+                return;
+            }
+        };
+        for due in due {
+            let Some(repo) = config.repo(&due.repo) else { continue };
+            // A disk that is away: tried again within the hour.
+            if engine.keeps_all(repo).is_some() || engine.waits_for_disk(&repo.id).is_some() {
+                continue;
+            }
+            if let Some(plan) = &due.plan
+                && !config.plan(plan).is_some_and(|p| p.forget && !p.retention.empty())
+            {
+                let _ = engine.deletions.retention(&repo.id, plan, &[], now, 0).await;
+                self.log(&format!("{}: no retention any more, its deletions are dropped", repo.name));
+                continue;
+            }
+            let params = if due.plan.is_none() {
+                json!({"snapshots": due.snapshots, "delayed": true})
+            } else {
+                Value::Null
+            };
+            let what = format!("{}: deletions due", repo.name);
+            match engine.submit(FORGET, &repo.id, due.plan.as_deref(), "delayed", params).await {
+                Ok(op) => self.log(&format!("{what}, queued #{}", op.id)),
+                Err(SubmitError::Duplicate(op)) => self.log(&format!("{what}, #{} is still queued or running", op["id"])),
+                Err(err) => self.log(&format!("{what}, not queued ({err:?})")),
             }
         }
     }
@@ -464,6 +506,41 @@ mod tests {
         assert!(logs.iter().any(|l| l.contains("still queued or running")), "{logs:?}");
         scheduler.tick(at(4, 30)).await;
         assert!(engine.logs.since(0).iter().any(|l| l.text.contains("shutting_down")));
+    }
+
+    /// The deletions whose wait is over are queued, once within RETRY_AFTER; those of a plan
+    /// without a retention any more are dropped.
+    #[tokio::test]
+    async fn queues_the_deletions_due() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let scheduler = Scheduler::new(Arc::clone(&engine), None);
+        let deletions = &engine.deletions;
+        deletions.ask(&repo, &["aaaaaaaa11111111".into()], "ann", 0, 0).await.unwrap();
+        deletions
+            .retention(&repo, &plan, &["bbbbbbbb22222222".into()], 0, 0)
+            .await
+            .unwrap();
+        deletions
+            .retention(&repo, "gone0000", &["cccccccc33333333".into()], 0, 0)
+            .await
+            .unwrap();
+        scheduler.tick(at(5, 7)).await;
+        let queued = |engine: &Engine| {
+            engine
+                .logs
+                .since(0)
+                .iter()
+                .filter(|l| l.text.contains("deletions due"))
+                .count()
+        };
+        assert_eq!(queued(&engine), 2);
+        let logs: Vec<String> = engine.logs.since(0).into_iter().map(|l| l.text).collect();
+        assert!(logs.iter().any(|l| l.contains("no retention any more")), "{logs:?}");
+        assert!(deletions.list().iter().all(|d| d.plan.as_deref() != Some("gone0000")));
+        scheduler.tick(at(5, 8)).await;
+        assert_eq!(queued(&engine), 2, "queued once within RETRY_AFTER");
+        engine.stop().await;
     }
 
     /// Every OBJECTIVES_PERIOD, a plan that broke its recovery point objective is logged once.

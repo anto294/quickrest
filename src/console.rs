@@ -331,6 +331,22 @@ pub fn is_heavy(args: &[String]) -> bool {
 }
 
 // ---------------------------
+//   deletes_snapshots
+// ---------------------------
+/// Whether a command check_command let through deletes snapshots: a forget that is not a
+/// dry run, a repair of the snapshots that forgets the damaged ones. With delayed deletions
+/// the console runs neither (they would not wait).
+#[must_use]
+pub fn deletes_snapshots(args: &[String]) -> bool {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    match args.first().map(String::as_str) {
+        Some("forget") => !has("--dry-run") && !has("-n"),
+        Some("repair") => has("--forget") && !has("--dry-run") && !has("-n"),
+        _ => false,
+    }
+}
+
+// ---------------------------
 //   Tests
 // ---------------------------
 #[cfg(test)]
@@ -455,6 +471,18 @@ mod tests {
             ("tag --add x latest", false),
         ] {
             assert_eq!(is_heavy(&check_command(&words(line)).unwrap().0), heavy, "{line}");
+        }
+        for (line, deletes) in [
+            ("forget abc", true),
+            ("forget --keep-last=3", true),
+            ("forget --dry-run --keep-last=3", false),
+            ("forget -n abc", false),
+            ("repair snapshots --forget", true),
+            ("repair snapshots --forget --dry-run", false),
+            ("repair snapshots", false),
+            ("prune", false),
+        ] {
+            assert_eq!(deletes_snapshots(&check_command(&words(line)).unwrap().0), deletes, "{line}");
         }
     }
 }

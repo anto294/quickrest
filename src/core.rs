@@ -34,6 +34,8 @@ use crate::vault::Vault;
 
 /// The oldest restic quickrest works with.
 pub const MIN_RESTIC: (u32, u32) = (0, 17);
+/// The hours deletions wait when DELETE_DELAY_HOURS is set to something that is not a number.
+pub const FORCED_DELAY_FALLBACK: i64 = 24;
 
 // ---------------------------
 //   Core
@@ -100,6 +102,24 @@ fn engine_path(env: &Env, program: &Path) -> Result<String, String> {
         )),
         Ok(()) | Err(ProgramFault::Missing) => Ok(text),
     }
+}
+
+// ---------------------------
+//   forced_delay
+// ---------------------------
+/// DELETE_DELAY_HOURS: how long deletions wait, the page cannot change it; None when unset.
+/// A value that is not a number of hours keeps deletions waiting FORCED_DELAY_FALLBACK
+/// hours (logged): a typo never turns the protection off. Past MAX_DELAY_HOURS it is that.
+fn forced_delay(env: &Env, logs: &LogBuffer) -> Option<i64> {
+    let text = env.get("DELETE_DELAY_HOURS").map(|v| v.trim()).filter(|v| !v.is_empty())?;
+    let hours = text.parse::<i64>().ok().filter(|h| *h >= 0).unwrap_or_else(|| {
+        logs.add(
+            SOURCE_QUICKREST,
+            &format!("ERROR: DELETE_DELAY_HOURS is not a number of hours: deletions wait {FORCED_DELAY_FALLBACK} hours"),
+        );
+        FORCED_DELAY_FALLBACK
+    });
+    Some(hours.min(crate::deletions::MAX_DELAY_HOURS))
 }
 
 // ---------------------------
@@ -186,6 +206,11 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     engine.set_sources(Arc::clone(&rclone), staging);
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
+    let waiting = Arc::clone(&notifier);
+    engine.set_on_delayed(Box::new(move |repo, count, due| waiting.deletions(repo, count, due)));
+    if let Some(hours) = forced_delay(env, logs) {
+        engine.force_delete_delay(hours);
+    }
     let disks = Arc::new(crate::disks::Watch::new(crate::disks::Paths::system()));
     engine.set_disks(Arc::clone(&disks));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
@@ -412,6 +437,28 @@ mod tests {
     use super::*;
     use crate::restic::tests::fake;
     use std::os::unix::fs::PermissionsExt;
+
+    /// DELETE_DELAY_HOURS: unset, a number of hours (at most MAX_DELAY_HOURS), or a typo
+    /// that keeps deletions waiting FORCED_DELAY_FALLBACK hours.
+    #[test]
+    fn forced_delays() {
+        let logs = LogBuffer::new(10, false);
+        let of = |value: Option<&str>| {
+            let env: Env = value
+                .map(|v| ("DELETE_DELAY_HOURS".to_string(), v.to_string()))
+                .into_iter()
+                .collect();
+            forced_delay(&env, &logs)
+        };
+        assert_eq!(of(None), None);
+        assert_eq!(of(Some(" ")), None);
+        assert_eq!(of(Some("0")), Some(0));
+        assert_eq!(of(Some("48")), Some(48));
+        assert_eq!(of(Some("100000")), Some(crate::deletions::MAX_DELAY_HOURS));
+        assert_eq!(of(Some("2d")), Some(FORCED_DELAY_FALLBACK));
+        assert_eq!(of(Some("-1")), Some(FORCED_DELAY_FALLBACK));
+        assert_eq!(logs.since(0).len(), 2);
+    }
 
     #[tokio::test]
     async fn builds_serves_and_stops() {

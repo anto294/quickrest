@@ -906,6 +906,9 @@ pub struct Settings {
     pub state_copies: i64,
     /// When a summary of the last week is sent where the notifications go (cron), empty for never.
     pub summary_schedule: String,
+    /// How long a deletion of snapshots waits, in hours, kept until then if someone wants
+    /// (deletions.rs); 0 deletes at once.
+    pub delete_delay: i64,
     /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
     /// "advanced" (every option), or "" until chosen at the first login.
     pub ui_mode: String,
@@ -933,6 +936,7 @@ impl Default for Settings {
             state_copy_schedule: STATE_COPY_SCHEDULE.into(),
             state_copies: STATE_COPIES,
             summary_schedule: SUMMARY_SCHEDULE.into(),
+            delete_delay: 0,
             ui_mode: String::new(),
         }
     }
@@ -2045,6 +2049,7 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
         } else {
             SUMMARY_SCHEDULE.into()
         },
+        delete_delay: check.number("delete_delay", 0, 0, crate::deletions::MAX_DELAY_HOURS),
         ui_mode: check.choice("ui_mode", "", UI_MODES),
     };
     if !settings.email_host.is_empty()
@@ -2963,9 +2968,13 @@ mod tests {
             settings_from_json(&json!({"state_copy_schedule": "", "state_copies": 0, "summary_schedule": ""})).unwrap();
         assert_eq!((never.state_copy_schedule.as_str(), never.state_copies), ("", 0));
         assert_eq!(never.summary_schedule, "");
-        let wrong = settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366})).unwrap_err();
+        let wrong =
+            settings_from_json(&json!({"state_copy_schedule": "61 * * * *", "state_copies": 366, "delete_delay": 721}))
+                .unwrap_err();
         let fields: Vec<&str> = wrong.iter().map(|p| p.field.as_str()).collect();
-        assert_eq!(fields, ["state_copy_schedule", "state_copies"]);
+        assert_eq!(fields, ["state_copy_schedule", "state_copies", "delete_delay"]);
+        assert_eq!(settings.delete_delay, 0);
+        assert_eq!(settings_from_json(&json!({"delete_delay": 48})).unwrap().delete_delay, 48);
         assert_eq!(settings.ui_mode, "");
         assert_eq!(settings_from_json(&json!({"ui_mode": "basic"})).unwrap().ui_mode, "basic");
         let problems = settings_from_json(&json!({"ui_mode": "expert"})).unwrap_err();

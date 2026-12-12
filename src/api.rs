@@ -446,6 +446,8 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
         .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
+        .route("/api/v1/deletions", get(get_deletions))
+        .route("/api/v1/deletions/keep", post(post_keep_deletions))
         .route("/api/v1/repos/{repo}/maintain", post(post_maintain))
         .route("/api/v1/repos/{repo}/ls", get(get_ls))
         .route("/api/v1/repos/{repo}/diff", get(get_diff))
@@ -561,6 +563,8 @@ async fn get_status(State(app): State<App>) -> Response {
         "checks": checks_now(&parts),
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,
+        "delete_delay": parts.engine.delete_delay(),
+        "deletions": deletions_waiting(&parts),
         "recovery_kit": kit,
         "log_seq": parts.logs.last_seq(),
         "zone": zone,
@@ -626,12 +630,25 @@ async fn get_config(State(app): State<App>) -> Response {
 // ---------------------------
 //   put_settings
 // ---------------------------
-/// Save the settings.
-async fn put_settings(State(app): State<App>, body: Bytes) -> Response {
+/// Save the settings. A shorter delay of deletions needs the password again (the gateway
+/// checks one sent with any request and says so in HEADER_REAUTH); DELETE_DELAY_HOURS
+/// leaves it as it is.
+async fn put_settings(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
     let data = match read_json(&body) {
         Ok(data) => data,
         Err(response) => return response,
     };
+    let saved = app.parts.store.config().settings.delete_delay;
+    if let Some(delay) = data.get("delete_delay").and_then(Value::as_i64)
+        && delay != saved
+    {
+        if app.parts.engine.delete_delay_forced().is_some() {
+            return error(409, "delete_delay_forced");
+        }
+        if delay < saved && headers.get(HEADER_REAUTH).is_none_or(|v| v != "1") {
+            return error(403, "reauth_required");
+        }
+    }
     // The settings the file names keep its values: one sent otherwise is refused.
     let current = serde_json::to_value(&app.parts.store.config().settings).unwrap_or_default();
     for key in app.parts.declared.settings() {
@@ -1285,8 +1302,9 @@ async fn post_restore(State(app): State<App>, Path(id): Path<String>, body: Byte
 // ---------------------------
 //   post_forget_snapshots
 // ---------------------------
-/// Queue the removal of snapshots chosen in the page (refused with PROTECT_SNAPSHOTS).
-async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+/// Queue the removal of snapshots chosen in the page (refused with PROTECT_SNAPSHOTS); with a
+/// delay of deletions, write it down instead, due then, and say so ({delayed, due}).
+async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     let parts = &app.parts;
     if parts.store.config().repo(&id).is_none() {
         return error(404, "not_found");
@@ -1312,7 +1330,108 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
     let Some(checked) = checked else {
         return error(400, "snapshot_invalid");
     };
-    submit(parts, FORGET, &id, None, json!({"snapshots": checked})).await
+    let delay = parts.engine.delete_delay();
+    if delay == 0 {
+        return submit(parts, FORGET, &id, None, json!({"snapshots": checked})).await;
+    }
+    let who = header_text(&headers, HEADER_USER);
+    match parts
+        .engine
+        .deletions
+        .ask(&id, &checked, &who, crate::deletions::now(), delay)
+        .await
+    {
+        Ok((added, due)) => {
+            let repo = parts.store.config().repo(&id).cloned();
+            if let Some(repo) = repo.filter(|_| added > 0) {
+                parts.logs.add(
+                    SOURCE_AUDIT,
+                    &format!(
+                        "Deletion of {added} snapshots of {} by {who:?} waits until {}",
+                        repo.name,
+                        crate::deletions::local_time(due)
+                    ),
+                );
+                parts.engine.delayed(&repo, added, due);
+            }
+            Json(json!({"delayed": added, "due": due})).into_response()
+        }
+        Err(failure) => {
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: deletions not written down: {}", failure.text),
+            );
+            error(if failure.code == "deletions_full" { 409 } else { 500 }, failure.code)
+        }
+    }
+}
+
+// ---------------------------
+//   deletions_waiting
+// ---------------------------
+/// For the status: how many deletions wait, and when the first is due.
+fn deletions_waiting(parts: &Parts) -> Value {
+    let (waiting, next) = parts.engine.deletions.waiting();
+    json!({"waiting": waiting, "next": next})
+}
+
+// ---------------------------
+//   get_deletions
+// ---------------------------
+/// The deletions that wait ({delay, forced, deletions: [...]}), the first due first. A
+/// token kept to some plans is refused (roles::in_scope): the list is of every plan.
+async fn get_deletions(State(app): State<App>) -> Response {
+    let parts = &app.parts;
+    let list = parts.engine.deletions.list();
+    Json(json!({
+        "delay": parts.engine.delete_delay(),
+        "forced": parts.engine.delete_delay_forced().is_some(),
+        "deletions": list,
+    }))
+    .into_response()
+}
+
+// ---------------------------
+//   post_keep_deletions
+// ---------------------------
+/// Keep the snapshots of some deletions that wait ({ids}): written to the audit log, one
+/// line each. How many were kept; not_found when none was waiting.
+async fn post_keep_deletions(State(app): State<App>, headers: HeaderMap, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ids: Vec<String> = data
+        .get("ids")
+        .and_then(Value::as_array)
+        .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
+        .unwrap_or_default();
+    if ids.is_empty() || ids.len() > crate::deletions::MAX_DELETIONS {
+        return error(400, "deletions_invalid");
+    }
+    let who = header_text(&headers, HEADER_USER);
+    match parts.engine.deletions.keep(&ids, &who).await {
+        Ok(kept) if kept.is_empty() => error(404, "not_found"),
+        Ok(kept) => {
+            let config = parts.store.config();
+            for (repo, snapshot) in &kept {
+                let name = config.repo(repo).map_or(repo.as_str(), |r| r.name.as_str());
+                parts.logs.add(
+                    SOURCE_AUDIT,
+                    &format!("Snapshot {snapshot} of {name} kept by {who:?}: not deleted"),
+                );
+            }
+            Json(json!({"kept": kept.len()})).into_response()
+        }
+        Err(err) => {
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: the list of deletions was not saved: {err}"),
+            );
+            error(500, "save_failed")
+        }
+    }
 }
 
 // ---------------------------
@@ -1918,6 +2037,9 @@ async fn console_command(app: &App, id: &str, body: &[u8], reauthenticated: bool
         Ok((_, true)) if app.parts.protect => error(403, "snapshots_protected"),
         Ok((_, true)) if append_only(&config, &repo) => error(409, "storage_append_only"),
         Ok((_, true)) if !reauthenticated => error(403, "reauth_required"),
+        Ok((args, true)) if crate::console::deletes_snapshots(&args) && app.parts.engine.delete_delay() > 0 => {
+            error(409, "deletions_delayed")
+        }
         Ok((args, writes)) => {
             if writes {
                 // Debug quoting: a word cannot add a line of its own to the log.
@@ -3545,6 +3667,27 @@ pub mod tests {
         assert_eq!(lines, vec!["a", "a (and 2 more like it)", "b"]);
     }
 
+    /// DELETE_DELAY_HOURS: the page cannot change the delay.
+    #[tokio::test]
+    async fn forced_delete_delay() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        core.parts.engine.force_delete_delay(5);
+        let (status, _, body) = call(&core.socket, "PUT", "/api/v1/settings", &[], "{\"delete_delay\": 1}").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("delete_delay_forced")));
+        assert_eq!(
+            call(&core.socket, "PUT", "/api/v1/settings", &[], "{\"delete_delay\": 0}")
+                .await
+                .0,
+            200
+        );
+        let (_, _, body) = call(&core.socket, "GET", "/api/v1/deletions", &[], "").await;
+        assert_eq!(
+            (parsed(&body)["delay"].clone(), parsed(&body)["forced"].clone()),
+            (json!(5), json!(true))
+        );
+    }
+
     #[tokio::test]
     async fn approval_notice() {
         let dir = tempfile::tempdir().unwrap();
@@ -4143,6 +4286,53 @@ pub mod tests {
         )
         .await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        // With a delay, a deletion waits: written down, listed, kept by an operator.
+        let delay = |hours: i64| json!({"delete_delay": hours}).to_string();
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(2)).await.0, 200);
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1"), (HEADER_USER, "ann")],
+            &forget(json!([snapshot])),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["delayed"].clone()), (200, json!(1)));
+        let viewer = [(HEADER_ROLES, "viewer")];
+        let (status, _, body) = call(socket, "GET", "/api/v1/deletions", &viewer, "").await;
+        let list = parsed(&body);
+        assert_eq!(
+            (status, list["delay"].clone(), list["forced"].clone()),
+            (200, json!(2), json!(false))
+        );
+        assert_eq!(list["deletions"][0]["by"], "ann");
+        let deletion = list["deletions"][0]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(parsed(&body)["delete_delay"], 2);
+        assert_eq!(parsed(&body)["deletions"]["waiting"], 1);
+        // A shorter delay needs the password again; a longer one does not.
+        let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &[], &delay(1)).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(3)).await.0, 200);
+        let keep = json!({"ids": [deletion]}).to_string();
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &viewer, &keep).await.0, 403);
+        let operator = [(HEADER_ROLES, "operator"), (HEADER_USER, "olga")];
+        let (status, _, body) = call(socket, "POST", "/api/v1/deletions/keep", &operator, &keep).await;
+        assert_eq!((status, parsed(&body)["kept"].clone()), (200, json!(1)));
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, &keep).await.0, 404);
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, "{}").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, "[").await.0, 400);
+        assert!(core.parts.logs.since(0).iter().any(|l| l.source == SOURCE_AUDIT
+            && l.text.contains(&format!("Snapshot {snapshot}"))
+            && l.text.contains("kept by \"olga\"")));
+        assert!(core.parts.engine.deletions.list().is_empty());
+        let reauth = [(HEADER_REAUTH, "1")];
+        // Nor from the console: it would not wait.
+        let typed = json!({"args": ["forget", snapshot]}).to_string();
+        let write = format!("/api/v1/plans/{plan}/command/write");
+        let (status, _, body) = call(socket, "POST", &write, &reauth, &typed).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("deletions_delayed")));
+        assert_eq!(call(socket, "PUT", "/api/v1/settings", &reauth, &delay(0)).await.0, 200);
         // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
         core.parts.store.edit_config(|config| {
             for s in &mut config.storages {

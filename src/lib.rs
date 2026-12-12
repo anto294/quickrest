@@ -24,6 +24,7 @@ pub mod cron;
 pub mod dashboard;
 pub mod dbdump;
 pub mod declared;
+pub mod deletions;
 pub mod disks;
 pub mod email;
 pub mod engine;

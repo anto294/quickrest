@@ -342,6 +342,34 @@ impl Notifier {
         }
     }
 
+    /// Snapshots of a repository wait to be deleted (delayed deletions): how many, and when.
+    /// Queued unless notifications are off, whatever they are on (someone may want to keep
+    /// them). Never fails, never waits.
+    pub fn deletions(&self, repo: &str, count: usize, due: i64) {
+        let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" {
+            return;
+        }
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
+        let text = texts(&settings.notify_language)
+            .get("notify.deletions_waiting")
+            .cloned()
+            .unwrap_or_else(|| "notify.deletions_waiting".to_string())
+            .replace("{count}", &count.to_string())
+            .replace("{repo}", repo)
+            .replace("{due}", &crate::deletions::local_time(due));
+        let text = named(&settings.instance_name, text);
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+        if queue.try_send((target, text, false)).is_err() {
+            self.logs
+                .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
+        }
+    }
+
     /// Someone asked for an approval (four eyes): who, what (method and path) and why.
     /// Queued unless notifications are off, whatever they are on (an admin must act).
     /// Never fails, never waits.
@@ -522,6 +550,7 @@ mod tests {
             age: 30.0 * 3600.0,
         };
         notifier.objective("Main", 24, &breach);
+        notifier.deletions("Main", 2, 0);
         // An address on a public name that resolves nowhere: the send fails, and is logged.
         store
             .save_settings(&json!({"notify_format": "json", "notify_url": "https://notify.invalid/hook"}))
@@ -536,6 +565,7 @@ mod tests {
         notifier.done(&key);
         notifier.summary(Arc::clone(&engine.history)).await;
         notifier.objective("Main", 24, &breach);
+        notifier.deletions("Main", 2, 0);
         assert_eq!(notifier.name_of(&failed), "Main");
         assert!(notifier.test().await.is_err());
         notifier.stop().await;
@@ -545,7 +575,7 @@ mod tests {
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 4, "{lines:?}");
+        assert_eq!(lines.len(), 5, "{lines:?}");
         assert!(lines.contains(&"Summary of the week sent".to_string()), "{lines:?}");
         assert!(
             lines
@@ -557,6 +587,7 @@ mod tests {
         notifier.objective("Main", 24, &breach);
         store.save_settings(&json!({"notify_on": "never"})).await.unwrap();
         notifier.objective("Main", 24, &breach);
+        notifier.deletions("Main", 2, 0);
         notifier.stop().await;
     }
 }
