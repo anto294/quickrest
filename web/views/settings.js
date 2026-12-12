@@ -826,7 +826,7 @@ function copiesDialog(done) {
 // QuickRest's own state: copies on this machine, a file to take away or bring in, and a
 // configuration brought back from a repository on a new install.
 async function backupPane(pane) {
-  const list = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  const list = el("div", {}, loading());
   const where = el("p", { class: "muted small" });
   const redraw = async () => {
     const answer = await api("GET", "/api/v1/state/copies");

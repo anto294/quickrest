@@ -331,6 +331,52 @@ p {
   gap: 0.8rem;
 }
 
+/* Read by screen readers only. */
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* ---------------------------
+   Loading (ui.js, loading())
+   --------------------------- */
+.skeleton {
+  display: grid;
+  gap: 0.7rem;
+  padding: 0.3rem 0;
+}
+
+.skeleton i {
+  display: block;
+  height: 0.9rem;
+  border-radius: 6px;
+  background: linear-gradient(90deg, var(--surface-2) 0%, var(--grid) 50%, var(--surface-2) 100%) 0 0 / 200% 100%;
+  animation: sweep 1.4s linear infinite;
+}
+
+.skeleton i:nth-of-type(3n + 2) {
+  width: 82%;
+}
+
+.skeleton i:nth-of-type(3n) {
+  width: 64%;
+}
+
+.skeleton i.tall {
+  height: 9rem;
+  width: 100%;
+}
+
+@keyframes sweep {
+  to {
+    background-position: -200% 0;
+  }
+}
+
 .skip {
   position: absolute;
   left: -999px;

@@ -178,7 +178,7 @@ async function snapshotsPane(pane, plan) {
   pane.append(...[picker, body].filter(Boolean));
   // fresh: read the list from the repository again (and its size), not the one kept.
   const load = async (fresh = false) => {
-    clear(body).append(el("p", { class: "muted", text: t(fresh ? "snapshot.reading" : "message.loading") }));
+    clear(body).append(loading(3, t(fresh ? "snapshot.reading" : "message.loading")));
     const answer = await api("GET", `/api/v1/repos/${repo}/snapshots?meta=1${fresh ? "&refresh=1" : ""}`);
     clear(body);
     if (!answer.ok) {
@@ -499,7 +499,7 @@ async function planPage(view, id, tab) {
     banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
       can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
-  const charts = el("div", { class: "grid two" }, card(null, null, el("p", { class: "muted", text: t("message.loading") })));
+  const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);

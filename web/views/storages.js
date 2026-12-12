@@ -343,7 +343,7 @@ function diskPart(storage, location) {
   const draw = () => {
     clear(list);
     if (!found) {
-      list.append(el("p", { class: "muted", text: t("message.loading") }));
+      list.append(loading(2));
       return;
     }
     if (found.disks === null) {

@@ -512,6 +512,13 @@ function facts(pairs) {
   return el("dl", { class: "facts" }, pairs.filter(Boolean).map(([key, value]) => [el("dt", { text: key }), el("dd", {}, value ?? "—")]));
 }
 
+// What shows while something is read: grey bars where its lines will be, a light sweeping
+// over them; the text is for screen readers. lines: how many bars; tall: a block (a chart).
+function loading(lines = 3, text = t("message.loading"), tall = false) {
+  const bars = Array.from({ length: lines }, () => el("i", { class: tall ? "tall" : "" }));
+  return el("div", { class: "skeleton", role: "status", "aria-busy": "true" }, el("span", { class: "visually-hidden", text }), bars);
+}
+
 // An empty state: an icon, a text and an action.
 function empty(iconName, text, action = null) {
   return el("div", { class: "empty" }, icon(iconName), el("p", { text }), action);

@@ -261,7 +261,7 @@ function daysCard(board) {
 // What runs in the next 24 hours: a line with a dot for each run, then the list.
 function nextCard() {
   const span = 86400;
-  const body = el("div", { class: "stack" }, el("p", { class: "muted", text: t("message.loading") }));
+  const body = el("div", { class: "stack" }, loading(4));
   const node = card(t("dashboard.next_title"), el("span", { class: "muted small", text: t("dashboard.zone", { zone: zoneText() }) }), body);
   (async () => {
     const from = Math.floor(Date.now() / 1000);
@@ -422,7 +422,7 @@ VIEWS.dashboard = async (view) => {
   view.append(runningCard((op) => Boolean(op)));
   view.append(el("div", { class: "grid two" }, daysCard(board), nextCard()));
   if (plans.length) view.append(plansCard(board));
-  const recent = el("div", {}, el("p", { class: "muted", text: t("message.loading") }));
+  const recent = el("div", {}, loading(5));
   const recentCard = card(t("dashboard.recent"), link("#/activity", t("action.see_all")), recent);
   view.append(STATE.config.storages.length ? el("div", { class: "grid two" }, storagesCard(board), recentCard) : recentCard);
   const answer = await api("GET", "/api/v1/operations?limit=8");
