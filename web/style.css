@@ -4428,6 +4428,24 @@ body.login-page {
 }
 
 /* ---------------------------
+   Not by color alone
+   --------------------------- */
+/* A failure is striped, a warning dotted, so they read apart from a
+   success without telling red from green. */
+.strip i.bad,
+.heat i.bad,
+.heat-key.bad,
+.legend .fill-bad {
+  background: repeating-linear-gradient(135deg, var(--danger) 0 3px, color-mix(in srgb, var(--danger) 55%, var(--surface)) 3px 5px);
+}
+
+.strip i.warn,
+.heat i.warn,
+.heat-key.warn {
+  background: radial-gradient(circle, color-mix(in srgb, var(--warn) 35%, var(--surface)) 1.2px, transparent 1.7px) 0 0 / 5px 5px, var(--warn);
+}
+
+/* ---------------------------
    Change of page (app.js, crossFade())
    --------------------------- */
 /* Only the view changes: the old one fades out, the new one fades in a little from below. */
