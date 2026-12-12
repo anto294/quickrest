@@ -384,7 +384,9 @@ function notificationsPane(pane) {
     } else if (url.value) {
       changes.notify_url = url.value;
     }
-    return saveSettings(changes, root, error);
+    const saved = await saveSettings(changes, root, error);
+    if (saved) formSaved(root);
+    return saved;
   };
   root.append(
     settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack narrow" },
@@ -409,6 +411,7 @@ function notificationsPane(pane) {
         now.textContent = notifySummary();
       }, "", "check")));
   const now = el("strong", { text: notifySummary() });
+  guardForm(root);
   pane.append(el("p", { class: "settings-now" }, el("span", { class: "muted", text: t("settings.notify_now") }), " ", now), root);
 }
 
@@ -1489,7 +1492,8 @@ function settingsPage(list, chosen) {
   const sections = [...new Set(list.map(([, , , section]) => section))];
   for (const section of sections) {
     const items = list.filter(([, , , part]) => part === section).map(([key, iconName]) =>
-      el("button", { type: "button", class: "settings-item", "data-key": key, onclick: () => {
+      el("button", { type: "button", class: "settings-item", "data-key": key, onclick: async () => {
+        if (!(await leaveView())) return;
         history.replaceState(null, "", `#/settings/${key}`);
         show(key);
       } }, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })));

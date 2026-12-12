@@ -467,7 +467,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   // Leaving or reloading the page with them asks the browser's own question.
   window.addEventListener("beforeunload", (event) => {
-    if (panelDirty()) event.preventDefault();
+    if (panelDirty() || viewDirty()) event.preventDefault();
   });
   document.getElementById("menu").addEventListener("click", () => {
     const open = document.body.classList.toggle("nav-open");
@@ -493,10 +493,10 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   window.addEventListener("hashchange", async (event) => {
     // Going to another page with changes not saved: asked first; kept, the address goes back.
-    if (panelDirty()) {
+    if (panelDirty() || viewDirty()) {
       const to = location.hash;
       history.replaceState(null, "", new URL(event.oldURL).hash);
-      if (!(await leavePanel())) return;
+      if (!(await leavePanel()) || !(await leaveView())) return;
       history.pushState(null, "", to);
     }
     closePanel();

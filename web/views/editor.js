@@ -710,13 +710,16 @@ async function planEditorPage(view, template = "") {
       body.append(errorBox);
       return;
     }
+    formSaved(page);
     await refresh();
     if (run) await queue(`/api/v1/plans/${answer.data.plan.id}/run`);
     go(`plans/${answer.data.plan.id}`);
   };
   body.tabIndex = -1;
   // The buttons stay at the foot of the screen, however long the step.
-  view.append(el("div", { class: "editor" }, rail, card(null, null, body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun))));
+  // A plan half written is not lost by going to another page unasked.
+  const page = guardForm(el("div", { class: "editor" }, rail, card(null, null, body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun))));
+  view.append(page);
   show(0);
 }
 

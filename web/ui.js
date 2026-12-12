@@ -430,6 +430,41 @@ async function leavePanel() {
   return true;
 }
 
+// ---------------------------
+//   Forms in the page
+// ---------------------------
+
+// A form of the page itself (not the side panel): typing or choosing in it marks it as
+// holding changes not saved, until formSaved(). Leaving the page then asks first (app.js).
+function guardForm(root) {
+  for (const kind of ["input", "change"]) {
+    root.addEventListener(kind, (event) => {
+      // A search only filters what is shown: nothing to lose.
+      if (event.target.type !== "search") root.dataset.dirty = "1";
+    });
+  }
+  return root;
+}
+
+// The form's changes are saved: leaving it asks no more.
+function formSaved(root) {
+  delete root.dataset.dirty;
+}
+
+// Whether a form of the page holds changes not saved.
+function viewDirty() {
+  return Boolean(document.querySelector("#view [data-dirty]"));
+}
+
+// Leave the page's forms: with changes not saved, once the person confirms to lose them.
+// Whether one may go.
+async function leaveView() {
+  if (!viewDirty()) return true;
+  if (!(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
+  for (const node of document.querySelectorAll("#view [data-dirty]")) formSaved(node);
+  return true;
+}
+
 // Whether a dialog or the side panel is open (the views do not redraw under them).
 function busy() {
   return document.getElementById("dialog").open || !document.getElementById("panel").hidden;
