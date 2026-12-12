@@ -2016,6 +2016,18 @@ details > summary {
 }
 
 /* The last backup of a plan failed: why, under its line (plan.js, planError()). */
+/* The snapshots chosen: what to do with them, once one is (plan.js, snapshotsPane()). */
+.chosen-actions {
+  padding: 0.6rem 0.8rem;
+  border-radius: var(--radius-small);
+  background: var(--surface-2);
+  animation: fade-in var(--quick) var(--ease);
+}
+
+.chosen-actions[hidden] {
+  display: none;
+}
+
 .plan-error {
   display: flex;
   flex-wrap: wrap;

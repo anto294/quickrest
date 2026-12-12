@@ -258,13 +258,13 @@ async function snapshotsPane(pane, plan) {
     const choosing = canCompare || canForget;
     const table = el("table", { class: "list" },
       el("thead", {}, el("tr", {}, choosing ? el("th") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
-      el("tbody", {}, [...snaps].reverse().map((snap) => {
+      // Newest first.
+      el("tbody", {}, [...ordered].reverse().map((snap) => {
         const s = snap.summary || {};
         const box = el("input", { type: "checkbox", "aria-label": snap.short_id, onchange: (e) => {
           if (e.target.checked) chosen.add(snap.id);
           else chosen.delete(snap.id);
-          forget.disabled = !chosen.size;
-          compare.disabled = chosen.size !== 2;
+          showChosen();
         } });
         const changes = s.files_new !== undefined
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
@@ -284,7 +284,18 @@ async function snapshotsPane(pane, plan) {
             can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
       })));
     body.append(el("div", { class: "table-scroll" }, table));
-    body.append(el("div", { class: "actions" }, canCompare ? compare : null, canForget ? forget : null));
+    // What to do with the snapshots chosen shows once one is: before, a line says how.
+    const hint = el("p", { class: "muted small", text: t(canCompare && canForget ? "snapshot.choose_hint" : canForget ? "snapshot.choose_hint_delete" : "snapshot.choose_hint_compare") });
+    const count = el("span", { class: "muted small grow" });
+    const bar = el("div", { class: "actions chosen-actions", hidden: true }, count, canCompare ? compare : null, canForget ? forget : null);
+    const showChosen = () => {
+      forget.disabled = !chosen.size;
+      compare.disabled = chosen.size !== 2;
+      bar.hidden = !chosen.size;
+      hint.hidden = Boolean(chosen.size);
+      count.textContent = t("snapshot.chosen_count", { count: chosen.size, n: number(chosen.size) });
+    };
+    if (choosing) body.append(hint, bar);
   };
   await load();
 }
