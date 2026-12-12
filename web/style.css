@@ -1333,6 +1333,24 @@ dl.facts dd {
   overflow-y: auto;
 }
 
+/* A long table (ui.js, stickyHead()): rows scroll under a header that stays. */
+.table-scroll.long {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.table-scroll.long thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
+  transition: box-shadow var(--quick) var(--ease);
+}
+
+.table-scroll.long.scrolled thead th {
+  box-shadow: 0 6px 10px -6px rgb(0 0 0 / 35%);
+}
+
 table.list {
   width: 100%;
   border-collapse: collapse;
@@ -3908,6 +3926,7 @@ body.login-page {
 
   body.app.print-view .table-scroll {
     overflow: visible;
+    max-height: none;
   }
 
   body.app.print-view .report-table {
@@ -3945,6 +3964,11 @@ body.login-page {
   inset-inline-start: 0;
   z-index: 1;
   background: var(--surface);
+}
+
+.report-table th:first-child {
+  z-index: 3;
+  background: color-mix(in srgb, var(--surface-2) 60%, var(--surface));
 }
 
 .report-table td {

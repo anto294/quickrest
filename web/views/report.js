@@ -140,6 +140,6 @@ VIEWS.report = async (view) => {
     el("td", { text: planCopiesText(p.copies) }),
     el("td", { text: describeRetention(p.retention, p.forget) })));
   view.append(card(t("report.by_plan"), null,
-    el("div", { class: "table-scroll" }, el("table", { class: "list report-table" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))),
+    stickyHead(el("table", { class: "list report-table" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))),
     el("p", { class: "muted small", text: t("report.how") })));
 };

@@ -254,7 +254,7 @@ function operationsTable(ops, selected = null, onselect = null) {
       el("td", { class: "fit" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
       ticking(el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
       el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
-  return el("div", { class: "table-scroll" }, table);
+  return stickyHead(table);
 }
 
 // Runs that went well, of one kind, started within this many seconds of each other, show

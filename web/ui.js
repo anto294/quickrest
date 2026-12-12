@@ -626,6 +626,14 @@ function card(title, actions, ...content) {
     ...content);
 }
 
+// A long table in a box of its own height: its header stays on top while its rows scroll,
+// with a shade under it once they did.
+function stickyHead(table) {
+  const box = el("div", { class: "table-scroll long" }, table);
+  box.addEventListener("scroll", () => box.classList.toggle("scrolled", box.scrollTop > 0), { passive: true });
+  return box;
+}
+
 // A row of key and value pairs.
 function facts(pairs) {
   return el("dl", { class: "facts" }, pairs.filter(Boolean).map(([key, value]) => [el("dt", { text: key }), el("dd", {}, value ?? "—")]));
