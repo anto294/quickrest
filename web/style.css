@@ -906,6 +906,39 @@ button.menu {
   gap: 0.5rem;
 }
 
+/* The server answers no more: a band at the foot of the screen, in sight wherever the page
+   is scrolled, until it does again. */
+.offline-band {
+  position: fixed;
+  inset-inline: 50% auto;
+  bottom: 1rem;
+  translate: -50% 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: min(42rem, calc(100vw - 2rem));
+  padding: 0.6rem 0.9rem;
+  border-radius: var(--radius);
+  background: color-mix(in srgb, var(--warn) 18%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, var(--border));
+  box-shadow: var(--shadow);
+  color: var(--text);
+}
+
+[dir="rtl"] .offline-band {
+  translate: 50% 0;
+}
+
+.offline-band > span {
+  flex: 1;
+}
+
+.offline-band .icon {
+  color: var(--warn);
+  flex: none;
+}
+
 #banners .banner {
   flex-wrap: wrap;
   align-items: flex-start;

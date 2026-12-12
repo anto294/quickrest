@@ -56,13 +56,55 @@ function showInstance() {
 
 // Read the status (operations, plans' last runs, kit, checks).
 async function loadStatus() {
+  STATE.lastTry = Date.now();
   const answer = await api("GET", "/api/v1/status");
-  if (!answer.ok) return false;
+  if (!answer.ok) {
+    if (answer.status === 0) connectionLost();
+    return false;
+  }
+  connectionBack();
   STATE.status = answer.data;
   document.getElementById("version").textContent = `v${answer.data.version}`;
   drawNav();
   showTabState();
   return true;
+}
+
+// ---------------------------
+//   Connection
+// ---------------------------
+
+// The band that says the server answers no more: since when, and in how many seconds the
+// page asks again (every POLL_MS), with a button to ask now. null while it answers.
+let offlineBand = null;
+
+// The server did not answer: show the band (once), its seconds counted down.
+function connectionLost() {
+  if (offlineBand) return;
+  const since = Date.now();
+  const text = el("span");
+  const draw = () => {
+    const left = Math.max(1, Math.ceil(((STATE.lastTry || since) + POLL_MS - Date.now()) / 1000));
+    const at = new Date(since);
+    text.textContent = t("offline.text", { since: clock(at.getHours(), at.getMinutes()), seconds: left });
+  };
+  offlineBand = el("div", { class: "offline-band", role: "alert" }, icon("warning"), text,
+    button(t("action.try_now"), async () => {
+      if (await loadStatus()) await refresh();
+    }, "secondary small", "refresh"));
+  offlineBand.timer = setInterval(draw, 1000);
+  draw();
+  document.querySelector(".main").prepend(offlineBand);
+}
+
+// The server answers again: the band goes, a toast says so, and everything is read again.
+function connectionBack() {
+  if (!offlineBand) return;
+  clearInterval(offlineBand.timer);
+  offlineBand.remove();
+  offlineBand = null;
+  toast(t("offline.back"), "ok");
+  refresh();
 }
 
 // ---------------------------
