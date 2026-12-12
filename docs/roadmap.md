@@ -12,7 +12,7 @@
 - **Concurrency limits:** a maximum of plans at once for each storage (for example 2 on one S3 bucket, 1 on another, 5 on a local disk), plus a global maximum. A plan waits in a queue until both have room. Operations on the same plan never overlap.
 - **Versioned API:** every route moves under `/api/v1/`.
 
-## 2. Reliability (done; the web UI for them comes with phase 3)
+## 2. Reliability (done)
 
 - **Progress saved, backups resumed.** The progress of a running backup (phase, totals, bytes done) is saved every few seconds. After a restart, an interrupted backup is queued again first. Data restic already uploaded is not uploaded again. The previous scan's totals give an estimate until the new scan ends. Per-plan option, on by default.
 - **Recovery kit.** At first start, quickrest creates the global key and has you download or print a recovery sheet (key, storages, plans), and confirm you saved it.
@@ -42,27 +42,37 @@
 - **Plan page:** sources → storage, size over time, recent runs, snapshots with new, changed and removed files.
 - **Mobile friendly** (installable web app), light and dark theme.
 
-## 4. Restore and convenience
+## 4. Restore and convenience (done, but for the four below)
 
-- Search a file across every snapshot, compare two snapshots, restore to the original place or elsewhere, download a folder as a zip.
+- **Find a lost file** by a part of its name across every snapshot of a plan, **compare two snapshots**, download a file, or a folder as a zip or tar archive.
+- **Restore into a new folder** under `RESTORE_ROOTS`. Never over the files in place: root writes there, so a restore never overwrites.
+
+Still to do:
+
 - **Dry run** of a plan before saving it: what would be included, and how big it is.
-- **Exclude presets:** caches, `node_modules`, trash folders, temporary files.
+- **Exclude presets:** caches, `node_modules`, trash folders, temporary files. The plan templates already carry them; a plan made by hand does not get them.
 - **Pinned snapshots** that retention never removes (for example "before the upgrade").
 - **Import** existing restic repositories.
 
-## 5. Operations
+## 5. Operations (done, but for the two below)
 
-- **Notifications:** ntfy, Gotify, Telegram, SMTP email, webhooks; a weekly summary; "plan not run for N days".
-- **Bandwidth limits by time of day.**
+- **Notifications:** ntfy, Gotify, Discord, Slack, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back.
+- **Bandwidth limits by time of day:** upload and download, for each storage, within a window of the day.
+- **Storage forecast:** "at this pace, this storage is full in about N days".
+- **Ransomware protection:** append-only storages (a REST server with `--append-only`, a bucket with Object Lock, a key that cannot delete). Their retention and prune run as a maintenance, with a login that may delete typed for it and never kept.
+
+Still to do:
+
+- **Telegram** notifications.
 - **Low priority:** backups run with `nice` / `ionice`.
-- **Storage forecast:** "at this rate, this storage is full in about N days".
-- **Ransomware protection:** append-only storages (S3 Object Lock, REST server `--append-only`), and separate credentials used only for pruning.
 
-## 6. Distribution
+## 6. Distribution (done)
 
-- **All in one:** install and it runs. `.deb`, `.rpm`, Arch package, tarball with `install.sh`, and a Docker image. Each one ships the engine, creates the `quickrest` user, starts the systemd service, and prints the address and the setup code.
-- **Signed releases** with an SBOM.
-- **Update notice** in the web UI; never an automatic install.
+- **All in one:** install and it runs. `.deb`, `.rpm`, Arch package, tarball with `install.sh`, a Docker image, and an APT repository. Each package ships the engine, creates the `quickrest` user, starts the systemd service, and prints the address and the setup code.
+- **Signed releases:** checksums, SBOMs and build provenance (Sigstore) for every file and for the image.
+- **Update notice** in the web UI, never an automatic install. An install from the APT repository can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
+
+What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest) is in the [changelog](../CHANGELOG.md).
 
 ## After v1
 
