@@ -7,7 +7,7 @@ backed up files under data/<snapshot>/<path>. Environment knobs for the
 tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
 (a file each command line and its environment names are appended to). With a
 file priorities in FAKE_RESTIC_STATE, each command and the niceness it runs
-at are appended to it.
+at are appended to it. scan is the engine's own program, answered here too.
 """
 
 import json
@@ -64,6 +64,46 @@ def find(data, ident, tags=()):
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
+def scan(opts, pos):
+    """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names alone.
+
+    With a file scan-slow in FAKE_RESTIC_STATE, it tells how far it is in the first folder and then hangs.
+    """
+    from fnmatch import fnmatch
+    excluded = opts.get("exclude", [])
+    larger = opts.get("exclude-larger-than", [""])[0]
+    limit = int(larger) if larger.isdigit() else None
+    slow = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "scan-slow").exists()
+    failed = 0
+    for source in pos:
+        if not os.path.lexists(source):
+            out({"error": f"lstat {source}: no such file or directory", "item": source})
+            failed += 1
+            continue
+        files, dirs, size = 0, 1, 0
+        for root, folders, names in os.walk(source):
+            folders[:] = [f for f in folders if not any(fnmatch(f, p) for p in excluded)]
+            dirs += len(folders)
+            for name in names:
+                if any(fnmatch(name, p) for p in excluded):
+                    continue
+                try:
+                    length = (Path(root) / name).lstat().st_size
+                except OSError as err:
+                    out({"error": str(err), "item": str(Path(root) / name)})
+                    failed += 1
+                    continue
+                if limit is not None and length > limit:
+                    continue
+                files += 1
+                size += length
+        if slow:
+            out({"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size, "progress": True})
+            time.sleep(60)
+        out({"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size})
+    out({"errors": failed})
+
+
 def main():
     args = sys.argv[1:]
     while args and args[0].startswith("--"):
@@ -83,6 +123,10 @@ def main():
     if os.environ.get("FAKE_RESTIC_FAIL") == command:
         print(f"Fatal: {command} failed on purpose", file=sys.stderr)
         sys.exit(1)
+    if command == "scan":
+        # The engine's own program: what a backup would hold, counted without a repository.
+        scan(*options(args[1:]))
+        return
     url = os.environ.get("RESTIC_REPOSITORY", "")
     password = os.environ.get("RESTIC_PASSWORD", "")
     if url.startswith("rest:"):

@@ -1564,17 +1564,7 @@ impl Engine {
             format!("--compression={}", repo.compression),
         ];
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
-        args.extend(plan.excludes.iter().map(|p| format!("--exclude={p}")));
-        args.extend(plan.iexcludes.iter().map(|p| format!("--iexclude={p}")));
-        if plan.exclude_caches {
-            args.push("--exclude-caches".into());
-        }
-        if plan.one_file_system {
-            args.push("--one-file-system".into());
-        }
-        if !plan.exclude_larger_than.is_empty() {
-            args.push(format!("--exclude-larger-than={}", plan.exclude_larger_than));
-        }
+        args.extend(plan.sources().filter_args());
         // The folders read from snapshots of their filesystems, taken now (not for a local copy).
         let taken = if plan.fs_snapshot && copy.is_none() {
             op.phase("snapshot");

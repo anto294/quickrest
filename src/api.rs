@@ -93,6 +93,11 @@ const AUDIT_IDS: usize = 20;
 pub const FORGET_MAX: usize = 200;
 /// A test of a repository takes at most this long.
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
+/// How long a dry run of a plan may count, under the gateway's own limit (CORE_TIMEOUT):
+/// what it counted until then is given, marked as cut.
+const DRY_RUN_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+/// One dry run at a time: it walks whole folders as root.
+static DRY_RUN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// The hosts, the folders and the patterns of a repository about to be imported that are told, at most.
 const PROBE_NAMES: usize = 50;
 /// The largest request body.
@@ -470,6 +475,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/restore", post(post_restore))
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
         .route("/api/v1/plans", post(save_new_plan))
+        .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
         .route("/api/v1/plans/{plan}/command/write", post(plan_write_command))
@@ -2122,6 +2128,66 @@ async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Respo
 /// Add a plan.
 async fn save_new_plan(State(app): State<App>, body: Bytes) -> Response {
     write_plan(&app, None, &body, false).await
+}
+
+// ---------------------------
+//   post_plan_dry_run
+// ---------------------------
+/// What a backup of a plan that is still being written would hold: the document's folders
+/// and filters alone are read (checked as a saved plan's are), nothing is saved and no
+/// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
+/// others, bytes}], missing: the folders that are not there, errors, unreadable: [{item,
+/// error}], truncated}.
+///
+/// The engine counts with restic's own scanner and the filters of the backup, without
+/// reading a file. One at a time (dry_run_busy), at the lowest priority, for DRY_RUN_TIME
+/// at most.
+async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let sources = match crate::config::sources_from_json(&data, &parts.store.roots) {
+        Ok(sources) => sources,
+        Err(problems) => return error_with(400, "invalid_config", &serde_json::to_value(problems).unwrap_or_default()),
+    };
+    let (wanted, roots) = (sources.paths.clone(), parts.store.roots.backup.clone());
+    let present = match blocking(move || paths::check_sources(&wanted, &roots)).await {
+        Ok(Ok(present)) => present,
+        Ok(Err(err)) => {
+            return error_with(
+                409,
+                "invalid_config",
+                &json!([{"field": "paths", "code": err.code, "params": {"path": crate::text::clip(&err.path, 200)}}]),
+            );
+        }
+        Err(response) => return response,
+    };
+    let Ok(_one) = DRY_RUN.try_acquire() else {
+        return error(409, "dry_run_busy");
+    };
+    let mut args = sources.filter_args();
+    args.push("--".into());
+    args.extend(present.iter().cloned());
+    let scan = match parts.restic.scan(&args, DRY_RUN_TIME).await {
+        Ok(scan) => scan,
+        Err(err) => return restic_error(&err.code, &err.text),
+    };
+    let total = |of: fn(&crate::restic::Counted) -> u64| scan.folders.iter().map(of).sum::<u64>();
+    let missing: Vec<&String> = sources.paths.iter().filter(|p| !present.contains(p)).collect();
+    Json(json!({
+        "files": total(|c| c.files),
+        "dirs": total(|c| c.dirs),
+        "others": total(|c| c.others),
+        "bytes": total(|c| c.bytes),
+        "folders": scan.folders,
+        "missing": missing,
+        "errors": scan.errors,
+        "unreadable": scan.unreadable,
+        "truncated": scan.truncated,
+    }))
+    .into_response()
 }
 
 // ---------------------------
@@ -5042,6 +5108,99 @@ pub mod tests {
 
     /// A repository that is already in a storage is opened with its password, imported as
     /// a plan with a key of its own, and its snapshots made the plan's when asked.
+    #[tokio::test]
+    async fn dry_run_of_a_plan() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("docs/cache")).unwrap();
+        std::fs::create_dir_all(data.join("photos")).unwrap();
+        std::fs::write(data.join("docs/a.txt"), "12345").unwrap();
+        std::fs::write(data.join("docs/cache/b.tmp"), "123").unwrap();
+        std::fs::write(data.join("photos/c.jpg"), "1234567").unwrap();
+        let at = |name: &str| data.join(name).to_string_lossy().into_owned();
+        let dry = "/api/v1/plans/dry-run";
+        // A draft: no name, no storage yet. Each folder counted, the one that is not there told.
+        let draft = json!({"paths": [at("docs"), at("photos"), at("gone")]});
+        let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+        let found = parsed(&body);
+        assert_eq!(status, 200, "{found}");
+        assert_eq!((found["files"].clone(), found["bytes"].clone()), (json!(3), json!(15)));
+        assert_eq!(found["folders"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            found["folders"][0],
+            json!({"path": at("docs"), "files": 2, "dirs": 2, "others": 0, "bytes": 8})
+        );
+        assert_eq!(found["missing"], json!([at("gone")]));
+        assert_eq!(
+            (found["errors"].clone(), found["truncated"].clone()),
+            (json!(0), json!(false))
+        );
+        // What the filters leave out is not counted.
+        let draft = json!({"paths": [at("docs"), at("photos")], "excludes": ["*.tmp"]});
+        let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+        assert_eq!(
+            (parsed(&body)["files"].clone(), parsed(&body)["bytes"].clone()),
+            (json!(2), json!(12))
+        );
+        // Nothing was saved and no operation was started.
+        assert!(core.parts.store.config().plans.is_empty());
+        let (_, _, body) = call(socket, "GET", "/api/v1/operations", &[], "").await;
+        assert_eq!(parsed(&body), json!([]));
+        // Only an admin.
+        for roles in ["viewer", "operator", "restorer"] {
+            assert_eq!(
+                call(socket, "POST", dry, &[(HEADER_ROLES, roles)], &draft.to_string())
+                    .await
+                    .0,
+                403
+            );
+        }
+        // Folders checked as a saved plan's are; none of this machine in a plan of a database.
+        for (draft, code) in [
+            (json!({}), "required"),
+            (json!({"paths": ["/etc"]}), "path_outside_roots"),
+            (json!({"paths": [at("docs")], "excludes": [""]}), "pattern_invalid"),
+            (json!({"database": {"kind": "postgres"}}), "dry_run_folders_only"),
+        ] {
+            let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+            assert_eq!(
+                (status, parsed(&body)["problems"][0]["code"].clone()),
+                (400, json!(code)),
+                "{draft}"
+            );
+        }
+        let (status, _, body) = call(socket, "POST", dry, &[], &json!({"paths": [at("gone")]}).to_string()).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (409, json!("paths_missing"))
+        );
+        // A link out of the roots is not followed.
+        std::os::unix::fs::symlink("/etc", data.join("out")).unwrap();
+        let (status, _, body) = call(socket, "POST", dry, &[], &json!({"paths": [at("out")]}).to_string()).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (409, json!("path_outside_roots"))
+        );
+        // Out of time: what was counted until then; one at a time.
+        std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+        let draft = json!({"paths": [at("docs")]}).to_string();
+        let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            call(socket, "POST", dry, &[], &draft).await
+        });
+        assert_eq!((second.0, parsed(&second.2)["error"].clone()), (409, json!("dry_run_busy")));
+        assert_eq!(
+            (
+                first.0,
+                parsed(&first.2)["truncated"].clone(),
+                parsed(&first.2)["files"].clone()
+            ),
+            (200, json!(true), json!(2))
+        );
+    }
+
     #[tokio::test]
     async fn imports_a_repository() {
         let dir = tempfile::tempdir().unwrap();

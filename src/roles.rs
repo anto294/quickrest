@@ -237,6 +237,8 @@ mod tests {
             need(&Method::PUT, "/api/v1/plans/{plan}", "/api/v1/plans/abcd1234"),
             Need::Admin
         );
+        // A dry run walks whole folders as root: an admin's, as writing the plan is.
+        assert_eq!(need(&post, "/api/v1/plans/dry-run", "/api/v1/plans/dry-run"), Need::Admin);
 
         let plans = vec!["abcd1234".to_string()];
         let of = |repo: &str| (repo == "rrrr1111" || repo == "abcd1234").then(|| "abcd1234".to_string());

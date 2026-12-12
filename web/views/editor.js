@@ -379,6 +379,44 @@ function planSections(draft, isNew, picker = null) {
     toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
     toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
   const presetPart = el("div", { class: "field wide" }, el("span", { text: t("plan.presets") }), presets, el("small", { class: "muted", text: t("plan.presets_help") }));
+  // A dry run: what a backup of the folders and filters as they are now would take, counted
+  // by the core without reading a file. Nothing is saved; the core checks the folders again.
+  const dryError = el("p", { class: "error", role: "alert" });
+  const dryFound = el("div", { class: "stack tight", "aria-live": "polite" });
+  const dryRun = button(t("action.dry_run"), async () => {
+    dryError.textContent = "";
+    clear(dryFound);
+    const answer = await api("POST", "/api/v1/plans/dry-run", {
+      paths: draft.paths,
+      excludes: draft.excludes,
+      iexcludes: draft.iexcludes,
+      exclude_larger_than: draft.exclude_larger_than,
+      exclude_caches: draft.exclude_caches,
+      one_file_system: draft.one_file_system,
+    });
+    if (!answer.ok) {
+      showProblems(what, answer.data, dryError);
+      return answer;
+    }
+    showProblems(what, {}, null);
+    const data = answer.data;
+    const counted = (item) => t("dry_run.counted", { count: item.files, n: number(item.files), size: bytes(item.bytes) });
+    dryFound.append(...[
+      el("p", {}, el("strong", { text: t(data.truncated ? "dry_run.total_cut" : "dry_run.total", { count: data.files, n: number(data.files), size: bytes(data.bytes) }) })),
+      data.folders.length > 1 ? facts(data.folders.map((folder) => [folder.path, counted(folder)])) : null,
+      data.truncated ? banner("warning", t("dry_run.cut")) : null,
+      data.missing.length ? banner("warning", t("dry_run.missing", { paths: data.missing.join(", ") })) : null,
+      data.errors ? banner("warning", t("dry_run.unreadable", { count: data.errors, n: number(data.errors) })) : null,
+      data.errors ? el("ul", { class: "mono small muted" }, data.unreadable.map((item) => el("li", { text: `${item.item}: ${item.error}` }))) : null,
+    ].filter(Boolean));
+    return answer;
+  }, "secondary", "search");
+  const dryPart = el("div", { class: "field wide" },
+    el("span", { text: t("dry_run.title") }),
+    el("small", { class: "muted", text: t("dry_run.help") }),
+    el("div", { class: "actions start" }, dryRun),
+    dryError,
+    dryFound);
   const storagePart = el("div");
   const databasePart = el("div");
   const kinds = el("div", { class: "template-list mode-list source-kinds", role: "radiogroup", "aria-label": t("source.title") });
@@ -408,6 +446,7 @@ function planSections(draft, isNew, picker = null) {
     databasePart.hidden = mode !== "database";
     filters.hidden = mode === "database";
     presetPart.hidden = mode === "database";
+    dryPart.hidden = mode !== "local";
     if (mode === "storage" && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
     if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft));
   };
@@ -421,7 +460,8 @@ function planSections(draft, isNew, picker = null) {
     databasePart,
     named("name", field(t("plan.name"), name, t("plan.name_help"))),
     presetPart,
-    filters);
+    filters,
+    dryPart);
 
   // Where.
   const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });

@@ -51,6 +51,8 @@ pub const LINE_LIMIT: usize = 1024 * 1024;
 const OUTPUT_LIMIT: u64 = 64 * 1024 * 1024;
 /// What a secret becomes in any text.
 const REDACTED: &str = "***";
+/// The items a dry run could not read that are told of, at most (the engine sends no more).
+const SCAN_UNREADABLE: usize = 20;
 
 /// A snapshot ID as restic writes it (short or long), or "latest".
 static SNAPSHOT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^(?:[0-9a-f]{8,64}|latest)$").expect("a valid pattern"));
@@ -270,6 +272,52 @@ fn with_bundle<'a>(files: impl Iterator<Item = &'a str>) -> Vec<String> {
         list.push(bundle);
     }
     list
+}
+
+// ---------------------------
+//   Counted
+// ---------------------------
+/// What a dry run counted in one folder of a plan.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Counted {
+    /// The folder.
+    pub path: String,
+    /// The files a backup would take.
+    pub files: u64,
+    /// The folders, itself included.
+    pub dirs: u64,
+    /// What is neither (links, devices, sockets).
+    pub others: u64,
+    /// The size of the files.
+    pub bytes: u64,
+}
+
+// ---------------------------
+//   Unreadable
+// ---------------------------
+/// An item a dry run could not read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Unreadable {
+    /// Its path.
+    pub item: String,
+    /// Why, as the system said it.
+    pub error: String,
+}
+
+// ---------------------------
+//   Scan
+// ---------------------------
+/// What a dry run found: each folder's counts, what could not be read, whether it was cut.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
+pub struct Scan {
+    /// Each folder counted, in the order given (the last one as far as it got, when cut).
+    pub folders: Vec<Counted>,
+    /// How many items could not be read.
+    pub errors: u64,
+    /// The first of them.
+    pub unreadable: Vec<Unreadable>,
+    /// Whether the time ran out before the end.
+    pub truncated: bool,
 }
 
 // ---------------------------
@@ -725,6 +773,85 @@ impl Restic {
             _ => Err(ResticError::new("restic version failed", "restic_missing")),
         }
     }
+
+    /// What a backup of folders would hold, counted by the engine's scan program without a
+    /// repository and without reading a file: args are the filters of the backup, "--" and
+    /// the folders.
+    ///
+    /// It runs at the lowest priority and is stopped after limit: what it counted until
+    /// then is given, marked as cut. A program without scan (a plain restic) is the error
+    /// dry_run_unavailable.
+    pub async fn scan(&self, args: &[String], limit: Duration) -> Result<Scan, ResticError> {
+        (self.log)(&format!("scan {}", args.join(" ")));
+        let mut command = Command::new(&self.binary);
+        command
+            .arg("scan")
+            .args(args)
+            .env_clear()
+            .envs(self.base_env.clone())
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .current_dir("/");
+        new_session_at(&mut command, true);
+        let mut running = Running::new(
+            command
+                .spawn()
+                .map_err(|err| ResticError::new(&format!("cannot run the engine: {err}"), "restic_missing"))?,
+        );
+        let mut reader = BufReader::new(running.child().stdout.take().expect("piped"));
+        let mut scan = Scan::default();
+        // The folder being counted, as far as the last line told.
+        let mut partial: Option<Counted> = None;
+        let mut ended = false;
+        let reading = async {
+            while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
+                let Line::Text(line) = line else { continue };
+                let Ok(data) = serde_json::from_str::<Value>(&line) else {
+                    continue;
+                };
+                let number = |key: &str| data.get(key).and_then(Value::as_u64).unwrap_or(0);
+                if let Some(path) = data.get("path").and_then(Value::as_str) {
+                    let counted = Counted {
+                        path: path.to_string(),
+                        files: number("files"),
+                        dirs: number("dirs"),
+                        others: number("others"),
+                        bytes: number("bytes"),
+                    };
+                    if data.get("progress").and_then(Value::as_bool) == Some(true) {
+                        partial = Some(counted);
+                    } else {
+                        partial = None;
+                        scan.folders.push(counted);
+                    }
+                } else if let Some(item) = data.get("item").and_then(Value::as_str) {
+                    partial = None;
+                    if scan.unreadable.len() < SCAN_UNREADABLE {
+                        scan.unreadable.push(Unreadable {
+                            item: crate::text::clip(item, 300),
+                            error: crate::text::clip(data.get("error").and_then(Value::as_str).unwrap_or_default(), 300),
+                        });
+                    }
+                } else if data.get("errors").is_some() {
+                    scan.errors = number("errors");
+                    ended = true;
+                }
+            }
+        };
+        if tokio::time::timeout(limit, reading).await.is_err() {
+            running.stop(Signal::SIGINT).await;
+            scan.folders.extend(partial);
+            scan.errors = scan.errors.max(scan.unreadable.len() as u64);
+            scan.truncated = true;
+            return Ok(scan);
+        }
+        let status = running.wait().await.ok();
+        if !ended || !status.is_some_and(|s| s.success()) {
+            return Err(ResticError::new("the engine has no scan", "dry_run_unavailable"));
+        }
+        Ok(scan)
+    }
 }
 
 // ---------------------------
@@ -988,6 +1115,58 @@ pub mod tests {
     /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
     /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
+    async fn scans_what_a_backup_would_hold() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("sub/cache")).unwrap();
+        std::fs::write(data.join("a.txt"), "12345").unwrap();
+        std::fs::write(data.join("sub/b.log"), "123").unwrap();
+        std::fs::write(data.join("sub/cache/c.bin"), "1234567").unwrap();
+        let folder = data.to_string_lossy().into_owned();
+        let (restic, lines) = fake_restic(dir.path());
+        std::fs::write(dir.path().join("priorities"), "").unwrap();
+        let args = |filters: &[&str]| -> Vec<String> {
+            filters
+                .iter()
+                .map(|f| (*f).to_string())
+                .chain(["--".to_string(), folder.clone(), format!("{folder}/gone")])
+                .collect()
+        };
+        // Everything, then what the filters leave: counted, never read; a folder that is not there is told.
+        let all = restic.scan(&args(&[]), Duration::from_secs(30)).await.unwrap();
+        assert_eq!(all.folders.len(), 1);
+        assert_eq!((all.folders[0].files, all.folders[0].dirs, all.folders[0].bytes), (3, 3, 15));
+        assert_eq!((all.errors, all.unreadable.len(), all.truncated), (1, 1, false));
+        assert!(all.unreadable[0].item.ends_with("/gone"));
+        let some = restic
+            .scan(&args(&["--exclude=cache", "--exclude=*.log"]), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!(
+            (some.folders[0].files, some.folders[0].dirs, some.folders[0].bytes),
+            (1, 2, 5)
+        );
+        // At the lowest priority, the command line in the log.
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("priorities")).unwrap(),
+            "scan 19\nscan 19\n"
+        );
+        assert!(lines.lock().unwrap().iter().any(|l| l.starts_with("scan --exclude=cache ")));
+        // Out of time: what was counted until then, marked as cut.
+        std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+        let cut = restic.scan(&args(&[]), Duration::from_millis(1500)).await.unwrap();
+        assert!(cut.truncated);
+        assert_eq!((cut.folders.len(), cut.folders[0].files), (1, 3));
+        std::fs::remove_file(dir.path().join("scan-slow")).unwrap();
+        // A program without scan (a plain restic).
+        let mut env = restic.base_env.clone();
+        env.insert("FAKE_RESTIC_FAIL".into(), "scan".into());
+        let plain = Restic::new(&fake(), env, Arc::new(|_: &str| {}));
+        let err = plain.scan(&args(&[]), Duration::from_secs(30)).await.unwrap_err();
+        assert_eq!(err.code, "dry_run_unavailable");
+    }
+
+    #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
             return;
@@ -1012,6 +1191,16 @@ pub mod tests {
         assert!(rclone.version().await.unwrap().starts_with("v1."));
         let restic = Restic::new(&binary, env, Arc::new(|_: &str| {})).engine();
         assert!(restic.version().await.unwrap().starts_with("0."));
+        // A dry run counts with restic's own scanner and filters: the file, less what is left out.
+        std::fs::write(data.join("skipped.tmp"), "left out").unwrap();
+        let scan_args = [
+            "--exclude=*.tmp".to_string(),
+            "--".into(),
+            data.to_string_lossy().into_owned(),
+        ];
+        let scan = restic.scan(&scan_args, Duration::from_secs(60)).await.unwrap();
+        assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
+        std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();
         for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {
             let to = target(&url);

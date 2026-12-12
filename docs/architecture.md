@@ -62,7 +62,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 
 ## Engine (`engine/`)
 
-restic with rclone built in, one Go binary (`quickrest-engine`) built from pinned sources by `engine/build.sh`: `quickrest-engine restic …` and `quickrest-engine rclone …`. The core starts it as a child process for every restic or rclone run, never links it. See [decisions.md](decisions.md).
+restic with rclone built in, one Go binary (`quickrest-engine`) built from pinned sources by `engine/build.sh`: `quickrest-engine restic …`, `quickrest-engine rclone …` and `quickrest-engine scan …` (what a backup would hold, counted with restic's scanner and filters, for a plan's dry run). The core starts it as a child process for every restic or rclone run, never links it. See [decisions.md](decisions.md).
 
 ## Web UI (`web/`)
 

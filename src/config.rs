@@ -865,6 +865,18 @@ impl Plan {
         format!("{PLAN_TAG_PREFIX}{}", self.id)
     }
 
+    /// The folders it reads and what it leaves out of them.
+    pub fn sources(&self) -> Sources {
+        Sources {
+            paths: self.paths.clone(),
+            excludes: self.excludes.clone(),
+            iexcludes: self.iexcludes.clone(),
+            exclude_caches: self.exclude_caches,
+            one_file_system: self.one_file_system,
+            exclude_larger_than: self.exclude_larger_than.clone(),
+        }
+    }
+
     /// (repository ID, storage, path, own_key) of its own repository, then of each replica.
     pub fn places(&self) -> Vec<(&str, &str, &str, bool)> {
         let mut places = vec![(self.id.as_str(), self.storage.as_str(), self.path.as_str(), self.own_key)];
@@ -1565,6 +1577,131 @@ pub fn check_rclone_secret(value: &str) -> bool {
 }
 
 // ---------------------------
+//   Sources
+// ---------------------------
+/// The folders of this machine a plan reads and what it leaves out of them: what a backup
+/// and a dry run are both given, so that the two cannot differ.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Sources {
+    /// The folders, each inside the backup roots.
+    pub paths: Vec<String>,
+    /// The patterns left out.
+    pub excludes: Vec<String>,
+    /// The patterns left out whatever their case.
+    pub iexcludes: Vec<String>,
+    /// Whether a folder marked as a cache (CACHEDIR.TAG) is left out.
+    pub exclude_caches: bool,
+    /// Whether the other filesystems mounted below the folders are left out.
+    pub one_file_system: bool,
+    /// The size above which a file is left out, or empty.
+    pub exclude_larger_than: String,
+}
+
+// ---------------------------
+//   Sources impl
+// ---------------------------
+impl Sources {
+    /// The arguments of restic that leave out what the plan leaves out.
+    pub fn filter_args(&self) -> Vec<String> {
+        let mut args: Vec<String> = self.excludes.iter().map(|p| format!("--exclude={p}")).collect();
+        args.extend(self.iexcludes.iter().map(|p| format!("--iexclude={p}")));
+        if self.exclude_caches {
+            args.push("--exclude-caches".into());
+        }
+        if self.one_file_system {
+            args.push("--one-file-system".into());
+        }
+        if !self.exclude_larger_than.is_empty() {
+            args.push(format!("--exclude-larger-than={}", self.exclude_larger_than));
+        }
+        args
+    }
+}
+
+// ---------------------------
+//   folders_of
+// ---------------------------
+/// The folders of a plan's document (paths): each a clean absolute path inside the backup
+/// roots (when roots are given), none twice; at least one is required.
+fn folders_of(check: &mut Checker<'_>, roots: Option<&Roots>) -> Vec<String> {
+    let mut paths: Vec<String> = Vec::new();
+    let raw_paths = check.items("paths", MAX_PATHS);
+    if raw_paths.is_empty() {
+        check.problem("paths", "required", Value::Null);
+    }
+    for raw in raw_paths {
+        match raw.as_str().and_then(clean_path) {
+            None => check.problem("paths", "path_invalid", json!({"path": short(raw, 200)})),
+            Some(_) if roots.is_some_and(|r| r.backup.is_empty()) => check.problem("paths", "backup_roots_unset", Value::Null),
+            Some(path) if roots.is_some_and(|r| !within(&path, &r.backup)) => {
+                check.problem("paths", "path_outside_roots", json!({"path": text::clip(&path, 200)}));
+            }
+            Some(path) => {
+                if !paths.contains(&path) {
+                    paths.push(path);
+                }
+            }
+        }
+    }
+    paths
+}
+
+// ---------------------------
+//   patterns_of
+// ---------------------------
+/// The patterns a plan's document leaves out (excludes, then iexcludes), each a short printable text.
+fn patterns_of(check: &mut Checker<'_>) -> [Vec<String>; 2] {
+    let mut patterns: [Vec<String>; 2] = [Vec::new(), Vec::new()];
+    for (index, key) in ["excludes", "iexcludes"].iter().enumerate() {
+        for raw in check.items(key, MAX_EXCLUDES) {
+            match raw.as_str() {
+                Some(text_) if !text_.trim().is_empty() && text_.chars().count() <= MAX_PATTERN && text::printable(text_) => {
+                    patterns[index].push(text_.trim().to_string());
+                }
+                _ => check.problem(key, "pattern_invalid", json!({"pattern": short(raw, 200)})),
+            }
+        }
+    }
+    patterns
+}
+
+// ---------------------------
+//   sources_from_json
+// ---------------------------
+/// The folders and filters of a plan's document, checked as plan_from_json checks them and
+/// nothing else of it: what a dry run needs of a plan that is still being written.
+///
+/// A plan of a storage's folder or of a database reads no folder of this machine: it is
+/// the problem dry_run_folders_only.
+pub fn sources_from_json(data: &Value, roots: &Roots) -> Result<Sources, Vec<Problem>> {
+    let data = object(data)?;
+    let mut check = Checker::new(data, "");
+    let from_storage = data.get("source").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let database = data
+        .get("database")
+        .and_then(|d| d.get("kind"))
+        .is_some_and(|k| k.as_str() != Some(""));
+    if from_storage || database {
+        return Err(vec![Problem::new("paths", "dry_run_folders_only", Value::Null)]);
+    }
+    let paths = folders_of(&mut check, Some(roots));
+    let [excludes, iexcludes] = patterns_of(&mut check);
+    let sources = Sources {
+        paths,
+        excludes,
+        iexcludes,
+        exclude_caches: check.flag("exclude_caches", true),
+        one_file_system: check.flag("one_file_system", false),
+        exclude_larger_than: check.pattern("exclude_larger_than", &SIZE),
+    };
+    if check.problems.is_empty() {
+        Ok(sources)
+    } else {
+        Err(check.problems)
+    }
+}
+
+// ---------------------------
 //   plan_from_json
 // ---------------------------
 /// A plan from the page's document, or its problems.
@@ -1615,38 +1752,14 @@ pub fn plan_from_json(
     if database.is_set() && from_storage {
         check.problem("database", "source_one", Value::Null);
     }
-    let mut paths: Vec<String> = Vec::new();
     // A plan backing up a storage or a database has no folders of this machine: its paths are not read.
     let no_folders = from_storage || database.is_set();
-    let raw_paths: &[Value] = if no_folders { &[] } else { check.items("paths", MAX_PATHS) };
-    if raw_paths.is_empty() && !no_folders {
-        check.problem("paths", "required", Value::Null);
-    }
-    for raw in raw_paths {
-        match raw.as_str().and_then(clean_path) {
-            None => check.problem("paths", "path_invalid", json!({"path": short(raw, 200)})),
-            Some(_) if roots.is_some_and(|r| r.backup.is_empty()) => check.problem("paths", "backup_roots_unset", Value::Null),
-            Some(path) if roots.is_some_and(|r| !within(&path, &r.backup)) => {
-                check.problem("paths", "path_outside_roots", json!({"path": text::clip(&path, 200)}));
-            }
-            Some(path) => {
-                if !paths.contains(&path) {
-                    paths.push(path);
-                }
-            }
-        }
-    }
-    let mut patterns: [Vec<String>; 2] = [Vec::new(), Vec::new()];
-    for (index, key) in ["excludes", "iexcludes"].iter().enumerate() {
-        for raw in check.items(key, MAX_EXCLUDES) {
-            match raw.as_str() {
-                Some(text_) if !text_.trim().is_empty() && text_.chars().count() <= MAX_PATTERN && text::printable(text_) => {
-                    patterns[index].push(text_.trim().to_string());
-                }
-                _ => check.problem(key, "pattern_invalid", json!({"pattern": short(raw, 200)})),
-            }
-        }
-    }
+    let paths = if no_folders {
+        Vec::new()
+    } else {
+        folders_of(&mut check, roots)
+    };
+    let patterns = patterns_of(&mut check);
     let mut tags: Vec<String> = Vec::new();
     for raw in check.items("tags", MAX_TAGS) {
         match raw.as_str() {
@@ -2730,6 +2843,67 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(codes(&many), vec!["not_list", "required", "too_many"]);
+    }
+
+    #[test]
+    fn sources_of_a_draft() {
+        let roots = roots(&["/srv"], &[], &[]);
+        // Only the folders and the filters are read: no name, no storage, no schedule yet.
+        let draft = json!({
+            "paths": ["/srv/data", "/srv/data", "/srv/photos/"],
+            "excludes": [" *.tmp "],
+            "iexcludes": ["thumbs.db"],
+            "one_file_system": true,
+            "exclude_larger_than": "2G",
+        });
+        let sources = sources_from_json(&draft, &roots).unwrap();
+        assert_eq!(sources.paths, ["/srv/data", "/srv/photos"]);
+        assert_eq!(
+            sources.filter_args(),
+            [
+                "--exclude=*.tmp",
+                "--iexclude=thumbs.db",
+                "--exclude-caches",
+                "--one-file-system",
+                "--exclude-larger-than=2G"
+            ]
+        );
+        // Checked as a saved plan's are.
+        let refused = |draft: Value| -> Vec<String> {
+            sources_from_json(&draft, &roots)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| format!("{}:{}", p.field, p.code))
+                .collect()
+        };
+        assert_eq!(refused(json!({})), ["paths:required"]);
+        assert_eq!(refused(json!({"paths": ["/etc"]})), ["paths:path_outside_roots"]);
+        assert_eq!(refused(json!({"paths": ["/srv/../etc"]})), ["paths:path_invalid"]);
+        assert_eq!(
+            refused(json!({"paths": ["/srv"], "excludes": [""], "exclude_larger_than": "big"})),
+            ["excludes:pattern_invalid", "exclude_larger_than:format_invalid"]
+        );
+        // A plan of a storage's folder or of a database reads no folder of this machine.
+        assert_eq!(
+            refused(json!({"source": "abcd1234", "source_path": "x"})),
+            ["paths:dry_run_folders_only"]
+        );
+        assert_eq!(
+            refused(json!({"database": {"kind": "postgres"}})),
+            ["paths:dry_run_folders_only"]
+        );
+        assert!(sources_from_json(&json!({"paths": ["/srv"], "database": {"kind": ""}, "source": ""}), &roots).is_ok());
+        // The backup is given the same arguments.
+        let saved = plan_from_json(
+            &json!({"name": "P", "storage": "ssss0000", "path": "p", "paths": ["/srv/data"], "excludes": ["*.tmp"]}),
+            "abcd1234",
+            Some(&roots),
+            &[local("ssss0000")],
+            &[],
+            None,
+        )
+        .unwrap();
+        assert_eq!(saved.sources().filter_args(), ["--exclude=*.tmp", "--exclude-caches"]);
     }
 
     #[test]
