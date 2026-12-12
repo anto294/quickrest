@@ -32,6 +32,7 @@ The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 - **USB disks**: a disk plugged in when needed is a storage of its own; plugging it in backs up the plans that write to it, and a notification says when it can be unplugged ([docs/storages.md](docs/storages.md#usb-disks)).
 - **Configuration as code**: plans, storages and settings can come from a YAML file kept in git and deployed with Ansible, applied at start and at each `systemctl reload`, checked first with `quickrest config check` ([docs/config-as-code.md](docs/config-as-code.md)). Without it, the page does everything.
 - **People and roles**: viewers, operators who run backups, restorers who browse and restore files, and admins, each with a password and a second factor of their own; the core checks the roles of every request.
+- **Single sign-on** with OpenID Connect (Keycloak, Authentik, Authelia, Entra ID, Okta…): the provider's groups give the roles, and passwords can be turned off.
 - **API first**: everything the page does goes through a versioned JSON API, open to scripts with **API tokens** that have roles of their own and can be kept to some plans, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
 
 Most of this is in place; the multi-node dashboard and the rest still to come are in the roadmap.
@@ -131,6 +132,8 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 | `WEBUI_ALLOW` | private networks | Networks allowed to reach the port (`all` for any) |
 | `WEBUI_HOSTS` | LAN names | Host names accepted (DNS rebinding protection) |
 | `WEBUI_USERNAME` / `WEBUI_PASSWORD` | unset | Fixed credentials, not changeable from the web UI |
+| `OIDC_ISSUER` | unset | Single sign-on set by the environment (else in Settings, People): the provider's issuer. With `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET_FILE` (read as root; or `OIDC_CLIENT_SECRET`), `OIDC_REDIRECT_URL` (the address people open + `/login/oidc/callback`) and `OIDC_ROLES` (`group:admins=admin; group:ops=operator,restorer; user:anna@example.com=viewer`). Optional: `OIDC_NAME`, `OIDC_SCOPES` (`openid profile email`), `OIDC_USERNAME_CLAIM` (`preferred_username`), `OIDC_GROUPS_CLAIM` (`groups`), `OIDC_CA_FILE` (the provider's own CA, PEM), `OIDC_ONLY=true` (passwords do not log in) |
+| `WEBUI_LOCAL_LOGIN` | `false` | `true`: passwords log in even when single sign-on turned them off (a way back in when the provider fails) |
 | `ENABLE_TLS` | `true` | HTTPS with `TLS_CERT` / `TLS_KEY` or a self-signed certificate |
 | `FORCE_HTTPS` | `false` | Move plain HTTP to HTTPS |
 | `PROTECT_SNAPSHOTS` | `false` | Refuse forgetting snapshots from the web UI |

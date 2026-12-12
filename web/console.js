@@ -136,7 +136,7 @@ function resticConsole(plan) {
       go_.disabled = true;
       const answer = await api("POST", `/api/v1/plans/${plan.id}/command/write`, { repo: repoSelect.value, args: words }, box.headers());
       go_.disabled = false;
-      if (!answer.ok && ["reauth_wrong", "reauth_required", "too_many_attempts"].includes(answer.data.error)) {
+      if (!answer.ok && ["reauth_wrong", "reauth_required", "reauth_sso", "too_many_attempts"].includes(answer.data.error)) {
         problem.textContent = errorText(answer.data);
         return;
       }
@@ -158,7 +158,7 @@ function resticConsole(plan) {
     confirm.hidden = false;
     // Nothing runs yet: the stop button of the line has nothing to stop.
     stop.hidden = true;
-    box.querySelector("input").focus();
+    box.first().focus();
   };
   // The answer to a command sent: follow the operation, or say why it did not start.
   const started = (answer) => {

@@ -225,7 +225,9 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
         let path = privsep::socket_dir(user)
             .map_err(|err| format!("cannot make the socket's folder: {err}"))?
             .join(SOCKET_FILE);
-        let gateway_env: Vec<(String, String)> = privsep::gateway_env(env, &path, web_dir, &cert, &key).into_iter().collect();
+        let mut gateway_env = privsep::gateway_env(env, &path, web_dir, &cert, &key);
+        gateway_env.extend(privsep::oidc_files(env, &log));
+        let gateway_env: Vec<(String, String)> = gateway_env.into_iter().collect();
         let ids = user.uid.zip(user.gid);
         gateway = Some(Daemon::new(
             SOURCE_GATEWAY,

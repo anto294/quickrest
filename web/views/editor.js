@@ -602,7 +602,7 @@ function askReauthUnder(errorBox, wrong) {
       aside = next;
       aside.hidden = true;
     }
-    box.querySelector("input").focus();
+    box.first().focus();
   });
 }
 
@@ -611,7 +611,7 @@ function askReauthUnder(errorBox, wrong) {
 async function savePlan(draft, id, root, errorBox) {
   const send = (headers = {}) => api(id ? "PUT" : "POST", id ? `/api/v1/plans/${id}` : "/api/v1/plans", planDocument(draft), headers);
   let answer = await send();
-  while (!answer.ok && ["reauth_required", "reauth_wrong"].includes(answer.data.error)) {
+  while (!answer.ok && ["reauth_required", "reauth_wrong", "reauth_sso"].includes(answer.data.error)) {
     const headers = await askReauthUnder(errorBox, answer.data.error === "reauth_wrong" ? errorText(answer.data) : "");
     if (!headers) break;
     answer = await send(headers);

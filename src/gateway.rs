@@ -49,6 +49,7 @@ use crate::consts::{
     AUDIT_PREFIX, CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
     REAUTH_PATTERN, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION, WEB_DIR_ENV, env_flag, env_text,
 };
+use crate::oidc::{self, Sso};
 use crate::procs::lock;
 use crate::random;
 use crate::roles;
@@ -67,6 +68,9 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/api/v1/login",
     "/api/v1/setup",
     "/api/v1/auth",
+    oidc::START_PATH,
+    oidc::CALLBACK_PATH,
+    "/static/sso-done.js",
     "/static/style.css",
     "/static/login.js",
     "/static/i18n.js",
@@ -594,8 +598,8 @@ pub struct Gateway {
     pub allow: Vec<IpNet>,
     /// WEBUI_HOSTS; None: any.
     pub hosts: Option<Vec<String>>,
-    /// Whether a password logs in (off with single sign-on only; WEBUI_LOCAL_LOGIN=true turns it back on).
-    pub local_login: bool,
+    /// Single sign-on.
+    pub sso: Sso,
     /// The socket of the core.
     pub core: PathBuf,
     /// Where the gateway logs.
@@ -655,9 +659,11 @@ fn remember<K: std::hash::Hash + Eq>(table: &Mutex<HashMap<K, Instant>>, key: K)
 // ---------------------------
 impl Gateway {
     /// A gateway around the core's socket.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         auth: AuthStore,
         tokens: Tokens,
+        sso: Sso,
         core: PathBuf,
         log: Log,
         force_https: bool,
@@ -674,7 +680,7 @@ impl Gateway {
             force_https,
             allow,
             hosts,
-            local_login: true,
+            sso,
             core,
             refusal_log: RefusalLog::new(Arc::clone(&log)),
             log,
@@ -742,6 +748,11 @@ impl Gateway {
             return Err(TooManyAttempts);
         }
         tokio::task::spawn_blocking(work).await.map_err(|_| TooManyAttempts)
+    }
+
+    /// Whether a password logs in (off with single sign-on only, unless WEBUI_LOCAL_LOGIN).
+    pub fn local_login(&self) -> bool {
+        self.sso.local_login()
     }
 
     /// A new session cookie of who for the client, for lifetime.
@@ -975,7 +986,7 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, mut request: Reques
         });
         return next.run(request).await;
     }
-    if authorization.starts_with("Basic ") {
+    if authorization.starts_with("Basic ") && gateway.local_login() {
         let address = client_of(&request).addr.to_string();
         if gateway.logins.blocked(&address) {
             return error(429, "too_many_attempts");
@@ -1106,7 +1117,8 @@ async fn index(request: Request) -> Response {
 // ---------------------------
 /// Serve the login page (also the first setup), or the main page with a session.
 async fn login_page(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
-    if gateway.auth.enabled() && gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
+    let failed_sso = request.uri().query().is_some_and(|q| q.contains("sso_error="));
+    if gateway.auth.enabled() && !failed_sso && gateway.auth.session_valid(cookie(request.headers()).as_deref()) {
         return found("/");
     }
     asset("login.html", request.headers().get(header::IF_NONE_MATCH))
@@ -1265,7 +1277,7 @@ async fn post_login(State(gateway): State<Arc<Gateway>>, request: Request) -> Re
             )
         }
         Ok(Ok(Login::Right(who))) => {
-            if !gateway.local_login {
+            if !gateway.local_login() {
                 // Single sign-on only: the password was right, but it is not the way in.
                 return error(403, "local_login_off");
             }
@@ -1312,7 +1324,8 @@ async fn get_auth(State(gateway): State<Arc<Gateway>>, request: Request) -> Resp
     // Before the login, nothing about the account.
     let who = gateway.auth.session(token.as_deref());
     let mut status = gateway.auth.status(who.as_ref());
-    status["local_login"] = json!(gateway.local_login);
+    status["local_login"] = json!(gateway.local_login());
+    status["sso"] = json!({"enabled": gateway.sso.enabled(), "name": gateway.sso.name()});
     if who.is_some() {
         status["fresh"] = json!(gateway.auth.fresh_until(token.as_deref()).is_some());
     }
@@ -1642,7 +1655,7 @@ async fn get_users(State(gateway): State<Arc<Gateway>>, request: Request) -> Res
         "users": auth.users(),
         "broken": auth.users_broken(),
         "sessions": auth.sessions(),
-        "local_login": gateway.local_login,
+        "local_login": gateway.local_login(),
     }))
     .into_response()
 }
@@ -1995,6 +2008,324 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
 }
 
 // ---------------------------
+//   state_cookie
+// ---------------------------
+/// The cookie that binds a login at the provider to this browser (empty and ended: removed).
+///
+/// SameSite=Lax: the provider sends the browser back with a navigation of its own site,
+/// which a Strict cookie would miss. Only the two paths of single sign-on see it.
+fn state_cookie(state: &str, secure: bool) -> HeaderValue {
+    let age = if state.is_empty() {
+        0
+    } else {
+        oidc::PENDING_LIFETIME.as_secs()
+    };
+    let secure = if secure { "; Secure" } else { "" };
+    HeaderValue::from_str(&format!(
+        "{}={state}; Max-Age={age}; Path={}; HttpOnly; SameSite=Lax{secure}",
+        oidc::STATE_COOKIE,
+        oidc::START_PATH
+    ))
+    .unwrap_or_else(|_| HeaderValue::from_static(""))
+}
+
+/// The state cookie of a request.
+fn state_of(headers: &HeaderMap) -> String {
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, _)| *name == oidc::STATE_COOKIE)
+        .map(|(_, value)| value.to_string())
+        .unwrap_or_default()
+}
+
+/// Back to the login page with a single sign-on error code, the state cookie removed.
+fn sso_back(code: &str, secure: bool) -> Response {
+    let location =
+        HeaderValue::from_str(&format!("/login?sso_error={code}")).unwrap_or_else(|_| HeaderValue::from_static("/login"));
+    (
+        StatusCode::FOUND,
+        [
+            (header::LOCATION, location),
+            (header::SET_COOKIE, state_cookie("", secure)),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+        ],
+    )
+        .into_response()
+}
+
+/// An embedded page that ends a trip to the provider, the state cookie removed.
+fn sso_page(name: &str, secure: bool) -> Response {
+    let mut response = asset(name, None);
+    let headers = response.headers_mut();
+    headers.remove(header::ETAG);
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.append(header::SET_COOKIE, state_cookie("", secure));
+    response
+}
+
+// ---------------------------
+//   sso_start
+// ---------------------------
+/// Send the browser to the provider to log in; with ?reauth=1 and a session of the
+/// provider, to sign in again there (the page opens it in a window of its own).
+async fn sso_start(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
+    let reauth = request.uri().query().is_some_and(|q| q.split('&').any(|p| p == "reauth=1"));
+    if !gateway.auth.enabled() {
+        return found("/login");
+    }
+    if !gateway.sso.enabled() {
+        return sso_back("sso_off", secure);
+    }
+    let session = if reauth {
+        let token = cookie(request.headers());
+        match gateway.auth.session(token.as_deref()) {
+            Some(who) if who.kind == Kind::Sso => token,
+            _ => return sso_back("sso_expired", secure),
+        }
+    } else {
+        None
+    };
+    match gateway.sso.start(session, &address).await {
+        Ok((url, state)) => {
+            let Ok(location) = HeaderValue::from_str(&url) else {
+                return sso_back("sso_unavailable", secure);
+            };
+            (
+                StatusCode::FOUND,
+                [
+                    (header::LOCATION, location),
+                    (header::SET_COOKIE, state_cookie(&state, secure)),
+                    (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+                ],
+            )
+                .into_response()
+        }
+        Err(err) => {
+            (gateway.log)(&format!("ERROR: single sign-on cannot start: {err}"));
+            sso_back("sso_unavailable", secure)
+        }
+    }
+}
+
+// ---------------------------
+//   sso_callback
+// ---------------------------
+/// The provider sends the browser back: check that this browser started the login (the
+/// state cookie), turn the code into who it is, and open a session (or, for a sign-in
+/// again, let the session do protected operations for a few minutes).
+async fn sso_callback(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (address, secure) = (client_of(&request).addr.to_string(), is_https(&request));
+    let query: HashMap<String, String> = url::form_urlencoded::parse(request.uri().query().unwrap_or_default().as_bytes())
+        .into_owned()
+        .collect();
+    let state = query.get("state").cloned().unwrap_or_default();
+    let bound = state_of(request.headers());
+    let same: bool = subtle::ConstantTimeEq::ct_eq(state.as_bytes(), bound.as_bytes()).into();
+    if state.is_empty() || !same {
+        // Not this browser's login: a link someone sent, or the cookie ended.
+        gateway.event(
+            &address,
+            "Single sign-on: a return from the provider without this browser's login",
+        );
+        return sso_back("sso_expired", secure);
+    }
+    if let Some(problem) = query.get("error") {
+        let reauth = gateway.sso.abandon(&state);
+        let said = query
+            .get("error_description")
+            .map(|d| crate::text::clip(d, 200))
+            .unwrap_or_default();
+        gateway.event(
+            &address,
+            &format!(
+                "Single sign-on: the provider ended the login: {:?} {said:?}",
+                crate::text::clip(problem, 64)
+            ),
+        );
+        return if reauth == Some(true) {
+            sso_page("sso-done.html", secure)
+        } else {
+            sso_back("sso_cancelled", secure)
+        };
+    }
+    let code = query.get("code").cloned().unwrap_or_default();
+    match gateway.sso.finish(&state, &code).await {
+        Err((code, text)) => {
+            gateway.event(&address, &format!("Single sign-on refused: {text}"));
+            sso_back(code, secure)
+        }
+        Ok(oidc::Finished { who, session: None }) => {
+            gateway.logins.succeeded(&address);
+            gateway.audit(
+                &who.audit_name(),
+                &address,
+                &format!("Login (single sign-on, {})", who.roles.join(", ")),
+            );
+            let mut response = sso_page("sso-in.html", secure);
+            response.headers_mut().append(
+                header::SET_COOKIE,
+                gateway.session_cookie(who, oidc::SSO_SESSION_LIFETIME, secure),
+            );
+            response
+        }
+        Ok(oidc::Finished {
+            who,
+            session: Some(token),
+        }) => match gateway.auth.session(Some(&token)) {
+            // The same person of the same provider: not whoever is signed in at the provider now.
+            Some(current) if current.subject == who.subject => {
+                gateway.auth.set_fresh(&token, Instant::now() + oidc::FRESH_FOR);
+                gateway.audit(&who.audit_name(), &address, "Signed in again at the provider");
+                sso_page("sso-done.html", secure)
+            }
+            Some(current) => {
+                gateway.event(
+                    &address,
+                    &format!(
+                        "Single sign-on: {:?} signed in again as {:?}, another person",
+                        current.audit_name(),
+                        who.audit_name()
+                    ),
+                );
+                sso_back("sso_other_person", secure)
+            }
+            None => sso_back("sso_expired", secure),
+        },
+    }
+}
+
+// ---------------------------
+//   get_oidc
+// ---------------------------
+/// The settings of single sign-on (admins only), without the client secret.
+async fn get_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    if let Err(response) = admin_request(&gateway, request).await {
+        return response;
+    }
+    axum::Json(gateway.sso.status()).into_response()
+}
+
+/// The answer of a change of single sign-on that could not be made.
+fn sso_failed(gateway: &Gateway, err: oidc::SsoError) -> Response {
+    match err {
+        oidc::SsoError::Code(code) => error(if code == "sso_from_env" { 409 } else { 400 }, code),
+        oidc::SsoError::Io(err) => {
+            (gateway.log)(&format!("ERROR: cannot save {}: {err}", oidc::OIDC_FILE));
+            error(500, "save_failed")
+        }
+    }
+}
+
+// ---------------------------
+//   put_oidc
+// ---------------------------
+/// Set single sign-on (a protected operation). A client secret sent as null keeps the one
+/// saved. Passwords can be turned off only from a session of the provider: proof that its
+/// login works. The sessions of the provider end (its rules may have changed), but the caller's.
+async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (who, address, request) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let token = cookie(request.headers());
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let keep_secret = data.get("client_secret").is_none_or(Value::is_null);
+    let mut data = Value::Object(data);
+    if keep_secret {
+        data["client_secret"] = json!("");
+    }
+    let Ok(settings) = serde_json::from_value::<oidc::Settings>(data) else {
+        return error(400, "invalid_document");
+    };
+    if !settings.local_login && who.kind != Kind::Sso {
+        return error(409, "sso_untested");
+    }
+    let (issuer, rules, local) = (settings.issuer.clone(), settings.rules.len(), settings.local_login);
+    let worker = Arc::clone(&gateway);
+    match tokio::task::spawn_blocking(move || worker.sso.save(settings, keep_secret)).await {
+        Ok(Ok(())) => {
+            let mut ended = vec![Kind::Sso];
+            if !gateway.local_login() {
+                ended.extend([Kind::Owner, Kind::Local]);
+            }
+            gateway.auth.end_sessions_of_kinds(&ended, token.as_deref());
+            let passwords = if local {
+                "passwords log in too"
+            } else {
+                "passwords do not log in"
+            };
+            gateway.audit(
+                &who.audit_name(),
+                &address,
+                &format!("Single sign-on set: {issuer}, {rules} rules, {passwords}"),
+            );
+            axum::Json(gateway.sso.status()).into_response()
+        }
+        Ok(Err(err)) => sso_failed(&gateway, err),
+        Err(_) => error(500, "save_failed"),
+    }
+}
+
+// ---------------------------
+//   delete_oidc
+// ---------------------------
+/// Turn single sign-on off (a protected operation): passwords log in again, and the
+/// sessions of the provider end.
+async fn delete_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let (who, address, _) = match admin_request(&gateway, request).await {
+        Ok(found) => found,
+        Err(response) => return response,
+    };
+    let worker = Arc::clone(&gateway);
+    match tokio::task::spawn_blocking(move || worker.sso.remove()).await {
+        Ok(Ok(())) => {
+            gateway.auth.end_sessions_of_kinds(&[Kind::Sso], None);
+            gateway.audit(&who.audit_name(), &address, "Single sign-on removed");
+            axum::Json(gateway.sso.status()).into_response()
+        }
+        Ok(Err(err)) => sso_failed(&gateway, err),
+        Err(_) => error(500, "save_failed"),
+    }
+}
+
+// ---------------------------
+//   post_oidc_test
+// ---------------------------
+/// Check a provider before saving it (admins only): its description, or what is wrong in words.
+async fn post_oidc_test(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
+    let Some(who) = who_of(&request) else {
+        return error(401, "unauthorized");
+    };
+    if !who.is_admin() {
+        return error(403, "role_forbidden");
+    }
+    let data = match read_object(request.into_body()).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let (Some(issuer), Some(ca)) = (field(&data, "issuer", false), field(&data, "ca", true)) else {
+        return error(400, "invalid_document");
+    };
+    let ca = if ca.trim().is_empty() {
+        gateway.sso.settings().map(|s| s.ca).unwrap_or_default()
+    } else {
+        ca.to_string()
+    };
+    match Sso::test(issuer.trim(), &ca).await {
+        Ok(found) => axum::Json(json!({"ok": true, "provider": found})).into_response(),
+        Err(text) => axum::Json(json!({"ok": false, "detail": text})).into_response(),
+    }
+}
+
+// ---------------------------
 //   router
 // ---------------------------
 /// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS, login, CSRF).
@@ -2014,6 +2345,10 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route("/api/v1/users/{name}", axum::routing::put(put_user).delete(delete_user))
         .route("/api/v1/tokens", get(get_tokens).post(post_token))
         .route("/api/v1/tokens/{id}", axum::routing::delete(delete_token))
+        .route(oidc::START_PATH, get(sso_start))
+        .route(oidc::CALLBACK_PATH, get(sso_callback))
+        .route("/api/v1/oidc", get(get_oidc).put(put_oidc).delete(delete_oidc))
+        .route("/api/v1/oidc/test", post(post_oidc_test))
         .route("/static/{*path}", get(static_file))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
@@ -2112,7 +2447,19 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
             crate::auth::USERS_FILE
         ));
     }
-    let gateway = Gateway::new(auth, tokens, socket, Arc::clone(log), force_https, allow, hosts);
+    let sso = Sso::new(&web_dir, env);
+    if !sso.problem.is_empty() {
+        log(&format!("ERROR: single sign-on is off: {}", sso.problem));
+    }
+    if let Some(settings) = sso.settings() {
+        let passwords = if sso.local_login() {
+            "passwords log in too"
+        } else {
+            "passwords do not log in"
+        };
+        log(&format!("Single sign-on with {} ({passwords})", settings.issuer));
+    }
+    let gateway = Gateway::new(auth, tokens, sso, socket, Arc::clone(log), force_https, allow, hosts);
     let scheme = if tls.is_some() { "HTTPS and HTTP" } else { "HTTP" };
     let moved = if force_https { ", HTTP moved to HTTPS" } else { "" };
     log(&format!(
@@ -2971,5 +3318,206 @@ mod tests {
             .map(|l| l.text)
             .collect();
         assert!(audit.iter().any(|l| l.contains("/run by \"token:ci\"")), "{audit:?}");
+    }
+
+    /// The state and nonce of a login started at the gateway: from its redirect to the provider.
+    fn started(headers: &HeaderMap) -> (String, String, String) {
+        let location = url::Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap();
+        let query: HashMap<String, String> = location.query_pairs().into_owned().collect();
+        let cookie = headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_string();
+        (query["state"].clone(), query["nonce"].clone(), cookie)
+    }
+
+    #[tokio::test]
+    async fn single_sign_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let (gateway, app, lines, _core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+        let (issuer, next, _) = crate::oidc::tests::fake_provider(crate::oidc::tests::signer("k1")).await;
+        let json_type = ("content-type", "application/json");
+        let login = json!({"username": "admin", "password": "admin-pass"}).to_string();
+        let (_, headers, _) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
+        let admin = session_of(&headers);
+        let reauth = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+        let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH], "", LAN).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sso"]["enabled"], false);
+        let (status, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+        assert_eq!(
+            (status, headers[header::LOCATION].to_str().unwrap()),
+            (302, "/login?sso_error=sso_off")
+        );
+
+        // Set it up: passwords stay on until someone logs in through the provider.
+        let mut settings = serde_json::to_value(crate::oidc::tests::settings(&issuer)).unwrap();
+        settings["redirect_url"] = json!(format!("https://nas.local{}", oidc::CALLBACK_PATH));
+        settings["local_login"] = json!(false);
+        let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &reauth, &settings.to_string(), LAN).await;
+        assert_eq!((status, body.contains("sso_untested")), (409, true));
+        settings["local_login"] = json!(true);
+        let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &reauth, &settings.to_string(), LAN).await;
+        assert_eq!(status, 200, "{body}");
+        let saved: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (
+                saved["settings"]["client_secret"].clone(),
+                saved["settings"]["secret_set"].clone()
+            ),
+            (Value::Null, json!(true))
+        );
+        let as_admin = [FETCH, json_type, ("cookie", admin.as_str())];
+        let (_, _, body) = send(
+            &app,
+            "POST",
+            "/api/v1/oidc/test",
+            &as_admin,
+            &json!({"issuer": issuer}).to_string(),
+            LAN,
+        )
+        .await;
+        assert!(body.contains(r#""ok":true"#), "{body}");
+        let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH], "", LAN).await;
+        assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sso"]["name"], "Keycloak");
+
+        // A login: to the provider and back, with this browser's state only.
+        let (status, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+        assert_eq!(status, 302);
+        let (state, nonce, bound) = started(&headers);
+        assert!(bound.starts_with("qr_oidc="));
+        let back = format!("{}?code=the-code&state={state}", oidc::CALLBACK_PATH);
+        let (status, headers, _) = send(&app, "GET", &back, &[], "", LAN).await;
+        assert_eq!(
+            (status, headers[header::LOCATION].to_str().unwrap()),
+            (302, "/login?sso_error=sso_expired")
+        );
+        let mut claims = json!({"iss": issuer, "aud": "quickrest", "sub": "u-1", "exp": totp::now() + 300, "iat": totp::now(),
+            "nonce": nonce, "preferred_username": "anna", "email": "anna@example.com", "groups": ["qr-ops"], "auth_time": totp::now()});
+        *lock(&next) = claims.clone();
+        let (status, headers, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("http-equiv=\"refresh\""));
+        let anna = headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+            .find(|c| c.starts_with("qr_session="))
+            .unwrap();
+        let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+        let me: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(
+            (me["kind"].clone(), me["roles"].clone()),
+            (json!("sso"), json!(["operator", "restorer"]))
+        );
+        let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+        assert_eq!(status, 403);
+        // The same code again: the state was used.
+        let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+        assert_eq!(headers[header::LOCATION].to_str().unwrap(), "/login?sso_error=sso_expired");
+
+        // Cancelled at the provider, and someone no rule names.
+        let (_, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+        let (state, _, bound) = started(&headers);
+        let cancelled = format!("{}?error=access_denied&state={state}", oidc::CALLBACK_PATH);
+        let (_, headers, _) = send(&app, "GET", &cancelled, &[("cookie", bound.as_str())], "", LAN).await;
+        assert_eq!(headers[header::LOCATION].to_str().unwrap(), "/login?sso_error=sso_cancelled");
+        let (_, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+        let (state, nonce, bound) = started(&headers);
+        claims["nonce"] = json!(nonce);
+        claims["groups"] = json!(["guests"]);
+        claims["email"] = json!("eve@example.com");
+        *lock(&next) = claims.clone();
+        let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+        let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+        assert_eq!(headers[header::LOCATION].to_str().unwrap(), "/login?sso_error=sso_no_role");
+
+        // An admin of the provider: a protected operation needs a sign-in again there.
+        let (_, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+        let (state, nonce, bound) = started(&headers);
+        claims["nonce"] = json!(nonce);
+        claims["groups"] = json!(["qr-admins"]);
+        claims["sub"] = json!("u-2");
+        *lock(&next) = claims.clone();
+        let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+        let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+        let boss = session_of(&headers);
+        let boss = if boss.starts_with("qr_oidc=") {
+            headers
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+                .find(|c| c.starts_with("qr_session="))
+                .unwrap()
+        } else {
+            boss
+        };
+        settings["local_login"] = json!(false);
+        let as_boss = [FETCH, json_type, ("cookie", boss.as_str()), (REAUTH_SSO, "1")];
+        let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+        assert_eq!((status, body.contains("reauth_sso")), (403, true));
+        let again = format!("{}?reauth=1", oidc::START_PATH);
+        let (_, headers, _) = send(&app, "GET", &again, &[("cookie", boss.as_str())], "", LAN).await;
+        assert!(headers[header::LOCATION].to_str().unwrap().contains("prompt=login"));
+        let (state, nonce, bound) = started(&headers);
+        // Signed in again as another person: refused.
+        claims["nonce"] = json!(nonce);
+        claims["sub"] = json!("u-3");
+        *lock(&next) = claims.clone();
+        let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+        let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+        assert_eq!(
+            headers[header::LOCATION].to_str().unwrap(),
+            "/login?sso_error=sso_other_person"
+        );
+        let (_, headers, _) = send(&app, "GET", &again, &[("cookie", boss.as_str())], "", LAN).await;
+        let (state, nonce, bound) = started(&headers);
+        claims["nonce"] = json!(nonce);
+        claims["sub"] = json!("u-2");
+        claims["auth_time"] = json!(totp::now());
+        *lock(&next) = claims.clone();
+        let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+        let (status, _, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+        assert_eq!(status, 200);
+        assert!(body.contains("sso-done.js"));
+        let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+        assert_eq!(status, 200, "{body}");
+
+        // Passwords are off: the main account's session ended, and its password no longer logs in.
+        assert!(!gateway.local_login());
+        let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &as_admin, "", LAN).await;
+        assert_eq!(status, 401);
+        let (status, _, body) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
+        assert_eq!((status, body.contains("local_login_off")), (403, true));
+        let (status, _, _) = send(
+            &app,
+            "GET",
+            "/api/v1/status",
+            &[("authorization", "Basic YWRtaW46YWRtaW4tcGFzcw==")],
+            "",
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 401);
+
+        // Off again: the provider's sessions end.
+        let (status, _, _) = send(&app, "DELETE", "/api/v1/oidc", &as_boss, "", LAN).await;
+        assert_eq!(status, 200);
+        assert!(gateway.local_login());
+        let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &[FETCH, ("cookie", boss.as_str())], "", LAN).await;
+        assert_eq!(status, 401);
+        let log = lines.lock().unwrap().join("\n");
+        for line in [
+            "AUDIT: Login (single sign-on, operator, restorer) by \"sso:anna\"",
+            "AUDIT: Signed in again at the provider by \"sso:anna\"",
+            "Single sign-on refused: \"anna\" has no role",
+            "AUDIT: Single sign-on set:",
+            "AUDIT: Single sign-on removed",
+            "signed in again as \"sso:anna\", another person",
+        ] {
+            assert!(log.contains(line), "{line} not in {log}");
+        }
     }
 }

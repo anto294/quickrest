@@ -2,14 +2,35 @@
 
 // The login page; while no credentials exist, it is the first setup instead:
 // the code written in the log of the container, then a username and a password.
-async function setupNeeded() {
+// With single sign-on, a button to the provider; without passwords, only that button.
+async function authStatus() {
   try {
     const response = await fetch("/api/v1/auth", { headers: { "X-Requested-With": "fetch" } });
-    const data = await response.json();
-    return data.enabled === false;
+    return await response.json();
   } catch {
-    return false;
+    return {};
   }
+}
+
+// The button to the provider, and the password form only when passwords log in.
+function showSso(status) {
+  if (!status.sso?.enabled) return;
+  const link = document.getElementById("sso-link");
+  link.textContent = t("login.sso_with", { name: status.sso.name || t("login.sso") });
+  document.getElementById("sso").hidden = false;
+  if (status.local_login === false) {
+    for (const id of ["username-field", "password-field", "login-button", "sso-or"]) {
+      document.getElementById(id).hidden = true;
+    }
+    link.classList.remove("secondary");
+    link.focus();
+  }
+}
+
+// The provider's login failed: the server sends the page back with ?sso_error=<code>.
+function showSsoError(error) {
+  const code = new URLSearchParams(location.search).get("sso_error");
+  if (code && /^[a-z_]{1,40}$/.test(code)) error.textContent = t(`error.${code}`);
 }
 
 function showSetup(form) {
@@ -51,8 +72,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   warnPlainHttp();
   const form = document.getElementById("login");
   const error = document.getElementById("login-error");
-  const setup = await setupNeeded();
+  const status = await authStatus();
+  const setup = status.enabled === false;
   if (setup) showSetup(form);
+  else showSso(status);
+  showSsoError(error);
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.textContent = "";

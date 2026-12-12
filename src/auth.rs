@@ -823,6 +823,11 @@ impl AuthStore {
         lock(&self.sessions).retain(|token, s| Some(token.as_str()) == keep || s.who.kind != kind || s.who.name != name);
     }
 
+    /// Close every session of these kinds, but keep: the provider or its rules changed, or passwords were turned off.
+    pub fn end_sessions_of_kinds(&self, kinds: &[Kind], keep: Option<&str>) {
+        lock(&self.sessions).retain(|token, s| Some(token.as_str()) == keep || !kinds.contains(&s.who.kind));
+    }
+
     /// The open sessions: who, where from, since when and the last request (seconds ago).
     pub fn sessions(&self) -> Vec<Value> {
         let now = Instant::now();

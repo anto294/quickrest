@@ -3095,6 +3095,37 @@ dialog.dialog::backdrop {
   margin-bottom: 0.6rem;
 }
 
+.sso-rule,
+.sso-test {
+  justify-content: flex-start;
+}
+
+.sso-rule select {
+  width: auto;
+  flex: 0 0 auto;
+}
+
+.sso-rule input[type="text"] {
+  width: auto;
+  flex: 1 1 10rem;
+  min-width: 0;
+}
+
+.login-sso {
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+  text-align: center;
+}
+
+.login-sso[hidden] {
+  display: none;
+}
+
+.login-or {
+  margin: 0;
+}
+
 /* ---------------------------
    Small screens
    --------------------------- */

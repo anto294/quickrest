@@ -46,8 +46,60 @@ function inline(...nodes) {
 //   Re-authentication
 // ---------------------------
 
-// The password field, and the code field when the second factor is on; headers() gives them.
+// How often the page asks whether the sign-in again at the provider is done (ms), and for how long.
+const SSO_CHECK_EVERY = 1500;
+const SSO_CHECK_FOR = 10 * 60 * 1000;
+
+// For a person of single sign-on: a button that opens the provider in a window of its own
+// to sign in again, and a line that says when it is done (the session may then do
+// protected operations for a few minutes). The page cannot watch that window (it is of
+// another site): it asks the gateway instead. headers() asks the gateway to check.
+function ssoReauthBox() {
+  const status = el("span", { class: "muted small", role: "status" });
+  let timer = null;
+  const fresh = async () => {
+    const answer = await api("GET", "/api/v1/auth");
+    return answer.ok && answer.data.fresh === true;
+  };
+  const done = () => {
+    clearInterval(timer);
+    status.textContent = t("reauth.sso_done");
+    status.className = "ok small";
+    again.hidden = true;
+  };
+  const again = button(t("action.sign_in_again"), () => {
+    const popup = window.open("/login/oidc?reauth=1", "quickrest-sso", "popup,width=520,height=700");
+    if (!popup) {
+      status.textContent = t("reauth.sso_blocked");
+      return;
+    }
+    status.textContent = t("reauth.sso_waiting");
+    const started = Date.now();
+    clearInterval(timer);
+    timer = setInterval(async () => {
+      if (!box.isConnected || Date.now() - started > SSO_CHECK_FOR) {
+        clearInterval(timer);
+        if (box.isConnected) status.textContent = t("reauth.sso_not_done");
+        return;
+      }
+      if (await fresh()) done();
+    }, SSO_CHECK_EVERY);
+  }, "secondary", "people");
+  const name = STATE.auth?.sso?.name || t("login.sso");
+  const box = el("div", { class: "stack reauth" },
+    el("p", { class: "muted small", text: t("reauth.sso_help", { name }) }),
+    el("div", { class: "inline-fields sso-test" }, again, status));
+  fresh().then((yes) => yes && done());
+  box.headers = () => ({ "X-Reauth-Sso": "1" });
+  box.first = () => again;
+  return box;
+}
+
+// The password field, and the code field when the second factor is on; headers() gives
+// them. A person of single sign-on signs in again at the provider instead (ssoReauthBox).
+// first() is the control to focus.
 function reauthBox() {
+  if (STATE.auth?.kind === "sso") return ssoReauthBox();
   const password = el("input", { type: "password", autocomplete: "current-password" });
   const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
   const totp = Boolean(STATE.auth && STATE.auth.totp);
@@ -55,6 +107,7 @@ function reauthBox() {
     field(t("security.current_password"), password),
     totp ? field(t("security.code"), code) : null);
   box.headers = () => ({ "X-Reauth-Password": password.value, "X-Reauth-Code": code.value.trim() });
+  box.first = () => password;
   return box;
 }
 
@@ -70,7 +123,7 @@ function withReauth(title, text, actionLabel, action) {
   }, "", "key");
   const intro = typeof text === "string" ? (text ? el("p", { class: "muted", text }) : null) : text;
   openDialog(title, el("div", { class: "stack" }, intro, box, error, el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), go_)));
-  box.querySelector("input").focus();
+  box.first().focus();
 }
 
 // Show a key once, with a warning to keep it.
@@ -1105,9 +1158,9 @@ function totpState(on) {
 // and who is signed in now. What each role may do is said under the list.
 async function peoplePane(pane) {
   const redraw = () => peoplePane(clear(pane));
-  const [answer, tokens] = await Promise.all([api("GET", "/api/v1/users"), api("GET", "/api/v1/tokens")]);
-  if (!answer.ok || !tokens.ok) {
-    pane.append(el("p", { class: "error", text: errorText((answer.ok ? tokens : answer).data) }));
+  const [answer, tokens, sso] = await Promise.all([api("GET", "/api/v1/users"), api("GET", "/api/v1/tokens"), api("GET", "/api/v1/oidc")]);
+  if (!answer.ok || !tokens.ok || !sso.ok) {
+    pane.append(el("p", { class: "error", text: errorText([answer, tokens, sso].find((a) => !a.ok).data) }));
     return;
   }
   const data = answer.data;
@@ -1135,6 +1188,7 @@ async function peoplePane(pane) {
       el("p", { class: "muted small", text: t("people.help") }),
       people,
       el("div", { class: "actions start" }, data.broken ? null : button(t("action.add_person"), () => addPersonDialog(redraw), "", "plus"))),
+    ssoGroup(sso.data, redraw),
     settingGroup("key", t("token.title"),
       el("p", { class: "muted small", text: t("token.help") }),
       tokens.data.broken ? banner("error", t("token.broken")) : tokensTable(tokens.data.tokens, redraw),
@@ -1142,6 +1196,163 @@ async function peoplePane(pane) {
     settingGroup("shield", t("people.roles_title"),
       facts(ROLES.map((role) => [t(`role.${role}`), t(`role.${role}_help`)]))),
     settingGroup("activity", t("people.sessions"), sessions)));
+}
+
+// ---------------------------
+//   Single sign-on
+// ---------------------------
+
+// The roles a rule can give, from the least: a select is enough (an admin does everything).
+const SSO_ROLE_SETS = [["viewer"], ["operator"], ["restorer"], ["operator", "restorer"], ["admin"]];
+
+// The address the provider sends the browser back to: this page's, as the browser sees it.
+function ssoCallback() {
+  return `${location.origin}/login/oidc/callback`;
+}
+
+// A rule in words: "Group admins → Admin".
+function ssoRuleText(rule) {
+  const who = rule.group ? t("sso.rule_group_named", { name: rule.group }) : t("sso.rule_user_named", { name: rule.user });
+  return `${who} → ${rolesText(rule.roles)}`;
+}
+
+// The roles of a rule; roles() gives the list.
+function ssoRolesSelect(current) {
+  const keys = SSO_ROLE_SETS.map((r) => r.join(","));
+  const key = (current && current.length ? current : ["viewer"]).join(",");
+  if (!keys.includes(key)) keys.push(key);
+  const node = select(keys.map((k) => [k, rolesText(k.split(","))]), key);
+  node.roles = () => node.value.split(",");
+  return node;
+}
+
+// One rule of the editor: a group or a person, its name, the roles; value() gives the rule.
+function ssoRuleRow(rule) {
+  const kind = select([["group", t("sso.rule_group")], ["user", t("sso.rule_user")]], rule.user ? "user" : "group", { "aria-label": t("sso.rule_kind") });
+  const name = textInput(rule.group || rule.user || "", { maxlength: 256, placeholder: t("sso.rule_placeholder"), "aria-label": t("sso.rule_name") });
+  const roles = ssoRolesSelect(rule.roles);
+  roles.setAttribute("aria-label", t("people.roles"));
+  const row = el("div", { class: "inline-fields sso-rule" }, kind, name, roles,
+    iconButton("trash", t("action.remove"), () => row.remove(), "ghost danger"));
+  row.value = () => {
+    const text = name.value.trim();
+    return kind.value === "user" ? { group: "", user: text, roles: roles.roles() } : { group: text, user: "", roles: roles.roles() };
+  };
+  return row;
+}
+
+// Set up or change single sign-on: the provider, QuickRest's client there, who gets which
+// roles, and whether passwords still log in; checked with the provider before saving.
+function ssoDialog(status, redraw) {
+  const s = status.settings || {};
+  const name = textInput(s.name || "", { maxlength: 64, placeholder: "Keycloak" });
+  const issuer = textInput(s.issuer || "", { class: "mono", placeholder: "https://id.example.com/realms/home" });
+  const clientId = textInput(s.client_id || "", { class: "mono", placeholder: "quickrest" });
+  const secret = secretInput(s.secret_set);
+  const noSecret = s.secret_set ? toggle(t("sso.secret_remove"), false, t("sso.secret_remove_help")) : null;
+  const redirect = textInput(s.redirect_url || ssoCallback(), { class: "mono" });
+  const scopes = textInput(s.scopes || "openid profile email", { class: "mono" });
+  const userClaim = textInput(s.username_claim || "preferred_username", { class: "mono" });
+  const groupsClaim = textInput(s.groups_claim || "groups", { class: "mono" });
+  const ca = el("textarea", { class: "mono small", rows: "4", spellcheck: "false", placeholder: "-----BEGIN CERTIFICATE-----" });
+  ca.value = s.ca || "";
+  const rules = el("div", { class: "stack-tight" });
+  for (const rule of s.rules && s.rules.length ? s.rules : [{ group: "", user: "", roles: ["admin"] }]) rules.append(ssoRuleRow(rule));
+  const addRule = button(t("action.add_rule"), () => rules.append(ssoRuleRow({ group: "", user: "", roles: ["viewer"] })), "secondary small", "plus");
+  // Passwords go off only from a session of the provider: proof that its login works.
+  const viaSso = STATE.auth?.kind === "sso";
+  const local = toggle(t("sso.local_login"), s.local_login !== false, t(viaSso ? "sso.local_login_help" : "sso.local_login_untested"));
+  local.input.disabled = !viaSso && local.input.checked;
+  const tested = el("p", { class: "small", role: "status" });
+  const test = button(t("action.test"), async () => {
+    test.disabled = true;
+    tested.className = "muted small";
+    tested.textContent = t("sso.testing");
+    const answer = await api("POST", "/api/v1/oidc/test", { issuer: issuer.value.trim(), ca: ca.value });
+    test.disabled = false;
+    const ok = answer.ok && answer.data.ok;
+    tested.className = ok ? "ok small" : "error small";
+    tested.textContent = !answer.ok ? errorText(answer.data) : ok ? t("sso.test_ok") : t("sso.test_failed", { detail: answer.data.detail });
+  }, "secondary", "check");
+  const box = reauthBox();
+  const error = el("p", { class: "error", role: "alert" });
+  const save = button(t("action.save"), async () => {
+    const body = {
+      name: name.value.trim(), issuer: issuer.value.trim(), client_id: clientId.value.trim(),
+      client_secret: secret.value ? secret.value : noSecret && noSecret.input.checked ? "" : null,
+      redirect_url: redirect.value.trim(), scopes: scopes.value.trim(), username_claim: userClaim.value.trim(),
+      groups_claim: groupsClaim.value.trim(), rules: [...rules.children].map((row) => row.value()),
+      ca: ca.value.trim(), local_login: local.input.checked,
+    };
+    save.disabled = true;
+    const answer = await api("PUT", "/api/v1/oidc", body, box.headers());
+    save.disabled = false;
+    if (!answer.ok) {
+      error.textContent = errorText(answer.data);
+      return;
+    }
+    closeDialog();
+    toast(t("message.saved"), "ok");
+    redraw();
+  }, "", "check");
+  openDialog(t("sso.dialog_title"), el("div", { class: "stack" },
+    el("p", { class: "muted small", text: t("sso.dialog_help") }),
+    field(t("sso.redirect"), redirect, t("sso.redirect_help"), true),
+    field(t("sso.name"), name, t("sso.name_help")),
+    field(t("sso.issuer"), issuer, t("sso.issuer_help"), true),
+    el("div", { class: "inline-fields sso-test" }, test, tested),
+    field(t("sso.client_id"), clientId),
+    field(t("sso.client_secret"), secret, t("sso.client_secret_help")),
+    noSecret,
+    el("div", { class: "field wide" }, el("span", { class: "setting-label", text: t("sso.rules") }),
+      el("small", { class: "muted", text: t("sso.rules_help") }), rules, el("div", { class: "actions start" }, addRule)),
+    local,
+    el("details", { class: "advanced" }, el("summary", { text: t("sso.advanced") }),
+      el("div", { class: "stack" },
+        field(t("sso.scopes"), scopes, t("sso.scopes_help")),
+        field(t("sso.username_claim"), userClaim, t("sso.username_claim_help")),
+        field(t("sso.groups_claim"), groupsClaim, t("sso.groups_claim_help")),
+        field(t("sso.ca"), ca, t("sso.ca_help"), true))),
+    box, error,
+    el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), save)));
+  (s.issuer ? name : issuer).focus();
+}
+
+// Turn single sign-on off: passwords log in again, the provider's sessions end.
+function removeSsoDialog(redraw) {
+  withReauth(t("sso.remove_title"), t("sso.remove_text"), t("action.remove"), async (headers) => {
+    const answer = await api("DELETE", "/api/v1/oidc", undefined, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("sso.removed"), "ok");
+    redraw();
+    return "";
+  });
+}
+
+// The group of single sign-on in the people's tab: what is set, and the address to give the provider.
+function ssoGroup(status, redraw) {
+  const s = status.settings;
+  const callback = el("code", { class: "mono", text: s ? s.redirect_url : ssoCallback() });
+  const copy = iconButton("copy", t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(callback.textContent).then(() => toast(t("message.copied"), "ok")), "ghost");
+  const actions = status.from_env ? null : el("div", { class: "actions start" },
+    button(s ? t("action.change") : t("action.set_up_sso"), () => ssoDialog(status, redraw), s ? "secondary" : "", s ? "edit" : "plus"),
+    s ? button(t("action.remove"), () => removeSsoDialog(redraw), "secondary danger", "trash") : null);
+  return settingGroup("shield", t("sso.title"),
+    el("p", { class: "muted small", text: t("sso.help") }),
+    status.problem ? banner("error", t("sso.broken", { problem: status.problem })) : null,
+    status.from_env ? banner("info", t("sso.from_env")) : null,
+    status.forced_local ? banner("info", t("sso.forced_local")) : null,
+    s ? facts([
+      [t("sso.name"), s.name],
+      [t("sso.issuer"), el("span", { class: "mono", text: s.issuer })],
+      [t("sso.client_id"), el("span", { class: "mono", text: s.client_id })],
+      [t("sso.client_secret"), s.secret_set ? t("sso.secret_set") : t("sso.public_client")],
+      [t("sso.rules"), el("div", { class: "stack-tight" }, s.rules.map((rule) => el("span", { text: ssoRuleText(rule) })))],
+      [t("sso.local_login"), status.local_login ? t("value.yes") : t("value.no")],
+    ]) : null,
+    settingRow(t("sso.redirect"), t("sso.redirect_help"), inline(callback, copy)),
+    actions);
 }
 
 // ---------------------------

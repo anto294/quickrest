@@ -31,6 +31,7 @@ pub mod gateway;
 pub mod history;
 pub mod keys;
 pub mod notify;
+pub mod oidc;
 pub mod paths;
 pub mod privsep;
 pub mod procs;
