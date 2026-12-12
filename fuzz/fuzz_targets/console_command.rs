@@ -6,14 +6,21 @@
 
 use libfuzzer_sys::fuzz_target;
 
-/// Flags that must never reach restic from the console, whatever their spelling.
-const NEVER: [&str; 6] = [
+/// Flags that must never reach restic from the console, whatever their spelling: those
+/// that start a program, name another repository or key, or are unsafe; "-o" and
+/// "--option" because their values can start one (rclone.program, sftp.command); "-r" and
+/// "-p", the short --repo and --password-file.
+const NEVER: [&str; 10] = [
     "--password-command",
     "--repo",
     "--repository-file",
     "--password-file",
-    "rclone.program",
+    "--key-hint",
     "--unsafe-",
+    "--option",
+    "-o",
+    "-r",
+    "-p",
 ];
 
 // ---------------------------
@@ -25,8 +32,13 @@ fuzz_target!(|data: &[u8]| {
     };
     let words: Vec<String> = text.split(['\n', ' ']).map(str::to_string).collect();
     if let Ok((args, _changes)) = quickrest::console::check_command(&words) {
-        // After "--" every word is an argument (a snapshot, a path), never a flag.
-        for arg in args.iter().take_while(|arg| arg.as_str() != "--") {
+        // After "--" every word is an argument (a snapshot, a path), never a flag; before
+        // it, a word without "-" in front is an argument too, whatever it reads.
+        for arg in args
+            .iter()
+            .take_while(|arg| arg.as_str() != "--")
+            .filter(|arg| arg.starts_with('-'))
+        {
             for flag in NEVER {
                 assert!(!arg.starts_with(flag), "check_command let {arg:?} through");
             }
