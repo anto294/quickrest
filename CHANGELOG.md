@@ -40,6 +40,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Charts: the values of the scale are written by them, each point and column has its values in a tooltip, the first series is drawn on top; their colors are not the accent's and stay apart for color-blind eyes, and each kind of operation has one color, the same on the dashboard and in the activity.
 - The theme button opens a list that names each theme (same as the system, light, dark). The dark theme's cards stand further from the background, and tables have a header band. Hours are written as the browser writes them (15:00 on a browser that counts to 23, even with the page in English).
 - Motion, short and plain: toasts come up and fade out, the dialog grows into place, a page cross-fades into the next, what is being read shows as grey bars, a dot beats in a plan while it runs, and the square of a run just ended pops once. Nothing moves when the system asks for less motion.
+- Activity: the operations filter by kind, result and plan, their short columns stay narrow, and removing from the history shows once one is chosen; what runs now shows only while something does. The calendar shows the runs of one kind at the same minute as one entry ("03:00 · 6 plans"), failures first and filled red, done runs tinted, planned ones plain, past days stepped back, every week as tall; the month slides in from the arrow's side.
+- Report: each plan's time within its objective has a bar, its breaches are red, restore tests and checks fit one line, and the plan's name stays in sight when the table scrolls.
+- New plan: back and next stay at the foot of the screen with the step one is on; a step seen is ticked when it has what it needs, marked when something is missing.
+- Settings keep a reading width. The sidebar marks the page one is on with a bar of the accent. The logo's spark marks the first steps and the login card, and the login has a night-blue glow behind it.
+- A button whose action takes a moment shows a spinner and takes no second click, and is ticked when it queued or saved something. A plan's last backup, its size and the dashboard's figures light up once when they change by themselves. Folded parts open by sliding, and the line under the tab chosen slides to the next.
 
 ### Fixed
 
