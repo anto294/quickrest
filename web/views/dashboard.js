@@ -62,6 +62,9 @@ function operationRow(op) {
   if (fraction !== null) {
     row.append(el("div", { class: "progress" }, el("i", { style: null })));
     row.querySelector(".progress i").style.width = `${Math.round(fraction * 100)}%`;
+  } else if (op.status === "running") {
+    // Running with no share known yet: a bar that sweeps.
+    row.append(el("div", { class: "progress unknown", "aria-hidden": "true" }, el("i")));
   }
   const details = [];
   if (fraction !== null) details.push(percent(fraction));

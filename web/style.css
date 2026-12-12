@@ -2112,6 +2112,40 @@ details > summary {
   transition: width 0.4s;
 }
 
+.progress.unknown i {
+  width: 30%;
+  animation: progress-sweep 1.3s var(--ease) infinite;
+}
+
+@keyframes progress-sweep {
+  from {
+    transform: translateX(-100%);
+  }
+
+  to {
+    transform: translateX(340%);
+  }
+}
+
+/* Something runs: a dot that beats before the badge's text. */
+.badge.busy::before,
+.state.busy::before {
+  content: "";
+  width: 0.45rem;
+  height: 0.45rem;
+  margin-inline-end: 0.35rem;
+  border-radius: 50%;
+  background: currentColor;
+  animation: beat 1.6s ease-in-out infinite;
+}
+
+@keyframes beat {
+  50% {
+    opacity: 0.25;
+    transform: scale(0.7);
+  }
+}
+
 .log {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -3940,5 +3974,11 @@ dialog.dialog[open]::backdrop {
   ::view-transition-old(*),
   ::view-transition-new(*) {
     animation: none !important;
+  }
+
+  /* A bar of a share not known stays still and full, faint. */
+  .progress.unknown i {
+    width: 100%;
+    opacity: 0.4;
   }
 }

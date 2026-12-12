@@ -23,10 +23,12 @@ function planWhat(plan) {
   return plan.paths.length > 2 ? `${plan.paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: plan.paths.length - 2 })}` : plan.paths.join(", ");
 }
 
-// The state chip of a plan, from the dashboard.
+// The state chip of a plan, from the dashboard; a dot beats in it while one of the plan's
+// operations runs.
 function stateChip(id) {
   const state = boardPlan(id).state || "never";
-  return el("span", { class: `state ${state}`, text: t(`plan_state.${state}`) });
+  const running = ((STATE.status && STATE.status.operations) || []).some((op) => op.plan === id && op.status === "running");
+  return el("span", { class: `state ${state}${running ? " busy" : ""}`, title: running ? t("status.running") : null, text: t(`plan_state.${state}`) });
 }
 
 // Pause or resume a plan's schedule: save it with enabled flipped.

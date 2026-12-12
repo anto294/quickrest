@@ -496,7 +496,7 @@ function dot(tested) {
 
 // The badge of an operation's status.
 function statusBadge(status) {
-  const kind = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted", interrupted: "bad", running: "info", queued: "muted" }[status] || "";
+  const kind = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted", interrupted: "bad", running: "info busy", queued: "muted" }[status] || "";
   return el("span", { class: `badge ${kind}`, text: t(`status.${status}`) });
 }
 
