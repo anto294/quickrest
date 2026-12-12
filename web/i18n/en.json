@@ -238,6 +238,7 @@
   "dashboard.days_title": "Last {days} days",
   "dashboard.hero_bad": "A backup is failing",
   "dashboard.hero_last": "last backup {time}",
+  "dashboard.hero_more": "and {count} more",
   "dashboard.hero_never": "A plan has no backup yet",
   "dashboard.hero_no_backup": "no backup yet",
   "dashboard.hero_off": "A plan is paused",

@@ -219,13 +219,36 @@ function statusHero(board) {
   ].join(" · ");
   const protectedBytes = (board.plans || []).reduce((sum, p) => sum + (p.size || 0), 0);
   const stat = (label, value) => el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value }));
+  // The plans behind the title, each with why and a way to open it.
+  const state = { bad: "failing", warn: "late", never: "never", off: "off" }[why];
+  const named = state ? (board.plans || []).filter((p) => p.state === state) : [];
+  const shown = named.slice(0, HERO_PLANS);
+  const list = shown.length ? el("ul", { class: "hero-plans" }, shown.map((entry) => el("li", {},
+    link(`#/plans/${entry.id}`, el("strong", { text: planName(entry.id) })),
+    el("span", { class: "muted", text: heroReason(entry.id, state) })))) : null;
+  const more = named.length > shown.length ? el("p", { class: "muted small", text: t("dashboard.hero_more", { count: named.length - shown.length }) }) : null;
   return el("section", { class: `hero ${level}` },
     el("span", { class: "hero-icon" }, icon(level === "ok" ? "shield" : level === "warn" ? "warning" : "error")),
-    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), el("p", { text: line })),
+    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), list, more, el("p", { class: "hero-line", text: line })),
     el("div", { class: "hero-stats" },
       stat(t("dashboard.stat_success"), percent(board.success_rate)),
       stat(t("dashboard.stat_protected"), bytes(protectedBytes)),
       stat(t("dashboard.stat_next"), Number.isFinite(next) ? clockOrDay(next) : "—")));
+}
+
+// The plans the status names under its title, at most.
+const HERO_PLANS = 3;
+
+// Why a plan in state (failing, late, never, off) is named under the status: its last
+// error, when it last backed up, or nothing more to say.
+function heroReason(id, state) {
+  const info = statusPlan(id);
+  if (state === "failing" && info.last) {
+    const error = info.last.error_code ? t(`error.${info.last.error_code}`) : t("status.failed");
+    return `${error} · ${relative(info.last.ended)}`;
+  }
+  if (state === "late") return info.last_good ? t("dashboard.hero_last", { time: relative(info.last_good.ended) }) : t("dashboard.hero_no_backup");
+  return "";
 }
 
 // The hour of a time within the next day, else its date.
