@@ -308,6 +308,9 @@ def main():
         mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
         keep_last = int(opts.get("keep-last", ["0"])[0] or 0)
         keep = mine[-keep_last:] if keep_last else mine
+        # As restic: a snapshot with a tag of --keep-tag is kept whatever the counts.
+        kept_tags = opts.get("keep-tag", [])
+        keep = [s for s in mine if s in keep or any(t in s["tags"] for t in kept_tags)]
         remove = [s for s in mine if s not in keep]
         if "dry-run" not in opts:
             data["snapshots"] = [s for s in data["snapshots"] if s not in remove]
@@ -316,13 +319,40 @@ def main():
     elif command == "copy":
         source_folder, source = load(os.environ["RESTIC_FROM_REPOSITORY"], os.environ.get("RESTIC_FROM_PASSWORD", ""))
         tags = opts.get("tag", [])
-        have = {s["id"] for s in data["snapshots"]}
+        # As restic: a snapshot is there already when one with the same first ID (its
+        # "original", else its ID) and the same tags is; a tag changed makes it copied again.
+        first = lambda s: (s.get("original") or s["id"], tuple(sorted(s["tags"])))
+        have = {first(s) for s in data["snapshots"]}
         for snap in source["snapshots"]:
-            if all(t in snap["tags"] for t in tags) and snap["id"] not in have:
+            if all(t in snap["tags"] for t in tags) and first(snap) not in have:
                 data["snapshots"].append(snap)
                 shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
                 print(f"snapshot {snap['id'][:8]} copied")
         save(folder, data)
+    elif command == "tag":
+        # As restic: a snapshot whose tags change is written as a new one (a new ID, its
+        # first ID kept as "original") and the old one removed; one that has the tag
+        # already (or not) is left as it is.
+        add, remove = opts.get("add", []), opts.get("remove", [])
+        changed = 0
+        for ident in pos:
+            snap = find(data, ident)
+            if snap is None:
+                print(f'Fatal: no matching ID found for prefix "{ident}"', file=sys.stderr)
+                sys.exit(1)
+            new_tags = [t for t in snap["tags"] if t not in remove] + [t for t in add if t not in snap["tags"]]
+            if new_tags == snap["tags"]:
+                continue
+            old = snap["id"]
+            snap["original"] = snap.get("original") or old
+            snap["tags"] = new_tags
+            snap["id"] = secrets.token_hex(32)
+            snap["short_id"] = snap["id"][:8]
+            if (folder / "data" / old).exists():
+                (folder / "data" / old).rename(folder / "data" / snap["id"])
+            changed += 1
+        save(folder, data)
+        print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "stats":
         out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
     elif command in ("prune", "check", "unlock"):

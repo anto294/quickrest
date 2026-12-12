@@ -129,13 +129,15 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/repos/{repo}/download",
         )
         | ("POST", "/api/v1/repos/{repo}/restore") => Need::Restore,
-        // Keeping a snapshot that waits to be deleted deletes nothing.
+        // Keeping a snapshot that waits to be deleted deletes nothing, nor does pinning one
+        // (unpinning lets the retention remove it: admin, and the password again).
         (
             "POST",
             "/api/v1/storages/{storage}/test"
             | "/api/v1/repos/{repo}/test"
             | "/api/v1/operations/{op}/cancel"
-            | "/api/v1/deletions/keep",
+            | "/api/v1/deletions/keep"
+            | "/api/v1/repos/{repo}/snapshots/pin",
         ) => Need::Run,
         // A backup now and the plan's retention; the console is for admins (it reads files).
         ("POST", "/api/v1/plans/{plan}/{op}") if matches!(last, "run" | "forget") => Need::Run,
@@ -212,6 +214,23 @@ mod tests {
         );
         assert_eq!(
             need(&post, "/api/v1/repos/{repo}/{op}", "/api/v1/repos/abcd1234/recovery"),
+            Need::Admin
+        );
+        // Pinning keeps more: an operator may. Unpinning lets the retention remove it.
+        assert_eq!(
+            need(
+                &post,
+                "/api/v1/repos/{repo}/snapshots/pin",
+                "/api/v1/repos/abcd1234/snapshots/pin"
+            ),
+            Need::Run
+        );
+        assert_eq!(
+            need(
+                &post,
+                "/api/v1/repos/{repo}/snapshots/unpin",
+                "/api/v1/repos/abcd1234/snapshots/unpin"
+            ),
             Need::Admin
         );
         assert_eq!(

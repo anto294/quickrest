@@ -141,6 +141,9 @@ pub const DEFAULT_VERIFY_SCHEDULE: &str = "@weekly";
 pub const RESERVED_TAG_PREFIX: &str = "qr-";
 /// The tag of the snapshots that hold quickrest's configuration (recovery.rs).
 pub const CONFIG_TAG: &str = "qr-config";
+/// The tag of a pinned snapshot: no retention removes it, and it is not deleted by hand
+/// until it is unpinned. It lives in the repository, so it outlives this install.
+pub const PIN_TAG: &str = "qr-pin";
 
 // ---------------------------
 //   regex

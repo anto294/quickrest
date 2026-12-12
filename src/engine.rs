@@ -70,7 +70,7 @@ use tokio::process::Command;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::config::{self, CONFIG_TAG, Plan, Repo};
+use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
 use crate::consts::{SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
@@ -82,7 +82,7 @@ use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
-    EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
+    EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of, snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 
@@ -108,6 +108,8 @@ pub const RECOVERY: &str = "recovery";
 pub const VERIFY: &str = "verify";
 /// A command of the restic console (params "args", checked by console::check_command).
 pub const COMMAND: &str = "command";
+/// A snapshot pinned or unpinned (params "snapshot", "pinned"), in every repository of its plan.
+pub const PIN: &str = "pin";
 /// The retention and prune of a repository on an append-only storage, with a login typed in
 /// the page (params "login", "address", "retention", "prune"; never kept).
 pub const MAINTAIN: &str = "maintain";
@@ -608,7 +610,7 @@ impl Engine {
     /// only reads; else its own and the others of its plan (a backup copies to replicas).
     fn changed_repos(&self, op: &Operation) -> Vec<String> {
         let changes = match op.kind.as_str() {
-            BACKUP | FORGET | MAINTAIN => true,
+            BACKUP | FORGET | MAINTAIN | PIN => true,
             COMMAND => {
                 let words: Vec<String> = lock(&op.params)
                     .get("args")
@@ -933,6 +935,7 @@ impl Engine {
                 RECOVERY => self.recovery(&op).await,
                 VERIFY => self.verify(&op).await,
                 COMMAND => self.command(&op).await,
+                PIN => self.pin(&op).await,
                 MAINTAIN => self.maintain(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
@@ -1933,6 +1936,8 @@ impl Engine {
             "--json".into(),
             format!("--tag={}", plan.tag()),
             "--group-by=".into(),
+            // A pinned snapshot is kept, whatever the counts.
+            format!("--keep-tag={PIN_TAG}"),
         ];
         args.extend(plan.retention.args());
         let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
@@ -1967,6 +1972,8 @@ impl Engine {
             "--dry-run".into(),
             format!("--tag={}", plan.tag()),
             "--group-by=".into(),
+            // A pinned snapshot is kept, whatever the counts.
+            format!("--keep-tag={PIN_TAG}"),
         ];
         args.extend(plan.retention.args());
         let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
@@ -2033,10 +2040,12 @@ impl Engine {
             return Ok(due);
         }
         let listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        // A pinned snapshot is not deleted: its deletion ends here, as that of one gone.
         let there: Vec<&str> = listed
             .as_array()
             .into_iter()
             .flatten()
+            .filter(|s| !is_pinned(s))
             .filter_map(|s| s.get("id").and_then(Value::as_str))
             .collect();
         let (present, gone): (Vec<String>, Vec<String>) =
@@ -2044,7 +2053,7 @@ impl Engine {
         if !gone.is_empty() {
             self.log(
                 op,
-                &format!("{} snapshots to delete are no longer there", gone.len()),
+                &format!("{} snapshots to delete are no longer there, or are pinned", gone.len()),
                 SOURCE_RESTIC,
             );
             if let Err(err) = self.deletions.done(&repo.id, &gone).await {
@@ -2082,6 +2091,16 @@ impl Engine {
             let ids = if delayed {
                 self.chosen_due(op, &repo, &target, &ids).await?
             } else {
+                let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+                let pinned = listed.as_array().into_iter().flatten().any(|s| {
+                    is_pinned(s)
+                        && s.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| ids.iter().any(|i| same_snapshot(i, id)))
+                });
+                if pinned {
+                    return Err(OpError::failed("snapshot_pinned", ""));
+                }
                 ids
             };
             if !ids.is_empty() {
@@ -2120,6 +2139,126 @@ impl Engine {
         op.summary(|s| {
             s.insert("forgot".into(), json!(removed));
         });
+        Ok(())
+    }
+
+    /// Pin or unpin a snapshot (params snapshot, pinned): the tag config::PIN_TAG is added
+    /// to it, or taken away, in the repository asked and in the others of its plan, where
+    /// the same backup was copied.
+    ///
+    /// restic writes a snapshot with another tag as a new one (a new ID, its first ID kept
+    /// as "original") and removes the old; a copy keeps the first ID of its source the same
+    /// way. So the same backup is found in each repository by that first ID. A replica left
+    /// as it was would get the snapshot copied again at the next backup, as a second one.
+    /// A repository that cannot be changed now (its storage refuses deletions, its disk is
+    /// away, it does not answer) is a warning, never a failure of the one asked.
+    async fn pin(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let params = lock(&op.params).clone();
+        let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+        let asked = snapshot_id(params.get("snapshot").and_then(Value::as_str))
+            .filter(|id| id != "latest")
+            .ok_or_else(|| OpError::failed("snapshot_invalid", ""))?;
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let first = {
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            self.start(op);
+            let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+            let found = listed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|s| {
+                    s.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| same_snapshot(id, &asked))
+                })
+                .cloned()
+                .ok_or_else(|| OpError::failed("snapshot_unknown", &asked))?;
+            // The configuration's own snapshots are not a plan's: nothing to keep or let go.
+            if has_tag(&found, CONFIG_TAG) {
+                return Err(OpError::failed("snapshot_invalid", ""));
+            }
+            let first = first_id(&found).to_string();
+            self.set_pin(op, &target, &[found], pinned).await?;
+            first
+        };
+        let mut changed = 1;
+        let others: Vec<Repo> = self
+            .store
+            .config()
+            .repos
+            .iter()
+            .filter(|r| r.plan == repo.plan && r.id != repo.id)
+            .cloned()
+            .collect();
+        for other in others {
+            let result = async {
+                if let Some(name) = self.waits_for_disk(&other.id) {
+                    return Err(OpError::failed("disk_absent", &name));
+                }
+                if let Some(code) = self.keeps_all(&other) {
+                    return Err(OpError::failed(code, ""));
+                }
+                let (other, other_target) = self.repo(&other.id)?;
+                self.wake(op, &other.storage).await;
+                let _alone = self.exclusive(&other.id, &op.cancel).await?;
+                let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
+                let same: Vec<Value> = listed
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| first_id(s) == first && !has_tag(s, CONFIG_TAG))
+                    .cloned()
+                    .collect();
+                self.set_pin(op, &other_target, &same, pinned).await?;
+                Ok(same.len())
+            }
+            .await;
+            match result {
+                Ok(count) => changed += count,
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    self.log(
+                        op,
+                        &format!("Not done in {}: {} {}", other.name, err.code(), err.text()),
+                        SOURCE_RESTIC,
+                    );
+                    op.warn("pin_replica_failed", &other.name);
+                }
+            }
+        }
+        op.summary(|s| {
+            s.insert("pinned".into(), json!(pinned));
+            s.insert("snapshots".into(), json!(changed));
+        });
+        Ok(())
+    }
+
+    /// Add the pin tag to snapshots of a repository, or take it away; those that have it
+    /// already (or not) are left as they are, so their IDs do not change for nothing.
+    async fn set_pin(&self, op: &Operation, target: &Target, snapshots: &[Value], pinned: bool) -> OpResult<()> {
+        let ids: Vec<String> = snapshots
+            .iter()
+            .filter(|s| is_pinned(s) != pinned)
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec![
+            "tag".to_string(),
+            format!("--{}={PIN_TAG}", if pinned { "add" } else { "remove" }),
+            "--".into(),
+        ];
+        args.extend(ids);
+        self.restic(op, target, &args, None, None).await?;
         Ok(())
     }
 
@@ -2875,6 +3014,39 @@ fn estimate(data: &Value, files: &str, bytes: &str) -> Option<Map<String, Value>
 }
 
 // ---------------------------
+//   has_tag
+// ---------------------------
+/// Whether a snapshot, as restic lists it, has a tag.
+fn has_tag(snapshot: &Value, tag: &str) -> bool {
+    snapshot
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().any(|t| t == tag))
+}
+
+// ---------------------------
+//   is_pinned
+// ---------------------------
+/// Whether a snapshot, as restic lists it, is pinned.
+pub fn is_pinned(snapshot: &Value) -> bool {
+    has_tag(snapshot, PIN_TAG)
+}
+
+// ---------------------------
+//   first_id
+// ---------------------------
+/// The ID a snapshot had when its backup was made: restic keeps it as "original" when the
+/// snapshot is written again (a tag changed) or copied to another repository; else its ID.
+fn first_id(snapshot: &Value) -> &str {
+    snapshot
+        .get("original")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| snapshot.get("id").and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
+// ---------------------------
 //   snapshot_list_key
 // ---------------------------
 /// The meta key of a repository's cached snapshot list in history.db.
@@ -3536,6 +3708,134 @@ mod tests {
         let id = snapshots[0]["id"].as_str().unwrap().to_string();
         let chosen = run(&engine, FORGET, &repo, None, json!({"snapshots": [id]})).await;
         assert_eq!(chosen.row().summary.unwrap()["forgot"], 1);
+    }
+
+    /// A pinned snapshot outlives the retention in the plan's repository and in its replica,
+    /// where it is the same snapshot and not a second copy; it is not deleted by hand; once
+    /// unpinned the retention removes it. Nothing is pinned with PROTECT_SNAPSHOTS.
+    #[tokio::test]
+    async fn pinned_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+        let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+        let replica = saved.replicas[0].id.clone();
+        let target_of = |id: &str| store.target(store.config().repo(id).unwrap(), None).unwrap();
+        let init = engine
+            .restic
+            .run(
+                &target_of(&replica),
+                &["init".into()],
+                None,
+                None,
+                None,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        // The plan's snapshots of a repository: (ID, first ID, pinned), oldest first.
+        let listed = async |id: &str| {
+            let list = engine
+                .restic
+                .json(&target_of(id), &["snapshots"], &CancellationToken::new())
+                .await
+                .unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| !has_tag(s, CONFIG_TAG))
+                .map(|s| (s["id"].as_str().unwrap().to_string(), first_id(s).to_string(), is_pinned(s)))
+                .collect::<Vec<_>>()
+        };
+        let backup = async || {
+            let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        };
+        backup().await;
+        let first = listed(&repo).await[0].0.clone();
+        // Pinned in both repositories; a second time changes nothing.
+        let op = run(&engine, PIN, &repo, None, json!({"snapshot": &first[..8], "pinned": true})).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap(), json!({"pinned": true, "snapshots": 2}));
+        let pinned = listed(&repo).await[0].clone();
+        assert_eq!((pinned.1.as_str(), pinned.2), (first.as_str(), true));
+        assert_ne!(pinned.0, first);
+        let again = run(&engine, PIN, &repo, None, json!({"snapshot": pinned.0, "pinned": true})).await;
+        assert_eq!(again.status(), SUCCESS);
+        assert_eq!(listed(&repo).await[0].0, pinned.0);
+        // The retention keeps two, and the pinned one besides, here and in the replica.
+        for _ in 0..3 {
+            backup().await;
+        }
+        for id in [&repo, &replica] {
+            let now = listed(id).await;
+            assert_eq!(now.len(), 3, "{id}: {now:?}");
+            assert_eq!(now.iter().filter(|s| s.2).count(), 1, "{id}: {now:?}");
+            assert!(now[0].2 && now[0].1 == first, "{id}: {now:?}");
+        }
+        // Not deleted by hand, alone or among others.
+        let other = listed(&repo).await[1].0.clone();
+        let forget = run(&engine, FORGET, &repo, None, json!({"snapshots": [other, pinned.0]})).await;
+        assert_eq!(forget.error_code().as_deref(), Some("snapshot_pinned"));
+        assert!(listed(&repo).await.iter().any(|s| s.0 == pinned.0));
+        // A snapshot that is not there, and the configuration's own.
+        let unknown = run(
+            &engine,
+            PIN,
+            &repo,
+            None,
+            json!({"snapshot": "0123456789abcdef", "pinned": true}),
+        )
+        .await;
+        assert_eq!(unknown.error_code().as_deref(), Some("snapshot_unknown"));
+        let list = engine
+            .restic
+            .json(&target_of(&repo), &["snapshots"], &CancellationToken::new())
+            .await
+            .unwrap();
+        let config = list.as_array().unwrap().iter().find(|s| has_tag(s, CONFIG_TAG)).unwrap();
+        let own = run(&engine, PIN, &repo, None, json!({"snapshot": config["id"], "pinned": true})).await;
+        assert_eq!(own.error_code().as_deref(), Some("snapshot_invalid"));
+        // Unpinned (asked on the replica, with the ID it has there): the retention removes it.
+        let there = listed(&replica).await[0].0.clone();
+        let op = run(&engine, PIN, &replica, None, json!({"snapshot": there, "pinned": false})).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap(), json!({"pinned": false, "snapshots": 2}));
+        backup().await;
+        for id in [&repo, &replica] {
+            let now = listed(id).await;
+            assert_eq!(now.len(), 2, "{id}: {now:?}");
+            assert!(now.iter().all(|s| !s.2 && s.1 != first), "{id}: {now:?}");
+        }
+        // With deletions that wait, the retention never writes a pinned snapshot down.
+        let oldest = listed(&repo).await[0].0.clone();
+        let op = run(&engine, PIN, &repo, None, json!({"snapshot": oldest, "pinned": true})).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let oldest = listed(&repo).await[0].clone();
+        assert!(oldest.2);
+        store.save_settings(&json!({"delete_delay": 24})).await.unwrap();
+        backup().await;
+        backup().await;
+        let waiting = engine.deletions.list();
+        assert_eq!(waiting.iter().filter(|d| d.repo == repo).count(), 1, "{waiting:?}");
+        assert!(waiting.iter().all(|d| d.snapshot != oldest.0), "{waiting:?}");
+        assert!(listed(&repo).await.iter().any(|s| s.0 == oldest.0));
+        // Where nothing may be removed, nothing is pinned: restic removes the old snapshot.
+        let protected = Engine::new(
+            Arc::clone(&store),
+            Arc::clone(&engine.restic),
+            LogBuffer::new(100, false),
+            "testhost",
+            dir.path().join("tmp2"),
+            true,
+        );
+        let newest = listed(&repo).await[0].0.clone();
+        let op = run(&protected, PIN, &repo, None, json!({"snapshot": newest, "pinned": true})).await;
+        assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
     }
 
     /// A plan at low priority: restic runs at the lowest niceness for its backup, its

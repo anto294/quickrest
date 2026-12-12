@@ -133,11 +133,12 @@ function retentionTimeline(policy) {
 // The snapshots drawn at most, the newest: older ones are counted, not drawn.
 const ACTUAL_SHOWN = 240;
 
-// The times of a plan's snapshots in its repository, newest first; null when they cannot be read.
+// The times of a plan's snapshots in its repository, newest first; null when they cannot be
+// read. A pinned snapshot's time says so (its property pinned): no policy removes it.
 async function snapshotTimes(planId) {
   const answer = await api("GET", `/api/v1/repos/${planId}/snapshots`);
   if (!answer.ok || !Array.isArray(answer.data)) return null;
-  return answer.data.filter((s) => !s.plan || s.plan === planId).map((s) => new Date(s.time)).sort((a, b) => b - a);
+  return answer.data.filter((s) => !s.plan || s.plan === planId).map((s) => Object.assign(new Date(s.time), { pinned: Boolean(s.pinned) })).sort((a, b) => b - a);
 }
 
 // What a policy would do to the snapshots there are (times newest first): a square each,
@@ -145,6 +146,8 @@ async function snapshotTimes(planId) {
 function actualPreview(policy, forever, times) {
   if (!times.length) return el("p", { class: "muted small", text: t("retention.actual_none") });
   const kept = forever || keepsAll(policy) ? new Set(times.map((_, i) => i)) : keptBy(policy, times);
+  // The pinned ones stay besides: restic counts them as any other, and keeps them anyway.
+  times.forEach((time, i) => time.pinned && kept.add(i));
   const gone = times.length - kept.size;
   const shown = times.slice(0, ACTUAL_SHOWN).map((time, i) => [time, kept.has(i)]).reverse();
   const strip = el("div", { class: "actual-strip", role: "img", "aria-label": t("retention.actual", { count: times.length, kept: kept.size, gone }) },

@@ -36,7 +36,7 @@ use tokio::net::UnixListener;
 use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
-use crate::config::{CONFIG_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
+use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
     REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
@@ -44,7 +44,7 @@ use crate::consts::{
 use crate::cron;
 use crate::dashboard;
 use crate::engine::{
-    BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, MAINTAIN, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY,
+    BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, MAINTAIN, PIN, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY,
 };
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
@@ -453,6 +453,8 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
         .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
+        .route("/api/v1/repos/{repo}/snapshots/pin", post(post_pin_snapshot))
+        .route("/api/v1/repos/{repo}/snapshots/unpin", post(post_unpin_snapshot))
         .route("/api/v1/deletions", get(get_deletions))
         .route("/api/v1/deletions/keep", post(post_keep_deletions))
         .route("/api/v1/repos/{repo}/maintain", post(post_maintain))
@@ -993,7 +995,7 @@ async fn get_snapshots(
 //   snapshot_view
 // ---------------------------
 /// A snapshot as restic lists it, as the page shows it: the plan it belongs to (its tag)
-/// apart from its other tags.
+/// and whether it is pinned (another tag of QuickRest's) apart from its other tags.
 fn snapshot_view(item: &Value) -> Value {
     let tags: Vec<&str> = item
         .get("tags")
@@ -1009,8 +1011,12 @@ fn snapshot_view(item: &Value) -> Value {
         "time": item.get("time"),
         "host": item.get("hostname"),
         "paths": item.get("paths").cloned().unwrap_or_else(|| json!([])),
-        "tags": tags.iter().filter(|t| !t.starts_with(PLAN_TAG_PREFIX)).collect::<Vec<_>>(),
+        "tags": tags
+            .iter()
+            .filter(|t| !t.starts_with(PLAN_TAG_PREFIX) && **t != PIN_TAG)
+            .collect::<Vec<_>>(),
         "plan": plan,
+        "pinned": tags.contains(&PIN_TAG),
         "summary": item.get("summary"),
     })
 }
@@ -1398,6 +1404,60 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, h
             error(if failure.code == "deletions_full" { 409 } else { 500 }, failure.code)
         }
     }
+}
+
+// ---------------------------
+//   post_pin_snapshot
+// ---------------------------
+/// Queue the pinning of a snapshot ({snapshot}): no retention removes it and it is not
+/// deleted by hand, in every repository of its plan, until it is unpinned. It keeps more,
+/// never less: for whoever may run the plan's operations.
+async fn post_pin_snapshot(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    set_pin(&app.parts, &id, &headers, &body, true).await
+}
+
+// ---------------------------
+//   post_unpin_snapshot
+// ---------------------------
+/// Queue the unpinning of a snapshot ({snapshot}): the retention may remove it at its next
+/// run. Its path is in REAUTH_PATHS, as every change that lets snapshots go.
+async fn post_unpin_snapshot(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
+    set_pin(&app.parts, &id, &headers, &body, false).await
+}
+
+// ---------------------------
+//   set_pin
+// ---------------------------
+/// Queue a snapshot's pin or unpin, noted in the audit log. Refused with PROTECT_SNAPSHOTS
+/// and on a storage that refuses deletions: nothing is forgotten there, and restic writes
+/// a snapshot with another tag as a new one, removing the old.
+async fn set_pin(parts: &Parts, id: &str, headers: &HeaderMap, body: &Bytes, pinned: bool) -> Response {
+    let Some(repo) = parts.store.config().repo(id).cloned() else {
+        return error(404, "not_found");
+    };
+    if parts.protect {
+        return error(403, "snapshots_protected");
+    }
+    if append_only(&parts.store.config(), id) {
+        return error(409, "storage_append_only");
+    }
+    let data = match read_json(body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let Some(snapshot) = snapshot_id(data.get("snapshot").and_then(Value::as_str)).filter(|s| s != "latest") else {
+        return error(400, "snapshot_invalid");
+    };
+    let who = header_name(headers, HEADER_USER);
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!(
+            "Snapshot {snapshot} of {} {} by {who:?}",
+            repo.name,
+            if pinned { "pinned" } else { "unpinned" }
+        ),
+    );
+    submit(parts, PIN, id, None, json!({"snapshot": snapshot, "pinned": pinned})).await
 }
 
 // ---------------------------
@@ -4395,6 +4455,56 @@ pub mod tests {
         let (status, _, body) = call(socket, "POST", &write, &reauth, &typed).await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("deletions_delayed")));
         assert_eq!(call(socket, "PUT", "/api/v1/settings", &reauth, &delay(0)).await.0, 200);
+        // Pinning a snapshot: an operator may, a viewer may not; the list says it is pinned,
+        // under its new ID, and leaves QuickRest's tag out of its tags.
+        let pin = format!("/api/v1/repos/{id}/snapshots/pin");
+        let unpin = format!("/api/v1/repos/{id}/snapshots/unpin");
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let snapshot = parsed(&body)[0]["id"].as_str().unwrap().to_string();
+        let one = json!({"snapshot": snapshot}).to_string();
+        assert_eq!(call(socket, "POST", &pin, &viewer, &one).await.0, 403);
+        assert_eq!(call(socket, "POST", &pin, &operator, "{}").await.0, 400);
+        assert_eq!(
+            call(socket, "POST", &pin, &operator, r#"{"snapshot": "latest"}"#).await.0,
+            400
+        );
+        assert_eq!(
+            call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/pin", &operator, &one)
+                .await
+                .0,
+            404
+        );
+        assert_eq!(call(socket, "POST", &pin, &operator, &one).await.0, 202);
+        idle(&core).await;
+        assert!(core.parts.logs.since(0).iter().any(|l| l.source == SOURCE_AUDIT
+            && l.text.contains(&format!("Snapshot {snapshot}"))
+            && l.text.contains("pinned by \"olga\"")));
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let listed = parsed(&body);
+        let pinned: Vec<&Value> = listed.as_array().unwrap().iter().filter(|s| s["pinned"] == true).collect();
+        assert_eq!(pinned.len(), 1, "{listed}");
+        assert_ne!(pinned[0]["id"], snapshot);
+        assert!(
+            listed
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["tags"].as_array().unwrap().iter().all(|t| t != "qr-pin")),
+            "{listed}"
+        );
+        let snapshot = pinned[0]["id"].as_str().unwrap().to_string();
+        let one = json!({"snapshot": snapshot}).to_string();
+        // Unpinning lets the retention remove it: the password again, and an admin.
+        let (status, _, body) = call(socket, "POST", &unpin, &[], &one).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        let operator_again = [(HEADER_ROLES, "operator"), (HEADER_REAUTH, "1")];
+        assert_eq!(call(socket, "POST", &unpin, &operator_again, &one).await.0, 403);
+        assert_eq!(call(socket, "POST", &unpin, &reauth, &one).await.0, 202);
+        idle(&core).await;
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+        let listed = parsed(&body);
+        assert!(listed.as_array().unwrap().iter().all(|s| s["pinned"] == false), "{listed}");
+        let snapshot = listed[0]["id"].as_str().unwrap().to_string();
         // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
         core.parts.store.edit_config(|config| {
             for s in &mut config.storages {
@@ -4417,6 +4527,9 @@ pub mod tests {
             &forget(json!([snapshot])),
         )
         .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+        // Nor pinned: restic removes the snapshot it writes again.
+        let (status, _, body) = call(socket, "POST", &pin, &operator, &json!({"snapshot": snapshot}).to_string()).await;
         assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
         let (status, _, body) = call(
             socket,
@@ -4759,10 +4872,15 @@ pub mod tests {
             "/api/v1/state/copies/state-20261211T001500Z/restore",
             "/api/v1/state/copies/state-20261211T001500Z-2/restore",
             "/api/v1/state/copies/state-20261211T001500Z",
+            "/api/v1/repos/abcd1234/snapshots/unpin",
         ] {
             assert!(REAUTH_PATHS.is_match(path), "{path}");
         }
-        for path in ["/api/v1/state/copies", "/api/v1/state/export/x"] {
+        for path in [
+            "/api/v1/state/copies",
+            "/api/v1/state/export/x",
+            "/api/v1/repos/abcd1234/snapshots/pin",
+        ] {
             assert!(!REAUTH_PATHS.is_match(path), "{path}");
         }
     }

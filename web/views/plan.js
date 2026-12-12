@@ -265,6 +265,22 @@ async function snapshotsPane(pane, plan) {
     const canCompare = can("restore") && !protect;
     const canForget = can("admin") && !protect && !appendOnlyRepo(repo);
     const choosing = canCompare || canForget;
+    // Pinning keeps more (whoever runs the plan's operations); unpinning lets the retention
+    // remove the snapshot: an admin, with the password again. Not where nothing is removed.
+    const canPin = can("run") && !protect && !appendOnlyRepo(repo);
+    const unpin = (snap) => withReauth(t("snapshot.unpin_title"), t("snapshot.unpin_text"), t("action.unpin"), async (headers) => {
+      const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/unpin`, { snapshot: snap.id }, headers);
+      if (!answer.ok) return errorText(answer.data);
+      closeDialog();
+      queuedToast(answer.data.id);
+      await loadStatus();
+      return "";
+    });
+    const pinButton = (snap) => {
+      if (!canPin) return null;
+      if (!snap.pinned) return button(t("action.pin"), () => queue(`/api/v1/repos/${repo}/snapshots/pin`, { snapshot: snap.id }), "secondary small", "pin");
+      return can("admin") ? button(t("action.unpin"), () => unpin(snap), "secondary small", "pin") : null;
+    };
     const table = el("table", { class: "list" },
       el("thead", {}, el("tr", {}, choosing ? el("th") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
       // Newest first.
@@ -282,12 +298,14 @@ async function snapshotsPane(pane, plan) {
         return el("tr", {},
           choosing ? el("td", { class: "pick" }, box) : null,
           el("td", { title: snap.time }, new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }),
+            snap.pinned ? el("div", { class: "small" }, el("span", { class: "state ok", title: t("snapshot.pinned_help") }, icon("pin"), t("snapshot.pinned"))) : null,
             deletion ? el("div", { class: "small" }, deletionState(deletion)) : null),
           el("td", { class: "mono", text: snap.short_id }),
           el("td", {}, changes),
           el("td", { text: bytes(s.data_added) }),
           el("td", { text: bytes(s.total_bytes_processed) }),
           el("td", { class: "row-actions" },
+            pinButton(snap),
             deletion && !deletion.kept_by && can("run") ? button(t("action.keep"), () => keepDeletions([deletion.id], load), "secondary small", "shield") : null,
             previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "secondary small", "file") : null,
             can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
@@ -298,7 +316,10 @@ async function snapshotsPane(pane, plan) {
     const count = el("span", { class: "muted small grow" });
     const bar = el("div", { class: "actions chosen-actions", hidden: true }, count, canCompare ? compare : null, canForget ? forget : null);
     const showChosen = () => {
-      forget.disabled = !chosen.size;
+      // A pinned snapshot is not deleted: it is unpinned first.
+      const pinned = snaps.some((snap) => snap.pinned && chosen.has(snap.id));
+      forget.disabled = !chosen.size || pinned;
+      forget.title = pinned ? t("error.snapshot_pinned") : "";
       compare.disabled = chosen.size !== 2;
       bar.hidden = !chosen.size;
       hint.hidden = Boolean(chosen.size);

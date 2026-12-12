@@ -388,3 +388,15 @@ A plan can run its backups at low priority, so that a NAS that also serves files
 There is no separate I/O priority. The kernel gives a process that asked for none the best-effort class at a level taken from its niceness, (nice + 20) / 5: the last level at 19. So one system call lowers both, and nothing needs `ionice`, a program that may not be there, nor `ioprio_set`, which no safe wrapper offers. The idle class was left out on purpose: on a busy disk it can starve a backup for hours, and the last best-effort level never does. The I/O priority counts where the disk's scheduler looks at it (BFQ); with the others only the processors give way.
 
 The niceness is set in the child between fork and exec, in the closure that already makes its session: set from outside once the program runs, it would reach only the thread that was there, and a Go program has several before its first line. `setpriority` is a system call made directly (rustix, already in the tree), so the closure stays async-signal-safe and the two unsafe blocks stay two. Lowering one's own priority needs no capability, so the service's sandbox is as it was; where it is refused all the same, the backup runs as usual.
+
+## Pinned snapshots: a tag in the repository
+
+Some snapshots are worth more than their place in the retention: the one before an upgrade, the last of a year. A pinned snapshot has the tag `qr-pin`, and every forget by retention runs with `--keep-tag qr-pin`: restic counts the snapshot as any other and keeps it whatever the counts say. The mark is in the repository, not in QuickRest's own files, so it comes back with the repository on a new install, and a restic run by hand with the same option sees it.
+
+restic cannot change a snapshot: it writes it again with the new tag (a new ID, the first one kept as `original`) and removes the old. Three things follow:
+
+- The plan's replicas are pinned in the same operation. A copy keeps the first ID of its source as `original` too, so the same backup is found in each repository by that ID. A replica left as it was would get the snapshot copied again at the next backup, as a second one, because restic takes two snapshots with different tags for different snapshots. A replica that cannot be changed now (its disk is away, it does not answer) is a warning, and the page says to do it there too.
+- Nothing is pinned on a storage that refuses deletions, nor with `PROTECT_SNAPSHOTS`: the old snapshot could not be removed, and nothing is forgotten there anyway.
+- A deletion that waits for a snapshot pinned meanwhile ends: its ID is no longer there.
+
+Pinning keeps more and never less, so whoever may run the plan's operations may pin (as they may keep a snapshot that waits to be deleted). Unpinning lets the retention remove the snapshot at its next run, like a retention that keeps less: an admin, with the password again, and under four eyes a second admin. A pinned snapshot is not deleted by hand either, at once or after a wait: it is unpinned first, so that a deletion never undoes on the quiet what a pin promised. Both are in the audit log, with who asked.
