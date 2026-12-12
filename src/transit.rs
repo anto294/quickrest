@@ -457,15 +457,18 @@ pub(crate) mod tests {
                 } else if path == "/v1/transit/decrypt/quickrest" {
                     let cipher = body["ciphertext"].as_str().unwrap_or("");
                     match cipher.strip_prefix("vault:v1:").or_else(|| cipher.strip_prefix("vault:v2:")) {
-                        Some(inner) => (200, json!({"data": {"plaintext": reverse(inner)}})),
+                        Some(inner) => (200, json!({"data": {"plaintext": reverse(inner.trim_end_matches('~'))}})),
                         None => (400, json!({"errors": ["invalid ciphertext"]})),
                     }
                 } else if path == "/v1/transit/rewrap/quickrest" {
+                    // Like Vault: the newest version of the key, and another text each time.
                     let cipher = body["ciphertext"].as_str().unwrap_or("");
-                    (
-                        200,
-                        json!({"data": {"ciphertext": cipher.replacen("vault:v1:", "vault:v2:", 1)}}),
-                    )
+                    let newer = if cipher.starts_with("vault:v2:") {
+                        format!("{cipher}~")
+                    } else {
+                        cipher.replacen("vault:v1:", "vault:v2:", 1)
+                    };
+                    (200, json!({"data": {"ciphertext": newer}}))
                 } else if path == "/v1/auth/token/revoke-self" {
                     (204, Value::Null)
                 } else {

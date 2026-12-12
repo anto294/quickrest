@@ -454,16 +454,33 @@ async fn open_current(raw: &[u8], env: &Env, path: &Path) -> Result<Sealer, Stri
 }
 
 // ---------------------------
+//   key_version
+// ---------------------------
+/// The version of the transit key a ciphertext of Vault was made with: "vault:v3" of
+/// "vault:v3:…", the whole text when it is not written so.
+fn key_version(ciphertext: &str) -> &str {
+    let mut parts = ciphertext.splitn(3, ':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(vault), Some(version), Some(_)) => &ciphertext[..vault.len() + 1 + version.len()],
+        _ => ciphertext,
+    }
+}
+
+// ---------------------------
 //   sealer_for
 // ---------------------------
-/// The sealer of source: the current one when it is the same source (wrapped again with
-/// Vault's newest key version), else the same data key (or a new one) wrapped by source.
+/// The sealer of source: the current one when it is the same source (wrapped again when
+/// Vault has a newer version of its key), else the same data key (or a new one) wrapped by
+/// source. Vault wraps to a different text each time, also with the same version of the key:
+/// the text is taken only when the version changed, else every start would write
+/// secrets.json again and say the sealing changed.
 async fn sealer_for(source: &Source, current: Option<&Sealer>, env: &Env) -> Result<Sealer, String> {
     let description = source.describe();
     if let Some(current) = current.filter(|c| c.source == description) {
         let mut sealer = current.clone();
         if let Source::Transit(settings) = source
             && let Ok(newer) = settings.rewrap(&current.wrapped).await
+            && key_version(&newer) != key_version(&current.wrapped)
         {
             sealer.wrapped = newer;
         }
@@ -702,6 +719,15 @@ mod tests {
         assert_eq!(first.rclone_password(), second.rclone_password());
         let document: Value = serde_json::from_slice(&std::fs::read(dir.path().join(SECRETS_FILE)).unwrap()).unwrap();
         assert!(document["key"].as_str().unwrap().starts_with("vault:v2:"));
+        // The same version of the key: Vault wraps to another text each time, but the file
+        // is not written again, and nothing says the sealing changed.
+        let before = std::fs::read(dir.path().join(SECRETS_FILE)).unwrap();
+        let (lines, quiet) = logger();
+        settle(&env, dir.path(), &quiet).await.unwrap();
+        assert_eq!(std::fs::read(dir.path().join(SECRETS_FILE)).unwrap(), before);
+        assert!(!lines.lock().unwrap().iter().any(|l| l.contains("now sealed")));
+        assert_eq!(key_version("vault:v12:abc:def"), "vault:v12");
+        assert_eq!(key_version("not-vault"), "not-vault");
         // Unset, the file opens with the Vault it names and the login of the environment.
         let unset = env_of(&[("VAULT_TOKEN_FILE", &token)]);
         assert!(settle(&unset, dir.path(), &log).await.unwrap().sealer.is_some());
