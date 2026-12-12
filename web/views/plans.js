@@ -2,7 +2,8 @@
 
 // The plans: one row each, with its state, what it backs up and where, its schedule, its
 // last and next run, the strip of its last runs and its size; actions to run it now, pause
-// it, edit or delete it. #/plans/new opens the editor in steps, #/plans/<id> the plan's page.
+// it, edit or delete it. #/plans/new opens the editor in steps, #/plans/import the import of
+// a repository that is already there, #/plans/<id> the plan's page.
 
 // ---------------------------
 //   Pieces
@@ -311,6 +312,10 @@ VIEWS.plans = async (view) => {
     await planEditorPage(view);
     return;
   }
+  if (route.id === "import" && can("admin")) {
+    await planImportPage(view);
+    return;
+  }
   if (route.id) {
     await planPage(view, route.id, route.tab);
     return;
@@ -318,6 +323,7 @@ VIEWS.plans = async (view) => {
   const plans = STATE.config.plans;
   setHeader(t("nav.plans"), null,
     plans.length && advancedMode() ? button(t("action.export_csv"), exportPlans, "secondary", "download") : null,
+    can("admin") && STATE.config.storages.length ? button(t("action.import_repository"), () => go("plans/import"), "secondary", "upload") : null,
     can("admin") ? button(t("action.new_plan"), () => go("plans/new"), "", "plus") : null);
   if (!plans.length) {
     view.append(card(null, null, STATE.config.storages.length

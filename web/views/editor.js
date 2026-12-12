@@ -91,6 +91,22 @@ function templateDocument(key) {
   return draft;
 }
 
+// A new plan's document for a repository that is already there (what the import page
+// found): its place, its password as the plan's own key, and the folders and filters of
+// its newest snapshot that this machine may back up. imported (not sent) marks it.
+function importedDocument(found) {
+  const draft = newPlanDocument();
+  draft.storage = found.storage;
+  draft.path = found.path;
+  draft.name = found.path.split("/").pop();
+  draft.own_key = true;
+  draft.password = found.password;
+  draft.paths = (found.paths || []).filter(allowedPath);
+  draft.excludes = [...(found.excludes || [])];
+  Object.defineProperty(draft, "imported", { value: found, enumerable: false });
+  return draft;
+}
+
 // The templates to start from, as small cards: one not allowed by BACKUP_ROOTS says which folder it needs.
 function templatePicker(chosen, pick) {
   const cards = PLAN_TEMPLATES.map(([key, iconName, values]) => {
@@ -281,7 +297,8 @@ function planSections(draft, isNew, picker = null) {
   const name = textInput(draft.name, { required: true, maxlength: 100, oninput: (e) => {
     const was = pathOfName(draft.name);
     draft.name = e.target.value;
-    if (isNew && (!draft.path || draft.path === was)) {
+    // An imported repository stays where it is, whatever the plan is called.
+    if (isNew && !draft.imported && (!draft.path || draft.path === was)) {
       draft.path = pathOfName(draft.name);
       pathInput.value = draft.path;
     }
@@ -674,9 +691,12 @@ async function savePlan(draft, id, root, errorBox) {
 // The page of a new plan: one step at a time, then a summary.
 async function planEditorPage(view, template = "") {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
-  const draft = templateDocument(template);
+  // What the import page found is used once: going back to a new plan starts empty.
+  const imported = STATE.imported || null;
+  STATE.imported = null;
+  const draft = imported ? importedDocument(imported) : templateDocument(template);
   // The templates, in the first step, when the files are folders of this machine.
-  const picker = STATE.config.roots.backup.length
+  const picker = !imported && STATE.config.roots.backup.length
     ? templatePicker(template, (key) => {
       clear(view);
       planEditorPage(view, key);
@@ -763,9 +783,73 @@ async function planEditorPage(view, template = "") {
   // The buttons stay at the foot of the screen, however long the step.
   // A plan half written is not lost by going to another page unasked.
   const page = guardForm(el("div", { class: "editor" }));
+  if (imported) page.append(banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) })));
   page.append(rail, card(null, null, sentenceOf(draft, page), body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
   view.append(page);
   show(0);
+}
+
+// ---------------------------
+//   Import
+// ---------------------------
+
+// The page that imports a repository that is already in a storage (made by restic, by
+// another program that writes restic repositories, or by a QuickRest that is no more):
+// where it is and its password, what it holds, then the editor of a new plan filled with it.
+async function planImportPage(view) {
+  setHeader(t("import.title"), ["plans", t("nav.plans")]);
+  // A password typed for an import that was left is forgotten.
+  STATE.imported = null;
+  const storages = STATE.config.storages.map((s) => [s.id, s.name]);
+  if (!storages.length) {
+    view.append(card(null, null, empty("storage", t("plan.storage_first"), button(t("action.add_storage"), () => go("storages/new"), "", "plus"))));
+    return;
+  }
+  const storage = select(storages, storages[0][0]);
+  const path = textInput("", { class: "mono", placeholder: "backups/nas" });
+  const password = secretInput(false);
+  const error = el("p", { class: "error", role: "alert" });
+  const found = el("div", { class: "stack" });
+  const day = (time) => new Date(time).toLocaleDateString(I18N.locale, { dateStyle: "medium" });
+  const form = el("div", { class: "stack" });
+  const open = button(t("action.import_open"), async () => {
+    error.textContent = "";
+    clear(found);
+    open.disabled = true;
+    const where = { storage: storage.value, path: path.value.trim(), password: password.value };
+    const answer = await api("POST", `/api/v1/storages/${where.storage}/repository`, { path: where.path, password: where.password });
+    open.disabled = false;
+    if (!answer.ok) {
+      showProblems(form, answer.data, error);
+      return;
+    }
+    showProblems(form, {}, null);
+    const data = answer.data;
+    found.append(
+      el("h3", { text: t("import.found") }),
+      facts([
+        [t("import.snapshots"), data.snapshots ? t("import.snapshots_value", { count: data.snapshots, n: number(data.snapshots), first: day(data.first), last: day(data.last) }) : t("import.snapshots_none")],
+        data.hosts.length ? [t("import.hosts"), data.hosts.join(", ")] : null,
+        data.paths.length ? [t("import.paths"), data.paths.join(", ")] : null,
+      ]),
+      // A QuickRest configuration in it brings every plan back at once, on an empty install.
+      data.config ? banner("info", t("import.has_config"), button(t("bring_back.title"), () => go("settings/backup"), "secondary small")) : null,
+      el("p", { class: "muted small", text: t("import.kept") }),
+      el("div", { class: "actions" }, button(t("action.import_plan"), () => {
+        STATE.imported = { ...where, snapshots: data.snapshots, paths: data.paths, excludes: data.excludes };
+        go("plans/new");
+      }, "", "arrow_right")));
+  }, "", "search");
+  form.append(
+    el("p", { class: "muted", text: t("import.help") }),
+    el("div", { class: "grid-fields" },
+      named("storage", field(t("plan.storage"), storage)),
+      named("path", field(t("plan.path"), path, t("import.path_help")))),
+    el("div", { class: "actions start" }, button(t("action.browse_storage"), () => pickStoragePath(storage.value, "", (picked) => (path.value = picked)), "secondary small", "folder")),
+    named("password", field(t("import.password"), password, t("import.password_help"))),
+    error,
+    el("div", { class: "actions" }, open));
+  view.append(card(null, null, form, found));
 }
 
 // ---------------------------

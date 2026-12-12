@@ -220,6 +220,21 @@ async function snapshotsPane(pane, plan) {
       el("span", { class: "muted small", title: t("snapshot.read_help"), text: t("snapshot.read_at", { time: relative(answer.data.at) }) }),
       reread));
     const snaps = answer.data.snapshots.filter((s) => !s.plan || s.plan === plan.id);
+    // Snapshots the plan did not make (an imported repository's): its retention leaves them
+    // alone until an admin makes them the plan's, with the password again.
+    const foreign = answer.data.snapshots.filter((s) => s.plan !== plan.id).length;
+    if (foreign) {
+      const adopt = () => withReauth(t("snapshot.adopt_title"), t("snapshot.adopt_text", { count: foreign, n: number(foreign) }), t("action.adopt"), async (headers) => {
+        const sent = await api("POST", `/api/v1/repos/${repo}/snapshots/adopt`, undefined, headers);
+        if (!sent.ok) return errorText(sent.data);
+        closeDialog();
+        queuedToast(sent.data.id);
+        await loadStatus();
+        return "";
+      });
+      const may = can("admin") && !(STATE.status && STATE.status.protect) && !appendOnlyRepo(repo);
+      body.append(banner("info", t("snapshot.foreign", { count: foreign, n: number(foreign) }), may ? button(t("action.adopt"), adopt, "secondary small") : null));
+    }
     if (!snaps.length) {
       body.append(empty("history", t("snapshot.none")));
       return;

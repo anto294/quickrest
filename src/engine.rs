@@ -110,6 +110,10 @@ pub const VERIFY: &str = "verify";
 pub const COMMAND: &str = "command";
 /// A snapshot pinned or unpinned (params "snapshot", "pinned"), in every repository of its plan.
 pub const PIN: &str = "pin";
+/// The snapshots of an imported repository made the plan's own (its tag added to them).
+pub const ADOPT: &str = "adopt";
+/// Snapshots given a tag in one run of restic, at most: their IDs are its arguments.
+const ADOPT_CHUNK: usize = 500;
 /// The retention and prune of a repository on an append-only storage, with a login typed in
 /// the page (params "login", "address", "retention", "prune"; never kept).
 pub const MAINTAIN: &str = "maintain";
@@ -610,7 +614,7 @@ impl Engine {
     /// only reads; else its own and the others of its plan (a backup copies to replicas).
     fn changed_repos(&self, op: &Operation) -> Vec<String> {
         let changes = match op.kind.as_str() {
-            BACKUP | FORGET | MAINTAIN | PIN => true,
+            BACKUP | FORGET | MAINTAIN | PIN | ADOPT => true,
             COMMAND => {
                 let words: Vec<String> = lock(&op.params)
                     .get("args")
@@ -936,6 +940,7 @@ impl Engine {
                 VERIFY => self.verify(&op).await,
                 COMMAND => self.command(&op).await,
                 PIN => self.pin(&op).await,
+                ADOPT => self.adopt(&op).await,
                 MAINTAIN => self.maintain(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
@@ -2236,6 +2241,56 @@ impl Engine {
         op.summary(|s| {
             s.insert("pinned".into(), json!(pinned));
             s.insert("snapshots".into(), json!(changed));
+        });
+        Ok(())
+    }
+
+    /// Make the plan's own the snapshots of its repository that it did not make (those of an
+    /// imported repository): its tag is added to them, and the tag of another QuickRest
+    /// plan taken away, so its retention counts them and its copies take them. Until then
+    /// they are left alone: no retention removes them. How many, in the summary.
+    ///
+    /// restic writes each again with a new ID and removes the old, so nothing is adopted
+    /// where nothing may be removed. The configuration's own snapshots are no plan's.
+    async fn adopt(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+        let others: Vec<&Value> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag))
+            .collect();
+        // The tags of plans that are no more (another install's), taken away with it.
+        let mut stale: Vec<&str> = others
+            .iter()
+            .filter_map(|s| s.get("tags").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|t| t.starts_with(config::PLAN_TAG_PREFIX))
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        let ids: Vec<&str> = others.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect();
+        for chunk in ids.chunks(ADOPT_CHUNK) {
+            let mut args = vec!["tag".to_string(), format!("--add={tag}")];
+            args.extend(stale.iter().map(|t| format!("--remove={t}")));
+            args.push("--".into());
+            args.extend(chunk.iter().map(|id| (*id).to_string()));
+            self.restic(op, &target, &args, None, None).await?;
+        }
+        self.log(op, &format!("{} snapshots are now the plan's", ids.len()), SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("adopted".into(), json!(ids.len()));
         });
         Ok(())
     }
@@ -3836,6 +3891,76 @@ mod tests {
         let newest = listed(&repo).await[0].0.clone();
         let op = run(&protected, PIN, &repo, None, json!({"snapshot": newest, "pinned": true})).await;
         assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
+    }
+
+    /// The snapshots a plan did not make (an imported repository's) are left alone by its
+    /// retention until they are adopted; then they count as its own.
+    #[tokio::test]
+    async fn adopts_imported_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        // Made before the plan: by restic alone, and by a plan of an install that is no more.
+        for tag in ["--tag=mine", "--tag=qr-plan-gone0000"] {
+            let made = engine
+                .restic
+                .run(
+                    &target,
+                    &["backup".into(), tag.into(), "--".into(), data.clone()],
+                    None,
+                    None,
+                    None,
+                    false,
+                    &CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(made.exit_code, 0);
+        }
+        let tags = async || {
+            let list = engine
+                .restic
+                .json(&target, &["snapshots"], &CancellationToken::new())
+                .await
+                .unwrap();
+            list.as_array()
+                .unwrap()
+                .iter()
+                .filter(|s| !has_tag(s, CONFIG_TAG))
+                .map(|s| {
+                    s["tags"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .map(|t| t.as_str().unwrap().to_string())
+                        .collect::<Vec<_>>()
+                })
+                .collect::<Vec<_>>()
+        };
+        // The plan keeps two of its own: the two that were there stay.
+        for _ in 0..3 {
+            let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        }
+        let own = format!("qr-plan-{plan}");
+        let before = tags().await;
+        assert_eq!(before.len(), 4, "{before:?}");
+        assert_eq!(before.iter().filter(|t| t.contains(&own)).count(), 2, "{before:?}");
+        // Adopted: the plan's tag on each, the other plan's gone, the user's own kept.
+        let op = run(&engine, ADOPT, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(op.row().summary.unwrap()["adopted"], 2);
+        let after = tags().await;
+        assert!(after.iter().all(|t| t.contains(&own)), "{after:?}");
+        assert!(after.iter().all(|t| !t.iter().any(|x| x == "qr-plan-gone0000")), "{after:?}");
+        assert!(after.iter().any(|t| t.iter().any(|x| x == "mine")), "{after:?}");
+        // A second time finds none; the retention now counts them all.
+        let again = run(&engine, ADOPT, &repo, None, Value::Null).await;
+        assert_eq!(again.row().summary.unwrap()["adopted"], 0);
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert_eq!(tags().await.len(), 2);
     }
 
     /// A plan at low priority: restic runs at the lowest niceness for its backup, its

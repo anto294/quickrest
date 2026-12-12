@@ -124,8 +124,8 @@ pub const HEADER_PLANS: &str = "x-quickrest-plans";
 /// The paths whose requests carry the password again (and a code): the keys, the recovery
 /// kit, a configuration brought back, quickrest's own state taken away or brought back,
 /// a copy of it removed (the copies are what undoes a mistake), the console's writes,
-/// snapshots deleted or unpinned, a maintenance.
-pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore|/api/v1/state/(?:export|import)|/api/v1/state/copies/state-[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?(?:/restore)?|/api/v1/update/install|/api/v1/plans/[a-z0-9]{8}/command/write|/api/v1/repos/[a-z0-9]{8}/snapshots/(?:forget|unpin)|/api/v1/repos/[a-z0-9]{8}/maintain)$";
+/// snapshots deleted, unpinned or made a plan's own, a maintenance.
+pub const REAUTH_PATTERN: &str = r"^(?:/api/v1/key(?:/reveal)?|/api/v1/repos/[a-z0-9]{8}/key|/api/v1/recovery-kit|/api/v1/recovery/restore|/api/v1/state/(?:export|import)|/api/v1/state/copies/state-[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?(?:/restore)?|/api/v1/update/install|/api/v1/plans/[a-z0-9]{8}/command/write|/api/v1/repos/[a-z0-9]{8}/snapshots/(?:forget|unpin|adopt)|/api/v1/repos/[a-z0-9]{8}/maintain)$";
 /// Where a sealed state is brought in: the one request whose body may be larger.
 pub const STATE_IMPORT_PATH: &str = "/api/v1/state/import";
 /// The largest body of STATE_IMPORT_PATH.
