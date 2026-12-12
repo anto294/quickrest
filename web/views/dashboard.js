@@ -298,8 +298,95 @@ function recentTable(ops, rows) {
   return el("div", { class: "table-scroll" }, el("table", { class: "list" }, el("thead", {}, el("tr", {}, headers.map((h) => el("th", { text: h })))), el("tbody", {}, body)));
 }
 
+// For whoever may run operations: a button that tests a restore of each plan not tested lately.
+function testButton() {
+  const untested = untestedPlans();
+  if (!can("run") || !untested.length) return null;
+  return el("div", { class: "actions start" }, button(t("dashboard.test_untested", { count: untested.length }), () => testPlans(untested), "secondary small", "restore"));
+}
+
 // The rows of the latest events.
 const RECENT_ROWS = 8;
+
+// ---------------------------
+//   First steps
+// ---------------------------
+
+// Where the browser keeps the steps left when the list was put aside: it comes back only
+// when another step is left.
+const CHECKLIST_KEY = "checklist-hidden";
+
+// Whether notifications reach someone: a service set, or an email server and its recipients.
+function notifyReady() {
+  const s = STATE.config.settings;
+  if (s.notify_on === "never") return false;
+  return s.notify_format === "email" ? Boolean(s.email_host && (s.email_to || []).length) : Boolean(s.notify_set);
+}
+
+// The plans whose backups were not restored in a test lately, among those with a backup.
+function untestedPlans() {
+  const since = Date.now() / 1000 - TESTED_RECENTLY_DAYS * 86400;
+  return STATE.config.plans.filter((plan) => {
+    const info = statusPlan(plan.id);
+    return info.last_good && !(info.verified && info.verified.time >= since);
+  });
+}
+
+// Queue a restore test of each plan given, one after the other; one toast says how many.
+async function testPlans(plans) {
+  let queued = 0;
+  const failed = [];
+  for (const plan of plans) {
+    const answer = await api("POST", `/api/v1/repos/${plan.id}/verify`);
+    if (answer.ok) queued += 1;
+    else failed.push(`${plan.name}: ${errorText(answer.data)}`);
+  }
+  if (queued) toast(t("dashboard.tests_queued", { count: queued }), "ok", [t("action.open"), () => go("activity")]);
+  if (failed.length) toast(failed.join("\n"), "error");
+  await loadStatus();
+}
+
+// The steps that make the backups safe, for an admin: each done or with a way to do it,
+// and how many are done. Gone once all are; put aside, it comes back with a new step left.
+function setupChecklist() {
+  const s = STATE.config.settings;
+  const kit = (STATE.status && STATE.status.recovery_kit) || {};
+  const steps = [
+    ["key", s.global_key_set, () => go("settings/keys")],
+    ["kit", kit.state === "saved", () => showRecoveryKit()],
+    ["notify", notifyReady(), () => go("settings/notifications")],
+    ["test", ((STATE.status && STATE.status.plans) || []).some((p) => p.verified), () => testPlans(untestedPlans())],
+    ["totp", Boolean(STATE.auth && STATE.auth.totp), () => go("settings/security")],
+    // Sealing the secrets at rest is of advanced mode.
+    advancedMode() ? ["sealed", Boolean(s.sealed_with), () => go("settings/keys")] : null,
+  ].filter(Boolean);
+  const left = steps.filter(([, done]) => !done).map(([key]) => key);
+  let hidden = "";
+  try {
+    hidden = localStorage.getItem(CHECKLIST_KEY) || "";
+  } catch {
+    // Nothing to keep it in: the list shows.
+  }
+  if (!left.length || hidden === left.join(",")) return null;
+  const done = steps.length - left.length;
+  const bar = el("div", { class: "progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(steps.length), "aria-valuenow": String(done) }, el("i"));
+  bar.firstChild.style.width = `${Math.round((done / steps.length) * 100)}%`;
+  const node = card(t("checklist.title"), button(t("action.not_now"), () => {
+    try {
+      localStorage.setItem(CHECKLIST_KEY, left.join(","));
+    } catch {
+      // Nothing to keep it in: it goes for this page only.
+    }
+    node.remove();
+  }, "link small"),
+  el("div", { class: "checklist-head" }, el("span", { class: "muted", text: t("checklist.done", { done, count: steps.length }) }), bar),
+  el("ul", { class: "checklist" }, steps.map(([key, isDone, act]) => el("li", { class: isDone ? "done" : "" },
+    icon(isDone ? "check" : "info"),
+    el("div", { class: "checklist-text" }, el("strong", { text: t(`checklist.${key}`) }), isDone ? null : el("small", { class: "muted", text: t(`checklist.${key}_help`) })),
+    isDone ? null : button(t(`checklist.${key}_action`), act, "secondary small")))));
+  node.classList.add("checklist-card");
+  return node;
+}
 
 // ---------------------------
 //   Status at a glance
@@ -340,7 +427,7 @@ function statusHero(board) {
   const more = named.length > shown.length ? el("p", { class: "muted small", text: t("dashboard.hero_more", { count: named.length - shown.length }) }) : null;
   return el("section", { class: `hero ${level}` },
     el("span", { class: "hero-icon" }, icon(level === "ok" ? "shield" : level === "warn" ? "warning" : "error")),
-    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), list, more, el("p", { class: "hero-line", text: line })),
+    el("div", { class: "hero-text" }, el("h2", { text: t(`dashboard.hero_${why}`) }), list, more, el("p", { class: "hero-line", text: line }), testButton()),
     el("div", { class: "hero-stats" },
       stat(t("dashboard.stat_success"), percent(board.success_rate)),
       stat(t("dashboard.stat_protected"), bytes(protectedBytes)),
@@ -585,6 +672,8 @@ VIEWS.dashboard = async (view) => {
     return;
   }
   if (plans.length) view.append(statusHero(board));
+  const checklist = plans.length && can("admin") ? setupChecklist() : null;
+  if (checklist) view.append(checklist);
   view.append(runningCard((op) => Boolean(op)));
   view.append(el("div", { class: "grid two" }, daysCard(board), nextCard()));
   if (plans.length) view.append(plansCard(board));
