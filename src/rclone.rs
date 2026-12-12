@@ -113,6 +113,8 @@ pub struct Rclone {
     pub conf: PathBuf,
     /// The known_hosts every sftp remote checks host keys against.
     known_hosts: PathBuf,
+    /// The configuration folder, where certs::file_of finds a remote's certificates.
+    certs_dir: PathBuf,
 }
 
 // ---------------------------
@@ -127,7 +129,37 @@ impl Rclone {
             env,
             conf,
             known_hosts,
+            certs_dir: PathBuf::new(),
         }
+    }
+
+    /// Find the certificates of the remotes that have some in dir (the configuration folder).
+    #[must_use]
+    pub fn certs(mut self, dir: PathBuf) -> Self {
+        self.certs_dir = dir;
+        self
+    }
+
+    /// The environment that makes rclone trust a remote's certificates, with the system's
+    /// (rclone trusts only the files it is given); none when it has none.
+    fn cert_env(&self, remote: &Remote) -> Vec<(String, String)> {
+        if !remote.ca_cert || self.certs_dir.as_os_str().is_empty() {
+            return Vec::new();
+        }
+        let mut files = vec![
+            crate::certs::file_of(&self.certs_dir, &remote.id)
+                .to_string_lossy()
+                .into_owned(),
+        ];
+        files.extend(crate::certs::system_bundle());
+        vec![("RCLONE_CA_CERT".to_string(), files.join(","))]
+    }
+
+    /// Run rclone on remote: with its certificates.
+    async fn run_on(&self, remote: &Remote, args: &[&str]) -> Result<(i32, String, String), RcloneError> {
+        let env = self.cert_env(remote);
+        let pairs: Vec<(&str, &str)> = env.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        self.run_with(args, None, &pairs).await
     }
 
     /// Run rclone through the engine binary: "<engine> rclone ...".
@@ -273,7 +305,8 @@ impl Rclone {
     pub async fn test(&self, remote: &Remote) -> Result<(), RcloneError> {
         let target = format!("{}:", remote.name);
         let (code, _, err) = self
-            .run(
+            .run_on(
+                remote,
                 &[
                     "lsjson",
                     "--max-depth=1",
@@ -282,7 +315,6 @@ impl Rclone {
                     "--retries=1",
                     &target,
                 ],
-                None,
             )
             .await?;
         if code != 0 {
@@ -301,7 +333,7 @@ impl Rclone {
     pub async fn about(&self, remote: &Remote) -> Result<serde_json::Map<String, serde_json::Value>, RcloneError> {
         let target = format!("{}:", remote.name);
         let (code, out, err) = self
-            .run(&["about", "--json", "--low-level-retries=1", "--retries=1", &target], None)
+            .run_on(remote, &["about", "--json", "--low-level-retries=1", "--retries=1", &target])
             .await?;
         if code != 0 {
             let last = err.trim().lines().last().unwrap_or_default().to_string();
@@ -320,7 +352,8 @@ impl Rclone {
     pub async fn list(&self, remote: &Remote, path: &str, limit: usize) -> Result<(Vec<(String, bool)>, bool), RcloneError> {
         let target = format!("{}:{path}", remote.name);
         let (code, out, err) = self
-            .run(
+            .run_on(
+                remote,
                 &[
                     "lsjson",
                     "--max-depth=1",
@@ -330,7 +363,6 @@ impl Rclone {
                     "--retries=1",
                     &target,
                 ],
-                None,
             )
             .await?;
         if code != 0 {
@@ -387,6 +419,7 @@ impl Rclone {
             .args(&args)
             .env_clear()
             .envs(self.env.clone())
+            .envs(self.cert_env(remote))
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::piped())
             .current_dir("/");
@@ -542,7 +575,26 @@ pub mod tests {
             kind: kind.into(),
             options: BTreeMap::new(),
             secret_names: Vec::new(),
+            ca_cert: false,
         }
+    }
+
+    #[test]
+    fn certificates_of_a_remote() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dav = remote("dav00000", "dav00000", "webdav");
+        // None without certificates, or without the folder they are in.
+        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        dav.ca_cert = true;
+        assert!(fake_rclone(dir.path()).cert_env(&dav).is_empty());
+        let rclone = fake_rclone(dir.path()).certs(dir.path().to_path_buf());
+        let env = rclone.cert_env(&dav);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].0, "RCLONE_CA_CERT");
+        let file = crate::certs::file_of(dir.path(), "dav00000").to_string_lossy().into_owned();
+        let mut files = vec![file];
+        files.extend(crate::certs::system_bundle());
+        assert_eq!(env[0].1, files.join(","));
     }
 
     #[tokio::test]

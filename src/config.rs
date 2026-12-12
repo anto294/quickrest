@@ -506,6 +506,9 @@ pub struct Storage {
     pub wake_broadcast: String,
     /// How long an operation waits at most for the woken machine to answer, in seconds.
     pub wake_wait: i64,
+    /// rest (https) and rclone: PEM certificates trusted besides the system's (a server's own,
+    /// or its authority's); "" for none. Not a secret.
+    pub ca_cert: String,
 }
 
 // ---------------------------
@@ -632,6 +635,8 @@ pub struct Remote {
     pub options: BTreeMap<String, String>,
     /// The secret options set (names only).
     pub secret_names: Vec<String>,
+    /// Its storage trusts certificates besides the system's (certs::file_of).
+    pub ca_cert: bool,
 }
 
 // ---------------------------
@@ -889,6 +894,7 @@ impl Config {
                 kind: s.rclone_type.clone(),
                 options: s.options.clone(),
                 secret_names: s.secret_names.clone(),
+                ca_cert: !s.ca_cert.is_empty(),
             })
             .collect();
         let mut repos = Vec::new();
@@ -1182,6 +1188,7 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
     if !wake_broadcast.is_empty() && wake_broadcast.parse::<std::net::Ipv4Addr>().is_err() {
         check.problem("wake_broadcast", "ipv4_invalid", Value::Null);
     }
+    let ca_cert = ca_cert_of(&mut check, &kind, &location);
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1199,11 +1206,44 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         wake_mac,
         wake_broadcast,
         wake_wait: check.number("wake_wait", WAKE_WAIT_DEFAULT, WAKE_WAIT_MIN, WAKE_WAIT_MAX),
+        ca_cert,
     };
     if check.problems.is_empty() {
         Ok(storage)
     } else {
         Err(check.problems)
+    }
+}
+
+// ---------------------------
+//   ca_cert_of
+// ---------------------------
+/// The certificates a storage trusts, as PEM text written again (only the certificates): none
+/// for a local folder, and for a REST server only at an https address.
+fn ca_cert_of(check: &mut Checker<'_>, kind: &str, location: &str) -> String {
+    let text = match check.data.get("ca_cert") {
+        None | Some(Value::Null) => return String::new(),
+        Some(Value::String(text)) => text.trim(),
+        Some(_) => {
+            check.problem("ca_cert", "not_text", Value::Null);
+            return String::new();
+        }
+    };
+    if text.is_empty() {
+        return String::new();
+    }
+    let code = match kind {
+        "local" => Some("cert_not_here"),
+        "rest" if !location.starts_with("https://") => Some("cert_needs_https"),
+        _ => None,
+    };
+    let parsed = code.map_or_else(|| crate::certs::parse(text), Err);
+    match parsed {
+        Ok(certs) => crate::certs::to_pem(&certs),
+        Err(code) => {
+            check.problem("ca_cert", code, Value::Null);
+            String::new()
+        }
     }
 }
 
@@ -2136,6 +2176,49 @@ mod tests {
         down.limit_to = "18:00".into();
         assert_eq!(download_limit(&down), "08:00,1024K 18:00,off");
         assert_eq!(download_limit(&cloud), "");
+    }
+
+    #[test]
+    fn certificates() {
+        let make = |data: Value| storage_from_json(&data, "cccc0000", None);
+        let mut params = rcgen::CertificateParams::new(vec!["nas.lan".to_string()]).unwrap();
+        params.distinguished_name.push(rcgen::DnType::CommonName, "nas.lan");
+        let pem = params.self_signed(&rcgen::KeyPair::generate().unwrap()).unwrap().pem();
+        // Kept written again, only the certificate (openssl's text before it goes).
+        let rest = make(json!({"name": "Nas", "kind": "rest", "location": "https://nas.lan:8000/", "ca_cert": format!("Subject: nas\n{pem}")})).unwrap();
+        assert!(rest.ca_cert.starts_with("-----BEGIN CERTIFICATE-----"));
+        assert_eq!(
+            crate::certs::parse(&rest.ca_cert).unwrap(),
+            crate::certs::parse(&pem).unwrap()
+        );
+        let dav = make(json!({"name": "D", "kind": "rclone", "rclone_type": "webdav", "options": {"url": "https://dav.lan/"}, "ca_cert": pem})).unwrap();
+        assert!(!dav.ca_cert.is_empty());
+        let none = make(json!({"name": "Nas", "kind": "rest", "location": "https://nas.lan/", "ca_cert": "  "})).unwrap();
+        assert!(none.ca_cert.is_empty());
+        let codes = |data: Value| {
+            make(data)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| (p.field, p.code))
+                .collect::<Vec<_>>()
+        };
+        let pair = |code: &str| vec![("ca_cert".to_string(), code.to_string())];
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "rest", "location": "http://nas.lan/", "ca_cert": pem})),
+            pair("cert_needs_https")
+        );
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "local", "location": "/r", "ca_cert": pem})),
+            pair("cert_not_here")
+        );
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "rest", "location": "https://nas.lan/", "ca_cert": "x"})),
+            pair("cert_invalid")
+        );
+        assert_eq!(
+            codes(json!({"name": "N", "kind": "rest", "location": "https://nas.lan/", "ca_cert": 3})),
+            pair("not_text")
+        );
     }
 
     #[test]

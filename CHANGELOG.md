@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Storages, Certificate: a REST server, or a server reached through rclone (WebDAV, an S3 of one's own), can be trusted with a certificate of its own (self-signed, or signed by an authority of one's own), besides the public authorities. It is pasted, imported from a file (PEM or DER), or taken from the server and trusted once its SHA-256 fingerprint is compared; each shows its name, who signed it and until when it is valid. Only certificates are kept, never a key. The storage's test of a REST server at https now makes a TLS handshake, and says when its certificate is not trusted.
 - Storages, Wake-on-LAN: a machine that sleeps (a NAS, a backup server) is woken before each operation on it, and QuickRest waits until it answers on its port (a REST server, SFTP, FTP, SMB, WebDAV), or for a set time when it cannot tell; not again for 10 minutes once awake.
 - A summary of the week where the notifications go, on Mondays at 08:00 unless Settings, Notifications says otherwise (every day, or never): how many backups ran and went well, and each plan that needs a look (its last backup failed, it is late, it never backed up), sent as urgent when one does.
 - `AUDIT_SYSLOG`: every line of the audit also goes to a syslog server, for a SIEM, in the format of RFC 5424, over UDP, TCP or TLS (`tls://host:6514`, the server's certificate checked). Set in `/etc/quickrest/env`, never from the page.

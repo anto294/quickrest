@@ -35,6 +35,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `syslog.rs` | The audit sent to a syslog server (`AUDIT_SYSLOG`) |
 | `wake.rs` | Wake-on-LAN of a storage's machine before an operation |
+| `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |

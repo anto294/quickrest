@@ -239,6 +239,10 @@ function storageForm(kind, existing, onsaved) {
       named("wake_wait", field(t("storage.wake_wait"), wakeWait, t("storage.wake_wait_help")))));
   const lan = !isRclone || ["sftp", "ftp", "smb", "webdav", "nfs"].includes(kind.type);
   if (lan && shownOption(!storage.wake_mac)) root.append(wake);
+  // The certificates the server is trusted by besides the public authorities (none for a folder).
+  const certs = storage.kind === "local" ? null : certificatePart(storage, () => (location ? location.value.trim() : ""));
+  // A REST server at https always shows it: a self-signed certificate is common at home.
+  if (certs && (storage.kind === "rest" || shownOption(!storage.ca_cert))) root.append(certs.node);
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = {
       name: name.value.trim(),
@@ -254,6 +258,7 @@ function storageForm(kind, existing, onsaved) {
       wake_wait: Number(wakeWait.value) || 120,
       secrets: {},
     };
+    if (certs) documentToSend.ca_cert = certs.value();
     if (location) documentToSend.location = location.value.trim();
     if (isRclone) {
       documentToSend.rclone_type = kind.type;
@@ -281,6 +286,110 @@ function storageForm(kind, existing, onsaved) {
   }, "", "check");
   root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save));
   return root;
+}
+
+// ---------------------------
+//   Certificates
+// ---------------------------
+
+// Days before its end a certificate is shown as ending soon.
+const CERT_SOON_DAYS = 30;
+
+// One certificate: its subject, who signed it, until when, and its fingerprint.
+function certificateRow(info) {
+  const now = Date.now() / 1000;
+  const ended = info.not_after && info.not_after < now;
+  const soon = !ended && info.not_after && info.not_after < now + CERT_SOON_DAYS * 86400;
+  const until = info.not_after ? t(ended ? "cert.ended" : "cert.until", { date: when(info.not_after) }) : "";
+  return el("div", { class: "cert-row" },
+    el("div", { class: "cert-head" }, icon("shield"), el("strong", { text: info.subject || t("cert.no_name") }),
+      el("span", { class: "muted small", text: info.self_signed ? t("cert.self_signed") : t("cert.issued_by", { issuer: info.issuer || "?" }) })),
+    until ? el("span", { class: `small${ended || soon ? " warn-text" : " muted"}`, text: until }) : null,
+    el("code", { class: "mono small cert-print", text: `SHA-256 ${info.sha256}` }));
+}
+
+// A file of certificates as PEM text: a PEM file as it is, a DER file (.cer, .der) encoded.
+async function pemOfFile(file) {
+  const data = new Uint8Array(await file.arrayBuffer());
+  const text = new TextDecoder().decode(data);
+  if (text.includes("-----BEGIN")) return text;
+  let binary = "";
+  for (const byte of data) binary += String.fromCharCode(byte);
+  const lines = btoa(binary).match(/.{1,64}/g) || [];
+  return `-----BEGIN CERTIFICATE-----\n${lines.join("\n")}\n-----END CERTIFICATE-----\n`;
+}
+
+// The certificates of a storage: shown, taken from the server (trusted only once the user
+// compared the fingerprint), read from a file, pasted, or taken away. address() is the
+// server's address now in the form. value() gives the PEM text to save.
+function certificatePart(storage, address) {
+  let pem = storage.ca_cert || "";
+  const list = el("div", { class: "stack-tight" });
+  const pending = el("div", { class: "stack-tight" });
+  const errorBox = el("p", { class: "error", role: "alert" });
+  const text = el("textarea", { class: "mono small", rows: "6", spellcheck: "false", placeholder: "-----BEGIN CERTIFICATE-----" });
+  text.value = pem;
+  const draw = (infos) => {
+    clear(list);
+    if (!pem) list.append(el("p", { class: "muted small", text: t("cert.none") }));
+    for (const info of infos) list.append(certificateRow(info));
+    remove.hidden = !pem;
+    text.value = pem;
+  };
+  // Check PEM text with the core and keep it (only its certificates).
+  const take = async (candidate) => {
+    errorBox.textContent = "";
+    const answer = await api("POST", "/api/v1/certificates", { pem: candidate });
+    if (!answer.ok) {
+      errorBox.textContent = errorText(answer.data);
+      return;
+    }
+    pem = answer.data.pem;
+    clear(pending);
+    draw(answer.data.certs);
+  };
+  const fetchIt = button(t("cert.fetch"), async () => {
+    errorBox.textContent = "";
+    clear(pending);
+    if (!address().startsWith("https://")) {
+      errorBox.textContent = t("error.cert_needs_https");
+      return;
+    }
+    fetchIt.disabled = true;
+    const answer = await api("POST", "/api/v1/certificates", { address: address() });
+    fetchIt.disabled = false;
+    if (!answer.ok) {
+      errorBox.textContent = errorText(answer.data);
+      return;
+    }
+    // Not trusted yet: the user compares the fingerprint with the server's own first.
+    pending.append(banner("warning", t("cert.compare")), ...answer.data.certs.map(certificateRow),
+      el("div", { class: "actions" },
+        button(t("action.cancel"), () => clear(pending), "secondary small"),
+        button(t("cert.trust"), () => take(answer.data.pem), "small", "check")));
+  }, "secondary small", "download");
+  const file = el("input", { type: "file", accept: ".pem,.crt,.cer,.der,application/x-pem-file,application/x-x509-ca-cert", hidden: "" });
+  file.addEventListener("change", async () => {
+    const chosen = file.files[0];
+    file.value = "";
+    if (chosen) await take(await pemOfFile(chosen));
+  });
+  const fromFile = button(t("cert.import"), () => file.click(), "secondary small", "upload");
+  const remove = button(t("cert.remove"), () => {
+    pem = "";
+    clear(pending);
+    draw([]);
+  }, "secondary small", "trash");
+  const pasted = more(t("cert.paste"), t("cert.paste_help"), text,
+    el("div", { class: "actions" }, button(t("cert.use_text"), () => take(text.value), "secondary small", "check")));
+  const node = el("details", { class: "advanced" }, el("summary", { text: t("cert.title") }),
+    el("p", { class: "muted small", text: t(storage.kind === "rest" ? "cert.help_rest" : "cert.help_rclone") }),
+    list, pending, errorBox,
+    el("div", { class: "actions" }, storage.kind === "rest" ? fetchIt : null, fromFile, file, remove),
+    pasted);
+  node.open = Boolean(pem);
+  draw(storage.ca_certs || []);
+  return { node, value: () => pem };
 }
 
 // ---------------------------

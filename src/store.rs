@@ -271,7 +271,25 @@ impl Store {
             limit_download: limits.download,
             pack_size: repo.pack_size,
             bwlimit: limits.rclone,
+            ca_cert: self
+                .config()
+                .storage(&repo.storage)
+                .map(|s| self.ca_file(s))
+                .unwrap_or_default(),
         })
+    }
+
+    /// The file of the certificates a storage trusts besides the system's, "" for none.
+    pub fn ca_file(&self, storage: &config::Storage) -> String {
+        if storage.ca_cert.is_empty() {
+            return String::new();
+        }
+        crate::certs::file_of(&self.dir(), &storage.id).to_string_lossy().into_owned()
+    }
+
+    /// Write the file of each storage's certificates, and remove those of no storage (blocking).
+    pub fn write_certs(&self) -> io::Result<()> {
+        crate::certs::write_all(&self.dir(), &self.config().storages)
     }
 
     /// A hash of what a repository or storage is now, with its secrets; "" when it does not exist.
@@ -321,6 +339,7 @@ impl Store {
                         .collect::<Vec<_>>()
                 );
                 data["tested"] = self.tested("storage", &storage.id);
+                data["ca_certs"] = json!(crate::certs::describe(&storage.ca_cert));
                 data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
                 data
             })
@@ -365,7 +384,8 @@ impl Store {
         })
     }
 
-    /// Write the vault, then config.json, then (when storages changed) rclone.conf; then the new state is in force.
+    /// Write the vault, then config.json, the storages' certificates, then (when storages changed)
+    /// rclone.conf; then the new state is in force.
     async fn save(&self, config: Config, change: Change, remotes_changed: Option<BTreeSet<String>>) -> Result<(), StoreError> {
         if self.broken().is_some() {
             return Err(StoreError::Broken);
@@ -386,6 +406,12 @@ impl Store {
             .map_err(|err| StoreError::Io(io::Error::other(err)))?
             .map_err(StoreError::Io)?;
         self.write().config = Arc::new(config);
+        let dir = self.dir();
+        let storages = self.config().storages.clone();
+        tokio::task::spawn_blocking(move || crate::certs::write_all(&dir, &storages))
+            .await
+            .map_err(|err| StoreError::Io(io::Error::other(err)))?
+            .map_err(StoreError::Io)?;
         if let Some(changed) = remotes_changed {
             self.write_rclone(&changed).await.map_err(StoreError::Rclone)?;
         }

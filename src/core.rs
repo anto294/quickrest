@@ -155,7 +155,11 @@ pub fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, S
         )
         .engine(),
     );
-    let rclone = Arc::new(Rclone::new(&engine_bin, base_env, rclone_conf, home.join(".ssh/known_hosts")).engine());
+    let rclone = Arc::new(
+        Rclone::new(&engine_bin, base_env, rclone_conf, home.join(".ssh/known_hosts"))
+            .engine()
+            .certs(config_dir.clone()),
+    );
     let history =
         Arc::new(History::open(&config_dir.join(HISTORY_DB)).map_err(|err| format!("cannot open {HISTORY_DB}: {err}"))?);
     let store = Arc::new(Store::new(
@@ -300,6 +304,13 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     if parts.store.broken().is_none() {
         if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
             logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot write rclone.conf: {}", err.code));
+        }
+        let store = Arc::clone(&parts.store);
+        if let Ok(Err(err)) = tokio::task::spawn_blocking(move || store.write_certs()).await {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: cannot write the certificates of the storages: {err}"),
+            );
         }
         // Before the scheduler: the interrupted backups take the first places.
         parts.engine.resume().await;

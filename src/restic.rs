@@ -186,12 +186,24 @@ pub struct Target {
     pub pack_size: i64,
     /// The timetable rclone follows for its speed (RCLONE_BWLIMIT), "" for none: not a secret.
     pub bwlimit: String,
+    /// The file of the certificates its storage trusts besides the system's, "" for none.
+    pub ca_cert: String,
 }
 
 // ---------------------------
 //   Target impl
 // ---------------------------
 impl Target {
+    /// The file of its certificates when restic reads it itself (a REST server), else None.
+    fn restic_cert(&self) -> Option<&str> {
+        (!self.ca_cert.is_empty() && self.url.starts_with("rest:")).then_some(self.ca_cert.as_str())
+    }
+
+    /// The file of its certificates when rclone reads it (an rclone storage), else None.
+    fn rclone_cert(&self) -> Option<&str> {
+        (!self.ca_cert.is_empty() && self.url.starts_with("rclone:")).then_some(self.ca_cert.as_str())
+    }
+
     /// The values a log must never show.
     pub fn secrets(&self) -> Vec<String> {
         std::iter::once(self.password.clone())
@@ -234,6 +246,26 @@ impl Outcome {
 pub type OnText<'a> = &'a mut (dyn FnMut(&str) + Send);
 /// Called with each JSON object restic writes on stdout.
 pub type OnJson<'a> = &'a mut (dyn FnMut(&Value) + Send);
+
+// ---------------------------
+//   with_bundle
+// ---------------------------
+/// The files of certificates given, each once, and the system's bundle after them; none when
+/// none is given (restic and rclone then use the system's own).
+fn with_bundle<'a>(files: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut list: Vec<String> = Vec::new();
+    for file in files {
+        if !list.iter().any(|f| f == file) {
+            list.push(file.to_string());
+        }
+    }
+    if !list.is_empty()
+        && let Some(bundle) = crate::certs::system_bundle()
+    {
+        list.push(bundle);
+    }
+    list
+}
 
 // ---------------------------
 //   Restic
@@ -295,6 +327,11 @@ impl Restic {
         if !target.bwlimit.is_empty() {
             env.insert("RCLONE_BWLIMIT".into(), target.bwlimit.clone());
         }
+        // rclone trusts only the files it is given: the system's bundle goes with them.
+        let rclone_certs = with_bundle(std::iter::once(target).chain(source).filter_map(Target::rclone_cert));
+        if !rclone_certs.is_empty() {
+            env.insert("RCLONE_CA_CERT".into(), rclone_certs.join(","));
+        }
         if let Some(source) = source {
             env.extend(source.env.clone());
             env.insert("RESTIC_FROM_REPOSITORY".into(), source.url.clone());
@@ -320,6 +357,9 @@ impl Restic {
         if target.pack_size > 0 {
             args.push(format!("--pack-size={}", target.pack_size));
         }
+        // restic too trusts only the files given: the system's bundle goes with them.
+        let certs = with_bundle(std::iter::once(target).chain(source).filter_map(Target::restic_cert));
+        args.extend(certs.iter().map(|file| format!("--cacert={file}")));
         args
     }
 
@@ -766,6 +806,27 @@ pub mod tests {
             "08:00,512K:off 23:00,off"
         );
         assert!(!slowed.secrets().contains(&slowed.bwlimit));
+        // A storage's certificates: to restic for a REST server, to rclone for an rclone
+        // storage, each once, the system's bundle with them; nothing for the others.
+        let bundle: Vec<String> = crate::certs::system_bundle().into_iter().collect();
+        let mut nas = target("rest:https://nas.lan/r");
+        nas.ca_cert = "/c/certs/nas.pem".into();
+        let mut also = nas.clone();
+        also.url = "rest:https://nas.lan/s".into();
+        let mut wanted: Vec<String> = vec!["--retry-lock=5m".into(), "--cacert=/c/certs/nas.pem".into()];
+        wanted.extend(bundle.iter().map(|b| format!("--cacert={b}")));
+        assert_eq!(restic.global_args(&nas, Some(&also)), wanted);
+        assert!(!restic.environment(&nas, None).contains_key("RCLONE_CA_CERT"));
+        let mut dav = target("rclone:dav:repo");
+        dav.ca_cert = "/c/certs/dav.pem".into();
+        assert_eq!(restic.global_args(&dav, None), vec!["--retry-lock=5m"]);
+        let mut files = vec!["/c/certs/dav.pem".to_string()];
+        files.extend(bundle);
+        assert_eq!(restic.environment(&dav, Some(&nas))["RCLONE_CA_CERT"], files.join(","));
+        let mut local = target("/r");
+        local.ca_cert = "/c/certs/x.pem".into();
+        assert_eq!(restic.global_args(&local, None), vec!["--retry-lock=5m"]);
+        assert!(!restic.environment(&local, None).contains_key("RCLONE_CA_CERT"));
         let outcome = Outcome {
             exit_code: 1,
             ..Outcome::default()

@@ -13,6 +13,7 @@ pub mod alerts;
 pub mod api;
 pub mod assets;
 pub mod auth;
+pub mod certs;
 pub mod config;
 pub mod console;
 pub mod consts;

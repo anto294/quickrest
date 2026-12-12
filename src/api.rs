@@ -341,6 +341,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/storages/{storage}", put(save_storage).delete(delete_storage))
         .route("/api/v1/storages/{storage}/test", post(test_storage))
         .route("/api/v1/storages/{storage}/folders", get(get_storage_folders))
+        .route("/api/v1/certificates", post(post_certificates))
         .route("/api/v1/repos/{repo}/test", post(test_repo))
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
@@ -1152,7 +1153,8 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
 /// Reach a storage; record and return the outcome.
 ///
 /// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
-/// TCP connection. rclone: rclone lists its top.
+/// TCP connection, and at an https address a TLS handshake (its certificate trusted, by the
+/// system or by the storage's own). rclone: rclone lists its top.
 async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     let config = parts.store.config();
     let Some(storage) = config.storage(storage_id).cloned() else {
@@ -1180,6 +1182,8 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
                 Err(_) => Err(("internal_error".into(), String::new())),
             }
         }
+        // At an https address, a handshake: the server's certificate is trusted, for its name.
+        "rest" if storage.location.starts_with("https://") => crate::certs::check(&storage.location, &storage.ca_cert).await,
         "rest" => reach(&storage.location).await,
         _ => match config.remote(&storage.id) {
             Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
@@ -1333,6 +1337,38 @@ async fn test_storage(State(app): State<App>, Path(id): Path<String>) -> Respons
         return error(404, "not_found");
     }
     Json(test_storage_now(&app.parts, &id).await).into_response()
+}
+
+// ---------------------------
+//   post_certificates
+// ---------------------------
+/// Certificates for a storage to trust, before it is saved: those of "pem" (pasted or read
+/// from a file) written again, or those an https server at "address" shows, for the user to
+/// compare their fingerprints before trusting them. Each with its subject, issuer, end and
+/// SHA-256.
+async fn post_certificates(body: Bytes) -> Response {
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let pem = match (
+        data.get("pem").and_then(Value::as_str),
+        data.get("address").and_then(Value::as_str),
+    ) {
+        (Some(pem), None) => match crate::certs::parse(pem) {
+            Ok(certs) => crate::certs::to_pem(&certs),
+            Err(code) => return error_with(400, code, &json!([{"field": "ca_cert", "code": code}])),
+        },
+        (None, Some(address)) => match crate::certs::fetch(address.trim()).await {
+            Ok(pem) => pem,
+            Err((code, text)) => {
+                return error_with(502, &code, &json!([{"field": "", "code": code, "params": {"text": text}}]));
+            }
+        },
+        _ => return error(400, "invalid_json"),
+    };
+    let certs = crate::certs::describe(&pem);
+    Json(json!({"pem": pem, "certs": certs})).into_response()
 }
 
 // ---------------------------
@@ -2331,6 +2367,7 @@ async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response 
         limit_download: storage.limit_download,
         pack_size: 0,
         bwlimit: String::new(),
+        ca_cert: parts.store.ca_file(&storage),
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {
@@ -4233,6 +4270,88 @@ pub mod tests {
             .collect();
         assert!(audit.iter().any(|l| l.contains("Configuration restored from Disk (s)")));
         core.stop.cancel();
+    }
+
+    #[tokio::test]
+    async fn storage_certificates() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let (cert, key) = crate::certs::tests::self_signed("localhost");
+        let address = crate::certs::tests::server(cert, key).await;
+        // The certificate the server shows, to compare before trusting it.
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/certificates",
+            &[],
+            &json!({"address": address}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let shown = parsed(&body);
+        let pem = shown["pem"].as_str().unwrap().to_string();
+        assert_eq!(shown["certs"][0]["subject"], "Test server");
+        assert_eq!(shown["certs"][0]["sha256"].as_str().unwrap().len(), 95);
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/certificates",
+            &[],
+            &json!({"pem": format!("x\n{pem}")}).to_string(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(parsed(&body)["pem"], pem.as_str());
+        let (status, _, body) = call(socket, "POST", "/api/v1/certificates", &[], "{\"pem\": \"x\"}").await;
+        assert_eq!((status, parsed(&body)["error"].as_str()), (400, Some("cert_invalid")));
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/certificates",
+            &[],
+            "{\"address\": \"http://localhost:1/\"}",
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].as_str()), (502, Some("cert_needs_https")));
+        assert_eq!(call(socket, "POST", "/api/v1/certificates", &[], "{}").await.0, 400);
+        assert_eq!(call(socket, "POST", "/api/v1/certificates", &[], "[").await.0, 400);
+
+        // Without it the server is not trusted; with it, it is, and its file is written.
+        let document = json!({"name": "Nas", "kind": "rest", "location": address});
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["code"], "cert_untrusted", "{}", String::from_utf8_lossy(&body));
+        let mut document = document;
+        document["ca_cert"] = json!(pem);
+        let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+        assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["state"], "ok", "{}", String::from_utf8_lossy(&body));
+        let file = crate::certs::file_of(&core.parts.store.dir(), &id);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), pem);
+        let (_, _, body) = call(socket, "GET", "/api/v1/config", &[], "").await;
+        let config = parsed(&body);
+        let saved = config["storages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["id"] == id.as_str())
+            .unwrap()
+            .clone();
+        assert_eq!(saved["ca_certs"][0]["subject"], "Test server");
+        assert!(saved["ca_certs"][0]["self_signed"].as_bool().unwrap());
+        // Taken away: so is its file.
+        document["ca_cert"] = json!("");
+        assert_eq!(
+            call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string())
+                .await
+                .0,
+            200
+        );
+        assert!(!file.exists());
     }
 
     #[tokio::test]
