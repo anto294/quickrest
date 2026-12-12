@@ -20,6 +20,11 @@ const POLL_MS = 4000;
 const TIMES_MS = 30000;
 // Where the browser keeps, for this session, the alerts already shown.
 const ALERTS_SEEN_KEY = "alerts-seen";
+// A page of this site, as the fragment of its address: only such a page is followed after
+// the login (login.js, the same).
+const ASKED_PAGE = /^#\/[A-Za-z0-9_\-/]{0,200}$/;
+// Where login.js keeps the page asked for while the provider's login goes elsewhere.
+const AFTER_LOGIN_KEY = "after-login";
 
 // ---------------------------
 //   Data
@@ -346,6 +351,23 @@ async function tick() {
 }
 
 // ---------------------------
+//   Page asked for
+// ---------------------------
+
+// Back from the provider's login, on the dashboard: go on to the page asked for before it,
+// once (the key is removed), and only to a page of this site.
+function pageAfterLogin() {
+  let page = "";
+  try {
+    page = sessionStorage.getItem(AFTER_LOGIN_KEY) || "";
+    sessionStorage.removeItem(AFTER_LOGIN_KEY);
+  } catch {
+    return;
+  }
+  if (ASKED_PAGE.test(page) && (!location.hash || location.hash === "#/")) history.replaceState(null, "", page);
+}
+
+// ---------------------------
 //   Alerts
 // ---------------------------
 
@@ -422,6 +444,7 @@ function watchAlerts() {
 // ---------------------------
 
 document.addEventListener("DOMContentLoaded", async () => {
+  pageAfterLogin();
   await loadI18n();
   applyIcons(document);
   for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {

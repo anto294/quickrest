@@ -252,7 +252,8 @@ async function apiOnce(method, path, body, headers = {}) {
     return { ok: false, status: 0, data: { error: "network", problems: [] } };
   }
   if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
-    location.href = "/login";
+    // The session ended: after the login again, back to this page.
+    location.href = `/login${location.hash}`;
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
   const data = await response.json().catch(() => ({}));

@@ -3,6 +3,28 @@
 // The login page; while no credentials exist, it is the first setup instead:
 // the code written in the log of the container, then a username and a password.
 // With single sign-on, a button to the provider; without passwords, only that button.
+// Once in, the page goes on to the page asked for before the login.
+
+// ---------------------------
+//   Page asked for
+// ---------------------------
+
+// A page of this site, as the fragment of its address (#/plans/abcd1234): nothing else is
+// followed after the login, so the login never leads to another address (app.js, the same).
+const ASKED_PAGE = /^#\/[A-Za-z0-9_\-/]{0,200}$/;
+
+// Where the page asked for is kept while the provider's login goes through other addresses.
+const AFTER_LOGIN_KEY = "after-login";
+
+// The page asked for before the login: the fragment the server's redirect kept; "" if none.
+function askedPage() {
+  return ASKED_PAGE.test(location.hash) ? location.hash : "";
+}
+
+// ---------------------------
+//   Login
+// ---------------------------
+
 async function authStatus() {
   try {
     const response = await fetch("/api/v1/auth", { headers: { "X-Requested-With": "fetch" } });
@@ -17,6 +39,14 @@ function showSso(status) {
   if (!status.sso?.enabled) return;
   const link = document.getElementById("sso-link");
   link.textContent = t("login.sso_with", { name: status.sso.name || t("login.sso") });
+  // The provider sends back to the dashboard: the page asked for waits in this tab.
+  link.addEventListener("click", () => {
+    try {
+      sessionStorage.setItem(AFTER_LOGIN_KEY, askedPage());
+    } catch {
+      // Nothing to keep it in: the dashboard opens.
+    }
+  });
   document.getElementById("sso").hidden = false;
   if (status.local_login === false) {
     for (const id of ["username-field", "password-field", "login-button", "sso-or"]) {
@@ -96,7 +126,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         body: JSON.stringify(body),
       });
       if (response.ok) {
-        location.href = "/";
+        location.href = `/${askedPage()}`;
         return;
       }
       const data = await response.json().catch(() => ({}));
