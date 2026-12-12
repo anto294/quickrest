@@ -165,7 +165,10 @@ function lastFiles(ops) {
 function planCharts(ops) {
   const backups = ops.filter((o) => o.kind === "backup" && o.summary && ["success", "warning"].includes(o.status)).reverse();
   if (!backups.length) return [card(t("plan.repo_size"), null, el("p", { class: "muted", text: t("chart.no_data") }))];
-  const labels = backups.map((o) => day(o.ended || o.queued));
+  // All on one day: the hour tells them apart, not the day.
+  const first = backups[0].ended || backups[0].queued;
+  const last = backups[backups.length - 1].ended || backups[backups.length - 1].queued;
+  const labels = backups.map((o) => (day(first) === day(last) ? when(o.ended || o.queued) : day(o.ended || o.queued)));
   const size = lines(labels, [
     { label: t("plan.size_stored"), values: backups.map((o) => o.summary.repo_size ?? null) },
     { label: t("plan.size_raw"), values: backups.map((o) => o.summary.repo_uncompressed ?? null) },

@@ -587,32 +587,40 @@ function tabs(list, chosen, onchoose) {
 //   Charts
 // ---------------------------
 
-// Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]].
+// Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]]. The newest
+// column is on the right, as on a time line: with few columns the room on the left stays
+// empty. The tallest total is written over the chart; each column has its values in a tooltip.
 function stackedBars(columns, keys, title) {
   const height = 120;
   const width = Math.max(columns.length * 14, 140);
+  const offset = width - columns.length * 14;
   const max = Math.max(1, ...columns.map((c) => keys.reduce((sum, [k]) => sum + (c.parts[k] || 0), 0)));
   const chart = svg("svg", { viewBox: `0 0 ${width} ${height + 16}`, class: "chart", role: "img", "aria-label": title, preserveAspectRatio: "none" });
   chart.append(svg("line", { x1: 0, x2: width, y1: height, y2: height, class: "axis" }));
+  chart.append(svg("line", { x1: 0, x2: width, y1: 6, y2: 6, class: "grid" }));
   columns.forEach((column, i) => {
     let y = height;
-    const tip = [column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${column.parts[k]}`)].join("\n");
-    const group = svg("g", {}, svg("title", { text: tip }));
+    const tip = [column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${number(column.parts[k])}`)].join("\n");
+    const x = offset + i * 14;
+    const group = svg("g", { class: "bar" }, svg("title", { text: tip }), svg("rect", { x, y: 0, width: 14, height, class: "hit" }));
     for (const [k, , cls] of keys) {
       const n = column.parts[k] || 0;
       if (!n) continue;
       const h = (n / max) * (height - 6);
       y -= h;
-      group.append(svg("rect", { x: i * 14 + 2, y, width: 10, height: h, rx: 2, class: cls }));
+      group.append(svg("rect", { x: x + 2, y, width: 10, height: h, rx: 2, class: cls }));
     }
-    if (y === height) group.append(svg("rect", { x: i * 14 + 2, y: height - 2, width: 10, height: 2, class: "bar-empty" }));
+    if (y === height) group.append(svg("rect", { x: x + 2, y: height - 2, width: 10, height: 2, class: "bar-empty" }));
     chart.append(group);
   });
   const legend = el("div", { class: "legend" }, keys.map(([, label, cls]) => el("span", {}, el("i", { class: cls }), label)));
-  return el("figure", { class: "figure" }, chart, legend);
+  const axis = columns.length ? el("div", { class: "axis-labels" }, el("span", { text: columns.length > 1 ? columns[0].label : "" }), el("span", { text: columns[columns.length - 1].label })) : null;
+  return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: number(max) }), chart, axis, legend);
 }
 
-// Lines over days: series [{label, values: [n|null]}] over labels.
+// Lines over days: series [{label, values: [n|null]}] over labels. The first series is drawn
+// on top (two series of the same values show the first). The top of the scale is written
+// over the chart, its middle by its line; each point has its values in a tooltip.
 function lines(labels, series, title, format = bytes) {
   const height = 140;
   const width = 600;
@@ -623,7 +631,7 @@ function lines(labels, series, title, format = bytes) {
   const y = (v) => height - (v / max) * height;
   const chart = svg("svg", { viewBox: `0 0 ${width} ${height + 4}`, class: "chart", role: "img", "aria-label": title, preserveAspectRatio: "none" });
   for (const fraction of [0.25, 0.5, 0.75]) chart.append(svg("line", { x1: 0, x2: width, y1: height * fraction, y2: height * fraction, class: "grid" }));
-  series.forEach((s, n) => {
+  [...series.entries()].reverse().forEach(([n, s]) => {
     let d = "";
     s.values.forEach((v, i) => {
       if (typeof v !== "number") return;
@@ -634,12 +642,19 @@ function lines(labels, series, title, format = bytes) {
     });
     chart.append(svg("path", { d, class: `line c${(n % 8) + 1}` }, svg("title", { text: s.label })));
   });
+  // A band over each point, for its tooltip: the label and every series' value there.
+  const step = labels.length > 1 ? width / (labels.length - 1) : width;
+  labels.forEach((label, i) => {
+    const tip = [label, ...series.map((s) => `${s.label}: ${format(s.values[i])}`)].join("\n");
+    chart.append(svg("rect", { x: Math.max(0, x(i) - step / 2), y: 0, width: step, height, class: "hit" }, svg("title", { text: tip })));
+  });
   const legend = el("div", { class: "legend" }, series.map((s, n) => {
     const last = [...s.values].reverse().find((v) => typeof v === "number");
     return el("span", {}, el("i", { class: `c${(n % 8) + 1}` }), `${s.label} · ${format(last)}`);
   }));
-  const axis = el("div", { class: "axis-labels" }, el("span", { text: labels[0] || "" }), el("span", { text: labels[labels.length - 1] || "" }));
-  return el("figure", { class: "figure" }, chart, axis, legend);
+  const axis = el("div", { class: "axis-labels" }, el("span", { text: labels[0] || "" }), el("span", { text: labels.length > 1 ? labels[labels.length - 1] : "" }));
+  const middle = el("span", { class: "axis-middle", text: format(max / 2) });
+  return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: format(max) }), el("div", { class: "chart-box" }, chart, middle), axis, legend);
 }
 
 // A strip of the last runs: green, amber, red squares, oldest first.

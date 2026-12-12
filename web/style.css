@@ -1643,6 +1643,38 @@ details > summary {
   fill: var(--grid);
 }
 
+/* The band of a point or a column, for its tooltip: unseen, lit on hover. */
+.chart .hit {
+  fill: transparent;
+}
+
+.chart .hit:hover,
+.chart .bar:hover .hit {
+  fill: color-mix(in srgb, var(--text) 6%, transparent);
+}
+
+.chart-box {
+  position: relative;
+}
+
+/* The values of the scale: its top over the chart, its middle by its line. */
+.axis-top,
+.axis-middle {
+  display: block;
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.axis-middle {
+  position: absolute;
+  inset-inline-start: 0;
+  top: calc(50% - 1.1rem);
+  padding-inline-end: 0.3rem;
+  background: var(--surface);
+  pointer-events: none;
+}
+
 .fill-ok {
   fill: var(--ok);
   background: var(--ok);
