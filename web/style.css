@@ -1682,7 +1682,10 @@ body.compact #view {
     display: none;
   }
 
-  .table-scroll.long {
+  /* A long table and a dialog's list (a snapshot's files, its changes) grow: the page or
+     the dialog scrolls, not a box inside it. */
+  .table-scroll.long,
+  .table-scroll.tall {
     max-height: none;
   }
 
@@ -4910,6 +4913,15 @@ body.login-page {
   gap: 0.5rem;
   max-height: 55vh;
   overflow: auto;
+}
+
+/* On a phone the list is not a box that scrolls inside the dialog that scrolls: only the
+   dialog does, the results under the search. */
+@media (max-width: 640px) {
+  .find-results {
+    max-height: none;
+    overflow: visible;
+  }
 }
 
 .find-list,
