@@ -541,6 +541,11 @@ pub struct Storage {
     /// rest, append-only: the address of the same repositories where deletions are allowed
     /// (a second server without --append-only), offered for a maintenance; "" for none.
     pub maintenance_location: String,
+    /// local: the UUID of the filesystem of the disk it is on, a disk plugged in when
+    /// needed (a USB disk); "" for a folder always there.
+    pub disk_uuid: String,
+    /// With disk_uuid: back up the plans that write to it as soon as its disk is plugged in.
+    pub on_plug: bool,
 }
 
 // ---------------------------
@@ -1288,6 +1293,12 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
             check.problem("maintenance_location", code, Value::Null);
         }
     }
+    // A disk plugged in when needed is a folder of this machine, found by its filesystem's UUID.
+    let disk_uuid = check.text("disk_uuid", "", false, 64);
+    if !disk_uuid.is_empty() && (kind != "local" || !crate::disks::uuid_valid(&disk_uuid)) {
+        check.problem("disk_uuid", "disk_uuid_invalid", Value::Null);
+    }
+    let on_plug = check.flag("on_plug", true) && !disk_uuid.is_empty();
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1308,6 +1319,8 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         ca_cert,
         append_only,
         maintenance_location,
+        disk_uuid,
+        on_plug,
     };
     if check.problems.is_empty() {
         Ok(storage)

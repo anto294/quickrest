@@ -1243,8 +1243,10 @@ textarea {
   resize: vertical;
 }
 
-input[type="checkbox"] {
+input[type="checkbox"],
+input[type="radio"] {
   width: auto;
+  flex: none;
 }
 
 .field {
@@ -2854,6 +2856,33 @@ details.more > summary .more-title {
 .kind small {
   font-weight: 400;
   font-size: 0.72rem;
+}
+
+/* The disks to pick for a storage plugged in when needed. */
+.disk-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+}
+
+.disk-option {
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  cursor: pointer;
+}
+
+.disk-option:has(input:checked) {
+  border-color: var(--accent);
+}
+
+.disk-option.taken {
+  opacity: 0.6;
+  cursor: not-allowed;
 }
 
 /* ---------------------------

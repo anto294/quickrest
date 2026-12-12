@@ -29,6 +29,7 @@ The full plan is in [docs/roadmap.md](docs/roadmap.md). In short:
 - **Concurrency limits** per storage and for the whole node.
 - **One global encryption key**, which any plan can replace with its own, and a **recovery kit** to save at first start.
 - **Backups resumed** after a restart, rotating checks and automatic restore tests.
+- **USB disks**: a disk plugged in when needed is a storage of its own; plugging it in backs up the plans that write to it, and a notification says when it can be unplugged ([docs/storages.md](docs/storages.md#usb-disks)).
 - **Configuration as code**: plans, storages and settings can come from a YAML file kept in git and deployed with Ansible, applied at start and at each `systemctl reload`, checked first with `quickrest config check` ([docs/config-as-code.md](docs/config-as-code.md)). Without it, the page does everything.
 - **API first**: everything the page does goes through a versioned JSON API, so that a future multi-node dashboard can drive many quickrest nodes (see [docs/decisions.md](docs/decisions.md)).
 

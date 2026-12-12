@@ -13,6 +13,7 @@
 function nativeKinds() {
   return [
     { type: "local", name: t("storage.kind_local_name"), description: t("storage.kind_local"), category: "local", icon: "folder" },
+    { type: "usb", name: t("storage.kind_usb_name"), description: t("storage.kind_usb"), category: "local", icon: "drive" },
     { type: "rest", name: t("storage.kind_rest_name"), description: t("storage.kind_rest"), category: "server", icon: "server" },
   ];
 }
@@ -23,6 +24,7 @@ const CATEGORY_ICONS = { object: "bucket", server: "server", cloud: "cloud", loc
 
 // The description of a storage's kind: { type, name, category, options }.
 function kindOf(storage) {
+  if (storage.kind === "local" && storage.disk_uuid) return nativeKinds().find((k) => k.type === "usb");
   if (storage.kind !== "rclone") return nativeKinds().find((k) => k.type === storage.kind);
   return (STATE.providers || []).find((p) => p.type === storage.rclone_type) || { type: storage.rclone_type, name: storage.rclone_type, category: "cloud", options: [] };
 }
@@ -129,8 +131,8 @@ function optionField(option, control) {
 
 // The form of a storage of a kind (existing: the storage to change); onsaved gets the answer.
 function storageForm(kind, existing, onsaved) {
-  const native = ["local", "rest"].includes(kind.type) && !kind.options;
-  const storage = existing || { name: "", kind: native ? kind.type : "rclone", location: "", rclone_type: kind.type, options: {}, secret_set: [], max_concurrent: kind.type === "local" ? 4 : 2, limit_upload: 0, limit_download: 0 };
+  const native = ["local", "usb", "rest"].includes(kind.type) && !kind.options;
+  const storage = existing || { name: "", kind: native ? (kind.type === "usb" ? "local" : kind.type) : "rclone", location: "", rclone_type: kind.type, options: {}, secret_set: [], max_concurrent: kind.type === "local" ? 4 : 2, limit_upload: 0, limit_download: 0 };
   const isRclone = storage.kind === "rclone";
   const name = textInput(storage.name || (existing ? "" : kind.name), { maxlength: 100 });
   const root = el("div", { class: "stack" });
@@ -141,9 +143,16 @@ function storageForm(kind, existing, onsaved) {
   root.append(named("name", field(t("storage.name"), name, t("storage.name_help"))));
   let location = null;
   let providerSelect = null;
+  let disk = null;
   if (storage.kind === "local") {
     location = textInput(storage.location, { class: "mono", placeholder: `${STATE.config.roots.repo[0] || "/backups"}/…` });
-    root.append(named("location", field(t("storage.folder"), location, STATE.config.roots.repo.length ? t("storage.folder_help", { roots: STATE.config.roots.repo.join(", ") }) : t("check.roots_unset", { name: "REPO_ROOTS" }), true)));
+    // A disk plugged in when needed: the disk first, then the folder it is mounted at.
+    if (kind.type === "usb") {
+      disk = diskPart(storage, location);
+      root.append(disk.node);
+    }
+    root.append(named("location", field(t(disk ? "disk.folder" : "storage.folder"), location, STATE.config.roots.repo.length ? t(disk ? "disk.folder_help" : "storage.folder_help", { roots: STATE.config.roots.repo.join(", ") }) : t("check.roots_unset", { name: "REPO_ROOTS" }), true)));
+    if (disk) root.append(disk.onPlug);
   } else if (storage.kind === "rest") {
     location = textInput(storage.location, { class: "mono", placeholder: "https://backup.example.com:8000/" });
     root.append(named("location", field(t("storage.rest_url"), location, t("storage.rest_url_help"), true)));
@@ -237,7 +246,8 @@ function storageForm(kind, existing, onsaved) {
       named("wake_mac", field(t("storage.wake_mac"), wakeMac)),
       named("wake_broadcast", field(t("storage.wake_broadcast"), wakeBroadcast, t("storage.wake_broadcast_help"))),
       named("wake_wait", field(t("storage.wake_wait"), wakeWait, t("storage.wake_wait_help")))));
-  const lan = !isRclone || ["sftp", "ftp", "smb", "webdav", "nfs"].includes(kind.type);
+  // Only a machine on the network wakes: a REST server, or a server reached through rclone.
+  const lan = storage.kind === "rest" || (isRclone && ["sftp", "ftp", "smb", "webdav", "nfs"].includes(kind.type));
   if (lan && shownOption(!storage.wake_mac)) root.append(wake);
   // The certificates the server is trusted by besides the public authorities (none for a folder).
   const certs = storage.kind === "local" ? null : certificatePart(storage, () => (location ? location.value.trim() : ""));
@@ -275,6 +285,7 @@ function storageForm(kind, existing, onsaved) {
     if (appendOnly) documentToSend.append_only = appendOnly.input.checked;
     if (maintenance) documentToSend.maintenance_location = maintenance.value.trim();
     if (location) documentToSend.location = location.value.trim();
+    if (disk) Object.assign(documentToSend, disk.value());
     if (isRclone) {
       documentToSend.rclone_type = kind.type;
       documentToSend.options = providerSelect && providerSelect.value ? { provider: providerSelect.value } : {};
@@ -301,6 +312,106 @@ function storageForm(kind, existing, onsaved) {
   }, "", "check");
   root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), closePanel, "secondary"), save));
   return root;
+}
+
+// ---------------------------
+//   Disks plugged in when needed
+// ---------------------------
+
+// A folder name made of a disk's label: letters, digits, dashes.
+function folderOf(text) {
+  return text.normalize("NFKD").replace(/[^\p{L}\p{N}]+/gu, "-").replace(/^-+|-+$/g, "").toLowerCase().slice(0, 40) || "usb-disk";
+}
+
+// The disk of a storage plugged in when needed: the disks plugged in now to pick from (USB
+// first, the others on demand), a UUID typed where the disks cannot be listed (a container),
+// and whether plugging it in backs up. Picking a disk names the folder after it, until the
+// folder is typed. { node, onPlug, value() }.
+function diskPart(storage, location) {
+  let chosen = storage.disk_uuid || "";
+  let found = null;
+  const list = el("div", { class: "disk-list", role: "radiogroup", "aria-label": t("disk.pick") });
+  const others = toggle(t("disk.show_others"), false, "", () => draw());
+  const manual = textInput(chosen, { class: "mono", placeholder: "2f6c1b2e-9a7d-…", spellcheck: "false" });
+  location.addEventListener("input", () => delete location.dataset.auto);
+  const suggest = (disk) => {
+    if (location.value.trim() && location.dataset.auto !== "1") return;
+    location.value = `${STATE.config.roots.repo[0] || "/backups"}/${folderOf(disk.label || `usb-${disk.uuid.slice(0, 8)}`)}`;
+    location.dataset.auto = "1";
+  };
+  const same = (uuid) => uuid.toLowerCase() === chosen.toLowerCase();
+  const draw = () => {
+    clear(list);
+    if (!found) {
+      list.append(el("p", { class: "muted", text: t("message.loading") }));
+      return;
+    }
+    if (found.disks === null) {
+      list.append(banner("info", t("disk.no_udev")), field(t("disk.uuid"), manual, t("disk.uuid_help")));
+      others.hidden = true;
+      return;
+    }
+    const shown = found.disks.filter((d) => d.usb || others.input.checked || same(d.uuid));
+    if (!shown.length) list.append(empty("drive", t("disk.none")));
+    for (const disk of shown) {
+      const taken = Boolean(disk.storage) && disk.storage !== storage.id;
+      const title = disk.label || disk.model || disk.name;
+      const facts = [disk.model === title ? "" : disk.model, bytes(disk.size), disk.fs_type, disk.usb ? "USB" : "", ...disk.mounts.map((path) => t("disk.mounted_at", { path }))].filter(Boolean).join(" · ");
+      const input = el("input", { type: "radio", name: "disk", value: disk.uuid, checked: same(disk.uuid), disabled: taken, onchange: () => {
+        chosen = disk.uuid;
+        suggest(disk);
+      } });
+      list.append(el("label", { class: `disk-option${taken ? " taken" : ""}` }, input, icon("drive"),
+        el("span", { class: "grow stack-tight" },
+          el("strong", { text: title }),
+          el("small", { class: "muted", text: facts }),
+          taken ? el("small", { class: "muted", text: t("disk.taken") }) : null)));
+    }
+    if (chosen && !found.disks.some((d) => same(d.uuid))) list.append(el("p", { class: "muted small", text: t("disk.chosen_away", { uuid: chosen }) }));
+  };
+  const load = async () => {
+    found = null;
+    draw();
+    const answer = await api("GET", "/api/v1/disks");
+    found = answer.ok ? answer.data : { disks: [] };
+    draw();
+  };
+  load();
+  const onPlug = named("on_plug", toggle(t("disk.on_plug"), storage.on_plug !== false, t("disk.on_plug_help")));
+  const node = el("div", { class: "stack" },
+    el("p", { class: "muted small", text: t("disk.intro") }),
+    named("disk_uuid", el("div", { class: "stack" },
+      el("div", { class: "inline-fields" }, el("strong", { class: "grow", text: t("disk.pick") }), button(t("action.look_again"), load, "secondary small", "refresh")),
+      list, others)));
+  return { node, onPlug, value: () => ({ disk_uuid: found && found.disks === null ? manual.value.trim() : chosen, on_plug: onPlug.input.checked }) };
+}
+
+// The steps that make the system mount a storage's disk when it is read, and unmount it
+// after: a line of /etc/fstab and its automount started, each with a copy button.
+function diskSetup(storage) {
+  const disk = (STATE.status && STATE.status.disks && STATE.status.disks[storage.id]) || {};
+  const line = disk.fstab_line || "";
+  const quoted = (text) => `'${text.replace(/'/g, "'\\''")}'`;
+  const steps = [
+    [t("disk.step_fstab"), `echo ${quoted(line)} | sudo tee -a /etc/fstab`],
+    [t("disk.step_start"), `sudo systemctl daemon-reload && sudo systemctl start "$(systemd-escape --path --suffix=automount ${quoted(storage.location)})"`],
+  ];
+  return el("div", { class: "stack" },
+    el("p", { class: "muted", text: t("disk.setup_intro") }),
+    ...steps.map(([text, command]) => el("div", { class: "stack" },
+      el("p", { text }),
+      el("pre", { class: "log", text: command }),
+      el("div", { class: "actions" }, button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary small", "copy")))),
+    el("p", { class: "muted small", text: t("disk.setup_after") }));
+}
+
+// The state of a storage's disk: plugged in (backing up, or done), or away since when.
+function diskState(storage) {
+  const disk = (STATE.status && STATE.status.disks && STATE.status.disks[storage.id]) || null;
+  if (!disk) return null;
+  if (disk.present && disk.running.length) return el("span", { class: "state late" }, icon("activity"), t("disk.backing_up"));
+  if (disk.present) return el("span", { class: "state ok", title: disk.since ? when(disk.since) : "" }, icon("drive"), t("disk.plugged"));
+  return el("span", { class: "state never", title: disk.since ? when(disk.since) : "" }, t("disk.away"));
 }
 
 // ---------------------------
@@ -441,11 +552,15 @@ function savedStep(answer) {
   const tested = answer.tested || {};
   const ok = tested.state === "ok";
   const kind = kindOf({ ...storage });
+  // A disk away is not tested: what to do to make it work comes first.
+  const away = tested.waiting === "disk_absent";
+  const fstab = storage.disk_uuid && STATE.status && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab;
   return el("div", { class: "stack" },
     el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
-    ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`) })),
+    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`) })),
+    storage.disk_uuid && fstab !== true ? diskSetup(storage) : null,
     el("div", { class: "actions" },
-      ok ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
+      ok || away ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),
       ok && storage.kind !== "rest" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
       button(t("action.new_plan_here"), () => {
         closePanel();
@@ -486,6 +601,10 @@ async function editStoragePanel(storage) {
 // Test a storage now.
 async function testStorage(storage) {
   const answer = await api("POST", `/api/v1/storages/${storage.id}/test`);
+  if (answer.ok && answer.data.waiting === "disk_absent") {
+    toast(t("disk.away_test"), "info");
+    return;
+  }
   const ok = answer.ok && answer.data.state === "ok";
   toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`) }), ok ? "ok" : "error");
   await refresh();
@@ -521,11 +640,20 @@ VIEWS.storages = async (view) => {
           storage.append_only ? el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") }) : null,
           fromFile("storages", storage.name) ? fromFileBadge() : null) : null,
         el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
+        storage.disk_uuid ? el("p", {}, diskState(storage)) : null,
+        // The system does not mount the disk yet: the steps, one click away.
+        storage.disk_uuid && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab === false
+          ? el("div", { class: "stack-tight" },
+            el("p", { class: "small warning" }, icon("warning"), " ", t("disk.not_set_up")),
+            button(t("action.how_set_up"), () => openDialog(t("disk.setup_title", { name: storage.name }), diskSetup(storage)), "link small"))
+          : null,
         facts([[t("storage.plans"), number(storage.plans)], [t("storage.used"), bytes(used)], [t("storage.max_concurrent"), number(storage.max_concurrent)]]),
         el("div", { class: "actions" },
           button(t("action.test"), () => testStorage(storage), "secondary small", "check"),
           button(t("action.edit"), () => editStoragePanel(storage), "secondary small", "edit"),
-          storage.kind !== "rest" ? iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "ghost") : null,
+          // A disk away has no folders to show (looking would only try to mount it).
+          storage.kind !== "rest" && !(storage.disk_uuid && !(STATE.status.disks[storage.id] || {}).present)
+            ? iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "ghost") : null,
           iconButton("trash", t("action.delete"), () => deleteStorage(storage), "ghost danger")));
     })));
   }

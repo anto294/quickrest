@@ -135,6 +135,8 @@ pub struct Parts {
     pub started: f64,
     /// The configuration as code (CONFIG_AS_CODE) and its last reading.
     pub declared: Arc<crate::declared::Declared>,
+    /// The disks plugged in when needed.
+    pub disks: Arc<crate::disks::Watch>,
 }
 
 // ---------------------------
@@ -371,6 +373,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/dashboard", get(get_dashboard))
         .route("/api/v1/report", get(get_report))
         .route("/api/v1/declared/export", get(get_declared_export))
+        .route("/api/v1/disks", get(get_disks))
         .route("/api/v1/calendar", get(get_calendar))
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
@@ -468,6 +471,7 @@ async fn get_status(State(app): State<App>) -> Response {
         "zone": zone,
         "update": update,
         "declared": parts.declared.status(),
+        "disks": parts.disks.status(&parts.store.config()),
     }))
     .into_response()
 }
@@ -610,11 +614,27 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
     }
 }
 
+/// The history.db meta key (with a repository's ID) of a repository to create when its disk
+/// is plugged in: its plan was saved while it was away.
+pub const CREATE_ON_PLUG: &str = "create_on_plug:";
+
 // ---------------------------
 //   test_and_record
 // ---------------------------
-/// Test a repository, record the outcome with the fingerprint from before the test, and return its state.
-async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value {
+/// Test a repository, record the outcome with the fingerprint from before the test, and return
+/// its state. One on a disk that is not plugged in is not tested: its state stays, with
+/// "waiting": "disk_absent", and one to create is created when the disk is plugged in.
+pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Value {
+    if parts.engine.waits_for_disk(repo_id).is_some() {
+        if init {
+            let _ = parts.history.set_meta(&format!("{CREATE_ON_PLUG}{repo_id}"), "1");
+        }
+        let mut state = parts.store.tested("repo", repo_id);
+        if let Value::Object(map) = &mut state {
+            map.insert("waiting".into(), json!("disk_absent"));
+        }
+        return state;
+    }
     let fingerprint = parts.store.fingerprint("repo", repo_id);
     let code = run_test(parts, repo_id, init).await;
     let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
@@ -657,6 +677,9 @@ async fn test_repo(State(app): State<App>, Path(id): Path<String>, body: Bytes) 
 // ---------------------------
 /// Queue an operation: 202 with it, 409 when the same one is queued or running.
 async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Response {
+    if parts.engine.waits_for_disk(repo).is_some() {
+        return error(409, "disk_absent");
+    }
     match parts.engine.submit(kind, repo, plan, "manual", params).await {
         Ok(op) => (StatusCode::ACCEPTED, Json(op.public())).into_response(),
         Err(SubmitError::Duplicate(op)) => (
@@ -719,7 +742,8 @@ async fn read_repo(parts: &Parts, id: &str) -> Result<tokio::sync::OwnedRwLockRe
 // ---------------------------
 //   repo_target
 // ---------------------------
-/// The ID and target of a repository, or an error answer.
+/// The ID and target of a repository, or an error answer (409 disk_absent on a disk that
+/// is not plugged in: never read, which would only try to mount it).
 async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
     let repo = parts
         .store
@@ -727,6 +751,9 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
         .repo(id)
         .cloned()
         .ok_or_else(|| error(404, "not_found"))?;
+    if parts.engine.waits_for_disk(id).is_some() {
+        return Err(error(409, "disk_absent"));
+    }
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
     blocking(move || check_local_repo(&url, &roots))
         .await?
@@ -756,10 +783,6 @@ async fn get_snapshots(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let parts = &app.parts;
-    let target = match repo_target(parts, &id).await {
-        Ok(target) => target,
-        Err(response) => return response,
-    };
     let meta = self::query(&query, "meta") == "1";
     // The list alone, or with when it was read and whether it is the kept one.
     let answer = |mut list: Value, cached: bool| {
@@ -768,6 +791,16 @@ async fn get_snapshots(
         }
         list["cached"] = json!(cached);
         Json(list).into_response()
+    };
+    // A disk that is away: the list read when it was last there, however old.
+    if parts.engine.waits_for_disk(&id).is_some()
+        && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
+    {
+        return answer(kept, true);
+    }
+    let target = match repo_target(parts, &id).await {
+        Ok(target) => target,
+        Err(response) => return response,
     };
     if self::query(&query, "refresh") != "1"
         && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
@@ -1258,6 +1291,14 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     let Some(storage) = config.storage(storage_id).cloned() else {
         return json!({"state": "failed", "code": "not_found"});
     };
+    // A disk that is away is not tested (its folder would be empty, or mount it in vain).
+    if !parts.disks.present(&storage) {
+        let mut state = parts.store.tested("storage", storage_id);
+        if let Value::Object(map) = &mut state {
+            map.insert("waiting".into(), json!("disk_absent"));
+        }
+        return state;
+    }
     let fingerprint = parts.store.fingerprint("storage", storage_id);
     let result: Result<(), (String, String)> = match storage.kind.as_str() {
         "local" => {
@@ -1526,6 +1567,9 @@ async fn get_storage_folders(
     let Some(storage) = config.storage(&id).cloned() else {
         return error(404, "not_found");
     };
+    if !app.parts.disks.present(&storage) {
+        return error(409, "disk_absent");
+    }
     let path = match self::query(&query, "path") {
         "" => String::new(),
         wanted => match check_repo_path(wanted) {
@@ -2264,18 +2308,25 @@ async fn get_cron(Query(query): Query<HashMap<String, String>>) -> Response {
 //   storage_space
 // ---------------------------
 /// The room of a storage, {total, free, at}: a local folder's filesystem now, an rclone
-/// storage as it last told (rclone about, when the backend gives both); null when unknown.
-fn storage_space(storage: &crate::config::Storage, history: &History) -> rusqlite::Result<Value> {
-    if storage.kind == "local" {
+/// storage as it last told (rclone about, when the backend gives both), a disk plugged in
+/// when needed as it was when last mounted (never read otherwise: that would mount it, and
+/// keep it mounted); null when unknown.
+fn storage_space(storage: &crate::config::Storage, history: &History, disks: &crate::disks::Watch) -> rusqlite::Result<Value> {
+    let on_disk = !storage.disk_uuid.is_empty();
+    if storage.kind == "local" && (!on_disk || disks.mounted(&storage.location)) {
         let Ok(stat) = nix::sys::statvfs::statvfs(storage.location.as_str()) else {
             return Ok(Value::Null);
         };
         let size = stat.fragment_size();
-        return Ok(json!({
+        let found = json!({
             "total": stat.blocks().saturating_mul(size),
             "free": stat.blocks_available().saturating_mul(size),
             "at": history::now(),
-        }));
+        });
+        if on_disk {
+            history.set_meta(&format!("space:{}", storage.id), &found.to_string())?;
+        }
+        return Ok(found);
     }
     let told = history
         .get_meta(&format!("space:{}", storage.id))?
@@ -2286,6 +2337,35 @@ fn storage_space(storage: &crate::config::Storage, history: &History) -> rusqlit
     } else {
         Value::Null
     })
+}
+
+// ---------------------------
+//   get_disks
+// ---------------------------
+/// The disks that could hold a storage plugged in when needed, USB first, each with the
+/// storage on it if one is: {disks (null without udev's database, in a container), roots
+/// (REPO_ROOTS, under which its folder goes)}.
+async fn get_disks(State(app): State<App>) -> Response {
+    let disks = Arc::clone(&app.parts.disks);
+    let Ok(found) = tokio::task::spawn_blocking(move || disks.disks()).await else {
+        return error(500, "internal_error");
+    };
+    let config = app.parts.store.config();
+    let found = found.map(|list| {
+        list.into_iter()
+            .map(|disk| {
+                let used = config
+                    .storages
+                    .iter()
+                    .find(|s| s.disk_uuid.eq_ignore_ascii_case(&disk.uuid))
+                    .map(|s| s.id.clone());
+                let mut value = serde_json::to_value(&disk).unwrap_or_default();
+                value["storage"] = json!(used);
+                value
+            })
+            .collect::<Vec<_>>()
+    });
+    Json(json!({"disks": found, "roots": app.parts.store.roots.repo})).into_response()
 }
 
 // ---------------------------
@@ -2334,6 +2414,7 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
     };
     let config = app.parts.store.config();
     let history = Arc::clone(&app.parts.history);
+    let disks = Arc::clone(&app.parts.disks);
     let now = history::now();
     let found = blocking(move || {
         let mut summary = dashboard::collect(&config, &history, now, days)?;
@@ -2351,7 +2432,7 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
         // The room of each storage that can tell, for the forecast of when it is full.
         let mut space = serde_json::Map::new();
         for storage in &config.storages {
-            let found = storage_space(storage, &history)?;
+            let found = storage_space(storage, &history, &disks)?;
             if !found.is_null() {
                 space.insert(storage.id.clone(), found);
             }
@@ -3173,6 +3254,9 @@ pub mod tests {
         );
         std::fs::create_dir_all(dir.join("staging")).unwrap();
         engine.set_sources(Arc::clone(&store.rclone), dir.join("staging"));
+        // The disks of a test: none plugged in, until a test says so (crate::disks::tests).
+        let disks = Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir)));
+        engine.set_disks(Arc::clone(&disks));
         let notifier = Notifier::start(Arc::clone(&store), Arc::clone(&logs));
         let parts = Arc::new(Parts {
             rclone: Arc::clone(&store.rclone),
@@ -3196,6 +3280,7 @@ pub mod tests {
             config_dir: dir.to_path_buf(),
             started: history::now(),
             declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
+            disks,
         });
         let socket = dir.join("core.sock");
         let listener = UnixListener::bind(&socket).unwrap();
@@ -3432,14 +3517,23 @@ pub mod tests {
         let mut cloud = core.parts.store.config().storage(&storage).unwrap().clone();
         cloud.kind = "rclone".into();
         let history = &core.parts.history;
-        assert_eq!(storage_space(&cloud, history).unwrap(), Value::Null);
+        assert_eq!(
+            storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+            Value::Null
+        );
         history
             .set_meta(&format!("space:{storage}"), &json!({"used": 5, "at": 1.0}).to_string())
             .unwrap();
-        assert_eq!(storage_space(&cloud, history).unwrap(), Value::Null);
+        assert_eq!(
+            storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+            Value::Null
+        );
         let told = json!({"total": 10, "free": 4, "used": 6, "at": 1.0});
         history.set_meta(&format!("space:{storage}"), &told.to_string()).unwrap();
-        assert_eq!(storage_space(&cloud, history).unwrap(), told);
+        assert_eq!(
+            storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+            told
+        );
         #[allow(clippy::cast_possible_truncation)]
         let now = history::now() as i64;
         let (status, _, body) = call(
@@ -5036,5 +5130,106 @@ pub mod tests {
                 .contains("written by others")
         );
         core.stop.cancel();
+    }
+
+    /// A storage on a disk plugged in when needed: away, its runs are refused, its plan's
+    /// repository waits to be made and a copy to it waits; plugged in, the repository is made
+    /// and the plans that write to it back up.
+    #[tokio::test]
+    async fn disk_plugged_in_when_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, false).await;
+        let socket = &core.socket;
+        let paths = crate::disks::tests::paths_in(dir.path());
+        let location = dir.path().join("repos/usb");
+        std::fs::create_dir_all(&location).unwrap();
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
+        let document =
+            json!({"name": "Usb", "kind": "local", "location": location.to_string_lossy(), "disk_uuid": "2f6c1b2e-9a7d"})
+                .to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let body = parsed(&body);
+        assert_eq!(body["tested"]["waiting"], "disk_absent");
+        let usb = body["storage"]["id"].as_str().unwrap().to_string();
+        assert_eq!(body["storage"]["on_plug"], true);
+        let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "Here").await;
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let plan_on = |name: &str, storage: &str, replicas: Value| {
+            json!({"name": name, "storage": storage, "path": name.to_lowercase(), "paths": [data], "replicas": replicas})
+                .to_string()
+        };
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan_on("Docs", &usb, json!([]))).await;
+        assert_eq!(status, 201);
+        let docs = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        assert_eq!(parsed(&body)["tested"][&docs]["waiting"], "disk_absent");
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            "/api/v1/plans",
+            &[],
+            &plan_on("Mail", &disk, json!([{"storage": usb, "path": "mail"}])),
+        )
+        .await;
+        assert_eq!(status, 201);
+        let mail = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+        // Away: a run is refused, a backup copies nowhere and says so, the disks are listed.
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{docs}/run"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")));
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{mail}/run"), &[], "").await;
+        assert_eq!(status, 202);
+        let op = parsed(&body)["id"].as_i64().unwrap();
+        idle(&core).await;
+        let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
+        assert_eq!(op["status"], SUCCESS, "{op}");
+        assert_eq!(op["summary"]["replicas"][0]["waiting"], "disk_absent");
+        let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
+        assert_eq!(listed["disks"], Value::Null);
+        for uri in [
+            format!("/api/v1/repos/{docs}/snapshots"),
+            format!("/api/v1/storages/{usb}/folders"),
+        ] {
+            let (status, _, body) = call(socket, "GET", &uri, &[], "").await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")), "{uri}");
+        }
+        // Plugged in: listed with its storage, its plan's repository made, both plans backed up.
+        crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+        let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
+        assert_eq!(
+            (listed["disks"][0]["uuid"].clone(), listed["disks"][0]["storage"].clone()),
+            (json!("2f6c1b2e-9a7d"), json!(usb))
+        );
+        let storage = core.parts.store.config().storage(&usb).unwrap().clone();
+        Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+        assert_eq!(core.parts.store.tested("repo", &docs)["state"], "ok");
+        idle(&core).await;
+        let ops = parsed(&call(socket, "GET", "/api/v1/operations?limit=10", &[], "").await.2);
+        let plugged: Vec<(Value, Value)> = ops
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|o| o["trigger"] == "plug")
+            .map(|o| (o["plan"].clone(), o["status"].clone()))
+            .collect();
+        assert_eq!(plugged.len(), 2, "{ops}");
+        assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
+        // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
+        for _ in 0..500 {
+            if !core.parts.disks.status(&core.parts.store.config())[&usb]["last"].is_null() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+        assert_eq!(status["disks"][&usb]["last"]["ok"], 2, "{}", status["disks"]);
+        assert_eq!(status["disks"][&usb]["last"]["unmounted"], true);
+        assert!(
+            core.parts
+                .logs
+                .since(0)
+                .iter()
+                .any(|l| l.text.contains("Usb: 2 backups done, 0 failed; it can be unplugged"))
+        );
     }
 }

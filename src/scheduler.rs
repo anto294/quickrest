@@ -180,6 +180,11 @@ impl Scheduler {
     async fn queue(&self, schedule: &Schedule, trigger: &str, at: i64) {
         self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
         let key = &schedule.key;
+        // A disk that is away: its plug runs the backups, never a failure each night.
+        if let Some(name) = self.engine.waits_for_disk(&schedule.repo) {
+            self.log(&format!("{key}: not queued ({name}: its disk is not plugged in)"));
+            return;
+        }
         let params = if schedule.delay > 0 && trigger == "schedule" {
             json!({"delay": random_below(u64::try_from(schedule.delay).unwrap_or(0) + 1)})
         } else {

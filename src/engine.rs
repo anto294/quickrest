@@ -469,6 +469,8 @@ pub struct Engine {
     lists: Arc<Mutex<u64>>,
     /// When each storage with Wake-on-LAN was last woken.
     woken: Mutex<HashMap<String, std::time::Instant>>,
+    /// Which disks plugged in when needed are there; unset, every storage is.
+    disks: OnceLock<Arc<crate::disks::Watch>>,
 }
 
 // ---------------------------
@@ -520,6 +522,7 @@ impl Engine {
             sources: OnceLock::new(),
             lists: Arc::new(Mutex::new(0)),
             woken: Mutex::new(HashMap::new()),
+            disks: OnceLock::new(),
         })
     }
 
@@ -651,6 +654,19 @@ impl Engine {
     /// Call on_done with each operation that ended (the notifications).
     pub fn set_on_done(&self, on_done: OnDone) {
         *lock(&self.on_done) = Some(on_done);
+    }
+
+    /// Tell which disks plugged in when needed are there.
+    pub fn set_disks(&self, disks: Arc<crate::disks::Watch>) {
+        let _ = self.disks.set(disks);
+    }
+
+    /// The name of the storage of a repository when it is on a disk that is not plugged in.
+    pub fn waits_for_disk(&self, repo_id: &str) -> Option<String> {
+        let disks = self.disks.get()?;
+        let config = self.store.config();
+        let storage = config.repo(repo_id).and_then(|r| config.storage(&r.storage))?;
+        (!disks.present(storage)).then(|| storage.name.clone())
     }
 
     /// The lock of a repository.
@@ -840,6 +856,9 @@ impl Engine {
     async fn run(self: Arc<Self>, op: Arc<Operation>) {
         let work = async {
             self.wait_delay(&op).await?;
+            if let Some(name) = self.waits_for_disk(&op.repo) {
+                return Err(OpError::failed("disk_absent", &name));
+            }
             self.wake(&op).await;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
@@ -1643,6 +1662,16 @@ impl Engine {
         self.measure(op, repo, target).await?;
         let mut replicas = Vec::new();
         for replica_id in plan.replicas.iter().map(|r| &r.id) {
+            // A copy on a disk that is away waits for it to be plugged in: not a failure.
+            if let Some(name) = self.waits_for_disk(replica_id) {
+                self.log(
+                    op,
+                    &format!("Not copied to {name}: its disk is not plugged in"),
+                    SOURCE_RESTIC,
+                );
+                replicas.push(json!({"repo": replica_id, "ok": true, "waiting": "disk_absent"}));
+                continue;
+            }
             let result = async {
                 let (replica, replica_target) = self.repo(replica_id)?;
                 {

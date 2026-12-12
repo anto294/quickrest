@@ -1,0 +1,853 @@
+//! Disks plugged in when needed: a USB disk (or a disk of a hot-swap bay) that holds a local
+//! storage, found by its filesystem's UUID.
+//!
+//! The system mounts it, not QuickRest: a line of /etc/fstab with `x-systemd.automount`
+//! mounts it at the storage's folder when something reads there, and `x-systemd.idle-timeout`
+//! unmounts it once nothing has for a minute, so it can be pulled out. QuickRest only reads
+//! which disks are plugged in, from sysfs and udev's database (/run/udev/data), which the
+//! service's sandbox leaves readable: it needs no device, no CAP_SYS_ADMIN and no program.
+//!
+//! Every POLL it looks: a disk plugged in runs the backups of the plans that write to it (on
+//! it, or a copy on it), then its writes are flushed and, once the system unmounted it, the
+//! notification says it can be unplugged. While it is away, the scheduled runs on it are not
+//! queued, a backup's copy to it waits for the next plug, and a run asked for is refused.
+//!
+//! Without udev's database (in a container), a disk is plugged in when its folder is a mount
+//! point of another filesystem than autofs: the host mounts it there.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+use crate::api::Parts;
+use crate::config::{Config, Storage};
+use crate::consts::SOURCE_QUICKREST;
+use crate::engine::{BACKUP, SubmitError};
+
+/// How often the disks are looked at.
+const POLL: Duration = Duration::from_secs(5);
+/// How long after its backups the system has to unmount a disk (its idle timeout is 1 minute).
+const UNMOUNT_WAIT: Duration = Duration::from_secs(180);
+/// Filesystems that are not mounted as a folder: never offered.
+const NOT_FOLDERS: [&str; 9] = [
+    "swap",
+    "LVM2_member",
+    "linux_raid_member",
+    "zfs_member",
+    "crypto_LUKS",
+    "bcache",
+    "ceph",
+    "iso9660",
+    "udf",
+];
+/// Block devices that are never a disk to plug: loop, RAM and compressed RAM, optical.
+const NOT_DISKS: [&str; 4] = ["loop", "ram", "zram", "sr"];
+
+// ---------------------------
+//   Paths
+// ---------------------------
+/// Where the disks are read from: the system's, or a test's.
+#[derive(Debug, Clone)]
+pub struct Paths {
+    /// /sys/class/block.
+    pub block: PathBuf,
+    /// /run/udev/data.
+    pub udev: PathBuf,
+    /// /proc/self/mountinfo.
+    pub mountinfo: PathBuf,
+    /// /etc/fstab.
+    pub fstab: PathBuf,
+}
+
+// ---------------------------
+//   Paths impl
+// ---------------------------
+impl Paths {
+    /// The system's.
+    pub fn system() -> Self {
+        Self {
+            block: PathBuf::from("/sys/class/block"),
+            udev: PathBuf::from("/run/udev/data"),
+            mountinfo: PathBuf::from("/proc/self/mountinfo"),
+            fstab: PathBuf::from("/etc/fstab"),
+        }
+    }
+}
+
+// ---------------------------
+//   Disk
+// ---------------------------
+/// A filesystem on a block device, as the page shows it to choose one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Disk {
+    /// The block device ("sdb1").
+    pub name: String,
+    /// The filesystem's UUID.
+    pub uuid: String,
+    /// ext4, xfs, btrfs, exfat, vfat, ntfs...
+    pub fs_type: String,
+    /// The filesystem's label, "" for none.
+    pub label: String,
+    /// The vendor and model of the disk, "" when unknown.
+    pub model: String,
+    /// Bytes.
+    pub size: u64,
+    /// On USB.
+    pub usb: bool,
+    /// Where it is mounted now.
+    pub mounts: Vec<String>,
+}
+
+// ---------------------------
+//   Mount
+// ---------------------------
+/// One line of mountinfo: where, what filesystem, from what.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Mount {
+    /// The mount point.
+    pub point: String,
+    /// The filesystem type.
+    pub fs_type: String,
+    /// The source ("/dev/sdb1").
+    pub source: String,
+}
+
+// ---------------------------
+//   uuid_valid
+// ---------------------------
+/// Whether text can be a filesystem's UUID: 4 to 64 letters, digits and dashes.
+pub fn uuid_valid(text: &str) -> bool {
+    (4..=64).contains(&text.len()) && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+// ---------------------------
+//   decode
+// ---------------------------
+/// A value of udev's *_ENC properties, its \xNN escapes decoded.
+fn decode(text: &str) -> String {
+    let mut bytes = Vec::with_capacity(text.len());
+    let raw = text.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && raw.get(i + 1) == Some(&b'x')
+            && let Some(byte) = text.get(i + 2..i + 4).and_then(|h| u8::from_str_radix(h, 16).ok())
+        {
+            bytes.push(byte);
+            i += 4;
+            continue;
+        }
+        bytes.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+// ---------------------------
+//   properties
+// ---------------------------
+/// The properties (E: lines) of a device in udev's database.
+fn properties(text: &str) -> HashMap<String, String> {
+    text.lines()
+        .filter_map(|line| line.strip_prefix("E:")?.split_once('='))
+        .map(|(key, value)| (key.to_string(), value.to_string()))
+        .collect()
+}
+
+// ---------------------------
+//   unescape
+// ---------------------------
+/// A path of mountinfo or fstab, its octal escapes (\040 for a space) decoded.
+fn unescape(text: &str) -> String {
+    let mut out = Vec::with_capacity(text.len());
+    let raw = text.as_bytes();
+    let mut i = 0;
+    while i < raw.len() {
+        if raw[i] == b'\\'
+            && let Some(byte) = text.get(i + 1..i + 4).and_then(|o| u8::from_str_radix(o, 8).ok())
+        {
+            out.push(byte);
+            i += 4;
+            continue;
+        }
+        out.push(raw[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// ---------------------------
+//   mounts
+// ---------------------------
+/// The mounts of a mountinfo text.
+pub fn mounts(text: &str) -> Vec<Mount> {
+    text.lines()
+        .filter_map(|line| {
+            let (before, after) = line.split_once(" - ")?;
+            let point = before.split(' ').nth(4)?;
+            let mut after = after.split(' ');
+            let fs_type = after.next()?;
+            let source = after.next().unwrap_or_default();
+            Some(Mount {
+                point: unescape(point),
+                fs_type: fs_type.to_string(),
+                source: unescape(source),
+            })
+        })
+        .collect()
+}
+
+// ---------------------------
+//   read
+// ---------------------------
+/// A small file of the system as text, "" when it cannot be read.
+fn read(path: &Path) -> String {
+    crate::storage::read_small(path, 1024 * 1024)
+        .ok()
+        .flatten()
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+        .unwrap_or_default()
+}
+
+// ---------------------------
+//   list
+// ---------------------------
+/// The filesystems of the block devices that could hold a storage, USB first; None when
+/// udev's database cannot be read (a container). The disks of the system (mounted at /, /boot,
+/// /usr, /var) are left out.
+pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
+    let udev = std::fs::read_dir(&paths.udev).ok()?;
+    udev.flatten().next()?;
+    let mounted = mounts(&read(&paths.mountinfo));
+    let mut disks = Vec::new();
+    let Ok(entries) = std::fs::read_dir(&paths.block) else {
+        return Some(disks);
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if NOT_DISKS.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        let dir = paths.block.join(&name);
+        let number = read(&dir.join("dev")).trim().to_string();
+        if number.is_empty() {
+            continue;
+        }
+        let found = properties(&read(&paths.udev.join(format!("b{number}"))));
+        let Some(uuid) = found.get("ID_FS_UUID").filter(|u| uuid_valid(u)) else {
+            continue;
+        };
+        let fs_type = found.get("ID_FS_TYPE").cloned().unwrap_or_default();
+        if fs_type.is_empty() || NOT_FOLDERS.contains(&fs_type.as_str()) {
+            continue;
+        }
+        let points: Vec<String> = mounted
+            .iter()
+            .filter(|m| m.source == format!("/dev/{name}"))
+            .map(|m| m.point.clone())
+            .collect();
+        let system = points.iter().any(|p| {
+            p == "/"
+                || ["/boot", "/usr", "/var"]
+                    .iter()
+                    .any(|s| p == s || p.starts_with(&format!("{s}/")))
+        });
+        if system {
+            continue;
+        }
+        let label = found
+            .get("ID_FS_LABEL_ENC")
+            .map(|l| decode(l))
+            .or_else(|| found.get("ID_FS_LABEL").cloned())
+            .unwrap_or_default();
+        let model = [("ID_VENDOR_ENC", "ID_VENDOR"), ("ID_MODEL_ENC", "ID_MODEL")]
+            .iter()
+            .filter_map(|(enc, plain)| {
+                found
+                    .get(*enc)
+                    .map(|v| decode(v))
+                    .or_else(|| found.get(*plain).map(|v| v.replace('_', " ")))
+            })
+            .filter(|v| !v.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let usb = found.get("ID_BUS").is_some_and(|b| b == "usb") || found.get("ID_PATH").is_some_and(|p| p.contains("-usb-"));
+        let sectors: u64 = read(&dir.join("size")).trim().parse().unwrap_or(0);
+        disks.push(Disk {
+            name,
+            uuid: uuid.clone(),
+            fs_type,
+            label,
+            model,
+            size: sectors * 512,
+            usb,
+            mounts: points,
+        });
+    }
+    disks.sort_by(|a, b| b.usb.cmp(&a.usb).then_with(|| a.name.cmp(&b.name)));
+    Some(disks)
+}
+
+// ---------------------------
+//   mounted
+// ---------------------------
+/// Whether a filesystem other than autofs (an automount waiting) is mounted at folder.
+pub fn mounted(paths: &Paths, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    mounts(&read(&paths.mountinfo))
+        .iter()
+        .rev()
+        .find(|m| m.point == folder)
+        .is_some_and(|m| m.fs_type != "autofs")
+}
+
+// ---------------------------
+//   fstab_type
+// ---------------------------
+/// The type to write in fstab for a filesystem udev names fs_type ("" when unknown).
+fn fstab_type(fs_type: &str) -> &str {
+    match fs_type {
+        "" => "auto",
+        // The kernel's own driver; ntfs-3g is a program mount would run.
+        "ntfs" => "ntfs3",
+        other => other,
+    }
+}
+
+// ---------------------------
+//   fstab_line
+// ---------------------------
+/// The line of /etc/fstab that mounts the disk of uuid at folder when it is read, and
+/// unmounts it a minute after: never at boot (nofail), no programs nor devices from it.
+pub fn fstab_line(uuid: &str, fs_type: &str, folder: &str) -> String {
+    let folder = folder.replace(' ', "\\040");
+    format!(
+        "UUID={uuid} {folder} {} nofail,noatime,nosuid,nodev,noexec,x-systemd.automount,x-systemd.idle-timeout=1min,x-systemd.device-timeout=2s 0 0",
+        fstab_type(fs_type)
+    )
+}
+
+// ---------------------------
+//   fstab_has
+// ---------------------------
+/// Whether an fstab text mounts the filesystem of uuid at folder.
+pub fn fstab_has(text: &str, uuid: &str, folder: &str) -> bool {
+    let folder = folder.trim_end_matches('/');
+    text.lines().map(str::trim).filter(|l| !l.starts_with('#')).any(|line| {
+        let mut fields = line.split_whitespace();
+        let (Some(what), Some(point)) = (fields.next(), fields.next()) else {
+            return false;
+        };
+        let given = what
+            .strip_prefix("UUID=")
+            .or_else(|| what.strip_prefix("/dev/disk/by-uuid/"))
+            .map(|u| u.trim_matches('"'));
+        given.is_some_and(|u| u.eq_ignore_ascii_case(uuid)) && unescape(point).trim_end_matches('/') == folder
+    })
+}
+
+// ---------------------------
+//   State
+// ---------------------------
+/// What is known of the disk of a storage.
+#[derive(Debug, Clone, Default)]
+struct State {
+    /// Plugged in at the last look.
+    present: bool,
+    /// When it was last plugged in or out (a look of this run).
+    since: f64,
+    /// Its filesystem's type when last seen.
+    fs_type: String,
+    /// The backups its last plug started, still running.
+    running: Vec<i64>,
+    /// How its last plug ended: {at, ok, failed, unmounted}.
+    last: Option<Value>,
+}
+
+// ---------------------------
+//   Watch
+// ---------------------------
+/// The disks of the storages, looked at every POLL.
+#[derive(Debug)]
+pub struct Watch {
+    /// Where they are read from.
+    paths: Paths,
+    /// By storage ID.
+    states: Mutex<HashMap<String, State>>,
+}
+
+// ---------------------------
+//   Watch impl
+// ---------------------------
+impl Watch {
+    /// The disks read from paths.
+    pub fn new(paths: Paths) -> Self {
+        Self {
+            paths,
+            states: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// The states, even after a panic elsewhere.
+    fn states(&self) -> std::sync::MutexGuard<'_, HashMap<String, State>> {
+        self.states.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// The disks that could hold a storage (None: udev's database cannot be read).
+    pub fn disks(&self) -> Option<Vec<Disk>> {
+        list(&self.paths)
+    }
+
+    /// Whether a filesystem (not an automount waiting) is mounted at folder.
+    pub fn mounted(&self, folder: &str) -> bool {
+        mounted(&self.paths, folder)
+    }
+
+    /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
+    pub fn present(&self, storage: &Storage) -> bool {
+        if storage.disk_uuid.is_empty() {
+            return true;
+        }
+        match list(&self.paths) {
+            Some(disks) => disks.iter().any(|d| d.uuid.eq_ignore_ascii_case(&storage.disk_uuid)),
+            None => mounted(&self.paths, &storage.location),
+        }
+    }
+
+    /// The disk of each storage on one: {present, since, mounted, fstab (null in a container),
+    /// fstab_line, running, last}, by storage ID.
+    pub fn status(&self, config: &Config) -> Value {
+        let fstab = list(&self.paths).map(|_| read(&self.paths.fstab));
+        let states = self.states();
+        let mut out = serde_json::Map::new();
+        for storage in config.storages.iter().filter(|s| !s.disk_uuid.is_empty()) {
+            let state = states.get(&storage.id).cloned().unwrap_or_default();
+            out.insert(
+                storage.id.clone(),
+                json!({
+                    "present": state.present,
+                    "since": state.since,
+                    "mounted": mounted(&self.paths, &storage.location),
+                    "fstab": fstab.as_ref().map(|text| fstab_has(text, &storage.disk_uuid, &storage.location)),
+                    "fstab_line": fstab_line(&storage.disk_uuid, &state.fs_type, &storage.location),
+                    "running": state.running,
+                    "last": state.last,
+                }),
+            );
+        }
+        Value::Object(out)
+    }
+
+    /// Look at the disks of the storages of config: the storages whose disk was plugged in
+    /// since the last look. The first look at a storage only notes its state.
+    fn look(&self, config: &Config, now: f64) -> (Vec<Storage>, Vec<Storage>) {
+        let disks = list(&self.paths);
+        let (mut plugged, mut unplugged) = (Vec::new(), Vec::new());
+        let mut states = self.states();
+        states.retain(|id, _| config.storage(id).is_some_and(|s| !s.disk_uuid.is_empty()));
+        for storage in config.storages.iter().filter(|s| !s.disk_uuid.is_empty()) {
+            let seen = match &disks {
+                Some(disks) => disks
+                    .iter()
+                    .find(|d| d.uuid.eq_ignore_ascii_case(&storage.disk_uuid))
+                    .map(|d| d.fs_type.clone()),
+                None => mounted(&self.paths, &storage.location).then(String::new),
+            };
+            let present = seen.is_some();
+            match states.get_mut(&storage.id) {
+                None => {
+                    states.insert(
+                        storage.id.clone(),
+                        State {
+                            present,
+                            since: now,
+                            fs_type: seen.unwrap_or_default(),
+                            ..State::default()
+                        },
+                    );
+                }
+                Some(state) => {
+                    if let Some(fs_type) = seen.filter(|t| !t.is_empty()) {
+                        state.fs_type = fs_type;
+                    }
+                    if state.present != present {
+                        state.present = present;
+                        state.since = now;
+                        if present {
+                            plugged.push(storage.clone());
+                        } else {
+                            unplugged.push(storage.clone());
+                        }
+                    }
+                }
+            }
+        }
+        (plugged, unplugged)
+    }
+
+    /// Look every POLL until stop: a disk plugged in backs up the plans that write to it.
+    pub async fn run(self: Arc<Self>, parts: Arc<Parts>, stop: CancellationToken) {
+        loop {
+            let config = parts.store.config();
+            let (plugged, unplugged) = self.look(&config, crate::history::now());
+            for storage in unplugged {
+                parts
+                    .logs
+                    .add(SOURCE_QUICKREST, &format!("{}: its disk was unplugged", storage.name));
+            }
+            for storage in plugged {
+                parts
+                    .logs
+                    .add(SOURCE_QUICKREST, &format!("{}: its disk was plugged in", storage.name));
+                if storage.on_plug {
+                    self.plug(&parts, &storage).await;
+                }
+            }
+            tokio::select! {
+                () = tokio::time::sleep(POLL) => {}
+                () = stop.cancelled() => return,
+            }
+        }
+    }
+
+    /// Back up each enabled plan that writes to storage (its repository or a copy there),
+    /// then, in the background, flush the disk, wait for the system to unmount it and notify.
+    pub async fn plug(self: &Arc<Self>, parts: &Arc<Parts>, storage: &Storage) {
+        let config = parts.store.config();
+        let plans: Vec<_> = config
+            .plans
+            .iter()
+            .filter(|p| p.enabled && (p.storage == storage.id || p.replicas.iter().any(|r| r.storage == storage.id)))
+            .collect();
+        if plans.is_empty() {
+            parts
+                .logs
+                .add(SOURCE_QUICKREST, &format!("{}: no plan writes to it", storage.name));
+            return;
+        }
+        // The repositories of plans saved while it was away are made now.
+        for repo in config.repos.iter().filter(|r| r.storage == storage.id) {
+            let key = format!("{}{}", crate::api::CREATE_ON_PLUG, repo.id);
+            if parts.history.get_meta(&key).ok().flatten().is_some() {
+                let _ = parts.history.delete_meta(&key);
+                crate::api::test_and_record(parts, &repo.id, true).await;
+            }
+        }
+        let mut ops = Vec::new();
+        for plan in plans {
+            match parts
+                .engine
+                .submit(BACKUP, &plan.id, Some(&plan.id), "plug", Value::Null)
+                .await
+            {
+                Ok(op) => ops.push(op),
+                Err(SubmitError::Duplicate(op)) => parts.logs.add(
+                    SOURCE_QUICKREST,
+                    &format!("{}: #{} is already queued or running", plan.name, op["id"]),
+                ),
+                Err(err) => parts
+                    .logs
+                    .add(SOURCE_QUICKREST, &format!("{}: not queued ({err:?})", plan.name)),
+            }
+        }
+        if ops.is_empty() {
+            return;
+        }
+        let ids: Vec<i64> = ops.iter().map(|op| op.id).collect();
+        parts.logs.add(
+            SOURCE_QUICKREST,
+            &format!(
+                "{}: backing up to its disk ({})",
+                storage.name,
+                ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(", ")
+            ),
+        );
+        self.states()
+            .entry(storage.id.clone())
+            .or_insert_with(|| State {
+                present: true,
+                since: crate::history::now(),
+                ..State::default()
+            })
+            .running
+            .clone_from(&ids);
+        let (watch, parts, storage) = (Arc::clone(self), Arc::clone(parts), storage.clone());
+        tokio::spawn(async move {
+            for op in &ops {
+                op.finished().await;
+            }
+            let ok = ops
+                .iter()
+                .filter(|op| ["success", "warning"].contains(&op.status().as_str()))
+                .count();
+            let failed = ops.len() - ok;
+            let location = storage.location.clone();
+            let _ = tokio::task::spawn_blocking(move || flush(&location)).await;
+            let unmounted = watch.unmounted(&storage.location).await;
+            let last = json!({"at": crate::history::now(), "ok": ok, "failed": failed, "unmounted": unmounted});
+            {
+                let mut states = watch.states();
+                let state = states.entry(storage.id.clone()).or_default();
+                state.running.clear();
+                state.last = Some(last);
+            }
+            let ending = if unmounted {
+                "it can be unplugged"
+            } else {
+                "it is still mounted"
+            };
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("{}: {ok} backups done, {failed} failed; {ending}", storage.name),
+            );
+            parts.notifier.disk(&storage.name, ok, failed, unmounted);
+        });
+    }
+
+    /// Wait at most UNMOUNT_WAIT for the system to unmount folder; whether it did.
+    async fn unmounted(&self, folder: &str) -> bool {
+        let deadline = tokio::time::Instant::now() + UNMOUNT_WAIT;
+        loop {
+            if !mounted(&self.paths, folder) {
+                return true;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(POLL).await;
+        }
+    }
+}
+
+// ---------------------------
+//   flush
+// ---------------------------
+/// Write to the disk what the kernel still holds for the filesystem of folder.
+fn flush(folder: &str) {
+    if let Ok(dir) = std::fs::File::open(folder) {
+        let _ = nix::unistd::syncfs(&dir);
+    }
+}
+
+/// Fake disks for the tests of other modules too.
+#[cfg(test)]
+pub mod tests {
+    use super::*;
+
+    /// The disks of a test in dir/disks: an empty sysfs, udev database, mountinfo and fstab.
+    pub fn paths_in(dir: &Path) -> Paths {
+        let root = dir.join("disks");
+        for name in ["block", "udev"] {
+            std::fs::create_dir_all(root.join(name)).unwrap();
+        }
+        for name in ["mountinfo", "fstab"] {
+            if !root.join(name).exists() {
+                std::fs::write(root.join(name), "").unwrap();
+            }
+        }
+        Paths {
+            block: root.join("block"),
+            udev: root.join("udev"),
+            mountinfo: root.join("mountinfo"),
+            fstab: root.join("fstab"),
+        }
+    }
+
+    /// Plug in a block device name (its number minor) with the udev properties given.
+    pub fn plug_in(paths: &Paths, name: &str, minor: u32, properties: &[(&str, &str)]) {
+        let dir = paths.block.join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dev"), format!("8:{minor}\n")).unwrap();
+        std::fs::write(dir.join("size"), "2048\n").unwrap();
+        let lines: Vec<String> = properties.iter().map(|(key, value)| format!("E:{key}={value}\n")).collect();
+        let text = format!("S:disk/by-path/{name}\n{}", lines.concat());
+        std::fs::write(paths.udev.join(format!("b8:{minor}")), text).unwrap();
+    }
+
+    /// Unplug the block device name (its number minor).
+    pub fn unplug(paths: &Paths, name: &str, minor: u32) {
+        std::fs::remove_dir_all(paths.block.join(name)).unwrap();
+        std::fs::remove_file(paths.udev.join(format!("b8:{minor}"))).unwrap();
+    }
+
+    /// A USB disk with an ext4 filesystem of uuid, labelled "My backup".
+    pub fn usb(paths: &Paths, name: &str, minor: u32, uuid: &str) {
+        plug_in(
+            paths,
+            name,
+            minor,
+            &[
+                ("ID_FS_UUID", uuid),
+                ("ID_FS_TYPE", "ext4"),
+                ("ID_FS_LABEL", "My_backup"),
+                ("ID_FS_LABEL_ENC", "My\\x20backup"),
+                ("ID_BUS", "usb"),
+                ("ID_VENDOR", "WD"),
+                ("ID_MODEL", "Elements_25A2"),
+            ],
+        );
+    }
+
+    /// The texts of udev and of the mount table are read with their escapes.
+    #[test]
+    fn reads_escapes_and_mounts() {
+        assert_eq!(decode("My\\x20backup\\x2f2"), "My backup/2");
+        assert_eq!(decode("bad\\xZZ"), "bad\\xZZ");
+        assert_eq!(unescape("/media/My\\040disk"), "/media/My disk");
+        let table = "36 1 0:36 / / rw - btrfs /dev/nvme0n1p2 rw\n\
+                     80 36 0:50 / /srv/usb rw - autofs systemd-1 rw\n\
+                     81 80 8:17 / /srv/usb rw,nosuid - ext4 /dev/sdb1 rw\n\
+                     82 36 8:33 / /media/My\\040disk rw - vfat /dev/sdc1 rw\n\
+                     broken line\n";
+        let found = mounts(table);
+        assert_eq!(found.len(), 4);
+        assert_eq!(
+            found[3],
+            Mount {
+                point: "/media/My disk".into(),
+                fs_type: "vfat".into(),
+                source: "/dev/sdc1".into()
+            }
+        );
+        assert!(uuid_valid("2f6c1b2e-9a7d-4c1e-8f00-1234567890ab") && uuid_valid("ABCD-1234"));
+        assert!(!uuid_valid("abc") && !uuid_valid("ab cd") && !uuid_valid("../x") && !uuid_valid(&"a".repeat(65)));
+    }
+
+    /// The line of fstab mounts on demand, never at boot, without programs nor devices; it is
+    /// found again by UUID and folder.
+    #[test]
+    fn writes_and_finds_the_fstab_line() {
+        let line = fstab_line("ABCD-1234", "ntfs", "/srv/My disk");
+        assert_eq!(
+            line,
+            "UUID=ABCD-1234 /srv/My\\040disk ntfs3 nofail,noatime,nosuid,nodev,noexec,x-systemd.automount,x-systemd.idle-timeout=1min,x-systemd.device-timeout=2s 0 0"
+        );
+        assert!(fstab_line("u-1", "", "/a").contains(" auto "));
+        assert!(fstab_has(&format!("# mine\n{line}\n"), "abcd-1234", "/srv/My disk/"));
+        assert!(fstab_has(
+            "/dev/disk/by-uuid/abcd-1234  /srv/x  ext4 defaults 0 2\n",
+            "ABCD-1234",
+            "/srv/x"
+        ));
+        assert!(fstab_has("UUID=\"u-1\" /srv/x ext4 defaults 0 2\n", "u-1", "/srv/x"));
+        assert!(!fstab_has("# UUID=u-1 /srv/x ext4 defaults 0 2\n", "u-1", "/srv/x"));
+        assert!(!fstab_has(
+            "UUID=u-1 /srv/y ext4 defaults 0 2\nUUID=u-2 /srv/x ext4 defaults 0 2\n",
+            "u-1",
+            "/srv/x"
+        ));
+        assert!(!fstab_has("UUID=u-1\n", "u-1", "/srv/x"));
+    }
+
+    /// The disks that could hold a storage: USB first, named, sized; not swap, members of a
+    /// pool, loop devices nor the system's own.
+    #[test]
+    fn lists_the_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        assert_eq!(list(&paths), None, "no udev database: a container");
+        usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+        plug_in(
+            &paths,
+            "sda1",
+            1,
+            &[
+                ("ID_FS_UUID", "0123456789ABCDEF"),
+                ("ID_FS_TYPE", "ntfs"),
+                ("ID_MODEL", "ST2000"),
+            ],
+        );
+        plug_in(&paths, "sda2", 2, &[("ID_FS_UUID", "aaaa-bbbb"), ("ID_FS_TYPE", "swap")]);
+        plug_in(&paths, "sda3", 3, &[("ID_FS_UUID", "cccc-dddd"), ("ID_FS_TYPE", "ext4")]);
+        plug_in(&paths, "sda4", 4, &[("ID_FS_TYPE", "ext4")]);
+        plug_in(&paths, "loop0", 5, &[("ID_FS_UUID", "eeee-ffff"), ("ID_FS_TYPE", "squashfs")]);
+        std::fs::write(
+            &paths.mountinfo,
+            "1 0 0:30 / / rw - ext4 /dev/sda3 rw\n2 1 8:1 / /mnt/old rw - ntfs3 /dev/sda1 rw\n",
+        )
+        .unwrap();
+        let found = list(&paths).unwrap();
+        let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["sdb1", "sda1"]);
+        assert_eq!(
+            found[0],
+            Disk {
+                name: "sdb1".into(),
+                uuid: "2f6c1b2e-9a7d".into(),
+                fs_type: "ext4".into(),
+                label: "My backup".into(),
+                model: "WD Elements 25A2".into(),
+                size: 2048 * 512,
+                usb: true,
+                mounts: Vec::new(),
+            }
+        );
+        assert_eq!(
+            (found[1].usb, found[1].mounts.clone(), found[1].model.as_str()),
+            (false, vec!["/mnt/old".to_string()], "ST2000")
+        );
+    }
+
+    /// A storage's disk is plugged in or out between two looks; the first look only notes it.
+    /// Without udev's database, a mount at its folder says it is there.
+    #[test]
+    fn looks_at_the_disks() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let watch = Watch::new(paths.clone());
+        let mut config = Config::default();
+        let storage = crate::config::storage_from_json(
+            &json!({"name": "Usb", "kind": "local", "location": "/srv/usb", "disk_uuid": "2f6c1b2e-9a7d"}),
+            "usbusb00",
+            None,
+        )
+        .unwrap();
+        assert!(storage.on_plug);
+        config.storages.push(storage.clone());
+        // No udev database: away unless mounted.
+        assert!(!watch.present(&storage));
+        std::fs::write(&paths.mountinfo, "80 1 0:50 / /srv/usb rw - autofs systemd-1 rw\n").unwrap();
+        assert!(!watch.present(&storage), "an automount waiting is not the disk");
+        std::fs::write(
+            &paths.mountinfo,
+            "80 1 0:50 / /srv/usb rw - autofs systemd-1 rw\n81 80 8:17 / /srv/usb rw - ext4 /dev/sdb1 rw\n",
+        )
+        .unwrap();
+        assert!(watch.present(&storage) && watch.mounted("/srv/usb/"));
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        // With udev's database: by UUID.
+        plug_in(&paths, "sda1", 1, &[("ID_FS_UUID", "other-uuid"), ("ID_FS_TYPE", "ext4")]);
+        assert_eq!(watch.look(&config, 1.0), (vec![], vec![]));
+        assert_eq!(watch.status(&config)["usbusb00"]["present"], false);
+        usb(&paths, "sdb1", 17, "2F6C1B2E-9A7D");
+        assert!(watch.present(&storage), "a UUID in either case");
+        assert_eq!(watch.look(&config, 2.0), (vec![storage.clone()], vec![]));
+        assert_eq!(watch.look(&config, 3.0), (vec![], vec![]));
+        let status = watch.status(&config)["usbusb00"].clone();
+        assert_eq!(
+            (status["present"].clone(), status["since"].clone(), status["fstab"].clone()),
+            (json!(true), json!(2.0), json!(false))
+        );
+        assert!(status["fstab_line"].as_str().unwrap().contains(" /srv/usb ext4 "));
+        std::fs::write(&paths.fstab, format!("{}\n", status["fstab_line"].as_str().unwrap())).unwrap();
+        assert_eq!(watch.status(&config)["usbusb00"]["fstab"], true);
+        unplug(&paths, "sdb1", 17);
+        assert_eq!(watch.look(&config, 4.0), (vec![], vec![storage.clone()]));
+        // A storage removed is forgotten; one not on a disk is always there.
+        config.storages.clear();
+        assert_eq!(watch.look(&config, 5.0), (vec![], vec![]));
+        assert!(watch.states().is_empty());
+        let plain = crate::config::storage_from_json(
+            &json!({"name": "Here", "kind": "local", "location": "/srv/here", "on_plug": true}),
+            "here0000",
+            None,
+        )
+        .unwrap();
+        assert!(watch.present(&plain) && !plain.on_plug);
+    }
+}

@@ -79,7 +79,11 @@ function whereValue(plan) {
     factRow(t("where.key"), plan.own_key ? t("plan.own_key") : t("plan.global_key_used")),
     factRow(t("where.format"), format.join(" · ")),
     storage ? factRow(t("where.storage"), storageLimits(storage)) : null,
-    ...repos.filter((r) => r.id !== plan.id).map((r) => factRow(t("plan.replica"), dot(r.tested), " ", r.name.split(" → ").pop())));
+    storage && storage.disk_uuid ? factRow(t("disk.title"), diskState(storage)) : null,
+    ...repos.filter((r) => r.id !== plan.id).map((r) => {
+      const away = storageOf(r.storage);
+      return factRow(t("plan.replica"), dot(r.tested), " ", r.name.split(" → ").pop(), away && away.disk_uuid ? el("span", {}, " ", diskState(away)) : null);
+    }));
   return el("div", { class: "stack-tight" }, head, rows);
 }
 
@@ -463,6 +467,11 @@ async function planPage(view, id, tab) {
     ]));
   const banners = document.getElementById("banners");
   if (fromFile("plans", plan.name)) banners.append(fromFileBanner("plan"));
+  // Its storage is a disk that is away: the backups wait for it, not a failure.
+  const onDisk = storageOf(plan.storage);
+  if (onDisk && onDisk.disk_uuid && diskState(onDisk) && !STATE.status.disks[onDisk.id].present) {
+    banners.append(banner("info", t(onDisk.on_plug ? "disk.plan_away_plug" : "disk.plan_away", { name: onDisk.name })));
+  }
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
   for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {

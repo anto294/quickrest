@@ -23,6 +23,7 @@ pub mod cron;
 pub mod dashboard;
 pub mod dbdump;
 pub mod declared;
+pub mod disks;
 pub mod email;
 pub mod engine;
 pub mod fssnap;

@@ -307,6 +307,41 @@ impl Notifier {
         }
     }
 
+    /// The backups a disk's plug started ended: ok of them went well, failed did not; whether
+    /// the system unmounted it after. Queued unless notifications are off, whatever they are
+    /// on (someone waits to unplug it), urgent when one failed. Never fails, never waits.
+    pub fn disk(&self, name: &str, ok: usize, failed: usize, unmounted: bool) {
+        let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" {
+            return;
+        }
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
+        let table = texts(&settings.notify_language);
+        let key = match (failed > 0, unmounted) {
+            (false, true) => "notify.disk_done",
+            (false, false) => "notify.disk_done_mounted",
+            (true, true) => "notify.disk_failed",
+            (true, false) => "notify.disk_failed_mounted",
+        };
+        let text = table
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string())
+            .replace("{name}", name)
+            .replace("{ok}", &ok.to_string())
+            .replace("{failed}", &failed.to_string());
+        let text = named(&settings.instance_name, text);
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+        if queue.try_send((target, text, failed > 0)).is_err() {
+            self.logs
+                .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
+        }
+    }
+
     /// Queue the summary of the last 7 days, when notifications go somewhere; logged.
     pub async fn summary(&self, history: Arc<crate::history::History>) {
         let settings = self.store.config().settings.clone();

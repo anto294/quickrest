@@ -186,6 +186,8 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     engine.set_sources(Arc::clone(&rclone), staging);
     let done = Arc::clone(&notifier);
     engine.set_on_done(Box::new(move |op| done.done(op)));
+    let disks = Arc::new(crate::disks::Watch::new(crate::disks::Paths::system()));
+    engine.set_disks(Arc::clone(&disks));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
     scheduler.set_notifier(Arc::clone(&notifier));
     let updates = Updates::new(env, Arc::clone(&history), program, &config_dir);
@@ -209,6 +211,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
                 credentials: env.get("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()).map(PathBuf::from),
             },
         )),
+        disks,
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -372,6 +375,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     }
     let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
     let declared = tokio::spawn(follow_declared(Arc::clone(&parts), stop.clone()));
+    let disks = tokio::spawn(Arc::clone(&parts.disks).run(Arc::clone(&parts), stop.clone()));
     let releases = tokio::spawn(Arc::clone(&parts.updates).run(Arc::clone(&parts.logs), stop.clone()));
     let mut server = None;
     if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
@@ -388,6 +392,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     let _ = scheduled.await;
     let _ = releases.await;
     let _ = declared.await;
+    let _ = disks.await;
     parts.engine.stop().await;
     parts.notifier.stop().await;
     if let Some((task, audit)) = server {
