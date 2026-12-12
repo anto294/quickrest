@@ -243,6 +243,11 @@ function storageForm(kind, existing, onsaved) {
   const certs = storage.kind === "local" ? null : certificatePart(storage, () => (location ? location.value.trim() : ""));
   // A REST server at https always shows it: a self-signed certificate is common at home.
   if (certs && (storage.kind === "rest" || shownOption(!storage.ca_cert))) root.append(certs.node);
+  // Append-only: the server keeps what it got, so a stolen password or a ransomware on this
+  // machine cannot delete the backups. Always shown: it is the protection that counts most.
+  const appendOnly = storage.kind === "local" ? null
+    : named("append_only", toggle(t("storage.append_only"), storage.append_only, t(isRclone ? "storage.append_only_help_rclone" : "storage.append_only_help_rest")));
+  if (appendOnly) root.append(el("div", { class: "stack" }, el("h3", { text: t("storage.protection") }), appendOnly));
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = {
       name: name.value.trim(),
@@ -259,6 +264,7 @@ function storageForm(kind, existing, onsaved) {
       secrets: {},
     };
     if (certs) documentToSend.ca_cert = certs.value();
+    if (appendOnly) documentToSend.append_only = appendOnly.input.checked;
     if (location) documentToSend.location = location.value.trim();
     if (isRclone) {
       documentToSend.rclone_type = kind.type;
@@ -501,6 +507,7 @@ VIEWS.storages = async (view) => {
       const used = [...(sizes[storage.id] || [])].reverse().find((v) => typeof v === "number");
       return el("article", { class: "card storage" },
         el("div", { class: "storage-head" }, kindTile(kind, storage), el("div", { class: "grow" }, el("strong", { text: storage.name }), el("p", { class: "muted small", text: kind.name })), dot(storage.tested)),
+        storage.append_only ? el("p", {}, el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") })) : null,
         el("p", { class: "mono small muted ellipsis", title: storageWhere(storage), text: storageWhere(storage) }),
         facts([[t("storage.plans"), number(storage.plans)], [t("storage.used"), bytes(used)], [t("storage.max_concurrent"), number(storage.max_concurrent)]]),
         el("div", { class: "actions" },

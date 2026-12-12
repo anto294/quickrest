@@ -369,7 +369,10 @@ function planSections(draft, isNew, picker = null) {
 
   // Where.
   const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });
-  const storageSelect = select(storages, draft.storage, { onchange: (e) => (draft.storage = e.target.value), disabled: !isNew && !STATE.config.storages.length });
+  const storageSelect = select(storages, draft.storage, { onchange: (e) => {
+    draft.storage = e.target.value;
+    drawKept();
+  }, disabled: !isNew && !STATE.config.storages.length });
   const keyBox = el("div");
   const drawKey = () => {
     clear(keyBox);
@@ -449,7 +452,15 @@ function planSections(draft, isNew, picker = null) {
   };
   editor.addEventListener("input", keep);
   editor.addEventListener("click", keep);
+  // On a storage that refuses deletions, the retention waits for its server's own maintenance.
+  const keptNote = banner("info", t("plan.retention_append_only_editor"));
+  const drawKept = () => {
+    const storage = STATE.config.storages.find((s) => s.id === draft.storage);
+    keptNote.hidden = !(storage && storage.append_only);
+  };
+  drawKept();
   const retention = el("div", { class: "stack" },
+    keptNote,
     named("retention", el("div", {}, el("small", { class: "field-error", role: "alert" }))),
     editor);
 

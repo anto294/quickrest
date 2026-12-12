@@ -236,6 +236,16 @@ impl Store {
         Arc::clone(&self.read().config)
     }
 
+    /// Change the configuration in force without its checks or a save: for the tests of what
+    /// the checks would refuse to make (a folder marked append-only).
+    #[cfg(test)]
+    pub(crate) fn edit_config(&self, edit: impl FnOnce(&mut Config)) {
+        let mut state = self.write();
+        let mut config = (*state.config).clone();
+        edit(&mut config);
+        state.config = Arc::new(config);
+    }
+
     /// A copy of the vault in force.
     pub fn vault(&self) -> Vault {
         self.read().vault.clone()

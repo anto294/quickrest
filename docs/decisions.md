@@ -238,3 +238,11 @@ QuickRest starts the dump itself and streams its output into `restic backup --st
 
 Without a password, the dump runs as a user the database lets in by its socket (`runuser -u postgres` here, `--user postgres` in a container), as PostgreSQL is usually set. The password, when one is needed, is a secret of the plan: encrypted in the vault, never sent back, and in the recovery bundle so a machine rebuilt can dump again. The programs are found at fixed paths, run without a shell, each value one argument, every name checked first.
 
+## Append-only storages
+
+Ransomware, or whoever takes the machine, gets root: the repositories' passwords, the storages' credentials, QuickRest's own vault. Nothing on this machine can then keep the backups from being deleted, PROTECT_SNAPSHOTS included (it only binds the page). Only the storage can: a REST server started with `--append-only` refuses every deletion but a lock's, a bucket with Object Lock keeps each version for its time, a key without the right to delete cannot. So the protection is the storage's, and QuickRest's part is to work with it. A storage marked append-only gets backups as usual (restic writes, and removes only its locks); its retention is not applied, its prune is not scheduled, and forgetting by hand, pruning and the console's writing commands are refused at once, rather than failing each night. The plan's retention stays saved, for the maintenance that runs elsewhere with a login this machine does not have, and its page says so.
+
+The mark is checked, not trusted: the test of a REST server sends the DELETE of a key that no repository can hold (a random name of 64 hex digits). An append-only server refuses it (403) before looking for the file, any other says it is not there (404), so nothing is ever deleted to find out. A marked server that would delete fails its test, and so does an append-only server left unmarked, whose every retention would fail. A bucket's Object Lock cannot be asked the same way through rclone, so an rclone storage is trusted as marked. A folder of this machine cannot be marked: root deletes what it wants there.
+
+Separate credentials for the maintenance, typed when it runs and never kept, and an approval by a second person for what deletes, come with the roles (one administrator today).
+

@@ -492,6 +492,15 @@ pub async fn fetch(address: &str) -> Result<String, (String, String)> {
 /// certificates of pem as restic does (PinnedVerifier): the code and text of the failure
 /// (cert_untrusted when the server's certificate is not trusted, or not for its name).
 pub async fn check(address: &str, pem: &str) -> Result<(), (String, String)> {
+    handshake(address, client_config(pem)?).await
+}
+
+// ---------------------------
+//   client_config
+// ---------------------------
+/// A TLS client that trusts what restic would: the system's authorities, and a server whose
+/// own certificate is one of pem (PinnedVerifier). The code and text of its failure.
+pub fn client_config(pem: &str) -> Result<Arc<rustls::ClientConfig>, (String, String)> {
     let mut roots = rustls::RootCertStore::empty();
     for cert in rustls_native_certs::load_native_certs().certs {
         let _ = roots.add(cert);
@@ -515,7 +524,7 @@ pub async fn check(address: &str, pem: &str) -> Result<(), (String, String)> {
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
-    handshake(address, Arc::new(config)).await
+    Ok(Arc::new(config))
 }
 
 #[cfg(test)]

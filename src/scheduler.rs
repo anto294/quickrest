@@ -84,7 +84,9 @@ pub fn schedules_of(config: &Config) -> Vec<Schedule> {
             (CHECK, &repo.check_schedule),
             (VERIFY, &repo.verify_schedule),
         ] {
-            if !expression.is_empty() {
+            // A storage that refuses deletions is pruned by its own server, never from here.
+            let kept = kind == PRUNE && config.storage(&repo.storage).is_some_and(|s| s.append_only);
+            if !expression.is_empty() && !kept {
                 result.push(Schedule {
                     key: format!("{kind}:{}", repo.id),
                     cron: expression.clone(),

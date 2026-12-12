@@ -519,6 +519,9 @@ pub struct Storage {
     /// rest (https) and rclone: PEM certificates trusted besides the system's (a server's own,
     /// or its authority's); "" for none. Not a secret.
     pub ca_cert: String,
+    /// rest and rclone: the storage refuses deletions (a REST server started with
+    /// --append-only, a bucket with Object Lock): QuickRest never forgets nor prunes there.
+    pub append_only: bool,
 }
 
 // ---------------------------
@@ -1250,6 +1253,11 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         check.problem("wake_broadcast", "ipv4_invalid", Value::Null);
     }
     let ca_cert = ca_cert_of(&mut check, &kind, &location);
+    // A folder of this machine refuses nothing to root: only a server can keep what it got.
+    let append_only = check.flag("append_only", false);
+    if append_only && kind == "local" {
+        check.problem("append_only", "append_only_not_here", Value::Null);
+    }
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1268,6 +1276,7 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         wake_broadcast,
         wake_wait: check.number("wake_wait", WAKE_WAIT_DEFAULT, WAKE_WAIT_MIN, WAKE_WAIT_MAX),
         ca_cert,
+        append_only,
     };
     if check.problems.is_empty() {
         Ok(storage)
@@ -2373,6 +2382,18 @@ mod tests {
         assert_eq!(dav.wake_address(), Some(("dav.lan".to_string(), 8443)));
         let s3 = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}})).unwrap();
         assert_eq!(s3.wake_address(), None);
+        // Only a server can refuse deletions.
+        assert!(
+            make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": true}))
+                .unwrap()
+                .append_only
+        );
+        assert!(!plain.append_only);
+        let problems = make(json!({"name": "D", "kind": "local", "location": "/repos", "append_only": true})).unwrap_err();
+        assert_eq!(problems[0].code, "append_only_not_here");
+        let problems =
+            make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": "yes"})).unwrap_err();
+        assert_eq!(problems[0].code, "not_bool");
         let problems = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "wake_mac": "nope", "wake_broadcast": "x", "wake_wait": 5})).unwrap_err();
         let fields: Vec<&str> = problems.iter().map(|p| p.field.as_str()).collect();
         assert_eq!(fields, ["wake_mac", "wake_broadcast", "wake_wait"]);

@@ -669,10 +669,25 @@ async fn repo_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "verify" => VERIFY,
         _ => return error(404, "not_found"),
     };
-    if app.parts.store.config().repo(&id).is_none() {
+    let config = app.parts.store.config();
+    if config.repo(&id).is_none() {
         return error(404, "not_found");
     }
+    if kind == PRUNE && append_only(&config, &id) {
+        return error(409, "storage_append_only");
+    }
     submit(&app.parts, kind, &id, None, Value::Null).await
+}
+
+// ---------------------------
+//   append_only
+// ---------------------------
+/// Whether the repository's storage refuses deletions: nothing is forgotten nor pruned there.
+fn append_only(config: &crate::config::Config, repo: &str) -> bool {
+    config
+        .repo(repo)
+        .and_then(|r| config.storage(&r.storage))
+        .is_some_and(|s| s.append_only)
 }
 
 // ---------------------------
@@ -1136,6 +1151,9 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
     if parts.protect {
         return error(403, "snapshots_protected");
     }
+    if append_only(&parts.store.config(), &id) {
+        return error(409, "storage_append_only");
+    }
     let data = match read_json(&body) {
         Ok(data) => data,
         Err(response) => return response,
@@ -1190,8 +1208,18 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
             }
         }
         // At an https address, a handshake: the server's certificate is trusted, for its name.
-        "rest" if storage.location.starts_with("https://") => crate::certs::check(&storage.location, &storage.ca_cert).await,
-        "rest" => reach(&storage.location).await,
+        // Then whether it refuses deletions, as the storage says.
+        "rest" => {
+            let reached = if storage.location.starts_with("https://") {
+                crate::certs::check(&storage.location, &storage.ca_cert).await
+            } else {
+                reach(&storage.location).await
+            };
+            match reached {
+                Ok(()) => append_only_agrees(parts, &storage).await,
+                failed => failed,
+            }
+        }
         _ => match config.remote(&storage.id) {
             Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
                 let secrets: Vec<String> = parts
@@ -1221,6 +1249,27 @@ async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
     })
     .await
     .unwrap_or_default()
+}
+
+// ---------------------------
+//   append_only_agrees
+// ---------------------------
+/// Whether a REST server refuses deletions as its storage says: append_only_refuted when it
+/// is marked append-only and deletes, append_only_unmarked when it refuses them unmarked
+/// (each retention would fail). A server that does not tell is the storage's failure only
+/// when marked.
+async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
+    let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
+    let login = crate::appendonly::Login {
+        user: secrets.get(crate::config::REST_ENV[0]).cloned().unwrap_or_default(),
+        password: secrets.get(crate::config::REST_ENV[1]).cloned().unwrap_or_default(),
+    };
+    match crate::appendonly::probe(&storage.location, &storage.ca_cert, &login).await {
+        Ok(true) if !storage.append_only => Err(("append_only_unmarked".into(), String::new())),
+        Ok(false) if storage.append_only => Err(("append_only_refuted".into(), String::new())),
+        Err(failure) if storage.append_only => Err(failure),
+        _ => Ok(()),
+    }
 }
 
 // ---------------------------
@@ -1553,9 +1602,13 @@ async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, St
         "command" => return console_command(&app, &id, &body, false).await,
         _ => return error(404, "not_found"),
     };
-    let Some(plan) = app.parts.store.config().plan(&id).cloned() else {
+    let config = app.parts.store.config();
+    let Some(plan) = config.plan(&id).cloned() else {
         return error(404, "not_found");
     };
+    if kind == FORGET && append_only(&config, &plan.id) {
+        return error(409, "storage_append_only");
+    }
     submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
 }
 
@@ -1593,6 +1646,7 @@ async fn console_command(app: &App, id: &str, body: &[u8], reauthenticated: bool
         .unwrap_or_default();
     match crate::console::check_command(&words) {
         Ok((_, true)) if app.parts.protect => error(403, "snapshots_protected"),
+        Ok((_, true)) if append_only(&config, &repo) => error(409, "storage_append_only"),
         Ok((_, true)) if !reauthenticated => error(403, "reauth_required"),
         Ok((args, writes)) => {
             if writes {
@@ -3677,6 +3731,42 @@ pub mod tests {
         )
         .await;
         assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+        // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
+        core.parts.store.edit_config(|config| {
+            for s in &mut config.storages {
+                s.append_only = true;
+            }
+        });
+        for path in [format!("/api/v1/plans/{plan}/forget"), format!("/api/v1/repos/{id}/prune")] {
+            let (status, _, body) = call(socket, "POST", &path, &[], "").await;
+            assert_eq!(
+                (status, parsed(&body)["error"].clone()),
+                (409, json!("storage_append_only")),
+                "{path}"
+            );
+        }
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1")],
+            &forget(json!([snapshot])),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+        let (status, _, body) = call(
+            socket,
+            "POST",
+            &format!("/api/v1/plans/{plan}/command/write"),
+            &[(HEADER_REAUTH, "1")],
+            &json!({"args": ["tag", "--add", "x", "latest"]}).to_string(),
+        )
+        .await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+        assert_eq!(
+            call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
+            202
+        );
         // Delete: plan first (a storage in use cannot go).
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);
@@ -4359,6 +4449,36 @@ pub mod tests {
             200
         );
         assert!(!file.exists());
+    }
+
+    /// A REST server's test says whether it refuses deletions as its storage says.
+    #[tokio::test]
+    async fn storage_append_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = start(dir.path(), None, true).await;
+        let socket = &core.socket;
+        let test = |address: String, append_only: bool| async move {
+            let document = json!({"name": "Nas", "kind": "rest", "location": address, "append_only": append_only});
+            let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+            assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+            let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+            let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+            let answer = parsed(&body);
+            (
+                answer["state"].as_str().unwrap_or_default().to_string(),
+                answer["code"].as_str().unwrap_or_default().to_string(),
+            )
+        };
+        let (refuses, _) = crate::appendonly::tests::server(403).await;
+        let (deletes, _) = crate::appendonly::tests::server(404).await;
+        let (odd, _) = crate::appendonly::tests::server(500).await;
+        assert_eq!(test(refuses.clone(), true).await.0, "ok");
+        assert_eq!(test(deletes.clone(), false).await.0, "ok");
+        assert_eq!(test(refuses, false).await.1, "append_only_unmarked");
+        assert_eq!(test(deletes, true).await.1, "append_only_refuted");
+        assert_eq!(test(odd.clone(), true).await.1, "append_only_unknown");
+        assert_eq!(test(odd, false).await.0, "ok");
+        core.stop.cancel();
     }
 
     #[tokio::test]

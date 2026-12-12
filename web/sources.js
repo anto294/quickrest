@@ -235,3 +235,11 @@ function storageSourcePart(draft) {
       el("p", { class: "muted small", text: room })),
     keep);
 }
+
+// Whether the repository's storage refuses deletions (append-only): nothing is forgotten nor
+// pruned there from QuickRest.
+function appendOnlyRepo(repoId) {
+  const repo = STATE.config.repos.find((r) => r.id === repoId);
+  const storage = repo && STATE.config.storages.find((s) => s.id === repo.storage);
+  return Boolean(storage && storage.append_only);
+}

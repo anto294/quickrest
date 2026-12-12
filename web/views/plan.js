@@ -107,10 +107,13 @@ function planFacts(plan) {
       : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
   const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
+  // A storage that refuses deletions keeps every snapshot: neither retention nor prune run here.
+  const keptAll = appendOnlyRepo(plan.id);
   const checks = [
     plan.verify_schedule ? `${t("kind.verify")}: ${describeSchedule(plan.verify_schedule)}` : null,
     plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null,
-    plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}${plan.prune_budget ? ` (${t("plan.prune_budget_is", { n: number(plan.prune_budget) })})` : ""}` : null,
+    keptAll ? `${t("kind.prune")}: ${t("plan.pruned_by_server")}`
+      : plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}${plan.prune_budget ? ` (${t("plan.prune_budget_is", { n: number(plan.prune_budget) })})` : ""}` : null,
   ].filter(Boolean);
   const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
   const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
@@ -120,7 +123,7 @@ function planFacts(plan) {
     factCard(plan, "what", t("plan.what"), whatValue, [files, whatNote]),
     factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
-    factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), null),
+    factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), keptAll && plan.forget ? t("plan.retention_append_only") : null),
     factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
     factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
   grid.files = files;
@@ -238,7 +241,7 @@ async function snapshotsPane(pane, plan) {
             button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder")));
       })));
     body.append(el("div", { class: "table-scroll" }, table));
-    body.append(el("div", { class: "actions" }, protect ? null : compare, protect ? null : forget));
+    body.append(el("div", { class: "actions" }, protect ? null : compare, protect || appendOnlyRepo(repo) ? null : forget));
   };
   await load();
 }
@@ -348,7 +351,8 @@ function repositoriesPane(pane, plan) {
     const stats = repo.id === plan.id ? boardPlan(plan.id).size : null;
     pane.append(el("article", { class: "repo-row" },
       el("div", { class: "repo-main" },
-        el("div", { class: "plan-title" }, dot(repo.tested), el("strong", { text: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica") }), repo.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null),
+        el("div", { class: "plan-title" }, dot(repo.tested), el("strong", { text: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica") }), repo.own_key ? el("span", { class: "badge muted", text: t("plan.own_key") }) : null,
+          appendOnlyRepo(repo.id) ? el("span", { class: "badge info", title: t("storage.append_only_badge_help"), text: t("storage.append_only_badge") }) : null),
         el("p", { class: "mono small muted ellipsis", text: repo.url }),
         stats ? el("p", { class: "small muted", text: t("plan.repo_size_is", { size: bytes(stats) }) }) : null),
       el("div", { class: "repo-actions" },
@@ -360,7 +364,7 @@ function repositoriesPane(pane, plan) {
         menu(t("action.more"), [
           [t("action.check_now"), "shield", () => queue(`/api/v1/repos/${repo.id}/check`)],
           [t("action.verify_now"), "restore", () => queue(`/api/v1/repos/${repo.id}/verify`)],
-          [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
+          appendOnlyRepo(repo.id) ? null : [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
           [t("action.stats_now"), "history", () => queue(`/api/v1/repos/${repo.id}/stats`)],
           [t("action.unlock"), "refresh", () => queue(`/api/v1/repos/${repo.id}/unlock`)],
           [t("action.change_key"), "key", () => repoKeyDialog(repo)],
@@ -397,7 +401,7 @@ async function planPage(view, id, tab) {
     button(t("action.find_file"), () => findFile(plan.id), "secondary", "search"),
     menu(t("action.more"), [
       plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
-      plan.forget ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
+      plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
       advancedMode() ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
       [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");

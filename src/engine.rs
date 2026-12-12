@@ -1064,6 +1064,20 @@ impl Engine {
         }
     }
 
+    /// Why nothing may be removed from a repository here: snapshots_protected
+    /// (PROTECT_SNAPSHOTS), storage_append_only (its storage refuses deletions); None when
+    /// its snapshots may be forgotten and its packs pruned.
+    fn keeps_all(&self, repo: &Repo) -> Option<&'static str> {
+        if self.protect_snapshots {
+            return Some("snapshots_protected");
+        }
+        let config = self.store.config();
+        config
+            .storage(&repo.storage)
+            .is_some_and(|s| s.append_only)
+            .then_some("storage_append_only")
+    }
+
     /// A repository and how to reach it; a failure when it is gone or local outside REPO_ROOTS.
     fn repo(&self, id: &str) -> OpResult<(Repo, Target)> {
         let repo = self
@@ -1607,7 +1621,13 @@ impl Engine {
     /// Retention on the repository, then copy to each replica and retention there; a replica's failure is a warning.
     async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         let forget = plan.forget && !self.protect_snapshots;
-        if forget {
+        if forget && self.keeps_all(repo).is_some() {
+            self.log(
+                op,
+                &format!("Retention not applied in {}: its storage is append-only", repo.name),
+                SOURCE_RESTIC,
+            );
+        } else if forget {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             op.phase("retention");
             let removed = self.forget(op, plan, target).await?;
@@ -1645,7 +1665,7 @@ impl Engine {
                     )
                     .await?;
                 }
-                if forget {
+                if forget && self.keeps_all(&replica).is_none() {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;
                     self.forget(op, plan, &replica_target).await?;
                 }
@@ -1757,7 +1777,7 @@ impl Engine {
                     ));
                 }
             }
-            if !self.protect_snapshots {
+            if self.keeps_all(repo).is_none() {
                 let _alone = self.exclusive(&repo.id, &op.cancel).await?;
                 let args = vec![
                     "forget".to_string(),
@@ -1844,6 +1864,9 @@ impl Engine {
             .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect());
         if let Some(ids) = chosen {
             let (repo, target) = self.repo(&op.repo)?;
+            if let Some(code) = self.keeps_all(&repo) {
+                return Err(OpError::failed(code, ""));
+            }
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             self.start(op);
             let mut args = vec!["forget".to_string(), "--".into()];
@@ -1868,6 +1891,9 @@ impl Engine {
             return Err(OpError::failed("retention_empty", ""));
         }
         let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
         self.start(op);
         let removed = self.forget(op, &plan, &target).await?;
@@ -1928,6 +1954,9 @@ impl Engine {
 
     /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
     async fn prune(&self, op: &Operation) -> OpResult<()> {
+        if let Some(code) = self.store.config().repo(&op.repo).and_then(|r| self.keeps_all(r)) {
+            return Err(OpError::failed(code, ""));
+        }
         let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
         let args = prune_args(budget);
         let args: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -1949,6 +1978,9 @@ impl Engine {
             return Err(OpError::failed("snapshots_protected", ""));
         }
         let (repo, target) = self.repo(&op.repo)?;
+        if writes && let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
         // A prune or a check typed here keeps to the storage's places, as a queued one does.
         let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
         let _slot = self.slot(heavy, &[&repo.storage], &op.cancel).await?;
@@ -3435,6 +3467,51 @@ mod tests {
         assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
         let op = run(&protected, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
         assert_eq!(op.status(), SUCCESS);
+    }
+
+    /// On a storage that refuses deletions, a backup leaves the retention to it, and a forget,
+    /// a prune or a console command that writes is refused; reading still runs.
+    #[tokio::test]
+    async fn append_only_storages_are_never_pruned() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let storage = engine.store.config().repo(&repo).unwrap().storage.clone();
+        let prunes = |engine: &Arc<Engine>| {
+            crate::scheduler::schedules_of(&engine.store.config())
+                .iter()
+                .any(|s| s.repo == repo && s.kind == PRUNE)
+        };
+        engine.store.edit_config(|config| {
+            for r in &mut config.repos {
+                r.prune_schedule = "0 4 * * 0".into();
+            }
+        });
+        assert!(prunes(&engine));
+        engine.store.edit_config(|config| {
+            for s in &mut config.storages {
+                if s.id == storage {
+                    s.append_only = true;
+                }
+            }
+        });
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS);
+        assert!(op.row().summary.unwrap().get("forgot").is_none());
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Retention not applied in"), "{log}");
+        for (kind, params) in [
+            (FORGET, Value::Null),
+            (FORGET, json!({"snapshots": ["abcdef12"]})),
+            (PRUNE, Value::Null),
+            (COMMAND, json!({"args": ["tag", "--add", "x", "latest"]})),
+        ] {
+            let op = run(&engine, kind, &repo, Some(&plan), params).await;
+            assert_eq!(op.error_code().as_deref(), Some("storage_append_only"), "{kind}");
+        }
+        let op = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+        assert_eq!(op.status(), SUCCESS);
+        // The scheduler leaves its prune out.
+        assert!(!prunes(&engine));
     }
 
     #[tokio::test]
