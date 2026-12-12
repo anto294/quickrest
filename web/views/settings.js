@@ -571,9 +571,12 @@ function securityPane(pane) {
     ? settingRow(t("security.credentials"), t("security.from_env"), el("span", { class: "mono", text: auth.username || "" }))
     : settingRow(t("security.credentials"), t("security.credentials_help"), inline(el("span", { class: "mono", text: auth.username || "" }), button(t("action.change"), credentialsDialog, "secondary small", "edit")));
   const roles = settingRow(t("people.your_roles"), t("people.your_roles_help"), el("span", { text: rolesText(auth.roles || []) }));
+  // How close the rows are: of this browser, not of the account.
+  const density = select([["", t("density.comfortable")], ["compact", t("density.compact")]], savedDensity(), { onchange: (e) => setDensity(e.target.value) });
   pane.append(el("div", { class: "stack" },
     settingGroup("key", t("security.credentials"), roles, login),
-    settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction)))));
+    settingGroup("shield", t("security.totp"), settingRow(t("security.totp"), t("security.totp_help"), inline(totpState, totpAction))),
+    settingGroup("rows", t("density.group"), settingRow(t("density.title"), t("density.help"), density))));
 }
 
 // ---------------------------

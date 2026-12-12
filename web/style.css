@@ -1487,6 +1487,86 @@ table.list {
   vertical-align: middle;
 }
 
+/* Compact rows, chosen in My account for this browser: more of a long list in sight. */
+body.compact .list td {
+  padding: 0.25rem 0.5rem;
+}
+
+body.compact .list th {
+  padding: 0.3rem 0.5rem;
+}
+
+body.compact .plan-row {
+  padding-block: 0.4rem;
+}
+
+body.compact .setting-row {
+  padding-block: 0.4rem;
+}
+
+body.compact .card {
+  padding: 0.9rem 1.1rem;
+}
+
+body.compact #view {
+  gap: 0.8rem;
+}
+
+/* On a phone a row of a table shows as a card of "column: value" lines (ui.js,
+   labelCells()); the report and the shortcuts keep their table. */
+@media (max-width: 640px) {
+  table.list:not(.report-table, .shortcuts) thead {
+    display: none;
+  }
+
+  table.list:not(.report-table, .shortcuts),
+  table.list:not(.report-table, .shortcuts) tbody {
+    display: block;
+  }
+
+  table.list:not(.report-table, .shortcuts) tr {
+    display: block;
+    margin-bottom: 0.5rem;
+    padding: 0.4rem 0.7rem;
+    border: 1px solid var(--border);
+    border-radius: var(--radius-small);
+  }
+
+  table.list:not(.report-table, .shortcuts) td {
+    display: flex;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.8rem;
+    width: auto;
+    padding: 0.25rem 0;
+    border: 0;
+    text-align: end;
+    white-space: normal;
+  }
+
+  table.list:not(.report-table, .shortcuts) td > * {
+    min-width: 0;
+  }
+
+  table.list:not(.report-table, .shortcuts) td[data-label]::before {
+    content: attr(data-label);
+    flex: none;
+    margin-inline-end: auto;
+    color: var(--muted);
+    font-size: 0.8rem;
+    text-align: start;
+  }
+
+  table.list:not(.report-table, .shortcuts) td:empty {
+    display: none;
+  }
+
+  .table-scroll.long {
+    max-height: none;
+  }
+}
+
 /* The shortcuts: the keys, then what they do. */
 .shortcuts td:first-child {
   white-space: nowrap;

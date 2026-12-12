@@ -548,6 +548,18 @@ document.addEventListener("DOMContentLoaded", async () => {
   watchAlerts();
   watchPaletteKey();
   watchShortcuts();
+  document.body.classList.toggle("compact", savedDensity() === "compact");
+  // The tables drawn in the view, now or once read, get their cells named.
+  const view = document.getElementById("view");
+  let labelling = false;
+  new MutationObserver(() => {
+    if (labelling) return;
+    labelling = true;
+    requestAnimationFrame(() => {
+      labelling = false;
+      labelCells(view);
+    });
+  }).observe(view, { childList: true, subtree: true });
   document.getElementById("search-button").addEventListener("click", openPalette);
   setCollapsed(savedCollapsed());
   document.getElementById("collapse").addEventListener("click", () => {

@@ -451,6 +451,45 @@ async function leavePanel() {
 }
 
 // ---------------------------
+//   Density and narrow tables
+// ---------------------------
+
+// Where this browser keeps how close the rows are: "" (comfortable) or "compact".
+const DENSITY_KEY = "density";
+
+// How close the rows are in this browser.
+function savedDensity() {
+  try {
+    return localStorage.getItem(DENSITY_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+// Set how close the rows are, and keep it in this browser.
+function setDensity(density) {
+  document.body.classList.toggle("compact", density === "compact");
+  try {
+    localStorage.setItem(DENSITY_KEY, density);
+  } catch {
+    // Nothing to keep it in: it lasts for this page.
+  }
+}
+
+// Name each cell of the tables in root after its column, for a narrow screen where a row
+// shows as a card of "name: value" lines (style.css).
+function labelCells(root) {
+  for (const table of root.querySelectorAll("table.list")) {
+    const heads = [...table.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    for (const row of table.querySelectorAll("tbody tr")) {
+      [...row.children].forEach((cell, i) => {
+        if (heads[i] && !cell.dataset.label) cell.dataset.label = heads[i];
+      });
+    }
+  }
+}
+
+// ---------------------------
 //   Forms in the page
 // ---------------------------
 
