@@ -453,6 +453,11 @@ textarea:focus-visible {
   outline-offset: 2px;
 }
 
+/* From the keyboard, a button that deletes shows it in its ring too. */
+button.danger:focus-visible {
+  outline-color: var(--danger);
+}
+
 button:disabled {
   opacity: 0.55;
   cursor: default;
