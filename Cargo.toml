@@ -49,6 +49,14 @@ tokio-util = { version = "0.7.20", features = ["rt"] }
 url = "2.5.9"
 yaml-rust2 = { version = "0.13.2", default-features = false }
 
+# The password hash at its real speed in a debug build too: unoptimized, every login of a
+# development run would take seconds.
+[profile.dev.package.scrypt]
+opt-level = 3
+
+[profile.dev.package.salsa20]
+opt-level = 3
+
 [profile.release]
 lto = true
 codegen-units = 1

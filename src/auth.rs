@@ -62,6 +62,14 @@ pub const CODE_MAX_FAILURES: u32 = 5;
 pub const CODE_LOCK: Duration = Duration::from_secs(15 * 60);
 /// The longest an account's one-time codes are refused.
 pub const CODE_LOCK_MAX: Duration = Duration::from_secs(24 * 3600);
+/// The cost of a password's scrypt hash, as log2 of N (with r 8 and p 1): 128 MiB and a few
+/// tenths of a second, the least OWASP asks of scrypt.
+pub const SCRYPT_LOG_N: u8 = 17;
+/// The cost of the hashes made before the cost was written next to them.
+const SCRYPT_LOG_N_OLD: u8 = 14;
+/// The cost of the hashes this build makes: SCRYPT_LOG_N, and little in the tests, which
+/// hash hundreds of passwords.
+const NEW_LOG_N: u8 = if cfg!(test) { 10 } else { SCRYPT_LOG_N };
 /// A shorter METRICS_TOKEN is no token: it would be guessed.
 pub const MIN_METRICS_TOKEN: usize = 24;
 /// The name of the session cookie.
@@ -202,6 +210,14 @@ struct AuthFile {
     salt: String,
     /// The hash, hex.
     hash: String,
+    /// The cost the hash was made with (log2 of scrypt's N); absent in an older file.
+    #[serde(default = "old_log_n")]
+    log_n: u8,
+}
+
+/// The cost of a hash whose file does not say it.
+fn old_log_n() -> u8 {
+    SCRYPT_LOG_N_OLD
 }
 
 // ---------------------------
@@ -232,6 +248,9 @@ struct LocalUser {
     salt: String,
     /// The scrypt hash of the password, hex.
     hash: String,
+    /// The cost the hash was made with (log2 of scrypt's N); absent in an older file.
+    #[serde(default = "old_log_n")]
+    log_n: u8,
     /// The second factor, when it is on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     totp: Option<TotpData>,
@@ -345,9 +364,12 @@ struct Session {
 // ---------------------------
 //   hash_password
 // ---------------------------
-/// Hash a password with scrypt (N 2^14, r 8, p 1: about 50 ms and 16 MiB on a small CPU).
-fn hash_password(password: &str, salt: &[u8]) -> [u8; 32] {
-    let params = scrypt::Params::new(14, 8, 1).expect("fixed, valid scrypt parameters");
+/// Hash a password with scrypt at the cost log_n (N 2^log_n, r 8, p 1; 2^17 is 128 MiB and
+/// a few tenths of a second). A cost no build ever made (a file changed by hand) is taken
+/// as the nearest one that was: the hash then matches nothing.
+fn hash_password(password: &str, salt: &[u8], log_n: u8) -> [u8; 32] {
+    let log_n = log_n.clamp(10, SCRYPT_LOG_N);
+    let params = scrypt::Params::new(log_n, 8, 1).expect("valid scrypt parameters");
     let mut out = [0u8; 32];
     scrypt::scrypt(password.as_bytes(), salt, &params, &mut out).expect("32 bytes is a valid output length");
     out
@@ -372,12 +394,21 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 // ---------------------------
 //   password_matches
 // ---------------------------
-/// Whether password hashes to hash (hex) with salt (hex); false for a broken pair.
-fn password_matches(password: &str, salt: &str, hash: &str) -> bool {
+/// Whether password hashes to hash (hex) with salt (hex) at the cost log_n; false for a broken pair.
+fn password_matches(password: &str, salt: &str, hash: &str, log_n: u8) -> bool {
     let (Ok(salt), Ok(expected)) = (hex::decode(salt), hex::decode(hash)) else {
         return false;
     };
-    same(&hash_password(password, &salt), &expected)
+    same(&hash_password(password, &salt, log_n), &expected)
+}
+
+// ---------------------------
+//   new_hash
+// ---------------------------
+/// A new salt and the hash of password with it, both hex, at the cost of this build.
+fn new_hash(password: &str) -> (String, String) {
+    let salt = random::bytes(16);
+    (hex::encode(&salt), hex::encode(hash_password(password, &salt, NEW_LOG_N)))
 }
 
 // ---------------------------
@@ -446,7 +477,7 @@ impl AuthStore {
         let env_hash = if password.is_empty() {
             [0u8; 32]
         } else {
-            hash_password(password, &env_salt)
+            hash_password(password, &env_salt, NEW_LOG_N)
         };
         let token = env.get("METRICS_TOKEN").map_or("", String::as_str);
         let metrics_token = if token.len() >= MIN_METRICS_TOKEN {
@@ -595,33 +626,76 @@ impl AuthStore {
             })
     }
 
-    /// Who these credentials are, or None. One scrypt hash whatever is wrong, so the time
-    /// taken tells nothing. Blocking.
+    /// Who these credentials are, or None. One scrypt hash at this build's cost whatever is
+    /// wrong, so the time taken tells nothing. Blocking.
+    ///
+    /// A hash kept at another cost (an older file) is made again at this build's with the
+    /// password just proved right, so every stored hash reaches the cost as its owner logs
+    /// in; a wrong password for such a hash costs a second, empty one, to take as long.
     pub fn login(&self, username: &str, password: &str) -> Option<Identity> {
-        let (salt, hash, owner) = {
+        let (stored, owner) = {
             let accounts = lock(&self.accounts);
             if self.is_owner(&accounts, username) {
                 match (&accounts.file, self.env_password) {
-                    (_, true) => (None, None, true),
-                    (Some(file), false) => (Some(file.salt.clone()), Some(file.hash.clone()), true),
-                    (None, false) => (None, None, false),
+                    (_, true) => (None, true),
+                    (Some(file), false) => (Some((file.salt.clone(), file.hash.clone(), file.log_n)), true),
+                    (None, false) => (None, false),
                 }
             } else {
                 match accounts.users.iter().find(|u| u.name == username && !u.roles.is_empty()) {
-                    Some(user) => (Some(user.salt.clone()), Some(user.hash.clone()), false),
-                    None => (None, None, false),
+                    Some(user) => (Some((user.salt.clone(), user.hash.clone(), user.log_n)), false),
+                    None => (None, false),
                 }
             }
         };
-        let right = match (salt, hash) {
-            (Some(salt), Some(hash)) => password_matches(password, &salt, &hash),
-            _ if owner => same(&hash_password(password, &self.env_salt), &self.env_hash),
-            _ => {
-                let _ = hash_password(password, &self.dummy_salt);
+        let right = match &stored {
+            Some((salt, hash, log_n)) => {
+                let right = password_matches(password, salt, hash, *log_n);
+                if right && *log_n != NEW_LOG_N {
+                    self.rehash(username, password, hash);
+                } else if *log_n != NEW_LOG_N {
+                    let _ = hash_password(password, &self.dummy_salt, NEW_LOG_N);
+                }
+                right
+            }
+            None if owner => same(&hash_password(password, &self.env_salt, NEW_LOG_N), &self.env_hash),
+            None => {
+                let _ = hash_password(password, &self.dummy_salt, NEW_LOG_N);
                 false
             }
         };
         if right { self.identity(username) } else { None }
+    }
+
+    /// Keep name's password, just proved right, hashed at this build's cost, when the hash
+    /// kept is still old (the one checked). A write that fails changes nothing: the next
+    /// login tries again.
+    fn rehash(&self, name: &str, password: &str, old: &str) {
+        let (salt, hash) = new_hash(password);
+        let mut accounts = lock(&self.accounts);
+        if self.is_owner(&accounts, name) {
+            let Some(file) = accounts.file.as_ref().filter(|file| file.hash == old) else {
+                return;
+            };
+            let data = AuthFile {
+                username: file.username.clone(),
+                salt,
+                hash,
+                log_n: NEW_LOG_N,
+            };
+            if storage::write_atomic(&self.path, &serde_json::to_vec(&data).unwrap_or_default()).is_ok() {
+                accounts.file = Some(data);
+            }
+            return;
+        }
+        let before = accounts.users.clone();
+        let Some(user) = accounts.users.iter_mut().find(|u| u.name == name && u.hash == old) else {
+            return;
+        };
+        (user.salt, user.hash, user.log_n) = (salt, hash, NEW_LOG_N);
+        if self.save_users(&accounts).is_err() {
+            accounts.users = before;
+        }
     }
 
     /// Whether the credentials are right. Blocking (scrypt).
@@ -944,11 +1018,12 @@ impl AuthStore {
         if !password_ok(password) {
             return Err(AuthError::Code("password_too_short"));
         }
-        let salt = random::bytes(16);
+        let (salt, hash) = new_hash(password);
         let data = AuthFile {
             username: username.to_string(),
-            salt: hex::encode(&salt),
-            hash: hex::encode(hash_password(password, &salt)),
+            salt,
+            hash,
+            log_n: NEW_LOG_N,
         };
         let mut accounts = lock(&self.accounts);
         if accounts.users.iter().any(|u| u.name.eq_ignore_ascii_case(username)) {
@@ -986,12 +1061,13 @@ impl AuthStore {
             return Err(AuthError::Code("password_too_short"));
         }
         let roles = roles::parse(roles.iter().map(String::as_str)).ok_or(AuthError::Code("roles_invalid"))?;
-        let salt = random::bytes(16);
+        let (salt, hash) = new_hash(password);
         let user = LocalUser {
             name: name.to_string(),
             roles,
-            salt: hex::encode(&salt),
-            hash: hex::encode(hash_password(password, &salt)),
+            salt,
+            hash,
+            log_n: NEW_LOG_N,
             totp: None,
             created: totp::now(),
             by: by.to_string(),
@@ -1024,10 +1100,7 @@ impl AuthStore {
         };
         let hashed = match password {
             Some(password) if !password_ok(password) => return Err(AuthError::Code("password_too_short")),
-            Some(password) => {
-                let salt = random::bytes(16);
-                Some((hex::encode(&salt), hex::encode(hash_password(password, &salt))))
-            }
+            Some(password) => Some(new_hash(password)),
             None => None,
         };
         let mut accounts = lock(&self.accounts);
@@ -1042,8 +1115,7 @@ impl AuthStore {
             user.roles = roles;
         }
         if let Some((salt, hash)) = hashed {
-            user.salt = salt;
-            user.hash = hash;
+            (user.salt, user.hash, user.log_n) = (salt, hash, NEW_LOG_N);
         }
         if let Err(err) = self.save_users(&accounts) {
             accounts.users = before;
@@ -1338,6 +1410,60 @@ mod tests {
         assert_eq!(broken.check_code("admin", "123456").unwrap(), Code::Wrong);
         assert!(broken.reset_totp().unwrap());
         assert!(!broken.totp_enabled("admin"));
+    }
+
+    /// The hashes of an older file (made at the old cost, which the file does not say) still
+    /// log in, and are made again at this build's cost by the first right password.
+    #[test]
+    fn old_hashes_are_made_again_at_the_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = |password: &str| {
+            let salt = random::bytes(16);
+            (
+                hex::encode(&salt),
+                hex::encode(hash_password(password, &salt, SCRYPT_LOG_N_OLD)),
+            )
+        };
+        let (salt, hash) = old("owner-pass");
+        std::fs::write(
+            dir.path().join(AUTH_FILE),
+            json!({"username": "me", "salt": salt, "hash": hash}).to_string(),
+        )
+        .unwrap();
+        let (anna_salt, anna_hash) = old("anna-pass");
+        std::fs::write(
+            dir.path().join(USERS_FILE),
+            json!({"users": [{"name": "anna", "roles": ["viewer"], "salt": anna_salt, "hash": anna_hash}]}).to_string(),
+        )
+        .unwrap();
+        let store = AuthStore::new(dir.path(), &env(&[]));
+        let kept = |file: &str| -> Value { serde_json::from_slice(&std::fs::read(dir.path().join(file)).unwrap()).unwrap() };
+        // A wrong password changes nothing.
+        assert!(store.login("me", "nope").is_none());
+        assert!(store.login("anna", "nope").is_none());
+        assert_eq!(kept(AUTH_FILE)["hash"], json!(hash));
+        assert!(kept(AUTH_FILE).get("log_n").is_none());
+        // A right one logs in, and the hash is kept at this build's cost from then on.
+        assert_eq!(store.login("me", "owner-pass").unwrap().name, "me");
+        assert_eq!(store.login("anna", "anna-pass").unwrap().roles, ["viewer"]);
+        assert_eq!(kept(AUTH_FILE)["log_n"], json!(NEW_LOG_N));
+        assert_ne!(kept(AUTH_FILE)["hash"], json!(hash));
+        assert_eq!(kept(USERS_FILE)["users"][0]["log_n"], json!(NEW_LOG_N));
+        assert_ne!(kept(USERS_FILE)["users"][0]["hash"], json!(anna_hash));
+        let again = AuthStore::new(dir.path(), &env(&[]));
+        assert!(again.login("me", "owner-pass").is_some());
+        assert!(again.login("anna", "anna-pass").is_some());
+        assert!(again.login("anna", "owner-pass").is_none());
+        // What a release hashes with: OWASP's least for scrypt (N 2^17, r 8, p 1).
+        assert_eq!(SCRYPT_LOG_N, 17);
+        // A cost changed by hand in the file matches nothing, and asks for no more memory.
+        let (salt, hash) = old("owner-pass");
+        std::fs::write(
+            dir.path().join(AUTH_FILE),
+            json!({"username": "me", "salt": salt, "hash": hash, "log_n": 40}).to_string(),
+        )
+        .unwrap();
+        assert!(AuthStore::new(dir.path(), &env(&[])).login("me", "owner-pass").is_none());
     }
 
     #[test]

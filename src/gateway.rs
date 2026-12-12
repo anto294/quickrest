@@ -750,7 +750,7 @@ impl Gateway {
 
     /// Run a password check or change for the client of address off the event loop, one at a time.
     ///
-    /// Each scrypt hash takes 16 MiB: one at a time keeps a burst of wrong logins from
+    /// Each scrypt hash takes 128 MiB: one at a time keeps a burst of wrong logins from
     /// pushing the container past its memory limit, and slows guessing. A client has at
     /// most one check waiting or running: a burst of parallel guesses would otherwise all
     /// pass the limit before the first failure is counted. The limit is checked again once

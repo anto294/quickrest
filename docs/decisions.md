@@ -89,6 +89,10 @@ While restic scans, it does not know the totals yet: the page shows the totals o
 
 To tick what a plan backs up and untick what it leaves out, the page needs the names of the files, not only of the folders. `GET /api/v1/browse` gives the folders and the files (name and size) of one folder inside `BACKUP_ROOTS`, as a real path, at most 2000 entries; it never reads a file, and a link is listed as itself, not followed. An unticked item inside a ticked folder becomes an exact exclude pattern (its full path, with `*`, `?`, `[` and `\` escaped), so it can be read back into the tree.
 
+## Passwords: scrypt at a cost that is kept with the hash
+
+A password is kept as its scrypt hash with N 2^17, r 8, p 1: 128 MiB and a few tenths of a second for each check, the least OWASP asks of scrypt today, and what makes a copy of `auth.json` or `users.json` expensive to guess from. The checks already run one at a time, so the memory is 128 MiB at most, whatever the burst of logins. The first hashes were made with N 2^14 (16 MiB), and did not say so: the cost is now written next to each hash, a file without it is read at the old cost, and a hash kept at another cost than the build's is made again with the password that was just proved right. So every account reaches the new cost at its next login, with nothing to do, and the next raise is one number. A wrong password for an old hash costs a second, empty hash, so the time taken does not tell an old account from a name nobody has. A build from before this cannot check a hash made after it: going back to one means setting the passwords again.
+
 ## The one-time code is asked after the password
 
 The login page shows only the username and the password. When they are right and the second factor is on, the gateway answers `code_required` without opening a session, and only then the page asks for the code. Only someone who knows the password learns that a code is needed; a wrong code still counts as a failed login, and the code is still checked only after a right password, so a wrong password never uses up the owner's code.
