@@ -65,6 +65,16 @@ function allowedPath(path) {
   return STATE.config.roots.backup.some((root) => path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));
 }
 
+// What is often left out, one chip each: [key, patterns]. A chip is on when the plan leaves
+// out every pattern of it; restic matches a pattern at any depth.
+const EXCLUDE_PRESETS = [
+  ["caches", ["**/.cache", "**/__pycache__", "**/.thumbnails"]],
+  ["packages", ["**/node_modules", "**/.venv", "**/.npm", "**/.cargo/registry", "**/.gradle/caches", "**/.m2/repository"]],
+  ["trash", ["**/.local/share/Trash", "**/.Trash-*", "**/.Trashes", "**/$RECYCLE.BIN", "**/#recycle", "**/.recycle"]],
+  ["temporary", ["**/*.tmp", "**/*.temp", "**/*.swp", "**/*~"]],
+  ["desktop", ["**/.DS_Store", "**/Thumbs.db", "**/desktop.ini"]],
+];
+
 // A new plan's document from a template: its name, the paths BACKUP_ROOTS allows, its filters, schedule and retention.
 function templateDocument(key) {
   const draft = newPlanDocument();
@@ -302,14 +312,27 @@ function planSections(draft, isNew, picker = null) {
   } });
   const iexcludes = listInput(draft.iexcludes, { class: "mono", placeholder: "*.bak", oninput: () => (draft.iexcludes = iexcludes.values()) });
   const larger = textInput(draft.exclude_larger_than, { class: "mono", placeholder: "2G", oninput: (e) => (draft.exclude_larger_than = e.target.value.trim()) });
+  // The presets: a click adds a preset's patterns to the list, or takes them all away.
+  const presets = el("div", { class: "chips", role: "group", "aria-label": t("plan.presets") });
+  const drawPresets = () => {
+    clear(presets).append(...EXCLUDE_PRESETS.map(([key, patterns]) => {
+      const on = patterns.every((pattern) => draft.excludes.includes(pattern));
+      return el("button", { type: "button", class: `chip${on ? " on" : ""}`, "aria-pressed": String(on), title: patterns.join("\n"), text: t(`plan.preset_${key}`), onclick: () => {
+        draft.excludes = on ? draft.excludes.filter((e) => !patterns.includes(e)) : [...draft.excludes, ...patterns.filter((pattern) => !draft.excludes.includes(pattern))];
+        synced();
+      } });
+    }));
+  };
   // After a change in one place: the others show it.
   const synced = (from = null) => {
     if (from !== tree) tree.update();
     if (from !== sources) sources.value = draft.paths.join("\n");
     if (from !== excludes) excludes.value = draft.excludes.join("\n");
     drawChosen();
+    drawPresets();
   };
   drawChosen();
+  drawPresets();
   // Where the files come from: folders of this machine, or a folder of a storage copied here
   // first. Each keeps its own choices, so going from one to the other loses nothing. The
   // choice is a property the document sent leaves out (not enumerable): the core reads source.
@@ -337,6 +360,7 @@ function planSections(draft, isNew, picker = null) {
     named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
     toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
     toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
+  const presetPart = el("div", { class: "field wide" }, el("span", { text: t("plan.presets") }), presets, el("small", { class: "muted", text: t("plan.presets_help") }));
   const storagePart = el("div");
   const databasePart = el("div");
   const kinds = el("div", { class: "template-list mode-list source-kinds", role: "radiogroup", "aria-label": t("source.title") });
@@ -365,6 +389,7 @@ function planSections(draft, isNew, picker = null) {
     storagePart.hidden = mode !== "storage";
     databasePart.hidden = mode !== "database";
     filters.hidden = mode === "database";
+    presetPart.hidden = mode === "database";
     if (mode === "storage" && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
     if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft));
   };
@@ -377,6 +402,7 @@ function planSections(draft, isNew, picker = null) {
     storagePart,
     databasePart,
     named("name", field(t("plan.name"), name, t("plan.name_help"))),
+    presetPart,
     filters);
 
   // Where.

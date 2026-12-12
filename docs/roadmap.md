@@ -42,15 +42,15 @@
 - **Plan page:** sources → storage, size over time, recent runs, snapshots with new, changed and removed files.
 - **Mobile friendly** (installable web app), light and dark theme.
 
-## 4. Restore and convenience (done, but for the four below)
+## 4. Restore and convenience (done, but for the three below)
 
 - **Find a lost file** by a part of its name across every snapshot of a plan, **compare two snapshots**, download a file, or a folder as a zip or tar archive.
+- **Exclude presets** in the plan editor, a click each: caches, downloaded packages (`node_modules` and the like), trash folders, temporary files, desktop system files.
 - **Restore into a new folder** under `RESTORE_ROOTS`. Never over the files in place: root writes there, so a restore never overwrites.
 
 Still to do:
 
 - **Dry run** of a plan before saving it: what would be included, and how big it is.
-- **Exclude presets:** caches, `node_modules`, trash folders, temporary files. The plan templates already carry them; a plan made by hand does not get them.
 - **Pinned snapshots** that retention never removes (for example "before the upgrade").
 - **Import** existing restic repositories.
 

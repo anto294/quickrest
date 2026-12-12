@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Plans, What: what is often left out, a click each (caches, downloaded packages such as `node_modules`, trash folders, temporary files, desktop system files). A click adds its patterns to the filters, another takes them away, so the list stays the one thing the backup follows.
 - Notifications to Telegram: Settings, Notifications takes the token of a bot and the chat it writes to (a person, a group, a channel, a topic of a group). The text is sent plain, a failure sounds and a success does not; an address that names no chat is refused at the save.
 - `WEBUI_TRUSTED_PROXIES`: the reverse proxies in front of QuickRest. For a request that comes from one, the client's address is taken from its `X-Forwarded-For` (the last address that is not a trusted proxy's), so `WEBUI_ALLOW`, the limit of wrong logins and the audit are about each person; until now they all saw the proxy, and a proxy on the same machine made every client an allowed one. Unset, the header is ignored as before. The compose file says how to publish the port on one address only.
 - The dashboard shows the space used over the days: a line for each storage measured and, when there are several, their sum, dashed; it starts the day before the first measure, and each day's values are in a tooltip.
