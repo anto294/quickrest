@@ -112,6 +112,10 @@ const MAX_RATE: i64 = 10_000_000;
 /// The most connections restic may open to one storage (0 leaves restic's own: 2 for a
 /// local folder, 5 for the others).
 const MAX_CONNECTIONS: i64 = 64;
+/// How long an operation waits at most for a storage it woke, in seconds.
+const WAKE_WAIT_DEFAULT: i64 = 120;
+const WAKE_WAIT_MIN: i64 = 10;
+const WAKE_WAIT_MAX: i64 = 900;
 /// The most a prune may rewrite in one run, in GiB (0: no limit).
 const MAX_PRUNE_BUDGET: i64 = 100_000;
 /// The pack sizes restic accepts, in MiB (0 leaves restic's own, 16).
@@ -496,12 +500,55 @@ pub struct Storage {
     pub limit_to: String,
     /// Connections restic opens to it at once, 0 for restic's own.
     pub connections: i64,
+    /// The MAC address that wakes its machine (Wake-on-LAN) before an operation; "" for none.
+    pub wake_mac: String,
+    /// The IPv4 broadcast address the magic packet goes to; "" for 255.255.255.255.
+    pub wake_broadcast: String,
+    /// How long an operation waits at most for the woken machine to answer, in seconds.
+    pub wake_wait: i64,
 }
 
 // ---------------------------
 //   Storage impl
 // ---------------------------
 impl Storage {
+    /// Where its machine answers once awake: a REST server's address, or the host and port of an
+    /// rclone storage on the network (SFTP, FTP, SMB, WebDAV); None for the others.
+    pub fn wake_address(&self) -> Option<(String, u16)> {
+        let from_url = |url: &str| {
+            let (scheme, rest) = url.split_once("://")?;
+            let authority = rest.split(['/', '?', '#']).next()?;
+            let authority = authority.rsplit_once('@').map_or(authority, |(_, a)| a);
+            let default = if scheme == "https" { 443 } else { 80 };
+            if let Some(v6) = authority.strip_prefix('[') {
+                let (host, after) = v6.split_once(']')?;
+                let port = after.strip_prefix(':').map_or(Some(default), |p| p.parse().ok())?;
+                return Some((host.to_string(), port));
+            }
+            match authority.rsplit_once(':') {
+                Some((host, port)) => Some((host.to_string(), port.parse().ok()?)),
+                None => Some((authority.to_string(), default)),
+            }
+        };
+        match self.kind.as_str() {
+            "rest" => from_url(&self.location),
+            "rclone" if self.rclone_type == "webdav" => from_url(self.options.get("url")?),
+            "rclone" => {
+                let default = match self.rclone_type.as_str() {
+                    "sftp" => 22,
+                    "ftp" => 21,
+                    "smb" => 445,
+                    _ => return None,
+                };
+                let host = self.options.get("host")?.clone();
+                let port = self.options.get("port").map_or(Some(default), |p| p.parse().ok())?;
+                Some((host, port))
+            }
+            _ => None,
+        }
+        .filter(|(host, port)| !host.is_empty() && *port > 0)
+    }
+
     /// What restic is given as the repository at path (clean) inside this storage.
     pub fn repo_url(&self, path: &str) -> String {
         match self.kind.as_str() {
@@ -1127,6 +1174,14 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
     }
     let default_concurrent = if kind == "local" { 4 } else { 2 };
     let (limit_from, limit_to) = limit_window_of(&mut check);
+    let wake_mac = check.text("wake_mac", "", false, 17).to_ascii_lowercase();
+    if !wake_mac.is_empty() && crate::wake::parse_mac(&wake_mac).is_none() {
+        check.problem("wake_mac", "mac_invalid", Value::Null);
+    }
+    let wake_broadcast = check.text("wake_broadcast", "", false, 15);
+    if !wake_broadcast.is_empty() && wake_broadcast.parse::<std::net::Ipv4Addr>().is_err() {
+        check.problem("wake_broadcast", "ipv4_invalid", Value::Null);
+    }
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1141,6 +1196,9 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         limit_from,
         limit_to,
         connections: check.number("connections", 0, 0, MAX_CONNECTIONS),
+        wake_mac,
+        wake_broadcast,
+        wake_wait: check.number("wake_wait", WAKE_WAIT_DEFAULT, WAKE_WAIT_MIN, WAKE_WAIT_MAX),
     };
     if check.problems.is_empty() {
         Ok(storage)
@@ -2078,6 +2136,36 @@ mod tests {
         down.limit_to = "18:00".into();
         assert_eq!(download_limit(&down), "08:00,1024K 18:00,off");
         assert_eq!(download_limit(&cloud), "");
+    }
+
+    #[test]
+    fn wake_on_lan() {
+        let make = |data: Value| storage_from_json(&data, "wwww0000", None);
+        let rest = make(json!({"name": "Nas", "kind": "rest", "location": "https://u@nas.lan:8000/x", "wake_mac": "AA:bb:cc:dd:ee:ff", "wake_broadcast": "192.168.1.255", "wake_wait": 60})).unwrap();
+        assert_eq!(
+            (rest.wake_mac.as_str(), rest.wake_broadcast.as_str(), rest.wake_wait),
+            ("aa:bb:cc:dd:ee:ff", "192.168.1.255", 60)
+        );
+        assert_eq!(rest.wake_address(), Some(("nas.lan".to_string(), 8000)));
+        let plain = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/"})).unwrap();
+        assert_eq!((plain.wake_mac.as_str(), plain.wake_wait), ("", WAKE_WAIT_DEFAULT));
+        assert_eq!(plain.wake_address(), Some(("nas.lan".to_string(), 80)));
+        let v6 = make(json!({"name": "Nas", "kind": "rest", "location": "https://[fd00::2]/r"})).unwrap();
+        assert_eq!(v6.wake_address(), Some(("fd00::2".to_string(), 443)));
+        let sftp =
+            make(json!({"name": "S", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.lan"}})).unwrap();
+        assert_eq!(sftp.wake_address(), Some(("nas.lan".to_string(), 22)));
+        let smb =
+            make(json!({"name": "S", "kind": "rclone", "rclone_type": "smb", "options": {"host": "nas.lan", "port": "4445"}}))
+                .unwrap();
+        assert_eq!(smb.wake_address(), Some(("nas.lan".to_string(), 4445)));
+        let dav = make(json!({"name": "D", "kind": "rclone", "rclone_type": "webdav", "options": {"url": "https://dav.lan:8443/remote.php"}})).unwrap();
+        assert_eq!(dav.wake_address(), Some(("dav.lan".to_string(), 8443)));
+        let s3 = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}})).unwrap();
+        assert_eq!(s3.wake_address(), None);
+        let problems = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "wake_mac": "nope", "wake_broadcast": "x", "wake_wait": 5})).unwrap_err();
+        let fields: Vec<&str> = problems.iter().map(|p| p.field.as_str()).collect();
+        assert_eq!(fields, ["wake_mac", "wake_broadcast", "wake_wait"]);
     }
 
     #[test]

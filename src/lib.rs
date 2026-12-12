@@ -43,3 +43,4 @@ pub mod tls;
 pub mod totp;
 pub mod updates;
 pub mod vault;
+pub mod wake;

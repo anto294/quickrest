@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- Storages, Wake-on-LAN: a machine that sleeps (a NAS, a backup server) is woken before each operation on it, and QuickRest waits until it answers on its port (a REST server, SFTP, FTP, SMB, WebDAV), or for a set time when it cannot tell; not again for 10 minutes once awake.
 - A summary of the week where the notifications go, on Mondays at 08:00 unless Settings, Notifications says otherwise (every day, or never): how many backups ran and went well, and each plan that needs a look (its last backup failed, it is late, it never backed up), sent as urgent when one does.
 - `AUDIT_SYSLOG`: every line of the audit also goes to a syslog server, for a SIEM, in the format of RFC 5424, over UDP, TCP or TLS (`tls://host:6514`, the server's certificate checked). Set in `/etc/quickrest/env`, never from the page.
 - Dashboard: each storage that can tell its room (a local folder, an rclone storage whose backend gives its total and free space) shows what is free and, at the pace it grows, in how many days it is full; under 30 days it is an alert. An rclone storage is asked (`rclone about`) after a measure of a repository on it, at most every 6 hours.

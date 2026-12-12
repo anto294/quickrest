@@ -52,6 +52,7 @@ function storageLimits(storage) {
     storage.limit_download ? `↓ ${bytes(storage.limit_download * 1024)}/s` : null,
   ].filter(Boolean);
   if (speeds.length) parts.push(storage.limit_from ? `${speeds.join(" ")} ${storage.limit_from}–${storage.limit_to}` : speeds.join(" "));
+  if (storage.wake_mac) parts.push(t("where.woken"));
   return parts.join(" · ");
 }
 

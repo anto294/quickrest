@@ -34,6 +34,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |
 | `syslog.rs` | The audit sent to a syslog server (`AUDIT_SYSLOG`) |
+| `wake.rs` | Wake-on-LAN of a storage's machine before an operation |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |

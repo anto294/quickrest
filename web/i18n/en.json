@@ -222,6 +222,7 @@
   "error.invalid_json": "The request is not valid JSON.",
   "error.invalid_query": "The request is not valid.",
   "error.invalid_username": "Not a valid username.",
+  "error.ipv4_invalid": "An IPv4 address, as 192.168.1.255.",
   "error.key_change_needed": "Change the key on the plan's page, Repositories tab.",
   "error.key_required": "Enter the key.",
   "error.key_too_short": "At least 12 characters.",
@@ -230,6 +231,7 @@
   "error.location_invalid": "This address is not valid.",
   "error.login_failed": "The service refused the login token: make a new one and try again.",
   "error.login_token_invalid": "This is not a login token: copy it whole, as the service shows it.",
+  "error.mac_invalid": "A MAC address, as aa:bb:cc:dd:ee:ff.",
   "error.method_not_allowed": "Not allowed.",
   "error.name_taken": "This name is taken.",
   "error.network": "The server cannot be reached.",
@@ -1031,6 +1033,13 @@
   "storage.test_failed": "Cannot connect: {error}",
   "storage.test_ok": "Connected: the storage is reachable and ready for backups.",
   "storage.used": "Used",
+  "storage.wake": "Wake-on-LAN",
+  "storage.wake_broadcast": "Broadcast address",
+  "storage.wake_broadcast_help": "Empty: 255.255.255.255. The broadcast address of its network when it is behind a router that forwards it.",
+  "storage.wake_help": "For a machine that sleeps (a NAS, a backup server): QuickRest wakes it before each operation and waits until it answers on its port, or for the time below when it cannot tell (a local folder on a network mount).",
+  "storage.wake_mac": "MAC address",
+  "storage.wake_wait": "Wait at most (seconds)",
+  "storage.wake_wait_help": "How long a waking machine has to answer; the operation goes on after that.",
   "system.checks_ok": "Everything QuickRest needs is in place.",
   "system.disk_free": "{free} free of {total}",
   "system.history_size": "History",
@@ -1113,5 +1122,6 @@
   "where.key": "Key",
   "where.packs": "packs of {size}",
   "where.repository": "Repository",
-  "where.storage": "Storage"
+  "where.storage": "Storage",
+  "where.woken": "woken by Wake-on-LAN"
 }

@@ -107,6 +107,8 @@ pub const RECOVERY: &str = "recovery";
 pub const VERIFY: &str = "verify";
 /// A command of the restic console (params "args", checked by console::check_command).
 pub const COMMAND: &str = "command";
+/// A storage woken this recently is not woken again.
+const WAKE_FRESH: Duration = Duration::from_secs(600);
 /// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
 const SPACE_EVERY: f64 = 6.0 * 3600.0;
 /// The kinds that take a place among max_concurrent.
@@ -462,6 +464,8 @@ pub struct Engine {
     /// Counts the times cached snapshot lists were dropped: a list read before a drop is
     /// never kept after it (see keep_snapshot_list).
     lists: Arc<Mutex<u64>>,
+    /// When each storage with Wake-on-LAN was last woken.
+    woken: Mutex<HashMap<String, std::time::Instant>>,
 }
 
 // ---------------------------
@@ -512,6 +516,7 @@ impl Engine {
             gate: RwLock::new(()),
             sources: OnceLock::new(),
             lists: Arc::new(Mutex::new(0)),
+            woken: Mutex::new(HashMap::new()),
         })
     }
 
@@ -832,6 +837,7 @@ impl Engine {
     async fn run(self: Arc<Self>, op: Arc<Operation>) {
         let work = async {
             self.wait_delay(&op).await?;
+            self.wake(&op).await;
             match op.kind.as_str() {
                 BACKUP => self.backup(&op).await,
                 FORGET => self.forget_op(&op).await,
@@ -1764,6 +1770,39 @@ impl Engine {
         Ok(())
     }
 
+    /// Wake the machine of the operation's storage (Wake-on-LAN), when it has a MAC and was not
+    /// woken in the last WAKE_FRESH, and wait until it answers (at most its wake_wait). A
+    /// machine that does not answer is logged; the operation goes on and fails if it must.
+    async fn wake(&self, op: &Operation) {
+        let config = self.store.config();
+        let Some(storage) = config.repo(&op.repo).and_then(|r| config.storage(&r.storage)).cloned() else {
+            return;
+        };
+        let Some(mac) = crate::wake::parse_mac(&storage.wake_mac) else {
+            return;
+        };
+        if lock(&self.woken).get(&storage.id).is_some_and(|at| at.elapsed() < WAKE_FRESH) {
+            return;
+        }
+        let broadcast = storage.wake_broadcast.parse().unwrap_or(std::net::Ipv4Addr::BROADCAST);
+        if let Err(err) = crate::wake::send(mac, broadcast) {
+            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_RESTIC);
+            return;
+        }
+        self.log(op, &format!("Waking {} ({})", storage.name, storage.wake_mac), SOURCE_RESTIC);
+        let wait = Duration::from_secs(u64::try_from(storage.wake_wait).unwrap_or(0));
+        if crate::wake::wait_for(storage.wake_address(), wait, &op.cancel).await {
+            lock(&self.woken).insert(storage.id.clone(), std::time::Instant::now());
+            self.log(op, &format!("{} is awake", storage.name), SOURCE_RESTIC);
+        } else {
+            self.log(
+                op,
+                &format!("{} did not answer within {}s", storage.name, storage.wake_wait),
+                SOURCE_RESTIC,
+            );
+        }
+    }
+
     /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
     async fn prune(&self, op: &Operation) -> OpResult<()> {
         let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
@@ -2493,6 +2532,27 @@ mod tests {
             other.push_log(&n.to_string(), false);
         }
         assert!(!other.summary.contains_key("log_dropped"));
+    }
+
+    /// A storage with Wake-on-LAN is woken before an operation, then not again for WAKE_FRESH.
+    #[tokio::test]
+    async fn wakes_the_storage_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, _) = setup(dir.path()).await;
+        let storage = engine.store.config().repo(&repo).unwrap().storage.clone();
+        let mut data = serde_json::to_value(engine.store.config().storage(&storage).unwrap()).unwrap();
+        data["wake_mac"] = json!("02:00:00:00:00:01");
+        data["wake_broadcast"] = json!("127.0.0.1");
+        data["wake_wait"] = json!(10);
+        engine.store.save_storage(Some(&storage), &data).await.unwrap();
+        let first = run(&engine, UNLOCK, &repo, None, Value::Null).await;
+        let log = first.with_log()["log"].to_string();
+        assert!(
+            log.contains("Waking disk (02:00:00:00:00:01)") && log.contains("disk is awake"),
+            "{log}"
+        );
+        let again = run(&engine, UNLOCK, &repo, None, Value::Null).await;
+        assert!(!again.with_log()["log"].to_string().contains("Waking"));
     }
 
     #[test]

@@ -227,6 +227,18 @@ function storageForm(kind, existing, onsaved) {
       named("limit_to", field(t("storage.limit_to"), to))));
   const limitsSet = storage.limit_upload || storage.limit_download || storage.connections || storage.limit_from;
   if (shownOption(!limitsSet)) root.append(limits);
+  // Wake-on-LAN: a machine that sleeps is woken before each operation (none for a cloud).
+  const wakeMac = textInput(storage.wake_mac || "", { placeholder: "aa:bb:cc:dd:ee:ff", spellcheck: "false" });
+  const wakeBroadcast = textInput(storage.wake_broadcast || "", { placeholder: "255.255.255.255", spellcheck: "false" });
+  const wakeWait = numberInput(storage.wake_wait || 120, 10, 900);
+  const wake = el("details", { class: "advanced" }, el("summary", { text: t("storage.wake") }),
+    el("p", { class: "muted small", text: t("storage.wake_help") }),
+    el("div", { class: "grid-fields" },
+      named("wake_mac", field(t("storage.wake_mac"), wakeMac)),
+      named("wake_broadcast", field(t("storage.wake_broadcast"), wakeBroadcast, t("storage.wake_broadcast_help"))),
+      named("wake_wait", field(t("storage.wake_wait"), wakeWait, t("storage.wake_wait_help")))));
+  const lan = !isRclone || ["sftp", "ftp", "smb", "webdav", "nfs"].includes(kind.type);
+  if (lan && shownOption(!storage.wake_mac)) root.append(wake);
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = {
       name: name.value.trim(),
@@ -237,6 +249,9 @@ function storageForm(kind, existing, onsaved) {
       limit_from: from.value,
       limit_to: to.value,
       connections: Number(connections.value) || 0,
+      wake_mac: wakeMac.value.trim(),
+      wake_broadcast: wakeBroadcast.value.trim(),
+      wake_wait: Number(wakeWait.value) || 120,
       secrets: {},
     };
     if (location) documentToSend.location = location.value.trim();
