@@ -301,6 +301,7 @@ p {
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-size: 0.88em;
+  overflow-wrap: break-word;
 }
 
 .ok {
@@ -1133,6 +1134,13 @@ button.menu {
   grid-template-columns: minmax(0, 1fr) 7rem;
   align-items: start;
   gap: 0.8rem;
+}
+
+/* On a phone the port narrower (five digits fit): the host's name keeps the room. */
+@media (max-width: 640px) {
+  .host-port {
+    grid-template-columns: minmax(0, 1fr) 5.5rem;
+  }
 }
 
 /* A choice of a few among fields: as wide as its choices, not as the column. */
@@ -1983,7 +1991,9 @@ details > summary {
   padding-inline-start: 1.1rem;
   color: var(--muted);
   font-size: 0.85rem;
-  columns: 2;
+  /* Two columns where each date fits (one on a phone), the bullets clear of the dates before. */
+  columns: 2 13rem;
+  column-gap: 2.2rem;
 }
 
 .presets {
@@ -3779,6 +3789,14 @@ details.more > summary .more-title {
   grid-template-columns: minmax(11rem, max-content) 1fr;
 }
 
+/* On a phone the names take at most two fifths of the row, wrapped: the values keep room. */
+@media (max-width: 640px) {
+  dl.facts,
+  .setting-group dl.facts {
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
+  }
+}
+
 .inline-fields {
   display: flex;
   align-items: center;
@@ -3787,9 +3805,16 @@ details.more > summary .more-title {
   gap: 0.5rem;
 }
 
+/* A path or a name in a setting's text breaks where it must, never wider than the row. */
+.setting-control .mono,
+.setting-text .mono {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 @media (max-width: 640px) {
   .setting-row {
-    grid-template-columns: 1fr;
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .setting-control,
