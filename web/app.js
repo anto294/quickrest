@@ -232,6 +232,7 @@ async function render() {
   if (!STATE.config) return;
   await VIEWS[STATE.route.name](view);
   markChanges(view);
+  rememberPage(location.hash || "#/", document.getElementById("title").textContent);
   approvalsBanner();
   deletionsBanner();
 }

@@ -853,6 +853,7 @@
   "palette.page": "Page",
   "palette.placeholder": "A page, a plan, a storage, an action…",
   "palette.plan": "Plan",
+  "palette.recent": "Recent",
   "palette.run": "Back up {name} now",
   "palette.storage": "Storage",
   "palette.title": "Go to",

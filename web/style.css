@@ -3982,6 +3982,10 @@ body.login-page {
   width: min(36rem, 80vw);
 }
 
+.palette > input {
+  width: 100%;
+}
+
 .palette-list {
   list-style: none;
   margin: 0;

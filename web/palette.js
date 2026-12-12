@@ -34,13 +34,50 @@ function paletteEntries() {
     if (STATE.config.settings.global_key_set && STATE.config.repos.length) action(t("action.save_kit"), "shield", () => showRecoveryKit());
   }
   for (const plan of STATE.config.plans) {
-    entries.push({ label: plan.name, hint: t("palette.plan"), icon: "plans", run: () => go(`plans/${plan.id}`) });
+    entries.push({ label: plan.name, hint: t("palette.plan"), icon: "plans", plan: plan.id, run: () => go(`plans/${plan.id}`) });
     if (can("run")) action(t("palette.run", { name: plan.name }), "play", () => queue(`/api/v1/plans/${plan.id}/run`));
   }
   for (const storage of STATE.config.storages) {
     entries.push({ label: storage.name, hint: t("palette.storage"), icon: "storage", run: () => go(`storages/${storage.id}`) });
   }
   return entries;
+}
+
+// The pages opened last in this browser, kept for the palette.
+const RECENT_KEY = "recent-pages";
+// How many it keeps.
+const RECENT_KEPT = 5;
+
+// Remember the page shown (its address and title) as the most recent one.
+function rememberPage(hash, label) {
+  if (!label) return;
+  try {
+    const kept = JSON.parse(localStorage.getItem(RECENT_KEY) || "[]").filter((p) => p.hash !== hash);
+    localStorage.setItem(RECENT_KEY, JSON.stringify([{ hash, label }, ...kept].slice(0, RECENT_KEPT)));
+  } catch {
+    // Nothing to keep it in: the palette shows no recent page.
+  }
+}
+
+// The pages opened last, but the one shown now.
+function recentPages() {
+  try {
+    return JSON.parse(localStorage.getItem(RECENT_KEY) || "[]").filter((p) => p.hash !== location.hash);
+  } catch {
+    return [];
+  }
+}
+
+// With nothing typed: the plans that need a look first, then the pages opened last, then
+// every other entry.
+function paletteStart(entries) {
+  const failing = entries.filter((e) => e.plan && ["failing", "late"].includes(boardPlan(e.plan).state));
+  const recent = recentPages().map((p) => ({ label: p.label, hint: t("palette.recent"), icon: "history", run: () => {
+    location.hash = p.hash;
+  } }));
+  const first = [...failing, ...recent];
+  const labels = new Set(first.map((e) => e.label));
+  return [...first, ...entries.filter((e) => !labels.has(e.label) || e.hint === t("palette.action"))];
 }
 
 // A text without case or accents, to compare.
@@ -74,7 +111,7 @@ function openPalette() {
     entry.run();
   };
   const draw = () => {
-    shown = paletteMatches(entries, input.value).slice(0, PALETTE_SHOWN);
+    shown = (input.value.trim() ? paletteMatches(entries, input.value) : paletteStart(entries)).slice(0, PALETTE_SHOWN);
     current = Math.min(current, Math.max(0, shown.length - 1));
     clear(list);
     if (!shown.length) list.append(el("li", { class: "muted palette-empty", text: t("palette.none") }));
@@ -89,7 +126,7 @@ function openPalette() {
           current = i;
           draw();
         },
-      }, icon(entry.icon), el("span", { class: "palette-label", text: entry.label }), el("small", { class: "muted", text: entry.hint })));
+      }, icon(entry.icon), el("span", { class: "palette-label", text: entry.label }), entry.plan ? stateChip(entry.plan) : null, el("small", { class: "muted", text: entry.hint })));
     });
   };
   input.addEventListener("input", () => {
