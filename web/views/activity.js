@@ -29,28 +29,55 @@ function exportOperations(ops) {
   saveFile(csvText([head, ...rows]), datedName("quickrest-activity", "csv"), "text/csv");
 }
 
-// The operations, a page at a time; the finished ones can be chosen and removed, the ones loaded exported.
+// The states an operation's filter offers.
+const OPERATION_STATES = ["success", "warning", "failed", "cancelled", "interrupted", "running", "queued"];
+
+// The operations, a page at a time, filtered by kind, result and plan among those loaded;
+// the finished ones can be chosen and removed (the bar for it shows once one is), the ones
+// loaded exported.
 async function operationsPane(pane) {
   const body = el("div");
   const more = button(t("action.load_more"), () => load(), "secondary");
   const selected = new Set();
+  const filter = { kind: "", status: "", plan: "" };
   const removeChosen = button(t("action.remove_from_history"), async () => {
     if (!(await removeOperations([...selected]))) return;
     all = all.filter((op) => !selected.has(op.id));
     selected.clear();
     draw();
   }, "secondary small danger", "trash");
-  const chosen = el("span", { class: "muted small" });
-  const exportAll = button(t("action.export_csv"), () => exportOperations(all), "secondary small", "download");
-  // Removing from the history and the CSV are of advanced mode.
-  const toolbar = el("div", { class: "actions start" }, can("admin") ? removeChosen : null, chosen, el("span", { class: "spacer" }), exportAll);
-  toolbar.hidden = !advancedMode();
+  const chosen = el("span", { class: "muted small grow" });
+  const exportAll = button(t("action.export_csv"), () => exportOperations(shown()), "secondary small", "download");
+  const pick = (key, options) => select([["", t(`activity.filter_${key}_all`)], ...options], "", { "aria-label": t(`activity.filter_${key}`), onchange: (e) => {
+    filter[key] = e.target.value;
+    draw();
+  } });
+  const kinds = () => [...new Set(all.map((op) => op.kind))].sort().map((k) => [k, t(`kind.${k}`)]);
+  let kindSelect = pick("kind", []);
+  const filters = el("div", { class: "list-tools" },
+    kindSelect,
+    pick("status", OPERATION_STATES.map((st) => [st, t(`status.${st}`)])),
+    pick("plan", (STATE.config.plans || []).map((p) => [p.id, p.name])),
+    el("span", { class: "spacer" }),
+    // The CSV is of advanced mode.
+    advancedMode() ? exportAll : null);
+  // Removing from the history is of advanced mode, for admins.
+  const bar = el("div", { class: "actions chosen-actions", hidden: true }, chosen, removeChosen);
   const counted = () => {
-    removeChosen.disabled = !selected.size;
+    bar.hidden = !selected.size;
     chosen.textContent = selected.size ? t("operation.chosen", { count: selected.size }) : "";
   };
+  const shown = () => all.filter((op) => (!filter.kind || op.kind === filter.kind) && (!filter.status || op.status === filter.status) && (!filter.plan || op.plan === filter.plan));
   const draw = () => {
-    clear(body).append(operationsTable(all, advancedMode() ? selected : null, counted));
+    // The kinds offered are those loaded so far.
+    const fresh = pick("kind", kinds());
+    fresh.value = filter.kind;
+    kindSelect.replaceWith(fresh);
+    kindSelect = fresh;
+    const ops = shown();
+    clear(body).append(all.length && !ops.length
+      ? empty("activity", t("activity.filter_none"))
+      : operationsTable(ops, advancedMode() && can("admin") ? selected : null, counted));
     counted();
   };
   let before = 0;
@@ -68,7 +95,7 @@ async function operationsPane(pane) {
     more.hidden = answer.data.length < 100;
     draw();
   };
-  pane.append(toolbar, body, el("div", { class: "actions" }, more));
+  pane.append(filters, bar, body, el("div", { class: "actions" }, more));
   await load();
 }
 
@@ -201,7 +228,8 @@ async function logPane(pane) {
 
 VIEWS.activity = async (view) => {
   setHeader(t("nav.activity"));
-  view.append(runningCard());
+  // What runs now shows only while something does.
+  view.append(runningCard(() => true));
   view.append(card(null, null, tabs([
     ["operations", t("activity.operations"), operationsPane],
     ["calendar", t("activity.calendar"), calendarPane],

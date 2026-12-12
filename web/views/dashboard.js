@@ -177,16 +177,18 @@ function operationsTable(ops, selected = null, onselect = null) {
     box.checked = selected.has(op.id);
     return el("td", { class: "pick" }, box);
   };
-  const headers = [t("operation.kind"), t("operation.target"), t("operation.status"), t("operation.when"), t("operation.duration")];
+  // The kind, the time and the duration as narrow as they are; the room goes to the target
+  // and the result.
+  const headers = [[t("operation.kind"), "fit"], [t("operation.target"), ""], [t("operation.status"), ""], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]];
   const table = el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, selected ? el("th") : null, headers.map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, selected ? el("th", { class: "fit" }) : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
       pick(op),
-      el("td", { text: t(`kind.${op.kind}`) }),
+      el("td", { class: "fit", text: t(`kind.${op.kind}`) }),
       el("td", { text: op.plan ? planName(op.plan) : repoName(op.repo) }),
       el("td", {}, statusBadge(op.status), op.error_code ? el("small", { class: "muted block", text: t(`error.${op.error_code}`) }) : null),
-      el("td", { title: when(op.started || op.queued), text: relative(op.started || op.queued) }),
-      el("td", { text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
+      el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }),
+      el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
   return el("div", { class: "table-scroll" }, table);
 }
 

@@ -1247,6 +1247,12 @@ table.list {
   font-size: 0.9rem;
 }
 
+/* A column as narrow as what it holds (a kind, a time, a duration): the room goes to the others. */
+.list .fit {
+  width: 1%;
+  white-space: nowrap;
+}
+
 .list th {
   text-align: start;
   color: var(--muted);
