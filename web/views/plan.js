@@ -127,15 +127,19 @@ function planFacts(plan) {
       : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
   // The objective, and whether it is kept now (a backup started within it).
-  const objective = plan.rpo_hours ? `${t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) })}${board.rpo_met === false ? ` · ${t("plan.rpo_missed")}` : board.rpo_met ? ` · ${t("plan.rpo_met")}` : ""}` : null;
-  const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, objective, zoneText()].filter(Boolean).join(" · ");
+  // Out of it is said in amber, as the plans' list says it.
+  const objective = plan.rpo_hours ? [t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }),
+    board.rpo_met === false ? el("span", { class: "warn-text", text: t("plan.rpo_missed") }) : board.rpo_met ? t("plan.rpo_met") : null] : [];
+  const noteParts = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, ...objective, zoneText()].filter(Boolean);
+  const whenNote = el("span", {}, ...noteParts.flatMap((part, i) => (i ? [" · ", part] : [part])));
   // A storage that refuses deletions keeps every snapshot: neither retention nor prune run here.
   const keptAll = appendOnlyRepo(plan.id);
+  // Each task of maintenance a row: its name, then when it runs.
   const checks = [
-    plan.verify_schedule ? `${t("kind.verify")}: ${describeSchedule(plan.verify_schedule)}` : null,
-    plan.check_schedule ? `${t("kind.check")}: ${describeSchedule(plan.check_schedule)}` : null,
-    keptAll ? `${t("kind.prune")}: ${t("plan.pruned_by_server")}`
-      : plan.prune_schedule ? `${t("kind.prune")}: ${describeSchedule(plan.prune_schedule)}${plan.prune_budget ? ` (${t("plan.prune_budget_is", { n: number(plan.prune_budget) })})` : ""}` : null,
+    plan.verify_schedule ? [t("kind.verify"), describeSchedule(plan.verify_schedule)] : null,
+    plan.check_schedule ? [t("kind.check"), describeSchedule(plan.check_schedule)] : null,
+    keptAll ? [t("kind.prune"), t("plan.pruned_by_server")]
+      : plan.prune_schedule ? [t("kind.prune"), `${describeSchedule(plan.prune_schedule)}${plan.prune_budget ? ` (${t("plan.prune_budget_is", { n: number(plan.prune_budget) })})` : ""}`] : null,
   ].filter(Boolean);
   const saved = board.uncompressed > board.size ? Math.round((1 - board.size / board.uncompressed) * 100) : 0;
   const mode = t("plan.compression_is", { mode: t(`plan.compression_${plan.compression}`) });
@@ -146,7 +150,7 @@ function planFacts(plan) {
     factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), keptAll && plan.forget ? t("plan.retention_append_only") : null),
-    factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? checks[0] : t("plan.no_checks"), checks.slice(1).join(" · ")),
+    factCard(plan, advancedMode() ? "checks" : null, t("plan.checks"), checks.length ? el("div", { class: "fact-rows" }, checks.map(([kind, when]) => factRow(kind, when))) : t("plan.no_checks"), null),
     factCard(plan, null, t("plan.size"), board.size ? bytes(board.size) : t("plan.size_unknown"), sizeNote));
   grid.files = files;
   return grid;
@@ -173,7 +177,9 @@ function planCharts(ops) {
     { label: t("plan.size_stored"), values: backups.map((o) => o.summary.repo_size ?? null) },
     { label: t("plan.size_raw"), values: backups.map((o) => o.summary.repo_uncompressed ?? null) },
   ], t("plan.repo_size"));
-  const added = stackedBars(backups.slice(-ADDED_SHOWN).map((o) => ({ label: when(o.ended), parts: { added: Math.max(1, Math.round((o.summary.data_added || 0) / 1048576)) } })), [["added", t("plan.data_added_mib"), "fill-accent"]], t("plan.data_added_mib"));
+  // Named as the size's line names them: the day, or the hour when all are on one day.
+  const shownLabels = labels.slice(-ADDED_SHOWN);
+  const added = stackedBars(backups.slice(-ADDED_SHOWN).map((o, i) => ({ label: shownLabels[i], tip: when(o.ended), parts: { added: o.summary.data_added || 0 } })), [["added", t("plan.data_added"), "fill-accent"]], t("plan.data_added"), bytes);
   return [card(t("plan.repo_size"), null, size), card(t("plan.data_added_title"), null, added)];
 }
 
@@ -283,7 +289,7 @@ async function snapshotsPane(pane, plan) {
           el("td", { text: bytes(s.total_bytes_processed) }),
           el("td", { class: "row-actions" },
             deletion && !deletion.kept_by && can("run") ? button(t("action.keep"), () => keepDeletions([deletion.id], load), "secondary small", "shield") : null,
-            previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "link small") : null,
+            previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "secondary small", "file") : null,
             can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
       })));
     body.append(el("div", { class: "table-scroll" }, table));

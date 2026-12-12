@@ -828,6 +828,11 @@ body.app.nav-collapsed {
   }
 }
 
+/* The state of a plan by its name only once the page's own line of state is under the bar. */
+.topbar:not(.scrolled) .crumb .state {
+  display: none;
+}
+
 .topbar h1:focus {
   outline: none;
 }

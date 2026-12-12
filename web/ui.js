@@ -797,10 +797,12 @@ function tabs(list, chosen, onchoose) {
 //   Charts
 // ---------------------------
 
-// Stacked bars: columns [{label, parts: {key: n}}], keys [[key, label, class]]. The newest
+// Stacked bars: columns [{label, tip?, parts: {key: n}}] (tip: a longer name for the tooltip),
+// keys [[key, label, class]]. The newest
 // column is on the right, as on a time line: with few columns the room on the left stays
-// empty. The tallest total is written over the chart; each column has its values in a tooltip.
-function stackedBars(columns, keys, title) {
+// empty. The tallest total is written over the chart; each column has its values in a tooltip,
+// written by format. A part too small to see keeps a sliver, so it is not taken for nothing.
+function stackedBars(columns, keys, title, format = number) {
   const height = 120;
   const width = Math.max(columns.length * 14, 140);
   const offset = width - columns.length * 14;
@@ -810,13 +812,13 @@ function stackedBars(columns, keys, title) {
   chart.append(svg("line", { x1: 0, x2: width, y1: 6, y2: 6, class: "grid" }));
   columns.forEach((column, i) => {
     let y = height;
-    const tip = [column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${number(column.parts[k])}`)].join("\n");
+    const tip = [column.tip || column.label, ...keys.filter(([k]) => column.parts[k]).map(([k, label]) => `${label}: ${format(column.parts[k])}`)].join("\n");
     const x = offset + i * 14;
     const group = svg("g", { class: "bar" }, svg("title", { text: tip }), svg("rect", { x, y: 0, width: 14, height, class: "hit" }));
     for (const [k, , cls] of keys) {
       const n = column.parts[k] || 0;
       if (!n) continue;
-      const h = (n / max) * (height - 6);
+      const h = Math.max(2, (n / max) * (height - 6));
       y -= h;
       group.append(svg("rect", { x: x + 2, y, width: 10, height: h, rx: 2, class: cls }));
     }
@@ -827,7 +829,7 @@ function stackedBars(columns, keys, title) {
   const axis = columns.length ? el("div", { class: "axis-labels" }, el("span", { text: columns.length > 1 ? columns[0].label : "" }), el("span", { text: columns[columns.length - 1].label })) : null;
   // The labels under the bars, not under the empty room on their left.
   if (axis) axis.style.paddingInlineStart = `${((offset / width) * 100).toFixed(1)}%`;
-  return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: number(max) }), chart, axis, legend);
+  return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: format(max) }), chart, axis, legend);
 }
 
 // Lines over days: series [{label, values: [n|null], dashed?}] over labels. The first series is

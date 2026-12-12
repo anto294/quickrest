@@ -983,7 +983,7 @@
   "plan.count_all": "{n} plans",
   "plan.count_all_one": "{n} plan",
   "plan.count_shown": "{n} of {total}",
-  "plan.data_added_mib": "Data added (MiB)",
+  "plan.data_added": "Data added",
   "plan.data_added_title": "Added by each backup",
   "plan.delete_text": "The plan goes; its backups stay in the storage, and can be brought back.",
   "plan.delete_title": "Delete {name}?",
