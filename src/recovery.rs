@@ -159,6 +159,16 @@ pub fn bundle(config: &Config, vault: &Vault, host: &str) -> Value {
             "healthchecks": healthchecks,
         },
     });
+    // Only when some plan has one: the bundles of installs without databases stay as they were.
+    let db_passwords: serde_json::Map<String, Value> = config
+        .plans
+        .iter()
+        .filter(|p| !vault.db_password(&p.id).is_empty())
+        .map(|p| (p.id.clone(), json!(vault.db_password(&p.id))))
+        .collect();
+    if !db_passwords.is_empty() {
+        bundle["secrets"]["db_passwords"] = Value::Object(db_passwords);
+    }
     bundle["fingerprint"] = json!(fingerprint(&bundle));
     bundle
 }

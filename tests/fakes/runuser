@@ -1,0 +1,11 @@
+#!/usr/bin/env python3
+"""A fake runuser for the tests: runuser -u USER -- PROGRAM ARGS runs PROGRAM, noting USER."""
+
+import os
+import sys
+
+args = sys.argv[1:]
+user = args[1]
+rest = args[args.index("--") + 1:]
+print(f"-- as {user}", flush=True)
+os.execv(rest[0], rest)

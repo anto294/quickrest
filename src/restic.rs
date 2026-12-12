@@ -57,6 +57,9 @@ static SNAPSHOT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^(?:[0-9a-f]{
 /// user:password@ in an address restic prints back (rest:https://user:pass@host/).
 static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/@\s]+@").expect("a valid pattern"));
 
+/// How long a dump may still run once restic ended.
+const FEED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
 // ---------------------------
 //   code_of
 // ---------------------------
@@ -534,6 +537,61 @@ impl Restic {
             .spawn_with(target, args, None, false, Path::new("/"), Some(binds))
             .map_err(|err| ResticError::new(&format!("cannot start restic: {err}"), "snapshot_failed"))?;
         self.run_spawned(running, redact, on_json, on_text, false, cancel).await
+    }
+
+    /// Run restic like run (stdout not kept, no source) with what dump writes on its stdin
+    /// (backup --stdin). stdin is closed only after a dump that ended well; when the dump
+    /// fails restic is stopped first, so it saves nothing, and the dump's error is given.
+    pub async fn run_fed(
+        &self,
+        target: &Target,
+        args: &[String],
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
+        dump: &crate::dbdump::Command,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut running, redact) = self
+            .spawn_with(target, args, None, true, Path::new("/"), None)
+            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        let stdin = running.child().stdin.take().expect("piped");
+        let abort = cancel.child_token();
+        let stop = abort.clone();
+        let dump = dump.clone();
+        let mut feeder = tokio::spawn(async move {
+            match crate::dbdump::feed(&dump, stdin).await {
+                Ok((_, stdin)) => {
+                    drop(stdin);
+                    Ok(())
+                }
+                Err((err, stdin)) => {
+                    // restic is stopped while its stdin is still open: it never sees an end.
+                    stop.cancel();
+                    Err((err, stdin))
+                }
+            }
+        });
+        let outcome = self.run_spawned(running, redact, on_json, on_text, false, &abort).await;
+        // A dump that gives nothing more after restic ended is stopped (dropped, it is killed).
+        let fed = if let Ok(Ok(fed)) = tokio::time::timeout(FEED_WAIT, &mut feeder).await {
+            fed.map_err(|(err, _)| err)
+        } else {
+            feeder.abort();
+            Err(crate::dbdump::DumpError {
+                code: "dump_failed",
+                text: "the dump did not end with restic".into(),
+            })
+        };
+        // The dump's error when it is why restic stopped; restic's own when it ended by itself
+        // (a wrong password: then the dump only saw restic stop reading).
+        let stopped_for_dump = match &outcome {
+            Err(err) => err.is_cancelled(),
+            Ok(outcome) => outcome.exit_code == EXIT_OK,
+        };
+        match fed {
+            Err(err) if stopped_for_dump && !cancel.is_cancelled() => Err(ResticError::new(&err.text, err.code)),
+            _ => outcome,
+        }
     }
 
     /// Follow a restic started by spawn to its end: see run.

@@ -117,6 +117,9 @@ struct State {
     load_problems: Vec<Problem>,
 }
 
+/// The longest password of a database.
+const MAX_DB_PASSWORD: usize = 1024;
+
 // ---------------------------
 //   Store
 // ---------------------------
@@ -141,6 +144,8 @@ pub struct Store {
     swaps: AtomicU64,
     /// The programs and mount table of filesystem snapshots, when not the system's (tests).
     snapshot_tools: std::sync::OnceLock<crate::fssnap::Tools>,
+    /// The programs of database dumps, when not the system's (tests).
+    dump_programs: std::sync::OnceLock<crate::dbdump::Programs>,
 }
 
 // ---------------------------
@@ -212,6 +217,7 @@ impl Store {
             save_lock: tokio::sync::Mutex::new(()),
             swaps: AtomicU64::new(0),
             snapshot_tools: std::sync::OnceLock::new(),
+            dump_programs: std::sync::OnceLock::new(),
         }
     }
 
@@ -295,6 +301,19 @@ impl Store {
         let _ = self.snapshot_tools.set(tools);
     }
 
+    /// The programs database dumps run.
+    pub fn dump_programs(&self) -> crate::dbdump::Programs {
+        self.dump_programs
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::dbdump::Programs::system)
+    }
+
+    /// Dump databases with other programs (tests).
+    pub fn set_dump_programs(&self, programs: crate::dbdump::Programs) {
+        let _ = self.dump_programs.set(programs);
+    }
+
     /// The file of the certificates a storage trusts besides the system's, "" for none.
     pub fn ca_file(&self, storage: &config::Storage) -> String {
         if storage.ca_cert.is_empty() {
@@ -372,6 +391,7 @@ impl Store {
                         .unwrap_or_default();
                 data["problems"] = json!(problems);
                 data["healthcheck_set"] = json!(!vault.healthcheck_url(&plan.id).is_empty());
+                data["db_password_set"] = json!(!vault.db_password(&plan.id).is_empty());
                 data
             })
             .collect();
@@ -633,6 +653,9 @@ impl Store {
             if let Some(url) = secrets["healthchecks"][&plan.id].as_str() {
                 change.plans.insert(plan.id.clone(), Some(url.to_string()));
             }
+            if let Some(password) = secrets["db_passwords"][&plan.id].as_str() {
+                change.db_passwords.insert(plan.id.clone(), Some(password.to_string()));
+            }
         }
         let mut missing = Vec::new();
         for repo in restored.repos.iter().filter(|r| r.own_key) {
@@ -830,6 +853,19 @@ impl Store {
                 }
             }
         }
+        // The database's password: null or missing keeps it, "" removes it; none for a plan
+        // without a database.
+        let db_password = match data.get("db_password") {
+            _ if plan.as_ref().is_some_and(|p| !p.database.is_set()) => Some(String::new()),
+            None | Some(Value::Null) => None,
+            Some(Value::String(text)) if text.chars().count() <= MAX_DB_PASSWORD && crate::text::printable(text) => {
+                Some(text.clone())
+            }
+            Some(_) => {
+                problems.push(Problem::new("db_password", "text_invalid", json!({"limit": MAX_DB_PASSWORD})));
+                None
+            }
+        };
         let mut change = Change::default();
         if let Some(plan) = &plan {
             let (keys, found) = plan_keys(plan, old.as_ref(), data, &vault);
@@ -852,6 +888,7 @@ impl Store {
         if health.is_some() {
             change.plans.insert(plan.id.clone(), health);
         }
+        change.db_passwords.insert(plan.id.clone(), db_password);
         self.save(next, change, None).await?;
         Ok(plan)
     }
@@ -1126,6 +1163,16 @@ pub mod tests {
         let store = store_in(&dir.path().join("a"));
         let disk = local_storage(&store, &dir.path().join("a"), "disk").await;
         let shared = plan_on(&store, &dir.path().join("a"), &disk, "one", json!({})).await;
+        let before = crate::recovery::bundle(&store.config(), &store.vault(), "h");
+        assert!(before["secrets"].get("db_passwords").is_none());
+        let db = plan_on(
+            &store,
+            &dir.path().join("a"),
+            &disk,
+            "db",
+            json!({"name": "Db", "database": {"kind": "postgresql"}, "db_password": "db-pw"}),
+        )
+        .await;
         let own = plan_on(
             &store,
             &dir.path().join("a"),
@@ -1140,8 +1187,9 @@ pub mod tests {
         let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
         let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
         let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys).await.unwrap();
-        assert_eq!(summary["plans"], 2);
+        assert_eq!(summary["plans"], 3);
         assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
+        assert_eq!(fresh.vault().db_password(&db.id), "db-pw");
         let config = fresh.config();
         assert!(config.storage(&temporary).is_none());
         assert!(config.plan(&shared.id).is_some());

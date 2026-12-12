@@ -48,6 +48,10 @@ use crate::{cron, notify, providers, random, text};
 pub const REST_ENV: &[&str] = &["RESTIC_REST_USERNAME", "RESTIC_REST_PASSWORD"];
 /// The kinds of storage.
 pub const STORAGE_KINDS: &[&str] = &["local", "rest", "rclone"];
+/// The databases a plan can dump.
+pub const DB_KINDS: &[&str] = &["postgresql", "mysql", "mariadb"];
+/// Where a database runs: this machine (""), or a container of Docker or Podman.
+pub const DB_RUNTIMES: &[&str] = &["", "docker", "podman"];
 /// restic's compression modes.
 const COMPRESSION: &[&str] = &["auto", "off", "max"];
 /// The notification formats.
@@ -162,6 +166,12 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 });
 /// A host name or an IPv4 address.
 static HOST: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"));
+/// A database, a database user, a container: what a dump names, never an option (no leading -).
+static DB_NAME: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}"));
+/// A user of this machine a dump runs as (runuser).
+static OS_USER: LazyLock<Regex> = LazyLock::new(|| whole("[a-z_][a-z0-9_-]{0,31}"));
+/// Where a database server is: a host name, an IPv4 or IPv6 address, or the folder of its socket.
+static DB_HOST: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9][A-Za-z0-9.:-]{0,252}|/[A-Za-z0-9._/-]{1,200}"));
 /// --read-data-subset.
 static SUBSET: LazyLock<Regex> =
     LazyLock::new(|| whole(r"[0-9]{1,3}(?:\.[0-9]{1,3})?%|[1-9][0-9]{0,4}/[1-9][0-9]{0,4}|\*/[1-9][0-9]{0,2}"));
@@ -654,6 +664,53 @@ pub struct Hooks {
 }
 
 // ---------------------------
+//   Database
+// ---------------------------
+/// The database a plan dumps into its repository (its password is in the vault); kind ""
+/// for a plan of folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Database {
+    /// One of DB_KINDS, or "".
+    pub kind: String,
+    /// One of DB_RUNTIMES: "" runs the dump program of this machine, docker or podman the one
+    /// in container.
+    pub runtime: String,
+    /// The container (docker, podman).
+    pub container: String,
+    /// The server: a host, or its socket's folder; "" for the program's own.
+    pub host: String,
+    /// Its port, 0 for the program's own.
+    pub port: i64,
+    /// The user the dump logs in as, "" for the program's own.
+    pub user: String,
+    /// The database, "" for all of them.
+    pub name: String,
+    /// The user of this machine (or of the container) the dump runs as, "" for root: a
+    /// PostgreSQL server lets its own user in without a password.
+    pub os_user: String,
+}
+
+// ---------------------------
+//   Database impl
+// ---------------------------
+impl Database {
+    /// Whether the plan dumps a database.
+    pub fn is_set(&self) -> bool {
+        !self.kind.is_empty()
+    }
+
+    /// The name of the dump in the snapshots: the same at every backup, so each finds its parent.
+    pub fn file_name(&self) -> String {
+        let name = if self.name.is_empty() { "all-databases" } else { &self.name };
+        if self.container.is_empty() {
+            format!("{}-{name}.sql", self.kind)
+        } else {
+            format!("{}-{}-{name}.sql", self.kind, self.container)
+        }
+    }
+}
+
+// ---------------------------
 //   Plan
 // ---------------------------
 /// What to back up, where, when, and how long to keep it.
@@ -710,6 +767,8 @@ pub struct Plan {
     pub one_file_system: bool,
     /// Read the folders from a snapshot of their filesystem (ZFS, btrfs) taken just before.
     pub fs_snapshot: bool,
+    /// The database it dumps instead of folders (kind "" for none).
+    pub database: Database,
     /// --exclude-larger-than.
     pub exclude_larger_than: String,
     /// Tags of its snapshots, besides the plan's own.
@@ -1490,10 +1549,15 @@ pub fn plan_from_json(
     } else {
         String::new()
     };
+    let database = database_of(data.get("database"), &mut check);
+    if database.is_set() && from_storage {
+        check.problem("database", "source_one", Value::Null);
+    }
     let mut paths: Vec<String> = Vec::new();
-    // A plan backing up a storage has no folders of this machine: its paths are not read.
-    let raw_paths: &[Value] = if from_storage { &[] } else { check.items("paths", MAX_PATHS) };
-    if raw_paths.is_empty() && !from_storage {
+    // A plan backing up a storage or a database has no folders of this machine: its paths are not read.
+    let no_folders = from_storage || database.is_set();
+    let raw_paths: &[Value] = if no_folders { &[] } else { check.items("paths", MAX_PATHS) };
+    if raw_paths.is_empty() && !no_folders {
         check.problem("paths", "required", Value::Null);
     }
     for raw in raw_paths {
@@ -1606,7 +1670,8 @@ pub fn plan_from_json(
         exclude_caches: check.flag("exclude_caches", true),
         one_file_system: check.flag("one_file_system", false),
         // A folder of a storage is a local copy: nothing to snapshot.
-        fs_snapshot: check.flag("fs_snapshot", false) && !from_storage,
+        fs_snapshot: check.flag("fs_snapshot", false) && !no_folders,
+        database,
         exclude_larger_than: check.pattern("exclude_larger_than", &SIZE),
         tags,
         schedule: check.cron("schedule"),
@@ -1628,6 +1693,64 @@ pub fn plan_from_json(
     } else {
         Err(check.problems)
     }
+}
+
+// ---------------------------
+//   database_of
+// ---------------------------
+/// The database of a plan's document: none when it has none, else each value checked.
+fn database_of(data: Option<&Value>, parent: &mut Checker<'_>) -> Database {
+    let data = match data {
+        None | Some(Value::Null) => return Database::default(),
+        Some(Value::Object(map)) => map,
+        Some(_) => {
+            parent.problem("database", "invalid_document", Value::Null);
+            return Database::default();
+        }
+    };
+    // No kind, or an empty one: a plan of folders.
+    if data.get("kind").is_none_or(|k| k.as_str() == Some("")) {
+        return Database::default();
+    }
+    let mut check = Checker::new(data, "database.");
+    let kind = check.choice("kind", "", DB_KINDS);
+    if kind.is_empty() {
+        parent.problems.append(&mut check.problems);
+        return Database::default();
+    }
+    let runtime = check.choice("runtime", "", DB_RUNTIMES);
+    let named = |check: &mut Checker<'_>, key: &str, pattern: &Regex, limit: usize| {
+        let value = check.text(key, "", false, limit);
+        if !value.is_empty() && !pattern.is_match(&value) {
+            check.problem(key, "format_invalid", Value::Null);
+            return String::new();
+        }
+        value
+    };
+    let container = named(&mut check, "container", &DB_NAME, 128);
+    if runtime.is_empty() != container.is_empty() {
+        check.problem(
+            "container",
+            if runtime.is_empty() {
+                "container_not_here"
+            } else {
+                "required"
+            },
+            Value::Null,
+        );
+    }
+    let database = Database {
+        host: named(&mut check, "host", &DB_HOST, 253),
+        port: check.number("port", 0, 0, 65_535),
+        user: named(&mut check, "user", &DB_NAME, 128),
+        name: named(&mut check, "name", &DB_NAME, 128),
+        os_user: named(&mut check, "os_user", &OS_USER, 32),
+        kind,
+        runtime,
+        container,
+    };
+    parent.problems.append(&mut check.problems);
+    database
 }
 
 // ---------------------------
@@ -2330,6 +2453,88 @@ mod tests {
         );
         assert!(check_rclone_secret("{\"token\": 1}"));
         assert!(!check_rclone_secret("a\nb"));
+    }
+
+    #[test]
+    fn databases() {
+        let storages = vec![local("ssss0000")];
+        let make = |database: Value| {
+            plan_from_json(
+                &json!({"name": "Db", "storage": "ssss0000", "path": "db", "database": database, "fs_snapshot": true}),
+                "pppp0000",
+                None,
+                &storages,
+                &[],
+                None,
+            )
+        };
+        // No folders needed, and none read; no snapshot of folders.
+        let plan = make(
+            json!({"kind": "postgresql", "name": "nextcloud", "os_user": "postgres", "host": "/run/postgresql", "port": 5432}),
+        )
+        .unwrap();
+        assert!(plan.database.is_set() && plan.paths.is_empty() && !plan.fs_snapshot);
+        assert_eq!(plan.database.file_name(), "postgresql-nextcloud.sql");
+        let docker = make(json!({"kind": "mariadb", "runtime": "docker", "container": "maria-1", "host": "fd00::5"})).unwrap();
+        assert_eq!(docker.database.file_name(), "mariadb-maria-1-all-databases.sql");
+        // None: a plan of folders, which needs them.
+        let fields = |data: Value| {
+            make(data)
+                .unwrap_err()
+                .into_iter()
+                .map(|p| (p.field, p.code))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(fields(json!({"kind": ""})), [("paths".to_string(), "required".to_string())]);
+        assert_eq!(
+            fields(json!(3)),
+            [
+                ("database".to_string(), "invalid_document".to_string()),
+                ("paths".to_string(), "required".to_string())
+            ]
+        );
+        let pair = |field: &str, code: &str| vec![(format!("database.{field}"), code.to_string())];
+        assert_eq!(
+            fields(json!({"kind": "oracle"})).first().cloned(),
+            pair("kind", "choice_invalid").first().cloned()
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "runtime": "docker"})),
+            pair("container", "required")
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "container": "x"})),
+            pair("container", "container_not_here")
+        );
+        // Nothing that could be read as an option or leave its argument.
+        assert_eq!(
+            fields(json!({"kind": "mysql", "name": "--all"})),
+            pair("name", "format_invalid")
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "user": "a b"})),
+            pair("user", "format_invalid")
+        );
+        assert_eq!(fields(json!({"kind": "mysql", "host": "-h"})), pair("host", "format_invalid"));
+        assert_eq!(
+            fields(json!({"kind": "mysql", "os_user": "Root"})),
+            pair("os_user", "format_invalid")
+        );
+        assert_eq!(
+            fields(json!({"kind": "mysql", "port": 70000})).first().map(|p| p.0.clone()),
+            Some("database.port".to_string())
+        );
+        // A plan dumps a database or backs up a storage, not both.
+        let both = plan_from_json(
+            &json!({"name": "Db", "storage": "ssss0000", "path": "db", "source": "ssss0000", "source_path": "x", "database": {"kind": "mysql"}}),
+            "pppp0000",
+            None,
+            &storages,
+            &[],
+            None,
+        )
+        .unwrap_err();
+        assert!(both.iter().any(|p| p.code == "source_one"));
     }
 
     #[test]

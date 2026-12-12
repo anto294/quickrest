@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""A fake docker (and podman) for the tests: exec -i [-e NAME] [--user U] CONTAINER PROGRAM ARGS
+runs the fake PROGRAM beside itself, with only the variables named by -e, as a container would."""
+
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+assert args[:2] == ["exec", "-i"], args
+args = args[2:]
+env = {"PATH": "/usr/bin:/bin"}
+user = ""
+while args[0] in ("-e", "--user"):
+    if args[0] == "-e":
+        env[args[1]] = os.environ.get(args[1], "")
+    else:
+        user = args[1]
+    args = args[2:]
+container, program, rest = args[0], args[1], args[2:]
+if container == "stopped":
+    print(f"Error response from daemon: container {container} is not running", file=sys.stderr)
+    sys.exit(1)
+print(f"-- container {container} {user}", flush=True)
+here = Path(__file__).resolve().parent
+os.execve(str(here / program), [program] + rest, env)

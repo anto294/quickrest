@@ -59,6 +59,9 @@ struct Data {
     kit_saved: String,
 }
 
+/// The key of a plan's database password in its secrets.
+const DB_PASSWORD: &str = "db_password";
+
 // ---------------------------
 //   StorageChange
 // ---------------------------
@@ -85,6 +88,8 @@ pub struct Change {
     pub kit_saved: Option<String>,
     /// Per plan: the health check address (None keeps it).
     pub plans: BTreeMap<String, Option<String>>,
+    /// Per plan: the password of its database (None keeps it, "" removes it).
+    pub db_passwords: BTreeMap<String, Option<String>>,
     /// Per storage.
     pub storages: BTreeMap<String, StorageChange>,
     /// The notification address (None keeps it).
@@ -283,6 +288,15 @@ impl Vault {
             .map_or("", String::as_str)
     }
 
+    /// The password of a plan's database, empty for none.
+    pub fn db_password(&self, plan_id: &str) -> &str {
+        self.data
+            .plans
+            .get(plan_id)
+            .and_then(|p| p.get(DB_PASSWORD))
+            .map_or("", String::as_str)
+    }
+
     /// The notification address, empty for none.
     pub fn notify_url(&self) -> &str {
         &self.data.notify_url
@@ -359,6 +373,10 @@ impl Vault {
                     .insert("healthcheck_url".into(), url.clone());
             }
         }
+        for (plan_id, password) in &change.db_passwords {
+            let entry = self.data.plans.entry(plan_id.clone()).or_default();
+            apply_values(entry, &[(DB_PASSWORD.to_string(), password.clone())].into_iter().collect());
+        }
         for (storage_id, storage) in &change.storages {
             let entry = self.data.storages.entry(storage_id.clone()).or_default();
             if let Some(keep) = &storage.keep {
@@ -427,6 +445,7 @@ mod tests {
         };
         change.repos.insert("r1".into(), "own".into());
         change.plans.insert("p1".into(), Some("https://hc/1".into()));
+        change.db_passwords.insert("p1".into(), Some("db-secret".into()));
         change.storages.insert(
             "m1".into(),
             StorageChange {
@@ -444,6 +463,18 @@ mod tests {
         assert_eq!(read.key_of("r1", true), "own");
         assert_eq!(read.key_of("r1", false), "global-key");
         assert_eq!(read.healthcheck_url("p1"), "https://hc/1");
+        assert_eq!(read.db_password("p1"), "db-secret");
+        assert_eq!(read.db_password("p2"), "");
+        // Kept when not given, removed when emptied; the health check stays.
+        let mut kept = read.clone();
+        let mut again = Change::default();
+        again.db_passwords.insert("p1".into(), None);
+        kept.apply(&again).unwrap();
+        assert_eq!(kept.db_password("p1"), "db-secret");
+        again.db_passwords.insert("p1".into(), Some(String::new()));
+        kept.apply(&again).unwrap();
+        assert_eq!((kept.db_password("p1"), kept.healthcheck_url("p1")), ("", "https://hc/1"));
+        kept.apply(&change).unwrap();
         assert_eq!(read.notify_url(), "https://ntfy.sh/x");
         assert_eq!(read.storage_secrets("m1", &names(&["token", "x"])).len(), 1);
         // Recovery keys and the kit's fingerprint are kept apart from the keys.

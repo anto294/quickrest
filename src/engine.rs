@@ -1432,6 +1432,9 @@ impl Engine {
         target: &Target,
         copy: Option<PathBuf>,
     ) -> OpResult<()> {
+        if plan.database.is_set() {
+            return self.backup_dump(op, plan, repo, target).await;
+        }
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
         let present = if copy.is_some() {
@@ -1533,6 +1536,70 @@ impl Engine {
                 "some paths are missing".to_string()
             };
             op.warn("backup_incomplete", &text);
+        }
+        Ok(())
+    }
+
+    /// One run of restic backup of a plan's database: its dump, streamed into the repository
+    /// as one file (Database::file_name). A dump that fails saves nothing.
+    async fn backup_dump(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+        let db = &plan.database;
+        let password = self.store.vault().db_password(&plan.id).to_string();
+        let redact = Redactor::new(vec![password.clone()]);
+        let dump = crate::dbdump::command(db, &password, &self.store.dump_programs())
+            .map_err(|err| OpError::failed(err.code, &err.text))?;
+        let what = if db.name.is_empty() {
+            "every database".to_string()
+        } else {
+            db.name.clone()
+        };
+        let place = if db.container.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", db.container)
+        };
+        self.log(
+            op,
+            &format!("Dumping {what} ({}{place}) into {}", db.kind, db.file_name()),
+            SOURCE_RESTIC,
+        );
+        let mut args = vec![
+            "backup".to_string(),
+            "--json".into(),
+            format!("--host={}", self.host),
+            format!("--tag={}", plan.tag()),
+            format!("--compression={}", repo.compression),
+        ];
+        args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
+        args.extend(["--stdin".to_string(), format!("--stdin-filename={}", db.file_name())]);
+        let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+            Some("status") => op.progress(progress_of(data)),
+            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            _ => {}
+        };
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run_fed(target, &args, Some(&mut on_json), Some(&mut on_text), &dump, &op.cancel)
+            .await
+            .map_err(|err| {
+                if err.code.starts_with("dump_") {
+                    // A database that does not answer may answer at the next try.
+                    OpError::Failed {
+                        code: err.code.clone(),
+                        text: redact.apply(&err.text),
+                        retry: err.code == "dump_failed",
+                    }
+                } else {
+                    OpError::from(err)
+                }
+            })?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
         }
         Ok(())
     }
@@ -2609,6 +2676,137 @@ mod tests {
         );
         let again = run(&engine, UNLOCK, &repo, None, Value::Null).await;
         assert!(!again.with_log()["log"].to_string().contains("Waking"));
+    }
+
+    /// A plan of a database streams its dump into the repository as one file, with the
+    /// password in the dump's environment only; a dump that fails saves nothing.
+    #[tokio::test]
+    async fn backs_up_database_dumps() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+        for (name, from) in [
+            ("pg_dump", "pg_dump"),
+            ("pg_dumpall", "pg_dump"),
+            ("mysqldump", "pg_dump"),
+            ("runuser", "runuser"),
+            ("docker", "docker"),
+        ] {
+            std::fs::copy(fakes.join(from), bin.join(name)).unwrap();
+        }
+        let at = |name: &str| bin.join(name).to_string_lossy().into_owned();
+        engine.store.set_dump_programs(crate::dbdump::Programs {
+            pg_dump: at("pg_dump"),
+            pg_dumpall: at("pg_dumpall"),
+            mysqldump: at("mysqldump"),
+            docker: at("docker"),
+            runuser: at("runuser"),
+            ..crate::dbdump::Programs::default()
+        });
+        let disk = engine.store.config().storages[0].id.clone();
+        let plan = crate::store::tests::plan_on(
+            &engine.store,
+            dir.path(),
+            &disk,
+            "db",
+            json!({"database": {"kind": "postgresql", "name": "nextcloud", "os_user": "postgres"}, "db_password": "db-pw-123"}),
+        )
+        .await;
+        assert!(plan.paths.is_empty());
+        assert_eq!(engine.store.vault().db_password(&plan.id), "db-pw-123");
+        let repo = plan.id.clone();
+        let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+        let init = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        assert!(
+            log.contains("Dumping nextcloud (postgresql) into postgresql-nextcloud.sql"),
+            "{log}"
+        );
+        assert!(!log.contains("db-pw-123"), "{log}");
+        let stored = |name: &str| {
+            std::fs::read_dir(dir.path().join("repos/disk/db/data"))
+                .unwrap()
+                .map(|e| e.unwrap().path().join(name))
+                .filter(|p| p.exists())
+                .map(|p| std::fs::read_to_string(p).unwrap())
+                .collect::<Vec<_>>()
+        };
+        let dumps = stored("postgresql-nextcloud.sql");
+        assert_eq!(dumps.len(), 1);
+        // As postgres, the password in its environment only, never restic's.
+        assert!(
+            dumps[0].starts_with(
+                "-- as postgres\n-- pg_dump --no-password --dbname=nextcloud\n-- environment: PGPASSWORD db-pw-123"
+            ),
+            "{}",
+            dumps[0]
+        );
+        assert!(dumps[0].contains("INSERT INTO t VALUES (99);"));
+        // The restore test reads the dump back (there is no file here to compare it with).
+        let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+
+        // A dump that fails half-way: nothing saved, the server's words in the error.
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan.id).unwrap()).unwrap();
+        document["database"]["name"] = json!("broken");
+        document["retries"] = json!(0);
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("dump_failed"), "{:?}", op.with_log());
+        assert!(
+            op.with_log()["error"]
+                .as_str()
+                .unwrap()
+                .contains("database \"broken\" does not exist")
+        );
+        assert!(stored("postgresql-broken.sql").is_empty());
+
+        // MySQL in a Docker container: every database, the password passed by name.
+        document["database"] = json!({"kind": "mysql", "runtime": "docker", "container": "db-1", "user": "root"});
+        document["db_password"] = json!("my-pw");
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let dumps = stored("mysql-db-1-all-databases.sql");
+        assert!(
+            dumps[0].starts_with("-- container db-1 \n-- mysqldump --single-transaction"),
+            "{}",
+            dumps[0]
+        );
+        assert!(
+            dumps[0].contains("--all-databases\n-- environment: MYSQL_PWD my-pw"),
+            "{}",
+            dumps[0]
+        );
+        // A container that is not running.
+        document["database"]["container"] = json!("stopped");
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert!(op.with_log()["error"].as_str().unwrap().contains("is not running"));
+        // No program to dump with.
+        document["database"] = json!({"kind": "mariadb"});
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+        assert_eq!(
+            op.status(),
+            SUCCESS,
+            "mysqldump stands in for mariadb-dump: {:?}",
+            op.with_log()
+        );
+        // Back to folders: the password is dropped.
+        document["database"] = Value::Null;
+        document["paths"] = json!([dir.path().join("data").to_string_lossy()]);
+        engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+        assert_eq!(engine.store.vault().db_password(&plan.id), "");
     }
 
     /// Whether this machine lets a user make a mount namespace in a user namespace of its own

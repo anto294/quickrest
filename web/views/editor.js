@@ -28,6 +28,7 @@ function newPlanDocument() {
     exclude_caches: true,
     one_file_system: false,
     fs_snapshot: false,
+    database: { kind: "" },
     exclude_larger_than: "",
     tags: [],
     schedule: "0 3 * * *",
@@ -200,6 +201,57 @@ function pruneBudgetField(draft) {
   return shownOption(!draft.prune_budget) && named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
 }
 
+// The database a plan dumps: which, where it runs, and how the dump logs in. Each field
+// edits draft.database; the password goes as draft.db_password only when typed.
+function databaseSourcePart(draft) {
+  const db = draft.database;
+  const text = (key, attrs = {}) => textInput(db[key] || "", { class: "mono", spellcheck: "false", ...attrs, oninput: (e) => {
+    db[key] = e.target.value.trim();
+    drawFile();
+  } });
+  const file = el("p", { class: "muted small" });
+  const drawFile = () => (file.textContent = t("db.file", { file: dumpFileName(db) }));
+  const container = text("container", { placeholder: "postgres-1" });
+  const containerField = named("database.container", field(t("db.container"), container, t("db.container_help")));
+  const osUser = text("os_user", { placeholder: "postgres" });
+  const osUserField = named("database.os_user", field(t("db.os_user"), osUser, t("db.os_user_help")));
+  const drawWhere = () => (containerField.hidden = !db.runtime);
+  const kind = segmented(Object.entries(DB_KINDS), db.kind, (value) => {
+    db.kind = value;
+    // PostgreSQL lets its own user in without a password; the others need a login.
+    if (value !== "postgresql" && db.os_user === "postgres") {
+      db.os_user = "";
+      osUser.value = "";
+    }
+    drawFile();
+  });
+  const runtime = segmented([["", t("db.runtime_here")], ["docker", "Docker"], ["podman", "Podman"]], db.runtime || "", (value) => {
+    db.runtime = value;
+    if (!value) db.container = "";
+    container.value = db.container;
+    drawWhere();
+    drawFile();
+  });
+  const password = secretInput(Boolean(draft.db_password_set), { oninput: (e) => (draft.db_password = e.target.value) });
+  const port = numberInput(db.port || "", 0, 65535, { placeholder: db.kind === "postgresql" ? "5432" : "3306", oninput: (e) => (db.port = Number(e.target.value) || 0) });
+  const node = el("div", { class: "stack" },
+    named("database.kind", field(t("db.kind"), kind)),
+    named("database.runtime", field(t("db.runtime"), runtime, t("db.runtime_help"))),
+    containerField,
+    named("database.name", field(t("db.name"), text("name", { placeholder: t("db.all") }), t("db.name_help"))),
+    file,
+    more(t("db.login"), t("db.login_help"),
+      el("div", { class: "grid-fields" },
+        named("database.user", field(t("db.user"), text("user"), t("db.user_help"))),
+        named("db_password", field(t("db.password"), password, t("db.password_help"))),
+        named("database.host", field(t("db.host"), text("host", { placeholder: "127.0.0.1" }), t("db.host_help"))),
+        named("database.port", field(t("db.port"), port)),
+        osUserField)));
+  drawWhere();
+  drawFile();
+  return node;
+}
+
 // The sections of the editor for a draft document (changed in place); isNew offers what only a
 // new plan may set. picker, the templates of a new plan, shows only for folders of this machine.
 function planSections(draft, isNew, picker = null) {
@@ -266,25 +318,43 @@ function planSections(draft, isNew, picker = null) {
     snapshotToggle,
     more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
       field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+  // Filters choose among files: a dump has none.
+  const filters = more(t("plan.more_filters"), t("plan.more_filters_help"),
+    named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
+    named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
+    named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
+    toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
+    toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
   const storagePart = el("div");
+  const databasePart = el("div");
   const kinds = el("div", { class: "template-list mode-list source-kinds", role: "radiogroup", "aria-label": t("source.title") });
+  // The three sources keep their own choices, so going from one to another loses nothing.
+  let mode = dumpsDatabase(draft) ? "database" : draft.source ? "storage" : "local";
+  let lastDatabase = dumpsDatabase(draft) ? { ...draft.database } : { kind: "postgresql", runtime: "", container: "", host: "", port: 0, user: "", name: "", os_user: "postgres" };
   const drawKinds = () => {
-    const card = (fromStorage, iconName, key) => {
-      const on = draft.from_storage === fromStorage;
+    const card = (key, iconName) => {
+      const on = mode === key;
       return el("button", { type: "button", role: "radio", "aria-checked": String(on), class: `template${on ? " on" : ""}`, onclick: () => {
-        if (draft.from_storage === fromStorage) return;
+        if (mode === key) return;
         if (draft.source) lastSource = draft.source;
-        draft.from_storage = fromStorage;
-        draft.source = fromStorage ? lastSource : "";
+        if (dumpsDatabase(draft)) lastDatabase = { ...draft.database };
+        mode = key;
+        draft.from_storage = key === "storage";
+        draft.source = key === "storage" ? lastSource : "";
+        draft.database = key === "database" ? { ...lastDatabase } : { kind: "" };
+        clear(databasePart);
         drawKinds();
       } },
       el("span", { class: "template-head" }, icon(iconName), el("strong", { text: t(`source.${key}`) })),
       el("small", { class: "muted", text: t(`source.${key}_help`) }));
     };
-    clear(kinds).append(card(false, "drive", "local"), card(true, "cloud", "storage"));
-    localPart.hidden = draft.from_storage;
-    storagePart.hidden = !draft.from_storage;
-    if (draft.from_storage && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
+    clear(kinds).append(card("local", "drive"), card("storage", "cloud"), card("database", "storage"));
+    localPart.hidden = mode !== "local";
+    storagePart.hidden = mode !== "storage";
+    databasePart.hidden = mode !== "database";
+    filters.hidden = mode === "database";
+    if (mode === "storage" && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
+    if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft));
   };
   drawKinds();
   // First where the files come from; the templates and the folders only for this machine.
@@ -293,13 +363,9 @@ function planSections(draft, isNew, picker = null) {
     kinds,
     localPart,
     storagePart,
+    databasePart,
     named("name", field(t("plan.name"), name, t("plan.name_help"))),
-    more(t("plan.more_filters"), t("plan.more_filters_help"),
-      named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
-      named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
-      named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
-      toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
-      toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked))));
+    filters);
 
   // Where.
   const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });
@@ -452,7 +518,7 @@ function planSections(draft, isNew, picker = null) {
 // The section a problem's field belongs to.
 function sectionOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] || "advanced";
 }
 
@@ -462,7 +528,9 @@ function stepProblems(key, draft) {
   const need = (ok, fieldName, code = "required") => ok || problems.push({ field: fieldName, code });
   if (key === "what") {
     need(draft.name.trim(), "name");
-    if (draft.from_storage) need(draft.source, "source", "storage_none");
+    if (dumpsDatabase(draft)) {
+      if (draft.database.runtime) need(draft.database.container.trim(), "database.container");
+    } else if (draft.from_storage) need(draft.source, "source", "storage_none");
     else need(draft.paths.length, "paths", "paths_none");
   } else if (key === "where") {
     need(draft.storage, "storage", "storage_none");
@@ -481,6 +549,9 @@ function planDocument(draft) {
   delete documentToSend.problems;
   delete documentToSend.healthcheck_set;
   if (!documentToSend.healthcheck_url) delete documentToSend.healthcheck_url;
+  delete documentToSend.db_password_set;
+  if (!documentToSend.db_password) delete documentToSend.db_password;
+  if (documentToSend.database) documentToSend.database = { ...documentToSend.database };
   return documentToSend;
 }
 
@@ -566,7 +637,7 @@ async function planEditorPage(view, template = "") {
   const saveRun = button(t("action.save_and_run"), () => finish(true), "", "play");
   const summary = () => facts([
     [t("plan.name"), draft.name || "—"],
-    [t("plan.what"), draft.source ? sourceText(draft) : draft.paths.join(", ") || "—"],
+    [t("plan.what"), dumpsDatabase(draft) ? databaseText(draft) : draft.source ? sourceText(draft) : draft.paths.join(", ") || "—"],
     draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
     [t("plan.where"), `${(storageOf(draft.storage) || {}).name || "—"} / ${draft.path || "—"}${draft.replicas.length ? ` ${t("plan.and_replicas", { count: draft.replicas.length })}` : ""}`],
     [t("plan.schedule"), draft.schedule ? describeSchedule(draft.schedule) : t("plan.manual")],

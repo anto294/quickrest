@@ -88,16 +88,23 @@ function planFacts(plan) {
   const info = statusPlan(plan.id);
   const board = boardPlan(plan.id);
   const excludes = (plan.excludes || []).length + (plan.iexcludes || []).length;
-  const whatNote = [
+  // A dump has no filters: the What card says how it is reached instead.
+  const whatNote = dumpsDatabase(plan) ? [
+    plan.database.runtime ? t(`db.runtime_${plan.database.runtime}`) : t("db.runtime_here"),
+    plan.database.os_user ? t("db.as_user", { user: plan.database.os_user }) : null,
+    plan.database.user ? t("db.login_as", { user: plan.database.user }) : null,
+  ].filter(Boolean).join(" · ") : [
     excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
     plan.exclude_caches ? t("plan.caches_left_out") : null,
     plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
     plan.fs_snapshot && !plan.source ? t("plan.fs_snapshot_short") : null,
   ].filter(Boolean).join(" · ");
   // A storage's folder is backed up through its local copy: the card says where that is.
-  const whatValue = plan.source
-    ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
-    : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
+  const whatValue = dumpsDatabase(plan)
+    ? el("span", {}, el("span", { text: databaseText(plan) }), el("small", { class: "muted block", text: t("db.file", { file: dumpFileName(plan.database) }) }))
+    : plan.source
+      ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
+      : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
   const whenNote = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, zoneText()].filter(Boolean).join(" · ");
   const checks = [
