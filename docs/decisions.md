@@ -344,3 +344,9 @@ The approver sees what is sent, with the strings of secret-looking fields masked
 
 Nobody approves their own request, and an approver must be an admin. Turning four eyes on needs two admins (the main account and a person with the admin role, or a single sign-on rule that gives admin), and while it is on no change may leave one (removing or demoting an admin, a single sign-on without admins). Turning it off is itself protected. When the second admin is gone anyway, `FOUR_EYES=false` in the environment turns it off, as `WEBUI_LOCAL_LOGIN` does for single sign-on; `FOUR_EYES=true` keeps it on whatever the page says, for a deployment from code. A broken four_eyes.json keeps it on: the weaker side is never the default.
 
+
+## Colors and motion of the page
+
+A color says one thing. Green, amber and red are the states of a backup and nothing else; the accent blue is what can be clicked. So the charts' series and the kinds of operation take neither: their palette starts with colors that stay apart for the commonest color blindness (red and green, blue and violet mixed), checked with a simulation, and each kind of operation has one color on every page. A block whose class names its state (the dashboard's status) colors its title and icon, never its figures: "3 GiB protected" is not an alarm. A plan not run yet is not a problem either, so its chip is plain.
+
+Motion is short (140 to 200 ms), plain, and only says something: a result just in, something running, where a dialog or a page comes from. It is CSS, with the View Transitions API for a change of page, and the fade never waits for the API: the old page shows frozen for at most 80 ms. When the system asks for less motion, nothing moves; a bar of unknown progress then stands still.

@@ -33,6 +33,13 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A new logo and tab icon: a cloud holding a disk's slot and light, with a spark of magic.
 - New plan, What: first where the files come from (folders of this machine or a folder of a storage), then the rest; the templates (home folders, server settings, services, Docker volumes) show only for folders of this machine, and the name comes after the choice.
 - A plan's Where card says more: the storage with its logo (a link to it) and the folder of the repository, when the repository last answered, the key, how restic writes it (compression, pack size), the storage's limits (operations and connections at once, speeds and their hours) and each copy with its state.
+- Dashboard: the status names the plans behind it, each with its last error (or its last backup) and a link; only its title and icon take the red, amber or green. The squares a day start a little before the first backup (at least 14 days), and the latest events show runs of one kind that went well at about the same time as one row; a failure keeps its own.
+- A failing plan says on its page, under its line, what went wrong in its last backup and when, with its log and a button to run it again. Its six facts sit in even rows. Its snapshots list newest first, and comparing and deleting show once one is chosen.
+- Plans: one column says when a plan runs next ("tomorrow 03:00") with its schedule under it; a long path shows its last folders, the whole of it in a tooltip. A plan not run yet has a plain chip, not the amber of a late one.
+- Storages: each card says under its name whether the storage works, fails or is not checked, and the buttons sit at the foot of every card.
+- Charts: the values of the scale are written by them, each point and column has its values in a tooltip, the first series is drawn on top; their colors are not the accent's and stay apart for color-blind eyes, and each kind of operation has one color, the same on the dashboard and in the activity.
+- The theme button opens a list that names each theme (same as the system, light, dark). The dark theme's cards stand further from the background, and tables have a header band. Hours are written as the browser writes them (15:00 on a browser that counts to 23, even with the page in English).
+- Motion, short and plain: toasts come up and fade out, the dialog grows into place, a page cross-fades into the next, what is being read shows as grey bars, a dot beats in a plan while it runs, and the square of a run just ended pops once. Nothing moves when the system asks for less motion.
 
 ### Fixed
 

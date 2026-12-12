@@ -66,11 +66,11 @@ restic with rclone built in, one Go binary (`quickrest-engine`) built from pinne
 
 ## Web UI (`web/`)
 
-Plain JavaScript files loaded in order, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages), a strict Content Security Policy (no inline script or style). Texts come from `web/i18n/en.json`; only English is shipped for now.
+Plain JavaScript files loaded in order, no build step, no `innerHTML` for server data, SVG icons, logical CSS properties (ready for right-to-left languages), a strict Content Security Policy (no inline script or style). Texts come from `web/i18n/en.json`; only English is shipped for now. Motion is CSS only (and the View Transitions API for a change of page), and stops when the system asks for less motion.
 
 | File | Holds |
 |---|---|
-| `i18n.js` | Texts, language and theme pickers (shared with the login page) |
+| `i18n.js` | Texts, language and theme pickers, the hours as the browser writes them (shared with the login page) |
 | `icons.js` | SVG icons |
 | `ui.js` | Shared state, DOM helpers, the API, formats, toasts, dialog, side panel, fields, charts |
 | `schedule.js` | The schedule picker and schedules in words |
