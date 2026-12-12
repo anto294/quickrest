@@ -82,17 +82,35 @@ const MAX_FILE: u64 = 1024 * 1024;
 // ---------------------------
 //   Rule
 // ---------------------------
-/// A rule: a group of the provider, or a person (username or email), and the roles it gives.
+/// A rule: a group of the provider, or a person by username or by email, and the roles it
+/// gives. Exactly one of group, user and email is set: what a rule names says which claim
+/// it is compared with, so an address written for an email is never taken as a username.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rule {
     /// A group (or empty).
     #[serde(default)]
     pub group: String,
-    /// A person: username or email (or empty).
+    /// A person by username (the username claim) or subject (or empty).
     #[serde(default)]
     pub user: String,
+    /// A person by an email the provider checked (or empty).
+    #[serde(default)]
+    pub email: String,
     /// The roles.
     pub roles: Vec<String>,
+}
+
+// ---------------------------
+//   Rule impl
+// ---------------------------
+impl Rule {
+    /// What the rule names: its group, username or email, whichever is set.
+    fn named(&self) -> &str {
+        [&self.group, &self.user, &self.email]
+            .into_iter()
+            .find(|value| !value.is_empty())
+            .map_or("", String::as_str)
+    }
 }
 
 // ---------------------------
@@ -235,7 +253,7 @@ fn name_ok(name: &str) -> bool {
 // ---------------------------
 //   parse_rules
 // ---------------------------
-/// The rules of OIDC_ROLES: "group:admins=admin; user:anna@example.com=operator,restorer".
+/// The rules of OIDC_ROLES: "group:admins=admin; user:anna=operator; email:bo@example.com=operator,restorer".
 pub fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
     let mut found = Vec::new();
     for item in text.split(';').map(str::trim).filter(|i| !i.is_empty()) {
@@ -244,15 +262,20 @@ pub fn parse_rules(text: &str) -> Result<Vec<Rule>, String> {
         let rule = match who.trim().split_once(':') {
             Some(("group", group)) => Rule {
                 group: group.trim().to_string(),
-                user: String::new(),
                 roles,
+                ..Rule::default()
             },
             Some(("user", user)) => Rule {
-                group: String::new(),
                 user: user.trim().to_string(),
                 roles,
+                ..Rule::default()
             },
-            _ => return Err(format!("{who:?} is neither group:<name> nor user:<name>")),
+            Some(("email", email)) => Rule {
+                email: email.trim().to_string(),
+                roles,
+                ..Rule::default()
+            },
+            _ => return Err(format!("{who:?} is not group:<name>, user:<name> or email:<address>")),
         };
         found.push(rule);
     }
@@ -329,8 +352,13 @@ impl Settings {
             return Err("sso_rules_invalid");
         }
         for rule in &self.rules {
-            let value = if rule.group.is_empty() { &rule.user } else { &rule.group };
-            if rule.group.is_empty() == rule.user.is_empty()
+            let value = rule.named();
+            let set = [&rule.group, &rule.user, &rule.email]
+                .into_iter()
+                .filter(|value| !value.is_empty())
+                .count();
+            if set != 1
+                || (!rule.email.is_empty() && !rule.email.contains('@'))
                 || value.chars().count() > 256
                 || !text::printable(value)
                 || roles::parse(rule.roles.iter().map(String::as_str)).is_none()
@@ -983,9 +1011,11 @@ pub fn verify_id_token(
 //   identity_of
 // ---------------------------
 /// Who the claims are, with the roles the rules give; an error when no rule gives any.
-/// A rule of a person names their username, their subject (the one name the provider never
-/// gives to someone else) or their email. The email counts only when the provider says it
-/// checked it (`email_verified`): where people type their own, anyone could take another's.
+/// A rule of a person names their username or their subject (the one name the provider
+/// never gives to someone else), or else their email: each is compared with its own claim
+/// only, so an address written for an email is never matched by someone whose username it
+/// is. The email counts only when the provider says it checked it (`email_verified`): where
+/// people type their own, anyone could take another's.
 pub fn identity_of(claims: &Map<String, Value>, settings: &Settings) -> Result<Identity, String> {
     let text = |name: &str| claims.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
     let sub = text("sub");
@@ -1010,23 +1040,24 @@ pub fn identity_of(claims: &Map<String, Value>, settings: &Settings) -> Result<I
     };
     let mut given: Vec<&str> = Vec::new();
     for rule in &settings.rules {
-        let matches = if rule.group.is_empty() {
-            (rule.user == username && (verified || !by_email))
-                || (!sub.is_empty() && rule.user == sub)
-                || (verified && !email.is_empty() && rule.user.eq_ignore_ascii_case(&email))
-        } else {
+        let matches = if !rule.group.is_empty() {
             groups.contains(&rule.group)
+        } else if !rule.email.is_empty() {
+            verified && rule.email.eq_ignore_ascii_case(&email)
+        } else {
+            (rule.user == username && (verified || !by_email)) || (!sub.is_empty() && rule.user == sub)
         };
         if matches {
             given.extend(rule.roles.iter().map(String::as_str));
         }
     }
-    let unverified = !verified
-        && !email.is_empty()
+    let unverified = !verified && !email.is_empty() && settings.rules.iter().any(|r| r.email.eq_ignore_ascii_case(&email));
+    // A rule of a username that holds their email: written for the email, most likely.
+    let as_username = !email.is_empty()
         && settings
             .rules
             .iter()
-            .any(|r| r.group.is_empty() && r.user.eq_ignore_ascii_case(&email));
+            .any(|r| !r.user.is_empty() && r.user != username && r.user.eq_ignore_ascii_case(&email));
     let roles = roles::parse(given).ok_or_else(|| {
         format!(
             "{name:?} has no role here: no rule matches them (groups: {}){}",
@@ -1037,6 +1068,8 @@ pub fn identity_of(claims: &Map<String, Value>, settings: &Settings) -> Result<I
             },
             if unverified {
                 "; a rule names their email, but the provider does not say it checked it (email_verified): name their username or subject instead"
+            } else if as_username {
+                "; a rule names their email as a username: make it a rule of an email"
             } else {
                 ""
             }
@@ -1096,7 +1129,7 @@ pub(crate) mod tests {
             scopes: "openid profile email".into(),
             username_claim: "preferred_username".into(),
             groups_claim: "groups".into(),
-            rules: parse_rules("group:qr-admins=admin; group:qr-ops=operator; user:anna@example.com=restorer").unwrap(),
+            rules: parse_rules("group:qr-admins=admin; group:qr-ops=operator; email:anna@example.com=restorer").unwrap(),
             ca: String::new(),
             local_login: true,
         }
@@ -1241,6 +1274,34 @@ pub(crate) mod tests {
         by_email.username_claim = "email".into();
         by_email.rules = parse_rules("user:Anna@example.com=viewer").unwrap();
         assert!(identity_of(&unchecked, &by_email).is_err(), "the email as the username");
+        // A rule of an email is compared with the email only: someone whose username is
+        // that address (where people choose their own) gets nothing from it.
+        let mut squatter = found.clone();
+        squatter.insert("groups".into(), json!([]));
+        squatter.insert("preferred_username".into(), json!("anna@example.com"));
+        squatter.insert("email".into(), json!("mallory@example.com"));
+        assert!(identity_of(&squatter, &s).unwrap_err().contains("no role"));
+        // And a rule of a username is not matched by an email: the refusal says what to change.
+        let mut as_username = settings(issuer);
+        as_username.rules = parse_rules("user:anna@example.com=viewer").unwrap();
+        let mut anna = found.clone();
+        anna.insert("groups".into(), json!([]));
+        assert!(identity_of(&anna, &as_username).unwrap_err().contains("a rule of an email"));
+        assert_eq!(identity_of(&squatter, &as_username).unwrap().roles, ["viewer"]);
+        assert!(
+            parse_rules("mail:a@example.com=viewer")
+                .unwrap_err()
+                .contains("email:<address>")
+        );
+        let mut both = settings(issuer);
+        both.rules[0].email = "a@example.com".into();
+        assert_eq!(both.check().unwrap_err(), "sso_rules_invalid");
+        both.rules[0] = Rule {
+            email: "not-an-address".into(),
+            roles: vec!["viewer".into()],
+            ..Rule::default()
+        };
+        assert_eq!(both.check().unwrap_err(), "sso_rules_invalid");
         let mut by_subject = settings(issuer);
         by_subject.rules = parse_rules("user:u-1=viewer").unwrap();
         assert_eq!(identity_of(&unchecked, &by_subject).unwrap().roles, ["viewer"]);

@@ -1266,7 +1266,8 @@ function ssoCallback() {
 
 // A rule in words: "Group admins → Admin".
 function ssoRuleText(rule) {
-  const who = rule.group ? t("sso.rule_group_named", { name: rule.group }) : t("sso.rule_user_named", { name: rule.user });
+  const who = rule.group ? t("sso.rule_group_named", { name: rule.group })
+    : rule.email ? t("sso.rule_email_named", { name: rule.email }) : t("sso.rule_user_named", { name: rule.user });
   return `${who} → ${rolesText(rule.roles)}`;
 }
 
@@ -1280,17 +1281,23 @@ function ssoRolesSelect(current) {
   return node;
 }
 
-// One rule of the editor: a group or a person, its name, the roles; value() gives the rule.
+// One rule of the editor: a group, a username or an email, its name, the roles; value()
+// gives the rule. What it names says which claim it is compared with: an address typed
+// as a username is offered as an email, which is what it most likely is.
 function ssoRuleRow(rule) {
-  const kind = select([["group", t("sso.rule_group")], ["user", t("sso.rule_user")]], rule.user ? "user" : "group", { "aria-label": t("sso.rule_kind") });
-  const name = textInput(rule.group || rule.user || "", { maxlength: 256, placeholder: t("sso.rule_placeholder"), "aria-label": t("sso.rule_name") });
+  const kind = select([["group", t("sso.rule_group")], ["user", t("sso.rule_user")], ["email", t("sso.rule_email")]],
+    rule.email ? "email" : rule.user ? "user" : "group", { "aria-label": t("sso.rule_kind") });
+  const name = textInput(rule.group || rule.user || rule.email || "", { maxlength: 256, placeholder: t("sso.rule_placeholder"), "aria-label": t("sso.rule_name") });
+  name.addEventListener("change", () => {
+    if (kind.value === "user" && /^[^@\s]+@[^@\s]+\.[^@\s]+$/.test(name.value.trim())) kind.value = "email";
+  });
   const roles = ssoRolesSelect(rule.roles);
   roles.setAttribute("aria-label", t("people.roles"));
   const row = el("div", { class: "inline-fields sso-rule" }, kind, name, roles,
     iconButton("trash", t("action.remove"), () => row.remove(), "ghost danger"));
   row.value = () => {
     const text = name.value.trim();
-    return kind.value === "user" ? { group: "", user: text, roles: roles.roles() } : { group: text, user: "", roles: roles.roles() };
+    return { group: "", user: "", email: "", [kind.value]: text, roles: roles.roles() };
   };
   return row;
 }
@@ -1311,8 +1318,8 @@ function ssoDialog(status, redraw) {
   const ca = el("textarea", { class: "mono small", rows: "4", spellcheck: "false", placeholder: "-----BEGIN CERTIFICATE-----" });
   ca.value = s.ca || "";
   const rules = el("div", { class: "stack-tight" });
-  for (const rule of s.rules && s.rules.length ? s.rules : [{ group: "", user: "", roles: ["admin"] }]) rules.append(ssoRuleRow(rule));
-  const addRule = button(t("action.add_rule"), () => rules.append(ssoRuleRow({ group: "", user: "", roles: ["viewer"] })), "secondary small", "plus");
+  for (const rule of s.rules && s.rules.length ? s.rules : [{ group: "", user: "", email: "", roles: ["admin"] }]) rules.append(ssoRuleRow(rule));
+  const addRule = button(t("action.add_rule"), () => rules.append(ssoRuleRow({ group: "", user: "", email: "", roles: ["viewer"] })), "secondary small", "plus");
   // Passwords go off only from a session of the provider: proof that its login works.
   const viaSso = STATE.auth?.kind === "sso";
   const local = toggle(t("sso.local_login"), s.local_login !== false, t(viaSso ? "sso.local_login_help" : "sso.local_login_untested"));
