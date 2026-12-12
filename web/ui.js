@@ -631,7 +631,23 @@ function tabs(list, chosen, onchoose) {
     clear(pane);
     const found = list.find(([k]) => k === key) || list[0];
     found[2](pane);
+    requestAnimationFrame(ink);
   };
+  // The line under the tab chosen: where it is and how wide, measured once drawn; it slides
+  // only after its first place is set. In a right-to-left page it is placed from the right.
+  const ink = () => {
+    const on = bar.querySelector("button.on");
+    if (!on || !bar.isConnected || !on.offsetWidth) return;
+    const x = document.documentElement.dir === "rtl" ? -(bar.scrollWidth - on.offsetLeft - on.offsetWidth) : on.offsetLeft;
+    bar.style.setProperty("--ink-x", `${x}px`);
+    bar.style.setProperty("--ink-width", `${on.offsetWidth}px`);
+    if (bar.classList.contains("inked")) bar.classList.add("sliding");
+    else bar.classList.add("inked");
+  };
+  new ResizeObserver(() => {
+    bar.classList.remove("sliding");
+    ink();
+  }).observe(bar);
   show(chosen);
   return el("div", { class: "tabs" }, bar, pane);
 }
