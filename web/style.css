@@ -11,6 +11,8 @@
   --border: #dfe5ef;
   --accent: #1e6fe0;
   --accent-text: #ffffff;
+  /* The spark of the logo: for a few moments of welcome, never for a state. */
+  --spark: #e0a10e;
   --ok: #13865a;
   --ok-bg: #e3f6ec;
   --warn: #a86200;
@@ -57,6 +59,7 @@
     --border: #273657;
     --accent: #5b9dff;
     --accent-text: #06101f;
+    --spark: #ffc94d;
     --ok: #3ddc97;
     --ok-bg: #0f2a24;
     --warn: #f5b544;
@@ -88,6 +91,7 @@
   --border: #273657;
   --accent: #5b9dff;
   --accent-text: #06101f;
+  --spark: #ffc94d;
   --ok: #3ddc97;
   --ok-bg: #0f2a24;
   --warn: #f5b544;
@@ -980,6 +984,29 @@ button.menu {
   width: 2.4rem;
   height: 2.4rem;
   opacity: 0.6;
+}
+
+/* The first steps: the brand's stripe on top, its spark on each step's number. */
+.welcome,
+.card.login {
+  position: relative;
+}
+
+/* Not clipped by the card (its language list opens over its edge): rounded as its corners. */
+.welcome::before,
+.card.login::before {
+  content: "";
+  position: absolute;
+  inset: -1px -1px auto;
+  height: 3px;
+  border-start-start-radius: var(--radius);
+  border-start-end-radius: var(--radius);
+  background: linear-gradient(90deg, var(--accent), var(--c1) 60%, var(--spark));
+}
+
+.welcome .steps li::marker {
+  color: var(--spark);
+  font-weight: 800;
 }
 
 .welcome .steps {
