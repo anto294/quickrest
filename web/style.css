@@ -48,13 +48,13 @@
 /* Dark colors: from the system, unless the page is set to light; or set to dark. */
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
-    --bg: #0a1020;
-    --surface: #111a2e;
-    --surface-2: #16233f;
-    --sidebar: #0c1426;
+    --bg: #080d1a;
+    --surface: #121c33;
+    --surface-2: #1a2847;
+    --sidebar: #0b1223;
     --text: #e7ecf5;
-    --muted: #93a0b8;
-    --border: #1f2b45;
+    --muted: #97a4bc;
+    --border: #273657;
     --accent: #5b9dff;
     --accent-text: #06101f;
     --ok: #3ddc97;
@@ -79,13 +79,13 @@
 
 :root[data-theme="dark"] {
   color-scheme: dark;
-  --bg: #0a1020;
-  --surface: #111a2e;
-  --surface-2: #16233f;
-  --sidebar: #0c1426;
+  --bg: #080d1a;
+  --surface: #121c33;
+  --surface-2: #1a2847;
+  --sidebar: #0b1223;
   --text: #e7ecf5;
-  --muted: #93a0b8;
-  --border: #1f2b45;
+  --muted: #97a4bc;
+  --border: #273657;
   --accent: #5b9dff;
   --accent-text: #06101f;
   --ok: #3ddc97;
@@ -1253,6 +1253,15 @@ table.list {
   font-size: 0.8rem;
   padding: 0.4rem 0.6rem;
   border-bottom: 1px solid var(--border);
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
+}
+
+.list th:first-child {
+  border-start-start-radius: var(--radius-small);
+}
+
+.list th:last-child {
+  border-start-end-radius: var(--radius-small);
 }
 
 .list td {
