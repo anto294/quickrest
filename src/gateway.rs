@@ -788,7 +788,7 @@ impl Gateway {
             .header(header::CONTENT_TYPE, "application/json")
             .header(
                 HEADER_USER,
-                HeaderValue::from_str(who).unwrap_or_else(|_| HeaderValue::from_static("?")),
+                HeaderValue::from_str(&crate::text::header_name(who)).unwrap_or_else(|_| HeaderValue::from_static("?")),
             )
             .body(Full::new(Bytes::from(body)))
         else {
@@ -2062,7 +2062,7 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     }
     outgoing = outgoing.header(
         HEADER_USER,
-        HeaderValue::from_str(&who.audit_name()).unwrap_or_else(|_| HeaderValue::from_static("?")),
+        HeaderValue::from_str(&crate::text::header_name(&who.audit_name())).unwrap_or_else(|_| HeaderValue::from_static("?")),
     );
     outgoing = outgoing.header(HEADER_CLIENT, address.as_str());
     // Built here, never the client's: the core decides by them.
@@ -2098,7 +2098,8 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
             Ok(approver) => {
                 outgoing = outgoing.header(
                     HEADER_APPROVER,
-                    HeaderValue::from_str(&approver).unwrap_or_else(|_| HeaderValue::from_static("?")),
+                    HeaderValue::from_str(&crate::text::header_name(&approver))
+                        .unwrap_or_else(|_| HeaderValue::from_static("?")),
                 );
             }
             Err(response) => return response,

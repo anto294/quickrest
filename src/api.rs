@@ -313,7 +313,7 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
         app.audit.write(&format!(
             "{} {path} by {:?} from {:?}: 403 ({code})",
             request.method(),
-            header_text(request.headers(), HEADER_USER),
+            header_name(request.headers(), HEADER_USER),
             header_text(request.headers(), HEADER_CLIENT),
         ));
     };
@@ -346,13 +346,14 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
         return next.run(request).await;
     }
     let (user, client) = (
-        header_text(request.headers(), HEADER_USER),
+        header_name(request.headers(), HEADER_USER),
         header_text(request.headers(), HEADER_CLIENT),
     );
     let approved = request
         .headers()
         .get(HEADER_APPROVER)
         .and_then(|v| v.to_str().ok())
+        .map(crate::text::name_of_header)
         .map_or_else(String::new, |approver| format!(", approved by {approver:?}"));
     let response = next.run(request).await;
     // The path keeps %0A encoded, and the user is quoted: a client cannot add lines of its own to the log.
@@ -419,6 +420,12 @@ impl Caller {
 /// A header's value as text, or "?".
 fn header_text(headers: &HeaderMap, name: &str) -> String {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("?").to_string()
+}
+
+/// The name in a header the gateway set (HEADER_USER, HEADER_APPROVER), as it was before
+/// text::header_name encoded it; "?" when there is none.
+fn header_name(headers: &HeaderMap, name: &str) -> String {
+    crate::text::name_of_header(&header_text(headers, name))
 }
 
 // ---------------------------
@@ -1354,7 +1361,7 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, h
     if delay == 0 {
         return submit(parts, FORGET, &id, None, json!({"snapshots": checked})).await;
     }
-    let who = header_text(&headers, HEADER_USER);
+    let who = header_name(&headers, HEADER_USER);
     match parts
         .engine
         .deletions
@@ -1430,7 +1437,7 @@ async fn post_keep_deletions(State(app): State<App>, headers: HeaderMap, body: B
     if ids.is_empty() || ids.len() > crate::deletions::MAX_DELETIONS {
         return error(400, "deletions_invalid");
     }
-    let who = header_text(&headers, HEADER_USER);
+    let who = header_name(&headers, HEADER_USER);
     match parts.engine.deletions.keep(&ids, &who).await {
         Ok(kept) if kept.is_empty() => error(404, "not_found"),
         Ok(kept) => {
@@ -4318,7 +4325,7 @@ pub mod tests {
             socket,
             "POST",
             &format!("/api/v1/repos/{id}/snapshots/forget"),
-            &[(HEADER_REAUTH, "1"), (HEADER_USER, "ann")],
+            &[(HEADER_REAUTH, "1"), (HEADER_USER, "sso:j%C3%BCrgen")],
             &forget(json!([snapshot])),
         )
         .await;
@@ -4330,7 +4337,7 @@ pub mod tests {
             (status, list["delay"].clone(), list["forced"].clone()),
             (200, json!(2), json!(false))
         );
-        assert_eq!(list["deletions"][0]["by"], "ann");
+        assert_eq!(list["deletions"][0]["by"], "sso:jürgen", "a name the gateway encoded");
         let deletion = list["deletions"][0]["id"].as_str().unwrap().to_string();
         let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
         assert_eq!(parsed(&body)["delete_delay"], 2);
