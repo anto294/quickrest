@@ -43,7 +43,8 @@ function showInstance() {
   const node = document.getElementById("instance");
   node.textContent = instanceName();
   node.hidden = !instanceName();
-  document.title = `${document.getElementById("title").textContent || "QuickRest"} · ${instanceName() || "QuickRest"}`;
+  STATE.titleBase = `${document.getElementById("title").textContent || "QuickRest"} · ${instanceName() || "QuickRest"}`;
+  showTabState();
 }
 
 // Read the status (operations, plans' last runs, kit, checks).
@@ -53,6 +54,7 @@ async function loadStatus() {
   STATE.status = answer.data;
   document.getElementById("version").textContent = `v${answer.data.version}`;
   drawNav();
+  showTabState();
   return true;
 }
 
@@ -81,10 +83,47 @@ function fromFileBanner(kind) {
   return banner("info", t(`declared.${kind}_banner`, { file: declared().file }));
 }
 
+// ---------------------------
+//   The browser's tab
+// ---------------------------
+
+// The tab icon, read once: a dot is drawn on it when a plan fails.
+let faviconText = null;
+
+// Say in the browser's tab what matters from another tab: while an operation runs, how far
+// it is ("45% · Backup · Documents"); else how many plans fail, "(2)", with a red dot on
+// the icon.
+async function showTabState() {
+  const ops = (STATE.status && STATE.status.operations) || [];
+  const running = ops.find((op) => op.status === "running");
+  const failing = ((STATE.board && STATE.board.plans) || []).filter((p) => p.state === "failing").length;
+  let prefix = "";
+  if (running) {
+    const done = running.progress && typeof running.progress.percent_done === "number" ? `${percent(running.progress.percent_done)} · ` : "";
+    prefix = `${done}${t(`kind.${running.kind}`)} · ${running.plan ? planName(running.plan) : repoName(running.repo)} — `;
+  } else if (failing) prefix = `(${failing}) `;
+  document.title = `${prefix}${STATE.titleBase || "QuickRest"}`;
+  const link = document.querySelector("link[rel=icon]");
+  if (!link) return;
+  if (!failing) {
+    link.href = "/static/favicon.svg";
+    return;
+  }
+  if (faviconText === null) {
+    const answer = await fetch("/static/favicon.svg").catch(() => null);
+    faviconText = answer && answer.ok ? await answer.text() : "";
+  }
+  if (!faviconText.includes("</svg>")) return;
+  // Our own icon (a 64 by 64 box) with a red dot in its corner, as a data: address.
+  const marked = faviconText.replace("</svg>", '<circle cx="50" cy="14" r="12" fill="#ff4d4d" stroke="#0b1528" stroke-width="4"/></svg>');
+  link.href = `data:image/svg+xml,${encodeURIComponent(marked)}`;
+}
+
 // Read the dashboard of the last 90 days.
 async function loadBoard() {
   const answer = await api("GET", "/api/v1/dashboard?days=90");
   if (answer.ok) STATE.board = answer.data;
+  showTabState();
   return answer.ok;
 }
 
@@ -181,7 +220,8 @@ function go(path) {
 // Set the title, the crumb and the actions of the top bar.
 function setHeader(title, crumb = null, ...actions) {
   document.getElementById("title").textContent = title;
-  document.title = `${title} · ${instanceName() || "QuickRest"}`;
+  STATE.titleBase = `${title} · ${instanceName() || "QuickRest"}`;
+  showTabState();
   const crumbNode = clear(document.getElementById("crumb"));
   if (crumb) crumbNode.append(link(`#/${crumb[0]}`, crumb[1]));
   clear(document.getElementById("actions")).append(...actions.filter(Boolean));
