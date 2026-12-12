@@ -613,8 +613,22 @@ body.app.nav-collapsed {
 }
 
 .nav-item.on {
-  background: var(--surface-2);
+  position: relative;
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
   color: var(--text);
+  font-weight: 700;
+}
+
+/* A bar of the accent on the start of the page one is on. */
+.nav-item.on::before {
+  content: "";
+  position: absolute;
+  inset-inline-start: 0;
+  top: 22%;
+  bottom: 22%;
+  width: 3px;
+  border-radius: 3px;
+  background: var(--accent);
 }
 
 .nav-item.on .icon {
