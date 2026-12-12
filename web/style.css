@@ -3198,10 +3198,38 @@ details.more > summary .more-title {
   text-transform: capitalize;
 }
 
+.calendar-weekdays,
 .calendar {
   display: grid;
   grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 4px;
+}
+
+/* Every week as tall as the others: a day shows a few entries and counts the rest. */
+.calendar {
+  grid-auto-rows: 7rem;
+}
+
+.calendar.slide-next {
+  animation: slide-from-end var(--calm) var(--ease);
+}
+
+.calendar.slide-previous {
+  animation: slide-from-start var(--calm) var(--ease);
+}
+
+@keyframes slide-from-end {
+  from {
+    opacity: 0;
+    transform: translateX(1.5rem);
+  }
+}
+
+@keyframes slide-from-start {
+  from {
+    opacity: 0;
+    transform: translateX(-1.5rem);
+  }
 }
 
 .calendar-weekday {
@@ -3213,7 +3241,6 @@ details.more > summary .more-title {
 }
 
 .calendar-day {
-  min-height: 96px;
   background: var(--surface-2);
   border-radius: 8px;
   padding: 0.3rem;
@@ -3221,6 +3248,12 @@ details.more > summary .more-title {
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  overflow: hidden;
+}
+
+/* The days gone by step back; what failed in them still stands out. */
+.calendar-day.past {
+  background: color-mix(in srgb, var(--surface-2) 45%, transparent);
 }
 
 .calendar-day.blank {
@@ -3237,8 +3270,13 @@ details.more > summary .more-title {
   color: var(--muted);
 }
 
-.event {
+/* An entry: a bar of its kind's color on its start; done, a light tint of it; planned, no
+   tint and muted; failed, filled red. */
+.event,
+button.event {
+  --kind: var(--kind-backup);
   display: block;
+  min-height: 0;
   font-size: 0.7rem;
   font-weight: 500;
   border-radius: 4px;
@@ -3248,45 +3286,69 @@ details.more > summary .more-title {
   white-space: nowrap;
   text-align: start;
   color: var(--text);
-  background: color-mix(in srgb, var(--kind-backup) 22%, transparent);
+  background: color-mix(in srgb, var(--kind) 14%, transparent);
   border: 0;
-  justify-content: flex-start;
+  border-inline-start: 3px solid var(--kind);
+  flex: none;
+}
+
+.event.kind-prune {
+  --kind: var(--kind-prune);
+}
+
+.event.kind-check {
+  --kind: var(--kind-check);
+}
+
+.event.kind-verify {
+  --kind: var(--kind-verify);
 }
 
 button.event:hover {
-  filter: brightness(1.1);
+  filter: none;
+  background: color-mix(in srgb, var(--kind) 26%, transparent);
 }
 
 .event.planned {
   background: none;
-  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--kind-backup) 60%, transparent);
+  color: var(--muted);
 }
 
-.event.kind-prune,
-.legend .kind-prune {
-  background: color-mix(in srgb, var(--kind-prune) 22%, transparent);
+.event.failed,
+button.event.failed {
+  background: var(--danger);
+  border-color: var(--danger);
+  color: #fff;
+  font-weight: 700;
 }
 
-.event.kind-check,
-.legend .kind-check {
-  background: color-mix(in srgb, var(--kind-check) 22%, transparent);
-}
-
-.event.kind-verify,
-.legend .kind-verify {
-  background: color-mix(in srgb, var(--kind-verify) 22%, transparent);
+.event.grouped {
+  font-weight: 700;
 }
 
 .legend .kind-backup {
-  background: color-mix(in srgb, var(--kind-backup) 40%, transparent);
+  background: var(--kind-backup);
 }
 
-.event.failed {
-  background: color-mix(in srgb, var(--danger) 25%, transparent);
+.legend .kind-prune {
+  background: var(--kind-prune);
 }
 
-.event.crowded {
-  font-weight: 800;
+.legend .kind-check {
+  background: var(--kind-check);
+}
+
+.legend .kind-verify {
+  background: var(--kind-verify);
+}
+
+.legend .event-key.planned {
+  background: none;
+  box-shadow: inset 0 0 0 1px var(--muted);
+}
+
+.legend .event-key.failed {
+  background: var(--danger);
 }
 
 /* ---------------------------
@@ -3557,8 +3619,8 @@ dialog.dialog[open]::backdrop {
     grid-template-columns: 1fr;
   }
 
-  .calendar-day {
-    min-height: 64px;
+  .calendar {
+    grid-auto-rows: 4.5rem;
   }
 
   .event span {

@@ -103,31 +103,53 @@ async function operationsPane(pane) {
 //   Calendar
 // ---------------------------
 
-// The calendar of a month: scheduled runs ahead, operations made before.
+// The entries a day of the calendar shows; the rest is counted.
+const DAY_ENTRIES = 4;
+
+// The runs of a day in entries: the planned ones of one kind at the same minute as one ("03:00
+// · 5 plans"), the ones that went well likewise; a failure always alone.
+function dayEntries(items) {
+  const entries = new Map();
+  for (const item of items) {
+    const minute = Math.floor(item.stamp / 60);
+    const key = item.status === "failed" ? `f${item.id}` : `${item.planned ? "p" : "d"}${minute}${item.kind}${item.status || ""}`;
+    if (!entries.has(key)) entries.set(key, []);
+    entries.get(key).push(item);
+  }
+  return [...entries.values()];
+}
+
+// The calendar of a month: scheduled runs ahead, operations made before. The arrows slide
+// the month in from their side.
 async function calendarPane(pane) {
   let month = new Date();
   month = new Date(month.getFullYear(), month.getMonth(), 1);
   const head = el("div", { class: "calendar-head" });
+  const weekdays = el("div", { class: "calendar-weekdays" }, WEEKDAYS.map(([, key]) => el("div", { class: "calendar-weekday", text: t(`schedule.day_${key}`) })));
   const grid = el("div", { class: "calendar" });
-  const legend = el("div", { class: "legend" }, ["backup", "prune", "check", "verify"].map((k) => el("span", {}, el("i", { class: `kind-${k}` }), t(`kind.${k}`))));
-  pane.append(head, legend, grid);
-  const draw = async () => {
+  const legend = el("div", { class: "legend" },
+    ["backup", "prune", "check", "verify"].map((k) => el("span", {}, el("i", { class: `kind-${k}` }), t(`kind.${k}`))),
+    el("span", {}, el("i", { class: "event-key planned" }), t("calendar.key_planned")),
+    el("span", {}, el("i", { class: "event-key failed" }), t("status.failed")));
+  const truncated = el("p", { class: "warning small", hidden: true, text: t("calendar.truncated") });
+  pane.append(head, legend, weekdays, grid, truncated);
+  const draw = async (way = "") => {
     const first = new Date(month);
     const last = new Date(month.getFullYear(), month.getMonth() + 1, 0, 23, 59, 59);
+    const step = (by) => {
+      month = new Date(month.getFullYear(), month.getMonth() + by, 1);
+      draw(by > 0 ? "next" : "previous");
+    };
     clear(head).append(
-      iconButton("arrow_left", t("calendar.previous"), () => {
-        month = new Date(month.getFullYear(), month.getMonth() - 1, 1);
-        draw();
-      }, "ghost"),
+      iconButton("arrow_left", t("calendar.previous"), () => step(-1), "ghost"),
       el("h3", { text: first.toLocaleDateString(I18N.locale, { month: "long", year: "numeric" }) }),
-      iconButton("arrow_right", t("calendar.next"), () => {
-        month = new Date(month.getFullYear(), month.getMonth() + 1, 1);
-        draw();
-      }, "ghost"),
+      iconButton("arrow_right", t("calendar.next"), () => step(1), "ghost"),
       button(t("calendar.today"), () => {
         const now = new Date();
-        month = new Date(now.getFullYear(), now.getMonth(), 1);
-        draw();
+        const target = new Date(now.getFullYear(), now.getMonth(), 1);
+        const way = target > month ? "next" : target < month ? "previous" : "";
+        month = target;
+        draw(way);
       }, "secondary small"));
     const now = Math.floor(Date.now() / 1000);
     const from = Math.max(now, Math.floor(first / 1000));
@@ -150,30 +172,39 @@ async function calendarPane(pane) {
       }
     }
     clear(grid);
+    grid.classList.remove("slide-next", "slide-previous");
+    if (way) {
+      // Read the layout once, so the animation starts again.
+      void grid.offsetWidth;
+      grid.classList.add(`slide-${way}`);
+    }
     // Monday first.
-    for (const [, key] of WEEKDAYS) grid.append(el("div", { class: "calendar-weekday", text: t(`schedule.day_${key}`) }));
     const offset = (first.getDay() + 6) % 7;
     for (let i = 0; i < offset; i += 1) grid.append(el("div", { class: "calendar-day blank" }));
     const today = new Date();
+    const todayStart = new Date(today.getFullYear(), today.getMonth(), today.getDate());
     for (let d = 1; d <= last.getDate(); d += 1) {
-      const items = (byDay.get(d) || []).sort((a, b) => a.stamp - b.stamp);
-      const isToday = today.getFullYear() === month.getFullYear() && today.getMonth() === month.getMonth() && today.getDate() === d;
-      const counts = new Map();
-      for (const item of items) counts.set(item.stamp, (counts.get(item.stamp) || 0) + 1);
-      const cell = el("div", { class: `calendar-day${isToday ? " today" : ""}` }, el("span", { class: "calendar-date", text: d }));
-      for (const item of items.slice(0, 6)) {
+      const entries = dayEntries((byDay.get(d) || []).sort((a, b) => a.stamp - b.stamp));
+      const date = new Date(month.getFullYear(), month.getMonth(), d);
+      const isToday = date.getTime() === todayStart.getTime();
+      const cell = el("div", { class: `calendar-day${isToday ? " today" : ""}${date < todayStart ? " past" : ""}` }, el("span", { class: "calendar-date", text: d }));
+      // A failure shows first: it is what one looks for.
+      const ordered = [...entries.filter((e) => e[0].status === "failed"), ...entries.filter((e) => e[0].status !== "failed")];
+      for (const group of ordered.slice(0, DAY_ENTRIES)) {
+        const item = group[0];
         const time = new Date(item.stamp * 1000).toLocaleTimeString(I18N.locale, { hour: "2-digit", minute: "2-digit" });
-        const crowded = counts.get(item.stamp) > 1;
-        const title = `${time} · ${t(`kind.${item.kind}`)} · ${planName(item.plan)}${item.status ? ` · ${t(`status.${item.status}`)}` : ""}${crowded ? ` · ${t("calendar.same_time", { count: counts.get(item.stamp) })}` : ""}`;
-        const cls = `event kind-${item.kind}${item.planned ? " planned" : ""}${item.status === "failed" ? " failed" : ""}${crowded ? " crowded" : ""}`;
-        cell.append(item.id
-          ? el("button", { type: "button", class: cls, title, onclick: () => showOperation(item.id) }, el("span", { text: time }), " ", planName(item.plan))
-          : el("span", { class: cls, title }, el("span", { text: time }), " ", planName(item.plan)));
+        const names = group.map((g) => planName(g.plan));
+        const label = group.length > 1 ? t("calendar.plans_count", { count: group.length }) : names[0];
+        const title = `${time} · ${t(`kind.${item.kind}`)}${item.status ? ` · ${t(`status.${item.status}`)}` : ""}\n${names.join("\n")}`;
+        const cls = `event kind-${item.kind}${item.planned ? " planned" : ""}${item.status === "failed" ? " failed" : ""}${group.length > 1 ? " grouped" : ""}`;
+        cell.append(item.id && group.length === 1
+          ? el("button", { type: "button", class: cls, title, onclick: () => showOperation(item.id) }, el("span", { text: time }), " ", label)
+          : el("span", { class: cls, title }, el("span", { text: time }), " ", label));
       }
-      if (items.length > 6) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: items.length - 6 }) }));
+      if (ordered.length > DAY_ENTRIES) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: ordered.length - DAY_ENTRIES }) }));
       grid.append(cell);
     }
-    if (planned.ok && planned.data.truncated) grid.after(el("p", { class: "warning small", text: t("calendar.truncated") }));
+    truncated.hidden = !(planned.ok && planned.data.truncated);
   };
   await draw();
 }
