@@ -199,8 +199,9 @@ function pruneBudgetField(draft) {
   return shownOption(!draft.prune_budget) && named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
 }
 
-// The sections of the editor for a draft document (changed in place); isNew offers what only a new plan may set.
-function planSections(draft, isNew) {
+// The sections of the editor for a draft document (changed in place); isNew offers what only a
+// new plan may set. picker, the templates of a new plan, shows only for folders of this machine.
+function planSections(draft, isNew, picker = null) {
   const storages = STATE.config.storages.map((s) => [s.id, `${s.name}${s.tested && s.tested.state === "ok" ? " ✓" : ""}`]);
   const hooks = [["", t("plan.no_hook")], ...STATE.config.hooks.map((h) => [h, h])];
 
@@ -254,6 +255,7 @@ function planSections(draft, isNew) {
   Object.defineProperty(draft, "from_storage", { value: Boolean(draft.source), writable: true, enumerable: false });
   let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
   const localPart = el("div", { class: "stack" },
+    picker,
     named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
     chosen,
     more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
@@ -279,12 +281,13 @@ function planSections(draft, isNew) {
     if (draft.from_storage && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
   };
   drawKinds();
+  // First where the files come from; the templates and the folders only for this machine.
   const what = el("div", { class: "stack" },
-    named("name", field(t("plan.name"), name, t("plan.name_help"))),
     el("h3", { text: t("source.title") }),
     kinds,
     localPart,
     storagePart,
+    named("name", field(t("plan.name"), name, t("plan.name_help"))),
     more(t("plan.more_filters"), t("plan.more_filters_help"),
       named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
       named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
@@ -538,14 +541,14 @@ async function savePlan(draft, id, root, errorBox) {
 async function planEditorPage(view, template = "") {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
   const draft = templateDocument(template);
-  // The templates, over the first step only.
+  // The templates, in the first step, when the files are folders of this machine.
   const picker = STATE.config.roots.backup.length
     ? templatePicker(template, (key) => {
       clear(view);
       planEditorPage(view, key);
     })
     : null;
-  const sections = planSections(draft, true);
+  const sections = planSections(draft, true, picker);
   const steps = [...sections, ["summary", t("plan.step_summary"), el("div")]];
   let current = 0;
   const rail = el("ol", { class: "stepper" });
@@ -585,7 +588,7 @@ async function planEditorPage(view, template = "") {
     clear(rail);
     steps.forEach(([key, label], i) => rail.append(el("li", { class: i === current ? "on" : i < current ? "done" : "" }, button(label, () => show(i), "link"))));
     // append() writes null as text: only the parts there are.
-    clear(body).append(...[current === 0 ? picker : null, el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]].filter(Boolean));
+    clear(body).append(el("h2", { text: steps[current][1] }), current === steps.length - 1 ? summary() : steps[current][2]);
     back.hidden = current === 0;
     next.hidden = current === steps.length - 1;
     save.hidden = saveRun.hidden = current !== steps.length - 1;
