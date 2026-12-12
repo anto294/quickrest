@@ -515,6 +515,13 @@ function dot(tested) {
   return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 
+// The dot of something tested with a word next to it (works, fails, not checked), for a
+// place with room for it; the long text stays in the dot's tooltip.
+function testedChip(tested) {
+  const state = (tested && tested.state) || "untested";
+  return el("span", { class: `tested-chip ${state}` }, dot(tested), el("span", { text: t(`tested.short_${state}`) }));
+}
+
 // The badge of an operation's status.
 function statusBadge(status) {
   const kind = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted", interrupted: "bad", running: "info busy", queued: "muted" }[status] || "";

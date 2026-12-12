@@ -2963,6 +2963,30 @@ details.more > summary .more-title {
   gap: 0.7rem;
 }
 
+/* The buttons sit at the foot of every card, in one line across the row of cards. */
+.card.storage > .actions:last-child {
+  margin-top: auto;
+  padding-top: 0.3rem;
+}
+
+.tested-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  color: var(--muted);
+  white-space: nowrap;
+  flex: none;
+}
+
+.tested-chip.ok {
+  color: var(--ok);
+}
+
+.tested-chip.failed {
+  color: var(--danger);
+}
+
 .storage-head,
 .kind-head {
   display: flex;
