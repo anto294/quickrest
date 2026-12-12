@@ -922,14 +922,16 @@ button.menu {
   display: none;
 }
 
+/* The count's figure in the color of the page: dark on the bright amber and red of the
+   dark theme, white on the deep ones of the light, readable on both. */
 .alerts-button.warning .alerts-count {
   background: var(--warn);
-  color: #1a1200;
+  color: var(--surface);
 }
 
 .alerts-button.error .alerts-count {
   background: var(--danger);
-  color: #fff;
+  color: var(--surface);
 }
 
 .alerts[popover] {
@@ -4274,11 +4276,13 @@ button.event:hover {
   color: var(--muted);
 }
 
+/* The name in the color of the page: white on the light theme's deep red, dark on the
+   dark theme's bright one. */
 .event.failed,
 button.event.failed {
   background: var(--danger);
   border-color: var(--danger);
-  color: #fff;
+  color: var(--surface);
   font-weight: 700;
 }
 
