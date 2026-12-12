@@ -2316,7 +2316,7 @@ details > summary {
 .plan-row {
   position: relative;
   display: grid;
-  grid-template-columns: auto minmax(220px, 2.2fr) repeat(4, minmax(90px, 1fr)) auto auto;
+  grid-template-columns: auto minmax(260px, 2.6fr) repeat(3, minmax(100px, 1fr)) auto auto;
   align-items: center;
   gap: 1rem;
   background: var(--surface);
@@ -2337,7 +2337,7 @@ details > summary {
 /* Basic mode: no box to choose the plan, so no column for it (small screens stack anyway). */
 @media (min-width: 1101px) {
   .plan-row.no-pick {
-    grid-template-columns: minmax(220px, 2.2fr) repeat(4, minmax(90px, 1fr)) auto auto;
+    grid-template-columns: minmax(260px, 2.6fr) repeat(3, minmax(100px, 1fr)) auto auto;
   }
 }
 

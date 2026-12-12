@@ -1599,6 +1599,8 @@
   "theme.light": "Theme: light",
   "time.hours": "{n} h",
   "time.minutes": "{n} min",
+  "time.today_at": "today {time}",
+  "time.tomorrow_at": "tomorrow {time}",
   "token.broken": "tokens.json cannot be read: no token logs in, and nothing is changed until it is fixed or removed by hand.",
   "token.days_30": "In 30 days",
   "token.days_365": "In a year",

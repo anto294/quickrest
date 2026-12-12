@@ -15,12 +15,13 @@ function planWhere(plan) {
   return plan.replicas.length ? `${main} ${t("plan.and_replicas", { count: plan.replicas.length })}` : main;
 }
 
-// What a plan backs up, short.
-function planWhat(plan) {
+// What a plan backs up, short; with short, each path to its last folders.
+function planWhat(plan, short = false) {
   if (dumpsDatabase(plan)) return databaseText(plan);
   if (plan.source) return sourceText(plan);
   if (!plan.paths.length) return "—";
-  return plan.paths.length > 2 ? `${plan.paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: plan.paths.length - 2 })}` : plan.paths.join(", ");
+  const paths = short ? plan.paths.map((p) => shortPath(p)) : plan.paths;
+  return paths.length > 2 ? `${paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: paths.length - 2 })}` : paths.join(", ");
 }
 
 // The state chip of a plan, from the dashboard; a dot beats in it while one of the plan's
@@ -184,10 +185,12 @@ function planRow(plan) {
         fromFile("plans", plan.name) ? fromFileBadge() : null,
         plan.problems && plan.problems.length ? el("span", { class: "badge bad", title: plan.problems.map(problemText).join("\n"), text: t("plan.has_problems") }) : null,
         boardPlan(plan.id).rpo_met === false ? el("span", { class: "badge warn", title: t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }), text: t("plan.rpo_missed") }) : null),
-      el("p", { class: "muted small ellipsis" }, icon("folder"), planWhat(plan), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.schedule") }), el("span", { text: plan.enabled ? schedule : t("plan.paused_short") })),
+      el("p", { class: "muted small ellipsis", title: `${planWhat(plan)} → ${planWhere(plan)}` }, icon("folder"), planWhat(plan, true), " ", icon("arrow_right"), " ", icon("storage"), planWhere(plan))),
+    // When it runs next, and under it the schedule it follows.
+    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.next") }),
+      el("span", { title: when(info.next), text: !plan.enabled ? t("plan.paused_short") : info.next ? soonText(info.next) : "—" }),
+      plan.enabled ? el("span", { class: "muted small ellipsis", title: schedule, text: schedule }) : null),
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.last") }), el("span", { title: when(info.last && info.last.ended), text: info.last ? relative(info.last.ended) : t("plan.never_run") })),
-    el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.next") }), el("span", { title: when(info.next), text: info.next ? relative(info.next) : "—" })),
     el("div", { class: "plan-cell" }, el("span", { class: "label", text: t("plan.size") }), el("span", { text: bytes(board.size) })),
     el("div", { class: "plan-cell strip-cell" }, runStrip(board.recent)),
     el("div", { class: "plan-actions" },

@@ -96,6 +96,27 @@ function day(seconds) {
   return new Date(seconds * 1000).toLocaleDateString(I18N.locale, { day: "numeric", month: "short" });
 }
 
+// When something comes, short: "today 03:00", "tomorrow 03:00", the day of the week within
+// a week, else the date and time.
+function soonText(seconds) {
+  if (!seconds) return "—";
+  const date = new Date(seconds * 1000);
+  const start = (d) => new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const days = Math.round((start(date) - start(new Date())) / 86400000);
+  const time = date.toLocaleTimeString(I18N.locale, { hour: "2-digit", minute: "2-digit" });
+  if (days === 0) return t("time.today_at", { time });
+  if (days === 1) return t("time.tomorrow_at", { time });
+  if (days > 1 && days < 7) return `${date.toLocaleDateString(I18N.locale, { weekday: "short" })} ${time}`;
+  return when(seconds);
+}
+
+// A long path shortened to its last folders ("…/data/docs"), for a line with no room; the
+// whole path goes in a title.
+function shortPath(path, keep = 2) {
+  const parts = String(path).split("/").filter(Boolean);
+  return parts.length > keep + 1 ? `…/${parts.slice(-keep).join("/")}` : path;
+}
+
 // The time zone the server runs the schedules in, as words.
 function zoneText() {
   const zone = (STATE.status && STATE.status.zone) || {};
