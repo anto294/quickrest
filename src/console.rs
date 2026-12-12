@@ -245,6 +245,57 @@ pub fn names() -> Vec<&'static str> {
 }
 
 // ---------------------------
+//   split
+// ---------------------------
+/// The flags (by name, without a value) and the arguments among the words after a
+/// subcommand, as restic reads them: a flag's value goes after "=" or as the next word,
+/// and after "--" every word is an argument. So a word that only looks like a flag (the
+/// value of another, or one after "--") is not taken for one.
+///
+/// # Errors
+/// `flag_not_allowed`: a flag the subcommand does not take, or one without its value.
+fn split<'a>(command: &Command, words: &[&'a String]) -> Result<(Vec<&'a str>, Vec<&'a str>), &'static str> {
+    let flag = |name: &str| {
+        GLOBAL
+            .iter()
+            .chain(command.flags)
+            .chain(if command.pick { PICK } else { &[] })
+            .find(|(f, _)| *f == name)
+            .map(|(_, value)| *value)
+    };
+    let (mut flags, mut arguments) = (Vec::new(), Vec::new());
+    let mut rest = words.iter();
+    let mut only_arguments = false;
+    while let Some(word) = rest.next() {
+        if only_arguments || !word.starts_with('-') {
+            arguments.push(word.as_str());
+            continue;
+        }
+        if word.as_str() == "--" {
+            only_arguments = true;
+            continue;
+        }
+        let (name, inline) = match word.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (word.as_str(), None),
+        };
+        match (flag(name), inline) {
+            // A flag alone, or one with its value after "=".
+            (Some(false), None) | (Some(true), Some(_)) => {}
+            // Its value is the next word, whatever it is (it is only a value).
+            (Some(true), None) => {
+                if rest.next().is_none() {
+                    return Err("flag_not_allowed");
+                }
+            }
+            _ => return Err("flag_not_allowed"),
+        }
+        flags.push(name);
+    }
+    Ok((flags, arguments))
+}
+
+// ---------------------------
 //   check_command
 // ---------------------------
 /// The words of a restic command, when the console may run them, and whether it changes
@@ -271,42 +322,7 @@ pub fn check_command(words: &[String]) -> Result<(Vec<String>, bool), &'static s
     let Some(command) = COMMANDS.iter().find(|c| c.name == words[0].as_str()) else {
         return Err("command_not_allowed");
     };
-    let flag = |name: &str| {
-        GLOBAL
-            .iter()
-            .chain(command.flags)
-            .chain(if command.pick { PICK } else { &[] })
-            .find(|(f, _)| *f == name)
-            .map(|(_, value)| *value)
-    };
-    let mut arguments = Vec::new();
-    let mut rest = words[1..].iter();
-    let mut only_arguments = false;
-    while let Some(word) = rest.next() {
-        if only_arguments || !word.starts_with('-') {
-            arguments.push(word.as_str());
-            continue;
-        }
-        if word.as_str() == "--" {
-            only_arguments = true;
-            continue;
-        }
-        let (name, inline) = match word.split_once('=') {
-            Some((name, value)) => (name, Some(value)),
-            None => (word.as_str(), None),
-        };
-        match (flag(name), inline) {
-            // A flag alone, or one with its value after "=".
-            (Some(false), None) | (Some(true), Some(_)) => {}
-            // Its value is the next word, whatever it is (it is only a value).
-            (Some(true), None) => {
-                if rest.next().is_none() {
-                    return Err("flag_not_allowed");
-                }
-            }
-            _ => return Err("flag_not_allowed"),
-        }
-    }
+    let (_, arguments) = split(command, &words[1..])?;
     if let Some(first) = command.first {
         match arguments.first() {
             Some(word) if first.contains(word) => {}
@@ -335,13 +351,23 @@ pub fn is_heavy(args: &[String]) -> bool {
 // ---------------------------
 /// Whether a command check_command let through deletes snapshots: a forget that is not a
 /// dry run, a repair of the snapshots that forgets the damaged ones. With delayed deletions
-/// the console runs neither (they would not wait).
+/// the console runs neither (they would not wait). Only a flag restic reads as one counts:
+/// "--dry-run" as the value of another flag or after "--" is no dry run. A command that
+/// cannot be read counts as one that deletes.
 #[must_use]
 pub fn deletes_snapshots(args: &[String]) -> bool {
-    let has = |flag: &str| args.iter().any(|a| a == flag);
-    match args.first().map(String::as_str) {
-        Some("forget") => !has("--dry-run") && !has("-n"),
-        Some("repair") => has("--forget") && !has("--dry-run") && !has("-n"),
+    let Some(command) = args.first().and_then(|name| COMMANDS.iter().find(|c| c.name == name)) else {
+        return false;
+    };
+    let words: Vec<&String> = args[1..].iter().collect();
+    let Ok((flags, _)) = split(command, &words) else {
+        return matches!(command.name, "forget" | "repair");
+    };
+    let has = |flag: &str| flags.contains(&flag);
+    let dry = has("--dry-run") || has("-n");
+    match command.name {
+        "forget" => !dry,
+        "repair" => has("--forget") && !dry,
         _ => false,
     }
 }
@@ -477,6 +503,12 @@ mod tests {
             ("forget --keep-last=3", true),
             ("forget --dry-run --keep-last=3", false),
             ("forget -n abc", false),
+            // A word that only looks like the flag is no dry run.
+            ("forget --tag --dry-run abc", true),
+            ("forget --keep-tag -n abc", true),
+            ("forget abc -- -n", true),
+            ("forget abc -- --dry-run", true),
+            ("repair snapshots --forget -- -n", true),
             ("repair snapshots --forget", true),
             ("repair snapshots --forget --dry-run", false),
             ("repair snapshots", false),
