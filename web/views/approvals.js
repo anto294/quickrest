@@ -94,19 +94,86 @@ function approvalBox(approval, withdraw) {
 // The waits under way, by request: a button pressed twice waits once.
 const APPROVAL_WAITS = new Map();
 
-// Wait for the decision on a request, then send it again (again()) once approved: the
-// answer of the request, or an error saying why it did not run.
-function waitForApproval(approval, again) {
+// Wait for the decision on a request, then send it again (again(headers)) once approved:
+// the answer of the request, or an error saying why it did not run. sent: the headers of
+// the first try, which say how the person proved themselves (proveAgain).
+function waitForApproval(approval, again, sent = {}) {
   if (!APPROVAL_WAITS.has(approval.id)) {
-    const waiting = waitOnce(approval, again);
+    const waiting = waitOnce(approval, again, sent);
     APPROVAL_WAITS.set(approval.id, waiting);
     waiting.finally(() => APPROVAL_WAITS.delete(approval.id));
   }
   return APPROVAL_WAITS.get(approval.id);
 }
 
+// Whether the person signed in at the provider a moment ago.
+async function ssoFresh() {
+  const answer = await apiOnce("GET", "/api/v1/auth");
+  return answer.ok && answer.data.fresh === true;
+}
+
+// Once a request is approved, prove the person again when what they sent the first time
+// no longer does, then send it (again(headers)): its answer. A one-time code was used by
+// the first try, so a new one is typed in the box; a sign-in at the provider older than
+// its few minutes is made again in a window. A wrong code can be typed again.
+function proveAgain(box, by, sent, again) {
+  const row = el("div", { class: "inline-fields" });
+  const ask = (text) => {
+    box.state.textContent = text;
+    if (!row.isConnected) box.state.after(row);
+  };
+  if (sent["X-Reauth-Code"]) {
+    return new Promise((resolve) => {
+      const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code", "aria-label": t("security.code") });
+      const run = button(t("action.run_now"), async () => {
+        if (!code.value.trim()) return;
+        run.disabled = true;
+        const answer = await again({ "X-Reauth-Code": code.value.trim() });
+        run.disabled = false;
+        if (answer.status === 403 && answer.data.error === "reauth_wrong") {
+          ask(t("approval.code_wrong"));
+          code.value = "";
+          code.focus();
+          return;
+        }
+        resolve(answer);
+      }, "small");
+      code.addEventListener("keydown", (event) => event.key === "Enter" && run.click());
+      row.append(code, run);
+      ask(t("approval.code_again", { by }));
+      code.focus();
+    });
+  }
+  if (sent["X-Reauth-Sso"]) {
+    return (async () => {
+      if (await ssoFresh()) return again();
+      return new Promise((resolve) => {
+        let timer = null;
+        const signIn = button(t("action.sign_in_again"), () => {
+          if (!window.open("/login/oidc?reauth=1", "quickrest-sso", "popup,width=520,height=700")) {
+            ask(t("reauth.sso_blocked"));
+            return;
+          }
+          ask(t("reauth.sso_waiting"));
+          clearInterval(timer);
+          timer = setInterval(async () => {
+            if (!box.isConnected) return clearInterval(timer);
+            if (!(await ssoFresh())) return;
+            clearInterval(timer);
+            signIn.disabled = true;
+            resolve(await again());
+          }, 1500);
+        }, "secondary small", "people");
+        row.append(signIn);
+        ask(t("approval.sso_again", { by }));
+      });
+    })();
+  }
+  return again();
+}
+
 // waitForApproval, for one request.
-function waitOnce(approval, again) {
+function waitOnce(approval, again, sent) {
   return new Promise((resolve) => {
     let over = false;
     const end = (answer) => {
@@ -131,7 +198,7 @@ function waitOnce(approval, again) {
         over = true;
         clearInterval(timer);
         box.state.textContent = t("approval.approved_running", { by: now.decided_by });
-        const result = await again();
+        const result = await proveAgain(box, now.decided_by, sent, again);
         box.remove();
         resolve(result);
         return;

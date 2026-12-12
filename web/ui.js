@@ -161,11 +161,13 @@ function percent(fraction) {
 
 // Call the API: { ok, status, data }. With four eyes on, a protected request may wait for
 // another admin's approval (approvals.js): then it is sent again once approved, and this
-// is its answer.
+// is its answer. What proved the person the first time may be over by then (a one-time
+// code is used, a sign-in at the provider is no longer fresh): the wait asks for it again
+// and gives the new headers to send.
 async function api(method, path, body, headers = {}) {
   const answer = await apiOnce(method, path, body, headers);
   if (answer.status === 403 && answer.data.error === "approval_pending" && answer.data.approval && typeof waitForApproval === "function") {
-    return waitForApproval(answer.data.approval, () => apiOnce(method, path, body, headers));
+    return waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
   }
   return answer;
 }
