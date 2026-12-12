@@ -362,6 +362,18 @@ async function refresh() {
   else await render();
 }
 
+// The operations that were queued or running before and have ended now: each said to a
+// screen reader and kept under the bell ("Backup · Documents: Success").
+function tellEnded(before) {
+  const was = new Map(before);
+  for (const op of (STATE.status && STATE.status.operations) || []) {
+    if (!["queued", "running"].includes(was.get(op.id)) || ["queued", "running"].includes(op.status)) continue;
+    const text = `${t(`kind.${op.kind}`)} · ${op.plan ? planName(op.plan) : repoName(op.repo)}: ${t(`status.${op.status}`)}`;
+    announce(text);
+    remember(text, { success: "ok", warning: "warning", failed: "error" }[op.status] || "info", [t("action.open"), () => showOperation(op.id)]);
+  }
+}
+
 // Every POLL_MS: the status; the views that follow operations live redraw.
 async function tick() {
   if (document.hidden) return;
@@ -375,6 +387,7 @@ async function tick() {
     approvalsBanner();
   }
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
+  if (before !== after) tellEnded(JSON.parse(before));
   // The file of configuration as code read again (a reload) may have changed anything.
   const reread = (declared() && declared().at) !== readBefore;
   if (before !== after || reread) await Promise.all([loadBoard(), loadConfig()]);
@@ -437,15 +450,19 @@ function updateAlerts() {
   const list = [...document.getElementById("banners").children];
   const bell = document.getElementById("alerts-button");
   const popover = document.getElementById("alerts");
-  bell.hidden = !list.length;
+  drawMessages();
+  bell.hidden = !list.length && !STATE.messages.length;
+  document.getElementById("alerts-title").hidden = !list.length;
+  bell.classList.remove("error", "warning", "info");
+  document.getElementById("alerts-count").textContent = list.length ? String(list.length) : "";
   if (!list.length) {
-    if (popover.matches(":popover-open")) popover.hidePopover();
+    // Only messages: a plain bell, without a count.
+    bell.title = t("alerts.recent");
+    bell.setAttribute("aria-label", t("alerts.recent"));
     return;
   }
   const worst = list.some((n) => n.classList.contains("error")) ? "error" : list.some((n) => n.classList.contains("warning")) ? "warning" : "info";
-  bell.classList.remove("error", "warning", "info");
   bell.classList.add(worst);
-  document.getElementById("alerts-count").textContent = String(list.length);
   const label = t("alerts.count", { count: list.length });
   bell.title = label;
   bell.setAttribute("aria-label", label);
@@ -456,6 +473,17 @@ function updateAlerts() {
     keepSeenAlerts(seen);
     if (!popover.matches(":popover-open") && !document.getElementById("dialog").open) popover.showPopover();
   }
+}
+
+// The messages of this page under the alerts, newest first, each with when and its button.
+function drawMessages() {
+  const box = document.getElementById("recent-messages");
+  box.hidden = !STATE.messages.length;
+  clear(document.getElementById("messages")).append(...STATE.messages.map((message) => el("li", { class: `message ${message.kind}` },
+    icon(message.kind === "error" ? "error" : message.kind === "warning" ? "warning" : message.kind === "ok" ? "check" : "info"),
+    el("span", { class: "message-text", text: message.text }),
+    ticking(el("small", { class: "muted", title: when(message.at), text: relative(message.at) }), message.at),
+    message.action ? button(message.action[0], message.action[1], "link small") : null)));
 }
 
 // Follow what the views put in the alerts, and close them when one of their buttons is used.
@@ -542,7 +570,11 @@ document.addEventListener("DOMContentLoaded", async () => {
       history.pushState(null, "", to);
     }
     closePanel();
-    crossFade(render);
+    // The keyboard and a screen reader start on the new page's title.
+    crossFade(async () => {
+      await render();
+      document.getElementById("title").focus({ preventScroll: true });
+    });
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);

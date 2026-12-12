@@ -8,7 +8,7 @@
 // ---------------------------
 
 // What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set() };
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), messages: [] };
 // The views: route name -> render(view).
 const VIEWS = {};
 
@@ -315,6 +315,7 @@ function datedName(base, extension) {
 // A message in the corner; errors stay until closed. action: [label, run], a button in it
 // that runs and takes the message away.
 function toast(text, kind = "info", action = null) {
+  remember(text, kind, action);
   const box = document.getElementById("toasts");
   const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
     icon(kind === "error" ? "error" : kind === "warning" ? "warning" : kind === "ok" ? "check" : "info"),
@@ -331,6 +332,25 @@ function toast(text, kind = "info", action = null) {
 // The toast of an operation queued, with a button to open it.
 function queuedToast(id) {
   toast(t("message.queued", { id }), "ok", [t("action.open"), () => showOperation(id)]);
+}
+
+// The messages kept for the bell, newest first: a toast gone too soon can be read again.
+const MESSAGES_KEPT = 15;
+
+// Keep a message for the bell (app.js, updateAlerts()), with its button if it has one.
+function remember(text, kind, action = null) {
+  STATE.messages.unshift({ at: Date.now() / 1000, text, kind, action });
+  STATE.messages.length = Math.min(STATE.messages.length, MESSAGES_KEPT);
+  if (typeof updateAlerts === "function") updateAlerts();
+}
+
+// Say a short line to a screen reader, without showing it (the page's polite live region).
+function announce(text) {
+  const live = document.getElementById("live");
+  if (!live) return;
+  live.textContent = "";
+  // Written on the next frame, so that the same words said twice are said again.
+  requestAnimationFrame(() => (live.textContent = text));
 }
 
 // Take a toast away: it fades out first (none when the system asks for less motion).

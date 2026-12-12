@@ -110,6 +110,7 @@
   "activity.operations": "Operations",
   "alerts.count": "{count} things need attention",
   "alerts.count_one": "One thing needs attention",
+  "alerts.recent": "Recent messages",
   "alerts.title": "Needs attention",
   "approval.approve_text": "Asked by {who}. Once approved, they may run it once, within an hour, exactly as shown.",
   "approval.approve_title": "Approve",

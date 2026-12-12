@@ -813,6 +813,10 @@ body.app.nav-collapsed {
   max-width: 1600px;
 }
 
+.topbar h1:focus {
+  outline: none;
+}
+
 .topbar-title {
   min-width: 0;
   flex: 1;
@@ -866,6 +870,11 @@ button.menu {
   color: var(--accent-text);
 }
 
+/* Only messages under the bell: no count on it. */
+.alerts-count:empty {
+  display: none;
+}
+
 .alerts-button.warning .alerts-count {
   background: var(--warn);
   color: #1a1200;
@@ -904,6 +913,59 @@ button.menu {
   display: flex;
   flex-direction: column;
   gap: 0.5rem;
+}
+
+/* The messages of this page under the alerts: a toast gone too soon, an operation ended. */
+.recent-messages {
+  margin-top: 1rem;
+}
+
+.alerts-title[hidden] + #banners:empty + .recent-messages {
+  margin-top: 0;
+}
+
+.messages {
+  display: flex;
+  flex-direction: column;
+  gap: 0.15rem;
+}
+
+.message {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 0.2rem 0.5rem;
+  padding: 0.4rem 0.2rem;
+  border-top: 1px solid var(--border);
+  font-size: 0.9rem;
+}
+
+.message .icon {
+  width: 1rem;
+  height: 1rem;
+  margin-top: 0.15rem;
+}
+
+.message.ok .icon {
+  color: var(--ok);
+}
+
+.message.warning .icon {
+  color: var(--warn);
+}
+
+.message.error .icon {
+  color: var(--danger);
+}
+
+.message-text {
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.message > .link {
+  grid-column: 2;
+  justify-self: start;
 }
 
 /* The server answers no more: a band at the foot of the screen, in sight wherever the page
