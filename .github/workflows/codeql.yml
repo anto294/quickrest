@@ -27,6 +27,11 @@ jobs:
       fail-fast: false
       matrix:
         language: [rust, javascript-typescript, actions]
+    env:
+      # The Rust code is read as it is built for a release, without cfg(test): the tests
+      # are full of passwords written out on purpose ("global-key-123"), and each one was
+      # an alert of a hard-coded secret that hid the ones worth reading.
+      CODEQL_EXTRACTOR_RUST_OPTION_CARGO_CFG_OVERRIDES: "-test"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
