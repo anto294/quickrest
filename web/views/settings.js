@@ -1463,17 +1463,50 @@ function settingsTabs() {
   ].filter(Boolean);
 }
 
+// The settings the search finds, by part: [part, key of the words shown]. Opening one goes
+// to its part and lights it up (settingsPage).
+const SETTINGS_INDEX = [
+  ["general", ["settings.instance_name", "mode.title", "settings.max_concurrent", "settings.updates", "settings.environment"]],
+  ["notifications", ["settings.notify_format", "settings.notify_url", "settings.email_host", "settings.notify_on", "settings.summary_schedule"]],
+  ["backup", ["selfbackup.copies_title", "selfbackup.export_title", "selfbackup.import_title", "bring_back.title", "declared.title"]],
+  ["system", ["system.programs", "system.server", "system.space"]],
+  ["security", ["security.credentials", "security.totp", "density.title"]],
+  ["people", ["people.title", "people.roles_title", "people.sessions"]],
+  ["access", ["sso.title", "token.title"]],
+  ["keys", ["key.global_title", "kit.title", "sealing.title"]],
+  ["safeguards", ["four_eyes.title", "deletions.title", "deletions.delay"]],
+];
+
+// The settings this person may open, for the search: [part, key].
+function settingsIndex() {
+  const parts = new Set(settingsTabs().map(([key]) => key));
+  return SETTINGS_INDEX.filter(([part]) => parts.has(part)).flatMap(([part, keys]) => keys.map((key) => [part, key]));
+}
+
+// Light up the setting named words in a part drawn: its row, group or field, scrolled into
+// sight (a folded part opens). Nothing when the part does not show it (basic mode).
+function findSetting(body, words) {
+  const names = body.querySelectorAll(".setting-group h3 span, .setting-label, .field > label, .more-title, h4");
+  const name = [...names].find((node) => node.textContent.trim() === words);
+  if (!name) return;
+  const place = name.closest(".setting-row, .field, details, .setting-group") || name;
+  if (place.tagName === "DETAILS") place.open = true;
+  place.scrollIntoView({ block: "center" });
+  place.classList.remove("changed");
+  requestAnimationFrame(() => place.classList.add("changed"));
+}
+
 // Addresses that lead to another part: bringing a configuration back is in its configuration.
 const SETTINGS_MOVED = { "bring-back": "backup" };
 
 // The settings in one card: on top the menu of its parts by section (a row that scrolls on a
 // narrow screen), then the part chosen: its title, a line on what it holds, its groups.
 // Choosing another part changes the address, not the history.
-function settingsPage(list, chosen) {
+function settingsPage(list, chosen, find = "") {
   const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
   const head = el("div", { class: "settings-head" });
   const body = el("div", { class: "settings-body" });
-  const show = (key) => {
+  const show = async (key, words = "") => {
     const [, iconName, pane] = list.find(([k]) => k === key);
     for (const item of menu.querySelectorAll("button")) {
       const on = item.dataset.key === key;
@@ -1487,7 +1520,9 @@ function settingsPage(list, chosen) {
       }
     }
     clear(head).append(el("h2", {}, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })), el("p", { class: "muted", text: t(`settings.about_${key}`) }));
-    pane(clear(body));
+    STATE.pageLabel = `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`;
+    await pane(clear(body));
+    if (words) findSetting(body, words);
   };
   const sections = [...new Set(list.map(([, , , section]) => section))];
   for (const section of sections) {
@@ -1495,13 +1530,16 @@ function settingsPage(list, chosen) {
       el("button", { type: "button", class: "settings-item", "data-key": key, onclick: async () => {
         if (!(await leaveView())) return;
         history.replaceState(null, "", `#/settings/${key}`);
+        rememberPage(location.hash, `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`);
         show(key);
       } }, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })));
     menu.append(el("div", { class: "settings-menu-group" },
       el("span", { class: "settings-section", text: t(`settings.section_${section}`) }),
       el("div", { class: "settings-items" }, ...items)));
   }
-  show(chosen);
+  // A setting asked for by the search (#/settings/<part>/<key>): lit up once drawn.
+  const known = SETTINGS_INDEX.some(([part, keys]) => part === chosen && keys.includes(find));
+  show(chosen, known ? t(find) : "");
   return el("section", { class: "card settings-page" }, list.length > 1 ? menu : null, head, body);
 }
 
@@ -1510,5 +1548,8 @@ VIEWS.settings = async (view) => {
   const list = settingsTabs();
   const wanted = SETTINGS_MOVED[STATE.route.id] || STATE.route.id;
   const chosen = list.some(([key]) => key === wanted) ? wanted : list[0][0];
-  view.append(settingsPage(list, chosen));
+  const find = STATE.route.tab;
+  // The address keeps the part only: the setting asked for is lit up once, not remembered.
+  if (find || wanted !== STATE.route.id) history.replaceState(null, "", `#/settings/${chosen}`);
+  view.append(settingsPage(list, chosen, find));
 };

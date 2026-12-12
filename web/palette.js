@@ -25,6 +25,10 @@ function paletteEntries() {
   for (const [key, iconName] of settingsTabs()) {
     page(`${t("nav.settings")} · ${t(`settings.tab_${key}`)}`, iconName, `settings/${key}`);
   }
+  // Each setting, found only by typing: they would crowd the list shown at first.
+  for (const [part, key] of settingsIndex()) {
+    entries.push({ label: t(key), hint: `${t("nav.settings")} · ${t(`settings.tab_${part}`)}`, icon: "settings", deep: true, run: () => go(`settings/${part}/${key}`) });
+  }
   const action = (label, iconName, run) => entries.push({ label, hint: t("palette.action"), icon: iconName, run });
   // On a plan's page the search starts on that plan (never on "new" or a plan gone).
   if (can("restore")) action(t("action.find_file"), "search", () => findFile(STATE.route.name === "plans" && planOf(STATE.route.id) ? STATE.route.id : null));
@@ -77,7 +81,7 @@ function paletteStart(entries) {
   } }));
   const first = [...failing, ...recent];
   const labels = new Set(first.map((e) => e.label));
-  return [...first, ...entries.filter((e) => !labels.has(e.label) || e.hint === t("palette.action"))];
+  return [...first, ...entries.filter((e) => !e.deep && (!labels.has(e.label) || e.hint === t("palette.action")))];
 }
 
 // A text without case or accents, to compare.

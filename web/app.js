@@ -319,9 +319,11 @@ async function render() {
   const view = clear(document.getElementById("view"));
   clear(document.getElementById("banners"));
   if (!STATE.config) return;
+  STATE.pageLabel = "";
   await VIEWS[STATE.route.name](view);
   markChanges(view);
-  rememberPage(location.hash || "#/", document.getElementById("title").textContent);
+  // A view may name its page more closely than its title (a part of the settings).
+  rememberPage(location.hash || "#/", STATE.pageLabel || document.getElementById("title").textContent);
   approvalsBanner();
   deletionsBanner();
 }
