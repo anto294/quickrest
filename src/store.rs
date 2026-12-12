@@ -967,6 +967,16 @@ impl Store {
                 None
             }
         };
+        // Telegram's address names the chat too: the address sent, or the one kept.
+        if let Some(settings) = &settings
+            && settings.notify_format == "telegram"
+            && !problems.iter().any(|p| p.field == "notify_url")
+        {
+            let address = url.clone().unwrap_or_else(|| self.vault().notify_url().to_string());
+            if !address.is_empty() && !crate::notify::telegram_chat(&address) {
+                problems.push(Problem::new("notify_url", crate::notify::TELEGRAM_CHAT_MISSING, Value::Null));
+            }
+        }
         // The email password: null or missing keeps it, "" removes it.
         let email_password = match data.get("email_password") {
             None | Some(Value::Null) => None,
@@ -1514,6 +1524,26 @@ pub mod tests {
             codes(store.save_settings(&json!({"notify_url": 1})).await.unwrap_err()),
             vec!["url_invalid"]
         );
+        // Telegram: the address kept (Gotify's) names no chat, nor does one sent without it.
+        assert_eq!(
+            codes(store.save_settings(&json!({"notify_format": "telegram"})).await.unwrap_err()),
+            vec!["telegram_chat_missing"]
+        );
+        let bot = "https://api.telegram.org/bot1:x/sendMessage";
+        assert_eq!(
+            codes(
+                store
+                    .save_settings(&json!({"notify_format": "telegram", "notify_url": bot}))
+                    .await
+                    .unwrap_err()
+            ),
+            vec!["telegram_chat_missing"]
+        );
+        store
+            .save_settings(&json!({"notify_format": "telegram", "notify_url": format!("{bot}?chat_id=42")}))
+            .await
+            .unwrap();
+        store.save_settings(&json!({"notify_format": "telegram"})).await.unwrap();
         // The email password: kept apart, kept when not sent, removed by "".
         let email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_from": "q@example.com", "email_to": ["me@example.com"]});
         let mut with_password = email.clone();

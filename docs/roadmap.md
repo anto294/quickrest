@@ -54,16 +54,15 @@ Still to do:
 - **Pinned snapshots** that retention never removes (for example "before the upgrade").
 - **Import** existing restic repositories.
 
-## 5. Operations (done, but for the two below)
+## 5. Operations (done, but for the one below)
 
-- **Notifications:** ntfy, Gotify, Discord, Slack, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back.
+- **Notifications:** ntfy, Gotify, Discord, Slack, Telegram, SMTP email, JSON webhooks, health check pings; a summary of the week; a notice when a plan goes past its objective (the most hours without a good backup) and when it is back.
 - **Bandwidth limits by time of day:** upload and download, for each storage, within a window of the day.
 - **Storage forecast:** "at this pace, this storage is full in about N days".
 - **Ransomware protection:** append-only storages (a REST server with `--append-only`, a bucket with Object Lock, a key that cannot delete). Their retention and prune run as a maintenance, with a login that may delete typed for it and never kept.
 
 Still to do:
 
-- **Telegram** notifications.
 - **Low priority:** backups run with `nice` / `ionice`.
 
 ## 6. Distribution (done)

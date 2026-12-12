@@ -13,7 +13,9 @@
 // ---------------------------
 
 // The notification services: [format, label].
-const NOTIFY_SERVICES = [["ntfy", "ntfy"], ["gotify", "Gotify"], ["discord", "Discord"], ["slack", "Slack"], ["json", "Webhook (JSON)"], ["email", "Email"]];
+const NOTIFY_SERVICES = [["ntfy", "ntfy"], ["gotify", "Gotify"], ["discord", "Discord"], ["slack", "Slack"], ["telegram", "Telegram"], ["json", "Webhook (JSON)"], ["email", "Email"]];
+// The address of a Telegram bot's sendMessage, before its token and after it.
+const TELEGRAM_API = ["https://api.telegram.org/bot", "/sendMessage?chat_id="];
 // Seconds to read the warning before the global key can be changed.
 const KEY_CHANGE_WAIT = 10;
 // The phrase the core wants typed to change a global key that is set (keys.rs CHANGE_PHRASE).
@@ -344,6 +346,9 @@ function notificationsPane(pane) {
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
   const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
   const url = secretInput(s.notify_set);
+  // Telegram: the bot's token and the chat, put together into the address at save.
+  const token = secretInput(s.notify_set && s.notify_format === "telegram");
+  const chat = textInput("", { class: "mono", placeholder: "-1001234567890", autocomplete: "off", spellcheck: "false" });
   const host = textInput(s.email_host || "", { placeholder: "smtp.example.com", spellcheck: "false" });
   const port = numberInput(s.email_port || 465, 1, 65535);
   let security = s.email_security || "tls";
@@ -373,6 +378,11 @@ function notificationsPane(pane) {
           named("email_password", field(t("security.password"), password, t("help.secret_keep")))),
         named("email_from", field(t("settings.email_from"), from)),
         named("email_to", field(t("settings.email_to"), to, t("settings.email_to_help"), true)));
+    } else if (format === "telegram") {
+      details.append(named("notify_url", el("div", { class: "stack" },
+        el("div", { class: "grid-fields" },
+          field(t("settings.telegram_token"), token, t("settings.telegram_token_help")),
+          field(t("settings.telegram_chat"), chat, t("settings.telegram_chat_help"))))));
     } else {
       details.append(named("notify_url", field(t("settings.notify_url"), url, t(`settings.notify_url_help_${format}`), true)));
     }
@@ -383,6 +393,10 @@ function notificationsPane(pane) {
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
       if (password.value) changes.email_password = password.value;
+    } else if (format === "telegram") {
+      // Both typed make the address; neither keeps the one saved (the core says if it names no chat).
+      const typed = [token.value.trim(), chat.value.trim()];
+      if (typed[0] || typed[1]) changes.notify_url = typed[0] && typed[1] ? `${TELEGRAM_API[0]}${typed[0]}${TELEGRAM_API[1]}${encodeURIComponent(typed[1])}` : TELEGRAM_API[0];
     } else if (url.value) {
       changes.notify_url = url.value;
     }

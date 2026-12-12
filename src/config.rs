@@ -55,7 +55,7 @@ pub const DB_RUNTIMES: &[&str] = &["", "docker", "podman"];
 /// restic's compression modes.
 const COMPRESSION: &[&str] = &["auto", "off", "max"];
 /// The notification formats.
-pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slack", "email"];
+pub const NOTIFY_FORMATS: &[&str] = &["ntfy", "gotify", "json", "discord", "slack", "telegram", "email"];
 /// How an email server is reached: TLS from the start (465), or STARTTLS, always required (587).
 pub const EMAIL_SECURITY: &[&str] = &["tls", "starttls"];
 /// Recipients of the emails, at most.
