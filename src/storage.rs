@@ -56,3 +56,63 @@ pub fn read_small(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
     }
     Ok(Some(data))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file is replaced whole, with the owner's rights only, and nothing is left beside it.
+    #[test]
+    fn writes_whole_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("deep/folder/config.json");
+        write_atomic(&path, b"first").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"first");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        // Over a file others could read: the new one is the owner's alone.
+        fs::set_permissions(&path, Permissions::from_mode(0o644)).unwrap();
+        write_atomic(&path, b"second, longer").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"second, longer");
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        write_atomic(&path, b"").unwrap();
+        assert!(fs::read(&path).unwrap().is_empty());
+        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["config.json"]);
+        // A link at the target is replaced, never written through.
+        let other = dir.path().join("other.txt");
+        fs::write(&other, "untouched").unwrap();
+        let link = dir.path().join("link.json");
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+        write_atomic(&link, b"new").unwrap();
+        assert_eq!(fs::read_to_string(&other).unwrap(), "untouched");
+        assert!(fs::symlink_metadata(&link).unwrap().is_file());
+        // A folder at the target: an error, and no temporary file left.
+        let folder = dir.path().join("taken");
+        fs::create_dir_all(folder.join("inside")).unwrap();
+        assert!(write_atomic(&folder, b"x").is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 4);
+    }
+
+    /// A small file is read up to its limit, never through a link, never a folder.
+    #[test]
+    fn reads_small_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        assert_eq!(read_small(&path, 10).unwrap(), None);
+        fs::write(&path, "0123456789").unwrap();
+        assert_eq!(read_small(&path, 10).unwrap().unwrap(), b"0123456789");
+        assert!(read_small(&path, 9).unwrap_err().to_string().contains("larger than 9"));
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        assert!(read_small(&link, 10).is_err());
+        assert!(
+            read_small(dir.path(), 10)
+                .unwrap_err()
+                .to_string()
+                .contains("not a regular file")
+        );
+    }
+}
