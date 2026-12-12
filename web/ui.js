@@ -64,11 +64,44 @@ function clear(node) {
   return node;
 }
 
-// A button: label, action, classes, icon.
+// A button: label, action, classes, icon. An action that returns a promise keeps the button
+// busy until it settles (a spinner after a moment, no second click meanwhile); one that ends
+// with an answer that went well (queue(), api()) ticks the button for a moment.
 function button(label, onclick, cls = "", iconName = "") {
-  const node = el("button", { type: "button", class: cls, onclick }, label);
+  const node = el("button", { type: "button", class: cls, onclick: onclick ? (event) => {
+    const result = onclick(event);
+    if (result && typeof result.then === "function") working(node, result);
+  } : null }, label);
   if (iconName) node.prepend(icon(iconName));
   return node;
+}
+
+// The wait before a button shows it is busy: a quick action shows nothing.
+const BUSY_AFTER_MS = 150;
+// How long a button stays ticked once its action went well.
+const DONE_FOR_MS = 1200;
+
+// Keep a button busy while promise runs; tick it when it ends with an answer that went well.
+function working(node, promise) {
+  let ours = false;
+  const timer = setTimeout(() => {
+    if (node.disabled) return;
+    ours = true;
+    node.disabled = true;
+    node.classList.add("working");
+    node.setAttribute("aria-busy", "true");
+  }, BUSY_AFTER_MS);
+  const settle = (value) => {
+    clearTimeout(timer);
+    node.classList.remove("working");
+    node.removeAttribute("aria-busy");
+    if (ours) node.disabled = false;
+    if (value && typeof value === "object" && value.ok === true && "status" in value && node.isConnected) {
+      node.classList.add("done");
+      setTimeout(() => node.classList.remove("done"), DONE_FOR_MS);
+    }
+  };
+  promise.then(settle, () => settle(null));
 }
 
 // A button with an icon only, its label for screen readers and as a tooltip.

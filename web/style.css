@@ -458,6 +458,41 @@ button:disabled {
   cursor: default;
 }
 
+/* Busy (ui.js, working()): a spinner in place of the icon, kept at full color. */
+button.working:disabled {
+  opacity: 1;
+  cursor: progress;
+}
+
+button.working > .icon,
+button.done > .icon {
+  display: none;
+}
+
+button.working::before {
+  content: "";
+  width: 0.9em;
+  height: 0.9em;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  animation: spin 0.7s linear infinite;
+  flex: none;
+}
+
+/* Its action went well: a tick for a moment. */
+button.done::before {
+  content: "✓";
+  font-weight: 800;
+  animation: pop 0.35s var(--ease);
+}
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
 button.secondary,
 a.button.secondary {
   background: var(--surface-2);
