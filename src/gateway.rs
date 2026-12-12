@@ -159,9 +159,9 @@ pub const CLIENT_MAX_SIZE: usize = 64 * 1024;
 pub const BODY_TIMEOUT: Duration = Duration::from_secs(30);
 /// The key endpoints of the core: the request carries the password (and a code) in REAUTH_PASSWORD and REAUTH_CODE.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
-/// The password of a key request.
+/// The password of a key request, percent-encoded (see header_decoded).
 pub const REAUTH_PASSWORD: &str = "x-reauth-password";
-/// The one-time code of a key request.
+/// The one-time code of a key request, percent-encoded too.
 pub const REAUTH_CODE: &str = "x-reauth-code";
 /// Sent instead by a person of single sign-on who signed in at the provider again.
 pub const REAUTH_SSO: &str = "x-reauth-sso";
@@ -855,6 +855,16 @@ fn is_https(request: &Request) -> bool {
 /// A header's value as text.
 fn header_text<'a>(headers: &'a HeaderMap, name: &str) -> &'a str {
     headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default()
+}
+
+/// The text of a header the page sends percent-encoded (REAUTH_PASSWORD, REAUTH_CODE): a
+/// header carries visible ASCII only, and a password with an accent would not get through.
+/// Empty when the header is absent or is not the encoding of a text.
+fn header_decoded(headers: &HeaderMap, name: &str) -> String {
+    percent_encoding::percent_decode_str(header_text(headers, name))
+        .decode_utf8()
+        .map(std::borrow::Cow::into_owned)
+        .unwrap_or_default()
 }
 
 /// A plain answer.
@@ -1625,8 +1635,8 @@ async fn reauthenticate(gateway: &Gateway, who: &Identity, headers: &HeaderMap, 
         }
         Kind::Token | Kind::Metrics => return Some(error(403, "reauth_impossible")),
     }
-    let password = header_text(headers, REAUTH_PASSWORD).to_string();
-    let code = header_text(headers, REAUTH_CODE).to_string();
+    let password = header_decoded(headers, REAUTH_PASSWORD);
+    let code = header_decoded(headers, REAUTH_CODE);
     if password.is_empty() {
         return Some(error(403, "reauth_required"));
     }
@@ -3505,6 +3515,22 @@ mod tests {
         assert_eq!(status, 200);
         let anna_session = session_of(&headers);
         let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+        // A password with accents confirms a protected operation: the header carries it
+        // percent-encoded (the core then refuses a viewer, the gateway let her through).
+        let change = json!({"username": "ignored", "password": "pàss wörd 100% €", "current": "anna-new-pass"}).to_string();
+        let (status, headers, _) = send(&app, "PUT", "/api/v1/auth", &as_anna, &change, LAN).await;
+        assert_eq!(status, 200);
+        let anna_session = session_of(&headers);
+        let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+        for (sent, answer) in [
+            ("p%C3%A0ss%20w%C3%B6rd%20100%25%20%E2%82%AC", "role_forbidden"),
+            ("p%C3%A0ss%20w%C3%B6rd%20100%25", "reauth_wrong"),
+            ("p%E0ss", "reauth_required"),
+        ] {
+            let with_password = [as_anna[0], as_anna[1], as_anna[2], (REAUTH_PASSWORD, sent)];
+            let (status, _, body) = send(&app, "POST", "/api/v1/key/reveal", &with_password, "{}", LAN).await;
+            assert_eq!((status, body.contains(answer)), (403, true), "{sent}: {body}");
+        }
         let (status, _, body) = send(&app, "POST", "/api/v1/auth/totp", &as_anna, "{}", LAN).await;
         assert_eq!(status, 200);
         assert!(body.contains("anna"));
@@ -3519,7 +3545,7 @@ mod tests {
             "POST",
             "/api/v1/login",
             &[FETCH, json_type],
-            &login("anna", "anna-new-pass"),
+            &login("anna", "pàss wörd 100% €"),
             LAN,
         )
         .await;

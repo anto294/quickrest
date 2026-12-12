@@ -98,7 +98,8 @@ function ssoReauthBox(askReason = true) {
 }
 
 // The password field, and the code field when the second factor is on; headers() gives
-// them. A person of single sign-on signs in again at the provider instead (ssoReauthBox).
+// them, percent-encoded (a header carries ASCII only: a password with an accent would
+// not get through). A person of single sign-on signs in again at the provider instead (ssoReauthBox).
 // first() is the control to focus. With four eyes on, also why (for the approver), unless
 // the action never waits for one (askReason false: approving, turning four eyes on).
 function reauthBox(askReason = true) {
@@ -111,7 +112,7 @@ function reauthBox(askReason = true) {
     reason,
     field(t("security.current_password"), password),
     totp ? field(t("security.code"), code) : null);
-  box.headers = () => ({ "X-Reauth-Password": password.value, "X-Reauth-Code": code.value.trim(), ...(reason ? reason.header() : {}) });
+  box.headers = () => ({ "X-Reauth-Password": encodeURIComponent(password.value), "X-Reauth-Code": encodeURIComponent(code.value.trim()), ...(reason ? reason.header() : {}) });
   box.first = () => password;
   return box;
 }
