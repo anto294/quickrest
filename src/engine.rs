@@ -3187,7 +3187,7 @@ mod tests {
     /// (some systems forbid it): the backups from snapshots run in one in the tests.
     async fn user_namespaces() -> bool {
         let mut command = tokio::process::Command::new("/bin/true");
-        crate::fssnap::tests::user_binds().apply(&mut command);
+        crate::fssnap::tests::user_binds().apply(command.as_std_mut());
         command.status().await.is_ok_and(|s| s.success())
     }
 
@@ -3227,6 +3227,8 @@ mod tests {
             zfs: bin.join("zfs").to_string_lossy().into_owned(),
             btrfs: bin.join("btrfs").to_string_lossy().into_owned(),
             mountinfo,
+            namespace: true,
+            zfs_device: bin.clone(),
             user_ns: true,
         });
         let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
@@ -3300,6 +3302,33 @@ mod tests {
         std::fs::write(&info, "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
         let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
         assert!(format!("{err:?}").contains("snapshot_unsupported"), "{err:?}");
+    }
+
+    /// A plan that backs up from snapshots is refused when saved where the service may not
+    /// make a mount namespace (the packaged sandbox): said then, not at the first backup.
+    #[tokio::test]
+    async fn snapshots_need_what_the_install_allows() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let data = dir.path().join("data");
+        let mountinfo = dir.path().join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n",
+                data.display()
+            ),
+        )
+        .unwrap();
+        engine.store.set_snapshot_tools(crate::fssnap::Tools {
+            btrfs: "/bin/btrfs".into(),
+            mountinfo,
+            ..Default::default()
+        });
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["fs_snapshot"] = json!(true);
+        let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
+        assert!(format!("{err:?}").contains("snapshot_no_namespace"), "{err:?}");
     }
 
     #[test]

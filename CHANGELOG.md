@@ -64,6 +64,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Backing up from a snapshot (ZFS, btrfs) is offered only where the install can do it: the packaged service's sandbox forbids the mount namespace restic needs (and hides `/dev/zfs`), so the option was shown and the first backup failed. The plan editor now shows it turned off with what is missing, saving such a plan is refused with the same words, and the README gives the drop-in that allows it.
 - `METRICS_TOKEN` works: the core never gave it to the gateway, which checks it, so `/metrics` refused every scraper's token. A test now fails when the gateway reads a variable it is not given.
 - A password with an accent or another character outside ASCII now confirms a protected operation (showing a key, the recovery kit, people, tokens): the page sent it as it was in a header, which carries ASCII only, and the answer was always that the password was needed.
 - A day nothing ran in "Last 14 days", and an empty place in a plan's last runs, now have a thin line around them: on the card they were almost invisible (about 1.2:1), so a day missed did not show.

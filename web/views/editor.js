@@ -309,9 +309,13 @@ function planSections(draft, isNew, picker = null) {
   Object.defineProperty(draft, "from_storage", { value: Boolean(draft.source), writable: true, enumerable: false });
   let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
   // Snapshots of the filesystem: offered where BACKUP_ROOTS has ZFS or btrfs, or once set.
+  // Where this install cannot take or use one (the service's sandbox, a container), the
+  // switch says what is missing and cannot be turned on: only off, if it was on.
+  const snapshotProblem = STATE.config.snapshots_problem ? t(`error.${STATE.config.snapshots_problem}`) : "";
   const snapshotToggle = STATE.config.snapshots_possible || draft.fs_snapshot
-    ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
+    ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;
+  if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
   const localPart = el("div", { class: "stack" },
     picker,
     named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),

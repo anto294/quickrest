@@ -1961,6 +1961,15 @@ input[type="radio"] {
   outline-offset: 2px;
 }
 
+/* A switch that cannot be turned: its help text says why, and stays readable. */
+.toggle:has(input:disabled) {
+  cursor: not-allowed;
+}
+
+.toggle input:disabled + .track {
+  opacity: 0.5;
+}
+
 .toggle-text {
   display: flex;
   flex-direction: column;

@@ -857,17 +857,25 @@ impl Store {
             }
         };
         // A snapshot is taken of ZFS and btrfs only: said now, not at the first backup.
+        // Nor where this install cannot take or use one (the service's sandbox).
         if let Some(plan) = plan.as_ref().filter(|p| p.fs_snapshot) {
             let tools = self.snapshot_tools();
+            let mut filesystems = Vec::new();
             for path in &plan.paths {
                 let found = crate::fssnap::filesystem_of(&tools, Path::new(path));
-                if !matches!(found.as_str(), "zfs" | "btrfs") {
+                if matches!(found.as_str(), "zfs" | "btrfs") {
+                    filesystems.push(found);
+                } else {
                     problems.push(Problem::new(
                         "fs_snapshot",
                         "snapshot_unsupported",
                         json!({"text": format!("{path}: {}", if found.is_empty() { "?" } else { found.as_str() })}),
                     ));
                 }
+            }
+            let problem = crate::fssnap::problem(&tools, &filesystems);
+            if !problem.is_empty() {
+                problems.push(Problem::new("fs_snapshot", problem, Value::Null));
             }
         }
         // The database's password: null or missing keeps it, "" removes it; none for a plan

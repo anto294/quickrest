@@ -12,6 +12,10 @@
 //! (a crash, a power cut) are removed before the next one of the same plan.
 //!
 //! No shell: zfs and btrfs are found at fixed paths and given each value as one argument.
+//!
+//! A mount namespace needs CAP_SYS_ADMIN, and zfs its device: the packaged service's sandbox
+//! and the container give neither. Whether this install can is tried at the start (problem),
+//! so the plan editor and a plan's save say what is missing, not the first backup.
 
 use std::ffi::CString;
 use std::os::fd::OwnedFd;
@@ -34,6 +38,10 @@ const ZFS_PROGRAMS: &[&str] = &["/usr/sbin/zfs", "/sbin/zfs", "/usr/bin/zfs", "/
 const BTRFS_PROGRAMS: &[&str] = &["/usr/bin/btrfs", "/usr/sbin/btrfs", "/sbin/btrfs", "/bin/btrfs"];
 /// The mounts of the core.
 const MOUNTINFO: &str = "/proc/self/mountinfo";
+/// The device the zfs program reaches the kernel through.
+const ZFS_DEVICE: &str = "/dev/zfs";
+/// Whether a program may be started in a mount namespace of its own: tried once.
+static NAMESPACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 /// The inode number of the top folder of a btrfs subvolume.
 const SUBVOLUME_INODE: u64 = 256;
 /// How long one zfs or btrfs command may take.
@@ -77,6 +85,10 @@ pub struct Tools {
     pub btrfs: String,
     /// The mount table (/proc/self/mountinfo).
     pub mountinfo: PathBuf,
+    /// Whether restic may be started in a mount namespace of its own (namespace_allowed).
+    pub namespace: bool,
+    /// The device zfs needs (/dev/zfs).
+    pub zfs_device: PathBuf,
     /// Tests: restic's namespace is made in a user namespace of its own, as a user may.
     #[cfg(test)]
     pub user_ns: bool,
@@ -98,10 +110,36 @@ impl Tools {
             zfs: first(ZFS_PROGRAMS),
             btrfs: first(BTRFS_PROGRAMS),
             mountinfo: PathBuf::from(MOUNTINFO),
+            namespace: namespace_allowed(),
+            zfs_device: PathBuf::from(ZFS_DEVICE),
             #[cfg(test)]
             user_ns: false,
         }
     }
+}
+
+// ---------------------------
+//   namespace_allowed
+// ---------------------------
+/// Whether a program may be started in a mount namespace of its own, as restic is for a
+/// backup from snapshots: tried once, with this program itself (--version) and nothing to
+/// bind. The packaged service's sandbox (RestrictNamespaces=true, no CAP_SYS_ADMIN) and a
+/// container without that capability forbid it: the program then does not start at all.
+fn namespace_allowed() -> bool {
+    *NAMESPACE.get_or_init(|| {
+        let Ok(program) = std::env::current_exe() else {
+            return false;
+        };
+        let mut command = std::process::Command::new(program);
+        command
+            .arg("--version")
+            .env_clear()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        Binds::default().apply(&mut command);
+        command.status().is_ok()
+    })
 }
 
 // ---------------------------
@@ -190,12 +228,55 @@ pub fn filesystem_of(tools: &Tools, path: &Path) -> String {
 /// Whether some folder inside roots is on ZFS or btrfs: a root on one, or one mounted inside
 /// a root. The plan editor offers snapshots only then.
 pub fn possible(tools: &Tools, roots: &[String]) -> bool {
+    !filesystems(tools, roots).is_empty()
+}
+
+// ---------------------------
+//   filesystems
+// ---------------------------
+/// The filesystems with snapshots (zfs, btrfs) of the roots: a root on one, or one mounted
+/// inside a root. Each once, sorted.
+pub fn filesystems(tools: &Tools, roots: &[String]) -> Vec<String> {
     let text = std::fs::read_to_string(&tools.mountinfo).unwrap_or_default();
     let mounts = parse_mountinfo(&text);
-    let snapshots = |m: &Mount| matches!(m.fstype.as_str(), "zfs" | "btrfs");
-    roots.iter().map(Path::new).any(|root| {
-        mount_of(&mounts, root).is_some_and(snapshots) || mounts.iter().any(|m| m.point.starts_with(root) && snapshots(m))
-    })
+    let snapshots = |m: &&Mount| matches!(m.fstype.as_str(), "zfs" | "btrfs");
+    let found: std::collections::BTreeSet<String> = roots
+        .iter()
+        .map(Path::new)
+        .flat_map(|root| {
+            mount_of(&mounts, root)
+                .into_iter()
+                .chain(mounts.iter().filter(move |m| m.point.starts_with(root)))
+        })
+        .filter(snapshots)
+        .map(|m| m.fstype.clone())
+        .collect();
+    found.into_iter().collect()
+}
+
+// ---------------------------
+//   problem
+// ---------------------------
+/// Why no backup can be made here from a snapshot of these filesystems (zfs, btrfs), ""
+/// when one can: snapshot_no_namespace (the service may not make a mount namespace: its
+/// sandbox, a container without CAP_SYS_ADMIN), snapshot_no_program (no zfs or btrfs
+/// program), snapshot_no_device (no /dev/zfs: the sandbox hides the devices).
+pub fn problem<S: AsRef<str>>(tools: &Tools, filesystems: &[S]) -> &'static str {
+    if filesystems.is_empty() {
+        return "";
+    }
+    if !tools.namespace {
+        return "snapshot_no_namespace";
+    }
+    for filesystem in filesystems {
+        match filesystem.as_ref() {
+            "zfs" if tools.zfs.is_empty() => return "snapshot_no_program",
+            "zfs" if !tools.zfs_device.exists() => return "snapshot_no_device",
+            "btrfs" if tools.btrfs.is_empty() => return "snapshot_no_program",
+            _ => {}
+        }
+    }
+    ""
 }
 
 // ---------------------------
@@ -389,7 +470,8 @@ impl Binds {
     // The second of quickrest's two unsafe blocks (procs::new_session is the first): only a
     // closure between fork and exec can make the namespace of restic alone.
     #[allow(unsafe_code)]
-    pub fn apply(&self, command: &mut tokio::process::Command) {
+    pub fn apply(&self, command: &mut std::process::Command) {
+        use std::os::unix::process::CommandExt as _;
         let pairs = self.pairs.clone();
         // Room for every source, made now: the closure must not allocate.
         let mut opened: Vec<OwnedFd> = Vec::with_capacity(pairs.len());
@@ -897,6 +979,29 @@ bad line
         assert!(possible(&tools, &["/mnt".to_string()]));
         assert!(!possible(&tools, &["/home".to_string()]));
         assert!(!possible(&tools, &[]));
+        assert_eq!(
+            filesystems(&tools, &["/mnt".to_string(), "/mnt/tank".to_string()]),
+            vec!["zfs"]
+        );
+        // What an install lacks is said before the first backup: the namespace, the
+        // program, zfs's device.
+        let zfs = ["zfs"];
+        assert_eq!(problem(&tools, &zfs), "snapshot_no_namespace");
+        assert_eq!(problem(&tools, &[] as &[&str]), "");
+        let mut tools = Tools {
+            namespace: true,
+            ..tools
+        };
+        assert_eq!(problem(&tools, &zfs), "snapshot_no_program");
+        tools.zfs = "/sbin/zfs".into();
+        tools.zfs_device = dir.path().join("zfs-device");
+        assert_eq!(problem(&tools, &zfs), "snapshot_no_device");
+        assert_eq!(problem(&tools, &["btrfs"]), "snapshot_no_program");
+        std::fs::write(&tools.zfs_device, "").unwrap();
+        tools.btrfs = "/bin/btrfs".into();
+        assert_eq!(problem(&tools, &["btrfs", "zfs"]), "");
+        // The try itself answers, whatever this machine allows, and the same each time.
+        assert_eq!(namespace_allowed(), namespace_allowed());
     }
 
     #[tokio::test]

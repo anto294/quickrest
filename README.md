@@ -103,6 +103,31 @@ In an LXC container, the service's sandboxing (`PrivateTmp`, `ProtectSystem`, â€
 nesting on (the default for new Proxmox containers); backing up the host's files needs
 them mounted into the container.
 
+### Backups from snapshots (ZFS, btrfs)
+
+A plan can read its folders from a snapshot of their filesystem, so files that change during
+a long backup (databases, virtual machines) are saved as they were at one moment. restic then
+runs in a mount namespace of its own, which needs `CAP_SYS_ADMIN`, and ZFS needs `/dev/zfs`:
+the packaged service's sandbox gives neither. The plan editor then says what is missing and
+keeps the option off. To allow it, add a drop-in (`sudo systemctl edit quickrest`) and
+restart the service:
+
+```ini
+[Service]
+# A mount namespace for restic alone, where each snapshot is bound over its folder.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+RestrictNamespaces=mnt
+# ZFS only: the zfs program reaches the kernel through /dev/zfs, the one device let in.
+PrivateDevices=false
+DevicePolicy=closed
+DeviceAllow=/dev/zfs rw
+```
+
+The lines add to the unit's own: every other protection stays. `CAP_SYS_ADMIN` is a wide
+capability (root in the service may then mount), so it is not given unless asked. The
+container image holds no `zfs` or `btrfs` program: backups from snapshots are for an install
+on the machine itself.
+
 ## Building from source
 
 You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed on the host: the engine is built from their pinned sources ([engine/](engine/)).

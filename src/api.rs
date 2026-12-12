@@ -611,13 +611,18 @@ async fn get_config(State(app): State<App>) -> Response {
     let parts = &app.parts;
     let roots = &parts.store.roots;
     data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
-    // Whether a plan can read its folders from snapshots: some ZFS or btrfs in BACKUP_ROOTS.
-    let (tools, backup) = (parts.store.snapshot_tools(), roots.backup.clone());
-    data["snapshots_possible"] = json!(
-        blocking(move || crate::fssnap::possible(&tools, &backup))
-            .await
-            .unwrap_or(false)
-    );
+    // Whether a plan can read its folders from snapshots: some ZFS or btrfs in BACKUP_ROOTS;
+    // and what this install lacks to take and use one (its sandbox), "" when nothing.
+    let (store, backup) = (Arc::clone(&parts.store), roots.backup.clone());
+    let (possible, problem) = blocking(move || {
+        let tools = store.snapshot_tools();
+        let filesystems = crate::fssnap::filesystems(&tools, &backup);
+        (!filesystems.is_empty(), crate::fssnap::problem(&tools, &filesystems))
+    })
+    .await
+    .unwrap_or((false, ""));
+    data["snapshots_possible"] = json!(possible);
+    data["snapshots_problem"] = json!(problem);
     // Where the local copies of storage folders go, and the room there, for the plan editor.
     data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
         Some(path) => {
@@ -5367,6 +5372,7 @@ pub mod tests {
         assert_eq!(config["host"], "testhost");
         assert!(config["roots"]["backup"].is_array());
         assert!(config["snapshots_possible"].is_boolean());
+        assert!(config["snapshots_problem"].is_string());
         assert!(config["staging"]["path"].as_str().unwrap().ends_with("/staging"));
         assert!(config["staging"]["free"].as_u64().is_some());
         core.stop.cancel();

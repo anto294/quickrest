@@ -403,7 +403,7 @@ impl Restic {
             command.stdin(std::process::Stdio::piped());
         }
         if let Some(binds) = binds {
-            binds.apply(&mut command);
+            binds.apply(command.as_std_mut());
         }
         Ok((Running::new(command.spawn()?), redact))
     }
