@@ -2219,6 +2219,7 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        let login = self.maintenance_login(&storage, login).await?;
         maintenance_target(
             &storage,
             &repo,
@@ -2249,6 +2250,34 @@ impl Engine {
             self.restic(op, &target, &prune_args(repo.prune_budget), None, None).await?;
         }
         Ok(())
+    }
+
+    /// The login typed for a maintenance as the storage's programs want it: for an rclone
+    /// storage, each option rclone keeps obscured (its passwords: SFTP's, WebDAV's, SMB's)
+    /// is obscured. rclone reveals such a value wherever it reads it, its environment
+    /// included: given as typed, the login would never work.
+    async fn maintenance_login(
+        &self,
+        storage: &crate::config::Storage,
+        mut login: BTreeMap<String, String>,
+    ) -> OpResult<BTreeMap<String, String>> {
+        if storage.kind != "rclone" {
+            return Ok(login);
+        }
+        for (name, value) in &mut login {
+            if value.is_empty() || !crate::providers::obscured(&storage.rclone_type, name) {
+                continue;
+            }
+            let (rclone, _) = self
+                .sources
+                .get()
+                .ok_or_else(|| OpError::failed("rclone_failed", "rclone is not set"))?;
+            *value = rclone
+                .obscure(value)
+                .await
+                .map_err(|err| OpError::failed(err.code, "rclone cannot obscure the password typed"))?;
+        }
+        Ok(login)
     }
 
     /// A command of the restic console on a repository, alone on it. The words are checked
@@ -4093,6 +4122,30 @@ mod tests {
         assert_eq!(target.env["RCLONE_CONFIG_BKT00000_ACCESS_KEY_ID"], "a");
         let refused = maintenance_target(&storage, &repo, &mut target, None, &login(&[("type", "local")]));
         assert_eq!(refused.unwrap_err().code(), "option_not_allowed");
+        // A password of rclone is given obscured, as rclone reads it; a key as it is.
+        engine.set_sources(
+            Arc::new(crate::rclone::tests::fake_rclone(dir.path())),
+            dir.path().join("staging"),
+        );
+        let sftp = crate::config::storage_from_json(
+            &json!({"name": "Sftp", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.test"}, "append_only": true}),
+            "sftp0000",
+            None,
+        )
+        .unwrap();
+        let typed = engine
+            .maintenance_login(&sftp, login(&[("user", "admin"), ("pass", "hunter2")]))
+            .await
+            .unwrap();
+        assert_eq!(
+            (typed["user"].as_str(), typed["pass"].as_str()),
+            ("admin", "obscured-2retnuh")
+        );
+        let typed = engine
+            .maintenance_login(&storage, login(&[("secret_access_key", "s")]))
+            .await
+            .unwrap();
+        assert_eq!(typed["secret_access_key"], "s");
         // A REST address with a login in it is refused; one of its own is used.
         let nas = engine.store.config().storage(&repo.storage).unwrap().clone();
         let mut target = Target::default();
