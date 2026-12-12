@@ -125,7 +125,7 @@ Its snapshot can be browsed in the page like any other, and it holds the storage
 
 ## quickrest backs itself up: copies on the machine, a sealed file to take away
 
-The configuration in the repositories brings plans back on a new install, but it holds no key, and it needs the repositories to be reachable. A broken `secrets.json`, a mistaken change or a move to another machine need the whole state: the configuration and every secret. Settings, Backup and restore, keeps it two ways.
+The configuration in the repositories brings plans back on a new install, but it holds no key, and it needs the repositories to be reachable. A broken `secrets.json`, a mistaken change or a move to another machine need the whole state: the configuration and every secret. Settings, Configuration, keeps it two ways.
 
 Copies on the machine: on a schedule (every night at 00:15 by default, the newest 14 kept), the state goes to `backups/` in the configuration folder, 0700 and 0600 like `secrets.json`: they add no exposure to what is already there. A copy made by hand, or before every import or restore (so a mistaken one can always be undone), also holds `history.db`, made whole by SQLite (`VACUUM INTO`, while the core runs); the nightly copies leave it out, since a history of months can weigh hundreds of MB and fourteen of them would fill a small root filesystem. The count removes the older scheduled copies; of those made before a change the newest 5 stay; one made by hand stays until it is removed by hand. A name is taken by creating its `.lock` file new, so two copies of the same second never share it. A copy can be restored with or without its history; without is the default, since the history is the record of what really happened.
 
