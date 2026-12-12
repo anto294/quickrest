@@ -33,12 +33,15 @@ fuzz_target!(|data: &[u8]| {
     let words: Vec<String> = text.split(['\n', ' ']).map(str::to_string).collect();
     if let Ok((args, _changes)) = quickrest::console::check_command(&words) {
         // After "--" every word is an argument (a snapshot, a path), never a flag; before
-        // it, a word without "-" in front is an argument too, whatever it reads.
-        for arg in args
-            .iter()
-            .take_while(|arg| arg.as_str() != "--")
-            .filter(|arg| arg.starts_with('-'))
-        {
+        // it, a word without "-" in front is an argument too, whatever it reads, and so is
+        // the word after a flag written without "=" (it may be that flag's value, as
+        // "--path -o" is for restic).
+        let before: Vec<&String> = args.iter().take_while(|arg| arg.as_str() != "--").collect();
+        for (at, arg) in before.iter().enumerate() {
+            let maybe_value = at > 0 && before[at - 1].starts_with('-') && !before[at - 1].contains('=');
+            if !arg.starts_with('-') || maybe_value {
+                continue;
+            }
             for flag in NEVER {
                 assert!(!arg.starts_with(flag), "check_command let {arg:?} through");
             }
