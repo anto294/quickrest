@@ -1287,6 +1287,17 @@ dl.facts dd {
   border-color: transparent;
 }
 
+/* A value that changed by itself (ui.js, markChanges()): a glow of the accent that fades. */
+.changed {
+  animation: changed 1.6s var(--ease);
+}
+
+@keyframes changed {
+  from {
+    background-color: color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+}
+
 /* A result just in (ui.js, justNow()): its square or dot pops once. */
 .strip i.fresh,
 .dot.fresh {

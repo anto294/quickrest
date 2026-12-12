@@ -548,6 +548,26 @@ function dot(tested) {
   return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 
+// The values watched for a change, by key: the value shown last.
+const WATCHED = new Map();
+
+// Watch a node's value under key (a time in seconds, a size, a state: not its words, which
+// change with the clock): when it shows another value later, it lights up once.
+function watched(key, value, node) {
+  node.dataset.watch = key;
+  node.dataset.value = String(value ?? "");
+  return node;
+}
+
+// Light up, once, the watched nodes under root whose value changed since they last showed.
+function markChanges(root = document) {
+  for (const node of root.querySelectorAll("[data-watch]")) {
+    const { watch, value } = node.dataset;
+    if (WATCHED.has(watch) && WATCHED.get(watch) !== value) node.classList.add("changed");
+    WATCHED.set(watch, value);
+  }
+}
+
 // The dot of something tested with a word next to it (works, fails, not checked), for a
 // place with room for it; the long text stays in the dot's tooltip.
 function testedChip(tested) {

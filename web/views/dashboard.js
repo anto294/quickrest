@@ -264,7 +264,7 @@ function statusHero(board) {
     t("dashboard.hero_tested", { tested, count: plans.length, days: TESTED_RECENTLY_DAYS }),
   ].join(" · ");
   const protectedBytes = (board.plans || []).reduce((sum, p) => sum + (p.size || 0), 0);
-  const stat = (label, value) => el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value }));
+  const stat = (label, value) => watched(`hero:${label}`, value, el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value })));
   // The plans behind the title, each with why and a way to open it.
   const state = { bad: "failing", warn: "late", never: "never", off: "off" }[why];
   const named = state ? (board.plans || []).filter((p) => p.state === state) : [];
@@ -464,11 +464,11 @@ function plansCard(board) {
       el("td", {}, el("strong", { class: "block", text: plan.name }), el("span", { class: "muted small", text: planWhere(plan) })),
       el("td", {}, stateChip(plan.id)),
       el("td", {}, runStrip(entry.recent)),
-      el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" }),
+      watched(`board:last:${plan.id}`, info.last_good && info.last_good.ended, el("td", { text: info.last_good ? relative(info.last_good.ended) : "—", title: info.last_good ? when(info.last_good.ended) : "" })),
       el("td", {}, info.verified
         ? el("span", { class: "ok" }, icon("shield"), " ", day(info.verified.time))
         : el("span", { class: "muted", text: t("dashboard.tested_never") })),
-      el("td", {}, el("span", { class: "block", text: entry.size ? bytes(entry.size) : "—" }), saved ? el("span", { class: "muted small", text: t("dashboard.saved", { saved }) }) : null));
+      watched(`board:size:${plan.id}`, entry.size, el("td", {}, el("span", { class: "block", text: entry.size ? bytes(entry.size) : "—" }), saved ? el("span", { class: "muted small", text: t("dashboard.saved", { saved }) }) : null)));
   });
   const head = ["plan", "state", "runs", "last", "tested", "size"].map((k) => el("th", { text: t(`dashboard.col_${k}`) }));
   return card(t("dashboard.plans_title"), link("#/plans", t("action.see_all")),

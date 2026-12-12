@@ -231,6 +231,7 @@ async function render() {
   clear(document.getElementById("banners"));
   if (!STATE.config) return;
   await VIEWS[STATE.route.name](view);
+  markChanges(view);
   approvalsBanner();
   deletionsBanner();
 }
@@ -298,6 +299,7 @@ async function tick() {
     return;
   }
   for (const live of document.querySelectorAll("[data-live]")) if (live.refresh) await live.refresh();
+  markChanges(document.getElementById("view"));
 }
 
 // ---------------------------
