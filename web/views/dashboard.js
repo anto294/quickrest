@@ -305,22 +305,37 @@ function clockOrDay(seconds) {
 //   Days
 // ---------------------------
 
+// The fewest days the squares show, however short the history.
+const MIN_DAYS = 14;
+
+// The first of the days to show: a couple before the first backup of any plan, so a young
+// install shows its few days in wide squares, not a long row of empty ones.
+function firstDay(board) {
+  const days = (board.days || []).length;
+  const firsts = (board.plans || []).map((entry) => (entry.days || []).findIndex(Boolean)).filter((i) => i >= 0);
+  if (!firsts.length) return Math.max(0, days - MIN_DAYS);
+  return Math.max(0, Math.min(Math.min(...firsts) - 2, days - MIN_DAYS));
+}
+
 // A row of squares for each plan, one a day: the worst backup of that day.
 function daysCard(board) {
-  const days = board.days || [];
+  const from = firstDay(board);
+  const days = (board.days || []).slice(from);
   const tone = { success: "ok", warning: "warn", failed: "bad", cancelled: "muted" };
   const rows = (board.plans || []).map((entry) => el("div", { class: "heat-row" },
     link(`#/plans/${entry.id}`, planName(entry.id)),
     el("div", { class: "heat", role: "img", "aria-label": t("dashboard.days_of", { name: planName(entry.id) }) },
-      (entry.days || []).map((status, i) => el("i", {
+      (entry.days || []).slice(from).map((status, i) => el("i", {
         class: status ? tone[status] : "none",
         title: `${days[i] ? days[i].day : ""} · ${status ? t(`status.${status}`) : t("dashboard.no_run")}`,
       })))));
   const legend = el("div", { class: "legend" },
     [["ok", t("status.success")], ["warn", t("status.warning")], ["bad", t("status.failed")], ["none", t("dashboard.no_run")]]
       .map(([cls, label]) => el("span", {}, el("i", { class: `heat-key ${cls}` }), label)));
-  return card(t("dashboard.days_title", { days: days.length }), el("span", { class: "muted small", text: t("dashboard.days_help") }),
+  const node = card(t("dashboard.days_title", { days: days.length }), el("span", { class: "muted small", text: t("dashboard.days_help") }),
     rows.length ? el("div", { class: "heat-rows" }, rows) : empty("history", t("chart.no_data")), legend);
+  node.classList.add("days-card");
+  return node;
 }
 
 // ---------------------------

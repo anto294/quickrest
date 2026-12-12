@@ -1834,6 +1834,16 @@ details > summary {
   letter-spacing: -0.02em;
 }
 
+/* The legend at the foot of the card, level with the card next to it. */
+.days-card {
+  display: flex;
+  flex-direction: column;
+}
+
+.days-card > .legend {
+  margin-top: auto;
+}
+
 .heat-rows {
   display: flex;
   flex-direction: column;
