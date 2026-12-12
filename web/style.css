@@ -1127,8 +1127,8 @@ dl.facts dd {
 }
 
 .badge.warn,
-.state.late,
-.state.never {
+.state.warn,
+.state.late {
   color: var(--warn);
   background: color-mix(in srgb, var(--warn) 12%, transparent);
   border-color: transparent;
@@ -1139,6 +1139,11 @@ dl.facts dd {
   color: var(--danger);
   background: color-mix(in srgb, var(--danger) 12%, transparent);
   border-color: transparent;
+}
+
+/* Not run yet is not a problem: a plain chip, dashed, waiting for its first run. */
+.state.never {
+  border-style: dashed;
 }
 
 .inline-badges {
