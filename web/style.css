@@ -4431,7 +4431,11 @@ dialog.dialog {
   transition: opacity var(--calm) var(--ease), transform var(--calm) var(--ease), overlay var(--calm) allow-discrete, display var(--calm) allow-discrete;
 }
 
+/* A column: the head on top, the body under it taking what is left and scrolling alone,
+   however many lines the title takes (two on a phone): never a scroll in a scroll. */
 dialog.dialog[open] {
+  display: flex;
+  flex-direction: column;
   opacity: 1;
   transform: none;
 }
@@ -4459,9 +4463,10 @@ dialog.dialog[open]::backdrop {
 }
 
 #dialog-body {
+  flex: 1 1 auto;
+  min-height: 0;
   padding: 1.2rem;
   overflow-y: auto;
-  max-height: calc(100dvh - 7rem);
 }
 
 .key-shown {
