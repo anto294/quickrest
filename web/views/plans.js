@@ -259,7 +259,7 @@ function chosenBar(redraw) {
   const bar = el("div", { class: "chosen-bar", role: "toolbar", "aria-label": t("plan.chosen_actions") });
   bar.hidden = !count;
   if (!count) return bar;
-  bar.append(
+  bar.append(...[
     el("strong", { text: t("plan.chosen", { count }) }),
     can("run") ? button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play") : null,
     can("run") ? button(t("action.verify_now"), () => onChosen((p) => api("POST", `/api/v1/repos/${p.id}/verify`), "plan.chosen_tested"), "secondary small", "restore") : null,
@@ -269,7 +269,8 @@ function chosenBar(redraw) {
     button(t("action.choose_none"), () => {
       STATE.planChosen.clear();
       redraw();
-    }, "link small"));
+    }, "link small"),
+  ].filter(Boolean));
   return bar;
 }
 

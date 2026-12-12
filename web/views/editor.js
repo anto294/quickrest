@@ -865,7 +865,7 @@ async function planImportPage(view) {
     }
     showProblems(form, {}, null);
     const data = answer.data;
-    found.append(
+    found.append(...[
       el("h3", { text: t("import.found") }),
       facts([
         [t("import.snapshots"), data.snapshots ? t("import.snapshots_value", { count: data.snapshots, n: number(data.snapshots), first: day(data.first), last: day(data.last) }) : t("import.snapshots_none")],
@@ -878,7 +878,8 @@ async function planImportPage(view) {
       el("div", { class: "actions" }, button(t("action.import_plan"), () => {
         STATE.imported = { ...where, snapshots: data.snapshots, paths: data.paths, excludes: data.excludes };
         go("plans/new");
-      }, "", "arrow_right")));
+      }, "", "arrow_right")),
+    ].filter(Boolean));
   }, "", "search");
   form.append(
     el("p", { class: "muted", text: t("import.help") }),

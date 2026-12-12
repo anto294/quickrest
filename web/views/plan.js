@@ -233,7 +233,7 @@ async function snapshotsPane(pane, plan) {
         return "";
       });
       const may = can("admin") && !(STATE.status && STATE.status.protect) && !appendOnlyRepo(repo);
-      body.append(banner("info", t("snapshot.foreign", { count: foreign, n: number(foreign) }), may ? button(t("action.adopt"), adopt, "secondary small") : null));
+      body.append(banner("info", t("snapshot.foreign", { count: foreign, n: number(foreign) }), ...(may ? [button(t("action.adopt"), adopt, "secondary small")] : [])));
     }
     if (!snaps.length) {
       body.append(empty("history", t("snapshot.none")));
