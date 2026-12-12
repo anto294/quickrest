@@ -1814,6 +1814,13 @@ textarea {
   min-width: 0;
 }
 
+/* An example in a field: the muted text's color, which reads on the field in either
+   theme (the browser's own gray falls short on the light one). */
+::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
 textarea {
   resize: vertical;
 }
