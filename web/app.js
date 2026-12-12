@@ -235,6 +235,23 @@ async function render() {
   deletionsBanner();
 }
 
+// How long a change of page waits for the new view before it fades in what is drawn so far
+// (the rest of it, read from the API, comes in place after).
+const FADE_WAIT_MS = 80;
+
+// Draw a new page with a short cross-fade from the old one, where the browser can (the View
+// Transitions API); else at once. The fade does not wait for the API: the old page shows,
+// frozen, only until the new one is drawn or FADE_WAIT_MS has passed.
+function crossFade(draw) {
+  if (!document.startViewTransition || document.hidden) return draw();
+  let done;
+  document.startViewTransition(() => {
+    done = draw();
+    return Promise.race([done, new Promise((resolve) => setTimeout(resolve, FADE_WAIT_MS))]);
+  });
+  return done;
+}
+
 // For an admin, under the bell: requests of others wait for an approval.
 function approvalsBanner() {
   const waiting = (STATE.auth && STATE.auth.approvals_waiting) || 0;
@@ -396,7 +413,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   window.addEventListener("hashchange", () => {
     closePanel();
-    render();
+    crossFade(render);
   });
   await refresh();
   STATE.timer = setInterval(tick, POLL_MS);

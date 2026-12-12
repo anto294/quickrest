@@ -3848,6 +3848,35 @@ dialog.dialog[open]::backdrop {
 }
 
 /* ---------------------------
+   Change of page (app.js, crossFade())
+   --------------------------- */
+/* Only the view changes: the old one fades out, the new one fades in a little from below. */
+#view {
+  view-transition-name: view;
+}
+
+::view-transition-old(view) {
+  animation: fade-out var(--quick) ease-in both;
+}
+
+::view-transition-new(view) {
+  animation: view-in var(--calm) var(--ease) both;
+}
+
+@keyframes fade-out {
+  to {
+    opacity: 0;
+  }
+}
+
+@keyframes view-in {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+}
+
+/* ---------------------------
    Less motion
    --------------------------- */
 /* The system asks for less motion: nothing moves, every change is at once. */
