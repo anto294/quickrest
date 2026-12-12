@@ -3599,8 +3599,8 @@ details.more > summary .more-title {
 /* ---------------------------
    Settings page
    --------------------------- */
-/* On top, the menu of the parts by section, each with its name over it; on a narrow screen
-   one row that scrolls, without the names of the sections. */
+/* On top, the menu of the parts: pills like the sidebar's, the sections parted by a short line
+   (their names are read by a screen reader); on a narrow screen one row that scrolls. */
 .settings-page {
   display: flex;
   flex-direction: column;
@@ -3609,65 +3609,61 @@ details.more > summary .more-title {
 .settings-menu {
   display: flex;
   flex-wrap: wrap;
-  gap: 0.6rem 0;
+  align-items: center;
+  gap: 0.35rem 0;
+  padding-bottom: 0.9rem;
   margin-bottom: 1.25rem;
   border-bottom: 1px solid var(--border);
 }
 
 .settings-menu-group {
   display: flex;
-  flex-direction: column;
-  gap: 0.15rem;
+  align-items: center;
+  gap: 0.2rem;
 }
 
-.settings-menu-group + .settings-menu-group {
-  margin-inline-start: 0.9rem;
-  padding-inline-start: 0.9rem;
-  border-inline-start: 1px solid var(--border);
-}
-
-.settings-section {
-  padding-inline: 0.7rem;
-  font-size: 0.72rem;
-  font-weight: 700;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: var(--muted);
-}
-
-.settings-items {
-  display: flex;
-  gap: 0.1rem;
+.settings-menu-group + .settings-menu-group::before {
+  content: "";
+  flex: none;
+  inline-size: 1px;
+  block-size: 1.25rem;
+  margin-inline: 0.55rem;
+  background: var(--border);
 }
 
 .settings-item {
   display: inline-flex;
   align-items: center;
-  gap: 0.4rem;
-  padding: 0.5rem 0.7rem;
-  margin-bottom: -1px;
+  gap: 0.45rem;
+  padding: 0.45rem 0.75rem;
   background: none;
+  border: 0;
+  border-radius: var(--radius-small);
   color: var(--muted);
-  border-radius: 0;
-  border-bottom: 2px solid transparent;
+  font-weight: 600;
   white-space: nowrap;
-  transition: color var(--quick) var(--ease), border-color var(--quick) var(--ease);
+  transition: color var(--quick) var(--ease), background-color var(--quick) var(--ease);
 }
 
 .settings-item:hover {
+  background: var(--surface-2);
   color: var(--text);
   filter: none;
 }
 
 .settings-item.on {
-  color: var(--accent);
-  border-bottom-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 12%, var(--surface-2));
+  color: var(--text);
 }
 
 .settings-item .icon {
   width: 1rem;
   height: 1rem;
   flex: none;
+}
+
+.settings-item.on .icon {
+  color: var(--accent);
 }
 
 @media (max-width: 860px) {
@@ -3681,15 +3677,6 @@ details.more > summary .more-title {
 
   [dir="rtl"] .settings-menu {
     mask-image: linear-gradient(to left, #000 calc(100% - 2rem), transparent);
-  }
-
-  .settings-section {
-    display: none;
-  }
-
-  .settings-menu-group + .settings-menu-group {
-    margin-inline-start: 0.4rem;
-    padding-inline-start: 0.4rem;
   }
 }
 

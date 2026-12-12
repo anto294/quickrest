@@ -1502,8 +1502,9 @@ function findSetting(body, words) {
 // Addresses that lead to another part: bringing a configuration back is in its configuration.
 const SETTINGS_MOVED = { "bring-back": "backup" };
 
-// The settings in one card: on top the menu of its parts by section (a row that scrolls on a
-// narrow screen), then the part chosen: its title, a line on what it holds, its groups.
+// The settings in one card: on top the menu of its parts, grouped by section (named for a
+// screen reader; a row that scrolls on a narrow screen), then the part chosen: its title, a
+// line on what it holds, its groups.
 // Choosing another part changes the address, not the history.
 function settingsPage(list, chosen, find = "") {
   const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
@@ -1536,9 +1537,7 @@ function settingsPage(list, chosen, find = "") {
         rememberPage(location.hash, `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`);
         show(key);
       } }, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })));
-    menu.append(el("div", { class: "settings-menu-group" },
-      el("span", { class: "settings-section", text: t(`settings.section_${section}`) }),
-      el("div", { class: "settings-items" }, ...items)));
+    menu.append(el("div", { class: "settings-menu-group", role: "group", "aria-label": t(`settings.section_${section}`) }, ...items));
   }
   // A setting asked for by the search (#/settings/<part>/<key>): lit up once drawn.
   const known = SETTINGS_INDEX.some(([part, keys]) => part === chosen && keys.includes(find));
