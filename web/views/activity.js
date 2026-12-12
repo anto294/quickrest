@@ -103,7 +103,7 @@ async function operationsPane(pane) {
 //   Calendar
 // ---------------------------
 
-// The entries a day of the calendar shows; the rest is counted.
+// The lines a day of the calendar has room for; past them, the last line counts the rest.
 const DAY_ENTRIES = 4;
 
 // The runs of a day in entries: the planned ones of one kind at the same minute as one ("03:00
@@ -190,7 +190,9 @@ async function calendarPane(pane) {
       const cell = el("div", { class: `calendar-day${isToday ? " today" : ""}${date < todayStart ? " past" : ""}` }, el("span", { class: "calendar-date", text: d }));
       // A failure shows first: it is what one looks for.
       const ordered = [...entries.filter((e) => e[0].status === "failed"), ...entries.filter((e) => e[0].status !== "failed")];
-      for (const group of ordered.slice(0, DAY_ENTRIES)) {
+      // Room for DAY_ENTRIES lines: with more, one of them counts the rest.
+      const fits = ordered.length > DAY_ENTRIES ? DAY_ENTRIES - 1 : DAY_ENTRIES;
+      for (const group of ordered.slice(0, fits)) {
         const item = group[0];
         const time = new Date(item.stamp * 1000).toLocaleTimeString(I18N.locale, { hour: "2-digit", minute: "2-digit" });
         const names = group.map((g) => planName(g.plan));
@@ -201,7 +203,7 @@ async function calendarPane(pane) {
           ? el("button", { type: "button", class: cls, title, onclick: () => showOperation(item.id) }, el("span", { text: time }), " ", label)
           : el("span", { class: cls, title }, el("span", { text: time }), " ", label));
       }
-      if (ordered.length > DAY_ENTRIES) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: ordered.length - DAY_ENTRIES }) }));
+      if (ordered.length > fits) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: ordered.length - fits }) }));
       grid.append(cell);
     }
     truncated.hidden = !(planned.ok && planned.data.truncated);
