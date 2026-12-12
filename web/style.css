@@ -3045,6 +3045,13 @@ body.panel-open::after {
   inset: 0;
   z-index: 35;
   background: rgb(0 0 0 / 35%);
+  animation: fade-in var(--calm) var(--ease);
+}
+
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
 }
 
 .panel-head,
@@ -3072,10 +3079,38 @@ dialog.dialog {
   background: var(--surface);
   color: var(--text);
   box-shadow: 0 30px 60px rgb(0 0 0 / 35%);
+  /* Opens a little smaller and grows into place, the backdrop fading in; closes the same
+     way back (display and overlay stay until the end of it). */
+  opacity: 0;
+  transform: scale(0.98);
+  transition: opacity var(--calm) var(--ease), transform var(--calm) var(--ease), overlay var(--calm) allow-discrete, display var(--calm) allow-discrete;
+}
+
+dialog.dialog[open] {
+  opacity: 1;
+  transform: none;
+}
+
+@starting-style {
+  dialog.dialog[open] {
+    opacity: 0;
+    transform: scale(0.98);
+  }
 }
 
 dialog.dialog::backdrop {
+  background: rgb(0 0 0 / 0%);
+  transition: background var(--calm) var(--ease), overlay var(--calm) allow-discrete, display var(--calm) allow-discrete;
+}
+
+dialog.dialog[open]::backdrop {
   background: rgb(0 0 0 / 45%);
+}
+
+@starting-style {
+  dialog.dialog[open]::backdrop {
+    background: rgb(0 0 0 / 0%);
+  }
 }
 
 #dialog-body {
