@@ -107,6 +107,9 @@ pub const RECOVERY: &str = "recovery";
 pub const VERIFY: &str = "verify";
 /// A command of the restic console (params "args", checked by console::check_command).
 pub const COMMAND: &str = "command";
+/// The retention and prune of a repository on an append-only storage, with a login typed in
+/// the page (params "login", "address", "retention", "prune"; never kept).
+pub const MAINTAIN: &str = "maintain";
 /// A storage woken this recently is not woken again.
 const WAKE_FRESH: Duration = Duration::from_secs(600);
 /// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
@@ -581,7 +584,7 @@ impl Engine {
     /// only reads; else its own and the others of its plan (a backup copies to replicas).
     fn changed_repos(&self, op: &Operation) -> Vec<String> {
         let changes = match op.kind.as_str() {
-            BACKUP | FORGET => true,
+            BACKUP | FORGET | MAINTAIN => true,
             COMMAND => {
                 let words: Vec<String> = lock(&op.params)
                     .get("args")
@@ -850,6 +853,7 @@ impl Engine {
                 RECOVERY => self.recovery(&op).await,
                 VERIFY => self.verify(&op).await,
                 COMMAND => self.command(&op).await,
+                MAINTAIN => self.maintain(&op).await,
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
@@ -1963,6 +1967,67 @@ impl Engine {
         self.simple(op, PRUNE, &args, true).await
     }
 
+    /// The maintenance of a repository on an append-only storage: the plan's retention and a
+    /// prune, through a login that may delete, typed in the page and kept in memory only. A
+    /// REST server is reached at the maintenance address (a second server without
+    /// --append-only) with that login; an rclone storage with the options typed over its own
+    /// (RCLONE_CONFIG_<REMOTE>_<OPTION>, which rclone reads before rclone.conf).
+    async fn maintain(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, mut target) = self.repo(&op.repo)?;
+        let config = self.store.config();
+        let storage = config
+            .storage(&repo.storage)
+            .cloned()
+            .ok_or_else(|| OpError::failed("storage_unknown", ""))?;
+        let plan = config
+            .plan(&repo.plan)
+            .cloned()
+            .ok_or_else(|| OpError::failed("plan_unknown", ""))?;
+        let params = lock(&op.params).clone();
+        let login: BTreeMap<String, String> = params
+            .get("login")
+            .and_then(Value::as_object)
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        maintenance_target(
+            &storage,
+            &repo,
+            &mut target,
+            params.get("address").and_then(Value::as_str),
+            &login,
+        )?;
+        let retention =
+            params.get("retention").and_then(Value::as_bool).unwrap_or(false) && plan.forget && !plan.retention.empty();
+        let prune = params.get("prune").and_then(Value::as_bool).unwrap_or(false);
+        let _slot = self.slot(PRUNE, &[&repo.storage], &op.cancel).await?;
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        self.log(
+            op,
+            &format!("Maintenance of {} with a login typed now", repo.name),
+            SOURCE_RESTIC,
+        );
+        if retention {
+            op.phase("retention");
+            let removed = self.forget(op, &plan, &target).await?;
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(removed));
+            });
+        }
+        if prune {
+            op.phase("prune");
+            self.restic(op, &target, &prune_args(repo.prune_budget), None, None).await?;
+        }
+        Ok(())
+    }
+
     /// A command of the restic console on a repository, alone on it. The words are checked
     /// again here, whoever queued them. Its output goes to the operation's log only (the
     /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
@@ -2602,6 +2667,67 @@ fn progress_of(data: &Value) -> Map<String, Value> {
         progress.insert("current".into(), json!(text.chars().skip(skip).collect::<String>()));
     }
     progress
+}
+
+// ---------------------------
+//   maintenance_target
+// ---------------------------
+/// Point target, a repository's own, at where its storage lets a maintenance delete: a REST
+/// server's maintenance address (address, else the one saved, else its own) with the login
+/// typed (user, password); an rclone storage with the provider's options typed (its
+/// credentials) over its own. The code of what is wrong with the login otherwise.
+fn maintenance_target(
+    storage: &crate::config::Storage,
+    repo: &Repo,
+    target: &mut Target,
+    address: Option<&str>,
+    login: &BTreeMap<String, String>,
+) -> OpResult<()> {
+    let invalid = |code: &str| OpError::failed(code, "");
+    if !storage.append_only {
+        return Err(invalid("not_append_only"));
+    }
+    match storage.kind.as_str() {
+        "rest" => {
+            let address = address
+                .filter(|a| !a.is_empty())
+                .or(Some(storage.maintenance_location.as_str()).filter(|a| !a.is_empty()))
+                .unwrap_or(&storage.location);
+            if crate::config::maintenance_address_problem(address).is_some() {
+                return Err(invalid("location_invalid"));
+            }
+            let base = format!("rest:{}/", storage.location.trim_end_matches('/'));
+            let path = repo.url.strip_prefix(&base).ok_or_else(|| invalid("location_invalid"))?;
+            target.url = format!("rest:{}/{path}", address.trim_end_matches('/'));
+            for name in crate::config::REST_ENV {
+                target.env.remove(*name);
+            }
+            for (key, name) in [("user", crate::config::REST_ENV[0]), ("password", crate::config::REST_ENV[1])] {
+                if let Some(value) = login.get(key).filter(|v| !v.is_empty()) {
+                    target.env.insert((*name).to_string(), value.clone());
+                }
+            }
+        }
+        "rclone" => {
+            let provider = crate::providers::find(&storage.rclone_type).ok_or_else(|| invalid("storage_unknown"))?;
+            let allowed: Vec<&str> = provider.plain().into_iter().chain(provider.secrets()).collect();
+            for (name, value) in login {
+                if !allowed.contains(&name.as_str()) {
+                    return Err(invalid("option_not_allowed"));
+                }
+                target.env.insert(
+                    format!(
+                        "RCLONE_CONFIG_{}_{}",
+                        storage.id.to_ascii_uppercase(),
+                        name.to_ascii_uppercase()
+                    ),
+                    value.clone(),
+                );
+            }
+        }
+        _ => return Err(invalid("append_only_not_here")),
+    }
+    Ok(())
 }
 
 // ---------------------------
@@ -3512,6 +3638,101 @@ mod tests {
         assert_eq!(op.status(), SUCCESS);
         // The scheduler leaves its prune out.
         assert!(!prunes(&engine));
+    }
+
+    /// The maintenance of an append-only REST server goes to its maintenance address with the
+    /// login typed, applies the retention and prunes; the storage's own login is refused there.
+    #[tokio::test]
+    async fn maintains_append_only_storages() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, local_repo, _) = setup(dir.path()).await;
+        let nas = engine
+            .store
+            .save_storage(
+                None,
+                &json!({"name": "nas", "kind": "rest", "location": "http://nas.test:8000/", "append_only": true,
+                    "maintenance_location": "http://nas.test:8001/",
+                    "secrets": {"RESTIC_REST_USERNAME": "writer", "RESTIC_REST_PASSWORD": "writer-pass"}}),
+            )
+            .await
+            .unwrap()
+            .id;
+        let plan = plan_on(
+            &engine.store,
+            dir.path(),
+            &nas,
+            "docs",
+            json!({"name": "Docs", "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}}),
+        )
+        .await;
+        let repo = engine.store.config().repo(&plan.id).unwrap().clone();
+        let target = engine.store.target(&repo, None).unwrap();
+        assert_eq!(target.env["RESTIC_REST_USERNAME"], "writer");
+        let init = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(init.exit_code, 0);
+        std::fs::write(dir.path().join("rest-deleters"), "admin").unwrap();
+        for _ in 0..2 {
+            let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+            assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        }
+        let maintain = |login: Value| json!({"login": login, "retention": true, "prune": true});
+        // Its own login cannot delete there.
+        let op = run(
+            &engine,
+            MAINTAIN,
+            &repo.id,
+            None,
+            maintain(json!({"user": "writer", "password": "w"})),
+        )
+        .await;
+        assert_eq!(op.status(), crate::history::FAILED);
+        let op = run(
+            &engine,
+            MAINTAIN,
+            &repo.id,
+            None,
+            maintain(json!({"user": "admin", "password": "secret-typed"})),
+        )
+        .await;
+        assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+        assert_eq!(op.row().summary.unwrap()["forgot"], json!(1));
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Maintenance of Docs") && !log.contains("secret-typed"), "{log}");
+        // Only for an append-only storage, and only the provider's own options for rclone.
+        let op = run(&engine, MAINTAIN, &local_repo, None, maintain(json!({}))).await;
+        assert_eq!(op.error_code().as_deref(), Some("not_append_only"));
+        let storage = crate::config::storage_from_json(
+            &json!({"name": "S3", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}, "append_only": true}),
+            "bkt00000",
+            None,
+        )
+        .unwrap();
+        let mut target = Target::default();
+        let login = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        maintenance_target(
+            &storage,
+            &repo,
+            &mut target,
+            None,
+            &login(&[("secret_access_key", "s"), ("access_key_id", "a")]),
+        )
+        .unwrap();
+        assert_eq!(target.env["RCLONE_CONFIG_BKT00000_SECRET_ACCESS_KEY"], "s");
+        assert_eq!(target.env["RCLONE_CONFIG_BKT00000_ACCESS_KEY_ID"], "a");
+        let refused = maintenance_target(&storage, &repo, &mut target, None, &login(&[("type", "local")]));
+        assert_eq!(refused.unwrap_err().code(), "option_not_allowed");
+        // A REST address with a login in it is refused; one of its own is used.
+        let nas = engine.store.config().storage(&repo.storage).unwrap().clone();
+        let mut target = Target::default();
+        let refused = maintenance_target(&nas, &repo, &mut target, Some("http://u:p@nas.test:9/"), &login(&[]));
+        assert_eq!(refused.unwrap_err().code(), "location_invalid");
+        maintenance_target(&nas, &repo, &mut target, Some("https://other.test/"), &login(&[])).unwrap();
+        assert_eq!(target.url, "rest:https://other.test/docs");
+        assert!(!target.env.contains_key("RESTIC_REST_USERNAME"));
     }
 
     #[tokio::test]

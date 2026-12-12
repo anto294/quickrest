@@ -247,7 +247,15 @@ function storageForm(kind, existing, onsaved) {
   // machine cannot delete the backups. Always shown: it is the protection that counts most.
   const appendOnly = storage.kind === "local" ? null
     : named("append_only", toggle(t("storage.append_only"), storage.append_only, t(isRclone ? "storage.append_only_help_rclone" : "storage.append_only_help_rest")));
-  if (appendOnly) root.append(el("div", { class: "stack" }, el("h3", { text: t("storage.protection") }), appendOnly));
+  // A REST server's maintenance goes to a second server that may delete: its address, kept
+  // for the maintenance dialog (the login is typed there each time).
+  const maintenance = storage.kind === "rest" ? textInput(storage.maintenance_location || "", { class: "mono", placeholder: "https://backup.example.com:8001/" }) : null;
+  const maintenanceField = maintenance ? named("maintenance_location", field(t("storage.maintenance_location"), maintenance, t("storage.maintenance_location_help"))) : null;
+  if (maintenanceField) {
+    maintenanceField.hidden = !storage.append_only;
+    appendOnly.input.addEventListener("change", () => (maintenanceField.hidden = !appendOnly.input.checked));
+  }
+  if (appendOnly) root.append(el("div", { class: "stack" }, el("h3", { text: t("storage.protection") }), appendOnly, maintenanceField));
   const save = button(existing ? t("action.save") : t("action.save_and_test"), async () => {
     const documentToSend = {
       name: name.value.trim(),
@@ -265,6 +273,7 @@ function storageForm(kind, existing, onsaved) {
     };
     if (certs) documentToSend.ca_cert = certs.value();
     if (appendOnly) documentToSend.append_only = appendOnly.input.checked;
+    if (maintenance) documentToSend.maintenance_location = maintenance.value.trim();
     if (location) documentToSend.location = location.value.trim();
     if (isRclone) {
       documentToSend.rclone_type = kind.type;

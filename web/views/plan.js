@@ -364,12 +364,62 @@ function repositoriesPane(pane, plan) {
         menu(t("action.more"), [
           [t("action.check_now"), "shield", () => queue(`/api/v1/repos/${repo.id}/check`)],
           [t("action.verify_now"), "restore", () => queue(`/api/v1/repos/${repo.id}/verify`)],
-          appendOnlyRepo(repo.id) ? null : [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
+          appendOnlyRepo(repo.id) ? [t("action.maintain"), "key", () => maintenanceDialog(repo, plan)] : [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
           [t("action.stats_now"), "history", () => queue(`/api/v1/repos/${repo.id}/stats`)],
           [t("action.unlock"), "refresh", () => queue(`/api/v1/repos/${repo.id}/unlock`)],
           [t("action.change_key"), "key", () => repoKeyDialog(repo)],
         ]))));
   }
+}
+
+// The names of the options of an rclone storage that log in: its secrets set, and the plain
+// ones that name who logs in; a maintenance types them again, with rights to delete.
+function loginOptions(storage) {
+  const backend = (STATE.providers || []).find((p) => p.name === storage.rclone_type);
+  const secrets = new Set(storage.secret_set || []);
+  const names = backend ? backend.options.filter((o) => o.secret ? secrets.has(o.name) : /^(user|username|account)$/.test(o.name) && storage.options[o.name]).map((o) => o.name) : [];
+  return [...new Set(names)];
+}
+
+// The maintenance of a repository on an append-only storage: its retention and a prune, with
+// a login that may delete, typed now and never kept (and QuickRest's password, as for any
+// deletion).
+async function maintenanceDialog(repo, plan) {
+  await loadProviders();
+  const storage = STATE.config.storages.find((s) => s.id === repo.storage);
+  const inputs = {};
+  let address = null;
+  const fields = el("div", { class: "grid-fields" });
+  if (storage.kind === "rest") {
+    address = textInput(storage.maintenance_location || storage.location, { class: "mono" });
+    inputs.user = textInput("");
+    inputs.password = el("input", { type: "password", autocomplete: "new-password" });
+    fields.append(field(t("maintain.address"), address, t("maintain.address_help"), true),
+      field(t("maintain.user"), inputs.user), field(t("maintain.password"), inputs.password));
+  } else {
+    for (const name of loginOptions(storage)) {
+      inputs[name] = el("input", { type: "password", autocomplete: "new-password", spellcheck: "false" });
+      fields.append(field(name, inputs[name]));
+    }
+  }
+  const retention = plan.forget ? toggle(t("maintain.retention"), true, describeRetention(plan.retention, plan.forget)) : null;
+  const prune = toggle(t("maintain.prune"), true, t("maintain.prune_help"));
+  const intro = el("div", { class: "stack" },
+    el("p", { class: "muted", text: t(storage.kind === "rest" ? "maintain.text_rest" : "maintain.text_rclone") }),
+    fields, retention, prune,
+    el("p", { class: "muted small", text: t("maintain.reauth") }));
+  withReauth(t("maintain.title", { name: plan.name }), intro, t("action.maintain_run"), async (headers) => {
+    const login = {};
+    for (const [name, input] of Object.entries(inputs)) if (input.value) login[name] = input.value;
+    const body = { login, retention: Boolean(retention && retention.input.checked), prune: prune.input.checked };
+    if (address) body.address = address.value.trim();
+    const answer = await api("POST", `/api/v1/repos/${repo.id}/maintain`, body, headers);
+    if (!answer.ok) return errorText(answer.data);
+    closeDialog();
+    toast(t("message.queued", { id: answer.data.id }), "ok");
+    await refresh();
+    return "";
+  });
 }
 
 // Create a repository that went missing, once confirmed: never done unasked, the place may

@@ -19,7 +19,7 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{BACKUP, CHECK, Operation, PRUNE, RESTORE};
+use crate::engine::{BACKUP, CHECK, MAINTAIN, Operation, PRUNE, RESTORE};
 use crate::history::{FAILED, SUCCESS, WARNING};
 use crate::notify::{self, NotifyError};
 use crate::procs::{LogBuffer, lock};
@@ -30,7 +30,7 @@ const SUMMARY_DAYS: i64 = 7;
 /// The messages waiting to be sent, at most.
 pub const QUEUE_SIZE: usize = 100;
 /// The kinds of operations notified.
-pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, PRUNE, CHECK, RESTORE];
+pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, PRUNE, CHECK, RESTORE, MAINTAIN];
 /// How long stop waits for the message being sent.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 

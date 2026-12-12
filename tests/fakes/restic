@@ -79,6 +79,18 @@ def main():
         sys.exit(1)
     url = os.environ.get("RESTIC_REPOSITORY", "")
     password = os.environ.get("RESTIC_PASSWORD", "")
+    if url.startswith("rest:"):
+        # A REST server: the repository is a folder of FAKE_RESTIC_STATE named by the path
+        # alone, whatever the server's address. With a file rest-deleters there, the server
+        # is append-only for every user it does not list (a forget or a prune is refused).
+        from urllib.parse import urlparse
+        state = Path(os.environ.get("FAKE_RESTIC_STATE", "."))
+        deleters = state / "rest-deleters"
+        if command in ("forget", "prune") and deleters.exists():
+            if os.environ.get("RESTIC_REST_USERNAME", "") not in deleters.read_text().split():
+                print("Fatal: unexpected HTTP response (403): 403 Forbidden", file=sys.stderr)
+                sys.exit(1)
+        url = str(state / "rest" / urlparse(url[5:]).path.strip("/"))
     rest = args[1:]
     opts, pos = options(rest)
     if command == "init":

@@ -44,7 +44,7 @@ use crate::consts::{
 use crate::cron;
 use crate::dashboard;
 use crate::engine::{
-    BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY,
+    BACKUP, CHECK, COMMAND, Engine, FORGET, Hold, MAINTAIN, PRUNE, RECOVERY, RESTORE, STATS, SubmitError, UNLOCK, VERIFY,
 };
 use crate::history::{self, DONE, History, SUCCESS, WARNING};
 use crate::keys::{self, KeyChangeError};
@@ -76,6 +76,8 @@ const FIND_BATCH: usize = 10;
 /// How long a search may take in all, from its request on, under the gateway's own
 /// limit (CORE_TIMEOUT).
 const FIND_TIME: Duration = Duration::from_secs(90);
+/// The longest value of a maintenance's login.
+const MAX_LOGIN_VALUE: usize = 1024;
 /// How long a read of the page waits for a repository held alone (a prune, a check, a
 /// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
@@ -346,6 +348,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))
         .route("/api/v1/repos/{repo}/snapshots/forget", post(post_forget_snapshots))
+        .route("/api/v1/repos/{repo}/maintain", post(post_maintain))
         .route("/api/v1/repos/{repo}/ls", get(get_ls))
         .route("/api/v1/repos/{repo}/diff", get(get_diff))
         .route("/api/v1/repos/{repo}/find", get(get_find))
@@ -1170,6 +1173,64 @@ async fn post_forget_snapshots(State(app): State<App>, Path(id): Path<String>, b
         return error(400, "snapshot_invalid");
     };
     submit(parts, FORGET, &id, None, json!({"snapshots": checked})).await
+}
+
+// ---------------------------
+//   post_maintain
+// ---------------------------
+/// Queue the maintenance of a repository on an append-only storage ({login: {name: value},
+/// address, retention, prune}): the login is typed now and kept in memory only. Its path is
+/// in REAUTH_PATHS, and it goes to the audit log (never the login).
+async fn post_maintain(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let config = parts.store.config();
+    if config.repo(&id).is_none() {
+        return error(404, "not_found");
+    }
+    if parts.protect {
+        return error(403, "snapshots_protected");
+    }
+    if !append_only(&config, &id) {
+        return error(409, "not_append_only");
+    }
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let mut login = serde_json::Map::new();
+    for (name, value) in data.get("login").and_then(Value::as_object).into_iter().flatten() {
+        let Some(value) = value.as_str() else {
+            return error(400, "login_invalid");
+        };
+        let named = name.len() <= 64
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !named || value.len() > MAX_LOGIN_VALUE || !crate::text::printable(value) {
+            return error(400, "login_invalid");
+        }
+        login.insert(name.clone(), json!(value));
+    }
+    let address = data
+        .get("address")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if !address.is_empty() && crate::config::maintenance_address_problem(&address).is_some() {
+        return error(400, "location_invalid");
+    }
+    let flag = |key: &str| data.get(key).and_then(Value::as_bool).unwrap_or(false);
+    let (retention, prune) = (flag("retention"), flag("prune"));
+    if !retention && !prune {
+        return error(400, "maintenance_empty");
+    }
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!("Maintenance of {id} queued (retention: {retention}, prune: {prune})"),
+    );
+    let params = json!({"login": login, "address": address, "retention": retention, "prune": prune});
+    submit(parts, MAINTAIN, &id, None, params).await
 }
 
 // ---------------------------
@@ -3767,6 +3828,35 @@ pub mod tests {
             call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
             202
         );
+        // Its maintenance takes a login typed now, behind the password.
+        let maintain = format!("/api/v1/repos/{id}/maintain");
+        let reauth = [(HEADER_REAUTH, "1")];
+        assert_eq!(call(socket, "POST", &maintain, &[], "{}").await.0, 403);
+        for (document, code) in [
+            (json!({"login": {"user": 3}, "prune": true}), "login_invalid"),
+            (json!({"login": {"User": "x"}, "prune": true}), "login_invalid"),
+            (json!({"login": {"user": "a\nb"}, "prune": true}), "login_invalid"),
+            (json!({"address": "ftp://x/", "prune": true}), "location_invalid"),
+            (json!({"address": "http://u:p@nas/", "prune": true}), "location_invalid"),
+            (json!({"login": {}}), "maintenance_empty"),
+        ] {
+            let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+            assert_eq!((status, parsed(&body)["error"].clone()), (400, json!(code)), "{document}");
+        }
+        let document =
+            json!({"login": {"user": "admin", "password": "pw"}, "address": "http://nas.lan:8001/", "retention": true});
+        assert_eq!(call(socket, "POST", &maintain, &reauth, &document.to_string()).await.0, 202);
+        assert_eq!(
+            call(socket, "POST", "/api/v1/repos/zzzz9999/maintain", &reauth, "{}").await.0,
+            404
+        );
+        core.parts.store.edit_config(|config| {
+            for s in &mut config.storages {
+                s.append_only = false;
+            }
+        });
+        let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("not_append_only")));
         // Delete: plan first (a storage in use cannot go).
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
         assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);

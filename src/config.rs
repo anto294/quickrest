@@ -320,6 +320,20 @@ fn http_url(text: &str) -> Option<url::Url> {
 }
 
 // ---------------------------
+//   maintenance_address_problem
+// ---------------------------
+/// The code of what is wrong with the address of a REST server for a maintenance, or None:
+/// an http or https address, with no login in it (the login is typed each time).
+pub fn maintenance_address_problem(address: &str) -> Option<&'static str> {
+    if let Some(code) = check_location("rest", address, None) {
+        return Some(code);
+    }
+    http_url(address)
+        .is_none_or(|url| !url.username().is_empty() || url.password().is_some())
+        .then_some("location_invalid")
+}
+
+// ---------------------------
 //   check_location
 // ---------------------------
 /// The code of what is wrong with where a local or REST storage is, or None.
@@ -522,6 +536,9 @@ pub struct Storage {
     /// rest and rclone: the storage refuses deletions (a REST server started with
     /// --append-only, a bucket with Object Lock): QuickRest never forgets nor prunes there.
     pub append_only: bool,
+    /// rest, append-only: the address of the same repositories where deletions are allowed
+    /// (a second server without --append-only), offered for a maintenance; "" for none.
+    pub maintenance_location: String,
 }
 
 // ---------------------------
@@ -1258,6 +1275,14 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
     if append_only && kind == "local" {
         check.problem("append_only", "append_only_not_here", Value::Null);
     }
+    let maintenance_location = check.text("maintenance_location", "", false, MAX_URL);
+    if !maintenance_location.is_empty() {
+        if kind != "rest" {
+            check.problem("maintenance_location", "location_invalid", Value::Null);
+        } else if let Some(code) = maintenance_address_problem(&maintenance_location) {
+            check.problem("maintenance_location", code, Value::Null);
+        }
+    }
     let storage = Storage {
         id: id.to_string(),
         name,
@@ -1277,6 +1302,7 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         wake_wait: check.number("wake_wait", WAKE_WAIT_DEFAULT, WAKE_WAIT_MIN, WAKE_WAIT_MAX),
         ca_cert,
         append_only,
+        maintenance_location,
     };
     if check.problems.is_empty() {
         Ok(storage)
@@ -2394,6 +2420,29 @@ mod tests {
         let problems =
             make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": "yes"})).unwrap_err();
         assert_eq!(problems[0].code, "not_bool");
+        // A maintenance address: a REST server's, without a login in it.
+        let kept = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": true, "maintenance_location": "http://nas.lan:8001/"})).unwrap();
+        assert_eq!(kept.maintenance_location, "http://nas.lan:8001/");
+        for (data, field) in [
+            (
+                json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "maintenance_location": "http://u:p@nas.lan/"}),
+                "maintenance_location",
+            ),
+            (
+                json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "maintenance_location": "ftp://nas.lan/"}),
+                "maintenance_location",
+            ),
+            (
+                json!({"name": "S", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}, "maintenance_location": "http://nas.lan/"}),
+                "maintenance_location",
+            ),
+        ] {
+            let problems = make(data).unwrap_err();
+            assert_eq!(
+                (problems[0].field.as_str(), problems[0].code.as_str()),
+                (field, "location_invalid")
+            );
+        }
         let problems = make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "wake_mac": "nope", "wake_broadcast": "x", "wake_wait": 5})).unwrap_err();
         let fields: Vec<&str> = problems.iter().map(|p| p.field.as_str()).collect();
         assert_eq!(fields, ["wake_mac", "wake_broadcast", "wake_wait"]);
