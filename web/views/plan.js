@@ -515,6 +515,8 @@ async function planPage(view, id, tab) {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],
     ]) : null);
+  // Its state next to the way back, in the top bar that stays while the page scrolls.
+  document.getElementById("crumb").append(" ", stateChip(plan.id));
   const banners = document.getElementById("banners");
   if (fromFile("plans", plan.name)) banners.append(fromFileBanner("plan"));
   // Its storage is a disk that is away: the backups wait for it, not a failure.

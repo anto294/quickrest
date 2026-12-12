@@ -572,6 +572,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
   document.getElementById("scrim").addEventListener("click", () => document.body.classList.remove("nav-open"));
+  // The top bar shades once the page is scrolled under it.
+  const topbar = document.querySelector(".topbar");
+  window.addEventListener("scroll", () => topbar.classList.toggle("scrolled", window.scrollY > 0), { passive: true });
   document.getElementById("logout").addEventListener("click", async () => {
     await api("POST", "/api/v1/logout");
     location.href = "/login";

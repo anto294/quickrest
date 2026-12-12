@@ -813,6 +813,21 @@ body.app.nav-collapsed {
   max-width: 1600px;
 }
 
+/* On a wide screen the top bar stays while the page scrolls (a plan's name, state and
+   actions in sight), with a shade once the page is under it. */
+@media (min-width: 861px) {
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 20;
+    background: var(--bg);
+  }
+
+  .topbar.scrolled {
+    box-shadow: 0 6px 12px -10px rgb(0 0 0 / 45%);
+  }
+}
+
 .topbar h1:focus {
   outline: none;
 }
