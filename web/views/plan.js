@@ -130,7 +130,7 @@ function planFacts(plan) {
   // Out of it is said in amber, as the plans' list says it.
   const objective = plan.rpo_hours ? [t("plan.rpo_is", { rpo: rpoText(plan.rpo_hours) }),
     board.rpo_met === false ? el("span", { class: "warn-text", text: t("plan.rpo_missed") }) : board.rpo_met ? t("plan.rpo_met") : null] : [];
-  const noteParts = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, ...objective, zoneText()].filter(Boolean);
+  const noteParts = [info.next ? t("plan.next_is", { time: when(info.next), relative: relative(info.next) }) : null, ...objective, plan.low_priority ? t("plan.low_priority") : null, zoneText()].filter(Boolean);
   const whenNote = el("span", {}, ...noteParts.flatMap((part, i) => (i ? [" · ", part] : [part])));
   // A storage that refuses deletions keeps every snapshot: neither retention nor prune run here.
   const keptAll = appendOnlyRepo(plan.id);
