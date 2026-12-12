@@ -2035,6 +2035,34 @@ async fn get_cron(Query(query): Query<HashMap<String, String>>) -> Response {
 }
 
 // ---------------------------
+//   storage_space
+// ---------------------------
+/// The room of a storage, {total, free, at}: a local folder's filesystem now, an rclone
+/// storage as it last told (rclone about, when the backend gives both); null when unknown.
+fn storage_space(storage: &crate::config::Storage, history: &History) -> rusqlite::Result<Value> {
+    if storage.kind == "local" {
+        let Ok(stat) = nix::sys::statvfs::statvfs(storage.location.as_str()) else {
+            return Ok(Value::Null);
+        };
+        let size = stat.fragment_size();
+        return Ok(json!({
+            "total": stat.blocks().saturating_mul(size),
+            "free": stat.blocks_available().saturating_mul(size),
+            "at": history::now(),
+        }));
+    }
+    let told = history
+        .get_meta(&format!("space:{}", storage.id))?
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .unwrap_or(Value::Null);
+    Ok(if told.get("total").is_some() && told.get("free").is_some() {
+        told
+    } else {
+        Value::Null
+    })
+}
+
+// ---------------------------
 //   get_dashboard
 // ---------------------------
 /// The dashboard over the last days (1 to dashboard::MAX_DAYS, 30 by default).
@@ -2071,6 +2099,15 @@ async fn get_dashboard(State(app): State<App>, Query(query): Query<HashMap<Strin
             entry["size"] = stats.get("total_size").cloned().unwrap_or(Value::Null);
             entry["uncompressed"] = stats.get("total_uncompressed_size").cloned().unwrap_or(Value::Null);
         }
+        // The room of each storage that can tell, for the forecast of when it is full.
+        let mut space = serde_json::Map::new();
+        for storage in &config.storages {
+            let found = storage_space(storage, &history)?;
+            if !found.is_null() {
+                space.insert(storage.id.clone(), found);
+            }
+        }
+        summary["space"] = Value::Object(space);
         Ok::<_, rusqlite::Error>(summary)
     })
     .await;
@@ -3134,6 +3171,19 @@ pub mod tests {
         );
         assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
         assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
+        // The room of a local storage is its filesystem's; an rclone one's, what it last told.
+        assert!(board["space"][&storage]["total"].as_u64().unwrap() > 0);
+        let mut cloud = core.parts.store.config().storage(&storage).unwrap().clone();
+        cloud.kind = "rclone".into();
+        let history = &core.parts.history;
+        assert_eq!(storage_space(&cloud, history).unwrap(), Value::Null);
+        history
+            .set_meta(&format!("space:{storage}"), &json!({"used": 5, "at": 1.0}).to_string())
+            .unwrap();
+        assert_eq!(storage_space(&cloud, history).unwrap(), Value::Null);
+        let told = json!({"total": 10, "free": 4, "used": 6, "at": 1.0});
+        history.set_meta(&format!("space:{storage}"), &told.to_string()).unwrap();
+        assert_eq!(storage_space(&cloud, history).unwrap(), told);
         #[allow(clippy::cast_possible_truncation)]
         let now = history::now() as i64;
         let (status, _, body) = call(

@@ -1844,6 +1844,11 @@ details > summary {
   text-align: end;
 }
 
+/* A storage full soon at its pace. */
+.warn-text {
+  color: var(--warn);
+}
+
 .spark {
   width: 100%;
   height: 2.5rem;

@@ -98,6 +98,16 @@ def main():
         value = sys.stdin.read()
         print("obscured-" + value[::-1])
         return
+    if args[:2] == ["about", "--json"]:
+        remote = args[-1].partition(":")[0]
+        parser = configparser.ConfigParser(interpolation=None)
+        parser.read(os.environ.get("RCLONE_CONFIG", ""))
+        bad = remote.startswith("bad") or parser.get(remote, "host", fallback="").startswith("bad")
+        if os.environ.get("FAKE_RCLONE_FAIL") or remote not in parser or bad:
+            print(f"ERROR : {remote}: about not supported", file=sys.stderr)
+            sys.exit(3)
+        print(json.dumps({"total": 1000, "used": 400, "free": 600, "trashed": 5}))
+        return
     if args and args[0] == "lsjson":
         remote, _, path = args[-1].partition(":")
         parser = configparser.ConfigParser(interpolation=None)

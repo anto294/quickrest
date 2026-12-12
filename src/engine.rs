@@ -107,6 +107,8 @@ pub const RECOVERY: &str = "recovery";
 pub const VERIFY: &str = "verify";
 /// A command of the restic console (params "args", checked by console::check_command).
 pub const COMMAND: &str = "command";
+/// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
+const SPACE_EVERY: f64 = 6.0 * 3600.0;
 /// The kinds that take a place among max_concurrent.
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
@@ -1874,7 +1876,41 @@ impl Engine {
         let history = Arc::clone(&self.history);
         let key = format!("stats:{}", repo.id);
         let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(stored).to_string())).await;
+        self.measure_space(&repo.storage).await;
         Ok(())
+    }
+
+    /// Ask an rclone storage how much room it has (rclone about), at most every SPACE_EVERY,
+    /// for the forecast of when it is full: kept in history.db as space:<storage>, with when.
+    /// A backend that cannot tell, or a failure, leaves the last measure as it is.
+    async fn measure_space(&self, storage: &str) {
+        let Some((rclone, _)) = self.sources.get().cloned() else {
+            return;
+        };
+        let Some(remote) = self.store.config().remote(storage).cloned() else {
+            return;
+        };
+        let key = format!("space:{storage}");
+        let history = Arc::clone(&self.history);
+        let read = key.clone();
+        let last = tokio::task::spawn_blocking(move || history.get_meta(&read))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if last
+            .and_then(|l| l.get("at").and_then(Value::as_f64))
+            .is_some_and(|at| history::now() - at < SPACE_EVERY)
+        {
+            return;
+        }
+        let Ok(mut space) = rclone.about(&remote).await else {
+            return;
+        };
+        space.insert("at".into(), json!(history::now()));
+        let history = Arc::clone(&self.history);
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(space).to_string())).await;
     }
 
     /// restic restore of paths of a snapshot into a new folder inside a restore root.
@@ -2621,6 +2657,30 @@ mod tests {
             (summary["downloaded_files"].clone(), summary["total_files_processed"].clone()),
             (json!(2), json!(2))
         );
+        // The room of an rclone storage: measured, then kept for SPACE_EVERY.
+        engine.measure_space(&cloud).await;
+        let space: Value =
+            serde_json::from_str(&engine.history.get_meta(&format!("space:{cloud}")).unwrap().unwrap()).unwrap();
+        assert_eq!((space["total"].clone(), space["free"].clone()), (json!(1000), json!(600)));
+        engine
+            .history
+            .set_meta(
+                &format!("space:{cloud}"),
+                &json!({"free": 1, "at": history::now()}).to_string(),
+            )
+            .unwrap();
+        engine.measure_space(&cloud).await;
+        assert!(
+            engine
+                .history
+                .get_meta(&format!("space:{cloud}"))
+                .unwrap()
+                .unwrap()
+                .contains("\"free\":1")
+        );
+        // A local storage is not asked: the page reads its filesystem.
+        engine.measure_space(&disk).await;
+        assert!(engine.history.get_meta(&format!("space:{disk}")).unwrap().is_none());
         let copy = staging.join(&plan.id);
         assert_eq!(std::fs::read_to_string(copy.join("2024/b.jpg")).unwrap(), "bb");
         let log = op.with_log()["log"].to_string();

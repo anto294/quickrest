@@ -296,6 +296,25 @@ impl Rclone {
         Ok(())
     }
 
+    /// The space of a remote as its backend tells it: total, used and free bytes, each only
+    /// when the backend gives it (some give only what is used).
+    pub async fn about(&self, remote: &Remote) -> Result<serde_json::Map<String, serde_json::Value>, RcloneError> {
+        let target = format!("{}:", remote.name);
+        let (code, out, err) = self
+            .run(&["about", "--json", "--low-level-retries=1", "--retries=1", &target], None)
+            .await?;
+        if code != 0 {
+            let last = err.trim().lines().last().unwrap_or_default().to_string();
+            return Err(RcloneError::new(last, "rclone_failed"));
+        }
+        let data: serde_json::Value =
+            serde_json::from_str(&out).map_err(|_| RcloneError::new("rclone about gave no JSON", "rclone_failed"))?;
+        Ok(["total", "used", "free"]
+            .into_iter()
+            .filter_map(|key| data.get(key).filter(|v| v.is_u64()).map(|v| (key.to_string(), v.clone())))
+            .collect())
+    }
+
     /// What is directly in path (clean, relative) of a remote: (name, is a folder), at most
     /// limit; true with them when there were more.
     pub async fn list(&self, remote: &Remote, path: &str, limit: usize) -> Result<(Vec<(String, bool)>, bool), RcloneError> {
@@ -578,6 +597,13 @@ pub mod tests {
         assert_eq!(entries.len(), 1);
         assert!(more);
         assert_eq!(listing.list(&box_, "", 10).await.unwrap_err().code, "rclone_failed");
+        // The space, only what the backend gives (not the trash).
+        let space = rclone.about(&drive).await.unwrap();
+        assert_eq!(
+            serde_json::Value::Object(space),
+            serde_json::json!({"total": 1000, "used": 400, "free": 600})
+        );
+        assert_eq!(rclone.about(&box_).await.unwrap_err().code, "rclone_failed");
         let err = rclone.test(&box_).await.unwrap_err();
         assert!(err.text.contains("access denied"), "{}", err.text);
         let absent = Rclone::new(

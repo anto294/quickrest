@@ -291,24 +291,46 @@ const NEXT_SHOWN = 6;
 //   Storages
 // ---------------------------
 
-// The storages in one card: a row each, its size, a line of the last days and how fast it grows.
+// A storage's growth a month from its sizes over the days (null where unknown), or null
+// when measured fewer than two days.
+function monthlyGrowth(values) {
+  const known = values.map((v, i) => [i, v]).filter(([, v]) => typeof v === "number");
+  if (known.length < 2) return null;
+  const [i0, v0] = known[0];
+  const [i1, v1] = known[known.length - 1];
+  return ((v1 - v0) / Math.max(1, i1 - i0)) * 30;
+}
+
+// In how many days a storage with free bytes is full at monthly growth; null when it does not grow.
+function daysLeft(free, monthly) {
+  if (monthly === null || monthly < 1048576 || typeof free !== "number") return null;
+  return Math.max(0, Math.floor(free / (monthly / 30)));
+}
+
+// A storage full within this many days is an alert.
+const FULL_SOON_DAYS = 30;
+
+// The storages in one card: a row each, its size, a line of the last days, how fast it grows
+// and, when it can tell its free room, when it is full at that pace.
 function storagesCard(board) {
   const days = board.days || [];
   const rows = STATE.config.storages.map((storage) => {
     const values = (board.sizes || {})[storage.id] || [];
-    const known = values.map((v, i) => [i, v]).filter(([, v]) => typeof v === "number");
-    const last = known.length ? known[known.length - 1][1] : null;
+    const known = values.filter((v) => typeof v === "number");
+    const last = known.length ? known[known.length - 1] : null;
+    const monthly = monthlyGrowth(values);
     let trend = t("dashboard.storage_unknown");
-    if (known.length > 1) {
-      const [i0, v0] = known[0];
-      const [i1, v1] = known[known.length - 1];
-      const monthly = ((v1 - v0) / Math.max(1, i1 - i0)) * 30;
+    if (monthly !== null) {
       trend = Math.abs(monthly) < 1048576 ? t("dashboard.storage_flat") : t(monthly > 0 ? "dashboard.storage_grows" : "dashboard.storage_shrinks", { size: bytes(Math.abs(monthly)) });
     } else if (last !== null) trend = t("dashboard.storage_one");
+    const space = (board.space || {})[storage.id];
+    const left = space ? daysLeft(space.free, monthly) : null;
+    const room = space ? (left !== null && left < 3650 ? t("dashboard.storage_full_in", { free: bytes(space.free), count: left }) : t("dashboard.storage_free", { free: bytes(space.free) })) : null;
     return el("a", { class: "storage-row", href: `#/storages/${storage.id}` },
       el("span", { class: "storage-row-name" }, el("strong", { text: storage.name }), el("span", { class: "muted small", text: storage.kind === "rclone" ? storage.rclone_type : storage.kind })),
       spark(values, days.length),
-      el("span", { class: "storage-row-size" }, el("strong", { class: "num", text: last === null ? "—" : bytes(last) }), el("span", { class: "muted small", text: trend })));
+      el("span", { class: "storage-row-size" }, el("strong", { class: "num", text: last === null ? "—" : bytes(last) }), el("span", { class: "muted small", text: trend }),
+        room ? el("span", { class: `small ${left !== null && left < FULL_SOON_DAYS ? "warn-text" : "muted"}`, text: room }) : null));
   });
   return card(t("nav.storages"), link("#/storages", t("action.see_all")), el("div", { class: "storage-rows" }, rows));
 }
@@ -365,6 +387,14 @@ VIEWS.dashboard = async (view) => {
     button(t("action.new_plan"), () => go("plans/new"), "", "plus"));
   document.getElementById("banners").append(...attentionBanners());
   const board = STATE.board || { days: [], plans: [], sizes: {} };
+  // A storage full within FULL_SOON_DAYS at its pace.
+  for (const storage of STATE.config.storages) {
+    const space = (board.space || {})[storage.id];
+    const left = space ? daysLeft(space.free, monthlyGrowth((board.sizes || {})[storage.id] || [])) : null;
+    if (left !== null && left < FULL_SOON_DAYS) {
+      document.getElementById("banners").append(banner("warning", t("dashboard.storage_full_soon", { name: storage.name, count: left })));
+    }
+  }
   const plans = STATE.config.plans;
   if (!STATE.config.storages.length && !plans.length) {
     view.append(el("section", { class: "welcome card" },
