@@ -139,6 +139,8 @@ pub struct Store {
     /// Odd while save() puts a new vault, configuration and rclone.conf in force, one after
     /// the other: state_document reads them only while it is even and does not move.
     swaps: AtomicU64,
+    /// The programs and mount table of filesystem snapshots, when not the system's (tests).
+    snapshot_tools: std::sync::OnceLock<crate::fssnap::Tools>,
 }
 
 // ---------------------------
@@ -209,6 +211,7 @@ impl Store {
             }),
             save_lock: tokio::sync::Mutex::new(()),
             swaps: AtomicU64::new(0),
+            snapshot_tools: std::sync::OnceLock::new(),
         }
     }
 
@@ -277,6 +280,19 @@ impl Store {
                 .map(|s| self.ca_file(s))
                 .unwrap_or_default(),
         })
+    }
+
+    /// The programs and mount table filesystem snapshots are taken with.
+    pub fn snapshot_tools(&self) -> crate::fssnap::Tools {
+        self.snapshot_tools
+            .get()
+            .cloned()
+            .unwrap_or_else(crate::fssnap::Tools::system)
+    }
+
+    /// Take snapshots with other programs and another mount table (tests).
+    pub fn set_snapshot_tools(&self, tools: crate::fssnap::Tools) {
+        let _ = self.snapshot_tools.set(tools);
     }
 
     /// The file of the certificates a storage trusts besides the system's, "" for none.
@@ -800,6 +816,20 @@ impl Store {
                 None
             }
         };
+        // A snapshot is taken of ZFS and btrfs only: said now, not at the first backup.
+        if let Some(plan) = plan.as_ref().filter(|p| p.fs_snapshot) {
+            let tools = self.snapshot_tools();
+            for path in &plan.paths {
+                let found = crate::fssnap::filesystem_of(&tools, Path::new(path));
+                if !matches!(found.as_str(), "zfs" | "btrfs") {
+                    problems.push(Problem::new(
+                        "fs_snapshot",
+                        "snapshot_unsupported",
+                        json!({"text": format!("{path}: {}", if found.is_empty() { "?" } else { found.as_str() })}),
+                    ));
+                }
+            }
+        }
         let mut change = Change::default();
         if let Some(plan) = &plan {
             let (keys, found) = plan_keys(plan, old.as_ref(), data, &vault);

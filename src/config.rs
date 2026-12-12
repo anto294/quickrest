@@ -708,6 +708,8 @@ pub struct Plan {
     pub exclude_caches: bool,
     /// --one-file-system.
     pub one_file_system: bool,
+    /// Read the folders from a snapshot of their filesystem (ZFS, btrfs) taken just before.
+    pub fs_snapshot: bool,
     /// --exclude-larger-than.
     pub exclude_larger_than: String,
     /// Tags of its snapshots, besides the plan's own.
@@ -1603,6 +1605,8 @@ pub fn plan_from_json(
         iexcludes,
         exclude_caches: check.flag("exclude_caches", true),
         one_file_system: check.flag("one_file_system", false),
+        // A folder of a storage is a local copy: nothing to snapshot.
+        fs_snapshot: check.flag("fs_snapshot", false) && !from_storage,
         exclude_larger_than: check.pattern("exclude_larger_than", &SIZE),
         tags,
         schedule: check.cron("schedule"),

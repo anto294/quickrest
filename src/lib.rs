@@ -22,6 +22,7 @@ pub mod cron;
 pub mod dashboard;
 pub mod email;
 pub mod engine;
+pub mod fssnap;
 pub mod gateway;
 pub mod history;
 pub mod keys;

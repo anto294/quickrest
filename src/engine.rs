@@ -1122,6 +1122,31 @@ impl Engine {
         Ok(outcome.exit_code)
     }
 
+    /// Run restic with binds (snapshots over the folders) for op; its exit code (an error past
+    /// the codes of a finished backup, as restic_in).
+    async fn restic_bound(
+        &self,
+        op: &Operation,
+        target: &Target,
+        args: &[String],
+        on_json: crate::restic::OnJson<'_>,
+        binds: &crate::fssnap::Binds,
+    ) -> OpResult<i32> {
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run_bound(target, args, Some(on_json), Some(&mut on_text), binds, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
+        }
+        Ok(outcome.exit_code)
+    }
+
     /// Record that an operation reached a repository (or could not); never fails.
     async fn tested(&self, repo: &Repo, ok: bool, code: &str) {
         let store = Arc::clone(&self.store);
@@ -1439,6 +1464,22 @@ impl Engine {
         if !plan.exclude_larger_than.is_empty() {
             args.push(format!("--exclude-larger-than={}", plan.exclude_larger_than));
         }
+        // The folders read from snapshots of their filesystems, taken now (not for a local copy).
+        let taken = if plan.fs_snapshot && copy.is_none() {
+            op.phase("snapshot");
+            let tools = self.store.snapshot_tools();
+            let taken = crate::fssnap::take(&tools, &present, &plan.id, op.id, !plan.one_file_system)
+                .await
+                .map_err(|err| OpError::failed(err.code, &err.text))?;
+            for line in &taken.described {
+                self.log(op, line, SOURCE_RESTIC);
+            }
+            op.phase("backup");
+            args.extend(taken.excludes.iter().map(|p| format!("--exclude={p}")));
+            Some(taken)
+        } else {
+            None
+        };
         args.push("--".into());
         args.extend(present.iter().cloned());
         let mut file_errors: u64 = 0;
@@ -1458,9 +1499,24 @@ impl Engine {
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
-        let exit_code = self
-            .restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
-            .await?;
+        let exit_code = match taken {
+            Some(taken) => {
+                let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
+                // Removed whatever restic did, even after a cancel.
+                let failed = taken.release().await;
+                if failed.is_empty() {
+                    self.log(op, "Snapshots removed", SOURCE_RESTIC);
+                }
+                for text in failed {
+                    self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_RESTIC);
+                }
+                ran?
+            }
+            None => {
+                self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
+                    .await?
+            }
+        };
         let missing = plan.paths.iter().filter(|p| !present.contains(p)).count();
         op.summary(|summary| {
             if file_errors > 0 {
@@ -2553,6 +2609,125 @@ mod tests {
         );
         let again = run(&engine, UNLOCK, &repo, None, Value::Null).await;
         assert!(!again.with_log()["log"].to_string().contains("Waking"));
+    }
+
+    /// Whether this machine lets a user make a mount namespace in a user namespace of its own
+    /// (some systems forbid it): the backups from snapshots run in one in the tests.
+    async fn user_namespaces() -> bool {
+        let mut command = tokio::process::Command::new("/bin/true");
+        crate::fssnap::tests::user_binds().apply(&mut command);
+        command.status().await.is_ok_and(|s| s.success())
+    }
+
+    /// A backup reads its folders from snapshots of their filesystems, bound over them in
+    /// restic's namespace: the paths in the repository are the folders', the leftovers of an
+    /// interrupted run are removed first, and the snapshots after.
+    #[tokio::test]
+    async fn backs_up_from_snapshots() {
+        if !user_namespaces().await {
+            eprintln!("no user namespaces here: the backup from snapshots is not tried");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let data = dir.path().join("data");
+        let pool = data.join("pool");
+        std::fs::create_dir_all(&pool).unwrap();
+        std::fs::write(pool.join("db.bin"), "live").unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+        for name in ["zfs", "btrfs"] {
+            std::fs::copy(fakes.join(name), bin.join(name)).unwrap();
+        }
+        std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
+        let mountinfo = dir.path().join("mountinfo");
+        std::fs::write(
+            &mountinfo,
+            format!(
+                "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n3 2 0:3 / {} rw - zfs tank/pool rw\n",
+                data.display(),
+                pool.display()
+            ),
+        )
+        .unwrap();
+        engine.store.set_snapshot_tools(crate::fssnap::Tools {
+            zfs: bin.join("zfs").to_string_lossy().into_owned(),
+            btrfs: bin.join("btrfs").to_string_lossy().into_owned(),
+            mountinfo,
+            user_ns: true,
+        });
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["fs_snapshot"] = json!(true);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        // Left by a backup cut by a crash.
+        let left = data.join(crate::fssnap::SNAPSHOT_DIR).join(format!("quickrest-{plan}-7"));
+        std::fs::create_dir_all(&left).unwrap();
+        std::fs::create_dir_all(pool.join(format!(".zfs/snapshot/quickrest-{plan}-6"))).unwrap();
+
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        let log = op.with_log()["log"].to_string();
+        assert!(log.contains("Removed 2 snapshots left by an interrupted backup"), "{log}");
+        assert!(
+            log.contains("from the btrfs snapshot") && log.contains("from the ZFS snapshot tank/pool@"),
+            "{log}"
+        );
+        assert!(log.contains("Snapshots removed"), "{log}");
+        // Read from the snapshots, at the folders' own paths.
+        let snapshot = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p.join(data.strip_prefix("/").unwrap()).exists())
+            .unwrap();
+        let stored = |path: &std::path::Path| snapshot.join(path.strip_prefix("/").unwrap());
+        assert_eq!(
+            std::fs::read_to_string(stored(&data.join("BTRFS.txt"))).unwrap(),
+            "from the btrfs snapshot"
+        );
+        assert_eq!(
+            std::fs::read_to_string(stored(&pool.join("ZFS.txt"))).unwrap(),
+            "from the zfs snapshot"
+        );
+        assert_eq!(std::fs::read_to_string(stored(&pool.join("db.bin"))).unwrap(), "live");
+        // Nothing left, nothing changed outside restic's namespace.
+        assert_eq!(std::fs::read_dir(data.join(crate::fssnap::SNAPSHOT_DIR)).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(pool.join(".zfs/snapshot")).unwrap().count(), 0);
+        assert!(!data.join("BTRFS.txt").exists());
+        let calls = std::fs::read_to_string(bin.join("tools.log")).unwrap();
+        assert!(
+            calls.contains(&format!("zfs snapshot tank/pool@quickrest-{plan}-{}", op.id)),
+            "{calls}"
+        );
+        assert!(calls.contains("btrfs subvolume snapshot -r"), "{calls}");
+
+        // Staying on one filesystem: the ZFS dataset inside is not snapshotted.
+        document["one_file_system"] = json!(true);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        std::fs::remove_file(bin.join("tools.log")).unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        assert!(
+            !std::fs::read_to_string(bin.join("tools.log"))
+                .unwrap()
+                .contains("zfs snapshot")
+        );
+
+        // A snapshot that cannot be taken fails the backup, and what was taken is removed.
+        std::fs::write(bin.join("zfs.json"), json!({"fail": pool}).to_string()).unwrap();
+        let info = dir.path().join("mountinfo");
+        let text = std::fs::read_to_string(&info).unwrap().replace("tank/pool", "fail");
+        std::fs::write(&info, text).unwrap();
+        document["one_file_system"] = json!(false);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"));
+        assert!(op.with_log()["log"].to_string().contains("dataset is busy"));
+
+        // A folder on a filesystem without snapshots: refused when saved.
+        std::fs::write(&info, "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+        let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
+        assert!(format!("{err:?}").contains("snapshot_unsupported"), "{err:?}");
     }
 
     #[test]

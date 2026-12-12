@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""A fake zfs for the tests: snapshot, list and destroy, on folders.
+
+Started with an empty environment, it reads zfs.json beside itself ({dataset: mount
+point}) and appends each command line to tools.log there. A snapshot dataset@name is a
+copy of the mount point (without .zfs) in <point>/.zfs/snapshot/<name>, with ZFS.txt
+added; a dataset named "fail" cannot be snapshotted.
+"""
+
+import json
+import shutil
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+
+
+def point_of(dataset):
+    return Path(json.loads((HERE / "zfs.json").read_text())[dataset])
+
+
+def main():
+    args = sys.argv[1:]
+    with open(HERE / "tools.log", "a") as log:
+        log.write("zfs " + " ".join(args) + "\n")
+    if args[0] == "snapshot":
+        for name in args[1:]:
+            dataset, snap = name.split("@")
+            if dataset == "fail":
+                print(f"cannot create snapshot '{name}': dataset is busy", file=sys.stderr)
+                sys.exit(1)
+            point = point_of(dataset)
+            target = point / ".zfs" / "snapshot" / snap
+            shutil.copytree(point, target, ignore=shutil.ignore_patterns(".zfs"))
+            (target / "ZFS.txt").write_text("from the zfs snapshot")
+    elif args[0] == "list":
+        dataset = args[-1]
+        folder = point_of(dataset) / ".zfs" / "snapshot"
+        for entry in sorted(folder.iterdir()) if folder.is_dir() else []:
+            print(f"{dataset}@{entry.name}")
+    elif args[0] == "destroy":
+        dataset, snap = args[1].split("@")
+        target = point_of(dataset) / ".zfs" / "snapshot" / snap
+        if not target.is_dir():
+            print(f"could not find any snapshots to destroy; check snapshot names.", file=sys.stderr)
+            sys.exit(1)
+        shutil.rmtree(target)
+    else:
+        sys.exit(2)
+
+
+main()

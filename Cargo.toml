@@ -26,7 +26,7 @@ hyper = { version = "1.13.1", features = ["http1", "server", "client"] }
 hyper-util = { version = "0.1.22", features = ["tokio"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 ipnet = "2.12.3"
-nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "hostname"] }
+nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "hostname", "mount", "sched"] }
 percent-encoding = "2.3.2"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"

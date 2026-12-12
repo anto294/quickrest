@@ -27,6 +27,7 @@ function newPlanDocument() {
     iexcludes: [],
     exclude_caches: true,
     one_file_system: false,
+    fs_snapshot: false,
     exclude_larger_than: "",
     tags: [],
     schedule: "0 3 * * *",
@@ -254,10 +255,15 @@ function planSections(draft, isNew, picker = null) {
   // choice is a property the document sent leaves out (not enumerable): the core reads source.
   Object.defineProperty(draft, "from_storage", { value: Boolean(draft.source), writable: true, enumerable: false });
   let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
+  // Snapshots of the filesystem: offered where BACKUP_ROOTS has ZFS or btrfs, or once set.
+  const snapshotToggle = STATE.config.snapshots_possible || draft.fs_snapshot
+    ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
+    : null;
   const localPart = el("div", { class: "stack" },
     picker,
     named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
     chosen,
+    snapshotToggle,
     more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
       field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
   const storagePart = el("div");
@@ -446,7 +452,7 @@ function planSections(draft, isNew, picker = null) {
 // The section a problem's field belongs to.
 function sectionOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "what", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] || "advanced";
 }
 

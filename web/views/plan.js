@@ -92,6 +92,7 @@ function planFacts(plan) {
     excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
     plan.exclude_caches ? t("plan.caches_left_out") : null,
     plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
+    plan.fs_snapshot && !plan.source ? t("plan.fs_snapshot_short") : null,
   ].filter(Boolean).join(" · ");
   // A storage's folder is backed up through its local copy: the card says where that is.
   const whatValue = plan.source

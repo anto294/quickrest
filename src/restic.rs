@@ -365,10 +365,11 @@ impl Restic {
 
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
-        self.spawn_with(target, args, source, false, Path::new("/"))
+        self.spawn_with(target, args, source, false, Path::new("/"), None)
     }
 
-    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in folder dir.
+    /// spawn, with a pipe to restic's stdin when input is true (else stdin is /dev/null), in
+    /// folder dir, and in a mount namespace with binds when there are some.
     fn spawn_with(
         &self,
         target: &Target,
@@ -376,6 +377,7 @@ impl Restic {
         source: Option<&Target>,
         input: bool,
         dir: &Path,
+        binds: Option<&crate::fssnap::Binds>,
     ) -> std::io::Result<(Running, Redactor)> {
         let mut secrets = target.secrets();
         if let Some(source) = source {
@@ -396,6 +398,9 @@ impl Restic {
         new_session(&mut command);
         if input {
             command.stdin(std::process::Stdio::piped());
+        }
+        if let Some(binds) = binds {
+            binds.apply(&mut command);
         }
         Ok((Running::new(command.spawn()?), redact))
     }
@@ -463,7 +468,7 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut running, redact) = self
-            .spawn_with(target, args, None, true, Path::new("/"))
+            .spawn_with(target, args, None, true, Path::new("/"), None)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
         let mut stdin = running.child().stdin.take().expect("piped");
         // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
@@ -509,8 +514,25 @@ impl Restic {
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (running, redact) = self
-            .spawn_with(target, args, None, false, dir)
+            .spawn_with(target, args, None, false, dir, None)
             .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+        self.run_spawned(running, redact, on_json, on_text, false, cancel).await
+    }
+
+    /// Run restic like run (stdout not kept, no source) in a mount namespace of its own where
+    /// binds put the snapshots of the filesystems over the folders they were taken of.
+    pub async fn run_bound(
+        &self,
+        target: &Target,
+        args: &[String],
+        on_json: Option<OnJson<'_>>,
+        on_text: Option<OnText<'_>>,
+        binds: &crate::fssnap::Binds,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (running, redact) = self
+            .spawn_with(target, args, None, false, Path::new("/"), Some(binds))
+            .map_err(|err| ResticError::new(&format!("cannot start restic: {err}"), "snapshot_failed"))?;
         self.run_spawned(running, redact, on_json, on_text, false, cancel).await
     }
 
