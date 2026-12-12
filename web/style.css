@@ -3535,6 +3535,7 @@ details.more > summary .more-title {
   gap: 0.2rem;
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
+  scrollbar-width: none;
 }
 
 .tabbar button {
@@ -3860,10 +3861,22 @@ details.more > summary .more-title {
     overflow-x: auto;
     scrollbar-width: none;
     padding-inline-end: 2rem;
+    scroll-padding-inline: 2rem;
     mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
   }
 
   [dir="rtl"] .settings-menu {
+    mask-image: linear-gradient(to left, #000 calc(100% - 2rem), transparent);
+  }
+
+  /* Tabs that do not fit (the editor's) scroll the same way, faded where more are. */
+  .tabbar {
+    padding-inline-end: 2rem;
+    scroll-padding-inline: 2rem;
+    mask-image: linear-gradient(to right, #000 calc(100% - 2rem), transparent);
+  }
+
+  [dir="rtl"] .tabbar {
     mask-image: linear-gradient(to left, #000 calc(100% - 2rem), transparent);
   }
 }

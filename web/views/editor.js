@@ -782,6 +782,9 @@ function editPlanPanel(plan, section = "what") {
     clear(bar);
     for (const [k, label] of sections) bar.append(el("button", { type: "button", role: "tab", class: k === key ? "on" : "", "aria-selected": String(k === key), onclick: () => show(k) }, label));
     for (const [k, , node] of sections) node.hidden = k !== key;
+    // Tabs that scroll (a phone): the one shown in sight, chosen or opened by a problem.
+    const on = bar.querySelector("button.on");
+    if (on && bar.isConnected) on.scrollIntoView({ block: "nearest", inline: "nearest" });
   };
   chooser.show = show;
   holder.append(...sections.map(([, , node]) => node));

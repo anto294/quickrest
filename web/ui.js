@@ -767,6 +767,9 @@ function tabs(list, chosen, onchoose) {
       bar.append(el("button", { type: "button", role: "tab", "aria-selected": String(k === key), class: k === key ? "on" : "", onclick: () => {
         show(k);
         if (onchoose) onchoose(k);
+        // Tabs that scroll (a phone): the one chosen in sight, the page where it is.
+        const on = bar.querySelector("button.on");
+        if (on) on.scrollIntoView({ block: "nearest", inline: "nearest" });
       } }, label));
     }
     clear(pane);
