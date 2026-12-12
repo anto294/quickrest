@@ -71,6 +71,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- An error of restic (a wrong password, a repository that is not there) is shown as its message: asked for JSON, restic writes its last error as an object, and the page showed that line as it was.
 - Leaving a page while it still read from the server (the report, a plan) no longer lets it write its title, its buttons and its content into the page that came after: one page is drawn at a time, each in a box of its own. An address that is not valid (`#/plans/%`) shows "not found" instead of an empty page.
 - Secrets sealed with Vault's transit engine: a start no longer writes secrets.json again and says the sealing changed when it did not. Vault wraps the key to a different text each time; it is now taken only when the version of the transit key changed.
 - Storages on a disk: a backup disk mounted under `/var` (`/var/mnt/backup`, where image-based systems keep `/mnt`) is offered and found plugged in; only the system's own places (`/`, `/boot`, `/efi`, `/usr`, `/var` and its log, lib, tmp, cache, spool and home) mark a disk as the system's. A folder inside the place where the disk is mounted is refused when the storage is saved, with that place named: it could never be found mounted.

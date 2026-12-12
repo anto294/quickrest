@@ -240,13 +240,31 @@ impl Outcome {
     /// The last lines of stderr, for an error message.
     pub fn error_text(&self) -> String {
         let start = self.stderr.len().saturating_sub(10);
-        let text = self.stderr[start..].join("\n");
+        let lines: Vec<String> = self.stderr[start..].iter().map(|l| plain_error(l)).collect();
+        let text = lines.join("\n");
         if text.is_empty() {
             format!("restic exited with code {}", self.exit_code)
         } else {
             text
         }
     }
+}
+
+// ---------------------------
+//   plain_error
+// ---------------------------
+/// A line of restic's errors as a person reads it. Asked for JSON, restic writes its last
+/// error as an object ({"message_type": "exit_error", "code", "message"}): its message
+/// alone is kept. Any other line is kept as it is.
+fn plain_error(line: &str) -> String {
+    if !line.starts_with('{') {
+        return line.to_string();
+    }
+    serde_json::from_str::<Value>(line)
+        .ok()
+        .filter(|data| data.get("message_type").and_then(Value::as_str) == Some("exit_error"))
+        .and_then(|data| data.get("message").and_then(Value::as_str).map(str::to_string))
+        .unwrap_or_else(|| line.to_string())
 }
 
 /// Called with each line restic writes that is not a JSON object (redacted).
@@ -1037,6 +1055,21 @@ pub mod tests {
             ..Outcome::default()
         };
         assert_eq!(outcome.error_text(), "restic exited with code 1");
+        // restic's own last error, asked for JSON: its message alone; any other line as it is.
+        let failed = Outcome {
+            exit_code: 12,
+            stdout: Vec::new(),
+            stderr: vec![
+                "unable to open the cache".into(),
+                r#"{"message_type":"exit_error","code":12,"message":"Fatal: wrong password or no key found"}"#.into(),
+                r#"{"message_type":"error","item":"/x"}"#.into(),
+                "{not json".into(),
+            ],
+        };
+        assert_eq!(
+            failed.error_text(),
+            "unable to open the cache\nFatal: wrong password or no key found\n{\"message_type\":\"error\",\"item\":\"/x\"}\n{not json"
+        );
     }
 
     #[tokio::test]
