@@ -3275,6 +3275,21 @@ mod tests {
             std::fs::copy(fakes.join(name), bin.join(name)).unwrap();
         }
         std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
+        // Two subvolumes inside the btrfs folder, one read-only: a snapshot of the folder
+        // leaves them empty, so each is read from its own (or, read-only, as it is).
+        for (name, file) in [("nested", "file.txt"), ("frozen", "old.txt"), ("frozen", ".readonly")] {
+            std::fs::create_dir_all(data.join(name)).unwrap();
+            std::fs::write(data.join(name).join(file), "inside").unwrap();
+        }
+        std::fs::write(
+            bin.join("subvolumes.txt"),
+            format!(
+                "ID 257 gen 9 top level 5 path nested\nID 258 gen 9 top level 5 path frozen\n\
+                 ID 259 gen 9 top level 5 path {}/quickrest-{plan}-7\n",
+                crate::fssnap::SNAPSHOT_DIR
+            ),
+        )
+        .unwrap();
         let mountinfo = dir.path().join("mountinfo");
         std::fs::write(
             &mountinfo,
@@ -3292,6 +3307,7 @@ mod tests {
             namespace: true,
             zfs_device: bin.clone(),
             user_ns: true,
+            plain_subvolumes: true,
         });
         let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
         document["fs_snapshot"] = json!(true);
@@ -3326,6 +3342,25 @@ mod tests {
             "from the zfs snapshot"
         );
         assert_eq!(std::fs::read_to_string(stored(&pool.join("db.bin"))).unwrap(), "live");
+        // The subvolumes inside are in the backup: one from its own snapshot, the
+        // read-only one as it is.
+        assert_eq!(
+            std::fs::read_to_string(stored(&data.join("nested/file.txt"))).unwrap(),
+            "inside"
+        );
+        assert!(stored(&data.join("nested/BTRFS.txt")).exists());
+        assert_eq!(
+            std::fs::read_to_string(stored(&data.join("frozen/old.txt"))).unwrap(),
+            "inside"
+        );
+        assert!(!stored(&data.join("frozen/BTRFS.txt")).exists());
+        assert!(log.contains("a read-only subvolume does not change"), "{log}");
+        assert_eq!(
+            std::fs::read_dir(data.join("nested").join(crate::fssnap::SNAPSHOT_DIR))
+                .unwrap()
+                .count(),
+            0
+        );
         // Nothing left, nothing changed outside restic's namespace.
         assert_eq!(std::fs::read_dir(data.join(crate::fssnap::SNAPSHOT_DIR)).unwrap().count(), 0);
         assert_eq!(std::fs::read_dir(pool.join(".zfs/snapshot")).unwrap().count(), 0);

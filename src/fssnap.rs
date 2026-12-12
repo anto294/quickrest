@@ -11,6 +11,12 @@
 //! snapshots are removed after restic, whatever its outcome; those of a run that was cut
 //! (a crash, a power cut) are removed before the next one of the same plan.
 //!
+//! A btrfs snapshot does not go into the subvolumes inside it: each is an empty folder
+//! there. So the subvolumes inside a folder backed up (`btrfs subvolume list`) get a
+//! snapshot of their own, bound at their place; one that is read-only (another program's
+//! snapshot) cannot change and is read as it is. Without this a backup from a snapshot
+//! would leave them out without a word.
+//!
 //! No shell: zfs and btrfs are found at fixed paths and given each value as one argument.
 //!
 //! A mount namespace needs CAP_SYS_ADMIN, and zfs its device: the packaged service's sandbox
@@ -91,6 +97,9 @@ pub struct Tools {
     /// Tests: restic's namespace is made in a user namespace of its own, as a user may.
     #[cfg(test)]
     pub user_ns: bool,
+    /// Tests: a plain folder btrfs lists stands for a subvolume (its inode is not checked).
+    #[cfg(test)]
+    pub plain_subvolumes: bool,
 }
 
 // ---------------------------
@@ -113,6 +122,8 @@ impl Tools {
             zfs_device: PathBuf::from(ZFS_DEVICE),
             #[cfg(test)]
             user_ns: false,
+            #[cfg(test)]
+            plain_subvolumes: false,
         }
     }
 }
@@ -147,6 +158,9 @@ fn namespace_allowed() -> bool {
 /// One line of the mount table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
+    /// What of the filesystem is mounted: "/" for all of it, a btrfs subvolume's path
+    /// ("/@home"), a folder for a bind mount.
+    pub root: String,
     /// Where it is mounted.
     pub point: PathBuf,
     /// zfs, btrfs, ext4…
@@ -189,6 +203,7 @@ pub fn parse_mountinfo(text: &str) -> Vec<Mount> {
             let fields: Vec<&str> = line.split(' ').collect();
             let dash = fields.iter().skip(6).position(|f| *f == "-")? + 6;
             Some(Mount {
+                root: unescape(fields.get(3)?),
                 point: PathBuf::from(unescape(fields.get(4)?)),
                 fstype: (*fields.get(dash + 1)?).to_string(),
                 source: unescape(fields.get(dash + 2)?),
@@ -311,6 +326,8 @@ enum Source {
     Btrfs,
     /// Another filesystem mounted inside a folder, read as it is.
     Live,
+    /// A read-only btrfs subvolume inside a folder, read as it is: it cannot change.
+    Frozen,
 }
 
 // ---------------------------
@@ -353,6 +370,84 @@ fn plan_sources(mounts: &[Mount], paths: &[String], nested: bool) -> Result<Vec<
     }
     found.sort_by_key(|(folder, _)| folder.components().count());
     Ok(found)
+}
+
+// ---------------------------
+//   listed_subvolumes
+// ---------------------------
+/// The subvolumes `btrfs subvolume list` names that are inside folder, as folders: top is
+/// where folder is in its filesystem (the paths btrfs prints start at the filesystem's
+/// top, "@home/alice/cache"). QuickRest's own snapshots are left out.
+fn listed_subvolumes(listed: &str, top: &Path, folder: &Path) -> Vec<PathBuf> {
+    listed
+        .lines()
+        .filter_map(|line| line.split_once(" path "))
+        .filter_map(|(_, path)| Path::new(path).strip_prefix(top).ok())
+        .filter(|inside| !inside.as_os_str().is_empty())
+        .filter(|inside| inside.components().all(|c| c.as_os_str() != SNAPSHOT_DIR))
+        .map(|inside| folder.join(inside))
+        .collect()
+}
+
+// ---------------------------
+//   with_subvolumes
+// ---------------------------
+/// The sources, with the btrfs subvolumes inside them that are not mounted on their own:
+/// a btrfs snapshot does not go into them, so each is snapshotted and bound at its place
+/// (read-only ones are read as they are). Only those inside a path of the plan, reached
+/// through the same mount as their source, and whose folder is the top of a subvolume.
+///
+/// # Errors
+/// `snapshot_failed`: btrfs cannot list the subvolumes. The backup stops there: going on
+/// could leave folders out of it.
+async fn with_subvolumes(
+    tools: &Tools,
+    mounts: &[Mount],
+    mut sources: Vec<(PathBuf, Source)>,
+    paths: &[String],
+) -> Result<Vec<(PathBuf, Source)>, SnapError> {
+    let mut lists: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let tops: Vec<PathBuf> = sources
+        .iter()
+        .filter(|(_, source)| *source == Source::Btrfs)
+        .map(|(folder, _)| folder.clone())
+        .collect();
+    for folder in tops {
+        let Some(mount) = mount_of(mounts, &folder).filter(|m| m.fstype == "btrfs") else {
+            continue;
+        };
+        if !lists.contains_key(&mount.source) {
+            let listed = run_tool(&tools.btrfs, &["subvolume", "list", &folder.to_string_lossy()]).await?;
+            lists.insert(mount.source.clone(), listed);
+        }
+        let listed = lists.get(&mount.source).map_or("", String::as_str);
+        let Ok(below) = folder.strip_prefix(&mount.point) else {
+            continue;
+        };
+        let top = Path::new(mount.root.trim_start_matches('/')).join(below);
+        #[cfg(test)]
+        let plain = tools.plain_subvolumes;
+        #[cfg(not(test))]
+        let plain = false;
+        for inner in listed_subvolumes(listed, &top, &folder) {
+            let wanted = paths.iter().any(|p| inner.starts_with(p))
+                && mount_of(mounts, &inner).is_some_and(|m| m.point == mount.point)
+                && !sources.iter().any(|(f, _)| *f == inner);
+            if !wanted {
+                continue;
+            }
+            let found = tokio::fs::symlink_metadata(&inner).await.ok();
+            if !found.is_some_and(|m| m.is_dir() && (plain || m.ino() == SUBVOLUME_INODE)) {
+                continue;
+            }
+            let read_only = run_tool(&tools.btrfs, &["property", "get", "-ts", &inner.to_string_lossy(), "ro"])
+                .await
+                .is_ok_and(|said| said.lines().any(|l| l.trim() == "ro=true"));
+            sources.push((inner, if read_only { Source::Frozen } else { Source::Btrfs }));
+        }
+    }
+    sources.sort_by_key(|(folder, _)| folder.components().count());
+    Ok(sources)
 }
 
 // ---------------------------
@@ -622,7 +717,7 @@ async fn leftovers(tools: &Tools, sources: &[(PathBuf, Source)], prefix: &str) -
                         .map(Undo::Btrfs),
                 );
             }
-            Source::Live => {}
+            Source::Live | Source::Frozen => {}
         }
     }
     found
@@ -632,16 +727,20 @@ async fn leftovers(tools: &Tools, sources: &[(PathBuf, Source)], prefix: &str) -
 //   take
 // ---------------------------
 /// Snapshot the filesystems of the paths of plan for its backup op: with nested, also those
-/// mounted inside them. The leftovers of the plan's earlier backups are removed first.
+/// mounted inside them and the btrfs subvolumes inside them (with_subvolumes). The
+/// leftovers of the plan's earlier backups are removed first.
 pub async fn take(tools: &Tools, paths: &[String], plan: &str, op: i64, nested: bool) -> Result<Taken, SnapError> {
     let text = tokio::fs::read_to_string(&tools.mountinfo)
         .await
         .map_err(|err| SnapError::new("snapshot_unsupported", format!("cannot read the mounts: {err}")))?;
     let mounts = parse_mountinfo(&text);
-    let (wanted, nested_paths) = (paths.to_vec(), nested);
-    let sources = tokio::task::spawn_blocking(move || plan_sources(&mounts, &wanted, nested_paths))
+    let (wanted, nested_paths, table) = (paths.to_vec(), nested, mounts.clone());
+    let mut sources = tokio::task::spawn_blocking(move || plan_sources(&table, &wanted, nested_paths))
         .await
         .map_err(|err| SnapError::new("snapshot_failed", err.to_string()))??;
+    if nested {
+        sources = with_subvolumes(tools, &mounts, sources, paths).await?;
+    }
     let prefix = format!("quickrest-{plan}-");
     let name = format!("{prefix}{op}");
     let old = leftovers(tools, &sources, &prefix).await;
@@ -716,7 +815,7 @@ fn binds_of(sources: &[(PathBuf, Source)], paths: &[String], name: &str) -> Resu
     let mut reads: Vec<(PathBuf, PathBuf)> = Vec::new();
     for (folder, source) in sources {
         let from = read_from(folder, source, name);
-        if folder != root || *source == Source::Live {
+        if folder != root || matches!(source, Source::Live | Source::Frozen) {
             reads.push((from, folder.clone()));
             continue;
         }
@@ -756,7 +855,7 @@ fn read_from(folder: &Path, source: &Source, name: &str) -> PathBuf {
     match source {
         Source::Zfs(_) => folder.join(".zfs/snapshot").join(name),
         Source::Btrfs => folder.join(SNAPSHOT_DIR).join(name),
-        Source::Live => folder.to_path_buf(),
+        Source::Live | Source::Frozen => folder.to_path_buf(),
     }
 }
 
@@ -813,6 +912,12 @@ async fn make(
             Source::Live => {
                 described.push(format!(
                     "Reading {} as it is: its filesystem has no snapshots",
+                    folder.display()
+                ));
+            }
+            Source::Frozen => {
+                described.push(format!(
+                    "Reading {} as it is: a read-only subvolume does not change",
                     folder.display()
                 ));
             }
@@ -954,6 +1059,36 @@ bad line
         }
         assert_eq!(subvolume_of(&top.join("data/inner"), &top), top);
         assert_eq!(subvolume_of(Path::new("/"), Path::new("/x")), PathBuf::from("/"));
+    }
+
+    /// The subvolumes btrfs lists become folders inside the one asked for: those of another
+    /// subvolume, the folder's own and QuickRest's snapshots are left out.
+    #[test]
+    fn subvolumes_listed_by_btrfs() {
+        let listed = "ID 256 gen 1403 top level 5 path @\n\
+                      ID 257 gen 1403 top level 5 path @home\n\
+                      ID 262 gen 24 top level 257 path @home/alice/.cache\n\
+                      ID 263 gen 25 top level 257 path @home/vm images/disk one\n\
+                      ID 264 gen 25 top level 256 path @/var/lib/machines\n\
+                      ID 265 gen 30 top level 257 path @home/.quickrest-snapshots/quickrest-p-1\n\
+                      ID 266 gen 30 top level 262 path @home/alice/.cache/.quickrest-snapshots/quickrest-p-1\n\
+                      not a line of the list\n";
+        let home = Path::new("/home");
+        assert_eq!(
+            listed_subvolumes(listed, Path::new("@home"), home),
+            vec![home.join("alice/.cache"), home.join("vm images/disk one")]
+        );
+        // A folder inside the subvolume: only what is inside it.
+        assert_eq!(
+            listed_subvolumes(listed, Path::new("@home/alice"), &home.join("alice")),
+            vec![home.join("alice/.cache")]
+        );
+        // The whole filesystem mounted: every path is inside.
+        assert_eq!(listed_subvolumes(listed, Path::new(""), Path::new("/mnt")).len(), 5);
+        assert!(listed_subvolumes("", Path::new("@"), Path::new("/")).is_empty());
+        // What of the filesystem a mount shows.
+        let mounts = parse_mountinfo("36 1 0:31 /@home /home rw,noatime shared:1 - btrfs /dev/sda2 rw,subvol=/@home\n");
+        assert_eq!((mounts[0].root.as_str(), mounts[0].point.as_path()), ("/@home", home));
     }
 
     #[test]
