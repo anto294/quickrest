@@ -241,7 +241,7 @@ async function snapshotsPane(pane, plan) {
           await load();
           return "";
         }
-        toast(t("message.queued", { id: answer.data.id }), "ok");
+        queuedToast(answer.data.id);
         await loadStatus();
         return "";
       });
@@ -473,7 +473,7 @@ async function maintenanceDialog(repo, plan) {
     const answer = await api("POST", `/api/v1/repos/${repo.id}/maintain`, body, headers);
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
-    toast(t("message.queued", { id: answer.data.id }), "ok");
+    queuedToast(answer.data.id);
     await refresh();
     return "";
   });

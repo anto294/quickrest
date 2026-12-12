@@ -299,15 +299,25 @@ function datedName(base, extension) {
 //   Toasts
 // ---------------------------
 
-// A message in the corner; errors stay until closed.
-function toast(text, kind = "info") {
+// A message in the corner; errors stay until closed. action: [label, run], a button in it
+// that runs and takes the message away.
+function toast(text, kind = "info", action = null) {
   const box = document.getElementById("toasts");
   const node = el("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" },
     icon(kind === "error" ? "error" : kind === "warning" ? "warning" : kind === "ok" ? "check" : "info"),
     el("p", { text }),
+    action ? button(action[0], () => {
+      dismiss(node);
+      action[1]();
+    }, "link small") : null,
     iconButton("close", t("action.close"), () => dismiss(node), "ghost"));
   box.append(node);
   if (kind !== "error") setTimeout(() => dismiss(node), 6000);
+}
+
+// The toast of an operation queued, with a button to open it.
+function queuedToast(id) {
+  toast(t("message.queued", { id }), "ok", [t("action.open"), () => showOperation(id)]);
 }
 
 // Take a toast away: it fades out first (none when the system asks for less motion).

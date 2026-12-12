@@ -155,7 +155,7 @@ function statusPlan(id) {
 // Queue an operation; report it, a duplicate or an error.
 async function queue(path, body) {
   const answer = await api("POST", path, body);
-  if (answer.ok) toast(t("message.queued", { id: answer.data.id }), "ok");
+  if (answer.ok) queuedToast(answer.data.id);
   else toast(errorText(answer.data), "error");
   await loadStatus();
   return answer;
