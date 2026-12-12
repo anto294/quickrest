@@ -545,6 +545,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
   watchAlerts();
   watchPaletteKey();
+  watchShortcuts();
   document.getElementById("search-button").addEventListener("click", openPalette);
   setCollapsed(savedCollapsed());
   document.getElementById("collapse").addEventListener("click", () => {

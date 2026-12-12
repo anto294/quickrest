@@ -150,6 +150,69 @@ function openPalette() {
   input.focus();
 }
 
+// ---------------------------
+//   Shortcuts
+// ---------------------------
+
+// The pages "g" then a letter goes to: [letter, route, words].
+const GO_KEYS = [["d", "", "nav.dashboard"], ["p", "plans", "nav.plans"], ["s", "storages", "nav.storages"], ["a", "activity", "nav.activity"], ["r", "report", "nav.report"], ["c", "settings", "nav.settings"]];
+// How long after "g" the letter of a page is waited for (ms).
+const GO_WAIT_MS = 1500;
+
+// Whether a key pressed belongs to what is being typed or chosen, not to the page.
+function typing(event) {
+  const target = event.target;
+  return event.ctrlKey || event.metaKey || event.altKey || target.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
+}
+
+// The shortcuts, in a dialog: "?" opens it.
+function shortcutsDialog() {
+  const row = (keys, words) => el("tr", {}, el("td", {}, ...keys.flatMap((key, i) => [i ? " " : "", el("kbd", { text: key })])), el("td", { text: words }));
+  const rows = [
+    row(["Ctrl", "K"], t("shortcuts.search")),
+    row(["/"], t("shortcuts.search")),
+    ...GO_KEYS.map(([letter, , words]) => row(["g", letter], t("shortcuts.go", { page: t(words) }))),
+    can("run") ? row(["r"], t("shortcuts.run")) : null,
+    can("admin") ? row(["n"], t("shortcuts.new_plan")) : null,
+    row(["?"], t("shortcuts.help")),
+  ];
+  openDialog(t("shortcuts.title"), el("table", { class: "list shortcuts" }, el("tbody", {}, ...rows.filter(Boolean))));
+}
+
+// The keys of the page, when nothing is being typed and no dialog is open: "/" searches,
+// "g" then a letter opens a page, "r" runs the plan shown, "n" starts a new plan, "?" lists them.
+function watchShortcuts() {
+  let goSince = 0;
+  document.addEventListener("keydown", (event) => {
+    if (typing(event) || document.getElementById("dialog").open || !document.getElementById("panel").hidden || !STATE.config) return;
+    const key = event.key;
+    if (goSince && Date.now() - goSince < GO_WAIT_MS) {
+      goSince = 0;
+      const page = GO_KEYS.find(([letter]) => letter === key.toLowerCase());
+      if (page) {
+        event.preventDefault();
+        go(page[1]);
+      }
+      return;
+    }
+    goSince = 0;
+    if (key === "g") goSince = Date.now();
+    else if (key === "/") {
+      event.preventDefault();
+      openPalette();
+    } else if (key === "?") {
+      event.preventDefault();
+      shortcutsDialog();
+    } else if (key === "r" && can("run") && STATE.route.name === "plans" && planOf(STATE.route.id)) {
+      event.preventDefault();
+      queue(`/api/v1/plans/${STATE.route.id}/run`);
+    } else if (key === "n" && can("admin")) {
+      event.preventDefault();
+      go("plans/new");
+    }
+  });
+}
+
 // Ctrl+K (⌘K) opens the palette from anywhere, except over a dialog already open: the
 // palette would take the dialog's place, and what was typed in it would be lost.
 function watchPaletteKey() {

@@ -1487,6 +1487,24 @@ table.list {
   vertical-align: middle;
 }
 
+/* The shortcuts: the keys, then what they do. */
+.shortcuts td:first-child {
+  white-space: nowrap;
+  width: 1%;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 1.4em;
+  padding: 0.05rem 0.4rem;
+  border: 1px solid var(--border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  font: 600 0.8rem var(--mono, ui-monospace, monospace);
+  text-align: center;
+  background: var(--surface-2);
+}
+
 .list tr.clickable {
   cursor: pointer;
 }
