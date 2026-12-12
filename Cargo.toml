@@ -63,7 +63,8 @@ codegen-units = 1
 strip = true
 
 [lints.rust]
-# One audited exception (procs::new_session): everything else is safe Rust.
+# Two audited exceptions, both a closure run between fork and exec (procs::new_session,
+# fssnap::Binds::apply): everything else is safe Rust.
 unsafe_code = "deny"
 missing_docs = "warn"
 
