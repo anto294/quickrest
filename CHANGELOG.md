@@ -32,6 +32,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Waiting for an operation that had already ended could wait forever: a stop of the service with several operations running could hang until systemd killed it, and cancelling an operation just as it ended could leave the request unanswered. The end of an operation is now kept for whoever waits later.
 - The restic console's first line is shorter and wraps, instead of running out of the pane.
 - A plan whose backup was still running when its next run was due (a long first backup, a backup resumed after a stop) is no longer shown late once that backup succeeds.
 

@@ -346,7 +346,8 @@ pub struct Operation {
     state: Mutex<OpState>,
     /// Stops it.
     cancel: CancellationToken,
-    /// True once it ended and was recorded.
+    /// True once it ended and was recorded. Set with send_replace: send drops the value
+    /// when nobody listens yet, and a wait that starts after the end would never end.
     done: watch::Sender<bool>,
 }
 
@@ -896,7 +897,7 @@ impl Engine {
             *lock(&op.params) = Value::Null;
             lock(&self.active).remove(&op.id);
             self.record_interrupted(&op).await;
-            let _ = op.done.send(true);
+            op.done.send_replace(true);
             return;
         }
         {
@@ -935,7 +936,7 @@ impl Engine {
         if let Some(on_done) = lock(&self.on_done).as_ref() {
             on_done(&op);
         }
-        let _ = op.done.send(true);
+        op.done.send_replace(true);
     }
 
     /// Wait the random delay of a scheduled run (params "delay", in seconds), still queued;

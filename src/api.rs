@@ -5316,8 +5316,7 @@ pub mod tests {
         assert_eq!(plugged.len(), 2, "{ops}");
         assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
         // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
-        // syncfs of the test's folder waits for the other tests' writes: up to a minute.
-        for _ in 0..3000 {
+        for _ in 0..500 {
             if !core.parts.disks.status(&core.parts.store.config())[&usb]["last"].is_null() {
                 break;
             }
