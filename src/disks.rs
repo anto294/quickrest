@@ -47,6 +47,20 @@ const NOT_FOLDERS: [&str; 9] = [
 ];
 /// Block devices that are never a disk to plug: loop, RAM and compressed RAM, optical.
 const NOT_DISKS: [&str; 4] = ["loop", "ram", "zram", "sr"];
+/// Where the system itself is mounted: a disk mounted at one of these is the system's.
+const SYSTEM_POINTS: [&str; 9] = [
+    "/",
+    "/usr",
+    "/var",
+    "/var/log",
+    "/var/lib",
+    "/var/tmp",
+    "/var/cache",
+    "/var/spool",
+    "/var/home",
+];
+/// Everything mounted under these is the system's too (the boot partitions, parts of /usr).
+const SYSTEM_TREES: [&str; 3] = ["/boot", "/efi", "/usr"];
 
 // ---------------------------
 //   Paths
@@ -218,8 +232,9 @@ fn read(path: &Path) -> String {
 //   list
 // ---------------------------
 /// The filesystems of the block devices that could hold a storage, USB first; None when
-/// udev's database cannot be read (a container). The disks of the system (mounted at /, /boot,
-/// /usr, /var) are left out.
+/// udev's database cannot be read (a container). The disks of the system are left out:
+/// those mounted at SYSTEM_POINTS or under SYSTEM_TREES. A disk mounted elsewhere under /var
+/// (/var/mnt/backup, where image-based systems keep /mnt) is not the system's.
 pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
     let udev = std::fs::read_dir(&paths.udev).ok()?;
     udev.flatten().next()?;
@@ -252,10 +267,7 @@ pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
             .map(|m| m.point.clone())
             .collect();
         let system = points.iter().any(|p| {
-            p == "/"
-                || ["/boot", "/usr", "/var"]
-                    .iter()
-                    .any(|s| p == s || p.starts_with(&format!("{s}/")))
+            SYSTEM_POINTS.contains(&p.as_str()) || SYSTEM_TREES.iter().any(|s| p == s || p.starts_with(&format!("{s}/")))
         });
         if system {
             continue;
@@ -291,6 +303,23 @@ pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
     }
     disks.sort_by(|a, b| b.usb.cmp(&a.usb).then_with(|| a.name.cmp(&b.name)));
     Some(disks)
+}
+
+// ---------------------------
+//   folder_inside
+// ---------------------------
+/// Where the disk of uuid is mounted, when folder is a folder inside that place. A storage's
+/// folder is where its disk is mounted (the line of fstab mounts it there, and mounted looks
+/// there): one inside it would count as not mounted for ever. A folder inside the disk is
+/// what a plan's path on the storage is for.
+pub fn folder_inside(disks: &[Disk], uuid: &str, folder: &str) -> Option<String> {
+    let folder = Path::new(folder);
+    disks
+        .iter()
+        .filter(|d| d.uuid.eq_ignore_ascii_case(uuid))
+        .flat_map(|d| &d.mounts)
+        .find(|point| folder != Path::new(point.as_str()) && folder.starts_with(point.as_str()))
+        .cloned()
 }
 
 // ---------------------------
@@ -780,14 +809,20 @@ pub mod tests {
         plug_in(&paths, "sda3", 3, &[("ID_FS_UUID", "cccc-dddd"), ("ID_FS_TYPE", "ext4")]);
         plug_in(&paths, "sda4", 4, &[("ID_FS_TYPE", "ext4")]);
         plug_in(&paths, "loop0", 5, &[("ID_FS_UUID", "eeee-ffff"), ("ID_FS_TYPE", "squashfs")]);
+        // The system's: its logs and its boot partition. Not the system's: a disk under /var/mnt.
+        plug_in(&paths, "sdc1", 6, &[("ID_FS_UUID", "1111-aaaa"), ("ID_FS_TYPE", "ext4")]);
+        plug_in(&paths, "sdc2", 7, &[("ID_FS_UUID", "2222-bbbb"), ("ID_FS_TYPE", "vfat")]);
+        plug_in(&paths, "sdd1", 8, &[("ID_FS_UUID", "3333-cccc"), ("ID_FS_TYPE", "ext4")]);
         std::fs::write(
             &paths.mountinfo,
-            "1 0 0:30 / / rw - ext4 /dev/sda3 rw\n2 1 8:1 / /mnt/old rw - ntfs3 /dev/sda1 rw\n",
+            "1 0 0:30 / / rw - ext4 /dev/sda3 rw\n2 1 8:1 / /mnt/old rw - ntfs3 /dev/sda1 rw\n\
+             3 1 8:33 / /var/log rw - ext4 /dev/sdc1 rw\n4 1 8:34 / /boot/efi rw - vfat /dev/sdc2 rw\n\
+             5 1 8:49 / /var/mnt/backup rw - ext4 /dev/sdd1 rw\n",
         )
         .unwrap();
         let found = list(&paths).unwrap();
         let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["sdb1", "sda1"]);
+        assert_eq!(names, ["sdb1", "sda1", "sdd1"]);
         assert_eq!(
             found[0],
             Disk {
@@ -805,6 +840,13 @@ pub mod tests {
             (found[1].usb, found[1].mounts.clone(), found[1].model.as_str()),
             (false, vec!["/mnt/old".to_string()], "ST2000")
         );
+        // A storage's folder is where its disk is mounted, not a folder inside it.
+        let uuid = "0123456789abcdef";
+        assert_eq!(folder_inside(&found, uuid, "/mnt/old/backups").as_deref(), Some("/mnt/old"));
+        assert_eq!(folder_inside(&found, uuid, "/mnt/old/"), None);
+        assert_eq!(folder_inside(&found, uuid, "/mnt/older"), None);
+        assert_eq!(folder_inside(&found, uuid, "/srv/usb"), None);
+        assert_eq!(folder_inside(&found, "2f6c1b2e-9a7d", "/mnt/old/backups"), None);
     }
 
     /// A storage's disk is plugged in or out between two looks; the first look only notes it.

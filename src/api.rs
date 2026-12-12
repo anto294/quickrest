@@ -1688,6 +1688,24 @@ async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
         Ok(data) => data,
         Err(response) => return response,
     };
+    // A disk's storage is where the disk is mounted: a folder inside that place would
+    // count as not mounted for ever. Said now, with where the disk is.
+    let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (uuid, folder, disks) = (text("disk_uuid"), text("location"), Arc::clone(&app.parts.disks));
+    if !uuid.is_empty() {
+        let inside = blocking(move || {
+            disks
+                .disks()
+                .and_then(|found| crate::disks::folder_inside(&found, &uuid, &folder))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(point) = inside {
+            let problem = crate::config::Problem::new("location", "disk_folder_inside", json!({"point": point}));
+            return error_with(400, "invalid_config", &json!([problem]));
+        }
+    }
     let storage = match app.parts.store.save_storage(id, &data).await {
         Ok(storage) => storage,
         Err(err) => return store_error(&app.parts, err),
