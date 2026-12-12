@@ -3720,6 +3720,46 @@ dialog.dialog[open]::backdrop {
   margin-block-start: 0.25rem;
 }
 
+/* The plan's name stays in sight while the table scrolls sideways. */
+.report-table th:first-child,
+.report-table td:first-child {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+}
+
+.report-table td {
+  white-space: nowrap;
+}
+
+/* The copies and the retention may wrap: they are words, not figures. */
+.report-table td:nth-last-child(-n + 2) {
+  white-space: normal;
+  min-width: 12rem;
+}
+
+.share {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.share-bar {
+  display: inline-block;
+  width: 4rem;
+  height: 0.4rem;
+  border-radius: 999px;
+  background: var(--grid);
+  overflow: hidden;
+}
+
+.share-bar i {
+  display: block;
+  height: 100%;
+  border-radius: 999px;
+}
+
 .list td.pick {
   inline-size: 2rem;
 }

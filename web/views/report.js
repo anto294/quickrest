@@ -34,6 +34,24 @@ function planCopiesText(copies) {
   ].filter(Boolean).join(" · ");
 }
 
+// The share of the period a plan kept its objective: a short bar and the figure, green from
+// 99%, amber from 90%, red below.
+function shareCell(value) {
+  if (typeof value !== "number") return el("td", { class: "muted", text: "—" });
+  const tone = value >= 99 ? "ok" : value >= 90 ? "warn" : "bad";
+  const fill = el("i", { class: `fill-${tone}` });
+  fill.style.width = `${Math.max(2, Math.min(100, value)).toFixed(1)}%`;
+  return el("td", {}, el("span", { class: "share" }, el("span", { class: "share-bar", "aria-hidden": "true" }, fill), el("span", { class: "num", text: shareText(value) })));
+}
+
+// Restore tests or checks in one line: how many went well (and failed), then when the last
+// good one was; a dash when none ran, its words in a tooltip.
+function outcomeCell(counts) {
+  if (!counts.good && !counts.failed) return el("td", { class: "muted", title: t("report.none_yet"), text: "—" });
+  const last = counts.last_good ? ` · ${relative(counts.last_good)}` : "";
+  return el("td", { class: counts.failed ? "warn-text" : "", title: counts.last_good ? t("report.last_good", { time: when(counts.last_good) }) : "", text: `${outcomeText(counts)}${last}` });
+}
+
 // Whether a plan keeps its objective now, as a badge.
 function objectiveBadge(plan) {
   if (!plan.rpo_hours) return null;
@@ -112,13 +130,13 @@ VIEWS.report = async (view) => {
   const rows = report.plans.map((p) => el("tr", {},
     el("td", {}, el("strong", { text: p.name }), p.enabled ? null : el("small", { class: "muted block", text: t("plan.paused_short") })),
     el("td", {}, el("span", { class: "block", text: rpoText(p.rpo_hours) }), objectiveBadge(p)),
-    el("td", { text: shareText(p.percent) }),
-    el("td", { text: p.rpo_hours ? number(p.breaches) : "—" }),
+    shareCell(p.percent),
+    el("td", { class: p.rpo_hours && p.breaches ? "bad" : "", text: p.rpo_hours ? number(p.breaches) : "—" }),
     el("td", { text: p.worst_gap ? duration(p.worst_gap) : "—" }),
     el("td", { title: when(p.last_point), text: p.last_point ? relative(p.last_point) : t("plan.never_run") }),
     el("td", { text: outcomeText(p.backups) }),
-    el("td", {}, el("span", { class: "block", text: outcomeText(p.restore_tests) }), el("small", { class: "muted", text: p.restore_tests.last_good ? t("report.last_good", { time: relative(p.restore_tests.last_good) }) : t("report.none_yet") })),
-    el("td", {}, el("span", { class: "block", text: outcomeText(p.checks) }), el("small", { class: "muted", text: p.checks.last_good ? t("report.last_good", { time: relative(p.checks.last_good) }) : t("report.none_yet") })),
+    outcomeCell(p.restore_tests),
+    outcomeCell(p.checks),
     el("td", { text: planCopiesText(p.copies) }),
     el("td", { text: describeRetention(p.retention, p.forget) })));
   view.append(card(t("report.by_plan"), null,
