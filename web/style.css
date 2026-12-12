@@ -1722,6 +1722,51 @@ body.compact #view {
   table.list:not(.report-table, .shortcuts) td.pick + td[data-label]::before {
     padding-inline-start: 1.7rem;
   }
+
+  /* A snapshot's files: not a card each but a line, its box, name and downloads, the size
+     and the time small under the name. */
+  table.list.files tr {
+    display: grid;
+    grid-template-columns: auto auto minmax(0, 1fr) auto;
+    grid-template-areas: "pick name name get" "pick size time get";
+    align-items: center;
+    column-gap: 0.6rem;
+    margin: 0;
+    padding: 0.45rem 0.2rem;
+    border: 0;
+    border-bottom: 1px solid var(--border);
+    border-radius: 0;
+  }
+
+  table.list.files td {
+    display: block;
+    padding: 0;
+    text-align: start;
+  }
+
+  table.list.files td:nth-child(1) {
+    grid-area: pick;
+  }
+
+  table.list.files td:nth-child(2) {
+    grid-area: name;
+    min-width: 0;
+  }
+
+  table.list.files td:nth-child(3) {
+    grid-area: size;
+    color: var(--muted);
+    font-size: 0.8rem;
+  }
+
+  table.list.files td:nth-child(4) {
+    grid-area: time;
+    font-size: 0.8rem;
+  }
+
+  table.list.files td.row-actions {
+    grid-area: get;
+  }
 }
 
 /* The shortcuts: the keys, then what they do. */

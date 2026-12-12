@@ -398,7 +398,7 @@ async function browseSnapshot(repo, plan, snap, path) {
   }
   openDialog(t("snapshot.browse_title", { id: snap.short_id, time: new Date(snap.time).toLocaleString(I18N.locale, { dateStyle: "medium", timeStyle: "short" }) }), el("div", { class: "stack" },
     crumbs,
-    el("div", { class: "table-scroll tall" }, el("table", { class: "list" },
+    el("div", { class: "table-scroll tall" }, el("table", { class: "list files" },
       parent ? el("tr", {}, el("td"), el("td", {}, button("..", () => browseSnapshot(repo, plan, snap, parent), "link", "arrow_left")), el("td"), el("td"), el("td")) : null,
       rows)),
     answer.data.truncated ? el("p", { class: "warning small", text: t("snapshot.truncated") }) : null,
