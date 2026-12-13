@@ -165,4 +165,18 @@ mod tests {
             assert_eq!(&found[1], version, "docs/getting-started/install.md names {}", &found[0]);
         }
     }
+
+    /// A new install takes no login over plain HTTP: the env file of the packages and the
+    /// compose file turn FORCE_HTTPS on, since the program's default stays off for the
+    /// installs that are already behind a proxy speaking plain HTTP.
+    #[test]
+    fn new_installs_refuse_plain_http() {
+        let env = include_str!("../packaging/env.example");
+        assert!(env.lines().any(|line| line == "FORCE_HTTPS=true"), "packaging/env.example");
+        let compose = include_str!("../packaging/docker-compose.yml");
+        assert!(
+            compose.lines().any(|line| line.trim() == "FORCE_HTTPS: \"true\""),
+            "packaging/docker-compose.yml"
+        );
+    }
 }

@@ -42,7 +42,7 @@ log and in Settings → System.
 | `WEBUI_TRUSTED_PROXIES` | unset | reverse proxies (addresses or networks) whose `X-Forwarded-For` names the client |
 | `ENABLE_TLS` | `true` | HTTPS on the port |
 | `TLS_CERT`, `TLS_KEY` | unset: self-signed | your certificate (full chain) and key, PEM |
-| `FORCE_HTTPS` | `false` | move plain HTTP to HTTPS |
+| `FORCE_HTTPS` | `false`; `true` in the env file and the compose file of a new install | plain HTTP gets a page that moves the browser to HTTPS, and no login or API call is taken over it |
 
 ## Login
 
