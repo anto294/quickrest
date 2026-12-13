@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""A fake btrfs for the tests: subvolume snapshot -r, delete and list, property get ro.
+"""A fake btrfs for the tests: subvolume snapshot -r, delete and list, property get ro,
+inspect-internal rootid and subvolid-resolve.
 
 Started with an empty environment, it appends each command line to tools.log beside
 itself. A snapshot is a copy of the folder (without .quickrest-snapshots and .zfs) with
 BTRFS.txt added, and the subvolumes inside it left empty, as btrfs leaves them. The
-subvolumes are the lines of subvolumes.txt beside itself, written as btrfs lists them; one
-is read-only when it holds a file named .readonly.
+subvolumes are the lines of subvolumes.txt beside itself ("ID n gen g top level p path x"),
+each path from the filesystem's top; one is read-only when it holds a file named .readonly.
+A path asked about is in the deepest subvolume whose path it ends with, else in the top (5).
+As btrfs-progs does, list writes the paths below the subvolume asked about from there, and
+the others from the filesystem's top.
 """
 
 import shutil
@@ -21,6 +25,24 @@ def main():
         log.write("btrfs " + " ".join(args) + "\n")
     listed = HERE / "subvolumes.txt"
     subvolumes = listed.read_text() if listed.exists() else ""
+    table = {}
+    for line in subvolumes.splitlines():
+        words = line.split(" path ", 1)
+        if len(words) == 2 and line.startswith("ID "):
+            numbers = words[0].split()
+            table[int(numbers[1])] = (int(numbers[6]), words[1])
+
+    def rootid(path):
+        found = [(len(p), i) for i, (_, p) in table.items() if Path(path).as_posix().endswith("/" + p)]
+        return max(found)[1] if found else 5
+
+    def below(sid, top):
+        while sid in table:
+            sid = table[sid][0]
+            if sid == top:
+                return True
+        return False
+
     if args[:3] == ["subvolume", "snapshot", "-r"]:
         source, target = Path(args[3]), Path(args[4])
         if (source / ".readonly").exists():
@@ -44,7 +66,18 @@ def main():
             (target / folder).mkdir(parents=True, exist_ok=True)
         (target / "BTRFS.txt").write_text("from the btrfs snapshot")
     elif args[:2] == ["subvolume", "list"]:
-        sys.stdout.write(subvolumes)
+        top = rootid(args[2])
+        start = table[top][1] + "/" if top in table else ""
+        for sid, (parent, path) in table.items():
+            shown = path[len(start):] if below(sid, top) and path.startswith(start) else path
+            print(f"ID {sid} gen 9 top level {parent} path {shown}")
+    elif args[:2] == ["inspect-internal", "rootid"]:
+        print(rootid(args[2]))
+    elif args[:2] == ["inspect-internal", "subvolid-resolve"]:
+        sid = int(args[2])
+        if sid not in table:
+            sys.exit(f"ERROR: cannot resolve subvolume {sid}")
+        print(table[sid][1])
     elif args[:3] == ["property", "get", "-ts"]:
         print("ro=true" if (Path(args[3]) / ".readonly").exists() else "ro=false")
     elif args[:2] == ["subvolume", "delete"]:

@@ -373,20 +373,61 @@ fn plan_sources(mounts: &[Mount], paths: &[String], nested: bool) -> Result<Vec<
 }
 
 // ---------------------------
-//   listed_subvolumes
+//   subvolume_tree
 // ---------------------------
-/// The subvolumes `btrfs subvolume list` names that are inside folder, as folders: top is
-/// where folder is in its filesystem (the paths btrfs prints start at the filesystem's
-/// top, "@home/alice/cache"). QuickRest's own snapshots are left out.
-fn listed_subvolumes(listed: &str, top: &Path, folder: &Path) -> Vec<PathBuf> {
+/// The subvolumes `btrfs subvolume list` names, as (ID, ID of the subvolume it is in): the
+/// two numbers of each line, which every version of btrfs writes the same way. Its paths are
+/// not read: btrfs-progs writes those below the subvolume asked about from there ("vms"),
+/// and the others from the filesystem's top ("data/vms"), so a path alone is ambiguous.
+fn subvolume_tree(listed: &str) -> Vec<(u64, u64)> {
     listed
         .lines()
-        .filter_map(|line| line.split_once(" path "))
-        .filter_map(|(_, path)| Path::new(path).strip_prefix(top).ok())
-        .filter(|inside| !inside.as_os_str().is_empty())
-        .filter(|inside| inside.components().all(|c| c.as_os_str() != SNAPSHOT_DIR))
-        .map(|inside| folder.join(inside))
+        .filter_map(|line| {
+            let mut words = line.split_whitespace();
+            // "ID 257 gen 1403 top level 5 path …": the generation is skipped.
+            let (Some("ID"), Some(id), Some("top"), Some("level"), Some(parent)) =
+                (words.next(), words.next(), words.nth(2), words.next(), words.next())
+            else {
+                return None;
+            };
+            Some((id.parse().ok()?, parent.parse().ok()?))
+        })
         .collect()
+}
+
+// ---------------------------
+//   descendants
+// ---------------------------
+/// The IDs of the subvolumes inside the subvolume top, at any depth (a subvolume in one of
+/// its subvolumes too), smallest first.
+fn descendants(tree: &[(u64, u64)], top: u64) -> Vec<u64> {
+    let mut found: Vec<u64> = Vec::new();
+    let mut parents = vec![top];
+    while let Some(parent) = parents.pop() {
+        for &(id, inside) in tree {
+            if inside == parent && id != top && !found.contains(&id) {
+                found.push(id);
+                parents.push(id);
+            }
+        }
+    }
+    found.sort_unstable();
+    found
+}
+
+// ---------------------------
+//   inside_folder
+// ---------------------------
+/// Where a subvolume is as a folder inside folder, from its path in the filesystem
+/// (`btrfs inspect-internal subvolid-resolve`, always from the filesystem's top) and top,
+/// where folder is in its filesystem. None when it is not inside folder, is folder itself,
+/// or is one of QuickRest's own snapshots.
+fn inside_folder(resolved: &str, top: &Path, folder: &Path) -> Option<PathBuf> {
+    let inside = Path::new(resolved.trim().trim_start_matches('/')).strip_prefix(top).ok()?;
+    if inside.as_os_str().is_empty() || inside.components().any(|c| c.as_os_str() == SNAPSHOT_DIR) {
+        return None;
+    }
+    Some(folder.join(inside))
 }
 
 // ---------------------------
@@ -406,7 +447,7 @@ async fn with_subvolumes(
     mut sources: Vec<(PathBuf, Source)>,
     paths: &[String],
 ) -> Result<Vec<(PathBuf, Source)>, SnapError> {
-    let mut lists: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut trees: std::collections::HashMap<String, Vec<(u64, u64)>> = std::collections::HashMap::new();
     let tops: Vec<PathBuf> = sources
         .iter()
         .filter(|(_, source)| *source == Source::Btrfs)
@@ -416,20 +457,32 @@ async fn with_subvolumes(
         let Some(mount) = mount_of(mounts, &folder).filter(|m| m.fstype == "btrfs") else {
             continue;
         };
-        if !lists.contains_key(&mount.source) {
-            let listed = run_tool(&tools.btrfs, &["subvolume", "list", &folder.to_string_lossy()]).await?;
-            lists.insert(mount.source.clone(), listed);
+        let at = folder.to_string_lossy().into_owned();
+        if !trees.contains_key(&mount.source) {
+            let listed = run_tool(&tools.btrfs, &["subvolume", "list", &at]).await?;
+            trees.insert(mount.source.clone(), subvolume_tree(&listed));
         }
-        let listed = lists.get(&mount.source).map_or("", String::as_str);
+        let tree = trees.get(&mount.source).map_or(&[][..], Vec::as_slice);
         let Ok(below) = folder.strip_prefix(&mount.point) else {
             continue;
         };
         let top = Path::new(mount.root.trim_start_matches('/')).join(below);
+        let said = run_tool(&tools.btrfs, &["inspect-internal", "rootid", &at]).await?;
+        let own: u64 = said.trim().parse().map_err(|_| {
+            SnapError::new(
+                "snapshot_failed",
+                format!("{at}: btrfs gave no subvolume ID ({})", said.trim()),
+            )
+        })?;
         #[cfg(test)]
         let plain = tools.plain_subvolumes;
         #[cfg(not(test))]
         let plain = false;
-        for inner in listed_subvolumes(listed, &top, &folder) {
+        for id in descendants(tree, own) {
+            let resolved = run_tool(&tools.btrfs, &["inspect-internal", "subvolid-resolve", &id.to_string(), &at]).await?;
+            let Some(inner) = inside_folder(&resolved, &top, &folder) else {
+                continue;
+            };
             let wanted = paths.iter().any(|p| inner.starts_with(p))
                 && mount_of(mounts, &inner).is_some_and(|m| m.point == mount.point)
                 && !sources.iter().any(|(f, _)| *f == inner);
@@ -1061,31 +1114,61 @@ bad line
         assert_eq!(subvolume_of(Path::new("/"), Path::new("/x")), PathBuf::from("/"));
     }
 
-    /// The subvolumes btrfs lists become folders inside the one asked for: those of another
-    /// subvolume, the folder's own and QuickRest's snapshots are left out.
+    /// The subvolumes inside a folder come from their IDs, at any depth, and their paths from
+    /// btrfs's resolving (from the filesystem's top): the paths `subvolume list` writes are
+    /// from the subvolume asked about for those below it, as btrfs-progs 6 writes them.
     #[test]
-    fn subvolumes_listed_by_btrfs() {
+    fn subvolumes_inside_a_folder() {
+        // Listed from /home, where "@home" (257) is mounted.
         let listed = "ID 256 gen 1403 top level 5 path @\n\
                       ID 257 gen 1403 top level 5 path @home\n\
-                      ID 262 gen 24 top level 257 path @home/alice/.cache\n\
-                      ID 263 gen 25 top level 257 path @home/vm images/disk one\n\
+                      ID 262 gen 24 top level 257 path alice/.cache\n\
+                      ID 263 gen 25 top level 257 path vm images/disk one\n\
                       ID 264 gen 25 top level 256 path @/var/lib/machines\n\
-                      ID 265 gen 30 top level 257 path @home/.quickrest-snapshots/quickrest-p-1\n\
-                      ID 266 gen 30 top level 262 path @home/alice/.cache/.quickrest-snapshots/quickrest-p-1\n\
+                      ID 266 gen 30 top level 262 path alice/.cache/deep\n\
                       not a line of the list\n";
+        let tree = subvolume_tree(listed);
+        assert_eq!(tree.len(), 6);
+        assert_eq!(descendants(&tree, 257), vec![262, 263, 266]);
+        assert_eq!(descendants(&tree, 262), vec![266]);
+        assert_eq!(descendants(&tree, 5), vec![256, 257, 262, 263, 264, 266]);
+        assert!(descendants(&tree, 999).is_empty());
+        assert!(descendants(&subvolume_tree(""), 5).is_empty());
+        // A loop btrfs never makes still ends.
+        assert_eq!(descendants(&[(300, 301), (301, 300)], 300), vec![301]);
+
         let home = Path::new("/home");
+        let top = Path::new("@home");
         assert_eq!(
-            listed_subvolumes(listed, Path::new("@home"), home),
-            vec![home.join("alice/.cache"), home.join("vm images/disk one")]
+            inside_folder("@home/alice/.cache\n", top, home),
+            Some(home.join("alice/.cache"))
+        );
+        assert_eq!(
+            inside_folder("@home/vm images/disk one", top, home),
+            Some(home.join("vm images/disk one"))
+        );
+        assert_eq!(inside_folder("@/var/lib/machines", top, home), None);
+        assert_eq!(inside_folder("@home", top, home), None);
+        assert_eq!(inside_folder("@home/.quickrest-snapshots/quickrest-p-1", top, home), None);
+        assert_eq!(
+            inside_folder("@home/alice/.cache/.quickrest-snapshots/quickrest-p-1", top, home),
+            None
         );
         // A folder inside the subvolume: only what is inside it.
+        let alice = home.join("alice");
         assert_eq!(
-            listed_subvolumes(listed, Path::new("@home/alice"), &home.join("alice")),
-            vec![home.join("alice/.cache")]
+            inside_folder("@home/alice/.cache", Path::new("@home/alice"), &alice),
+            Some(alice.join(".cache"))
+        );
+        assert_eq!(
+            inside_folder("@home/vm images/disk one", Path::new("@home/alice"), &alice),
+            None
         );
         // The whole filesystem mounted: every path is inside.
-        assert_eq!(listed_subvolumes(listed, Path::new(""), Path::new("/mnt")).len(), 5);
-        assert!(listed_subvolumes("", Path::new("@"), Path::new("/")).is_empty());
+        assert_eq!(
+            inside_folder("data/vms", Path::new(""), Path::new("/mnt")),
+            Some(PathBuf::from("/mnt/data/vms"))
+        );
         // What of the filesystem a mount shows.
         let mounts = parse_mountinfo("36 1 0:31 /@home /home rw,noatime shared:1 - btrfs /dev/sda2 rw,subvol=/@home\n");
         assert_eq!((mounts[0].root.as_str(), mounts[0].point.as_path()), ("/@home", home));

@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-13
+
 ### Added
 
 - Documentation, written out in full and sorted by what you want to do: Getting started (concepts, install, first steps), Guide (storages, plans, schedules and retention, databases and snapshots and hooks, restore, monitoring), Administration (people and sign-in, safeguards, keys and recovery, network and HTTPS, configuration as code, updates, troubleshooting) and Reference (every environment variable, the command line, every API route with the role it needs, metrics and webhooks and hooks, files and paths, every limit and default). Five variables the README never named are documented: `WEBUI_HOST`, `BACKUP_HOST`, `CACHE_DIR`, `RESTIC_HOME`, `WEBUI_RESET_2FA`.
@@ -21,6 +23,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Backups from btrfs snapshots left out the subvolumes inside the backed-up folder when that folder was itself a subvolume, as `/home` is on most distributions (`@home`): their files were not in the backup, and the backup still said it went well. btrfs-progs writes the paths of the subvolumes below the one asked about from there (`vms`), and the others from the filesystem's top (`data/vms`); QuickRest read them all from the top, so it found none. The subvolumes inside a folder are now found by their IDs, at any depth, and each one's path is asked of btrfs (`inspect-internal subvolid-resolve`, always from the top). Tried end to end on Debian 13 with btrfs-progs 6.14 and ZFS 2.3: a subvolume inside the folder, `@home` mounted with a subvolume inside another, and ZFS with a dataset inside; a file changed during the backup is stored as it was at the snapshot, and the snapshots of a run cut by a crash are removed at the next.
 - The engine's build is reproducible from any commit of QuickRest: Go stamped the commit of the checkout around restic's sources into the binary, so the same engine came out different at each commit, and nobody could rebuild a release's engine byte for byte from another one. It and its folder are also 0755 whatever the umask: under a umask of 002 (Debian's for users with a group of their own) they came out group-writable, and the core refused the engine. CI now fails if the engine carries version control information.
 
 ## [0.3.1] - 2026-12-13
@@ -266,7 +269,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/anto294/quickrest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/anto294/quickrest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/anto294/quickrest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0

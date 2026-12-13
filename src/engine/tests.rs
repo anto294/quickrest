@@ -272,17 +272,26 @@ async fn backs_up_from_snapshots() {
         std::fs::copy(fakes.join(name), bin.join(name)).unwrap();
     }
     std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
-    // Two subvolumes inside the btrfs folder, one read-only: a snapshot of the folder
-    // leaves them empty, so each is read from its own (or, read-only, as it is).
-    for (name, file) in [("nested", "file.txt"), ("frozen", "old.txt"), ("frozen", ".readonly")] {
+    // The folder is a subvolume of its own ("data", mounted as distributions mount "@home"),
+    // with three inside it, one read-only and one inside another: a snapshot of a subvolume
+    // leaves those inside it empty, so each is read from its own (or, read-only, as it is).
+    // btrfs lists those inside the folder's subvolume from there ("nested"), so only their IDs
+    // say where they are.
+    for (name, file) in [
+        ("nested", "file.txt"),
+        ("nested/deep", "deep.txt"),
+        ("frozen", "old.txt"),
+        ("frozen", ".readonly"),
+    ] {
         std::fs::create_dir_all(data.join(name)).unwrap();
         std::fs::write(data.join(name).join(file), "inside").unwrap();
     }
     std::fs::write(
         bin.join("subvolumes.txt"),
         format!(
-            "ID 257 gen 9 top level 5 path nested\nID 258 gen 9 top level 5 path frozen\n\
-             ID 259 gen 9 top level 5 path {}/quickrest-{plan}-7\n",
+            "ID 256 gen 9 top level 5 path data\nID 257 gen 9 top level 256 path data/nested\n\
+             ID 258 gen 9 top level 256 path data/frozen\nID 260 gen 9 top level 257 path data/nested/deep\n\
+             ID 259 gen 9 top level 256 path data/{}/quickrest-{plan}-7\n",
             crate::fssnap::SNAPSHOT_DIR
         ),
     )
@@ -291,7 +300,7 @@ async fn backs_up_from_snapshots() {
     std::fs::write(
         &mountinfo,
         format!(
-            "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n3 2 0:3 / {} rw - zfs tank/pool rw\n",
+            "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 /data {} rw - btrfs /dev/sdb rw\n3 2 0:3 / {} rw - zfs tank/pool rw\n",
             data.display(),
             pool.display()
         ),
@@ -346,6 +355,11 @@ async fn backs_up_from_snapshots() {
         "inside"
     );
     assert!(stored(&data.join("nested/BTRFS.txt")).exists());
+    assert_eq!(
+        std::fs::read_to_string(stored(&data.join("nested/deep/deep.txt"))).unwrap(),
+        "inside"
+    );
+    assert!(stored(&data.join("nested/deep/BTRFS.txt")).exists());
     assert_eq!(
         std::fs::read_to_string(stored(&data.join("frozen/old.txt"))).unwrap(),
         "inside"
