@@ -391,6 +391,8 @@ impl Store {
                 );
                 data["tested"] = self.tested("storage", &storage.id);
                 data["ca_certs"] = json!(crate::certs::describe(&storage.ca_cert));
+                let host_keys = storage.options.get(crate::hostkeys::OPTION).map_or("", String::as_str);
+                data["host_key_list"] = json!(crate::hostkeys::describe(host_keys));
                 data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
                 data
             })

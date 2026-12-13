@@ -22,7 +22,7 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 | `HOOKS_DIR` | `hooks/` in `CONFIG_DIR` | programs a plan may run before or after a backup (root's, not writable by others) |
 | `STAGING_DIR` | `staging/` in `CONFIG_DIR` | local copies of the storage folders that plans back up (as large as those folders; give it a folder of its own) |
 | `CACHE_DIR` | `cache/` in `CONFIG_DIR` | restic's cache |
-| `RESTIC_HOME` | `home/` in `CONFIG_DIR` | the home of restic, rclone and ssh (`known_hosts` for SFTP) |
+| `RESTIC_HOME` | `home/` in `CONFIG_DIR` | the home of restic, rclone and ssh (`known_hosts` for the SFTP storages without a host key of their own) |
 | `ENGINE_BIN` | `quickrest-engine` next to `quickrest` (packages: `/usr/libexec/quickrest/quickrest-engine`) | the engine: an absolute path, root's |
 | `BACKUP_HOST` | the machine's host name | the host name written in the snapshots |
 

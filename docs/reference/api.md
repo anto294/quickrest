@@ -126,6 +126,7 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
 | `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it |
+| `POST /api/v1/host-keys` | A | fetch an SSH server's host key (`host`, `port`) or read pasted ones (`text`), to trust them in an SFTP storage |
 
 ### Plans
 

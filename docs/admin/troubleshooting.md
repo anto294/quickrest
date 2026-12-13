@@ -66,8 +66,9 @@ Each failed operation shows its error, and a hint when quickrest knows the cause
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
 | The storage is full | free some room, prune, keep fewer snapshots, or move the plan |
 | Permission refused | the login's rights on the storage, or quickrest's on the folders |
-| SFTP: `couldn't parse known_hosts_file`, or `knownhosts: key is unknown` | the server's host key is not in quickrest's `known_hosts`: [add it](../guide/storages.md#sftp-the-servers-host-key) |
-| SFTP: `ssh: handshake failed: ssh: unexpected message type 51` | the server refused the login: check the user, the password or the key |
+| SFTP: "The server's host key is not trusted yet" (`couldn't parse known_hosts_file`, `knownhosts: key is unknown` in the log) | the storage keeps no host key for the server: open it and, under *Server's host key*, [get it from the server](../guide/storages.md#sftp-the-servers-host-key) |
+| SFTP: "The server shows another host key than the one kept" | the server was reinstalled or its keys changed, or something stands in its place: only in the first case, remove the key in the storage and [get it again](../guide/storages.md#sftp-the-servers-host-key), comparing the fingerprint |
+| SFTP: "The server refused the login" (`unable to authenticate`, `unexpected message type 51` in the log) | check the user, the password or the key |
 
 Other common cases:
 

@@ -103,25 +103,55 @@ authority (Let's Encrypt) needs nothing.
 
 ## SFTP: the server's host key
 
-An SFTP storage connects only to a server whose host key is in quickrest's own
-`known_hosts`: `home/.ssh/known_hosts` in the configuration folder
-(`/var/lib/quickrest/home/.ssh/known_hosts` for a package, `./config/home/.ssh/known_hosts`
-beside the compose file for a container). A key is never trusted on the first connection, so
-add the server's before the first test, as root:
+An SFTP storage connects only to a server that shows a host key it keeps. A key is never
+trusted on the first connection: someone between here and the server could show their own.
 
-```sh
-sudo install -d -m 0700 /var/lib/quickrest/home/.ssh
-ssh-keyscan -p 22 nas.lan | sudo tee -a /var/lib/quickrest/home/.ssh/known_hosts
-sudo ssh-keygen -lf /var/lib/quickrest/home/.ssh/known_hosts    # the fingerprints
+In the storage's form, under **Server's host key**:
+
+1. Fill in the host and the port, then press **Get it from the server**. quickrest starts
+   an SSH connection, takes the key the server shows (its ed25519 key when it has one, else
+   ECDSA, else RSA) and shows its fingerprint. Nothing is trusted yet.
+2. On the server, print the fingerprint of its own key and compare:
+
+   ```sh
+   ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub
+   ```
+
+   (`ssh_host_ecdsa_key.pub` or `ssh_host_rsa_key.pub` for the other types; the page names
+   the file.) A NAS shows it in its SSH settings.
+3. If they are the same, press **Trust it**, then save.
+
+Or **Paste as text** a line of a `known_hosts` file, of the server's `.pub` file, or what
+`ssh-keyscan` prints: several lines for several keys (16 at most).
+
+The keys are kept in the storage itself (rclone's `host_keys` option, public keys only), so
+they are part of [quickrest's state](../admin/keys-and-recovery.md#quickrests-state): the
+copies of the configuration, the recovery kit and the
+[configuration as code](../admin/config-as-code.md) carry them, and a new install reaches the
+server with nothing written by hand. In a YAML file:
+
+```yaml
+storages:
+  - name: NAS
+    kind: rclone
+    rclone_type: sftp
+    options:
+      host: nas.lan
+      user: backup
+      host_keys: ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI…
 ```
 
-Trust it only if a fingerprint is the server's own: compare with
-`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` run on the server, since someone between
-here and the server could show another key. Without the file the test says
-`couldn't parse known_hosts_file`; with another key in it, `knownhosts: key mismatch`.
+The test of the storage says which of the two is wrong: *the server's host key is not
+trusted yet* (no key is kept), or *the server shows another host key than the one kept*.
+After a server was reinstalled or its keys were changed on purpose, remove the key and get it
+again, comparing the fingerprint; when nothing of the kind happened, do not: someone may be
+standing in the server's place.
 
-The file is not part of [quickrest's state](../admin/keys-and-recovery.md#quickrests-state):
-on a new install, after bringing a configuration back or importing one, add the keys again.
+A storage with no key of its own, as those made before 0.3.3, is still checked against
+quickrest's `known_hosts` file: `home/.ssh/known_hosts` in the configuration folder
+(`/var/lib/quickrest/home/.ssh/known_hosts` for a package). That file is not part of the
+state: open such a storage and get the key from the server, so it travels with the rest. A
+host certificate (`@cert-authority`) can only be trusted through that file.
 
 ## Append-only storages (ransomware protection)
 

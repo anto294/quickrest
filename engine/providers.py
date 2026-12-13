@@ -61,6 +61,7 @@ DENIED_OPTIONS = {
     "disable_tls13",  # weakens TLS
     "use_insecure_cipher",  # sftp: weak ciphers
     "known_hosts_file",  # quickrest sets it
+    "pin_host_key",  # sftp: trusts whatever key a server shows first
     "db_path",  # local file
     "description",  # nothing to set from the page
     "configVersion",  # rclone's own state

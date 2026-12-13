@@ -1888,6 +1888,102 @@ async fn configuration_saved_and_restored() {
 }
 
 #[tokio::test]
+async fn storage_host_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let key = crate::hostkeys::tests::sample("ssh-ed25519");
+    let rsa = crate::hostkeys::tests::sample("ssh-rsa");
+    let port = crate::hostkeys::tests::server(vec![rsa.clone(), key.clone()]).await;
+    let ask = |body: Value| async move { call(socket, "POST", "/api/v1/host-keys", &[], &body.to_string()).await };
+    // The key the server shows, to compare before trusting it: one, the ed25519 one.
+    let (status, _, body) = ask(json!({"host": "127.0.0.1", "port": port.to_string()})).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let shown = parsed(&body);
+    let keys = shown["keys"].as_str().unwrap().to_string();
+    assert_eq!(keys, crate::hostkeys::to_option(std::slice::from_ref(&key)));
+    assert_eq!(
+        shown["list"],
+        json!([{"kind": "ssh-ed25519", "sha256": crate::hostkeys::fingerprint(&key.blob)}])
+    );
+    // The port as a number too; pasted lines are written again.
+    assert_eq!(ask(json!({"host": "127.0.0.1", "port": port})).await.0, 200);
+    let pasted = format!(
+        "nas.lan {keys} a comment\n{}",
+        crate::hostkeys::to_option(std::slice::from_ref(&rsa))
+    );
+    let (status, _, body) = ask(json!({"text": pasted})).await;
+    assert_eq!(status, 200);
+    assert_eq!(parsed(&body)["list"].as_array().unwrap().len(), 2);
+    // What is refused.
+    let (status, _, body) = ask(json!({"text": "nas.lan"})).await;
+    assert_eq!((status, parsed(&body)["error"].as_str()), (400, Some("host_key_invalid")));
+    for bad in [
+        json!({"host": "", "port": "22"}),
+        json!({"host": "a b"}),
+        json!({"host": "nas.lan", "port": "0"}),
+        json!({"host": "nas.lan", "port": "70000"}),
+        json!({"host": "nas.lan", "port": "ssh"}),
+        json!({"host": "nas.lan", "port": -1}),
+    ] {
+        let (status, _, body) = ask(bad.clone()).await;
+        assert_eq!(
+            (status, parsed(&body)["error"].as_str()),
+            (400, Some("location_invalid")),
+            "{bad}"
+        );
+    }
+    assert_eq!(ask(json!({})).await.0, 400);
+    assert_eq!(ask(json!({"text": "x", "host": "nas.lan"})).await.0, 400);
+    let empty = crate::hostkeys::tests::server(Vec::new()).await;
+    let (status, _, body) = ask(json!({"host": "127.0.0.1", "port": empty})).await;
+    assert_eq!((status, parsed(&body)["error"].as_str()), (502, Some("host_key_none")));
+
+    // Saved with the storage: in its options, shown with its fingerprint, written for rclone
+    // in place of the known_hosts file.
+    let document = json!({"name": "Nas", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "nas.lan", "user": "u", "host_keys": format!("nas.lan {keys}")}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    let saved = config["storages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id.as_str())
+        .unwrap();
+    assert_eq!(saved["options"]["host_keys"], keys.as_str());
+    assert_eq!(
+        saved["host_key_list"][0]["sha256"],
+        crate::hostkeys::fingerprint(&key.blob).as_str()
+    );
+    let conf = std::fs::read_to_string(&core.parts.rclone.conf).unwrap();
+    assert!(
+        conf.contains(&format!("host_keys = {keys}\n")) && !conf.contains("known_hosts_file"),
+        "{conf}"
+    );
+    // A key that is not one saves nothing.
+    let mut broken = document.clone();
+    broken["options"]["host_keys"] = json!("ssh-ed25519 AAAA");
+    let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &broken.to_string()).await;
+    let body = parsed(&body);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(
+        (body["problems"][0]["field"].as_str(), body["problems"][0]["code"].as_str()),
+        (Some("options.host_keys"), Some("host_key_invalid"))
+    );
+    // Without keys it goes back to the file.
+    let mut none = document.clone();
+    none["options"].as_object_mut().unwrap().remove("host_keys");
+    let (status, _, _) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &none.to_string()).await;
+    assert_eq!(status, 200);
+    let conf = std::fs::read_to_string(&core.parts.rclone.conf).unwrap();
+    assert!(conf.contains("known_hosts_file = ") && !conf.contains("host_keys"), "{conf}");
+    core.stop.cancel();
+}
+
+#[tokio::test]
 async fn storage_certificates() {
     let dir = tempfile::tempdir().unwrap();
     let core = start(dir.path(), None, true).await;
