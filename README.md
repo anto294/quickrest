@@ -47,8 +47,9 @@ copy per release, or in [docs/](docs/README.md).
   only what changed), PostgreSQL, MySQL and MariaDB dumps (here or in a container), files read
   from ZFS or btrfs snapshots, and hooks. → [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md)
 - **Restore with confidence**: browse, find a lost file across every snapshot, compare two
-  snapshots, download a folder as zip or tar, restore into a new folder (never over files in
-  place), automatic restore tests, pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
+  snapshots, download a folder as zip or tar, restore into a new folder, or (where root allows
+  it) into a folder you choose or back where the files were, with a preview first and a
+  rollback like a filesystem snapshot's; automatic restore tests, pinned snapshots. → [Snapshots and restore](docs/guide/restore.md)
 - **Know it works**: a dashboard, the history of every operation, a compliance report of
   recovery point objectives, notifications (ntfy, Gotify, Discord, Slack, Telegram, email,
   webhooks), health check pings, Prometheus metrics, an audit log that can go to a SIEM.
@@ -79,7 +80,7 @@ What is planned next is in the [roadmap](docs/project/roadmap.md).
     <td><img src="img/screenshots/retention.png" alt="The retention of a new plan: ready-made choices and a drawing of the snapshots that are kept over a year"><br><sub><b>Retention you can see</b>: which snapshots stay, drawn over time.</sub></td>
   </tr>
   <tr>
-    <td><img src="img/screenshots/restore.png" alt="The files of a snapshot, two of them chosen, to restore into a new folder or download"><br><sub><b>Browse and restore</b>: into a new folder, never over the files in place, or as a download.</sub></td>
+    <td><img src="img/screenshots/restore.png" alt="The files of a snapshot, two of them chosen, to restore into a new folder, a folder chosen or where they were, to put back or to download"><br><sub><b>Browse and restore</b>: into a new folder, a folder you choose or back where the files were; or as a download.</sub></td>
     <td align="center"><img src="img/screenshots/phone.png" alt="The list of plans on a phone" width="220"><br><sub><b>On a phone</b>, the same page.</sub></td>
   </tr>
 </table>
@@ -106,7 +107,7 @@ Two processes from one binary:
   checks on every request.
 
 What the core may read and write is set by the environment, never by the page:
-`BACKUP_ROOTS`, `RESTORE_ROOTS`, `REPO_ROOTS`. More in [SECURITY.md](SECURITY.md) and
+`BACKUP_ROOTS`, `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS`, `REPO_ROOTS`. More in [SECURITY.md](SECURITY.md) and
 [Architecture](docs/internals/architecture.md).
 
 ## Install

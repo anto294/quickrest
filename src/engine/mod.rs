@@ -1,8 +1,10 @@
 //! The operations: backups (with their hooks, retention and replicas), forget, prune, check, restore, unlock, stats, key changes.
 //!
-//! Each operation is queued, then run in a task of its own, and recorded in history.db. Two
+//! Each operation is queued, then run in a task of its own, and recorded in history.db. Three
 //! limits order them:
 //!
+//! - a lock per plan's files: its backups share it, a restore that puts files back in place
+//!   holds it alone, so a backup never reads a folder half restored (it waits, queued);
 //! - a lock per repository: operations that only add or read (backup, copy into it, restore,
 //!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
 //!   take it alone, and once one waits, new sharers wait behind it. restic has locks of its
@@ -102,7 +104,7 @@ pub const FORGET: &str = "forget";
 pub const PRUNE: &str = "prune";
 /// restic check.
 pub const CHECK: &str = "check";
-/// A restore into a new folder.
+/// A restore: into a new folder, into a folder chosen, or in place (restoring.rs).
 pub const RESTORE: &str = "restore";
 /// restic unlock.
 pub const UNLOCK: &str = "unlock";
@@ -155,8 +157,6 @@ const CONFIG_KEEP: u32 = 10;
 const MAX_RESUMES: u64 = 3;
 /// The trigger of a backup queued again after a stop.
 pub const RESUME: &str = "resume";
-/// Characters of a path inside a snapshot that restic's --include would read as a pattern.
-const PATTERN_CHARS: &[char] = &['*', '?', '[', ']', '\\'];
 /// The fields of a status line of restic the page shows.
 const PROGRESS_KEYS: &[&str] = &[
     "percent_done",
@@ -476,6 +476,9 @@ pub struct Engine {
     active: Mutex<BTreeMap<i64, Arc<Operation>>>,
     /// The lock of each repository.
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// The lock of each plan's files: shared by its backups, held alone by a restore that
+    /// puts files back in place, so no backup reads a folder half restored.
+    files: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     /// (size, semaphore) of the heavy operations.
     slots: Mutex<(i64, Arc<Semaphore>)>,
     /// (size, semaphore) of the heavy operations of each storage.
@@ -549,6 +552,7 @@ impl Engine {
             delay_forced: OnceLock::new(),
             active: Mutex::new(BTreeMap::new()),
             locks: Mutex::new(HashMap::new()),
+            files: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
             storage_slots: Mutex::new(HashMap::new()),
             closing: AtomicBool::new(false),
@@ -828,6 +832,17 @@ impl Engine {
         let running = Arc::clone(&op);
         tokio::spawn(async move { engine.run(running).await });
         Ok(op)
+    }
+
+    /// Queue a backup of a plan for an operation that needs one first (a restore in place).
+    ///
+    /// Not an async fn: submit starts operations, and one of them calling submit back would
+    /// make its future hold itself. The box ends that loop.
+    fn submit_backup<'a>(
+        self: &'a Arc<Self>,
+        plan: &'a str,
+    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Arc<Operation>, SubmitError>> + Send + 'a>> {
+        Box::pin(self.submit(BACKUP, plan, Some(plan), "restore", json!({})))
     }
 
     /// Stop new operations while the state is replaced, if none is queued or running (and
@@ -1158,6 +1173,24 @@ impl Engine {
     /// Hold the lock of a repository alone.
     async fn exclusive(&self, repo: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
         let lock = self.repo_lock(repo);
+        tokio::select! {
+            guard = lock.write_owned() => Ok(guard),
+            () = cancel.cancelled() => Err(OpError::Cancelled),
+        }
+    }
+
+    /// Share the lock of a plan's files (a backup reads them).
+    async fn files_shared(&self, plan: &str, cancel: &CancellationToken) -> OpResult<Shared> {
+        let lock = Arc::clone(lock(&self.files).entry(plan.to_string()).or_default());
+        tokio::select! {
+            guard = lock.read_owned() => Ok(guard),
+            () = cancel.cancelled() => Err(OpError::Cancelled),
+        }
+    }
+
+    /// Hold the lock of a plan's files alone (a restore in place writes them).
+    async fn files_alone(&self, plan: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
+        let lock = Arc::clone(lock(&self.files).entry(plan.to_string()).or_default());
         tokio::select! {
             guard = lock.write_owned() => Ok(guard),
             () = cancel.cancelled() => Err(OpError::Cancelled),

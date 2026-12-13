@@ -46,7 +46,7 @@ def save(folder, data):
 
 
 def options(args):
-    """Split --name=value options from positional arguments (everything after -- is positional)."""
+    """Split --name=value options and short flags from positional arguments (everything after -- is positional)."""
     opts, pos = {}, []
     rest = False
     for arg in args:
@@ -57,6 +57,9 @@ def options(args):
         elif arg.startswith("--"):
             name, _, value = arg[2:].partition("=")
             opts.setdefault(name, []).append(value)
+        elif arg.startswith("-") and len(arg) > 1:
+            # A short flag ("-vv"): never a positional argument.
+            opts.setdefault(arg.lstrip("-"), []).append("")
         else:
             pos.append(arg)
     return opts, pos
@@ -332,22 +335,71 @@ def main():
         else:
             sys.stdout.buffer.write(source.read_bytes())
     elif command == "restore":
-        snap = find(data, pos[0], opts.get("tag", []))
+        # As restic: "snapshot:folder" starts from a folder of the snapshot; --overwrite
+        # says what happens to a file that is there (always: when it differs), --delete
+        # removes from the target what the snapshot does not hold (never what --exclude
+        # names), and --dry-run writes nothing and tells each file with -vv.
+        from fnmatch import fnmatch
+        ident, _, sub = pos[0].partition(":")
+        snap = find(data, ident, opts.get("tag", []))
         target = Path(opts["target"][0])
         base = folder / "data" / snap["id"]
-        includes = opts.get("include", [])
-        restored = 0
+        if sub.strip("/"):
+            base = base / sub.strip("/")
+            if not base.is_dir():
+                out({"message_type": "exit_error", "code": 1, "message": f"path {sub.strip('/')}: not found"})
+                sys.exit(1)
+        includes, excludes = opts.get("include", []), opts.get("exclude", []) + opts.get("iexclude", [])
+        if includes and excludes:
+            out({"message_type": "exit_error", "code": 1, "message": "Fatal: exclude and include patterns are mutually exclusive"})
+            sys.exit(1)
+        overwrite = opts.get("overwrite", ["always"])[0]
+        dry = "dry-run" in opts
+        wanted = lambda inner: not includes or any(inner == i or inner.startswith(i.rstrip("/") + "/") for i in includes)
+        left_out = lambda inner: any(
+            (inner == e or inner.startswith(e + "/")) if e.startswith("/") else any(fnmatch(part, e) for part in inner.split("/"))
+            for e in excludes
+        )
+        tell = lambda action, item, size: dry and out({"message_type": "verbose_status", "action": action, "item": item, "size": size})
+        restored = skipped = deleted = written = 0
+        held = set()
         for root, _dirs, names in os.walk(base):
             for name in names:
                 path = Path(root) / name
                 inner = "/" + str(path.relative_to(base))
-                if includes and not any(inner == i or inner.startswith(i.rstrip("/") + "/") for i in includes):
+                if not wanted(inner) or left_out(inner):
                     continue
                 dest = target / inner.lstrip("/")
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copyfile(path, dest)
+                held.add(dest)
+                there = dest.is_file()
+                keep = there and (
+                    overwrite == "never"
+                    or dest.read_bytes() == path.read_bytes()
+                    or (overwrite == "if-newer" and dest.stat().st_mtime >= path.stat().st_mtime)
+                )
+                if keep:
+                    skipped += 1
+                    tell("unchanged", inner, path.stat().st_size)
+                    continue
+                tell("updated" if there else "restored", inner, path.stat().st_size)
                 restored += 1
-        out({"message_type": "summary", "files_restored": restored, "total_files": restored})
+                written += path.stat().st_size
+                if not dry:
+                    dest.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copyfile(path, dest)
+        if "delete" in opts and target.is_dir():
+            for root, _dirs, names in os.walk(target):
+                for name in names:
+                    path = Path(root) / name
+                    inner = "/" + str(path.relative_to(target))
+                    if path in held or not wanted(inner) or left_out(inner):
+                        continue
+                    deleted += 1
+                    tell("deleted", str(path), 0)
+                    if not dry:
+                        path.unlink()
+        out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,
+             "files_deleted": deleted, "bytes_restored": written})
     elif command == "forget":
         if pos:
             data["snapshots"] = [s for s in data["snapshots"] if not any(s["id"].startswith(p) for p in pos)]

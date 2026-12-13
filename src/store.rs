@@ -1155,13 +1155,15 @@ pub mod tests {
 
     /// A store in folder, with roots data/, restore/, repos/ (made) and the fake rclone.
     pub fn store_in(folder: &Path) -> Store {
-        for name in ["data", "restore", "repos", "hooks"] {
+        for name in ["data", "restore", "inplace", "repos", "hooks"] {
             std::fs::create_dir_all(folder.join(name)).unwrap();
         }
         let root = |name: &str| vec![folder.join(name).to_string_lossy().into_owned()];
         let roots = Roots {
             backup: root("data"),
             restore: root("restore"),
+            // The tests put files back where a plan reads them, and into a folder of their own.
+            inplace: [root("data"), root("inplace")].concat(),
             repo: root("repos"),
         };
         let history = Arc::new(History::open(&folder.join("history.db")).unwrap());

@@ -4,8 +4,9 @@
 //!
 //! - viewer: sees the plans, storages, operations, logs, the dashboard and the report;
 //! - operator: also runs backups, checks, tests and maintenance, and cancels operations;
-//! - restorer: also browses the files of the snapshots, downloads them and restores them
-//!   (always into a new folder in RESTORE_ROOTS: never over a file of the machine);
+//! - restorer: also browses the files of the snapshots, downloads them and restores them:
+//!   into a new folder of RESTORE_ROOTS, or over the files in place where
+//!   RESTORE_INPLACE_ROOTS allows it, with the password again (restoring.rs);
 //! - admin: everything, the configuration, the keys, the people and the tokens included.
 //!
 //! Every role sees what a viewer sees. The gateway knows who is logged in and says it in
@@ -126,9 +127,11 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             "/api/v1/repos/{repo}/ls"
             | "/api/v1/repos/{repo}/diff"
             | "/api/v1/repos/{repo}/find"
-            | "/api/v1/repos/{repo}/download",
+            | "/api/v1/repos/{repo}/download"
+            | "/api/v1/restore/folders",
         )
-        | ("POST", "/api/v1/repos/{repo}/restore") => Need::Restore,
+        // A preview writes nothing; it names the files in place it would change.
+        | ("POST", "/api/v1/repos/{repo}/restore" | "/api/v1/repos/{repo}/restore/preview") => Need::Restore,
         // Keeping a snapshot that waits to be deleted deletes nothing, nor does pinning one
         // (unpinning lets the retention remove it: admin, and the password again).
         (
@@ -196,6 +199,14 @@ mod tests {
         assert_eq!(need(&get, "/api/v1/status", "/api/v1/status"), Need::View);
         assert_eq!(need(&post, "/api/v1/status", "/api/v1/status"), Need::Admin);
         assert_eq!(need(&get, "/api/v1/browse", "/api/v1/browse"), Need::Admin);
+        // A restore and its preview, and the folders it may be sent to, are a restorer's.
+        for route in ["/api/v1/repos/{repo}/restore", "/api/v1/repos/{repo}/restore/preview"] {
+            assert_eq!(need(&post, route, "/api/v1/repos/abcd1234/restore"), Need::Restore);
+        }
+        assert_eq!(
+            need(&get, "/api/v1/restore/folders", "/api/v1/restore/folders"),
+            Need::Restore
+        );
         assert_eq!(
             need(&get, "/api/v1/repos/{repo}/ls", "/api/v1/repos/abcd1234/ls"),
             Need::Restore

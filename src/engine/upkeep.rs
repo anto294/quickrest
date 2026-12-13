@@ -3,11 +3,13 @@
 //! hooks and health check pings.
 
 use super::{
-    Arc, BTreeMap, BufReader, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, Engine, Line, OpError, OpResult,
-    Operation, PATTERN_CHARS, PRUNE, Plan, Redactor, Repo, Running, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, Signal, VERIFY,
-    VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, code_of, config, history, json, keys, lock, maintenance_target,
-    new_session, next_line, notify, paths, pick, progress_of, prune_args, random, stop_child, unchanged_source_hash,
+    Arc, BTreeMap, BufReader, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, Engine,
+    HOOK_TIMEOUT, Line, Map, OpError, OpResult, Operation, PRUNE, Plan, Redactor, Repo, Running, SOURCE_HOOK, SOURCE_RESTIC,
+    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING,
+    code_of, config, history, json, keys, lock, maintenance_target, new_session, next_line, notify, paths, pick, progress_of,
+    prune_args, random, stop_child, unchanged_source_hash,
 };
+use crate::restoring::{self, Request};
 use std::io::Write as _;
 
 impl Engine {
@@ -302,47 +304,223 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(space).to_string())).await;
     }
 
-    /// restic restore of paths of a snapshot into a new folder inside a restore root.
-    pub(super) async fn restore(&self, op: &Operation) -> OpResult<()> {
+    /// A restore (restoring.rs): into a new folder, into a folder chosen, or in place.
+    ///
+    /// In place it may first back up the plan (so the restore can be undone), keeps the
+    /// plan's backups waiting while it writes, and runs the plan's restore hooks around it:
+    /// the one after runs however the restore ended, so what the one before stopped is
+    /// started again.
+    pub(super) async fn restore(self: &Arc<Self>, op: &Operation) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         let params = lock(&op.params).clone();
-        let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-        let (snapshot, root, name) = (text("snapshot"), text("root"), text("name"));
-        let paths: Vec<String> = params
-            .get("paths")
-            .and_then(Value::as_array)
-            .map(|p| p.iter().filter_map(Value::as_str).map(str::to_string).collect())
-            .unwrap_or_default();
-        for path in &paths {
-            if config::clean_path(path).as_deref() != Some(path.as_str()) || path.contains(PATTERN_CHARS) {
-                return Err(OpError::failed("restore_path_invalid", path));
+        let request = Request::parse(&params).map_err(|code| OpError::failed(code, ""))?;
+        let plan = self.store.config().plan(&repo.plan).cloned();
+        op.summary(|s| {
+            s.insert("target".into(), json!(request.shown()));
+            s.insert("into".into(), params.get("into").cloned().unwrap_or_else(|| json!("new")));
+            if request.writes_over() {
+                s.insert("existing".into(), json!(request.existing.name()));
             }
+        });
+        if !request.in_place() {
+            return self.restore_runs(op, &request, plan.as_ref(), &repo, &target).await;
         }
-        let roots = self.store.roots.restore.clone();
-        let folder = tokio::task::spawn_blocking(move || paths::restore_target(&root, &name, &roots))
+        let plan = plan.ok_or_else(|| OpError::failed("restore_in_place_unsupported", ""))?;
+        // Refused before the backup and the hooks when it cannot run at all.
+        self.restore_plan(&request, Some(&plan), false).await?;
+        self.start(op);
+        if request.backup_first {
+            op.phase("backup_first");
+            self.backup_before(op, &plan).await?;
+        }
+        let _alone = self.files_alone(&plan.id, &op.cancel).await?;
+        let result = async {
+            if !plan.hooks.restore_before.is_empty() {
+                op.phase("before_hook");
+                let name = &plan.hooks.restore_before;
+                self.hook(op, &plan, &repo, name, "restore_before", "", &op.cancel, HOOK_TIMEOUT)
+                    .await?;
+            }
+            op.phase("restore");
+            self.restore_runs(op, &request, Some(&plan), &repo, &target).await
+        }
+        .await;
+        if plan.hooks.restore_after.is_empty() {
+            return result;
+        }
+        op.phase("after_hook");
+        // After a cancel the hook still runs, briefly, with a token of its own.
+        let (error, limit) = match &result {
+            Ok(()) => ("", HOOK_TIMEOUT),
+            Err(OpError::Cancelled) => ("cancelled", CANCELLED_HOOK_TIMEOUT),
+            Err(err) => (err.text(), HOOK_TIMEOUT),
+        };
+        let name = &plan.hooks.restore_after;
+        let hooked = self
+            .hook(
+                op,
+                &plan,
+                &repo,
+                name,
+                "restore_after",
+                error,
+                &CancellationToken::new(),
+                limit,
+            )
+            .await;
+        // The restore's own failure is the one to tell; the hook's is in the log.
+        result.and(hooked)
+    }
+
+    /// The runs of restic a restore needs (restoring::runs, off the async threads).
+    async fn restore_plan(&self, request: &Request, plan: Option<&Plan>, make: bool) -> OpResult<Vec<restoring::Run>> {
+        let (request, plan, roots) = (request.clone(), plan.cloned(), self.store.roots.clone());
+        let runs = tokio::task::spawn_blocking(move || restoring::runs(&request, plan.as_ref(), &roots, make))
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
-        let shown = folder.to_string_lossy().into_owned();
-        op.summary(|s| {
-            s.insert("target".into(), json!(shown));
-        });
-        let mut args = vec!["restore".to_string(), "--json".into(), format!("--target={shown}")];
-        args.extend(paths.iter().filter(|p| *p != "/").map(|p| format!("--include={p}")));
-        args.extend(config::latest_filter(&snapshot, &repo.plan));
-        args.push("--".into());
-        args.push(snapshot);
-        let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
-            Some("status") => op.progress(progress_of(data)),
-            Some("summary") => op.summary(|s| {
-                for (key, value) in data.as_object().into_iter().flatten().filter(|(k, _)| *k != "message_type") {
-                    s.insert(key.clone(), value.clone());
-                }
-            }),
-            _ => {}
+        Ok(runs)
+    }
+
+    /// Back up plan and wait for it, before a restore in place writes over its files; a
+    /// backup of the plan queued or running already is waited for instead. Its snapshot goes
+    /// to the restore's summary: restoring that one in place undoes the restore.
+    async fn backup_before(self: &Arc<Self>, op: &Operation, plan: &Plan) -> OpResult<()> {
+        let failed = |text: &str| OpError::failed("restore_backup_failed", text);
+        let backup = match self.submit_backup(&plan.id).await {
+            Ok(backup) => backup,
+            Err(SubmitError::Duplicate(public)) => public
+                .get("id")
+                .and_then(Value::as_i64)
+                .and_then(|id| self.active(id))
+                .ok_or_else(|| failed("the plan's backup ended while it was asked for"))?,
+            Err(_) => return Err(failed("the backup could not be queued")),
         };
+        self.log(
+            op,
+            &format!("Waiting for a backup of the plan first (operation {})", backup.id),
+            SOURCE_RESTIC,
+        );
+        tokio::select! {
+            () = backup.finished() => {}
+            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        }
+        let (status, error, snapshot) = {
+            let state = lock(&backup.state);
+            (
+                state.row.status.clone(),
+                state.row.error.clone().unwrap_or_default(),
+                state.summary.get("snapshot_id").cloned(),
+            )
+        };
+        // A warning is a snapshot without what could not be read: said, and gone on with.
+        if status != SUCCESS && status != WARNING {
+            return Err(failed(&error));
+        }
+        op.summary(|s| {
+            s.insert("backup_operation".into(), json!(backup.id));
+            if let Some(snapshot) = snapshot {
+                s.insert("backup_snapshot".into(), snapshot);
+            }
+        });
+        Ok(())
+    }
+
+    /// Run restic for each run of a restore, the destination made first; the totals of the
+    /// runs go to the summary. A restore that found nothing of what was asked fails: restic
+    /// itself ends well on a path the snapshot does not hold.
+    async fn restore_runs(
+        &self,
+        op: &Operation,
+        request: &Request,
+        plan: Option<&Plan>,
+        repo: &Repo,
+        target: &Target,
+    ) -> OpResult<()> {
+        let runs = self.restore_plan(request, plan, true).await?;
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         self.start(op);
-        self.restic(op, &target, &args, Some(&mut on_json), None).await?;
+        // Set aside last, once nothing is left to wait for: the file is away from its place
+        // only while restic writes the one of the backup.
+        let mut kept: Vec<(String, String)> = Vec::new();
+        if request.keep_current {
+            let (wanted, roots) = (request.paths.clone(), self.store.roots.inplace.clone());
+            let stamp = crate::clock::utc_text("%Y%m%dT%H%M%SZ", 0);
+            kept = tokio::task::spawn_blocking(move || {
+                let mut kept = Vec::new();
+                for path in wanted {
+                    if let Some(aside) = paths::set_aside(&path, &stamp, &roots)? {
+                        kept.push((path, aside));
+                    }
+                }
+                Ok::<_, paths::PathError>(kept)
+            })
+            .await
+            .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
+            for (_, aside) in &kept {
+                self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_RESTIC);
+            }
+        }
+        let result = self.restore_restic(op, request, repo, target, &runs).await;
+        // A restore that failed and left nothing where a file was set aside: the file goes
+        // back to its place (never over what restic wrote).
+        if result.is_err() && !kept.is_empty() {
+            let (back, beside) = tokio::task::spawn_blocking(move || {
+                kept.into_iter()
+                    .partition::<Vec<_>, _>(|(path, aside)| paths::put_back_aside(aside, path))
+            })
+            .await
+            .unwrap_or_default();
+            for (path, _) in &back {
+                self.log(
+                    op,
+                    &format!("Nothing was restored: {path} is back in its place"),
+                    SOURCE_RESTIC,
+                );
+            }
+            kept = beside;
+        }
+        if !kept.is_empty() {
+            let names: Vec<&String> = kept.iter().map(|(_, aside)| aside).collect();
+            op.summary(|s| {
+                s.insert("kept".into(), json!(names));
+            });
+        }
+        result
+    }
+
+    /// Run restic for each run of a restore, its numbers summed in the summary; a restore
+    /// that found nothing to write, leave or delete is a failure.
+    async fn restore_restic(
+        &self,
+        op: &Operation,
+        request: &Request,
+        repo: &Repo,
+        target: &Target,
+        runs: &[restoring::Run],
+    ) -> OpResult<()> {
+        let mut totals: Map<String, Value> = Map::new();
+        for run in runs {
+            let args = run.args(&request.snapshot, &repo.plan, false);
+            let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+                Some("status") => op.progress(progress_of(data)),
+                Some("summary") => {
+                    for (key, value) in data.as_object().into_iter().flatten() {
+                        if let Some(count) = value.as_u64() {
+                            let sum = totals.get(key).and_then(Value::as_u64).unwrap_or(0).saturating_add(count);
+                            totals.insert(key.clone(), json!(sum));
+                        }
+                    }
+                }
+                _ => {}
+            };
+            self.restic(op, target, &args, Some(&mut on_json), None).await?;
+        }
+        let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
+        let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") == 0;
+        op.summary(|s| s.extend(totals));
+        if nothing {
+            return Err(OpError::failed("restore_nothing", &request.paths.join(", ")));
+        }
         Ok(())
     }
 

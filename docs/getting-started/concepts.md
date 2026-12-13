@@ -101,7 +101,7 @@ in the history (Activity):
 | Prune | Frees the space of removed snapshots; locks the repository |
 | Check | Proves the repository is sound; may read a slice of the data each time |
 | Restore test | Restores a few random files of the newest snapshot aside and compares them with the source |
-| Restore | Writes files of a snapshot into a new folder |
+| Restore | Writes files of a snapshot into a new folder or, where root allows it, into a folder chosen or back where they were |
 | Size | Measures the repository |
 | Unlock | Removes stale locks |
 | Key change, recovery key | Changes a repository's keys |
@@ -137,7 +137,7 @@ People and API tokens have one or more roles. Everyone sees what a viewer sees.
 |---|---|
 | Viewer | See plans, storages, operations, logs, the dashboard and the report; never a secret or a backed-up file |
 | Operator | Also run backups, checks, tests and maintenance; cancel operations; pin snapshots; keep snapshots waiting to be deleted |
-| Restorer | Also browse the files of the backups, download them, and restore them (always into a new folder) |
+| Restorer | Also browse the files of the backups, download them, and restore them: into a new folder, or over existing files where root allows it (with the password again) |
 | Admin | Everything: plans, storages, settings, keys, people and tokens |
 
 See [People, sign-in, tokens](../admin/people-and-sign-in.md).
@@ -165,8 +165,8 @@ Switching hides options, never resets them: nothing is lost.
 - The same binary also has a **command line**: `quickrest config check`, `quickrest config
   export`, `quickrest update`, `quickrest --version` (see [Command line](../reference/cli.md)).
 
-**The environment sets the limits, not the page**: `BACKUP_ROOTS`, `RESTORE_ROOTS` and
-`REPO_ROOTS` say which folders the core may read and write. See
+**The environment sets the limits, not the page**: `BACKUP_ROOTS`, `RESTORE_ROOTS`,
+`RESTORE_INPLACE_ROOTS` and `REPO_ROOTS` say which folders the core may read and write. See
 [Architecture](../internals/architecture.md) and the [security model](../../SECURITY.md).
 
 ## Glossary
@@ -180,7 +180,8 @@ Switching hides options, never resets them: nothing is lost.
 | Four-eyes approval | Protected operations wait for a second admin's approval |
 | Global key | The default encryption key of new repositories |
 | Recovery kit | The sheet with every key, repository and storage |
-| Roots | `BACKUP_ROOTS`, `RESTORE_ROOTS`, `REPO_ROOTS`: the folders the core may use |
+| Rollback | A restore in place that also deletes what the snapshot does not hold, inside the folder chosen |
+| Roots | `BACKUP_ROOTS`, `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS`, `REPO_ROOTS`: the folders the core may use |
 | Sealed secrets | Secrets at rest encrypted with a key kept elsewhere (`SECRETS_KEY`) |
 | Staging | The local copy of a storage's folder that a plan backs up (`STAGING_DIR`) |
 | State | QuickRest's configuration and secrets, as copied, exported or brought back |

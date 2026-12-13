@@ -3465,6 +3465,36 @@ button.tag:hover {
   gap: 0.6rem;
 }
 
+.folder-field {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.folder-field input {
+  flex: 1;
+  min-width: 0;
+}
+
+.folder-picker {
+  max-height: 14rem;
+  overflow-y: auto;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+  background: var(--surface-2);
+}
+
+.folder-picker p {
+  margin: 0 0 0.3rem;
+}
+
+.folder-picker ul {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
 /* ---------------------------
    Plan editor
    --------------------------- */

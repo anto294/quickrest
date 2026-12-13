@@ -105,13 +105,18 @@ up a storage's folder or a database.
 
 ## Hooks
 
-A plan can run programs at three moments:
+A plan can run programs at five moments:
 
 | Hook | When | Its failure |
 |---|---|---|
 | Before the backup | before restic starts | stops the backup, which is reported as failed (and the failure hook runs) |
 | After a backup | after a backup that went well (with or without warnings), its retention and its copies | the operation ends as failed |
 | After a failure | after a failed or cancelled backup (a failed before hook included) | written in the log; the operation stays failed |
+| Before a restore in place | before a restore writes files back [where they were](restore.md#restore) (after its own backup, when one is taken first) | stops the restore: nothing is written (the hook after it still runs) |
+| After a restore in place | after that restore, whether it went well, failed or was cancelled | the restore ends as failed; when it had failed already, its own error stays |
+
+The two restore hooks are for what must not run while its files are replaced: stop a service
+before, start it again after. They do not run for a restore into a folder.
 
 ### Where hooks come from
 
@@ -138,18 +143,18 @@ No arguments, no shell, an empty environment except:
 
 | Variable | Value |
 |---|---|
-| `QUICKREST_EVENT` | `before`, `after` or `failure` |
+| `QUICKREST_EVENT` | `before`, `after`, `failure`, `restore_before` or `restore_after` |
 | `QUICKREST_PLAN_ID` | the plan's ID |
 | `QUICKREST_PLAN_NAME` | the plan's name |
 | `QUICKREST_REPO_NAME` | the repository's name |
 | `QUICKREST_OPERATION_ID` | the operation's number in Activity |
 | `QUICKREST_STATUS` | the operation's status so far |
 | `QUICKREST_SNAPSHOT_ID` | the new snapshot's ID (after a backup), else empty |
-| `QUICKREST_ERROR` | the error (after a failure), with secrets masked, at most 2,000 characters |
+| `QUICKREST_ERROR` | the error (after a failure, or after a restore in place that failed; `cancelled` when it was cancelled), with secrets masked, at most 2,000 characters |
 | `PATH`, `LANG` | the service's `PATH`, and `C.UTF-8` |
 
-A hook may run for 15 minutes at most; after a cancel, the failure hook still runs, for one
-minute at most. Its output goes to the operation's log (source **Hooks**).
+A hook may run for 15 minutes at most; after a cancel, the failure hook and the hook after a
+restore still run, for one minute at most. Its output goes to the operation's log (source **Hooks**).
 
 ### Example: a consistent copy of an SQLite database
 

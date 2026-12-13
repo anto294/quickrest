@@ -513,6 +513,7 @@ function generalPane(pane) {
       facts([
         ["BACKUP_ROOTS", roots.backup.join(", ") || "—"],
         ["RESTORE_ROOTS", roots.restore.join(", ") || "—"],
+        ["RESTORE_INPLACE_ROOTS", (roots.inplace || []).join(", ") || "—"],
         ["REPO_ROOTS", roots.repo.join(", ") || "—"],
         [t("settings.host"), STATE.config.host],
         ["PROTECT_SNAPSHOTS", STATE.config.protect ? t("value.on") : t("value.off")],

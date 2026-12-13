@@ -36,6 +36,8 @@ impl Engine {
         }
         let (repo, mut target) = self.repo(&plan.id)?;
         target.low_priority = plan.low_priority;
+        // Waits while a restore puts the plan's files back in place.
+        let _files = self.files_shared(&plan.id, &op.cancel).await?;
         self.prepare_backup(op, &plan).await;
         let health = self.store.vault().healthcheck_url(&plan.id).to_string();
         self.ping(op, &health, "start", "").await;

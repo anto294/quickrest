@@ -35,6 +35,10 @@ function approvalWhat(a) {
   if (what === "repos" && sub === "snapshots" && more === "unpin") return named("unpin", { repo: repo(id) });
   if (what === "repos" && sub === "snapshots" && more === "adopt") return named("adopt", { repo: repo(id) });
   if (what === "repos" && sub === "maintain") return named("maintain", { repo: repo(id) });
+  if (what === "repos" && sub === "restore" && !more) {
+    const existing = t(`restore.existing_${["keep", "newer", "replace", "rollback"].includes(body.existing) ? body.existing : "keep"}`);
+    return body.into === "folder" ? named("restore_folder", { repo: repo(id), folder: body.folder || "?", existing }) : named("restore", { repo: repo(id), existing });
+  }
   if (what === "plans" && sub === "command") return named("command", { plan: planName(id) || id, args: (body.args || []).join(" ") });
   if (what === "plans" && id && !sub && a.method === "PUT") return named("plan", { plan: planName(id) || id });
   if (what === "recovery-kit") return named("kit");

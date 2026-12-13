@@ -384,26 +384,6 @@ async function showDiff(repo, older, newer) {
     truncated ? el("p", { class: "warning small", text: t("snapshot.diff_truncated") }) : null));
 }
 
-// Restore what paths() gives of a snapshot into a new folder under a RESTORE_ROOTS: the
-// folder, its name, and the button; done() runs once the restore is queued.
-function restoreBox(repo, snap, paths, done = closeDialog) {
-  const roots = STATE.config.roots.restore;
-  const rootSelect = select(roots.map((r) => [r, r]), roots[0]);
-  const nameInput = textInput(`restore-${snap.short_id}`);
-  const error = el("p", { class: "error", role: "alert" });
-  return el("div", { class: "restore-box" },
-    el("h3", { text: t("restore.title") }),
-    roots.length
-      ? el("div", { class: "grid-fields" }, field(t("restore.root"), rootSelect), field(t("restore.name"), nameInput, t("restore.help")))
-      : el("p", { class: "muted", text: t("check.roots_unset", { name: "RESTORE_ROOTS" }) }),
-    error,
-    roots.length ? el("div", { class: "actions" }, button(t("action.restore"), async () => {
-      const result = await queue(`/api/v1/repos/${repo}/restore`, { snapshot: snap.id, paths: paths(), root: rootSelect.value, name: nameInput.value });
-      if (result.ok) done();
-      else error.textContent = errorText(result.data);
-    }, "", "restore")) : null);
-}
-
 // One folder of a snapshot in the dialog: open folders, download files or folders, restore what is chosen.
 async function browseSnapshot(repo, plan, snap, path) {
   const answer = await api("GET", `/api/v1/repos/${repo}/ls?snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(path)}`);
@@ -412,18 +392,27 @@ async function browseSnapshot(repo, plan, snap, path) {
     return;
   }
   const chosen = new Set();
+  const kinds = new Map(answer.data.entries.map((entry) => [entry.path, entry.type]));
   const parent = path === "/" ? null : path.replace(/\/[^/]+\/?$/, "") || "/";
+  // One file ticked alone can be kept beside the one restored in its place.
+  const oneFile = () => chosen.size === 1 && kinds.get([...chosen][0]) !== "dir";
+  const restore = restoreBox(repo, snap, () => (chosen.size ? [...chosen] : [path]), closeDialog, { oneFile });
+  const tick = (entry, on) => {
+    if (on) chosen.add(entry.path);
+    else chosen.delete(entry.path);
+    restore.changed();
+  };
+  const putBack = (entry) => (canPutBack(repo, entry.path) ? button(t("action.put_back"), () => putBackDialog(repo, snap, entry.path, entry.type !== "dir"), "link small") : null);
   const download = (entry, archive) => {
     const query = `snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(entry.path)}${archive ? `&archive=${archive}` : ""}`;
     return el("a", { href: `/api/v1/repos/${repo}/download?${query}`, download: "", class: "small" }, archive ? archive.toUpperCase() : t("action.download"));
   };
   const rows = answer.data.entries.map((entry) => el("tr", {},
-    el("td", {}, el("input", { type: "checkbox", "aria-label": entry.name, onchange: (e) => (e.target.checked ? chosen.add(entry.path) : chosen.delete(entry.path)) })),
+    el("td", {}, el("input", { type: "checkbox", "aria-label": entry.name, onchange: (e) => tick(entry, e.target.checked) })),
     el("td", {}, entry.type === "dir" ? button(entry.name, () => browseSnapshot(repo, plan, snap, entry.path), "link", "folder") : el("span", { class: "file" }, icon("file"), entry.name)),
     el("td", { text: entry.type === "dir" ? "" : bytes(entry.size) }),
     el("td", { class: "small muted", text: entry.mtime ? new Date(entry.mtime).toLocaleString(I18N.locale, { dateStyle: "short", timeStyle: "short" }) : "" }),
-    el("td", { class: "row-actions" }, entry.type === "dir" ? [download(entry, "zip"), " ", download(entry, "tar")] : download(entry, ""))));
-  const restore = restoreBox(repo, snap, () => (chosen.size ? [...chosen] : [path]));
+    el("td", { class: "row-actions" }, entry.type === "dir" ? [download(entry, "zip"), " ", download(entry, "tar")] : download(entry, ""), " ", putBack(entry))));
   const crumbs = el("nav", { class: "path-crumbs" }, button("/", () => browseSnapshot(repo, plan, snap, "/"), "link"));
   let walked = "";
   for (const part of path.split("/").filter(Boolean)) {
