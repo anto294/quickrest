@@ -1747,8 +1747,8 @@ async fn follow_parent(parent: u32, log: Log, stop: tokio_util::sync::Cancellati
             () = stop.cancelled() => return,
             _ = ticks.tick() => {
                 if std::os::unix::process::parent_id() != parent {
-                    log("the core that started the gateway is gone: stopping");
                     stop.cancel();
+                    log("the core that started the gateway is gone: stopping");
                     return;
                 }
             }
