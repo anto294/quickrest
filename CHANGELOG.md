@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- The README's screenshots are in the dark theme, and its first lines say who QuickRest is meant for: everyone, from a single server to a company.
+
+### Fixed
+
+- Updating the `.deb` from 0.3.2 or older printed `dpkg: warning: unable to delete old directory '/etc/quickrest': Directory not empty`. Nothing was wrong or lost: the package no longer held the folder of the settings, only left it in place. The folder is the package's again.
+
 ## [0.3.3] - 2026-12-13
 
 ### Added

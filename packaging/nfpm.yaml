@@ -69,6 +69,13 @@ contents:
     type: config|noreplace
     file_info: {mode: 0600}
     packager: archlinux
+  # The folder is still the .deb's own, though the file in it is not: dpkg would else try
+  # to remove it at the update from a version that shipped the file, and warn that it is
+  # not empty.
+  - dst: /etc/quickrest
+    type: dir
+    file_info: {mode: 0755}
+    packager: deb
   - src: packaging/env.example
     dst: /usr/share/quickrest/env.example
     file_info: {mode: 0644}

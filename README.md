@@ -23,8 +23,8 @@
 Secure backups with [restic](https://restic.net) and [rclone](https://rclone.org), run from a
 **web UI**, an **HTTP API** and a **command line**. One static Rust binary with restic and
 rclone built in, built security first: when convenience and safety disagree, safety wins.
-Made for a homelab and for a company alike: guided when you want it, every option when you
-need it.
+Meant to be safe for everyone, from a single server to a company: guided when you want it,
+every option when you need it.
 
 <p align="center">
   <img src="img/screenshots/dashboard.png" alt="The quickrest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
@@ -62,8 +62,8 @@ copy per release, or in [docs/](docs/README.md).
   saved in the repositories, so a lost machine comes back from its backups.
 - **Configuration as code**: plans, storages and settings from a YAML file in git, deployed
   with Ansible, checked first with `quickrest config check`. → [Configuration as code](docs/admin/config-as-code.md)
-- **Basic or advanced mode**: the essentials for a homelab, every option for a company, and
-  nothing lost when switching.
+- **Basic or advanced mode**: the essentials only, or every option, and nothing lost when
+  switching.
 
 What is planned next is in the [roadmap](docs/project/roadmap.md).
 
