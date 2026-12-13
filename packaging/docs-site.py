@@ -45,6 +45,9 @@ from pathlib import Path
 # The site's files copied as they are, from the working tree: (from the repository, to the site).
 ASSETS = [("web/logo.svg", "logo.svg"), ("web/favicon.svg", "favicon.svg"), ("packaging/docs.css", "docs.css")]
 
+# The name the site shows: in its titles, beside its logo and at the foot of each page.
+NAME = "QuickRest"
+
 # The pictures of the repository a page may show, by their ending; anything else is not copied.
 PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
 
@@ -426,7 +429,7 @@ def notice(version: Version, latest: Version | None, up: str, page_name: str) ->
         )
     else:
         text = (
-            f"This is the documentation of quickrest {html.escape(version.label)}, an older release. "
+            f"This is the documentation of {NAME} {html.escape(version.label)}, an older release. "
             f'The latest is {html.escape(latest.label)}: <a href="{target}">see this page there</a>.'
         )
     return f'<div class="markdown-alert markdown-alert-note version-note"><p>{text}</p></div>'
@@ -451,13 +454,13 @@ def page(
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{CSP}">
 <meta name="referrer" content="no-referrer">
-<title>{html.escape(title)} · quickrest {html.escape(version.label)}</title>
+<title>{html.escape(title)} · {NAME} {html.escape(version.label)}</title>
 <link rel="icon" href="{up}favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="{up}docs.css">
 </head>
 <body>
 <header>
-<a class="brand" href="index.html"><img src="{up}logo.svg" alt="" width="28" height="28"><span>quickrest</span></a>
+<a class="brand" href="index.html"><img src="{up}logo.svg" alt="" width="28" height="28"><span>{NAME}</span></a>
 {switcher(version, versions, up, item["page"])}
 <a class="github" href="https://github.com/{repo}">GitHub</a>
 </header>
@@ -470,7 +473,7 @@ def page(
 </main>
 {contents(headings)}
 </div>
-<footer>quickrest {html.escape(version.label)}{stamp} · <a href="{html.escape(source, quote=True)}">Source of this page</a> · GPL-3.0-or-later</footer>
+<footer>{NAME} {html.escape(version.label)}{stamp} · <a href="{html.escape(source, quote=True)}">Source of this page</a> · GPL-3.0-or-later</footer>
 </body>
 </html>
 """
@@ -498,13 +501,13 @@ def versions_page(versions: list[Version], latest: Version | None, repo: str) ->
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{CSP}">
 <meta name="referrer" content="no-referrer">
-<title>Every version · quickrest</title>
+<title>Every version · {NAME}</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="docs.css">
 </head>
 <body>
 <header>
-<a class="brand" href="index.html"><img src="logo.svg" alt="" width="28" height="28"><span>quickrest</span></a>
+<a class="brand" href="index.html"><img src="logo.svg" alt="" width="28" height="28"><span>{NAME}</span></a>
 <a class="github" href="https://github.com/{repo}">GitHub</a>
 </header>
 <div class="layout single">
@@ -533,7 +536,7 @@ def write_version(
     for item in version.pages.values():
         text = version.tree.read(item["file"]) or ""
         content = alerts(uncamo(relink(pictures(renderer.render(text), item["file"], version), item["file"], repo, version)))
-        title = "quickrest" if item["page"] == "index" else item["title"]
+        title = NAME if item["page"] == "index" else item["title"]
         (folder / f"{item['page']}.html").write_text(page(title, version, versions, latest, item, content, repo))
     for name, data in version.pictures.items():
         target = folder / PICTURE_FOLDER / name
