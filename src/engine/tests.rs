@@ -1463,6 +1463,18 @@ async fn retries_and_cancels() {
     drop(held);
     assert_eq!(op.status(), CANCELLED);
     assert!(!engine.cancel(op.id).await);
+    // Two of the same asked at the same instant (two clicks, a schedule and a click): one is
+    // queued, the other is told of it.
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let (first, second) = tokio::join!(
+        engine.submit(BACKUP, &repo, Some(&plan), "manual", Value::Null),
+        engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+    );
+    let op = first.unwrap();
+    assert!(matches!(second, Err(SubmitError::Duplicate(found)) if found["id"] == op.id));
+    assert_eq!(engine.active_count(), 1);
+    assert!(engine.cancel(op.id).await);
+    drop(held);
     // A random start delay: queued, with when it starts, until a cancel.
     let op = engine
         .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))

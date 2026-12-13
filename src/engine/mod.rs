@@ -474,6 +474,9 @@ pub struct Engine {
     delay_forced: OnceLock<i64>,
     /// The queued and running operations.
     active: Mutex<BTreeMap<i64, Arc<Operation>>>,
+    /// Held while an operation is queued, from the look for one like it to its place among the
+    /// active ones: two of the same asked at the same instant are one, and the other is told.
+    submitting: tokio::sync::Mutex<()>,
     /// The lock of each repository.
     locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
     /// The lock of each plan's files: shared by its backups, held alone by a restore that
@@ -551,6 +554,7 @@ impl Engine {
             deletions,
             delay_forced: OnceLock::new(),
             active: Mutex::new(BTreeMap::new()),
+            submitting: tokio::sync::Mutex::new(()),
             locks: Mutex::new(HashMap::new()),
             files: Mutex::new(HashMap::new()),
             slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
@@ -785,6 +789,8 @@ impl Engine {
         if self.held.load(Ordering::SeqCst) {
             return Err(SubmitError::Held);
         }
+        // Its row is written between the look and the insert: one submission at a time.
+        let _one = self.submitting.lock().await;
         if kind != RESTORE {
             let active = lock(&self.active);
             if let Some(op) = active
