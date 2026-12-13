@@ -11,8 +11,13 @@
 >
 > Feedback and bug reports are welcome.
 
-[![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/anto294/quickrest?sort=semver)](https://github.com/anto294/quickrest/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/anto294/quickrest/total)](https://github.com/anto294/quickrest/releases)
+[![Container pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fanto294.github.io%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
+[![Stars](https://img.shields.io/github/stars/anto294/quickrest?style=flat)](https://github.com/anto294/quickrest/stargazers)
 [![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)
+[![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)
 
 Secure backups with [restic](https://restic.net) and [rclone](https://rclone.org), run from a
@@ -125,6 +130,12 @@ them, and how to verify a download: [Install](docs/getting-started/install.md). 
 ## Contributing
 
 How to propose a change, what it must meet, and how to build and test: [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## Support the project
+
+quickrest is free software, made in spare time. If it is useful to you, the simplest way to say
+so is to ⭐ **star the repository**: it helps others find it. To support its development, use
+the **Sponsor** button of the [repository](https://github.com/anto294/quickrest), or [buy me a coffee](https://buymeacoffee.com/anto294).
 
 ## Reporting a vulnerability
 

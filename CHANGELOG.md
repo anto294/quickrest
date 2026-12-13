@@ -8,12 +8,15 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - Documentation, written out in full and sorted by what you want to do: Getting started (concepts, install, first steps), Guide (storages, plans, schedules and retention, databases and snapshots and hooks, restore, monitoring), Administration (people and sign-in, safeguards, keys and recovery, network and HTTPS, configuration as code, updates, troubleshooting) and Reference (every environment variable, the command line, every API route with the role it needs, metrics and webhooks and hooks, files and paths, every limit and default). Five variables the README never named are documented: `WEBUI_HOST`, `BACKUP_HOST`, `CACHE_DIR`, `RESTIC_HOME`, `WEBUI_RESET_2FA`.
 - The documentation site keeps one copy per release, as it was published (`/v0.3.1/` and the others), and `dev/` for main; its top shows the latest release. Each page has the sections at its side, its own headings at the other, a version picker, a note on the development and older versions, and the date it last changed; `versions.html` lists them all. Still no script.
+- The count of pulls of the container image, which GitHub shows only on the package's page, is read there once a day by the Pages workflow (`packaging/pulls-badge.py`) and served as `badges/pulls.json` for the README's badge: no service but shields.io reads it.
+- A Sponsor button on the repository page and a *Support the project* section in the README, both to Buy Me a Coffee.
 - End-to-end test of single sign-on against a real provider: CI starts Keycloak (pinned to its digest) with a realm of three people, and the page signs in through it. An admin of the provider's admins group gets the admin role, a viewer is refused a change by the core, and someone no rule names signs in at the provider but is refused by QuickRest.
 
 ### Changed
 
 - quickrest is described as what it is: secure backups with restic and rclone, run from a web UI, an HTTP API and a command line (the README, the packages, the image, the service). The README is shorter and leads to the documentation; the development commands moved to CONTRIBUTING.md.
 - The APT instructions use the suite `noble` everywhere: the packages hold static binaries, so it serves Debian and its derivatives as well as Ubuntu. The README's way, the machine's own codename, found no suite on Debian.
+- The README's badges show the latest release, the downloads, the pulls of the container image, the stars and the OpenSSF Scorecard, besides CI, the license and the status.
 - The documents of `docs/` moved into folders by category (`docs/guide/storages.md`, `docs/admin/config-as-code.md`, `docs/internals/decisions.md`…); `docs/site.json` lists the site's pages and sections.
 
 ### Fixed
