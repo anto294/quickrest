@@ -137,3 +137,32 @@ pub const HEADER_APPROVER: &str = "x-quickrest-approved-by";
 pub const APPROVAL_NOTICE_PATH: &str = "/api/v1/approvals/notice";
 /// Set by the gateway on a request whose password (and code) it checked just now.
 pub const HEADER_REAUTH: &str = "x-quickrest-reauth";
+
+// ---------------------------
+//   Tests
+// ---------------------------
+#[cfg(test)]
+mod tests {
+    /// The install guide names the files of this very release: one made without updating it
+    /// would tell people to install the release before.
+    #[test]
+    fn install_guide_names_this_version() {
+        let version = env!("CARGO_PKG_VERSION");
+        let guide = include_str!("../docs/getting-started/install.md");
+        for name in [
+            format!("quickrest_{version}-1_amd64.deb"),
+            format!("quickrest-{version}-1.x86_64.rpm"),
+            format!("quickrest-{version}-1-x86_64.pkg.tar.zst"),
+            format!("quickrest-v{version}-linux-x86_64.tar.gz"),
+            format!("get.sh v{version}"),
+            format!("quickrest:{version}"),
+        ] {
+            assert!(guide.contains(&name), "docs/getting-started/install.md does not name {name}");
+        }
+        // And no file of another release.
+        let other = regex::Regex::new(r"quickrest[_-]v?(\d+\.\d+\.\d+)").unwrap();
+        for found in other.captures_iter(guide) {
+            assert_eq!(&found[1], version, "docs/getting-started/install.md names {}", &found[0]);
+        }
+    }
+}
