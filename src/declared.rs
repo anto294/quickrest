@@ -1318,6 +1318,8 @@ mod tests {
             ("global-key", "a-global-key-of-enough-length"),
         ] {
             std::fs::write(secrets_dir.join(name), value).unwrap();
+            // Its owner's alone, whatever the umask of the machine running the tests (002 on Debian).
+            std::fs::set_permissions(secrets_dir.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let text = text.replace("/etc/quickrest/secrets/", &format!("{}/", secrets_dir.display()));
         let secrets = Secrets {
