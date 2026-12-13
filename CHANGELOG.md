@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-13
+
 ### Added
 
 - A restore has three destinations, in one dialog: **a new folder** as before (a name is now proposed, so nothing must be typed), **a folder you choose** (browsed or typed, made if it is not there), and **where the files were**. The last two write over existing files and are closed until root names the folders allowed in `RESTORE_INPLACE_ROOTS` (unset by default; `RESTORE_ROOTS` still means new folders only). A choice that is closed is shown with the exact line to add to `/etc/quickrest/env`.
@@ -332,7 +334,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/anto294/quickrest/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/anto294/quickrest/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/anto294/quickrest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/anto294/quickrest/compare/v0.3.0...v0.3.1
