@@ -144,6 +144,7 @@ function storageForm(kind, existing, onsaved) {
   let location = null;
   let providerSelect = null;
   let disk = null;
+  let hostKeys = null;
   if (storage.kind === "local") {
     location = textInput(storage.location, { class: "mono", placeholder: `${STATE.config.roots.repo[0] || "/backups"}/…` });
     // A disk plugged in when needed: the disk first, then the folder it is mounted at.
@@ -174,7 +175,8 @@ function storageForm(kind, existing, onsaved) {
         optionsBox.append(el("p", { class: "muted", text: t("storage.pick_provider") }));
         return;
       }
-      const all = optionsFor(backend, provider);
+      // An SFTP server's keys have a part of their own (hostKeyPart), not a line of text.
+      const all = optionsFor(backend, provider).filter((o) => !(backend.type === "sftp" && o.name === "host_keys"));
       // A login token (Jottacloud) signs in from the page; other OAuth services need rclone authorize.
       if (all.some((o) => o.name === "login_token")) optionsBox.append(banner("info", t("storage.login_token_help")));
       else if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
@@ -215,6 +217,12 @@ function storageForm(kind, existing, onsaved) {
     }
     root.append(optionsBox);
     drawOptions();
+    // The key an SFTP server proves itself with: right under its address and login, always
+    // shown, since nothing connects without one.
+    if (kind.type === "sftp") {
+      hostKeys = hostKeyPart(storage, () => ({ host: controls.host ? controls.host.value_() : "", port: controls.port ? controls.port.value_() : "" }));
+      root.append(hostKeys.node);
+    }
   }
   const concurrent = numberInput(storage.max_concurrent, 1, 64);
   const up = numberInput(storage.limit_upload, 0, 10000000);
@@ -250,7 +258,9 @@ function storageForm(kind, existing, onsaved) {
   const lan = storage.kind === "rest" || (isRclone && ["sftp", "ftp", "smb", "webdav", "nfs"].includes(kind.type));
   if (lan && shownOption(!storage.wake_mac)) root.append(wake);
   // The certificates the server is trusted by besides the public authorities (none for a folder).
-  const certs = storage.kind === "local" ? null : certificatePart(storage, () => (location ? location.value.trim() : ""));
+  // SFTP has no certificate: its server proves itself with its host key.
+  const noCerts = storage.kind === "local" || (isRclone && kind.type === "sftp" && !storage.ca_cert);
+  const certs = noCerts ? null : certificatePart(storage, () => (location ? location.value.trim() : ""));
   // A REST server at https always shows it: a self-signed certificate is common at home.
   if (certs && (storage.kind === "rest" || shownOption(!storage.ca_cert))) root.append(certs.node);
   // Append-only: the server keeps what it got, so a stolen password or a ransomware on this
@@ -293,6 +303,7 @@ function storageForm(kind, existing, onsaved) {
         const value = control.value_();
         if (value) documentToSend.options[key] = value;
       }
+      if (hostKeys && hostKeys.value()) documentToSend.options.host_keys = hostKeys.value();
     }
     for (const [key, control] of Object.entries(secretControls)) {
       const value = control.value_();
@@ -516,6 +527,93 @@ function certificatePart(storage, address) {
   node.open = Boolean(pem);
   draw(storage.ca_certs || []);
   return { node, value: () => pem };
+}
+
+// ---------------------------
+//   Host keys of an SFTP server
+// ---------------------------
+
+// The file of an OpenSSH server holding its public key of each type.
+const HOST_KEY_FILES = { "ssh-ed25519": "ssh_host_ed25519_key.pub", "ssh-rsa": "ssh_host_rsa_key.pub" };
+
+// One key: its type and its fingerprint, as `ssh-keygen -l` prints it on the server.
+function hostKeyRow(info) {
+  return el("div", { class: "cert-row" },
+    el("div", { class: "cert-head" }, icon("key"), el("strong", { text: info.kind })),
+    el("code", { class: "mono small cert-print", text: info.sha256 }));
+}
+
+// The keys an SFTP storage's server may show: listed, taken from the server (trusted only
+// once the user compared the fingerprint), pasted, or taken away. server() is the host and
+// port now in the form. value() gives the text to save as the host_keys option.
+function hostKeyPart(storage, server) {
+  let keys = (storage.options || {}).host_keys || "";
+  const list = el("div", { class: "stack-tight" });
+  const pending = el("div", { class: "stack-tight" });
+  const errorBox = el("p", { class: "error", role: "alert" });
+  const text = el("textarea", { class: "mono small", rows: "4", spellcheck: "false", placeholder: "nas.lan ssh-ed25519 AAAAC3NzaC1lZDI1NTE5…" });
+  const draw = (infos) => {
+    clear(list);
+    // Without a key of its own, a saved storage is checked against known_hosts, as before.
+    if (!keys) list.append(el("p", { class: "muted small", text: t(storage.id ? "hostkey.none_saved" : "hostkey.none") }));
+    for (const info of infos) list.append(hostKeyRow(info));
+    remove.hidden = !keys;
+  };
+  // Keep what the core answered: the keys written again, and what to show of each.
+  const keep = (data) => {
+    keys = data.keys;
+    text.value = "";
+    clear(pending);
+    draw(data.list);
+  };
+  const fetchIt = button(t("hostkey.fetch"), async () => {
+    errorBox.textContent = "";
+    clear(pending);
+    const { host, port } = server();
+    if (!host) {
+      errorBox.textContent = t("hostkey.need_host");
+      return;
+    }
+    fetchIt.disabled = true;
+    const answer = await api("POST", "/api/v1/host-keys", { host, port });
+    fetchIt.disabled = false;
+    if (!answer.ok) {
+      errorBox.textContent = errorText(answer.data);
+      return;
+    }
+    // Not trusted yet: the user compares the fingerprint with the server's own first.
+    const shown = answer.data.list[0] || {};
+    const file = HOST_KEY_FILES[shown.kind] || "ssh_host_ecdsa_key.pub";
+    pending.append(banner("warning", t("hostkey.compare", { file })), ...answer.data.list.map(hostKeyRow),
+      el("div", { class: "actions" },
+        button(t("action.cancel"), () => clear(pending), "secondary small"),
+        button(t("hostkey.trust"), () => keep(answer.data), "small", "check")));
+  }, "secondary small", "download");
+  const remove = button(t("hostkey.remove"), () => {
+    keys = "";
+    clear(pending);
+    draw([]);
+  }, "secondary small", "trash");
+  // Pasted text is checked by the core, and added to the keys already there.
+  const usePasted = button(t("hostkey.use_text"), async () => {
+    errorBox.textContent = "";
+    const answer = await api("POST", "/api/v1/host-keys", { text: [keys, text.value].filter(Boolean).join("\n") });
+    if (!answer.ok) {
+      errorBox.textContent = errorText(answer.data);
+      return;
+    }
+    keep(answer.data);
+  }, "secondary small", "check");
+  const pasted = more(t("hostkey.paste"), t("hostkey.paste_help"), text, el("div", { class: "actions" }, usePasted));
+  const node = named("options.host_keys", el("div", { class: "stack-tight" },
+    el("h3", { text: t("hostkey.title") }),
+    el("p", { class: "muted small", text: t("hostkey.help") }),
+    list,
+    el("div", { class: "actions" }, fetchIt, remove),
+    pending, errorBox,
+    pasted));
+  draw(storage.host_key_list || []);
+  return { node, value: () => keys };
 }
 
 // ---------------------------

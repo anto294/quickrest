@@ -8,6 +8,9 @@ if ! getent passwd quickrest >/dev/null; then
     useradd --system --user-group --no-create-home --home-dir /nonexistent \
         --shell /usr/sbin/nologin quickrest
 fi
+# The settings, where the package does not hold them itself (.deb): written from the
+# sample at the first install, and never again.
+[ -e /etc/quickrest/env ] || install -D -m 0600 /usr/share/quickrest/env.example /etc/quickrest/env
 chmod 0600 /etc/quickrest/env
 install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
 # The log: root writes, the log readers' group (adm) reads, logrotate archives.

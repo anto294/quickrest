@@ -437,6 +437,10 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
     if !parts.store.roots.restore.iter().any(|r| r == root) {
         return error(400, "restore_outside_roots");
     }
+    // Refused here and now; the engine checks it again where it makes the folder.
+    if !crate::paths::restore_name(name.trim()) {
+        return error(400, "restore_name_invalid");
+    }
     let params = json!({"snapshot": snapshot, "paths": paths, "root": root, "name": name.trim()});
     submit(parts, RESTORE, &id, None, params).await
 }

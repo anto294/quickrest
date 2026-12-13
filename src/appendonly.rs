@@ -1,7 +1,8 @@
 //! Append-only storages: whether a REST server refuses deletions, asked without deleting
 //! anything. The question is the DELETE of a key that no repository holds (a random name of
 //! 64 hex digits): a server started with --append-only refuses it (403) before it looks for
-//! the file, any other answers that it is not there (404).
+//! the file; any other deletes what is not there, and says so (404) or that it is done (200
+//! or 204: restic's rest-server takes a file already gone as deleted).
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,7 +88,7 @@ pub async fn probe(location: &str, pem: &str, login: &Login) -> Result<bool, (St
         .unwrap_or_else(|_| Err(("test_timeout".into(), String::new())))?;
     match status {
         StatusCode::FORBIDDEN => Ok(true),
-        StatusCode::NOT_FOUND => Ok(false),
+        StatusCode::NOT_FOUND | StatusCode::OK | StatusCode::NO_CONTENT => Ok(false),
         StatusCode::UNAUTHORIZED => Err(("storage_auth".into(), String::new())),
         other => Err(("append_only_unknown".into(), other.to_string())),
     }
@@ -165,8 +166,11 @@ pub(crate) mod tests {
             request.to_ascii_lowercase().contains("authorization: basic bwu6c2vjcmv0"),
             "{request}"
         );
-        let (address, _) = server(404).await;
-        assert_eq!(probe(&address, "", &Login::default()).await, Ok(false));
+        // A server that deletes: "not there", or "done" as restic's rest-server answers.
+        for status in [404, 200, 204] {
+            let (address, _) = server(status).await;
+            assert_eq!(probe(&address, "", &Login::default()).await, Ok(false), "{status}");
+        }
         let (address, _) = server(401).await;
         assert_eq!(probe(&address, "", &login).await.unwrap_err().0, "storage_auth");
         let (address, _) = server(500).await;

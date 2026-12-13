@@ -1095,7 +1095,8 @@ async fn security_headers(request: Request, next: Next) -> Response {
 ///
 /// A page gets https.html, whose script sends the browser to the same address over HTTPS,
 /// built from the browser's own location: the server never builds a redirect from the
-/// Host header, which the client sets. The API and /metrics answer 403 https_required. No
+/// Host header, which the client sets; a browser already on HTTPS (a proxy that does not
+/// send X-Forwarded-Proto) is told so and stays. The API and /metrics answer 403 https_required. No
 /// Strict-Transport-Security: with a self-signed certificate it would turn the warning a
 /// browser lets you pass into an error it does not.
 async fn https_only(State(gateway): State<Arc<Gateway>>, request: Request, next: Next) -> Response {

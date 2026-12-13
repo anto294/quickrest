@@ -110,6 +110,9 @@ jobs:
           test -s "$RUNNER_TEMP/site/index.html"
           test -s "$RUNNER_TEMP/site/dev/index.html"
           test -s "$RUNNER_TEMP/site/versions.html"
+          # The README's screenshots are in the site, and its first page shows them from there.
+          test -s "$RUNNER_TEMP/site/dev/pictures/img/screenshots/dashboard.png"
+          grep -q 'src="pictures/img/screenshots/dashboard.png"' "$RUNNER_TEMP/site/dev/index.html"
           for tag in $(git tag --list 'v[0-9]*.[0-9]*.[0-9]*'); do
             test -s "$RUNNER_TEMP/site/$tag/index.html" || { echo "::error::No copy of the documentation for $tag"; exit 1; }
           done
@@ -146,7 +149,15 @@ jobs:
           systemd-analyze verify /usr/lib/systemd/system/quickrest-update.path /usr/lib/systemd/system/quickrest-update.service
           test "$(stat -c '%a %G' /var/log/quickrest)" = "750 adm"
           sudo logrotate --debug /etc/logrotate.d/quickrest
+          # The settings are the admin's: an update keeps them, asks nothing and leaves no
+          # second file, since the package does not hold /etc/quickrest/env.
+          sudo grep -q '^FORCE_HTTPS=true$' /etc/quickrest/env
+          echo '# edited here' | sudo tee -a /etc/quickrest/env >/dev/null
           sudo apt-get install -y --reinstall "./$deb"
+          sudo grep -q '^# edited here$' /etc/quickrest/env
+          test "$(stat -c %a /etc/quickrest/env)" = 600
+          test -z "$(sudo find /etc/quickrest -name 'env.dpkg-*')"
+          ! dpkg-query -W -f='${Conffiles}' quickrest | grep -q /etc/quickrest/env
           sudo apt-get purge -y quickrest
           ! id quickrest
           test ! -e /etc/quickrest

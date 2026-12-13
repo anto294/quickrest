@@ -102,8 +102,9 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
 // ---------------------------
 /// Whether a REST server refuses deletions as its storage says: append_only_refuted when it
 /// is marked append-only and deletes, append_only_unmarked when it refuses them unmarked
-/// (each retention would fail). A server that does not tell is the storage's failure only
-/// when marked.
+/// (each retention would fail). A server that refuses the login fails the test whatever the
+/// mark (nothing else here asks it for one: no repository may exist yet); one that does not
+/// tell is the storage's failure only when marked.
 pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
     let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
     let login = crate::appendonly::Login {
@@ -113,7 +114,7 @@ pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::conf
     match crate::appendonly::probe(&storage.location, &storage.ca_cert, &login).await {
         Ok(true) if !storage.append_only => Err(("append_only_unmarked".into(), String::new())),
         Ok(false) if storage.append_only => Err(("append_only_refuted".into(), String::new())),
-        Err(failure) if storage.append_only => Err(failure),
+        Err(failure) if storage.append_only || failure.0 == "storage_auth" => Err(failure),
         _ => Ok(()),
     }
 }
@@ -301,6 +302,58 @@ pub(super) async fn post_certificates(body: Bytes) -> Response {
     };
     let certs = crate::certs::describe(&pem);
     Json(json!({"pem": pem, "certs": certs})).into_response()
+}
+
+// ---------------------------
+//   post_host_keys
+// ---------------------------
+/// The host keys of an SFTP storage, before it is saved: those of "text" (lines of a
+/// known_hosts or .pub file, pasted) written again, or the key the SSH server at "host" and
+/// "port" shows, for the user to compare its fingerprint before trusting it. Each with its
+/// type and its fingerprint, and "keys" as the storage's host_keys option takes them.
+pub(super) async fn post_host_keys(body: Bytes) -> Response {
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let keys = match (
+        data.get("text").and_then(Value::as_str),
+        data.get("host").and_then(Value::as_str).map(str::trim),
+    ) {
+        (Some(text), None) => match crate::hostkeys::parse(text) {
+            Ok(keys) => keys,
+            Err(code) => return error_with(400, code, &json!([{"field": "options.host_keys", "code": code}])),
+        },
+        (None, Some(host)) => {
+            // The port as the storage's form has it: text, 22 when empty.
+            let port = match data.get("port") {
+                None | Some(Value::Null) => Some(22),
+                Some(Value::String(port)) if port.trim().is_empty() => Some(22),
+                Some(Value::String(port)) => port.trim().parse::<u16>().ok().filter(|port| *port != 0),
+                Some(port) => port
+                    .as_u64()
+                    .and_then(|port| u16::try_from(port).ok())
+                    .filter(|port| *port != 0),
+            };
+            let named = !host.is_empty() && host.len() <= 253 && !host.chars().any(|c| c.is_whitespace() || c.is_control());
+            let (Some(port), true) = (port, named) else {
+                return error_with(
+                    400,
+                    "location_invalid",
+                    &json!([{"field": "options.host", "code": "location_invalid"}]),
+                );
+            };
+            match crate::hostkeys::fetch(host.trim_matches(['[', ']']), port).await {
+                Ok(key) => vec![key],
+                Err((code, text)) => {
+                    return error_with(502, &code, &json!([{"field": "", "code": code, "params": {"text": text}}]));
+                }
+            }
+        }
+        _ => return error(400, "invalid_json"),
+    };
+    let text = crate::hostkeys::to_option(&keys);
+    Json(json!({"keys": text, "list": crate::hostkeys::describe(&text)})).into_response()
 }
 
 // ---------------------------

@@ -908,11 +908,14 @@ function bringBackFromRepository(pane) {
   const path = textInput("", { class: "mono", placeholder: "documents" });
   const key = el("input", { type: "password", autocomplete: "off", class: "mono" });
   const keys = listInput([], { class: "mono", placeholder: "a1b2c3d4=key" });
+  // For a trial beside the install that still runs, or to look at the folders first.
+  const paused = toggle(t("bring_back.paused"), false, t("bring_back.paused_help"));
   const root = el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("bring_back.help") }),
     settingRow(t("plan.storage"), "", storage),
     settingRow(t("bring_back.path"), t("bring_back.path_help"), inline(path, iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.value, "", (p) => (path.value = p))))),
     settingRow(t("bring_back.key"), t("bring_back.key_help"), key),
+    paused,
     more(t("bring_back.own_keys"), t("bring_back.own_keys_help"), keys));
   root.append(el("div", { class: "actions" }, button(t("action.bring_back"), () => withReauth(t("bring_back.title"), "", t("action.bring_back"), async (headers) => {
     const own = {};
@@ -920,11 +923,12 @@ function bringBackFromRepository(pane) {
       const [id, ...rest] = line.split("=");
       if (id && rest.length) own[id.trim()] = rest.join("=").trim();
     }
-    const answer = await api("POST", "/api/v1/recovery/restore", { storage: storage.value, path: path.value, key: key.value, keys: own }, headers);
+    const answer = await api("POST", "/api/v1/recovery/restore", { storage: storage.value, path: path.value, key: key.value, keys: own, paused: paused.input.checked }, headers);
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
     const result = answer.data;
     toast(t("bring_back.done", stateCounts(result.plans, result.storages)), "ok");
+    if (result.paused) toast(t("bring_back.paused_done"), "warning");
     if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.join(", ") }), "warning");
     for (const problem of result.problems || []) toast(problemText(problem), "warning");
     await refresh();

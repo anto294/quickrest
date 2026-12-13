@@ -3,9 +3,10 @@
 Every way to install quickrest, what each one puts on the machine, and how to check what you
 downloaded. After installing, go on with [First steps](first-steps.md).
 
-> [!CAUTION]
-> quickrest is young (0.x). Keep another backup of anything you cannot afford to lose, made
-> by other means, and do not expose quickrest to a network you do not fully trust.
+> [!WARNING]
+> quickrest (0.x) is a work in progress, usable with reservations, and comes with no warranty.
+> Keep another backup of anything you cannot afford to lose, made by other means, and do not
+> expose quickrest to a network you do not fully trust.
 
 ## Choose a way
 
@@ -87,9 +88,9 @@ Download the package for your architecture from the
 [Verify a download](#verify-a-download)), then:
 
 ```bash
-sudo apt install ./quickrest_0.3.1-1_amd64.deb         # Debian, Ubuntu (arm64: _arm64.deb)
-sudo dnf install ./quickrest-0.3.1-1.x86_64.rpm        # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
-sudo pacman -U quickrest-0.3.1-1-x86_64.pkg.tar.zst    # Arch (aarch64)
+sudo apt install ./quickrest_0.3.2-1_amd64.deb         # Debian, Ubuntu (arm64: _arm64.deb)
+sudo dnf install ./quickrest-0.3.2-1.x86_64.rpm        # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
+sudo pacman -U quickrest-0.3.2-1-x86_64.pkg.tar.zst    # Arch (aarch64)
 ```
 
 The packages do the same as the APT way. Updating means installing the next release's
@@ -104,7 +105,7 @@ package the same way.
 curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
 less get.sh                 # read it first
 sudo sh get.sh              # install or update to the latest release (x86_64 or aarch64)
-sudo sh get.sh v0.3.1       # a given release
+sudo sh get.sh v0.3.2       # a given release
 ```
 
 From an extracted tarball:
@@ -196,25 +197,25 @@ and adjust the paths. The engine build is reproducible: the same commit gives th
 
 ## Verify a download
 
-The assets of a release, for version 0.3.1:
+The assets of a release, for version 0.3.2:
 
 | File | What |
 |---|---|
-| `quickrest_0.3.1-1_amd64.deb`, `quickrest_0.3.1-1_arm64.deb` | Debian packages |
-| `quickrest-0.3.1-1.x86_64.rpm`, `quickrest-0.3.1-1.aarch64.rpm` | RPM packages |
-| `quickrest-0.3.1-1-x86_64.pkg.tar.zst`, `quickrest-0.3.1-1-aarch64.pkg.tar.zst` | Arch packages |
-| `quickrest-v0.3.1-linux-x86_64.tar.gz`, `quickrest-v0.3.1-linux-aarch64.tar.gz` | tarballs with `install.sh` |
+| `quickrest_0.3.2-1_amd64.deb`, `quickrest_0.3.2-1_arm64.deb` | Debian packages |
+| `quickrest-0.3.2-1.x86_64.rpm`, `quickrest-0.3.2-1.aarch64.rpm` | RPM packages |
+| `quickrest-0.3.2-1-x86_64.pkg.tar.zst`, `quickrest-0.3.2-1-aarch64.pkg.tar.zst` | Arch packages |
+| `quickrest-v0.3.2-linux-x86_64.tar.gz`, `quickrest-v0.3.2-linux-aarch64.tar.gz` | tarballs with `install.sh` |
 | `*.rust.cdx.json`, `*.engine.spdx.json` | SBOMs: the Rust crates (CycloneDX), the engine's Go modules (SPDX) |
 | `SHA256SUMS` | the checksums of all of them |
 
-The container image is tagged `0.3.1`, `0.3` and `latest` (final releases only).
+The container image is tagged `0.3.2`, `0.3` and `latest` (final releases only).
 
 Each release has `SHA256SUMS` and a build provenance signed in GitHub Actions (Sigstore):
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify quickrest_0.3.1-1_amd64.deb --repo anto294/quickrest
-gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.1 --repo anto294/quickrest
+gh attestation verify quickrest_0.3.2-1_amd64.deb --repo anto294/quickrest
+gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.2 --repo anto294/quickrest
 ```
 
 ## What the service is allowed to do

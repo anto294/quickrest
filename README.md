@@ -1,30 +1,34 @@
 # quickrest
 
-> [!CAUTION]
-> # 🚧 EARLY DEVELOPMENT: KEEP ANOTHER COPY OF WHAT MATTERS 🚧
+> [!WARNING]
+> **Work in progress: usable, with reservations.** quickrest (0.x) runs real restic repositories and is tried end to end on the storages named in [Storages](docs/guide/storages.md#tested-end-to-end), but few people use it yet, and the configuration, the API and the files it writes may still change between releases.
 >
-> **quickrest is young (0.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [Storages](docs/guide/storages.md#tested-end-to-end)), by few people. The configuration, the API and the files it writes **may still change between releases**.
->
+> - It comes with **no warranty**: you use it at your own risk, and the author takes no responsibility for lost data or any other damage (see the [license](LICENSE)).
 > - Keep another backup of anything you cannot afford to lose, made by other means.
-> - Do **not** expose it to a network you do not fully trust.
-> - Expect bugs, missing features and breaking changes between releases.
+> - Do not expose it to a network you do not fully trust.
 >
 > Feedback and bug reports are welcome.
 
-[![Latest release](https://img.shields.io/github/v/release/anto294/quickrest?sort=semver)](https://github.com/anto294/quickrest/releases/latest)
-[![Downloads](https://img.shields.io/github/downloads/anto294/quickrest/total)](https://github.com/anto294/quickrest/releases)
-[![Container pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fanto294.github.io%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
-[![Stars](https://img.shields.io/github/stars/anto294/quickrest?style=flat)](https://github.com/anto294/quickrest/stargazers)
-[![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
-[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)
+[![Latest release](https://img.shields.io/github/v/release/anto294/quickrest?label=release&color=2dd4bf)](https://github.com/anto294/quickrest/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/anto294/quickrest/total?color=2dd4bf)](https://github.com/anto294/quickrest/releases)
+[![Docker pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fanto294.github.io%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
 [![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
-![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)
+[![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational?logo=linux&logoColor=white)](#install)
+[![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-yellow)](#quickrest)
+[![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
+[![CodeQL](https://github.com/anto294/quickrest/actions/workflows/codeql.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/codeql.yml)
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)
+[![GitHub stars](https://img.shields.io/github/stars/anto294/quickrest?style=social)](https://github.com/anto294/quickrest/stargazers)
 
 Secure backups with [restic](https://restic.net) and [rclone](https://rclone.org), run from a
 **web UI**, an **HTTP API** and a **command line**. One static Rust binary with restic and
 rclone built in, built security first: when convenience and safety disagree, safety wins.
 Made for a homelab and for a company alike: guided when you want it, every option when you
 need it.
+
+<p align="center">
+  <img src="img/screenshots/dashboard.png" alt="The quickrest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
+</p>
 
 📖 **Documentation:** [anto294.github.io/quickrest](https://anto294.github.io/quickrest/), one
 copy per release, or in [docs/](docs/README.md).
@@ -62,6 +66,25 @@ copy per release, or in [docs/](docs/README.md).
   nothing lost when switching.
 
 What is planned next is in the [roadmap](docs/project/roadmap.md).
+
+## A look at it
+
+<table>
+  <tr>
+    <td width="50%"><img src="img/screenshots/plan.png" alt="The page of a plan: what it backs up, where, when, how long it keeps, its copy on a second storage, its last restore test and the size of its repository"><br><sub><b>A plan at a glance</b>: what, where, when and for how long, the copy on a second storage, the last restore test.</sub></td>
+    <td width="50%"><img src="img/screenshots/providers.png" alt="Adding a storage: the kinds to choose from, the most used first, with a search"><br><sub><b>Storages, guided</b>: a disk, a NAS, a server or one of rclone's 50+ providers, tested before it is saved.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="img/screenshots/schedule.png" alt="The schedule of a new plan: every day at 03:00, with the next times it will run"><br><sub><b>Schedules you can read</b>: the next runs are shown as you choose; a cron expression only if you want one.</sub></td>
+    <td><img src="img/screenshots/retention.png" alt="The retention of a new plan: ready-made choices and a drawing of the snapshots that are kept over a year"><br><sub><b>Retention you can see</b>: which snapshots stay, drawn over time.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="img/screenshots/restore.png" alt="The files of a snapshot, two of them chosen, to restore into a new folder or download"><br><sub><b>Browse and restore</b>: into a new folder, never over the files in place, or as a download.</sub></td>
+    <td align="center"><img src="img/screenshots/phone.png" alt="The list of plans on a phone" width="220"><br><sub><b>On a phone</b>, the same page.</sub></td>
+  </tr>
+</table>
+
+The pictures are of a demonstration install, with made-up names and data.
 
 ## Three ways to drive it
 

@@ -15,8 +15,11 @@
 //! password), with a password derived from the data key and given to rclone and restic as
 //! RCLONE_CONFIG_PASS: rclone reads it, and writes its refreshed tokens back encrypted.
 //!
-//! The sftp type always gets known_hosts_file (the known_hosts of quickrest's home): without
-//! it rclone accepts any host key. A host must be added there before its remote can work.
+//! An sftp remote always has its server's key checked: against the keys of its storage
+//! (rclone's host_keys option, see hostkeys.rs) when it has some, else against the known_hosts
+//! of quickrest's home (known_hosts_file), as the installs from before the keys were kept in
+//! the storage have it. With neither rclone would accept any host key, so one of the two is
+//! always written, and pin_host_key (trust on first use) never is.
 //!
 //! A Jottacloud remote signs in with a single-use personal login token, which rclone takes
 //! only in its own setup: jottacloud_login runs that setup in a file of its own, with the
@@ -185,6 +188,38 @@ fn is_encrypted_conf(data: &[u8]) -> bool {
 }
 
 // ---------------------------
+//   sftp_code
+// ---------------------------
+/// The page's code for what rclone says of an SFTP server, None when it says something else:
+/// host_key_unknown (no key is kept for the server, in the storage or in known_hosts),
+/// host_key_changed (the server shows another key than the one kept, or none of its type),
+/// storage_auth (the server is the right one and refuses the login).
+fn sftp_code(text: &str) -> Option<&'static str> {
+    let unknown = [
+        "knownhosts: key is unknown",
+        "couldn't parse known_hosts_file",
+        "no key is pinned",
+    ];
+    let changed = [
+        "host key mismatch",
+        "knownhosts: key mismatch",
+        "no common algorithm for host key",
+    ];
+    // Message 51 is the server's "login failed", which rclone's SSH names so when it comes
+    // in place of the answer it waited for.
+    let refused = ["ssh: unable to authenticate", "ssh: unexpected message type 51"];
+    if unknown.iter().any(|part| text.contains(part)) {
+        Some("host_key_unknown")
+    } else if changed.iter().any(|part| text.contains(part)) {
+        Some("host_key_changed")
+    } else if refused.iter().any(|part| text.contains(part)) {
+        Some("storage_auth")
+    } else {
+        None
+    }
+}
+
+// ---------------------------
 //   Rclone impl
 // ---------------------------
 impl Rclone {
@@ -346,7 +381,13 @@ impl Rclone {
                 section.insert(TOKEN.into(), token.clone());
             }
             if remote.kind == "sftp" {
-                section.insert("known_hosts_file".into(), self.known_hosts.to_string_lossy().into_owned());
+                // Never trust on first use, whatever an older configuration says.
+                section.remove("pin_host_key");
+                // rclone checks the server against the storage's own keys only when no
+                // known_hosts file is named; a storage without keys keeps the file.
+                if !section.contains_key(crate::hostkeys::OPTION) {
+                    section.insert("known_hosts_file".into(), self.known_hosts.to_string_lossy().into_owned());
+                }
             }
             if remote.kind == JOTTACLOUD {
                 section.insert("configVersion".into(), "1".into());
@@ -422,7 +463,12 @@ impl Rclone {
                 .lines()
                 .last()
                 .map_or_else(|| format!("rclone exited with code {code}"), str::to_string);
-            return Err(RcloneError::new(last, "rclone_failed"));
+            let code = if remote.kind == "sftp" {
+                sftp_code(&last).unwrap_or("rclone_failed")
+            } else {
+                "rclone_failed"
+            };
+            return Err(RcloneError::new(last, code));
         }
         Ok(())
     }
@@ -680,6 +726,33 @@ pub mod tests {
     }
 
     #[test]
+    fn sftp_failures_have_codes_of_their_own() {
+        for text in [
+            "couldn't connect SSH: ssh: handshake failed: knownhosts: key is unknown",
+            "couldn't parse known_hosts_file: open /config/home/.ssh/known_hosts: no such file or directory",
+            "sftp: server offered ssh-rsa key with fingerprint SHA256:x but no key is pinned for this algorithm in host_keys",
+        ] {
+            assert_eq!(sftp_code(text), Some("host_key_unknown"), "{text}");
+        }
+        for text in [
+            "sftp: host key mismatch for nas.lan: server offered ssh-ed25519 key with fingerprint SHA256:x",
+            "ssh: handshake failed: knownhosts: key mismatch",
+            "ssh: handshake failed: ssh: no common algorithm for host key; we offered: [ssh-ed25519]",
+        ] {
+            assert_eq!(sftp_code(text), Some("host_key_changed"), "{text}");
+        }
+        assert_eq!(
+            sftp_code("ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password]"),
+            Some("storage_auth")
+        );
+        assert_eq!(
+            sftp_code("ssh: handshake failed: ssh: unexpected message type 51 (expected 60)"),
+            Some("storage_auth")
+        );
+        assert_eq!(sftp_code("dial tcp 192.168.1.5:22: connect: connection refused"), None);
+    }
+
+    #[test]
     fn certificates_of_a_remote() {
         let dir = tempfile::tempdir().unwrap();
         let mut dav = remote("dav00000", "dav00000", "webdav");
@@ -773,6 +846,14 @@ pub mod tests {
         );
         assert!(text.contains("pass = obscured-2retnuh"), "{text}");
         assert!(text.contains("known_hosts_file = "), "{text}");
+        // An SFTP storage with keys of its own is checked against them, not against the file;
+        // and trust on first use is never written, whatever its options say.
+        let mut pinned = remote("dddd4444", "pinned", "sftp");
+        pinned.options.insert("host_keys".into(), "ssh-ed25519 AAAA".into());
+        pinned.options.insert("pin_host_key".into(), "true".into());
+        rclone.write(&[pinned], &BTreeMap::new(), &BTreeSet::new()).await.unwrap();
+        let own = std::fs::read_to_string(&rclone.conf).unwrap();
+        assert_eq!(own, "[pinned]\nhost_keys = ssh-ed25519 AAAA\ntype = sftp\n\n");
         // rclone refreshed the token: a write keeps it unless the page set a new one.
         std::fs::write(&rclone.conf, text.replace("{\"a\":1}", "{\"a\":2}")).unwrap();
         rclone.write(&remotes, &secrets, &BTreeSet::new()).await.unwrap();

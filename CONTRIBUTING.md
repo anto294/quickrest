@@ -71,6 +71,11 @@ tag plus `dev/` for the working tree. It renders through GitHub's Markdown API: 
 to avoid its anonymous rate limit, and `DOCS_SITE_CACHE` to a folder to keep what it got
 between runs.
 
+The README's screenshots are in `img/screenshots/`: 1600 pixels wide (the phone one 390), of a
+demonstration install with made-up names and data, never of a real one, and reduced to a
+palette (`pngquant`) so that each stays well under 100 KB. The site copies the pictures a page
+shows; a new one needs nothing but its line in the page.
+
 Write for the reader of that page: say what to do and what happens, name the page's buttons as
 the page writes them, and give defaults and limits as the code has them.
 

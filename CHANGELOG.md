@@ -4,6 +4,36 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- SFTP storages keep their server's host key themselves. In the storage's form, **Get it from the server** shows the fingerprint of the key the server presents, to compare with the server's own (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before trusting it; a line of a `known_hosts` or `.pub` file can be pasted instead. The key is saved with the storage (rclone's `host_keys` option), so the copies of the configuration, the recovery kit and the configuration as code carry it: a new install reaches its SFTP servers with nothing written by hand, where before every SFTP storage failed after a recovery until `known_hosts` was written again as root. A storage without a key of its own is still checked against `known_hosts`, as before. `POST /api/v1/host-keys` does the same for the API.
+- The test of an SFTP storage says what is wrong in the page's own words: the server's host key is not trusted yet, the server shows another key than the one kept, or the server refused the login. Before, all three were "Rclone failed".
+
+- The README shows the page: the dashboard, a plan, adding a storage, the schedule and the retention of a new plan, the files of a snapshot to restore, and the list of plans on a phone, all of a demonstration install. The documentation site shows them too, each release its own, served by the site itself (`packaging/docs-site.py` copies the pictures a page shows).
+- Bring a configuration back: **Keep the schedules paused** brings every plan back with its schedule off (`paused: true` for the API), for a recovery trial on a second machine while the first still backs up, or to check the new machine's folders before anything runs. Off as before: the schedules start again at once.
+- A plan that dumps a MySQL or MariaDB database can dump the scheduled events too (**Scheduled events too**, `events: true`): they were left out of every dump. Off unless turned on, since the database user then needs the `EVENT` privilege.
+
+### Changed
+
+- The `.deb` no longer asks, at an update, whether to keep `/etc/quickrest/env` or take the package's: the file is written at the first install and is yours from then on, as with the other packages. Before, every release that changed the sample made `apt upgrade` ask everyone who had edited the file, and left an `env.dpkg-dist` on unattended updates. The sample of the installed version is in `/usr/share/quickrest/env.example`.
+- quickrest is no longer described as pre-alpha under heavy development: it is a work in progress, usable with reservations, that comes with no warranty (the README, SECURITY.md, the install guide, the roadmap). The advice stays: keep another backup made by other means, and do not expose it to a network you do not trust.
+- The README's badges look as in the author's other projects: the release and the downloads in the same colour, the pulls with Docker's logo, the platform, CI and CodeQL, the stars last.
+- A new install refuses plain HTTP: the env file of the packages and the compose file now set `FORCE_HTTPS=true`, so `http://` on the port gets a page that moves the browser to `https://` and no login or API call is taken over it. An existing install keeps its own env file and is not changed: add `FORCE_HTTPS=true` to `/etc/quickrest/env` (or to the container's environment) and restart to get the same. Behind a reverse proxy that speaks plain HTTP to quickrest, the proxy must send `X-Forwarded-Proto: https` (Caddy and Traefik do by themselves).
+- A restore into a folder name that is not one (a path, `..`, an empty name) is refused when it is asked (400 `restore_name_invalid`), no longer queued to fail when it runs.
+- The restic console refuses a command with a word that is not a text (400 `argument_not_allowed`): such words were left out and the rest was run.
+- `quickrest config check` refuses, as the service does, a file with a secret written in it that others may read: before, the check passed and the reload then refused the file.
+- The install guide names the files of the current release, and a test keeps it so at each release.
+- rclone's `pin_host_key` (trust the first key an SFTP server shows) is no longer offered among the advanced options, and is never written for rclone; it had no effect before. A storage saved with it is kept, without it.
+- SFTP storages no longer show a *Certificate* part: SSH has none.
+- Documented: what `FOUR_EYES=false` leaves as the page chose, and that a file named with a control character is downloaded with its folder.
+
+### Fixed
+
+- The test of a REST storage passed with a wrong username or password: nothing asked the server for a login until the first backup failed. The server's refusal (401) now fails the test, whether the storage is marked append-only or not.
+- A REST storage marked append-only on a server that does delete was reported as "cannot tell" instead of "not append-only": restic's rest-server answers 200, not 404, to the deletion of a file that is not there, and only 404 was read as a server that deletes.
+- The APT repository stayed one release behind after a release was published, until the next change of the documentation: GitHub Pages does not serve a deployment made by a run whose ref is a tag, though the run ends well. A release now starts the workflow again on main, and each deployment is read back from the site: one that is not served fails the run.
+- The subject of an email named the program twice ("QuickRest: QuickRest: test notification").
+
 ## [0.3.2] - 2026-12-13
 
 ### Added

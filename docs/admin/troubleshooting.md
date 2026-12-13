@@ -22,7 +22,8 @@ space, time zone.
 | The connection is closed at once | your address is outside `WEBUI_ALLOW` (private networks by default) | add your network to `WEBUI_ALLOW`; the log names refused addresses |
 | The page refuses the name you typed | the name is not a LAN name nor in `WEBUI_HOSTS` (DNS rebinding protection) | add it to `WEBUI_HOSTS`, or use the IP address |
 | The browser warns about the certificate | the self-signed certificate | accept it once, or set `TLS_CERT` and `TLS_KEY` ([how](network-and-https.md#https)) |
-| "This connection is not encrypted" on the login page | you opened `http://` | use `https://`, or set `FORCE_HTTPS=true` |
+| "This connection is not encrypted" on the login page | you opened `http://`, on an install without `FORCE_HTTPS=true` | use `https://`, and add `FORCE_HTTPS=true` to the env file |
+| Behind a proxy: every page says the proxy does not send `X-Forwarded-Proto`, and the API answers 403 `https_required` | the proxy speaks plain HTTP to quickrest and does not say the browser came over HTTPS | send `X-Forwarded-Proto: https` from the proxy, or let it speak HTTPS to quickrest ([how](network-and-https.md#behind-a-reverse-proxy)) |
 | Behind a proxy: changes are refused ("did not come from this page") | the proxy changes the `Host` header | pass `Host` through ([how](network-and-https.md#behind-a-reverse-proxy)) |
 | Behind a proxy: everyone is refused after a few wrong passwords | the proxy is not trusted, so everyone shares its address | set `WEBUI_TRUSTED_PROXIES` |
 
@@ -65,6 +66,9 @@ Each failed operation shows its error, and a hint when quickrest knows the cause
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
 | The storage is full | free some room, prune, keep fewer snapshots, or move the plan |
 | Permission refused | the login's rights on the storage, or quickrest's on the folders |
+| SFTP: "The server's host key is not trusted yet" (`couldn't parse known_hosts_file`, `knownhosts: key is unknown` in the log) | the storage keeps no host key for the server: open it and, under *Server's host key*, [get it from the server](../guide/storages.md#sftp-the-servers-host-key) |
+| SFTP: "The server shows another host key than the one kept" | the server was reinstalled or its keys changed, or something stands in its place: only in the first case, remove the key in the storage and [get it again](../guide/storages.md#sftp-the-servers-host-key), comparing the fingerprint |
+| SFTP: "The server refused the login" (`unable to authenticate`, `unexpected message type 51` in the log) | check the user, the password or the key |
 
 Other common cases:
 

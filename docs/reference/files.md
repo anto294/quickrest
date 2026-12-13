@@ -12,7 +12,8 @@ packages; in the container the configuration folder is `/config`.
 | `/usr/libexec/quickrest/first-start` | root, 0755 | prints the address and the setup code |
 | `/usr/lib/systemd/system/quickrest.service` | root | the service |
 | `/usr/lib/systemd/system/quickrest-update.path`, `quickrest-update.service` | root | updates from the page |
-| `/etc/quickrest/env` | root, 0600 | the settings of the environment (kept on upgrade and remove) |
+| `/etc/quickrest/env` | root, 0600 | the settings of the environment: written at the first install, yours from then on (kept on upgrade and remove) |
+| `/usr/share/quickrest/env.example` | root | the sample of this version's settings, to compare yours with |
 | `/etc/logrotate.d/quickrest` | root | daily rotation of the log file |
 | `/var/lib/quickrest/` | root, 0711 | the configuration folder (`CONFIG_DIR`) |
 | `/var/log/quickrest/quickrest.log` | root:adm, 0640 | the log file (`LOG_FILE`); archives in `/var/log/quickrest/archive` |
@@ -35,7 +36,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `backups/` | root | copies of the state (`state-<UTC time>.json`), with a copy of `history.db` next to those made by hand or before a change |
 | `rclone/rclone.conf` | root | written from the rclone storages: one remote per storage, named by its ID (encrypted by rclone when sealed) |
 | `cache/` | root | restic's cache (`CACHE_DIR`) |
-| `home/` | root | the home of restic, rclone and ssh (`RESTIC_HOME`); `home/.ssh/known_hosts` for SFTP storages |
+| `home/` | root | the home of restic, rclone and ssh (`RESTIC_HOME`); `home/.ssh/known_hosts` for the SFTP storages that keep no host key of their own |
 | `hooks/` | root | hook programs (`HOOKS_DIR`) |
 | `staging/` | root | local copies of storage folders that plans back up (`STAGING_DIR`) |
 | `tmp/` | root | temporary files |

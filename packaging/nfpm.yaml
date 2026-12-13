@@ -54,10 +54,24 @@ contents:
     dst: /etc/logrotate.d/quickrest
     type: config|noreplace
     file_info: {mode: 0644}
+  # The settings are a configuration file of the .rpm and Arch packages: an update keeps
+  # the admin's and writes the new sample beside it (.rpmnew, .pacnew), asking nothing.
+  # Not of the .deb: dpkg asks, at each update that changes the sample, everyone who
+  # edited the file, which is everyone. There the postinstall writes the file from the
+  # sample when there is none, and an update never touches it.
   - src: packaging/env.example
     dst: /etc/quickrest/env
     type: config|noreplace
     file_info: {mode: 0600}
+    packager: rpm
+  - src: packaging/env.example
+    dst: /etc/quickrest/env
+    type: config|noreplace
+    file_info: {mode: 0600}
+    packager: archlinux
+  - src: packaging/env.example
+    dst: /usr/share/quickrest/env.example
+    file_info: {mode: 0644}
   - src: packaging/env.example
     dst: /usr/share/doc/quickrest/env.example
     file_info: {mode: 0644}

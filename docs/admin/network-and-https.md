@@ -12,7 +12,8 @@ environment) and takes effect at the next restart.
 | `WEBUI_HOST` | `0.0.0.0` | the address the gateway listens on; `127.0.0.1` behind a reverse proxy on the same machine |
 
 One port answers both HTTPS and plain HTTP: the gateway looks at the first byte of each
-connection. With `FORCE_HTTPS=true`, plain HTTP is moved to HTTPS (except `/healthz`).
+connection. With `FORCE_HTTPS=true`, as a new install has it, plain HTTP is moved to HTTPS
+(except `/healthz`).
 
 ## Who may connect: WEBUI_ALLOW
 
@@ -57,7 +58,13 @@ WEBUI_HOSTS=backup.example.com
 |---|---|---|
 | `ENABLE_TLS` | `true` | HTTPS on the port |
 | `TLS_CERT`, `TLS_KEY` | unset | your certificate (full chain) and key, PEM |
-| `FORCE_HTTPS` | `false` | move plain HTTP to HTTPS |
+| `FORCE_HTTPS` | `false`; `true` in the env file and the compose file of a new install | plain HTTP gets a page that moves the browser to HTTPS, and no login or API call is taken over it |
+
+`FORCE_HTTPS=true` is written in the env file of the packages and in the compose file, so a new
+install takes no login over plain HTTP: `http://` gets a page that sends the browser to the
+same address over `https://`, and the API answers 403 `https_required`. Without the line (an
+install from before 0.3.3 keeps its own env file) plain HTTP is served, with a warning on the
+login page: add `FORCE_HTTPS=true` and restart. It has no effect with `ENABLE_TLS=false`.
 
 Without `TLS_CERT` and `TLS_KEY`, a self-signed certificate is made at the first start (in
 `web/tls/` of the configuration folder) and kept. Browsers warn about it until you trust it.
@@ -89,6 +96,8 @@ certificate of its own. Three things matter:
 2. **Pass the Host header** as the browser sent it, and add the name to `WEBUI_HOSTS`: changes
    are refused when the browser's `Origin` does not match the `Host` quickrest sees.
 3. **Tell it the scheme**: `X-Forwarded-Proto: https`, so the session cookie is marked Secure.
+   A proxy that speaks plain HTTP to quickrest needs it to get in at all with
+   `FORCE_HTTPS=true`: without the header every page is one that says so.
 
 Also set the redirect URL of [single sign-on](people-and-sign-in.md#single-sign-on-openid-connect)
 to the address people open.
@@ -143,7 +152,7 @@ Set `WEBUI_TRUSTED_PROXIES` to the proxy's Docker network (for example `172.18.0
 address of Docker's gateway: limit the published port to one address, or use a firewall.
 
 > [!WARNING]
-> quickrest is young: do not expose it to the Internet. If people need it from outside, prefer
+> quickrest has not been audited: do not expose it to the Internet. If people need it from outside, prefer
 > a VPN (WireGuard, Tailscale: their addresses are already allowed) to a public proxy.
 
 ## Health check of the service

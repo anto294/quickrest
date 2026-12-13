@@ -109,7 +109,10 @@ fn config_check(env: &Env, file: &str) -> Result<(), String> {
     let secrets = quickrest::declared::Secrets {
         credentials: env.get("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()).map(Into::into),
     };
-    let review = quickrest::declared::review(&document, &secrets, &config, None, roots.as_ref());
+    let mut review = quickrest::declared::review(&document, &secrets, &config, None, roots.as_ref());
+    // As the core: a secret written in a file that others may read is a problem.
+    let exposed = quickrest::declared::exposed(std::path::Path::new(file), &review);
+    review.problems.extend(exposed);
     for change in &review.changes {
         println!("{change}");
     }

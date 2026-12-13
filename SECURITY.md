@@ -1,7 +1,7 @@
 # Security
 
 > [!WARNING]
-> quickrest is under heavy development and has not been audited. Do not use it to protect data you care about yet.
+> quickrest is a work in progress, usable with reservations: it has not been audited and comes with no warranty. Keep another backup of anything you cannot afford to lose, made by other means.
 
 ## Reporting a vulnerability
 

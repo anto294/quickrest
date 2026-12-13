@@ -102,8 +102,12 @@ On a **new, empty install** (no plans yet):
 4. Every plan and storage saved with it comes back. Repositories with keys of their own not
    given are named: add their keys later on each plan's page.
 
-The schedules start again; the history of operations starts empty (it is not in the
-repositories).
+The schedules start again at once, and a plan whose time has passed runs: turn **Keep the
+schedules paused** on to have every plan come back with its schedule off instead (`paused:
+true` for the API). Do so for a trial on a second machine while the first still backs up, or
+when the folders of the new machine are to be checked first; then resume the plans one by
+one, or all at once from the list of plans. The history of operations starts empty (it is not
+in the repositories).
 
 ### Or: an exported file, or restic alone
 

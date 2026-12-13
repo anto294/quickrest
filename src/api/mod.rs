@@ -97,8 +97,8 @@ use self::state::{
 };
 pub use self::storages::storage_saved;
 use self::storages::{
-    delete_storage, get_storage_folders, post_certificates, post_probe_repository, save_new_storage, save_storage,
-    test_storage,
+    delete_storage, get_storage_folders, post_certificates, post_host_keys, post_probe_repository, save_new_storage,
+    save_storage, test_storage,
 };
 #[cfg(test)]
 use self::system::storage_space;
@@ -505,6 +505,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/storages/{storage}/folders", get(get_storage_folders))
         .route("/api/v1/storages/{storage}/repository", post(post_probe_repository))
         .route("/api/v1/certificates", post(post_certificates))
+        .route("/api/v1/host-keys", post(post_host_keys))
         .route("/api/v1/repos/{repo}/test", post(test_repo))
         .route("/api/v1/repos/{repo}/{op}", post(repo_operation))
         .route("/api/v1/repos/{repo}/snapshots", get(get_snapshots))

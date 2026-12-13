@@ -131,6 +131,9 @@ const PACK_SIZE_MAX: i64 = 128;
 const MAX_REPLICAS: usize = 5;
 /// The longest value of a plain rclone option.
 const MAX_RCLONE_VALUE: usize = 1024;
+/// Options the page offered once and no longer does, left out of a storage that has them
+/// instead of refusing it. pin_host_key (sftp) trusts whatever key a server shows first.
+const RETIRED_OPTIONS: &[&str] = &["pin_host_key"];
 /// The longest value of a secret rclone option (a service account's JSON).
 pub const MAX_RCLONE_SECRET: usize = 16384;
 /// What every plan's snapshots are tagged with, so forget and copy touch only them.
@@ -718,6 +721,9 @@ pub struct Database {
     /// The user of this machine (or of the container) the dump runs as, "" for root: a
     /// PostgreSQL server lets its own user in without a password.
     pub os_user: String,
+    /// MySQL and MariaDB: dump the scheduled events too (--events). Off unless asked: the
+    /// login then needs the EVENT privilege, and a dump without it fails.
+    pub events: bool,
 }
 
 // ---------------------------
@@ -1264,8 +1270,7 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         _ => String::new(),
     };
     let (mut rclone_type, mut options) = (String::new(), BTreeMap::new());
-    let secret_names;
-    if kind == "rclone" {
+    let secret_names = if kind == "rclone" {
         if !location.is_empty() {
             check.problem("location", "location_invalid", Value::Null);
         }
@@ -1276,7 +1281,10 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         };
         rclone_type = wanted.to_string();
         options = rclone_options(data, &provider.plain(), &mut check);
-        secret_names = secret_names_of(&mut check, &provider.secrets());
+        if rclone_type == "sftp" {
+            host_keys_of(&mut options, &mut check);
+        }
+        secret_names_of(&mut check, &provider.secrets())
     } else {
         if let Some(code) = check_location(&kind, &location, roots.map(|r| r.repo.as_slice())) {
             check.problem("location", code, Value::Null);
@@ -1288,8 +1296,8 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
             check.problem("options", "option_not_allowed", Value::Null);
         }
         let allowed: &[&str] = if kind == "rest" { REST_ENV } else { &[] };
-        secret_names = secret_names_of(&mut check, allowed);
-    }
+        secret_names_of(&mut check, allowed)
+    };
     let default_concurrent = if kind == "local" { 4 } else { 2 };
     let (limit_from, limit_to) = limit_window_of(&mut check);
     let wake_mac = check.text("wake_mac", "", false, 17).to_ascii_lowercase();
@@ -1530,23 +1538,53 @@ fn rclone_options(data: &Map<String, Value>, plain: &[&str], check: &mut Checker
         Some(Value::Object(raw)) => {
             for (key, value) in raw {
                 let field = format!("options.{}", text::clip(key, 64));
+                // No longer offered, and saved by nobody's choice of today: left out, the storage kept.
+                if RETIRED_OPTIONS.contains(&key.as_str()) {
+                    continue;
+                }
                 if !plain.contains(&key.as_str()) {
                     check.problem(&field, "option_not_allowed", Value::Null);
                     continue;
                 }
+                // A server's keys are longer than any other value, and checked as keys.
+                let limit = if key == crate::hostkeys::OPTION {
+                    crate::hostkeys::MAX_TEXT
+                } else {
+                    MAX_RCLONE_VALUE
+                };
                 match value.as_str() {
-                    Some(value) if value.chars().count() <= MAX_RCLONE_VALUE && text::printable(value) => {
+                    Some(value) if value.chars().count() <= limit && text::printable(value) => {
                         if !value.trim().is_empty() {
                             options.insert(key.clone(), value.trim().to_string());
                         }
                     }
-                    _ => check.problem(&field, "text_invalid", json!({"limit": MAX_RCLONE_VALUE})),
+                    _ => check.problem(&field, "text_invalid", json!({"limit": limit})),
                 }
             }
         }
         Some(_) => check.problem("options", "invalid_document", Value::Null),
     }
     options
+}
+
+// ---------------------------
+//   host_keys_of
+// ---------------------------
+/// Check the host keys of an SFTP storage's options and write them again as rclone reads
+/// them (hostkeys.rs): a value rclone could not read would stop every use of the storage.
+fn host_keys_of(options: &mut BTreeMap<String, String>, check: &mut Checker<'_>) {
+    let Some(text) = options.get(crate::hostkeys::OPTION) else {
+        return;
+    };
+    match crate::hostkeys::parse(text) {
+        Ok(keys) if keys.is_empty() => {
+            options.remove(crate::hostkeys::OPTION);
+        }
+        Ok(keys) => {
+            options.insert(crate::hostkeys::OPTION.into(), crate::hostkeys::to_option(&keys));
+        }
+        Err(code) => check.problem(&format!("options.{}", crate::hostkeys::OPTION), code, Value::Null),
+    }
 }
 
 // ---------------------------
@@ -1922,6 +1960,8 @@ fn database_of(data: Option<&Value>, parent: &mut Checker<'_>) -> Database {
         user: named(&mut check, "user", &DB_NAME, 128),
         name: named(&mut check, "name", &DB_NAME, 128),
         os_user: named(&mut check, "os_user", &OS_USER, 32),
+        // PostgreSQL has no such thing: its dump is whole.
+        events: check.flag("events", false) && kind != "postgresql",
         kind,
         runtime,
         container,
@@ -2528,6 +2568,48 @@ mod tests {
     }
 
     #[test]
+    fn host_keys_of_an_sftp_storage() {
+        let make = |options: Value| {
+            storage_from_json(
+                &json!({"name": "S", "kind": "rclone", "rclone_type": "sftp", "options": options}),
+                "ssss0000",
+                None,
+            )
+        };
+        let key = crate::hostkeys::tests::sample("ssh-ed25519");
+        let rsa = crate::hostkeys::tests::sample("ssh-rsa");
+        let written = crate::hostkeys::to_option(&[key.clone(), rsa.clone()]);
+        // Lines of a known_hosts file are kept as rclone reads them, one line.
+        let lines = format!(
+            "[nas.lan]:2222 {}\nnas.lan {} root@nas\n",
+            crate::hostkeys::to_option(std::slice::from_ref(&key)),
+            crate::hostkeys::to_option(std::slice::from_ref(&rsa))
+        );
+        let kept = make(json!({"host": "nas.lan", "host_keys": written})).unwrap();
+        assert_eq!(kept.options["host_keys"], written);
+        assert!(written.len() > MAX_RCLONE_VALUE / 4 && !written.contains('\n'));
+        // What is not a key is a problem of that field; text of several lines is not a value.
+        for bad in ["nas.lan", "ssh-ed25519 AAAA", lines.as_str()] {
+            let problems = make(json!({"host": "nas.lan", "host_keys": bad})).unwrap_err();
+            assert_eq!(problems[0].field, "options.host_keys", "{bad}");
+        }
+        assert_eq!(
+            make(json!({"host": "nas.lan", "host_keys": "nas.lan ssh-ed25519 AAAA"})).unwrap_err()[0].code,
+            "host_key_invalid"
+        );
+        // Trust on first use is no longer offered: left out of a storage that has it, which stays.
+        let old = make(json!({"host": "nas.lan", "pin_host_key": "true"})).unwrap();
+        assert!(!old.options.contains_key("pin_host_key") && old.options["host"] == "nas.lan");
+        // The keys belong to SFTP only.
+        let dav = storage_from_json(
+            &json!({"name": "D", "kind": "rclone", "rclone_type": "webdav", "options": {"url": "https://dav.lan/", "host_keys": written}}),
+            "dddd0000",
+            None,
+        );
+        assert_eq!(dav.unwrap_err()[0].code, "option_not_allowed");
+    }
+
+    #[test]
     fn wake_on_lan() {
         let make = |data: Value| storage_from_json(&data, "wwww0000", None);
         let rest = make(json!({"name": "Nas", "kind": "rest", "location": "https://u@nas.lan:8000/x", "wake_mac": "AA:bb:cc:dd:ee:ff", "wake_broadcast": "192.168.1.255", "wake_wait": 60})).unwrap();
@@ -2691,6 +2773,10 @@ mod tests {
         assert_eq!(plan.database.file_name(), "postgresql-nextcloud.sql");
         let docker = make(json!({"kind": "mariadb", "runtime": "docker", "container": "maria-1", "host": "fd00::5"})).unwrap();
         assert_eq!(docker.database.file_name(), "mariadb-maria-1-all-databases.sql");
+        // The scheduled events: asked for, MySQL and MariaDB only.
+        assert!(!docker.database.events);
+        assert!(make(json!({"kind": "mysql", "events": true})).unwrap().database.events);
+        assert!(!make(json!({"kind": "postgresql", "events": true})).unwrap().database.events);
         // None: a plan of folders, which needs them.
         let fields = |data: Value| {
             make(data)
@@ -2734,6 +2820,7 @@ mod tests {
             fields(json!({"kind": "mysql", "os_user": "Root"})),
             pair("os_user", "format_invalid")
         );
+        assert_eq!(fields(json!({"kind": "mysql", "events": "yes"})), pair("events", "not_bool"));
         assert_eq!(
             fields(json!({"kind": "mysql", "port": 70000})).first().map(|p| p.0.clone()),
             Some("database.port".to_string())

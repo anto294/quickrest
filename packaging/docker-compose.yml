@@ -12,6 +12,10 @@ services:
       - "28470:28470"
     environment:
       TZ: Europe/Rome
+      # Plain HTTP on the port gets a page that moves the browser to HTTPS, and no login
+      # or API call is taken over it. A reverse proxy that speaks plain HTTP to the
+      # container must send X-Forwarded-Proto: https (Caddy and Traefik do).
+      FORCE_HTTPS: "true"
       # Networks allowed to reach the port (private networks by default). With rootless
       # Docker or Docker Desktop every client has the address of Docker's own gateway, a
       # private one: there, limit who reaches the port with the address above or a firewall.
