@@ -1,0 +1,80 @@
+# Documentation
+
+Everything about quickrest, by what you want to do. New here? Read
+[Concepts](getting-started/concepts.md), then [Install](getting-started/install.md) and
+[First steps](getting-started/first-steps.md).
+
+## Getting started
+
+| Page | What it covers |
+|---|---|
+| [Concepts](getting-started/concepts.md) | storages, plans, repositories, snapshots, copies, keys, operations, roles, modes; a glossary |
+| [Install](getting-started/install.md) | APT (Ubuntu, Debian), packages, tarball, container, from source; verifying a download; LXC |
+| [First steps](getting-started/first-steps.md) | setup code, second factor, global key, a storage, a plan, the recovery kit, a restore test |
+
+## Guide
+
+| Page | What it covers |
+|---|---|
+| [Storages](guide/storages.md) | every kind, testing, limits and bandwidth windows, Wake-on-LAN, certificates, append-only storages, USB disks, how fit each backend is |
+| [Plans](guide/plans.md) | the plan editor step by step, sources and filters, dry run, maintenance, advanced options, copies, the plan's page, the restic console, importing a repository |
+| [Schedules and retention](guide/schedules-and-retention.md) | the schedule picker, cron syntax, time zones, queues and limits, retention presets and counts, prune |
+| [Databases, snapshots, hooks](guide/databases-snapshots-hooks.md) | PostgreSQL, MySQL and MariaDB dumps; ZFS and btrfs snapshots; hook programs |
+| [Snapshots and restore](guide/restore.md) | browse, find a lost file, compare, download, restore, restore tests, pin, delete |
+| [Monitoring and notifications](guide/monitoring.md) | dashboard, Activity, compliance report, notifications, weekly summary, health checks, metrics, audit |
+
+## Administration
+
+| Page | What it covers |
+|---|---|
+| [People, sign-in, tokens](admin/people-and-sign-in.md) | roles, people, second factor, sessions, single sign-on (OpenID Connect), API tokens, getting back in |
+| [Safeguards](admin/safeguards.md) | delayed deletions, four-eyes approval, `PROTECT_SNAPSHOTS`, append-only storages, what each protects against |
+| [Keys and recovery](admin/keys-and-recovery.md) | keys, recovery kit, copies and export of the state, after losing the machine, secrets sealed at rest (TPM, file, Vault) |
+| [Network and HTTPS](admin/network-and-https.md) | port, allowed networks and names, certificates, reverse proxies (nginx, Caddy, Traefik) |
+| [Configuration as code](admin/config-as-code.md) | plans, storages and settings from a YAML file in git; Ansible |
+| [Updates](admin/updates.md) | versions, the update notice, updating each way, from the page, going back |
+| [Troubleshooting](admin/troubleshooting.md) | what each message means and what to do |
+
+## Reference
+
+| Page | What it covers |
+|---|---|
+| [Environment variables](reference/environment.md) | every variable, its default for each way of installing |
+| [Command line](reference/cli.md) | `quickrest` commands, exit codes, systemd, the engine |
+| [HTTP API](reference/api.md) | authentication, conventions, every route and the role it needs, examples |
+| [Metrics, webhooks, hooks](reference/integrations.md) | Prometheus metrics, notification payloads, health check pings, hook environment, syslog |
+| [Files and paths](reference/files.md) | every file quickrest installs and writes, owners and modes; marks in the repositories |
+| [Limits and defaults](reference/limits.md) | every range and default of plans, storages, settings, logins and operations |
+
+## Internals and project
+
+| Page | What it covers |
+|---|---|
+| [Architecture](internals/architecture.md) | the two processes, modules, data model, engine, page |
+| [Security model](../SECURITY.md) | reporting a vulnerability; every protection and its limits |
+| [Decisions](internals/decisions.md) | why things are the way they are |
+| [Roadmap](project/roadmap.md) | what is done and what comes next |
+| [Contributing](../CONTRIBUTING.md) | how to propose a change and what it must meet |
+| [Changes](../CHANGELOG.md) | every release |
+
+## Versions of this documentation
+
+The documentation lives in the source repository and is versioned with it. On the site
+([anto294.github.io/quickrest](https://anto294.github.io/quickrest/)):
+
+- the top of the site shows the **latest release**;
+- each release keeps its own copy, as it was published, at `/v<version>/`;
+- **dev** follows the main branch, and may describe what is not released yet;
+- every page has a version picker, and **Every version** lists them all.
+
+On GitHub, pick a tag in the branch menu to read the files of that release.
+
+## How these pages are written
+
+- **Settings → Keys and recovery** means: open Settings in the sidebar, then that tab.
+- Roles needed are named where they matter: viewer, operator, restorer, admin
+  ([what each may do](admin/people-and-sign-in.md#roles)).
+- Options marked *advanced* are shown in advanced mode only; in basic mode they keep their
+  defaults.
+- Paths are those of the packages (`/etc/quickrest/env`, `/var/lib/quickrest`); in the
+  container, `/config`.

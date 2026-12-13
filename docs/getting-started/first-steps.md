@@ -1,0 +1,126 @@
+# First steps
+
+From a fresh install to a first backup you have restored, in about ten minutes. Each step
+links to the page that covers it in full.
+
+## 1. Open the page and create the main account
+
+1. Open `https://<machine>:28470`. The certificate is self-signed at the first start: accept
+   it once, or set your own later ([Network and HTTPS](../admin/network-and-https.md)).
+2. Until an account exists, quickrest answers nothing but the **First setup** page, which asks
+   for the **setup code** written in its log on the line `FIRST SETUP`:
+
+   ```bash
+   journalctl -u quickrest | grep 'setup code'      # packages
+   docker compose logs quickrest | grep 'setup code' # container
+   /usr/libexec/quickrest/first-start                # prints the address and the code again
+   ```
+
+   A new code is made at every start, so restart the service if the one you have is old.
+3. Choose a username and a password (at least 8 characters; a long passphrase is better). This is the **main account**:
+   always an admin, it cannot be removed.
+
+> [!TIP]
+> With `WEBUI_USERNAME` and `WEBUI_PASSWORD` in `/etc/quickrest/env`, the main account comes
+> from the environment instead and the setup page is skipped. The page then cannot change
+> those credentials.
+
+## 2. Choose how much the page shows
+
+At the first login quickrest asks for a **mode**:
+
+- **Basic**: what to back up, where, when and for how long. Safe defaults for the rest.
+- **Advanced**: every option.
+
+Pick basic if unsure: switching later (Settings → General) only shows or hides options and
+never changes them.
+
+## 3. Turn on your second factor
+
+**Settings → My account → Second factor → Turn on**: add the secret to an authenticator app,
+type a code it shows, and keep the **recovery codes** somewhere safe (each replaces a code
+once; they are shown only then). A stolen password alone then does not log in.
+
+## 4. Set the global encryption key
+
+**Settings → Keys and recovery → Global encryption key → Set the key.** Leave the field empty
+to get 32 random characters, shown once; or type your own (at least 12 characters). New
+repositories are encrypted with it unless their plan has a key of its own.
+
+> [!IMPORTANT]
+> Without the key, the backups cannot be read by anyone, quickrest included. Keep it outside
+> this machine: the recovery kit (next step) holds it.
+
+## 5. Add a storage
+
+**Storages → Add a storage**, then pick where backups go:
+
+- **Local folder**: a disk or a mounted share of this machine (inside `REPO_ROOTS`);
+- **USB disk**: a disk plugged in when needed;
+- **REST server**: a `rest-server` of yours;
+- a **provider** from the grid (search 50+): SFTP, S3 and compatibles, B2, Azure, Google
+  Cloud Storage, WebDAV, SMB, Google Drive, OneDrive…
+
+Fill in the form, then **Save and test**. A green dot means the storage answered and is ready.
+Details, grades of each kind and limits: [Storages](../guide/storages.md).
+
+## 6. Make a plan
+
+**Plans → New plan.** Start from a template (Home folders, Server settings, Services and
+apps, Docker volumes) or a blank plan, then go through the steps:
+
+1. **What**: folders and files, inside `BACKUP_ROOTS`. **Count what a backup would take**
+   shows the files and size before saving.
+2. **Where**: the storage and the folder that will hold the plan's repository.
+3. **When**: for example every day at 02:00.
+4. **Retention**: a preset (Standard: 7 daily, 4 weekly, 12 monthly) and a timeline of what
+   stays.
+5. **Summary**: read the sentence that says what the plan does, then **Save and back up now**.
+
+Everything else (maintenance, retries, hooks, filters, copies to a second storage): see
+[Plans](../guide/plans.md).
+
+## 7. Save the recovery kit
+
+**Settings → Keys and recovery → Recovery kit → Save the recovery kit.** It asks for your
+password again, then shows every key, repository and storage on one sheet. Download or print
+it, keep it offline (or in a password manager), then click **I saved it**. The page warns
+when the saved kit gets out of date (a key, repository or storage changed).
+
+## 8. Test a restore
+
+A backup never restored is a hope. On the plan's page:
+
+- **Test a restore now** restores a few random files of the newest snapshot aside and compares
+  them with the source; the plan then shows "Restorable · tested on …". It also runs weekly by
+  default.
+- Or restore something yourself: **Snapshots → Browse**, pick a file, **Restore** into a new
+  folder under `RESTORE_ROOTS`. Nothing in place is ever overwritten.
+
+See [Snapshots and restore](../guide/restore.md).
+
+## 9. Get told when something fails
+
+**Settings → Notifications**: ntfy, Gotify, Discord, Slack, Telegram, email or a JSON webhook,
+then **Send a test**. By default only failures and warnings are sent, plus a summary of the
+week on Mondays. See [Monitoring and notifications](../guide/monitoring.md).
+
+## The checklist
+
+The dashboard keeps a checklist, **Make the backups safe**, until each item is done:
+
+| Item | Why |
+|---|---|
+| Set the global key | New repositories are encrypted with it |
+| Save the recovery kit | Without it, losing this machine loses the backups |
+| Get told when a backup fails | A failure nobody sees lasts |
+| Test a restore | Proves the backups can be read back |
+| Turn on your second factor | A stolen password alone does not log in |
+| Seal the secrets at rest | A copy of this disk then holds no readable key ([how](../admin/keys-and-recovery.md#secrets-at-rest)) |
+
+## Where to go next
+
+- A second copy off this machine: [copies (3-2-1)](../guide/plans.md#copies-3-2-1).
+- More people, or your company's sign-in: [People, sign-in, tokens](../admin/people-and-sign-in.md).
+- Protection against mistakes and intruders: [Safeguards](../admin/safeguards.md).
+- Plans in git, deployed with Ansible: [Configuration as code](../admin/config-as-code.md).

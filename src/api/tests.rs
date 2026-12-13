@@ -2223,6 +2223,8 @@ async fn configuration_as_code() {
     let file = dir.path().join("quickrest.yaml");
     let ntfy = dir.path().join("ntfy");
     std::fs::write(&ntfy, "https://ntfy.example/backups\n").unwrap();
+    // A secret file is its owner's alone, whatever the umask of the machine running the tests.
+    std::fs::set_permissions(&ntfy, std::fs::Permissions::from_mode(0o600)).unwrap();
     let disk = dir.path().join("repos/disk");
     std::fs::create_dir_all(&disk).unwrap();
     let data = dir.path().join("data").to_string_lossy().into_owned();

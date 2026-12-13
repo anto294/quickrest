@@ -1,43 +1,45 @@
 #!/usr/bin/env python3
-"""Write the documentation pages of the site on GitHub Pages, next to the APT repository.
+"""Write the documentation site on GitHub Pages, next to the APT repository: one copy per release.
 
     packaging/docs-site.py OUT [OWNER/REPO]
 
-README.md becomes OUT/index.html; docs/*.md, SECURITY.md, CONTRIBUTING.md and CHANGELOG.md a page each.
-The Markdown is rendered by GitHub's own API (gh api markdown, the same HTML GitHub
-shows, already sanitized), then put in one template: a bar of the pages, a style sheet of
-the site's own and a Content Security Policy that allows no script at all. Links between
-these files lead to their pages; links to any other file of the repository lead to it on
-GitHub. Runs with the Python standard library and gh only.
+Each release tag (vX.Y.Z) of the repository gets its own copy of the documentation as it
+was in that release, in OUT/vX.Y.Z/; the working tree (main, in CI) gets OUT/dev/; and the
+newest release is also written at the top of OUT, so the site's address shows the
+documentation of what people install. OUT/versions.html lists them all, and every page
+says which version it describes and links to the others.
+
+What a version holds is read from its own tree (git show TAG:path, never a checkout):
+docs/site.json, when it has one, lists the pages in their sections (Getting started, Guide,
+Administration, Reference…); an older release without it gets its README, docs/*.md, the
+security policy, the contribution guide and the changes, in one list.
+
+The Markdown is rendered by GitHub's own API (the same HTML GitHub shows, already
+sanitized; with GH_TOKEN when it is set, else anonymously), then put in one template: the
+sections at the side, the headings of the page at the other, a style sheet of the site's
+own and a Content Security Policy that allows no script at all. Links between the pages of a
+version lead to their pages; links to any other file of the repository lead to it on
+GitHub, as it was in that version. Runs with the Python standard library and git only.
 """
 
+import hashlib
 import html
 import json
+import os
 import posixpath
 import re
 import shutil
 import subprocess
 import sys
+import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 # ---------------------------
-#   Pages
+#   Constants
 # ---------------------------
-# Each page: the Markdown file (from the root of the repository), the page written, its
-# title in the bar.
-PAGES = [
-    ("README.md", "index.html", "Overview"),
-    ("docs/storages.md", "storages.html", "Storages"),
-    ("docs/config-as-code.md", "config-as-code.html", "Configuration as code"),
-    ("docs/architecture.md", "architecture.html", "Architecture"),
-    ("docs/decisions.md", "decisions.html", "Decisions"),
-    ("SECURITY.md", "security.html", "Security"),
-    ("CONTRIBUTING.md", "contributing.html", "Contributing"),
-    ("docs/roadmap.md", "roadmap.html", "Roadmap"),
-    ("CHANGELOG.md", "changelog.html", "Changes"),
-]
-
-# The site's files copied as they are: (from the repository, to the site).
+# The site's files copied as they are, from the working tree: (from the repository, to the site).
 ASSETS = [("web/logo.svg", "logo.svg"), ("web/favicon.svg", "favicon.svg"), ("packaging/docs.css", "docs.css")]
 
 # No script, no frame, nothing sent anywhere: the pages and the badges' pictures only.
@@ -46,26 +48,192 @@ CSP = (
     "base-uri 'none'; form-action 'none'"
 )
 
+# The manifest of a version's pages, in its tree.
+MANIFEST = "docs/site.json"
+
+# A release's tag: final releases only.
+RELEASE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+
+# GitHub's Markdown API.
+MARKDOWN_API = "https://api.github.com/markdown"
+
+# A page's name in the site: lowercase letters, digits and dashes.
+PAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
+
+# The fewest headings for a page to get its own list of them.
+TOC_MIN = 3
+
+
 # ---------------------------
-#   render
+#   git
 # ---------------------------
-def render(text: str, repo: str) -> str:
-    """The HTML GitHub makes of text, as in the repository repo."""
-    body = json.dumps({"text": text, "mode": "markdown", "context": repo})
-    done = subprocess.run(
-        ["gh", "api", "markdown", "--input", "-"], input=body, capture_output=True, text=True, check=False
-    )
-    if done.returncode != 0:
-        sys.exit(f"docs-site: GitHub could not render the Markdown: {done.stderr.strip()}")
-    return done.stdout
+def git(root: Path, *args: str) -> str:
+    """The output of git in root, or "" when it fails."""
+    done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, check=False)
+    return done.stdout if done.returncode == 0 else ""
+
+
+# ---------------------------
+#   Tree
+# ---------------------------
+class Tree:
+    """The files of one version: the working tree (ref None), or a release tag read through git."""
+
+    def __init__(self, root: Path, ref: str | None):
+        """The tree of root at ref."""
+        self.root = root
+        self.ref = ref
+        self.files: set[str] = set()
+        self.dirs: set[str] = set()
+        if ref is not None:
+            for name in git(root, "ls-tree", "-r", "--name-only", ref).splitlines():
+                self.files.add(name)
+                parts = name.split("/")[:-1]
+                for depth in range(1, len(parts) + 1):
+                    self.dirs.add("/".join(parts[:depth]))
+
+    def read(self, name: str) -> str | None:
+        """The text of the file name, or None when this version has none."""
+        if self.ref is None:
+            path = self.root / name
+            return path.read_text() if path.is_file() else None
+        if name not in self.files:
+            return None
+        return git(self.root, "show", f"{self.ref}:{name}")
+
+    def kind(self, name: str) -> str:
+        """How GitHub names name's page: tree for a folder, blob for anything else."""
+        if self.ref is None:
+            return "tree" if (self.root / name).is_dir() else "blob"
+        return "tree" if name in self.dirs else "blob"
+
+    def listing(self, folder: str) -> list[str]:
+        """The Markdown files right inside folder, sorted."""
+        if self.ref is None:
+            return sorted(f"{folder}/{p.name}" for p in (self.root / folder).glob("*.md"))
+        return sorted(n for n in self.files if posixpath.dirname(n) == folder and n.endswith(".md"))
+
+    def changed(self, name: str) -> str:
+        """The date of the last commit that changed name in this version, as YYYY-MM-DD; "" when unknown."""
+        return git(self.root, "log", "-1", "--format=%cs", self.ref or "HEAD", "--", name).strip()
+
+
+# ---------------------------
+#   Version
+# ---------------------------
+class Version:
+    """One copy of the documentation: its tree, its label, its folder in the site, its pages."""
+
+    def __init__(self, tree: Tree, label: str, folder: str, released: str):
+        """A version read from tree, shown as label, written into folder ("" for the top)."""
+        self.tree = tree
+        self.label = label
+        self.folder = folder
+        self.released = released
+        self.sections = sections_of(tree)
+        self.pages = {page["file"]: page for _, pages in self.sections for page in pages}
+
+    @property
+    def github_ref(self) -> str:
+        """The ref links to other files of the repository point at."""
+        return self.tree.ref or "main"
+
+
+# ---------------------------
+#   sections_of
+# ---------------------------
+def sections_of(tree: Tree) -> list[tuple[str, list[dict]]]:
+    """The sections of a version and their pages ({file, page, title}), from its manifest or, for an older release, its files."""
+    text = tree.read(MANIFEST)
+    if text is not None:
+        manifest = json.loads(text)
+        sections = []
+        seen = set()
+        for section in manifest["sections"]:
+            pages = []
+            for item in section["pages"]:
+                if not PAGE_NAME.match(item["page"]) or item["page"] in seen:
+                    sys.exit(f"docs-site: {MANIFEST}: page name {item['page']!r} is not valid or used twice")
+                if tree.read(item["file"]) is None:
+                    sys.exit(f"docs-site: {MANIFEST}: {item['file']} does not exist")
+                seen.add(item["page"])
+                pages.append({"file": item["file"], "page": item["page"], "title": item["title"]})
+            sections.append((section["title"], pages))
+        if "index" not in seen:
+            sys.exit(f"docs-site: {MANIFEST}: no page is the index")
+        return sections
+    # An older release: the files it has, in one list, each titled by its first heading.
+    names = ["README.md", *tree.listing("docs"), "SECURITY.md", "CONTRIBUTING.md", "CHANGELOG.md"]
+    pages = []
+    for name in names:
+        body = tree.read(name)
+        if body is None:
+            continue
+        stem = posixpath.splitext(posixpath.basename(name))[0].lower()
+        page = "index" if name == "README.md" else stem
+        heading = re.search(r"^# (.+)$", body, re.MULTILINE)
+        title = "Overview" if page == "index" else (heading.group(1).strip() if heading else stem)
+        pages.append({"file": name, "page": page, "title": title})
+    return [("Documentation", pages)]
+
+
+# ---------------------------
+#   Renderer
+# ---------------------------
+class Renderer:
+    """GitHub's HTML of Markdown text, each distinct text asked once."""
+
+    def __init__(self, repo: str, token: str, cache: Path | None):
+        """A renderer for the repository repo, with token when not empty, keeping what it got in cache when given."""
+        self.repo = repo
+        self.token = token
+        self.cache = cache
+        self.done: dict[str, str] = {}
+        self.asked = 0
+
+    def render(self, text: str) -> str:
+        """The HTML GitHub makes of text, as a file of the repository."""
+        key = hashlib.sha256(f"{self.repo}\n{text}".encode()).hexdigest()
+        if key in self.done:
+            return self.done[key]
+        kept = self.cache / f"{key}.html" if self.cache else None
+        if kept is not None and kept.is_file():
+            self.done[key] = kept.read_text()
+            return self.done[key]
+        body = json.dumps({"text": text, "mode": "markdown", "context": self.repo}).encode()
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "quickrest-docs-site",
+            "X-GitHub-Api-Version": "2022-11-28",
+        }
+        if self.token:
+            headers["Authorization"] = f"Bearer {self.token}"
+        for attempt in range(3):
+            request = urllib.request.Request(MARKDOWN_API, data=body, headers=headers, method="POST")
+            try:
+                with urllib.request.urlopen(request, timeout=60) as answer:
+                    self.done[key] = answer.read().decode()
+                self.asked += 1
+                if kept is not None:
+                    kept.write_text(self.done[key])
+                return self.done[key]
+            except urllib.error.HTTPError as err:
+                # A secondary rate limit says to wait; anything else is final.
+                if err.code not in (403, 429, 502, 503) or attempt == 2:
+                    sys.exit(f"docs-site: GitHub could not render the Markdown: HTTP {err.code} {err.reason}")
+            except urllib.error.URLError as err:
+                if attempt == 2:
+                    sys.exit(f"docs-site: GitHub could not be reached: {err.reason}")
+            time.sleep(20 * (attempt + 1))
+        sys.exit("docs-site: GitHub could not render the Markdown")
 
 
 # ---------------------------
 #   relink
 # ---------------------------
-def relink(page_html: str, source: str, repo: str, root: Path) -> str:
-    """page_html with its links mended: to the pages of the site, else to the file on GitHub."""
-    pages = {markdown: page for markdown, page, _ in PAGES}
+def relink(page_html: str, source: str, repo: str, version: Version) -> str:
+    """page_html with its links mended: to the pages of the version, else to the file on GitHub as it was in the version."""
 
     def mend(match: re.Match) -> str:
         target = html.unescape(match.group(2))
@@ -73,11 +241,10 @@ def relink(page_html: str, source: str, repo: str, root: Path) -> str:
             return match.group(0)
         path, _, anchor = target.partition("#")
         name = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
-        if name in pages:
-            new = pages[name]
+        if name in version.pages:
+            new = f"{version.pages[name]['page']}.html"
         else:
-            kind = "tree" if (root / name).is_dir() else "blob"
-            new = f"https://github.com/{repo}/{kind}/main/{name}"
+            new = f"https://github.com/{repo}/{version.tree.kind(name)}/{version.github_ref}/{name}"
         new += f"#{anchor}" if anchor else ""
         return f'{match.group(1)}="{html.escape(new, quote=True)}"'
 
@@ -87,19 +254,24 @@ def relink(page_html: str, source: str, repo: str, root: Path) -> str:
 # ---------------------------
 #   anchor_headings
 # ---------------------------
-def anchor_headings(page_html: str) -> str:
-    """page_html with an id on each heading, made as GitHub makes it: #usb-disks and the like."""
+def anchor_headings(page_html: str) -> tuple[str, list[tuple[int, str, str]]]:
+    """page_html with an id on each heading, made as GitHub makes it (#usb-disks and the like), and the h2 and h3: (level, id, text)."""
     seen: dict[str, int] = {}
+    found: list[tuple[int, str, str]] = []
 
     def anchor(match: re.Match) -> str:
-        text = html.unescape(re.sub(r"<[^>]+>", "", match.group(3)))
-        slug = re.sub(r"[^\w\- ]", "", text.strip().lower()).replace(" ", "-")
+        text = html.unescape(re.sub(r"<[^>]+>", "", match.group(3))).strip()
+        slug = re.sub(r"[^\w\- ]", "", text.lower()).replace(" ", "-")
         count = seen.get(slug, 0)
         seen[slug] = count + 1
         slug = f"{slug}-{count}" if count else slug
+        level = int(match.group(1)[1])
+        if level in (2, 3):
+            found.append((level, slug, text))
         return f'<{match.group(1)} id="{html.escape(slug, quote=True)}"{match.group(2)}>{match.group(3)}</{match.group(1)}>'
 
-    return re.sub(r"<(h[1-6])([^>]*)>(.*?)</\1>", anchor, page_html, flags=re.DOTALL)
+    page_html = re.sub(r"<(h[1-6])([^>]*)>(.*?)</\1>", anchor, page_html, flags=re.DOTALL)
+    return page_html, found
 
 
 # ---------------------------
@@ -132,14 +304,90 @@ def uncamo(page_html: str) -> str:
 
 
 # ---------------------------
+#   sidebar
+# ---------------------------
+def sidebar(version: Version, current: str) -> str:
+    """The sections of the version and their pages, the current one marked."""
+    parts = []
+    for title, pages in version.sections:
+        here = ' aria-current="page"'
+        links = "".join(
+            f'<li><a href="{p["page"]}.html"{here if p["page"] == current else ""}>{html.escape(p["title"])}</a></li>'
+            for p in pages
+        )
+        parts.append(f'<p class="section">{html.escape(title)}</p><ul>{links}</ul>')
+    return f'<nav class="sections" aria-label="Documentation">{"".join(parts)}</nav>'
+
+
+# ---------------------------
+#   contents
+# ---------------------------
+def contents(headings: list[tuple[int, str, str]]) -> str:
+    """The list of the page's headings, or "" for a short page."""
+    if len(headings) < TOC_MIN:
+        return ""
+    items = "".join(
+        f'<li class="level-{level}"><a href="#{html.escape(slug, quote=True)}">{html.escape(text)}</a></li>'
+        for level, slug, text in headings
+    )
+    return f'<nav class="contents" aria-label="On this page"><p class="section">On this page</p><ul>{items}</ul></nav>'
+
+
+# ---------------------------
+#   switcher
+# ---------------------------
+def switcher(version: Version, versions: list[Version], up: str, page_name: str) -> str:
+    """The version picker: a list of links, opened without script; each leads to the same page there, else to its first page."""
+    links = []
+    for other in versions:
+        # The top of the site is the latest release again: listed once, by its own folder.
+        if other.folder == "":
+            continue
+        has = any(p["page"] == page_name for p in other.pages.values())
+        target = f"{up}{other.folder + '/' if other.folder else ''}{page_name if has else 'index'}.html"
+        mark = ' aria-current="true"' if other.tree.ref == version.tree.ref else ""
+        links.append(f'<li><a href="{html.escape(target, quote=True)}"{mark}>{html.escape(other.label)}</a></li>')
+    links.append(f'<li class="all"><a href="{up}versions.html">Every version</a></li>')
+    return (
+        f'<details class="versions"><summary>{html.escape(version.label)}</summary>'
+        f'<ul>{"".join(links)}</ul></details>'
+    )
+
+
+# ---------------------------
+#   notice
+# ---------------------------
+def notice(version: Version, latest: Version | None, up: str, page_name: str) -> str:
+    """What the version is, above the page, for the development and the older releases."""
+    if latest is None or version.tree.ref == latest.tree.ref:
+        return ""
+    has = any(p["page"] == page_name for p in latest.pages.values())
+    target = f"{up}{page_name if has else 'index'}.html"
+    if version.tree.ref is None:
+        text = (
+            "This is the documentation of the development version (the main branch): it may describe what is not "
+            f'released yet. For {html.escape(latest.label)}, the latest release, see <a href="{target}">its documentation</a>.'
+        )
+    else:
+        text = (
+            f"This is the documentation of quickrest {html.escape(version.label)}, an older release. "
+            f'The latest is {html.escape(latest.label)}: <a href="{target}">see this page there</a>.'
+        )
+    return f'<div class="markdown-alert markdown-alert-note version-note"><p>{text}</p></div>'
+
+
+# ---------------------------
 #   page
 # ---------------------------
-def page(title: str, current: str, content: str, version: str, repo: str) -> str:
-    """A whole page: the bar of the pages, then content."""
-    here = ' aria-current="page"'
-    links = "".join(
-        f'<a href="{name}"{here if name == current else ""}>{html.escape(label)}</a>' for _, name, label in PAGES
-    )
+def page(
+    title: str, version: Version, versions: list[Version], latest: Version | None, item: dict, content: str, repo: str
+) -> str:
+    """A whole page: the bar, the sections, the content and its headings."""
+    up = "../" if version.folder else ""
+    body, headings = anchor_headings(content)
+    changed = version.tree.changed(item["file"])
+    source = f"https://github.com/{repo}/blob/{version.github_ref}/{item['file']}"
+    stamp = f" · page changed {html.escape(changed)}" if changed else ""
     return f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -147,29 +395,107 @@ def page(title: str, current: str, content: str, version: str, repo: str) -> str
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="{CSP}">
 <meta name="referrer" content="no-referrer">
-<title>{html.escape(title)} · quickrest</title>
-<link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="docs.css">
+<title>{html.escape(title)} · quickrest {html.escape(version.label)}</title>
+<link rel="icon" href="{up}favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="{up}docs.css">
 </head>
 <body>
 <header>
-<a class="brand" href="index.html"><img src="logo.svg" alt="" width="28" height="28"><span>quickrest</span></a>
-<nav aria-label="Documentation">{links}</nav>
+<a class="brand" href="index.html"><img src="{up}logo.svg" alt="" width="28" height="28"><span>quickrest</span></a>
+{switcher(version, versions, up, item["page"])}
+<a class="github" href="https://github.com/{repo}">GitHub</a>
 </header>
+<details class="mobile-sections"><summary>Sections</summary>{sidebar(version, item["page"])}</details>
+<div class="layout">
+{sidebar(version, item["page"])}
 <main class="markdown-body">
-{content}
+{notice(version, latest, up, item["page"])}
+{body}
 </main>
-<footer>quickrest {html.escape(version)} · <a href="https://github.com/{repo}">Source on GitHub</a> · GPL-3.0-or-later</footer>
+{contents(headings)}
+</div>
+<footer>quickrest {html.escape(version.label)}{stamp} · <a href="{html.escape(source, quote=True)}">Source of this page</a> · GPL-3.0-or-later</footer>
 </body>
 </html>
 """
 
 
 # ---------------------------
+#   versions_page
+# ---------------------------
+def versions_page(versions: list[Version], latest: Version | None, repo: str) -> str:
+    """OUT/versions.html: every version of the documentation, newest first."""
+    rows = []
+    for version in versions:
+        if version.folder == "":
+            continue
+        what = "development, the main branch" if version.tree.ref is None else f"released {version.released}"
+        if latest is not None and version.tree.ref == latest.tree.ref:
+            what += ", the latest release (also at the top of this site)"
+        rows.append(
+            f'<tr><td><a href="{version.folder}/index.html">{html.escape(version.label)}</a></td><td>{html.escape(what)}</td></tr>'
+        )
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="{CSP}">
+<meta name="referrer" content="no-referrer">
+<title>Every version · quickrest</title>
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="docs.css">
+</head>
+<body>
+<header>
+<a class="brand" href="index.html"><img src="logo.svg" alt="" width="28" height="28"><span>quickrest</span></a>
+<a class="github" href="https://github.com/{repo}">GitHub</a>
+</header>
+<div class="layout single">
+<main class="markdown-body">
+<h1>Every version of the documentation</h1>
+<p>Each release keeps the documentation it was published with; the development version follows the main branch.
+The top of this site always shows the latest release.</p>
+<table><thead><tr><th>Version</th><th>What it is</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
+</main>
+</div>
+<footer><a href="https://github.com/{repo}">Source on GitHub</a> · GPL-3.0-or-later</footer>
+</body>
+</html>
+"""
+
+
+# ---------------------------
+#   write_version
+# ---------------------------
+def write_version(
+    out: Path, version: Version, versions: list[Version], latest: Version | None, renderer: Renderer, repo: str
+) -> None:
+    """Every page of version, in its folder of out."""
+    folder = out / version.folder if version.folder else out
+    folder.mkdir(parents=True, exist_ok=True)
+    for item in version.pages.values():
+        text = version.tree.read(item["file"]) or ""
+        content = alerts(uncamo(relink(renderer.render(text), item["file"], repo, version)))
+        title = "quickrest" if item["page"] == "index" else item["title"]
+        (folder / f"{item['page']}.html").write_text(page(title, version, versions, latest, item, content, repo))
+    print(f"{version.label}: {len(version.pages)} pages -> {version.folder or '.'}/")
+
+
+# ---------------------------
+#   releases
+# ---------------------------
+def releases(root: Path) -> list[str]:
+    """The release tags of the repository, newest first."""
+    tags = [t for t in git(root, "tag", "--list", "v*").split() if RELEASE_TAG.match(t)]
+    return sorted(tags, key=lambda t: tuple(int(n) for n in RELEASE_TAG.match(t).groups()), reverse=True)
+
+
+# ---------------------------
 #   main
 # ---------------------------
 def main() -> None:
-    """Write every page and copy the site's files into the folder named first."""
+    """Write every version of the documentation, and the site's files, into the folder named first."""
     if len(sys.argv) not in (2, 3):
         sys.exit("usage: docs-site.py OUT [OWNER/REPO]")
     out = Path(sys.argv[1])
@@ -177,15 +503,30 @@ def main() -> None:
     if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
         sys.exit(f"docs-site: not a repository: {repo}")
     root = Path(__file__).resolve().parent.parent
-    version = re.search(r'^version = "([^"]+)"', (root / "Cargo.toml").read_text(), re.MULTILINE).group(1)
+    # DOCS_SITE_CACHE: a folder that keeps GitHub's HTML between runs (a local build, within
+    # the anonymous rate limit); CI renders afresh.
+    cache = Path(os.environ["DOCS_SITE_CACHE"]) if os.environ.get("DOCS_SITE_CACHE") else None
+    if cache is not None:
+        cache.mkdir(parents=True, exist_ok=True)
+    renderer = Renderer(repo, os.environ.get("GH_TOKEN", ""), cache)
+    dev_version = re.search(r'^version = "([^"]+)"', (root / "Cargo.toml").read_text(), re.MULTILINE).group(1)
+    versions = [Version(Tree(root, None), f"dev ({dev_version}+)", "dev", "")]
+    for tag in releases(root):
+        released = git(root, "log", "-1", "--format=%cs", tag).strip()
+        versions.append(Version(Tree(root, tag), tag.removeprefix("v"), tag, released))
+    latest = versions[1] if len(versions) > 1 else None
+    # The top of the site: the latest release, else the development version.
+    top_source = latest or versions[0]
+    top = Version(top_source.tree, top_source.label, "", top_source.released)
+    everything = [top, *versions]
     out.mkdir(parents=True, exist_ok=True)
     for source, target in ASSETS:
         shutil.copyfile(root / source, out / target)
-    for source, name, label in PAGES:
-        content = alerts(uncamo(anchor_headings(relink(render((root / source).read_text(), repo), source, repo, root))))
-        title = "quickrest" if name == "index.html" else label
-        (out / name).write_text(page(title, name, content, version, repo))
-        print(f"{source} -> {name}")
+    for version in everything:
+        write_version(out, version, everything, latest, renderer, repo)
+    (out / "versions.html").write_text(versions_page(everything, latest, repo))
+    print(f"{renderer.asked} pages rendered by GitHub, {len(everything)} copies of the documentation")
+
 
 if __name__ == "__main__":
     main()

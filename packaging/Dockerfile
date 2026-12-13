@@ -13,7 +13,7 @@ ARG TARGETARCH
 ARG APP_VERSION=dev
 
 LABEL org.opencontainers.image.title="quickrest" \
-      org.opencontainers.image.description="Secure web UI for restic backups" \
+      org.opencontainers.image.description="Secure backups with restic and rclone: web UI, HTTP API, command line" \
       org.opencontainers.image.source="https://github.com/anto294/quickrest" \
       org.opencontainers.image.licenses="GPL-3.0-or-later" \
       org.opencontainers.image.version="${APP_VERSION}"

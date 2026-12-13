@@ -4,6 +4,22 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Documentation, written out in full and sorted by what you want to do: Getting started (concepts, install, first steps), Guide (storages, plans, schedules and retention, databases and snapshots and hooks, restore, monitoring), Administration (people and sign-in, safeguards, keys and recovery, network and HTTPS, configuration as code, updates, troubleshooting) and Reference (every environment variable, the command line, every API route with the role it needs, metrics and webhooks and hooks, files and paths, every limit and default). Five variables the README never named are documented: `WEBUI_HOST`, `BACKUP_HOST`, `CACHE_DIR`, `RESTIC_HOME`, `WEBUI_RESET_2FA`.
+- The documentation site keeps one copy per release, as it was published (`/v0.3.1/` and the others), and `dev/` for main; its top shows the latest release. Each page has the sections at its side, its own headings at the other, a version picker, a note on the development and older versions, and the date it last changed; `versions.html` lists them all. Still no script.
+- End-to-end test of single sign-on against a real provider: CI starts Keycloak (pinned to its digest) with a realm of three people, and the page signs in through it. An admin of the provider's admins group gets the admin role, a viewer is refused a change by the core, and someone no rule names signs in at the provider but is refused by QuickRest.
+
+### Changed
+
+- quickrest is described as what it is: secure backups with restic and rclone, run from a web UI, an HTTP API and a command line (the README, the packages, the image, the service). The README is shorter and leads to the documentation; the development commands moved to CONTRIBUTING.md.
+- The APT instructions use the suite `noble` everywhere: the packages hold static binaries, so it serves Debian and its derivatives as well as Ubuntu. The README's way, the machine's own codename, found no suite on Debian.
+- The documents of `docs/` moved into folders by category (`docs/guide/storages.md`, `docs/admin/config-as-code.md`, `docs/internals/decisions.md`…); `docs/site.json` lists the site's pages and sections.
+
+### Fixed
+
+- The engine's build is reproducible from any commit of QuickRest: Go stamped the commit of the checkout around restic's sources into the binary, so the same engine came out different at each commit, and nobody could rebuild a release's engine byte for byte from another one. It and its folder are also 0755 whatever the umask: under a umask of 002 (Debian's for users with a group of their own) they came out group-writable, and the core refused the engine. CI now fails if the engine carries version control information.
+
 ## [0.3.1] - 2026-12-13
 
 ### Added

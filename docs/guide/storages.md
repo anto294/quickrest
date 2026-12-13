@@ -1,0 +1,241 @@
+# Storages
+
+A storage is a place repositories live in. One storage serves many plans; each plan has its
+own repository in a folder of it. This page covers adding, testing and tuning storages, USB
+disks, append-only storages, and how fit each kind is for backups.
+
+## Kinds
+
+| Kind in the page | Kind in the API | Where | Secrets |
+|---|---|---|---|
+| Local folder | `local` | a folder of this machine inside `REPO_ROOTS`: a disk, a mounted NAS share | none |
+| USB disk | `local` with `disk_uuid` | a disk plugged in when needed, found by its filesystem's UUID | none |
+| REST server | `rest` | a restic REST server (`rest-server`), http or https | `RESTIC_REST_USERNAME`, `RESTIC_REST_PASSWORD` |
+| Any provider | `rclone` | any rclone backend: SFTP, S3, B2, Azure, GCS, Swift, WebDAV, SMB, cloud drives… | the backend's secret options |
+
+The provider grid (**Storages → Add a storage**) is grouped as **This host**, **Servers**,
+**Object storage** and **Cloud drives**, with a search over 50+ providers. Its forms are built
+from rclone's own description of each backend: the common options first, the rest under
+**Advanced options**, each with rclone's help text.
+
+rclone options that would run a program or read a file of the host are refused, whatever the
+form or the API sends.
+
+## Add a storage
+
+1. **Storages → Add a storage**, pick the kind or provider.
+2. Give it a **name** (shown in the page, for example `NAS` or `Backblaze`).
+3. Fill in the connection:
+   - **Local folder**: the folder, inside `REPO_ROOTS` (the page lists them).
+   - **REST server**: its address, for example `https://backup.example.com:8000/`, and its
+     username and password if it asks for them.
+   - **A provider**: its fields. Secret fields (passwords, keys, tokens) are **write only**:
+     once saved they are never sent back, and leaving one empty when editing keeps it.
+4. **Save and test.**
+
+Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Box…) need a token:
+on any computer with a browser run `rclone authorize "<type>"` and paste the token it prints
+into the token field. Jottacloud signs in with a personal login token from its security
+settings: quickrest uses it once and keeps only the access it gets.
+
+## Test it: the green dot
+
+**Test** connects with the saved settings and checks that the storage can hold repositories.
+The result stays next to the storage:
+
+| Dot | Meaning |
+|---|---|
+| Green, "Works" | Connected with these settings |
+| Red, "Fails" | The last test failed: the error says why, with a hint |
+| Grey, "Not checked" | Never tested with the settings saved now |
+
+Changing the settings makes the dot grey again until the next test. Operators may test a
+storage; only admins change it.
+
+**Browse the storage** lists its folders, to pick where a plan's repository goes.
+
+## Concurrency and limits
+
+These are in advanced mode, on the storage's form.
+
+| Setting | Default | Meaning |
+|---|---|---|
+| Operations at once | 4 for a local folder, 2 for the others (1 to 32) | Heavy operations (backups, prunes, checks) running on this storage at once; the others wait in the queue |
+| Upload limit (KiB/s) | 0, no limit | restic's and rclone's upload rate to this storage |
+| Download limit (KiB/s) | 0, no limit | the same for downloads |
+| Limits only from … to … | empty: always | the limits hold only within this window of the day (`HH:MM`); a window may cross midnight |
+| Connections at once | restic's own (2 for a local folder, 5 for the others) | files restic sends or reads at once (1 to 64); more help a distant cloud storage |
+
+The whole node also has a limit: **Settings → General → Heavy operations at once** (default 4).
+A plan waits until both its storage and the node have room.
+
+An rclone storage slows down and speeds up at the window's edges even during a long backup;
+the other kinds keep, for a whole run, the limit that held when it started.
+
+## Wake-on-LAN
+
+For a machine that sleeps (a NAS, a backup server): quickrest sends it a magic packet before
+each operation and waits until it answers on its port.
+
+| Field | Default | Meaning |
+|---|---|---|
+| MAC address | empty: off | the machine's network card |
+| Broadcast address | `255.255.255.255` | the broadcast address of its network, when a router forwards it |
+| Wait at most (seconds) | 120 (10 to 900) | how long the machine has to answer; the operation goes on after that |
+
+For a local folder on a network mount, quickrest cannot tell when the machine is up: it waits
+the whole time set.
+
+## Certificates
+
+A REST server at an https address, and rclone storages (WebDAV, an S3 of yours…), may use a
+certificate of their own (self-signed, or signed by your own authority). The storage's
+**Certificate** section trusts it besides the public authorities:
+
+- **Get it from the server**: quickrest fetches the certificate the server shows, with its
+  SHA-256 fingerprint. Trust it only if the fingerprint is the server's own: compare it with
+  `openssl x509 -noout -fingerprint -sha256 -in <its certificate>` on the server, since someone
+  between here and the server could show another.
+- **Import a file** or **Paste as text** (PEM).
+
+The page shows each certificate's name, issuer and end date. A certificate of a public
+authority (Let's Encrypt) needs nothing.
+
+## Append-only storages (ransomware protection)
+
+Whoever takes root on this machine has the repositories' passwords and the storages'
+credentials: nothing on this machine can keep them from deleting the backups. A storage can:
+
+- a **REST server** started with `rest-server --append-only`;
+- a **bucket with Object Lock**, or an access key that cannot delete.
+
+Mark such a storage **Append-only**. quickrest then:
+
+- never forgets nor prunes there (the plan's retention shows "Not applied here: the storage
+  is append-only");
+- checks, at each test, that the server really refuses deletions: it sends the DELETE of a key
+  no repository holds, so nothing is ever deleted to find out;
+- runs the retention and the prune as a **maintenance**, with a login that may delete, typed
+  on the plan's page for that one maintenance and kept only in that operation's memory (never
+  in the history, the log or the audit). quickrest's own password is asked too, as for any
+  deletion.
+
+For a REST server, **Address for the maintenance** names a second server on the same
+repositories, started without `--append-only` and reachable only by those who maintain them.
+
+## Edit or delete
+
+Editing a storage changes it for every plan that uses it. **Delete** removes it from quickrest
+only: what is in it stays. A storage used by plans cannot be deleted until they move or go.
+
+A storage named in the [configuration as code](../admin/config-as-code.md) file shows a
+**From file** badge and is read only in the page.
+
+## USB disks
+
+A disk plugged in when needed (USB, eSATA, a hot-swap bay) is a local storage found by its
+filesystem's UUID: **Storages → Add a storage → USB disk**, plug it in and pick it. The usual
+use is a copy kept away from the machine: a plan backs up to a NAS or a cloud and copies to
+the disk (a replica), or two disks are swapped each week, each a storage of its own.
+
+1. Give the disk a filesystem first: ext4 is best (exFAT, NTFS and FAT work: restic needs no
+   permissions nor links).
+2. Pick the disk in the page and the folder it is mounted at (under `REPO_ROOTS`).
+3. Add the line the page gives to `/etc/fstab` and start its automount: the system then
+   mounts the disk when QuickRest writes there and unmounts it a minute after, with
+   `nosuid,nodev,noexec`. QuickRest never mounts anything itself.
+   Until the disk is mounted at that folder, QuickRest writes nothing there (the folder
+   would be a plain one of the system disk): tests and backups fail, saying the disk is
+   plugged in but not mounted.
+
+Then, each time the disk is plugged in, the plans that write to it back up (with
+**Back up when it is plugged in**, on by default), and a notification says when it can be
+unplugged: after the backups, once the writes are flushed and the system unmounted it. While
+it is away, its scheduled runs are not queued, a copy to it waits for the next plug, and its
+plans are late only by their recovery point objective, which says when it is time to bring
+it back.
+
+In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
+have the host mount the disk at the folder given to the container (in Docker, with
+`bind-propagation=rslave`, so that the mount reaches it). The disk is then plugged in when its
+folder is a mount point.
+
+## How fit each kind is
+
+A storage's **grade** is a judgement of the backend for restic repositories (consistency, quotas, limits, maturity in rclone), not a test. **Tested** lists only what was actually tried end to end with quickrest, and when. Every kind that rclone offers works through rclone; these notes only help choose.
+
+### Grades
+
+- **A**: Made for this: consistent, fast, no daily quotas.
+- **B**: Works well; mind the service's limits (rate, quota, file count).
+- **C**: Works, with limits that hurt backups (slow listing, quotas, no checksums, young backend).
+- **D**: Not advised for backups: a download or temporary service, or experimental in rclone.
+
+### Tested end to end
+
+| Kind | When | What |
+|---|---|---|
+| Local folder (`local`) | 2026-12-11 | backup, restore, check, prune, find, diff |
+| Jottacloud (`jottacloud`) | 2026-12-11 | backup |
+
+Every other kind has not been tried with QuickRest yet. A report of a kind that works (or does not) is welcome.
+
+## Every kind
+
+| Kind | Grade | Notes |
+|---|---|---|
+| Amazon S3 Compliant Storage Providers including AWS (`s3`) | A | S3 and its compatibles (AWS, Wasabi, MinIO, Cloudflare R2, Backblaze…): the most used for restic. |
+| Backblaze B2 (`b2`) | A |  |
+| Google Cloud Storage (`gcs`) | A |  |
+| Local folder (`local`) | A | A disk of this server: fast, but not a copy elsewhere; add a replica off the machine. |
+| Microsoft Azure Blob Storage (`azureblob`) | A |  |
+| OpenStack Swift (`swift`) | A |  |
+| Oracle Cloud Infrastructure Object Storage (`oos`) | A |  |
+| restic REST server (`rest`) | A | restic's own REST server: the reference backend, append-only mode possible. |
+| SSH/SFTP (`sftp`) | A | A server you control over SSH: simple and dependable. |
+| Storj Decentralized Cloud Storage (`storj`) | A | Decentralised object storage; S3 gateway or native, both work. |
+| Akamai NetStorage (`netstorage`) | B |  |
+| Box (`box`) | B | Upload size limit per file depends on the plan. |
+| Citrix Sharefile (`sharefile`) | B |  |
+| Dropbox (`dropbox`) | B | Rate limits on many small files; fine once the first backup is in. |
+| Filen (`filen`) | B |  |
+| Files.com (`filescom`) | B |  |
+| Google Drive (`drive`) | B | Google limits uploads to 750 GB a day per user, and throttles many small files. |
+| Hadoop distributed file system (`hdfs`) | B |  |
+| HiDrive (`hidrive`) | B |  |
+| Infomaniak kDrive (`kdrive`) | B |  |
+| Jottacloud (`jottacloud`) | B | Upload slows down on unlimited plans past their fair-use size. |
+| Koofr (`koofr`) | B |  |
+| Microsoft Azure Files (`azurefiles`) | B |  |
+| Microsoft OneDrive (`onedrive`) | B | Throttles many small writes; large first backups take long. |
+| Pcloud (`pcloud`) | B |  |
+| QingCloud Object Storage (`qingstor`) | B |  |
+| seafile (`seafile`) | B |  |
+| SMB / CIFS (`smb`) | B | Fine on the LAN; slower than SFTP over long links. |
+| WebDAV (`webdav`) | B | Depends on the server: Nextcloud and ownCloud work, some others are slow at listing. |
+| Enterprise File Fabric (`filefabric`) | C |  |
+| FTP (`ftp`) | C | No checksums and slow listing of large repositories. |
+| Internxt Drive (`internxt`) | C |  |
+| Mail.ru Cloud (`mailru`) | C |  |
+| Mega (`mega`) | C | Slow, and heavy use can be paused by MEGA for a while. |
+| OpenDrive (`opendrive`) | C |  |
+| Proton Drive (`protondrive`) | C | Still in beta in rclone. |
+| Quatrix by Maytech (`quatrix`) | C |  |
+| Sia Decentralized Cloud (`sia`) | C | Needs your own Sia node (renterd). |
+| Sugarsync (`sugarsync`) | C |  |
+| Yandex Disk (`yandex`) | C |  |
+| Zoho (`zoho`) | C |  |
+| 1Fichier (`fichier`) | D |  |
+| dosya.dev (`dosya`) | D |  |
+| Drime (`drime`) | D |  |
+| FileLu Cloud Storage (`filelu`) | D |  |
+| Gofile (`gofile`) | D |  |
+| Huawei Drive (`huaweidrive`) | D |  |
+| iCloud Drive and Photos (`iclouddrive`) | D | Experimental in rclone; Apple may ask to sign in again. |
+| Linkbox (`linkbox`) | D |  |
+| PikPak (`pikpak`) | D |  |
+| Pixeldrain Filesystem (`pixeldrain`) | D |  |
+| premiumize.me (`premiumizeme`) | D |  |
+| Put.io (`putio`) | D |  |
+| Shade FS (`shade`) | D |  |
+| Uloz.to (`ulozto`) | D |  |

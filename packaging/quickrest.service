@@ -1,5 +1,5 @@
 [Unit]
-Description=quickrest (web UI for restic backups)
+Description=quickrest (secure backups with restic)
 Documentation=https://github.com/anto294/quickrest
 After=network-online.target local-fs.target
 Wants=network-online.target

@@ -1,0 +1,155 @@
+# Databases, filesystem snapshots and hooks
+
+Three ways to back up data that changes while it is read: dump the database, read the files
+from a filesystem snapshot, or run your own program before and after the backup.
+
+| Data | Best way |
+|---|---|
+| PostgreSQL, MySQL, MariaDB | a plan of the [database](#database-dumps): its dump, never its files |
+| Virtual machine disks, databases kept as files, anything large and busy on ZFS or btrfs | [filesystem snapshots](#filesystem-snapshots-zfs-btrfs) |
+| Anything else (stop a service, flush a cache, dump another kind of database) | [hooks](#hooks) |
+
+## Database dumps
+
+A plan whose source is **A database** backs up the output of the database's own dump program,
+streamed into restic: nothing is written on disk, and a dump that fails stops the backup, so
+no snapshot ever holds half a database.
+
+| Database | Dump program (one database / every database) |
+|---|---|
+| PostgreSQL | `pg_dump` / `pg_dumpall` |
+| MySQL | `mysqldump` |
+| MariaDB | `mariadb-dump` |
+
+### Fields
+
+| Field | Empty means | Notes |
+|---|---|---|
+| Database | — | PostgreSQL, MySQL or MariaDB |
+| Where it runs | On this machine | or **in Docker**, or **in Podman** (see below) |
+| Container | — | its name or ID, as `docker ps` shows it |
+| Host | the local socket | a path is a socket folder; a name or address goes over TCP |
+| Port | the program's own | |
+| Database user | the user the dump runs as | |
+| Password | none | kept encrypted with the other secrets; the dump gets it in its environment only (`PGPASSWORD`, `MYSQL_PWD`), never on its command line |
+| Database name | every database | every database includes users and roles |
+| Run the dump as | root | a user of this machine (or of the container) that the database lets in without a password, such as `postgres` |
+
+The snapshot holds one file, named after the database (the page shows "In the snapshot as
+…"). To restore, download it and load it with `psql`, `pg_restore`, `mysql` or `mariadb`.
+
+### On this machine
+
+Install the dump program of the **same major version** as the server. For PostgreSQL, the
+simplest login is **Run the dump as** `postgres`: the server lets its own user in through the
+socket without a password.
+
+### In a container
+
+- **Docker:** the dump runs inside the container with the container's own tools (`docker
+  exec`, through Docker's daemon). Nothing more is needed.
+- **Podman:** `podman exec` enters the container's namespaces itself, which the packaged
+  service's sandbox forbids (no `CAP_SYS_ADMIN`, `RestrictNamespaces=true`). The plan editor
+  says so when Podman is chosen, and the plan is not saved. Lifting it would take most of the
+  sandbox away, so no drop-in is given for it. Instead, publish the database's port on
+  `127.0.0.1`, install the dump program of the same major version on the machine, and choose
+  **On this machine**.
+
+## Filesystem snapshots (ZFS, btrfs)
+
+With **Back up from a snapshot (ZFS, btrfs)** on, just before the backup quickrest takes a
+read-only snapshot of the folders' filesystem and backs up from it: files that change during
+the backup (databases, virtual machine images) are read as they were at one moment.
+
+- **ZFS:** one `zfs snapshot` per pool, atomic across the datasets of that pool.
+- **btrfs:** `btrfs subvolume snapshot -r` into `.quickrest-snapshots` at the subvolume's top.
+  Subvolumes inside a backed-up folder get a snapshot of their own, so none is left out.
+- The paths in the repository stay the same as without a snapshot: the next backup reads
+  only what changed, and a restore puts files back where they were.
+- The snapshots are removed after the backup, whatever its outcome; those of a run that was
+  cut (a crash, a power cut) are removed before the next run of the same plan.
+
+### Allow it
+
+restic then runs in a mount namespace of its own, where each snapshot is bound over its
+folder. That needs `CAP_SYS_ADMIN`, and ZFS needs `/dev/zfs`: the packaged service's sandbox
+gives neither, and the plan editor keeps the option off and says what is missing. To allow
+it, add a drop-in (`sudo systemctl edit quickrest`) and restart the service:
+
+```ini
+[Service]
+# A mount namespace for restic alone, where each snapshot is bound over its folder.
+CapabilityBoundingSet=CAP_SYS_ADMIN
+RestrictNamespaces=mnt
+# ZFS only: the zfs program reaches the kernel through /dev/zfs, the one device let in.
+PrivateDevices=false
+DevicePolicy=closed
+DeviceAllow=/dev/zfs rw
+```
+
+The lines add to the unit's own: every other protection stays. `CAP_SYS_ADMIN` is a wide
+capability (root in the service may then mount), so it is not given unless asked.
+
+Not available in the container image (no `zfs` or `btrfs` program), nor for a plan that backs
+up a storage's folder or a database.
+
+## Hooks
+
+A plan can run programs at three moments:
+
+| Hook | When | Its failure |
+|---|---|---|
+| Before the backup | before restic starts | stops the backup, which is reported as failed (and the failure hook runs) |
+| After a backup | after a backup that went well (with or without warnings), its retention and its copies | the operation ends as failed |
+| After a failure | after a failed or cancelled backup (a failed before hook included) | written in the log; the operation stays failed |
+
+### Where hooks come from
+
+Hooks are **programs in the hooks folder**, chosen by name in the plan: never a command typed
+in the page. The folder is `hooks/` in the configuration folder (`/var/lib/quickrest/hooks`
+for the packages), or `HOOKS_DIR`.
+
+A hook runs as root, so quickrest refuses one that another user could change:
+
+- a regular, executable file directly in the hooks folder;
+- owned by root, not writable by the group or others, and so is its folder;
+- the name made of letters, digits, dots, dashes and underscores (up to 64), not starting with a dot or a dash.
+
+```bash
+sudo install -o root -g root -m 0755 stop-app.sh /var/lib/quickrest/hooks/stop-app
+```
+
+Then choose it in the plan (Advanced → Commands before and after). Until a program is there,
+the page says that none is set up.
+
+### What a hook gets
+
+No arguments, no shell, an empty environment except:
+
+| Variable | Value |
+|---|---|
+| `QUICKREST_EVENT` | `before`, `after` or `failure` |
+| `QUICKREST_PLAN_ID` | the plan's ID |
+| `QUICKREST_PLAN_NAME` | the plan's name |
+| `QUICKREST_REPO_NAME` | the repository's name |
+| `QUICKREST_OPERATION_ID` | the operation's number in Activity |
+| `QUICKREST_STATUS` | the operation's status so far |
+| `QUICKREST_SNAPSHOT_ID` | the new snapshot's ID (after a backup), else empty |
+| `QUICKREST_ERROR` | the error (after a failure), with secrets masked, at most 2,000 characters |
+| `PATH`, `LANG` | the service's `PATH`, and `C.UTF-8` |
+
+A hook may run for 15 minutes at most; after a cancel, the failure hook still runs, for one
+minute at most. Its output goes to the operation's log (source **Hooks**).
+
+### Example: a consistent copy of an SQLite database
+
+```sh
+#!/bin/sh
+# /var/lib/quickrest/hooks/app-db: copy the app's SQLite database safely before the backup.
+set -eu
+sqlite3 /srv/app/app.db ".backup /srv/app/app-backup.db"
+```
+
+Choose `app-db` before the backup, and back up `/srv/app` with `app.db` left out (a pattern
+`/srv/app/app.db`). Keep hooks short and idempotent: a retry of the backup runs nothing
+again, but the next scheduled run does.

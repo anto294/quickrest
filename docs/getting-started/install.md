@@ -1,0 +1,238 @@
+# Install
+
+Every way to install quickrest, what each one puts on the machine, and how to check what you
+downloaded. After installing, go on with [First steps](first-steps.md).
+
+> [!CAUTION]
+> quickrest is young (0.x). Keep another backup of anything you cannot afford to lose, made
+> by other means, and do not expose quickrest to a network you do not fully trust.
+
+## Choose a way
+
+| Way | For | Updates |
+|---|---|---|
+| [APT repository](#apt-repository-ubuntu-and-debian) | Ubuntu 24.04 and 26.04; Debian and its derivatives | `apt upgrade`, or from the page |
+| [Package file](#package-files-deb-rpm-arch) | Debian, Fedora/RHEL, Arch | download the new package |
+| [Tarball and `get.sh`](#tarball-and-getsh-any-distribution-with-systemd) | any Linux with systemd: bare metal, VM, LXC | `sudo sh get.sh` again |
+| [Container](#container-docker-podman) | Docker, Podman, Kubernetes | pull the new image |
+| [From source](#from-source) | developers, other architectures | build again |
+
+Every release carries static binaries for **x86_64** and **aarch64**, with restic and rclone
+built in (no restic or rclone to install), their SHA256 checksums, SBOMs and a signed build
+provenance.
+
+Every package way:
+
+- creates the system user `quickrest` (the gateway's);
+- installs the systemd service `quickrest.service` and starts it;
+- keeps the settings in `/etc/quickrest/env` (mode 0600, root's), the data in
+  `/var/lib/quickrest` and the log in the journal and `/var/log/quickrest/quickrest.log`;
+- prints the address and the first setup code.
+
+### Requirements
+
+- Linux with systemd (or a container runtime), x86_64 or aarch64.
+- Root: the core runs as root to read and restore everything it backs up. The network side
+  runs as the unprivileged `quickrest` user.
+- A browser that reaches port `28470` of the machine (from a private network by default).
+- Disk space in `/var/lib/quickrest` for the restic cache (grows with the repositories) and,
+  for plans that back up a storage's folder, room for that folder's local copy
+  (`STAGING_DIR`).
+
+## APT repository (Ubuntu and Debian)
+
+```bash
+sudo install -d -m 0755 /etc/apt/keyrings
+curl -fsSL https://anto294.github.io/quickrest/quickrest.asc | sudo tee /etc/apt/keyrings/quickrest.asc >/dev/null
+sudo tee /etc/apt/sources.list.d/quickrest.sources >/dev/null <<SOURCES
+Types: deb
+URIs: https://anto294.github.io/quickrest
+Suites: noble
+Components: main
+Signed-By: /etc/apt/keyrings/quickrest.asc
+SOURCES
+sudo apt update && sudo apt install quickrest
+```
+
+The repository has two suites, `noble` (Ubuntu 24.04) and `resolute` (Ubuntu 26.04), with
+the same packages: they hold static binaries, so they install on any Debian-based system.
+**On Debian, Raspberry Pi OS and other derivatives use `Suites: noble`** as above; on Ubuntu
+you may write your own codename instead. Debian 13 was tested this way (install, then an
+update from one release to the next).
+
+**Check the key.** The repository is signed with a key used for nothing else, valid until
+2031-12-10:
+
+```
+2269 7376 3BE7 B048 5CCC  4F7D 93A1 53B8 D27A 46D4
+```
+
+```bash
+gpg --show-keys /etc/apt/keyrings/quickrest.asc
+```
+
+The same public key is in the source repository as `packaging/quickrest-apt.asc`.
+
+**Remove:** `sudo apt remove quickrest` keeps the settings and the data;
+`sudo apt purge quickrest` removes them and the `quickrest` user too. The repositories that
+hold the backups are never touched.
+
+The APT repository keeps the three newest releases, so `apt install quickrest=<version>`
+can go back one or two releases.
+
+## Package files (.deb, .rpm, Arch)
+
+Download the package for your architecture from the
+[latest release](https://github.com/anto294/quickrest/releases/latest), check it (see
+[Verify a download](#verify-a-download)), then:
+
+```bash
+sudo apt install ./quickrest_0.3.1-1_amd64.deb         # Debian, Ubuntu (arm64: _arm64.deb)
+sudo dnf install ./quickrest-0.3.1-1.x86_64.rpm        # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
+sudo pacman -U quickrest-0.3.1-1-x86_64.pkg.tar.zst    # Arch (aarch64)
+```
+
+The packages do the same as the APT way. Updating means installing the next release's
+package the same way.
+
+## Tarball and `get.sh` (any distribution with systemd)
+
+`get.sh` downloads the latest release (or the one named), checks its checksum and, when the
+`gh` command is there, its build provenance, then runs the tarball's `install.sh`:
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
+less get.sh                 # read it first
+sudo sh get.sh              # install or update to the latest release (x86_64 or aarch64)
+sudo sh get.sh v0.3.1       # a given release
+```
+
+From an extracted tarball:
+
+| Command | Does |
+|---|---|
+| `sudo ./install.sh` | install or update, then start the service |
+| `sudo ./install.sh --no-start` | install or update without starting it |
+| `sudo ./install.sh --uninstall` | remove the program; keep settings, data and the user |
+| `sudo ./install.sh --purge` | remove settings, data and the user too |
+
+A machine where a package manager installed quickrest updates through it instead:
+`install.sh` says so and stops.
+
+### In an LXC container (Proxmox and others)
+
+- The service's sandbox (`PrivateTmp`, `ProtectSystem`, …) needs **nesting** on in the
+  container (the default for new Proxmox containers).
+- To back up the host's files, mount them into the container (Proxmox: a mount point, read
+  only), and add the folder to `BACKUP_ROOTS`.
+- A USB disk plugged into the host: see [USB disks](../guide/storages.md#usb-disks), the
+  container part.
+
+## Container (Docker, Podman)
+
+The image is `ghcr.io/anto294/quickrest` (amd64 and arm64), signed with build provenance.
+A compose file to start from is in
+[packaging/docker-compose.yml](../../packaging/docker-compose.yml):
+
+```yaml
+services:
+  quickrest:
+    image: ghcr.io/anto294/quickrest:latest
+    container_name: quickrest
+    restart: unless-stopped
+    ports:
+      - "28470:28470"
+    environment:
+      TZ: Europe/Rome
+    volumes:
+      - ./config:/config                 # quickrest's data: keep it, back it up
+      - /home:/source/home:ro            # what to back up, read only, under /source
+      - /etc:/source/etc:ro
+      - ./restore:/restore               # where restores are written
+      - ./repositories:/repositories     # local repositories, if any
+    cap_drop: [ALL]
+    cap_add: [DAC_READ_SEARCH, DAC_OVERRIDE, CHOWN, FOWNER, FSETID, SETUID, SETGID, KILL]
+    security_opt:
+      - no-new-privileges:true
+    read_only: true
+    tmpfs:
+      - /tmp
+```
+
+In the image the roots are already set: `BACKUP_ROOTS=/source`, `RESTORE_ROOTS=/restore`,
+`REPO_ROOTS=/repositories`, `CONFIG_DIR=/config`. Mount what to back up under `/source`.
+
+- **Setup code:** `docker compose logs quickrest`.
+- **Time zone:** set `TZ`, or schedules run in UTC.
+- **Allowed networks:** with rootless Docker or Docker Desktop every client has the address
+  of Docker's own gateway, a private one: limit who reaches the port by publishing it on one
+  address (`"192.168.1.10:28470:28470"`) or with a firewall.
+- **Reload the configuration as code:** `docker kill -s HUP quickrest`.
+- **Secrets at rest:** a Docker secret as `SECRETS_KEY=file:/run/secrets/…`, see
+  [Keys and recovery](../admin/keys-and-recovery.md#secrets-at-rest).
+- **Not in a container:** backups from ZFS or btrfs snapshots (no `zfs` or `btrfs` program,
+  no mount namespace), updating from the page, listing USB disks (type the disk's UUID
+  instead).
+
+## From source
+
+You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed: the
+engine is built from their pinned sources ([engine/](../../engine/)).
+
+```bash
+git clone https://github.com/anto294/quickrest.git
+cd quickrest
+cargo build --release
+engine/build.sh
+sudo install -o root -g root -m 0755 target/release/quickrest target/engine/quickrest-engine /usr/local/bin/
+sudo useradd --system --no-create-home quickrest
+sudo CONFIG_DIR=/var/lib/quickrest BACKUP_ROOTS=/home RESTORE_ROOTS=/srv/restore /usr/local/bin/quickrest
+```
+
+The log shows a `FIRST SETUP` code. For a service, copy
+[packaging/quickrest.service](../../packaging/quickrest.service) and
+[packaging/env.example](../../packaging/env.example) (as `/etc/quickrest/env`, mode 0600)
+and adjust the paths. The engine build is reproducible: the same commit gives the same bytes.
+
+## Verify a download
+
+The assets of a release, for version 0.3.1:
+
+| File | What |
+|---|---|
+| `quickrest_0.3.1-1_amd64.deb`, `quickrest_0.3.1-1_arm64.deb` | Debian packages |
+| `quickrest-0.3.1-1.x86_64.rpm`, `quickrest-0.3.1-1.aarch64.rpm` | RPM packages |
+| `quickrest-0.3.1-1-x86_64.pkg.tar.zst`, `quickrest-0.3.1-1-aarch64.pkg.tar.zst` | Arch packages |
+| `quickrest-v0.3.1-linux-x86_64.tar.gz`, `quickrest-v0.3.1-linux-aarch64.tar.gz` | tarballs with `install.sh` |
+| `*.rust.cdx.json`, `*.engine.spdx.json` | SBOMs: the Rust crates (CycloneDX), the engine's Go modules (SPDX) |
+| `SHA256SUMS` | the checksums of all of them |
+
+The container image is tagged `0.3.1`, `0.3` and `latest` (final releases only).
+
+Each release has `SHA256SUMS` and a build provenance signed in GitHub Actions (Sigstore):
+
+```bash
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify quickrest_0.3.1-1_amd64.deb --repo anto294/quickrest
+gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.1 --repo anto294/quickrest
+```
+
+## What the service is allowed to do
+
+The packaged unit runs the core as root inside a systemd sandbox: no new privileges, only the
+capabilities to read and restore files (`CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE`,
+`CAP_CHOWN`, `CAP_FOWNER`, `CAP_FSETID`, `CAP_SETUID`, `CAP_SETGID`, `CAP_KILL`),
+`ProtectSystem=full`, `PrivateTmp`, `PrivateDevices`, no namespaces, only Unix and IP
+sockets. `systemd-analyze security quickrest` rates it about 4.3, "OK". Two features need
+more and are off until you add a drop-in:
+
+- backups from ZFS or btrfs snapshots: see
+  [Databases, snapshots, hooks](../guide/databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs);
+- `podman exec` for database dumps is not allowed at all: reach the database by its port or
+  socket instead.
+
+## Next
+
+- [First steps](first-steps.md): the setup code, the key, a storage, a plan, a backup.
+- [Environment variables](../reference/environment.md): everything `/etc/quickrest/env` can set.
+- [Network and HTTPS](../admin/network-and-https.md): your own certificate, a reverse proxy.

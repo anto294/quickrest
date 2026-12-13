@@ -1,0 +1,69 @@
+{
+  "sections": [
+    {
+      "title": "Start here",
+      "pages": [
+        {"file": "README.md", "page": "index", "title": "Overview"},
+        {"file": "docs/README.md", "page": "docs", "title": "Map of the documentation"}
+      ]
+    },
+    {
+      "title": "Getting started",
+      "pages": [
+        {"file": "docs/getting-started/concepts.md", "page": "concepts", "title": "Concepts"},
+        {"file": "docs/getting-started/install.md", "page": "install", "title": "Install"},
+        {"file": "docs/getting-started/first-steps.md", "page": "first-steps", "title": "First steps"}
+      ]
+    },
+    {
+      "title": "Guide",
+      "pages": [
+        {"file": "docs/guide/storages.md", "page": "storages", "title": "Storages"},
+        {"file": "docs/guide/plans.md", "page": "plans", "title": "Plans"},
+        {"file": "docs/guide/schedules-and-retention.md", "page": "schedules", "title": "Schedules and retention"},
+        {"file": "docs/guide/databases-snapshots-hooks.md", "page": "sources", "title": "Databases, snapshots, hooks"},
+        {"file": "docs/guide/restore.md", "page": "restore", "title": "Snapshots and restore"},
+        {"file": "docs/guide/monitoring.md", "page": "monitoring", "title": "Monitoring and notifications"}
+      ]
+    },
+    {
+      "title": "Administration",
+      "pages": [
+        {"file": "docs/admin/people-and-sign-in.md", "page": "access", "title": "People, sign-in, tokens"},
+        {"file": "docs/admin/safeguards.md", "page": "safeguards", "title": "Safeguards"},
+        {"file": "docs/admin/keys-and-recovery.md", "page": "keys", "title": "Keys and recovery"},
+        {"file": "docs/admin/network-and-https.md", "page": "network", "title": "Network and HTTPS"},
+        {"file": "docs/admin/config-as-code.md", "page": "config-as-code", "title": "Configuration as code"},
+        {"file": "docs/admin/updates.md", "page": "updates", "title": "Updates"},
+        {"file": "docs/admin/troubleshooting.md", "page": "troubleshooting", "title": "Troubleshooting"}
+      ]
+    },
+    {
+      "title": "Reference",
+      "pages": [
+        {"file": "docs/reference/environment.md", "page": "environment", "title": "Environment variables"},
+        {"file": "docs/reference/cli.md", "page": "cli", "title": "Command line"},
+        {"file": "docs/reference/api.md", "page": "api", "title": "HTTP API"},
+        {"file": "docs/reference/integrations.md", "page": "integrations", "title": "Metrics, webhooks, hooks"},
+        {"file": "docs/reference/files.md", "page": "files", "title": "Files and paths"},
+        {"file": "docs/reference/limits.md", "page": "limits", "title": "Limits and defaults"}
+      ]
+    },
+    {
+      "title": "Internals",
+      "pages": [
+        {"file": "docs/internals/architecture.md", "page": "architecture", "title": "Architecture"},
+        {"file": "SECURITY.md", "page": "security", "title": "Security model"},
+        {"file": "docs/internals/decisions.md", "page": "decisions", "title": "Decisions"}
+      ]
+    },
+    {
+      "title": "Project",
+      "pages": [
+        {"file": "docs/project/roadmap.md", "page": "roadmap", "title": "Roadmap"},
+        {"file": "CONTRIBUTING.md", "page": "contributing", "title": "Contributing"},
+        {"file": "CHANGELOG.md", "page": "changelog", "title": "Changes"}
+      ]
+    }
+  ]
+}

@@ -1,0 +1,210 @@
+# HTTP API
+
+Everything the page does goes through a versioned JSON API under `/api/v1/`, open to scripts
+with [API tokens](../admin/people-and-sign-in.md#api-tokens). This page lists how to
+authenticate, the conventions, and every route with the role it needs.
+
+> [!NOTE]
+> quickrest is 0.x: the API may still change between minor releases. Changes are in the
+> [changelog](../../CHANGELOG.md). The bodies of requests and answers are the page's own; the
+> page's code (`web/`) is the most complete example of each.
+
+## Authentication
+
+| Way | Send | For |
+|---|---|---|
+| API token | `Authorization: Bearer qrt_<id>_<secret>` | scripts, CI, monitoring (recommended) |
+| Session | the `qr_session` cookie from `POST /api/v1/login` | the page |
+| HTTP Basic | `Authorization: Basic …` with a person's username and password | scripts, only for a person without a second factor, while passwords may log in |
+| Metrics token | `Authorization: Bearer <METRICS_TOKEN>` | `GET /metrics` only |
+
+Without credentials, only `/healthz`, the login page and its files, and the first setup
+answer.
+
+```bash
+TOKEN=qrt_…
+BASE=https://backup.example.com:28470
+curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/status"
+```
+
+Use `--cacert` with quickrest's certificate (or your own) rather than `-k`.
+
+## Conventions
+
+- **JSON** in and out (`Content-Type: application/json`), except downloads and `/metrics`.
+- **Changes from a session** (any method but GET, HEAD, OPTIONS) need the header
+  `X-Requested-With: fetch`, and an `Origin` that matches the `Host`, so other sites cannot
+  send them. Requests with an API token do not need it.
+- **Errors** answer with a status of 400 or more and a body
+  `{"error": "<code>", "problems": [...]}`: the code names the error (`not_found`,
+  `storage_in_use`, `repo_locked`…); `problems` lists the fields that did not pass the checks,
+  for a save.
+- **Operations** (backups, checks, restores…) are queued: the request answers `202 Accepted`
+  with the operation (its `id`, kind, status). Follow it with `GET /api/v1/operations/{id}`. A
+  run already queued answers `409` with `already_queued` and that operation.
+- **IDs**: plans, storages and repositories have IDs of 8 lowercase letters and digits. A
+  plan's main repository has the plan's ID; each copy has its own.
+
+### Protected operations
+
+Requests that touch keys, quickrest's state, people, tokens, or delete snapshots need the
+person's password again, in headers (percent-encoded):
+
+| Header | Value |
+|---|---|
+| `X-Reauth-Password` | the password |
+| `X-Reauth-Code` | the one-time code, when the second factor is on |
+| `X-Approval-Reason` | with four eyes on: why, for the admin who approves |
+
+API tokens never pass these: they need a person. The routes are marked **P** below.
+
+With four-eyes approval on, the first request answers `403` with
+`{"error": "approval_pending", "approval": {...}}`; once another admin approved it (in the
+page, or `POST /api/v1/approvals/{id}/approve`), the **same request**, byte for byte, sent again
+within an hour runs once.
+
+## Roles
+
+**V** viewer (any role), **O** operator, **R** restorer, **A** admin. Operator and restorer
+routes are open to admins too. A route not listed in the core's table is for admins.
+
+A token kept to some plans reaches only those plans' routes: their backup and retention,
+their repositories' snapshots and operations, and nothing else.
+
+## Routes
+
+### Service
+
+| Method and path | Role | Does |
+|---|---|---|
+| `GET /healthz` | none | `ok` |
+| `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
+| `GET /api/v1/status` | V | version, operations running and queued, problems to look at |
+| `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
+| `GET /api/v1/dashboard` | V | the dashboard's figures |
+| `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds) |
+| `GET /api/v1/cron` | V | the next runs of a cron expression (`?expr=`) |
+| `GET /api/v1/report?days=N` | V | the compliance report over N days (1 to 365) |
+| `GET /api/v1/disks` | V | disks plugged in, for USB storages |
+| `POST /api/v1/update/check` | A | ask GitHub for the latest release now |
+| `POST /api/v1/update/install` | A, P | install it (APT, `UPDATE_FROM_UI=true`) |
+
+### Login and people (the gateway's)
+
+| Method and path | Role | Does |
+|---|---|---|
+| `POST /api/v1/setup` | none | the first setup, with the code from the log |
+| `POST /api/v1/login`, `POST /api/v1/logout` | none / any | log in (username, password, code), log out |
+| `GET /api/v1/auth`, `PUT /api/v1/auth` | any | who am I (name, roles, kind); change my credentials |
+| `POST /api/v1/auth/totp`, `…/totp/confirm`, `…/totp/disable` | any | my second factor |
+| `GET /api/v1/users`, `POST /api/v1/users` | A (P to add) | the people; add one |
+| `PUT /api/v1/users/{name}`, `DELETE /api/v1/users/{name}` | A, P | change, remove a person |
+| `GET /api/v1/tokens`, `POST /api/v1/tokens` | A (P to make) | API tokens; make one |
+| `DELETE /api/v1/tokens/{id}` | A, P | revoke a token |
+| `GET /api/v1/oidc`, `PUT`, `DELETE`, `POST /api/v1/oidc/test` | A (P to change) | single sign-on settings |
+| `GET /api/v1/approvals`, `GET /api/v1/approvals/{id}` | any | requests for approval |
+| `POST /api/v1/approvals/{id}/approve`, `…/deny` | A | decide another admin's request |
+| `PUT /api/v1/approvals/settings` | A, P | turn four eyes on or off |
+
+### Configuration
+
+| Method and path | Role | Does |
+|---|---|---|
+| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret) |
+| `PUT /api/v1/settings` | A | change settings |
+| `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
+| `POST /api/v1/notify/test` | A | send a test notification |
+| `GET /api/v1/browse?path=` | A | list a folder of this machine inside `BACKUP_ROOTS` |
+
+### Storages
+
+| Method and path | Role | Does |
+|---|---|---|
+| `POST /api/v1/storages` | A | add a storage |
+| `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it) |
+| `POST /api/v1/storages/{storage}/test` | O | test the connection |
+| `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
+| `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
+| `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it |
+
+### Plans
+
+| Method and path | Role | Does |
+|---|---|---|
+| `POST /api/v1/plans` | A | create a plan |
+| `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay) |
+| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take |
+| `POST /api/v1/plans/{plan}/run` | O | back up now |
+| `POST /api/v1/plans/{plan}/forget` | O | apply the retention now |
+| `POST /api/v1/plans/{plan}/command` | A | a read-only command of the restic console (`{"args": [...], "repo": "…"}`) |
+| `POST /api/v1/plans/{plan}/command/write` | A, P | a console command that changes the repository |
+
+### Repositories and snapshots
+
+| Method and path | Role | Does |
+|---|---|---|
+| `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots |
+| `POST /api/v1/repos/{repo}/test` | O | test the repository |
+| `POST /api/v1/repos/{repo}/check`, `prune`, `verify`, `stats`, `unlock` | O | check, prune, restore test, measure, unlock |
+| `POST /api/v1/repos/{repo}/snapshots/pin` | O | pin a snapshot |
+| `POST /api/v1/repos/{repo}/snapshots/unpin` | A, P | unpin it |
+| `POST /api/v1/repos/{repo}/snapshots/forget` | A, P | delete snapshots (or start their wait) |
+| `POST /api/v1/repos/{repo}/snapshots/adopt` | A, P | make imported snapshots the plan's |
+| `POST /api/v1/repos/{repo}/maintain` | A, P | maintenance of an append-only storage, with a login that may delete |
+| `POST /api/v1/repos/{repo}/key` | A, P | change its key |
+| `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot |
+| `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
+| `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
+| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar` |
+| `POST /api/v1/repos/{repo}/restore` | R | restore into a new folder (`{"snapshot", "paths", "root", "name"}`) |
+
+### Operations and deletions
+
+| Method and path | Role | Does |
+|---|---|---|
+| `GET /api/v1/operations?plan=&repo=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100) |
+| `GET /api/v1/operations/{op}` | V | one operation, with its progress and log |
+| `POST /api/v1/operations/{op}/cancel` | O | stop it |
+| `POST /api/v1/operations/remove` | A | remove operations from the history |
+| `GET /api/v1/logs` | V | the log |
+| `GET /api/v1/deletions` | V | deletions waiting |
+| `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted |
+
+### Keys and state
+
+| Method and path | Role | Does |
+|---|---|---|
+| `POST /api/v1/key` | A, P | set or change the global key |
+| `POST /api/v1/key/reveal` | A, P | show the global key |
+| `POST /api/v1/recovery-kit` | A, P | the recovery kit |
+| `POST /api/v1/recovery-kit/saved` | A | mark it saved |
+| `POST /api/v1/recovery/restore` | A, P | bring a configuration back from a repository |
+| `POST /api/v1/state/export` | A, P | the state, sealed with a passphrase |
+| `POST /api/v1/state/import` | A, P | bring a sealed state in (up to 8 MiB) |
+| `GET /api/v1/state/copies`, `POST` | A | the copies on this machine; make one |
+| `DELETE /api/v1/state/copies/{name}` | A, P | remove a copy |
+| `POST /api/v1/state/copies/{name}/restore` | A, P | go back to a copy |
+
+## Examples
+
+Back up a plan and wait for the result:
+
+```bash
+op=$(curl -fsS -X POST -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/plans/$PLAN/run" | jq -r .id)
+while :; do
+  status=$(curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/operations/$op" | jq -r .status)
+  case "$status" in queued|running) sleep 10 ;; *) echo "$status"; break ;; esac
+done
+```
+
+Plans that failed their last backup, for a monitoring script:
+
+```bash
+curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/metrics" | grep '^quickrest_backup_last_status' | grep ' 2$'
+```
+
+The compliance report of the last 30 days as JSON:
+
+```bash
+curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/report?days=30" > report.json
+```

@@ -1301,10 +1301,10 @@ mod tests {
         assert!(read_file(&file).unwrap_err().contains("written by others"));
     }
 
-    /// The file of docs/config-as-code.md is one QuickRest takes, its secrets read.
+    /// The file of docs/admin/config-as-code.md is one QuickRest takes, its secrets read.
     #[tokio::test]
     async fn the_documented_file_is_taken() {
-        let guide = include_str!("../docs/config-as-code.md");
+        let guide = include_str!("../docs/admin/config-as-code.md");
         let start = guide.find("```yaml\nversion: 1").unwrap() + "```yaml\n".len();
         let text = &guide[start..start + guide[start..].find("```").unwrap()];
         let dir = tempfile::tempdir().unwrap();
@@ -1318,6 +1318,8 @@ mod tests {
             ("global-key", "a-global-key-of-enough-length"),
         ] {
             std::fs::write(secrets_dir.join(name), value).unwrap();
+            // Its owner's alone, whatever the umask of the machine running the tests (002 on Debian).
+            std::fs::set_permissions(secrets_dir.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
         }
         let text = text.replace("/etc/quickrest/secrets/", &format!("{}/", secrets_dir.display()));
         let secrets = Secrets {
