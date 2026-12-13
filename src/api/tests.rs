@@ -1861,6 +1861,10 @@ async fn configuration_saved_and_restored() {
         (status, parsed(&body)["error"].clone()),
         (404, json!("config_backup_missing"))
     );
+    // Whether to pause the schedules is yes or no.
+    let unclear = json!({"storage": storage, "path": "s", "key": "global-key-123", "paused": "yes"}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/recovery/restore", &reauth, &unclear).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("invalid_json")));
     // Restored: the plan is back, with its ID.
     let (status, _, body) = call(
         socket,
@@ -1873,6 +1877,7 @@ async fn configuration_saved_and_restored() {
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     assert_eq!(parsed(&body)["plans"], 1);
     assert_eq!(parsed(&body)["own_keys_missing"], json!([]));
+    assert_eq!(parsed(&body)["paused"], false);
     assert_eq!(core.parts.store.config().plan(&plan).unwrap().name, "Saved");
     assert_eq!(core.parts.store.vault().global_password(), "global-key-123");
     let audit: Vec<String> = core

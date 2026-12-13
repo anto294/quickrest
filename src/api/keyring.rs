@@ -148,7 +148,8 @@ pub(super) async fn post_recovery_kit_saved(State(app): State<App>, body: Bytes)
 //   post_recovery_restore
 // ---------------------------
 /// Bring back the configuration saved in a repository (re-authenticated), on an install without
-/// plans: {storage (one set up here), path, key (the global key), keys (own keys, from the kit)}.
+/// plans: {storage (one set up here), path, key (the global key), keys (own keys, from the kit),
+/// paused (true: every plan comes back with its schedule off)}.
 pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response {
     let parts = &app.parts;
     let data = match read_json(&body) {
@@ -173,6 +174,11 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
     if key.is_empty() {
         return error(400, "key_required");
     }
+    let paused = match data.get("paused") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(paused)) => *paused,
+        Some(_) => return error(400, "invalid_json"),
+    };
     let Some(storage) = data
         .get("storage")
         .and_then(Value::as_str)
@@ -230,12 +236,16 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
         Ok(Err(recovery::SealError::Format)) => return error(409, "config_backup_invalid"),
         Err(response) => return response,
     };
-    match parts.store.restore_bundle(&bundle, &key, &own_keys).await {
+    match parts.store.restore_bundle(&bundle, &key, &own_keys, paused).await {
         Ok(summary) => {
             parts.engine.resize();
             parts.logs.add(
                 SOURCE_AUDIT,
-                &format!("Configuration restored from {} ({path})", storage.name),
+                &format!(
+                    "Configuration restored from {} ({path}){}",
+                    storage.name,
+                    if paused { ", its schedules paused" } else { "" }
+                ),
             );
             Json(summary).into_response()
         }

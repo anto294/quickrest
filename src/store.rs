@@ -624,20 +624,27 @@ impl Store {
 
     /// Bring back a configuration bundle (recovery.rs) on an install without plans: its
     /// configuration replaces this one, the global key is the one it was opened with, and the
-    /// own keys given (from the recovery kit) go to their repositories. What it holds, and what
-    /// is still missing.
+    /// own keys given (from the recovery kit) go to their repositories. With paused, every
+    /// plan comes back with its schedule off (a trial beside the install that still runs, or a
+    /// machine whose folders are to be looked at first). What it holds, and what is still missing.
     pub async fn restore_bundle(
         &self,
         bundle: &Value,
         global_key: &str,
         own_keys: &BTreeMap<String, String>,
+        paused: bool,
     ) -> Result<Value, StoreError> {
         let _guard = self.save_lock.lock().await;
         let current = self.config();
         if !current.plans.is_empty() {
             return Err(StoreError::Invalid(409, "config_not_empty", Vec::new()));
         }
-        let (restored, problems) = config::from_json(&bundle["config"]);
+        let (mut restored, problems) = config::from_json(&bundle["config"]);
+        if paused {
+            for plan in &mut restored.plans {
+                plan.enabled = false;
+            }
+        }
         let secrets = &bundle["secrets"];
         let mut change = Change {
             global_password: Some(global_key.to_string()),
@@ -691,6 +698,7 @@ impl Store {
             "plans": restored.plans.len(),
             "problems": problems,
             "own_keys_missing": missing,
+            "paused": paused,
         });
         self.save(restored, change, Some(BTreeSet::new())).await?;
         Ok(summary)
@@ -1232,8 +1240,9 @@ pub mod tests {
         let fresh = store_in(&dir.path().join("b"));
         let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
         let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
-        let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys).await.unwrap();
+        let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys, false).await.unwrap();
         assert_eq!(summary["plans"], 3);
+        assert!(fresh.config().plans.iter().all(|plan| plan.enabled) && summary["paused"] == false);
         assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
         assert_eq!(fresh.vault().db_password(&db.id), "db-pw");
         let config = fresh.config();
@@ -1245,9 +1254,16 @@ pub mod tests {
         assert_eq!(vault.key_of(&own.replicas[0].id, true), "");
         // Once it has plans, never again.
         assert!(matches!(
-            fresh.restore_bundle(&bundle, "global-key-123", &BTreeMap::new()).await,
+            fresh.restore_bundle(&bundle, "global-key-123", &BTreeMap::new(), false).await,
             Err(StoreError::Invalid(409, "config_not_empty", _))
         ));
+        // Paused: every plan comes back with its schedule off, the rest the same.
+        let trial = store_in(&dir.path().join("c"));
+        let summary = trial.restore_bundle(&bundle, "global-key-123", &keys, true).await.unwrap();
+        assert_eq!((summary["plans"].clone(), summary["paused"].clone()), (json!(3), json!(true)));
+        let config = trial.config();
+        assert!(config.plans.len() == 3 && config.plans.iter().all(|plan| !plan.enabled));
+        assert_eq!(trial.vault().db_password(&db.id), "db-pw");
     }
 
     #[tokio::test]
