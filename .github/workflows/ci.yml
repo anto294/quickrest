@@ -93,6 +93,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # The whole history, tags included: the documentation step builds one copy per
+          # release, as the Pages workflow does, and a shallow clone has no tags to read.
+          fetch-depth: 0
           persist-credentials: false
       - name: shellcheck
         run: |
@@ -107,6 +110,9 @@ jobs:
           test -s "$RUNNER_TEMP/site/index.html"
           test -s "$RUNNER_TEMP/site/dev/index.html"
           test -s "$RUNNER_TEMP/site/versions.html"
+          for tag in $(git tag --list 'v[0-9]*.[0-9]*.[0-9]*'); do
+            test -s "$RUNNER_TEMP/site/$tag/index.html" || { echo "::error::No copy of the documentation for $tag"; exit 1; }
+          done
       - name: Read the Go version
         id: go
         run: echo "version=$(sed -n 's/^GO_VERSION=//p' engine/versions)" >> "$GITHUB_OUTPUT"
