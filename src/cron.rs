@@ -13,12 +13,14 @@
 //! (`mon#1` is the first Monday, n from 1 to 5).
 //!
 //! Times are local (the TZ of the container). A minute that does not exist on that day (the
-//! hour skipped when daylight saving time starts) never matches.
+//! hour skipped when daylight saving time starts) never matches, and one that happens twice
+//! (the hour it gives back) matches the first time only.
 
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
 use jiff::civil::Date;
+use jiff::tz::TimeZone;
 use serde_json::{Map, Value, json};
 
 use crate::clock;
@@ -133,12 +135,20 @@ impl Cron {
 
     /// Whether the minute of this timestamp matches, in local time.
     pub fn matches(&self, now: i64) -> bool {
-        let Some(local) = clock::local(now) else {
+        self.matches_in(&clock::zone(), now)
+    }
+
+    /// Whether the minute of this timestamp matches, in a time zone. A local time that happens
+    /// twice (the hour daylight saving time gives back) matches the first time only, as next,
+    /// previous and runs_between tell it: a backup at 02:30 runs once that night.
+    pub fn matches_in(&self, zone: &TimeZone, now: i64) -> bool {
+        let Some(local) = clock::local_in(zone, now) else {
             return false;
         };
         self.minutes & (1 << local.minute().unsigned_abs()) != 0
             && self.hours & (1 << local.hour().unsigned_abs()) != 0
             && self.matches_day(local.date())
+            && clock::local_stamp(zone, local.date(), local.hour(), local.minute()) == Some(now - now.rem_euclid(60))
     }
 
     /// The timestamps of the matching minutes of a day that matches, in order (or in reverse).
@@ -434,6 +444,25 @@ mod tests {
         assert_eq!(cron.previous(now), Some(at(2030, 5, 10, 3, 30)));
         assert_eq!(cron.previous(at(2030, 5, 10, 3, 30)), Some(at(2030, 5, 10, 3, 30)));
         assert_eq!(parse("0 0 29 2 *").unwrap().next(now), Some(at(2032, 2, 29, 0, 0)));
+    }
+
+    #[test]
+    fn an_hour_that_happens_twice_matches_once() {
+        // Europe/Rome, 27 October 2030: at 03:00 the clocks go back to 02:00.
+        let zone = TimeZone::get("Europe/Rome").expect("the time zone database");
+        let day = Date::new(2030, 10, 27).unwrap();
+        let first = clock::local_stamp(&zone, day, 2, 30).unwrap();
+        let cron = parse("30 2 * * *").unwrap();
+        assert!(cron.matches_in(&zone, first));
+        assert!(!cron.matches_in(&zone, first + 3600), "02:30 again, an hour later");
+        // The hours around it are told apart, and a second inside the minute is the minute's.
+        assert!(parse("30 1 * * *").unwrap().matches_in(&zone, first - 3600));
+        assert!(parse("30 3 * * *").unwrap().matches_in(&zone, first + 7200));
+        assert!(cron.matches_in(&zone, first + 59));
+        // The night the hour is skipped (31 March), 02:30 does not exist.
+        let spring = clock::local_stamp(&zone, Date::new(2030, 3, 31).unwrap(), 1, 30).unwrap();
+        assert!(!cron.matches_in(&zone, spring + 3600));
+        assert!(parse("30 3 * * *").unwrap().matches_in(&zone, spring + 3600));
     }
 
     #[test]

@@ -22,7 +22,15 @@ pub fn zone() -> TimeZone {
 // ---------------------------
 /// A timestamp in the host's time zone; None outside the dates the library knows.
 pub fn local(at: i64) -> Option<ZonedDateTime> {
-    Timestamp::from_second(at).ok().map(|t| t.to_zoned_datetime(zone()))
+    local_in(&zone(), at)
+}
+
+// ---------------------------
+//   local_in
+// ---------------------------
+/// A timestamp in a time zone; None outside the dates the library knows.
+pub fn local_in(zone: &TimeZone, at: i64) -> Option<ZonedDateTime> {
+    Timestamp::from_second(at).ok().map(|t| t.to_zoned_datetime(zone.clone()))
 }
 
 // ---------------------------
