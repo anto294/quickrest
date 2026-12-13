@@ -486,10 +486,12 @@ function planSections(draft, isNew, picker = null) {
     drawKept();
   }, disabled: !isNew && !STATE.config.storages.length });
   const keyBox = el("div");
-  // The global key is the safe choice: basic mode shows a key of the plan's own only once set.
+  // The global key is the safe choice: basic mode shows a key of the plan's own only once set,
+  // or while there is no global key yet, so a new plan can still be saved.
   const drawKey = () => {
     clear(keyBox);
-    if (!shownOption(!draft.own_key)) return;
+    const noGlobal = isNew && !STATE.config.settings.global_key_set;
+    if (!noGlobal && !shownOption(!draft.own_key)) return;
     if (!isNew) {
       // Read only once made: named as every other field.
       keyBox.append(el("div", { class: "field" }, el("span", { text: t("where.key") }), el("small", { class: "muted", text: draft.own_key ? t("plan.own_key_set") : t("plan.global_key_used") })));
@@ -501,6 +503,8 @@ function planSections(draft, isNew, picker = null) {
       if (!draft.own_key) delete draft.password;
       drawKey();
     });
+    // Set here, the global key leaves the plan as it is written: the view is not drawn again.
+    if (noGlobal && !draft.own_key) keyBox.append(banner("info", t("plan.global_key_needed"), button(t("action.set_key"), () => globalKeyDialog(drawKey), "", "key")));
     keyBox.append(named("own_key", el("div", {}, own, el("small", { class: "field-error", role: "alert" }))));
     if (draft.own_key) {
       const input = textInput(draft.password, { class: "mono", oninput: (e) => (draft.password = e.target.value) });
@@ -833,8 +837,11 @@ async function planEditorPage(view, template = "") {
     const answer = await savePlan(draft, null, holder, errorBox);
     save.disabled = saveRun.disabled = false;
     if (!answer.ok) {
+      // The step with the first problem, the core's words kept: going to a step clears the box.
+      const said = errorBox.textContent;
       const first = (answer.data.problems || [])[0];
       if (first) show(sections.findIndex(([key]) => key === sectionOf(first.field)));
+      errorBox.textContent = said;
       body.append(errorBox);
       return;
     }
