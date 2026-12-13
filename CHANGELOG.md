@@ -19,6 +19,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The README's screenshots are in the dark theme, and its first lines say who QuickRest is meant for: everyone, from a single server to a company.
 - Where only single sign-on logs in, `POST /api/v1/login` answers `local_login_off` before it looks at the password, as Basic authentication already did: until now it checked the password first and said so only when it was right, which told a guess from the password and made the server hash passwords for anyone.
+- Notifications name the program **QuickRest**, as the page does, and once: the title of ntfy, Gotify and the JSON webhook was `quickrest` (a filter on that title must follow), and a Slack, Discord or Telegram message started with `quickrest: QuickRest: …`; with a name of the install set, an email's subject held the name twice. A message is now `QuickRest: [name] what happened`; the text of ntfy, Gotify and the JSON webhook is unchanged. The same name is on the page shown over plain HTTP, on the app installed from the browser, and beside a new second factor in the authenticator app (one already set up keeps its label and works as before).
 
 ### Fixed
 

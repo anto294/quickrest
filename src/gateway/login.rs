@@ -7,6 +7,9 @@ use super::{
     header_decoded, is_https, json, read_object, totp, with_session,
 };
 
+/// The name an authenticator app shows beside the account.
+const TOTP_ISSUER: &str = "QuickRest";
+
 // ---------------------------
 //   post_login
 // ---------------------------
@@ -293,7 +296,7 @@ pub(super) async fn post_totp(State(gateway): State<Arc<Gateway>>, request: Requ
         Err(response) => return response,
     };
     match gateway.auth.begin_totp(&who.name) {
-        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &who.name, "quickrest"), "secret": secret})).into_response(),
+        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &who.name, TOTP_ISSUER), "secret": secret})).into_response(),
         Err(AuthError::Code(code)) => error(409, code),
         Err(AuthError::Io(err)) => save_failed(&gateway, &err),
     }

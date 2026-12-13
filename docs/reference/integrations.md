@@ -56,25 +56,25 @@ notifications cover the same ground from inside QuickRest.
 
 ## Notification payloads
 
-Each notification is one message: `quickrest: <what happened>` (with the install's name in
-front when one is set), and whether it is **urgent** (failures, warnings, a plan out of its
+Each notification is one message, `QuickRest: <what happened>` (with the install's name in
+brackets when one is set), and whether it is **urgent** (failures, warnings, a plan out of its
 objective, deletions waiting, approvals, a week that needs a look). It is sent with a POST,
 within 10 seconds; an answer of 300 or more is a failure, written in the log.
 
 | Service | Request |
 |---|---|
-| ntfy | the text as the body (`text/plain`), headers `Title: quickrest`, `Priority: high` or `default`, `Tags: warning` or `white_check_mark` |
-| Gotify | JSON `{"title": "quickrest", "message": "…", "priority": 8 or 4}` (the token in the address) |
-| Discord | JSON `{"content": "**quickrest**: …", "allowed_mentions": {"parse": []}}`, cut at 2,000 characters, mentioning nobody |
-| Slack | JSON `{"text": "quickrest: …"}` |
+| ntfy | the text as the body (`text/plain`), headers `Title: QuickRest`, `Priority: high` or `default`, `Tags: warning` or `white_check_mark` |
+| Gotify | JSON `{"title": "QuickRest", "message": "…", "priority": 8 or 4}` (the token in the address) |
+| Discord | JSON `{"content": "**QuickRest**: …", "allowed_mentions": {"parse": []}}`, cut at 2,000 characters, mentioning nobody |
+| Slack | JSON `{"text": "QuickRest: …"}` |
 | Telegram | the Bot API's `sendMessage`: JSON with `chat_id`, `text` (plain, never parsed as markup), `disable_notification` when not urgent, no link preview, and `message_thread_id` for a topic |
-| JSON webhook | JSON `{"title": "quickrest", "message": "…", "level": "alert" or "ok"}` |
-| Email | SMTP over TLS (465) or STARTTLS, always required (587); the server's certificate checked; subject and text in base64 |
+| JSON webhook | JSON `{"title": "QuickRest", "message": "…", "level": "alert" or "ok"}` |
+| Email | SMTP over TLS (465) or STARTTLS, always required (587); the server's certificate checked; subject and text in base64; the subject starts with `QuickRest: ` |
 
 A JSON webhook receives, for example:
 
 ```json
-{"title": "quickrest", "message": "quickrest: Backup Documents failed: the server did not answer", "level": "alert"}
+{"title": "QuickRest", "message": "QuickRest: Backup Documents failed: the server did not answer", "level": "alert"}
 ```
 
 Addresses on loopback, link-local, multicast or `0.0.0.0` are refused, whatever name leads

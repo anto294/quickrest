@@ -35,8 +35,10 @@ use url::{Host, Url};
 pub const NOTIFY_TIMEOUT: Duration = Duration::from_secs(10);
 /// The most of a server's answer to a notification that is read before it is dropped.
 const ANSWER_LIMIT: usize = 64 * 1024;
-/// The title of every message.
-const TITLE: &str = "quickrest";
+/// The title of every message: the program's name, as people read it.
+const TITLE: &str = "QuickRest";
+/// The name the requests give in User-Agent.
+const AGENT: &str = "quickrest";
 /// The code of a notification that could not be delivered.
 pub const NOTIFY_FAILED: &str = "notify_failed";
 /// The code of a notification to a forbidden address.
@@ -181,6 +183,27 @@ pub fn forbidden_host(host: &str) -> bool {
 }
 
 // ---------------------------
+//   untitled
+// ---------------------------
+/// A text without the program's name it starts with, after the install's name when one is set
+/// ("[nas] QuickRest: done" gives "[nas] done"): for where the name goes in front by itself.
+pub fn untitled(text: &str) -> String {
+    let prefix = format!("{TITLE}: ");
+    match text.strip_prefix('[').and_then(|named| named.split_once("] ")) {
+        Some((name, rest)) if rest.starts_with(&prefix) => format!("[{name}] {}", &rest[prefix.len()..]),
+        _ => text.strip_prefix(&prefix).unwrap_or(text).to_string(),
+    }
+}
+
+// ---------------------------
+//   titled
+// ---------------------------
+/// A text with the program's name in front, once, whether it started with it or not.
+pub fn titled(text: &str) -> String {
+    format!("{TITLE}: {}", untitled(text))
+}
+
+// ---------------------------
 //   send
 // ---------------------------
 /// Send message to url in the format fmt ("ntfy", "gotify", "discord", "slack", "telegram" or "json").
@@ -210,18 +233,14 @@ pub async fn send(url: &str, fmt: &str, message: &str, urgent: bool) -> Result<(
             vec![],
         ),
         "discord" => {
-            let content: String = format!("**{TITLE}**: {message}").chars().take(2000).collect();
+            let content: String = format!("**{TITLE}**: {}", untitled(message)).chars().take(2000).collect();
             (
                 json_bytes(&json!({"content": content, "allowed_mentions": {"parse": []}})),
                 "application/json",
                 vec![],
             )
         }
-        "slack" => (
-            json_bytes(&json!({"text": format!("{TITLE}: {message}")})),
-            "application/json",
-            vec![],
-        ),
+        "slack" => (json_bytes(&json!({"text": titled(message)})), "application/json", vec![]),
         _ => (
             json_bytes(&json!({"title": TITLE, "message": message, "level": if urgent { "alert" } else { "ok" }})),
             "application/json",
@@ -255,7 +274,7 @@ fn telegram(url: &str, message: &str, urgent: bool) -> Result<(String, Vec<u8>),
             code: TELEGRAM_CHAT_MISSING,
         });
     };
-    let text: String = format!("{TITLE}: {message}").chars().take(TELEGRAM_TEXT).collect();
+    let text: String = titled(message).chars().take(TELEGRAM_TEXT).collect();
     let mut body = json!({
         "chat_id": chat,
         "text": text,
@@ -459,7 +478,7 @@ where
     let mut request = Request::post(path)
         .header(HOST, host_header(url))
         .header(CONTENT_TYPE, content_type)
-        .header("User-Agent", TITLE);
+        .header("User-Agent", AGENT);
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -551,7 +570,7 @@ where
     }
     let request = Request::get(path)
         .header(HOST, host_header(url))
-        .header("User-Agent", TITLE)
+        .header("User-Agent", AGENT)
         .header("Accept", "application/json")
         .body(Full::new(Bytes::new()))
         .map_err(|_| NotifyError::failed("bad request"))?;
@@ -679,6 +698,7 @@ mod tests {
             ("gotify", "\"priority\":8"),
             ("discord", "allowed_mentions"),
             ("slack", "\"text\":\"quickrest: hello\""),
+            ("slack-agent", "user-agent: quickrest\r\n"),
             ("json", "\"level\":\"alert\""),
         ] {
             let (port, seen) = one_shot(200).await;
@@ -715,6 +735,19 @@ mod tests {
     }
 
     #[test]
+    fn the_name_once_in_front() {
+        assert_eq!(titled("Backup of Docs failed"), "QuickRest: Backup of Docs failed");
+        assert_eq!(titled("QuickRest: Backup of Docs failed"), "QuickRest: Backup of Docs failed");
+        // After the install's name, which stays with the text.
+        assert_eq!(titled("[nas] QuickRest: done\nmore"), "QuickRest: [nas] done\nmore");
+        assert_eq!(untitled("[nas] QuickRest: done"), "[nas] done");
+        assert_eq!(untitled("[nas] done"), "[nas] done");
+        // A name with a bracket of its own: only the first one is read as the install's.
+        assert_eq!(untitled("[a] b] QuickRest: done"), "[a] b] QuickRest: done");
+        assert_eq!(untitled("the QuickRest: in the middle"), "the QuickRest: in the middle");
+    }
+
+    #[test]
     fn telegram_messages() {
         let (address, body) = telegram(
             "https://api.telegram.org/bot12:AB-c/sendMessage?chat_id=-1001234&message_thread_id=7",
@@ -726,7 +759,7 @@ mod tests {
         assert_eq!(address, "https://api.telegram.org/bot12:AB-c/sendMessage");
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["chat_id"], "-1001234");
-        assert_eq!(body["text"], "quickrest: Backup of Docs failed");
+        assert_eq!(body["text"], "QuickRest: Backup of Docs failed");
         assert_eq!(body["disable_notification"], false);
         assert_eq!(body["message_thread_id"], 7);
         assert!(body.get("parse_mode").is_none());

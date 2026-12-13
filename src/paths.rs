@@ -94,7 +94,7 @@ pub fn staging_copy(staging: &Path, plan_id: &str) -> Result<PathBuf, PathError>
         if !folder_is_empty(staging) {
             return Err(PathError::new("staging_not_empty", &shown));
         }
-        fs::write(&mark, "The local copies of quickrest: do not put anything else here.\n")
+        fs::write(&mark, "The local copies of QuickRest: do not put anything else here.\n")
             .map_err(|_| PathError::new("staging_invalid", &shown))?;
     }
     let copy = staging.join(plan_id);
