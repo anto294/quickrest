@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - New plan: the name comes first in What, before where the files come from. The plan in one sentence opens the summary instead of standing above every step, where it read mostly defaults not chosen yet; the editor of a saved plan keeps it above its tabs.
+- The source: the core's API, the engine and the gateway, each a file of 4,500 to 6,400 lines, are folders with a file for each area (routes of snapshots, storages, plans…; backups, snapshots, upkeep; login, people, single sign-on, four eyes). Nothing changes in what they do.
 - Dates and times are handled by jiff instead of chrono, which is no longer maintained (RUSTSEC-2026-0543 is no longer ignored by the audits). Every use goes through one module; schedules keep their meaning, a local time skipped by daylight saving time still never runs and one that happens twice runs at the earlier.
 - Plans, What: what is backed up is one list, as text, one folder or file per line; "Choose in the folders" opens the tree in a dialog and writes the same list, and a line under it says what was left out inside. The tree, the chips of what is backed up and left out, and the same list as text no longer show the same thing three times.
 - Plans, Maintenance: each task is one line, its schedule in words with what it does each time ("· the structure only", "· at most 50 GiB each"); its picker, how much a check reads and the most a prune rewrites open with Change, and open by themselves on a problem.

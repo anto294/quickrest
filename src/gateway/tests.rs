@@ -1,0 +1,1411 @@
+use super::*;
+use crate::api::tests::{Core, start};
+use tower::ServiceExt;
+
+/// A gateway in front of a test core, its log, and the core.
+async fn setup(dir: &std::path::Path, env: &[(&str, &str)]) -> (Arc<Gateway>, Router, Arc<Mutex<Vec<String>>>, Core) {
+    let core = start(&dir.join("core"), None, false).await;
+    let web = dir.join("web");
+    std::fs::create_dir_all(&web).unwrap();
+    let mut environment: Env = env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+    environment.insert(CORE_SOCKET_ENV.into(), core.socket.to_string_lossy().into_owned());
+    environment.insert(WEB_DIR_ENV.into(), web.to_string_lossy().into_owned());
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&lines);
+    let log: Log = Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string()));
+    let built = build(&environment, &log).unwrap();
+    let router = router(&built.gateway);
+    (built.gateway, router, lines, core)
+}
+
+/// An answer: (status, headers, body).
+async fn send(
+    router: &Router,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+    from: &str,
+) -> (u16, HeaderMap, String) {
+    let mut request = axum::http::Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", "nas.local");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    request.extensions_mut().insert(ClientInfo {
+        addr: from.parse().unwrap(),
+        secure: false,
+    });
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap_or_default();
+    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The session cookie of a Set-Cookie header.
+fn session_of(headers: &HeaderMap) -> String {
+    let value = headers[header::SET_COOKIE].to_str().unwrap();
+    value.split(';').next().unwrap().to_string()
+}
+
+const FETCH: (&str, &str) = (CSRF_HEADER, "fetch");
+const LAN: &str = "192.168.1.5";
+
+#[test]
+fn networks_and_hosts() {
+    let private = parse_allow("").unwrap();
+    assert_eq!(private.len(), DEFAULT_ALLOW.len());
+    assert_eq!(parse_allow("private, 2a02:1::5/64").unwrap().len(), DEFAULT_ALLOW.len() + 1);
+    assert_eq!(parse_allow("all").unwrap().len(), 2);
+    assert_eq!(parse_allow("10.1.2.3").unwrap()[0].to_string(), "10.1.2.3/32");
+    assert!(parse_allow("nope").is_err());
+    assert!(allowed("192.168.1.1".parse().unwrap(), &private));
+    assert!(allowed("::ffff:10.0.0.1".parse().unwrap(), &private));
+    assert!(allowed("127.0.0.1".parse().unwrap(), &[]));
+    assert!(!allowed("8.8.8.8".parse().unwrap(), &private));
+    assert!(refused_hint("2a02:1:2:3::5".parse().unwrap()).contains("2a02:1:2:3::/64"));
+    // The trusted proxies: written out one by one, never every address.
+    assert!(parse_proxies("").unwrap().is_empty());
+    let proxies = parse_proxies("127.0.0.1, 10.0.0.0/24 ::1").unwrap();
+    assert_eq!(proxies.len(), 3);
+    for bad in ["all", "private", "0.0.0.0/0", "::/0", "proxy.lan"] {
+        assert!(parse_proxies(bad).is_err(), "{bad}");
+    }
+    // The client is the last address of X-Forwarded-For that is not a proxy's.
+    let client = |lines: &[&str]| {
+        let mut headers = HeaderMap::new();
+        for line in lines {
+            headers.append("x-forwarded-for", HeaderValue::from_str(line).unwrap());
+        }
+        forwarded_client(&headers, &proxies).map(|addr| addr.to_string())
+    };
+    assert_eq!(client(&[]), None);
+    assert_eq!(client(&["203.0.113.7"]).as_deref(), Some("203.0.113.7"));
+    // What the client itself sent comes first, and counts for nothing.
+    assert_eq!(
+        client(&["127.0.0.1, 192.168.1.1, 203.0.113.7"]).as_deref(),
+        Some("203.0.113.7")
+    );
+    assert_eq!(client(&["1.2.3.4, 203.0.113.7, 10.0.0.9"]).as_deref(), Some("203.0.113.7"));
+    assert_eq!(
+        client(&["1.2.3.4", "203.0.113.7", "10.0.0.9, ::1"]).as_deref(),
+        Some("203.0.113.7")
+    );
+    assert_eq!(client(&["203.0.113.7:4711, [::1]:80"]).as_deref(), Some("203.0.113.7"));
+    assert_eq!(client(&["::ffff:203.0.113.7"]).as_deref(), Some("203.0.113.7"));
+    assert_eq!(client(&["10.0.0.8, 10.0.0.9"]).as_deref(), Some("10.0.0.8"));
+    assert_eq!(client(&["unknown, 10.0.0.9"]).as_deref(), Some("10.0.0.9"));
+    assert_eq!(client(&["unknown"]), None);
+    assert_eq!(refused_hint("8.8.8.8".parse().unwrap()), "");
+    assert_eq!(parse_hosts("").unwrap(), Some(vec![]));
+    assert_eq!(parse_hosts("any").unwrap(), None);
+    assert_eq!(
+        parse_hosts("NAS.example.com., *.x.org").unwrap(),
+        Some(vec!["nas.example.com".into(), "*.x.org".into()])
+    );
+    assert!(parse_hosts("a/b").is_err());
+    assert_eq!(host_of("NAS.local:8080").as_deref(), Some("nas.local"));
+    assert_eq!(host_of("[::1]:80").as_deref(), Some("::1"));
+    assert_eq!(host_of("[zz]").as_deref(), None);
+    assert_eq!(host_of("a b"), None);
+    let names = vec!["nas.example.com".to_string(), "*.x.org".to_string()];
+    assert!(host_allowed("10.0.0.1", Some(&names)));
+    assert!(host_allowed("nas", Some(&names)));
+    assert!(host_allowed("box.fritz.box", Some(&names)));
+    assert!(host_allowed("nas.example.com", Some(&names)));
+    assert!(host_allowed("a.x.org", Some(&names)));
+    assert!(!host_allowed("evil.com", Some(&names)));
+    assert!(host_allowed("evil.com", None));
+}
+
+#[test]
+fn limits_wrong_passwords() {
+    let limiter = LoginLimiter::new(3, Duration::from_secs(60), 8);
+    assert!(limiter.begin("10.0.0.1"));
+    assert!(!limiter.begin("::ffff:10.0.0.1"), "one check at a time per client");
+    limiter.end("10.0.0.1");
+    for _ in 0..3 {
+        limiter.failed("10.0.0.1");
+    }
+    assert!(limiter.blocked("10.0.0.1"));
+    assert!(!limiter.begin("10.0.0.1"));
+    limiter.succeeded("10.0.0.1");
+    assert!(!limiter.blocked("10.0.0.1"));
+    // A /64 is slowed down, never refused.
+    for i in 0..3 {
+        limiter.failed(&format!("2a02::{i}"));
+    }
+    assert!(!limiter.blocked("2a02::9"));
+    assert_eq!(limiter.delay("2a02::9"), Duration::from_secs(2));
+    // Past the global limit, only clients that failed are slowed.
+    assert!(!limiter.failed("10.0.0.2"));
+    assert!(limiter.failed("10.0.0.3"));
+    assert!(limiter.delay("10.0.0.3") > Duration::ZERO);
+    assert_eq!(limiter.delay("10.0.0.9"), Duration::ZERO);
+    assert_eq!(LoginLimiter::network("10.0.0.1"), None);
+    assert_eq!(LoginLimiter::client("name"), "name");
+}
+
+#[test]
+fn setup_codes_and_refusals() {
+    let setup = SetupCode::default();
+    let code = setup.code().unwrap();
+    assert_eq!(code.len(), 19);
+    assert!(setup.check(&code.to_uppercase().replace('-', " ")));
+    assert!(!setup.check("0000"));
+    setup.used();
+    assert!(!setup.check(&code));
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&lines);
+    let refusals = RefusalLog::new(Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string())));
+    for i in 0..30 {
+        refusals.write(&format!("r{i}"));
+    }
+    assert_eq!(lines.lock().unwrap().len(), REFUSED_LOG_MAX + 1);
+    // What the gateway logs is one line: a text cannot start an audit line of its own.
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&lines);
+    let plain: Log = Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string()));
+    one_line_log(&plain)(&format!("Single sign-on refused: a\n{AUDIT_PREFIX}Login by \"root\""));
+    assert_eq!(
+        *lines.lock().unwrap(),
+        vec![format!("Single sign-on refused: a\\n{AUDIT_PREFIX}Login by \"root\"")]
+    );
+}
+
+#[tokio::test]
+async fn first_setup_login_and_forward() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, router, lines, core) = setup(dir.path(), &[]).await;
+    let code = gateway.setup.code().unwrap();
+    assert!(lines.lock().unwrap().iter().any(|l| l.contains(&code)));
+    // Before the setup: only the setup.
+    assert_eq!(send(&router, "GET", "/api/v1/status", &[], "", LAN).await.0, 401);
+    assert_eq!(send(&router, "GET", "/", &[], "", LAN).await.0, 302);
+    assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.2, "ok");
+    assert_eq!(
+        send(&router, "POST", "/api/v1/setup", &[], "{}", LAN).await.0,
+        403,
+        "no CSRF header"
+    );
+    let (status, _, _) = send(
+        &router,
+        "POST",
+        "/api/v1/setup",
+        &[FETCH],
+        &json!({"code": "1234", "username": "ann", "password": "a-long-password"}).to_string(),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 401);
+    assert_eq!(
+        send(&router, "POST", "/api/v1/setup", &[FETCH], "{\"code\": 1}", LAN).await.0,
+        400
+    );
+    let (status, headers, _) = send(
+        &router,
+        "POST",
+        "/api/v1/setup",
+        &[FETCH],
+        &json!({"code": code, "username": "ann", "password": "a-long-password"}).to_string(),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let session = session_of(&headers);
+    assert_eq!(send(&router, "POST", "/api/v1/setup", &[FETCH], "{}", LAN).await.0, 409);
+    // A session reaches the core, with the user and client set by the gateway.
+    let cookie = ("cookie", session.as_str());
+    let (status, headers, body) = send(&router, "GET", "/api/v1/status", &[cookie, (HEADER_USER, "mallory")], "", LAN).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(headers[header::CACHE_CONTROL], "no-store");
+    assert_eq!(headers[header::SERVER], "quickrest");
+    assert!(headers.contains_key(header::CONTENT_SECURITY_POLICY));
+    assert_eq!(
+        send(
+            &router,
+            "PUT",
+            "/api/v1/settings",
+            &[cookie, FETCH],
+            "{\"max_concurrent\": 2}",
+            LAN
+        )
+        .await
+        .0,
+        200
+    );
+    let audit: Vec<String> = core.parts.logs.since(0).into_iter().map(|l| l.text).collect();
+    assert!(
+        audit.iter().any(|l| l.contains("by \"ann\" from \"192.168.1.5\"")),
+        "{audit:?}"
+    );
+    // Login, logout, wrong passwords.
+    let login = |password: &str| json!({"username": "ann", "password": password}).to_string();
+    let (status, headers, _) = send(&router, "POST", "/api/v1/login", &[FETCH], &login("a-long-password"), LAN).await;
+    assert_eq!(status, 200);
+    assert!(
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("HttpOnly; SameSite=Strict")
+    );
+    assert_eq!(
+        send(&router, "POST", "/api/v1/login", &[FETCH], &login("wrong"), LAN).await.0,
+        401
+    );
+    assert_eq!(send(&router, "POST", "/api/v1/login", &[FETCH], "[]", LAN).await.0, 400);
+    assert_eq!(send(&router, "POST", "/api/v1/login", &[FETCH], "{", LAN).await.0, 400);
+    let (_, auth_status, body) = send(&router, "GET", "/api/v1/auth", &[], "", LAN).await;
+    assert!(auth_status.contains_key(header::CONTENT_SECURITY_POLICY));
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["username"], "");
+    let (_, _, body) = send(&router, "GET", "/api/v1/auth", &[cookie], "", LAN).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["username"], "ann");
+    // Basic credentials, for scripts.
+    let basic = format!(
+        "Basic {}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "ann:a-long-password")
+    );
+    assert_eq!(
+        send(&router, "GET", "/api/v1/status", &[("authorization", &basic)], "", LAN)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send(&router, "GET", "/api/v1/status", &[("authorization", "Basic eDp5")], "", LAN)
+            .await
+            .0,
+        401
+    );
+    // Key endpoints need the password again.
+    assert_eq!(
+        send(&router, "POST", "/api/v1/key/reveal", &[cookie, FETCH], "{}", LAN)
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        send(
+            &router,
+            "POST",
+            "/api/v1/key/reveal",
+            &[cookie, FETCH, (REAUTH_PASSWORD, "nope")],
+            "{}",
+            LAN
+        )
+        .await
+        .0,
+        403
+    );
+    let (status, _, body) = send(
+        &router,
+        "POST",
+        "/api/v1/key/reveal",
+        &[cookie, FETCH, (REAUTH_PASSWORD, "a-long-password")],
+        "{}",
+        LAN,
+    )
+    .await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()["key"].clone()),
+        (200, json!("global-key-123"))
+    );
+    // Any request may bring the password: it is checked then too (a plan's change that
+    // removes more snapshots), and a wrong one never reaches the core.
+    assert_eq!(
+        send(
+            &router,
+            "PUT",
+            "/api/v1/plans/abcd1234",
+            &[cookie, FETCH, (REAUTH_PASSWORD, "nope")],
+            "{}",
+            LAN
+        )
+        .await
+        .0,
+        403
+    );
+    // So do the console's commands that change a repository, and deleting snapshots.
+    assert_eq!(
+        send(
+            &router,
+            "POST",
+            "/api/v1/repos/abcd1234/snapshots/forget",
+            &[cookie, FETCH],
+            "{}",
+            LAN
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            &router,
+            "POST",
+            "/api/v1/plans/abcd1234/command/write",
+            &[cookie, FETCH],
+            "{}",
+            LAN
+        )
+        .await
+        .0,
+        403
+    );
+    // An escaped key path never gets past the check by being decoded later.
+    assert_eq!(
+        send(&router, "POST", "/api/v1/%6Bey/reveal", &[cookie, FETCH], "{}", LAN)
+            .await
+            .0,
+        400
+    );
+    // CSRF.
+    assert_eq!(send(&router, "PUT", "/api/v1/settings", &[cookie], "{}", LAN).await.0, 403);
+    assert_eq!(
+        send(
+            &router,
+            "PUT",
+            "/api/v1/settings",
+            &[cookie, FETCH, ("origin", "http://evil.com")],
+            "{}",
+            LAN
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        send(
+            &router,
+            "PUT",
+            "/api/v1/settings",
+            &[cookie, FETCH, ("origin", "http://nas.local")],
+            "{}",
+            LAN
+        )
+        .await
+        .0,
+        200
+    );
+    assert_eq!(
+        send(
+            &router,
+            "GET",
+            "/api/v1/status",
+            &[cookie, ("sec-fetch-site", "cross-site")],
+            "",
+            LAN
+        )
+        .await
+        .0,
+        403
+    );
+    // Paths and methods.
+    assert_eq!(send(&router, "GET", "/static/i18n/../x.js", &[], "", LAN).await.0, 404);
+    assert_eq!(send(&router, "GET", "/static/i18n/%2e%2e/x.js", &[], "", LAN).await.0, 404);
+    assert_eq!(send(&router, "GET", "/other", &[cookie], "", LAN).await.0, 404);
+    assert_eq!(
+        send(&router, "DELETE", "/api/v1/login", &[cookie, FETCH], "", LAN).await.0,
+        405
+    );
+    let (status, headers, _) = send(&router, "GET", "/static/i18n/en.json", &[], "", LAN).await;
+    assert_eq!(status, 200);
+    let tag = headers[header::ETAG].to_str().unwrap().to_string();
+    assert_eq!(
+        send(&router, "GET", "/static/i18n/en.json", &[("if-none-match", &tag)], "", LAN)
+            .await
+            .0,
+        304
+    );
+    assert_eq!(send(&router, "GET", "/login", &[cookie], "", LAN).await.0, 302);
+    // Networks and host names.
+    assert_eq!(send(&router, "GET", "/healthz", &[], "", "8.8.8.8").await.0, 403);
+    let mut request = axum::http::Request::builder()
+        .uri("/login")
+        .header("host", "evil.com")
+        .body(Body::empty())
+        .unwrap();
+    request.extensions_mut().insert(ClientInfo {
+        addr: LAN.parse().unwrap(),
+        secure: false,
+    });
+    assert_eq!(router.clone().oneshot(request).await.unwrap().status(), 403);
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("Refused the host name \"evil.com\""))
+    );
+    // Change the credentials: every session ends, the caller gets a new one.
+    let change = json!({"username": "bob", "password": "another-password", "current": "wrong"}).to_string();
+    assert_eq!(
+        send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await.0,
+        400
+    );
+    let change = json!({"username": "bob", "password": "another-password", "current": "a-long-password"}).to_string();
+    let (status, headers, _) = send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await;
+    assert_eq!(status, 200);
+    assert_eq!(send(&router, "GET", "/api/v1/status", &[cookie], "", LAN).await.0, 401);
+    let session = session_of(&headers);
+    let cookie = ("cookie", session.as_str());
+    // The second factor.
+    let (status, _, body) = send(&router, "POST", "/api/v1/auth/totp", &[cookie, FETCH], "{}", LAN).await;
+    assert_eq!(status, 200);
+    let secret = serde_json::from_str::<Value>(&body).unwrap()["secret"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let now_code = totp::code_at(&secret, totp::now() / totp::STEP).unwrap();
+    let confirm = json!({"current": "another-password", "code": now_code}).to_string();
+    let (status, headers, body) = send(&router, "POST", "/api/v1/auth/totp/confirm", &[cookie, FETCH], &confirm, LAN).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["recovery"]
+            .as_array()
+            .unwrap()
+            .len(),
+        totp::RECOVERY_CODES
+    );
+    let recovery_body = body;
+    // With the second factor on, the code is asked only after a right password.
+    let two = |code: &str| json!({"username": "bob", "password": "another-password", "code": code}).to_string();
+    let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two(""), LAN).await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()),
+        (401, json!("code_required"))
+    );
+    let wrong = json!({"username": "bob", "password": "nope", "code": ""}).to_string();
+    let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &wrong, LAN).await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()),
+        (401, json!("wrong_credentials"))
+    );
+    let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two("000000"), LAN).await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()["error"].clone()),
+        (401, json!("wrong_code"))
+    );
+    let session = session_of(&headers);
+    let cookie = ("cookie", session.as_str());
+    let (status, _, _) = send(
+        &router,
+        "POST",
+        "/api/v1/auth/totp/disable",
+        &[cookie, FETCH],
+        &json!({"current": "another-password", "code": "000000"}).to_string(),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 400);
+    assert_eq!(
+        send(&router, "POST", "/api/v1/auth/totp/disable", &[cookie, FETCH], "{}", LAN)
+            .await
+            .0,
+        400
+    );
+    assert_eq!(send(&router, "POST", "/api/v1/auth/totp", &[FETCH], "{}", LAN).await.0, 401);
+    assert_eq!(
+        send(&router, "POST", "/api/v1/logout", &[cookie, FETCH], "", LAN).await.0,
+        200
+    );
+    assert_eq!(send(&router, "GET", "/api/v1/status", &[cookie], "", LAN).await.0, 401);
+    // Wrong codes after the right password count for the account, whatever the address:
+    // after CODE_MAX_FAILURES (two above), its codes are refused from a new address
+    // too, the audit says so once, and a recovery code still logs in.
+    for last in 6..9 {
+        let (status, _, body) = send(
+            &router,
+            "POST",
+            "/api/v1/login",
+            &[FETCH],
+            &two("000000"),
+            &format!("192.168.1.{last}"),
+        )
+        .await;
+        assert_eq!((status, body.contains("wrong_code")), (401, true), "{body}");
+    }
+    let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &two("000000"), "192.168.1.9").await;
+    assert_eq!((status, body.contains("code_locked")), (429, true), "{body}");
+    let logged = lines.lock().unwrap().join("\n");
+    assert_eq!(logged.matches("AUDIT: Second factor: 5 wrong codes").count(), 1, "{logged}");
+    assert!(logged.contains("refused for 15 minutes"), "{logged}");
+    let recovery = serde_json::from_str::<Value>(&recovery_body).unwrap()["recovery"][0]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, _) = send(&router, "POST", "/api/v1/login", &[FETCH], &two(&recovery), "192.168.1.10").await;
+    assert_eq!(status, 200);
+    core.stop.cancel();
+    // The core gone: 502, and an unhealthy check.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    std::fs::remove_file(&core.socket).unwrap();
+    assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 503);
+}
+
+/// Behind a trusted reverse proxy the client is the one its X-Forwarded-For names: for
+/// WEBUI_ALLOW, for the wrong logins and in the log. From anyone else the header is nothing.
+#[tokio::test]
+async fn behind_a_trusted_proxy() {
+    use crate::tls::Admission;
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, router, lines, core) = setup(
+        dir.path(),
+        &[
+            ("WEBUI_USERNAME", "me"),
+            ("WEBUI_PASSWORD", "a-long-password"),
+            ("WEBUI_ALLOW", "192.168.1.0/24"),
+            ("WEBUI_TRUSTED_PROXIES", "10.9.9.9"),
+        ],
+    )
+    .await;
+    let proxy = "10.9.9.9";
+    assert!(lines.lock().unwrap().join("\n").contains("Trusted proxies: 10.9.9.9/32"));
+    // The proxy connects though WEBUI_ALLOW does not hold it; a stranger does not.
+    assert_eq!(gateway.admit_connection(proxy.parse().unwrap()), Admission::Proxy);
+    assert_eq!(gateway.admit_connection(LAN.parse().unwrap()), Admission::Client);
+    assert_eq!(gateway.admit_connection("8.8.8.8".parse().unwrap()), Admission::Refused);
+    // Through the proxy, WEBUI_ALLOW is about the person, not the proxy.
+    let from = |client: &'static str| [("x-forwarded-for", client)];
+    assert_eq!(send(&router, "GET", "/login", &from("192.168.1.50"), "", proxy).await.0, 200);
+    assert_eq!(send(&router, "GET", "/login", &from("8.8.8.8"), "", proxy).await.0, 403);
+    assert_eq!(
+        send(&router, "GET", "/login", &from("192.168.1.50, 8.8.8.8"), "", proxy)
+            .await
+            .0,
+        403
+    );
+    // Without the header the proxy speaks for itself, and it is not in WEBUI_ALLOW.
+    assert_eq!(send(&router, "GET", "/login", &[], "", proxy).await.0, 403);
+    // Someone who is not the proxy cannot name another address.
+    assert_eq!(send(&router, "GET", "/login", &from("8.8.8.8"), "", LAN).await.0, 200);
+    // A wrong login through the proxy is the person's, and the log says from where.
+    let wrong = json!({"username": "me", "password": "nope", "code": ""}).to_string();
+    let (status, _, _) = send(
+        &router,
+        "POST",
+        "/api/v1/login",
+        &[FETCH, ("x-forwarded-for", "192.168.1.50")],
+        &wrong,
+        proxy,
+    )
+    .await;
+    assert_eq!(status, 401);
+    let logged = lines.lock().unwrap().join("\n");
+    assert!(logged.contains("Wrong login for \"me\" (from 192.168.1.50)"), "{logged}");
+    assert!(!gateway.logins.blocked("192.168.1.50") && !gateway.logins.blocked(proxy));
+    // A setting that is not a list of addresses trusts nobody.
+    let second = tempfile::tempdir().unwrap();
+    let (gateway, _, lines, other) = setup(second.path(), &[("WEBUI_TRUSTED_PROXIES", "all")]).await;
+    assert!(gateway.proxies.is_empty());
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .join("\n")
+            .contains("WEBUI_TRUSTED_PROXIES is not valid")
+    );
+    other.stop.cancel();
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn https_only_and_bad_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, router, lines, core) = setup(
+        dir.path(),
+        &[
+            ("FORCE_HTTPS", "1"),
+            ("WEBUI_ALLOW", "nope"),
+            ("WEBUI_HOSTS", "a/b"),
+            ("METRICS_TOKEN", "short"),
+            ("WEBUI_RESET_2FA", "1"),
+        ],
+    )
+    .await;
+    assert!(gateway.force_https);
+    let logged = lines.lock().unwrap().join("\n");
+    assert!(logged.contains("WEBUI_ALLOW is not valid"));
+    assert!(logged.contains("WEBUI_HOSTS is not valid"));
+    assert!(logged.contains("METRICS_TOKEN is shorter"));
+    assert_eq!(
+        send(&router, "GET", "/api/v1/status", &[], "", LAN).await.2,
+        "{\"error\":\"https_required\",\"problems\":[]}"
+    );
+    let (status, headers, _) = send(&router, "GET", "/login", &[], "", LAN).await;
+    assert_eq!((status, headers[header::CACHE_CONTROL].to_str().unwrap()), (200, "no-store"));
+    let (status, _, _) = send(&router, "GET", "/login", &[("x-forwarded-proto", "https")], "", LAN).await;
+    assert_eq!(status, 200);
+    assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 200);
+    core.stop.cancel();
+    // Missing environment, bad port, a half TLS pair.
+    let log: Log = Arc::new(|_: &str| {});
+    assert!(build(&Env::new(), &log).is_err());
+    let mut env: Env = [
+        (CORE_SOCKET_ENV, "/s"),
+        (WEB_DIR_ENV, dir.path().to_str().unwrap()),
+        ("WEBUI_PORT", "x"),
+    ]
+    .iter()
+    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+    .collect();
+    assert!(build(&env, &log).is_err());
+    env.insert("WEBUI_PORT".into(), "8080".into());
+    env.insert("TLS_CERT".into(), "/c".into());
+    env.insert("ENABLE_TLS".into(), "1".into());
+    let built = build(&env, &log).unwrap();
+    assert!(built.tls.is_none());
+    assert_eq!((built.host.as_str(), built.port), ("0.0.0.0", 8080));
+    // run listens until stopped; a port in use is an error.
+    env.insert("WEBUI_HOST".into(), "127.0.0.1".into());
+    env.insert("WEBUI_PORT".into(), "0".into());
+    let stop = tokio_util::sync::CancellationToken::new();
+    stop.cancel();
+    run(&env, &log, stop).await.unwrap();
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    env.insert("WEBUI_PORT".into(), taken.local_addr().unwrap().port().to_string());
+    assert!(run(&env, &log, tokio_util::sync::CancellationToken::new()).await.is_err());
+}
+
+/// People added by an admin: their roles reach the core, a viewer cannot add anyone, the
+/// changes are audited and need the admin's password again, and a change of a person ends
+/// their sessions.
+#[tokio::test]
+async fn people_and_roles() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, app, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let json_type = ("content-type", "application/json");
+    let login = |user: &str, pass: &str| json!({"username": user, "password": pass}).to_string();
+    let (status, headers, _) = send(
+        &app,
+        "POST",
+        "/api/v1/login",
+        &[FETCH, json_type],
+        &login("admin", "admin-pass"),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let admin = session_of(&headers);
+    let as_admin = [FETCH, json_type, ("cookie", admin.as_str())];
+    let anna = json!({"name": "anna", "password": "anna-pass", "roles": ["viewer"]}).to_string();
+
+    // Adding someone needs the password again.
+    let (status, _, body) = send(&app, "POST", "/api/v1/users", &as_admin, &anna, LAN).await;
+    assert_eq!((status, body.contains("reauth_required")), (403, true));
+    let reauth = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+    let (status, _, body) = send(&app, "POST", "/api/v1/users", &reauth, &anna, LAN).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = send(&app, "POST", "/api/v1/users", &reauth, &anna, LAN).await;
+    assert_eq!((status, body.contains("user_exists")), (409, true));
+    let (status, _, body) = send(&app, "GET", "/api/v1/users", &as_admin, "", LAN).await;
+    assert_eq!(status, 200);
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed["users"][0]["roles"], json!(["viewer"]));
+    assert_eq!(listed["owner"]["name"], "admin");
+
+    // anna logs in: a viewer reads, and the core refuses her changes.
+    let (status, headers, _) = send(
+        &app,
+        "POST",
+        "/api/v1/login",
+        &[FETCH, json_type],
+        &login("anna", "anna-pass"),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let anna_session = session_of(&headers);
+    let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+    let (status, _, body) = send(&app, "GET", "/api/v1/auth", &as_anna, "", LAN).await;
+    assert_eq!(status, 200);
+    let me: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (me["username"].clone(), me["kind"].clone(), me["roles"].clone()),
+        (json!("anna"), json!("local"), json!(["viewer"]))
+    );
+    assert_eq!(send(&app, "GET", "/api/v1/status", &as_anna, "", LAN).await.0, 200);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/settings", &as_anna, "{}", LAN).await;
+    assert_eq!((status, body.contains("role_forbidden")), (403, true));
+    assert_eq!(send(&app, "GET", "/api/v1/users", &as_anna, "", LAN).await.0, 403);
+    let (status, _, body) = send(&app, "POST", "/api/v1/users", &as_anna, &anna, LAN).await;
+    assert_eq!((status, body.contains("role_forbidden")), (403, true));
+    // Her own password, and her own second factor.
+    let change = json!({"username": "ignored", "password": "anna-new-pass", "current": "anna-pass"}).to_string();
+    let (status, headers, _) = send(&app, "PUT", "/api/v1/auth", &as_anna, &change, LAN).await;
+    assert_eq!(status, 200);
+    let anna_session = session_of(&headers);
+    let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+    // A password with accents confirms a protected operation: the header carries it
+    // percent-encoded (the core then refuses a viewer, the gateway let her through).
+    let change = json!({"username": "ignored", "password": "pàss wörd 100% €", "current": "anna-new-pass"}).to_string();
+    let (status, headers, _) = send(&app, "PUT", "/api/v1/auth", &as_anna, &change, LAN).await;
+    assert_eq!(status, 200);
+    let anna_session = session_of(&headers);
+    let as_anna = [FETCH, json_type, ("cookie", anna_session.as_str())];
+    for (sent, answer) in [
+        ("p%C3%A0ss%20w%C3%B6rd%20100%25%20%E2%82%AC", "role_forbidden"),
+        ("p%C3%A0ss%20w%C3%B6rd%20100%25", "reauth_wrong"),
+        ("p%E0ss", "reauth_required"),
+    ] {
+        let with_password = [as_anna[0], as_anna[1], as_anna[2], (REAUTH_PASSWORD, sent)];
+        let (status, _, body) = send(&app, "POST", "/api/v1/key/reveal", &with_password, "{}", LAN).await;
+        assert_eq!((status, body.contains(answer)), (403, true), "{sent}: {body}");
+    }
+    let (status, _, body) = send(&app, "POST", "/api/v1/auth/totp", &as_anna, "{}", LAN).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("anna"));
+
+    // An admin makes her an operator: her session ends.
+    let change = json!({"roles": ["operator"], "totp_off": true}).to_string();
+    let (status, _, body) = send(&app, "PUT", "/api/v1/users/anna", &reauth, &change, LAN).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(send(&app, "GET", "/api/v1/status", &as_anna, "", LAN).await.0, 401);
+    let (status, headers, _) = send(
+        &app,
+        "POST",
+        "/api/v1/login",
+        &[FETCH, json_type],
+        &login("anna", "pàss wörd 100% €"),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let anna_session = session_of(&headers);
+    let (status, _, body) = send(
+        &app,
+        "GET",
+        "/api/v1/auth",
+        &[FETCH, ("cookie", anna_session.as_str())],
+        "",
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(body.contains("\"operator\""));
+    assert_eq!(send(&app, "PUT", "/api/v1/users/nobody", &reauth, &change, LAN).await.0, 404);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/users/anna", &reauth, r#"{"roles": ["root"]}"#, LAN).await;
+    assert_eq!((status, body.contains("roles_invalid")), (400, true));
+
+    // Removed: gone, with her session.
+    assert_eq!(send(&app, "DELETE", "/api/v1/users/anna", &reauth, "", LAN).await.0, 200);
+    assert_eq!(
+        send(
+            &app,
+            "GET",
+            "/api/v1/status",
+            &[FETCH, ("cookie", anna_session.as_str())],
+            "",
+            LAN
+        )
+        .await
+        .0,
+        401
+    );
+    assert_eq!(send(&app, "DELETE", "/api/v1/users/anna", &reauth, "", LAN).await.0, 404);
+
+    let lines = lines.lock().unwrap().clone();
+    for wanted in [
+        "AUDIT: Person \"anna\" added (viewer) by \"admin\"",
+        "AUDIT: Login by \"anna\"",
+        "AUDIT: Person \"anna\" changed: roles now operator; their sessions ended by \"admin\"",
+        "AUDIT: Person \"anna\" removed; their sessions ended by \"admin\"",
+    ] {
+        assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted} in {lines:?}");
+    }
+    drop((gateway, core));
+}
+
+/// API tokens: made by an admin with the password again and shown once; a token kept to a
+/// plan runs that plan without the page's header, nothing else; it never passes a
+/// protected operation; revoked, it no longer logs in.
+#[tokio::test]
+async fn api_tokens() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_gateway, app, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let json_type = ("content-type", "application/json");
+    let login = json!({"username": "admin", "password": "admin-pass"}).to_string();
+    let (_, headers, _) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
+    let admin = session_of(&headers);
+    let reauth = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+    crate::store::tests::local_storage(&core.parts.store, &dir.path().join("core"), "Here").await;
+    let storage = core.parts.store.config().storages[0].id.clone();
+    let data = dir.path().join("core/data");
+    std::fs::create_dir_all(&data).unwrap();
+    let mut plans = Vec::new();
+    for name in ["One", "Two"] {
+        let plan = json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+        let (status, _, body) = send(
+            &app,
+            "POST",
+            "/api/v1/plans",
+            &[FETCH, json_type, ("cookie", admin.as_str())],
+            &plan,
+            LAN,
+        )
+        .await;
+        assert_eq!(status, 201, "{body}");
+        plans.push(
+            serde_json::from_str::<Value>(&body).unwrap()["plan"]["id"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+    }
+    let wanted = json!({"name": "ci", "roles": ["operator"], "plans": [plans[0]], "days": 30}).to_string();
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/api/v1/tokens",
+        &[FETCH, json_type, ("cookie", admin.as_str())],
+        &wanted,
+        LAN,
+    )
+    .await;
+    assert_eq!((status, body.contains("reauth_required")), (403, true));
+    let (status, _, body) = send(&app, "POST", "/api/v1/tokens", &reauth, &wanted, LAN).await;
+    assert_eq!(status, 200, "{body}");
+    let made: Value = serde_json::from_str(&body).unwrap();
+    let bearer = format!("Bearer {}", made["token"].as_str().unwrap());
+    let (status, _, body) = send(&app, "GET", "/api/v1/tokens", &[FETCH, ("cookie", admin.as_str())], "", LAN).await;
+    assert_eq!(status, 200);
+    assert!(!body.contains(made["token"].as_str().unwrap()));
+    assert!(body.contains("\"ci\""));
+
+    // The script: no page header, no cookie.
+    let token = [("authorization", bearer.as_str())];
+    let (status, _, body) = send(&app, "POST", &format!("/api/v1/plans/{}/run", plans[0]), &token, "", LAN).await;
+    assert_eq!(status, 202, "{body}");
+    let op = serde_json::from_str::<Value>(&body).unwrap()["id"].as_i64().unwrap();
+    assert_eq!(
+        send(&app, "GET", &format!("/api/v1/operations/{op}"), &token, "", LAN)
+            .await
+            .0,
+        200
+    );
+    let (status, _, body) = send(&app, "POST", &format!("/api/v1/plans/{}/run", plans[1]), &token, "", LAN).await;
+    assert_eq!((status, body.contains("token_out_of_scope")), (403, true));
+    assert_eq!(send(&app, "GET", "/api/v1/status", &token, "", LAN).await.0, 403);
+    let (status, _, body) = send(&app, "POST", "/api/v1/key/reveal", &[token[0], json_type], "{}", LAN).await;
+    assert_eq!((status, body.contains("reauth_impossible")), (403, true));
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        "/api/v1/tokens",
+        &[token[0], json_type, (REAUTH_PASSWORD, "admin-pass")],
+        &wanted,
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            "/api/v1/plans/x/run",
+            &[("authorization", "Bearer qrt_nope_nope")],
+            "",
+            LAN
+        )
+        .await
+        .0,
+        401
+    );
+
+    let id = made["id"].as_str().unwrap();
+    assert_eq!(
+        send(&app, "DELETE", &format!("/api/v1/tokens/{id}"), &reauth, "", LAN)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send(&app, "GET", &format!("/api/v1/operations/{op}"), &token, "", LAN)
+            .await
+            .0,
+        401
+    );
+    assert_eq!(
+        send(&app, "DELETE", &format!("/api/v1/tokens/{id}"), &reauth, "", LAN)
+            .await
+            .0,
+        404
+    );
+
+    let lines = lines.lock().unwrap().clone();
+    assert!(
+        lines.iter().any(|l| l.starts_with(&format!(
+            "AUDIT: API token \"ci\" ({id}) made: operator, plans {}, ends in 30 days by \"admin\"",
+            plans[0]
+        ))),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with(&format!("AUDIT: API token \"ci\" ({id}) revoked"))),
+        "{lines:?}"
+    );
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == crate::consts::SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(audit.iter().any(|l| l.contains("/run by \"token:ci\"")), "{audit:?}");
+}
+
+/// The state and nonce of a login started at the gateway: from its redirect to the provider.
+fn started(headers: &HeaderMap) -> (String, String, String) {
+    let location = url::Url::parse(headers[header::LOCATION].to_str().unwrap()).unwrap();
+    let query: HashMap<String, String> = location.query_pairs().into_owned().collect();
+    let cookie = headers[header::SET_COOKIE]
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+    (query["state"].clone(), query["nonce"].clone(), cookie)
+}
+
+#[tokio::test]
+async fn single_sign_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, app, lines, _core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let (issuer, next, _) = crate::oidc::tests::fake_provider(crate::oidc::tests::signer("k1")).await;
+    let json_type = ("content-type", "application/json");
+    let login = json!({"username": "admin", "password": "admin-pass"}).to_string();
+    let (_, headers, _) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
+    let admin = session_of(&headers);
+    let reauth = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+    let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH], "", LAN).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sso"]["enabled"], false);
+    let (status, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+    assert_eq!(
+        (status, headers[header::LOCATION].to_str().unwrap()),
+        (302, "/login?sso_error=sso_off")
+    );
+
+    // Set it up: passwords stay on until someone logs in through the provider.
+    let mut settings = serde_json::to_value(crate::oidc::tests::settings(&issuer)).unwrap();
+    settings["redirect_url"] = json!(format!("https://nas.local{}", oidc::CALLBACK_PATH));
+    settings["local_login"] = json!(false);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &reauth, &settings.to_string(), LAN).await;
+    assert_eq!((status, body.contains("sso_untested")), (409, true));
+    settings["local_login"] = json!(true);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &reauth, &settings.to_string(), LAN).await;
+    assert_eq!(status, 200, "{body}");
+    let saved: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (
+            saved["settings"]["client_secret"].clone(),
+            saved["settings"]["secret_set"].clone()
+        ),
+        (Value::Null, json!(true))
+    );
+    let as_admin = [FETCH, json_type, ("cookie", admin.as_str())];
+    let (_, _, body) = send(
+        &app,
+        "POST",
+        "/api/v1/oidc/test",
+        &as_admin,
+        &json!({"issuer": issuer}).to_string(),
+        LAN,
+    )
+    .await;
+    assert!(body.contains(r#""ok":true"#), "{body}");
+    let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH], "", LAN).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["sso"]["name"], "Keycloak");
+
+    // A login: to the provider and back, with this browser's state only.
+    let (status, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+    assert_eq!(status, 302);
+    let (state, nonce, bound) = started(&headers);
+    assert!(bound.starts_with("qr_oidc="));
+    let back = format!("{}?code=the-code&state={state}", oidc::CALLBACK_PATH);
+    let (status, headers, _) = send(&app, "GET", &back, &[], "", LAN).await;
+    assert_eq!(
+        (status, headers[header::LOCATION].to_str().unwrap()),
+        (302, "/login?sso_error=sso_expired")
+    );
+    let mut claims = json!({"iss": issuer, "aud": "quickrest", "sub": "u-1", "exp": totp::now() + 300, "iat": totp::now(),
+        "nonce": nonce, "preferred_username": "anna", "email": "anna@example.com", "email_verified": true, "groups": ["qr-ops"], "auth_time": totp::now()});
+    *lock(&next) = claims.clone();
+    let (status, headers, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("http-equiv=\"refresh\""));
+    let anna = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+        .find(|c| c.starts_with("qr_session="))
+        .unwrap();
+    let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+    let me: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (me["kind"].clone(), me["roles"].clone()),
+        (json!("sso"), json!(["operator", "restorer"]))
+    );
+    let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+    assert_eq!(status, 403);
+    // The same code again: the state was used.
+    let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+    assert_eq!(headers[header::LOCATION].to_str().unwrap(), "/login?sso_error=sso_expired");
+
+    // Cancelled at the provider, and someone no rule names.
+    let (_, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+    let (state, _, bound) = started(&headers);
+    let cancelled = format!("{}?error=access_denied&state={state}", oidc::CALLBACK_PATH);
+    let (_, headers, _) = send(&app, "GET", &cancelled, &[("cookie", bound.as_str())], "", LAN).await;
+    assert_eq!(headers[header::LOCATION].to_str().unwrap(), "/login?sso_error=sso_cancelled");
+    let (_, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+    let (state, nonce, bound) = started(&headers);
+    claims["nonce"] = json!(nonce);
+    claims["groups"] = json!(["guests"]);
+    claims["email"] = json!("eve@example.com");
+    *lock(&next) = claims.clone();
+    let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+    let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+    assert_eq!(headers[header::LOCATION].to_str().unwrap(), "/login?sso_error=sso_no_role");
+
+    // An admin of the provider: a protected operation needs a sign-in again there.
+    let (_, headers, _) = send(&app, "GET", oidc::START_PATH, &[], "", LAN).await;
+    let (state, nonce, bound) = started(&headers);
+    claims["nonce"] = json!(nonce);
+    claims["groups"] = json!(["qr-admins"]);
+    claims["sub"] = json!("u-2");
+    *lock(&next) = claims.clone();
+    let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+    let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+    let boss = session_of(&headers);
+    let boss = if boss.starts_with("qr_oidc=") {
+        headers
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .map(|v| v.to_str().unwrap().split(';').next().unwrap().to_string())
+            .find(|c| c.starts_with("qr_session="))
+            .unwrap()
+    } else {
+        boss
+    };
+    settings["local_login"] = json!(false);
+    let as_boss = [FETCH, json_type, ("cookie", boss.as_str()), (REAUTH_SSO, "1")];
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+    assert_eq!((status, body.contains("reauth_sso")), (403, true));
+    let again = format!("{}?reauth=1", oidc::START_PATH);
+    let (_, headers, _) = send(&app, "GET", &again, &[("cookie", boss.as_str())], "", LAN).await;
+    assert!(headers[header::LOCATION].to_str().unwrap().contains("prompt=login"));
+    let (state, nonce, bound) = started(&headers);
+    // Signed in again as another person: refused.
+    claims["nonce"] = json!(nonce);
+    claims["sub"] = json!("u-3");
+    *lock(&next) = claims.clone();
+    let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+    let (_, headers, _) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+    assert_eq!(
+        headers[header::LOCATION].to_str().unwrap(),
+        "/login?sso_error=sso_other_person"
+    );
+    let (_, headers, _) = send(&app, "GET", &again, &[("cookie", boss.as_str())], "", LAN).await;
+    let (state, nonce, bound) = started(&headers);
+    claims["nonce"] = json!(nonce);
+    claims["sub"] = json!("u-2");
+    claims["auth_time"] = json!(totp::now());
+    *lock(&next) = claims.clone();
+    let back = format!("{}?code=c&state={state}", oidc::CALLBACK_PATH);
+    let (status, _, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
+    assert_eq!(status, 200);
+    assert!(body.contains("sso-done.js"));
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+    assert_eq!(status, 200, "{body}");
+
+    // Passwords are off: the main account's session ended, and its password no longer logs in.
+    assert!(!gateway.local_login());
+    let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &as_admin, "", LAN).await;
+    assert_eq!(status, 401);
+    let (status, _, body) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
+    assert_eq!((status, body.contains("local_login_off")), (403, true));
+    let (status, _, _) = send(
+        &app,
+        "GET",
+        "/api/v1/status",
+        &[("authorization", "Basic YWRtaW46YWRtaW4tcGFzcw==")],
+        "",
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 401);
+
+    // Off again: the provider's sessions end.
+    let (status, _, _) = send(&app, "DELETE", "/api/v1/oidc", &as_boss, "", LAN).await;
+    assert_eq!(status, 200);
+    assert!(gateway.local_login());
+    let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &[FETCH, ("cookie", boss.as_str())], "", LAN).await;
+    assert_eq!(status, 401);
+    let log = lines.lock().unwrap().join("\n");
+    for line in [
+        "AUDIT: Login (single sign-on, operator, restorer) by \"sso:anna\"",
+        "AUDIT: Signed in again at the provider by \"sso:anna\"",
+        "Single sign-on refused: \"anna\" has no role",
+        "AUDIT: Single sign-on set:",
+        "AUDIT: Single sign-on removed",
+        "signed in again as \"sso:anna\", another person",
+    ] {
+        assert!(log.contains(line), "{line} not in {log}");
+    }
+}
+
+/// Who can approve is who can log in: with the provider alone, nobody with a password;
+/// of the provider's people, one for a rule of a person, two for a rule of a group.
+#[tokio::test]
+async fn admins_are_those_who_can_log_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, _app, _lines, _core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let sso = |local: bool, rules: Value| -> oidc::Settings {
+        serde_json::from_value(json!({
+            "name": "IdP", "issuer": "https://idp.test", "client_id": "quickrest",
+            "redirect_url": "https://quickrest.test/api/v1/oidc/callback", "scopes": "openid",
+            "username_claim": "preferred_username", "groups_claim": "groups",
+            "rules": rules, "local_login": local,
+        }))
+        .unwrap()
+    };
+    let group = json!([{"group": "backup-admins", "roles": ["admin"]}]);
+    let person = json!([{"user": "anna", "roles": ["admin"]}, {"group": "staff", "roles": ["viewer"]}]);
+    let people = json!([{"user": "anna", "roles": ["admin"]}, {"email": "bo@idp.test", "roles": ["admin"]}]);
+    // Passwords log in: the main account, and the provider's.
+    assert_eq!(admins(&gateway, None, None), 1);
+    assert_eq!(admins(&gateway, None, Some(&sso(true, person.clone()))), 2);
+    assert_eq!(admins(&gateway, None, Some(&sso(true, group.clone()))), 3);
+    // The provider alone: the main account cannot come in, so it cannot approve.
+    assert_eq!(admins(&gateway, None, Some(&sso(false, person))), 1);
+    assert_eq!(admins(&gateway, None, Some(&sso(false, people))), 2);
+    assert_eq!(admins(&gateway, None, Some(&sso(false, group))), 2);
+    assert_eq!(admins(&gateway, None, Some(&sso(false, json!([])))), 0);
+    assert_eq!(admins_now(&gateway), 1);
+}
+
+#[tokio::test]
+async fn four_eyes() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, app, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let json_type = ("content-type", "application/json");
+    let login = |user: &str, pass: &str| json!({"username": user, "password": pass}).to_string();
+    let (_, headers, _) = send(
+        &app,
+        "POST",
+        "/api/v1/login",
+        &[FETCH, json_type],
+        &login("admin", "admin-pass"),
+        LAN,
+    )
+    .await;
+    let admin = session_of(&headers);
+    let as_admin = [FETCH, json_type, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "admin-pass")];
+    let on = json!({"enabled": true}).to_string();
+    let off = json!({"enabled": false}).to_string();
+
+    // One admin cannot turn it on: nobody could approve.
+    let (status, _, body) = send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &on, LAN).await;
+    assert_eq!((status, body.contains("four_eyes_one_admin")), (409, true));
+    let anna = json!({"name": "anna", "password": "anna-pass", "roles": ["admin"]}).to_string();
+    assert_eq!(send(&app, "POST", "/api/v1/users", &as_admin, &anna, LAN).await.0, 200);
+    let (status, _, _) = send(
+        &app,
+        "PUT",
+        "/api/v1/approvals/settings",
+        &[FETCH, json_type, ("cookie", admin.as_str())],
+        &on,
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 403, "with the password again");
+    assert_eq!(
+        send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &on, LAN).await.0,
+        200
+    );
+    let (_, headers, _) = send(
+        &app,
+        "POST",
+        "/api/v1/login",
+        &[FETCH, json_type],
+        &login("anna", "anna-pass"),
+        LAN,
+    )
+    .await;
+    let anna = session_of(&headers);
+    let as_anna = [FETCH, json_type, ("cookie", anna.as_str()), (REAUTH_PASSWORD, "anna-pass")];
+    let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+    let me: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (me["four_eyes"].clone(), me["approvals_waiting"].clone()),
+        (json!(true), json!(0))
+    );
+
+    // A token waits for anna's approval; the same request again is the same request.
+    let token = json!({"name": "ci", "roles": ["operator"], "days": 30}).to_string();
+    let asked = [
+        FETCH,
+        json_type,
+        ("cookie", admin.as_str()),
+        (REAUTH_PASSWORD, "admin-pass"),
+        (APPROVAL_REASON, "the%20nightly%20job"),
+    ];
+    let (status, _, body) = send(&app, "POST", "/api/v1/tokens", &asked, &token, LAN).await;
+    assert_eq!((status, body.contains("approval_pending")), (403, true), "{body}");
+    let first: Value = serde_json::from_str(&body).unwrap();
+    let id = first["approval"]["id"].as_str().unwrap().to_string();
+    assert_eq!(first["approval"]["reason"], "the nightly job");
+    let (_, _, body) = send(&app, "POST", "/api/v1/tokens", &as_admin, &token, LAN).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"], id.as_str());
+    let (_, _, body) = send(&app, "GET", "/api/v1/auth", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["approvals_waiting"], 1);
+    let (_, _, body) = send(&app, "GET", "/api/v1/approvals", &[FETCH, ("cookie", anna.as_str())], "", LAN).await;
+    let listed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (listed["approvals"][0]["mine"].clone(), listed["admins"].clone()),
+        (json!(false), json!(2))
+    );
+    let approve = format!("/api/v1/approvals/{id}/approve");
+    let (status, _, body) = send(&app, "POST", &approve, &as_admin, "", LAN).await;
+    assert_eq!((status, body.contains("approval_own")), (409, true));
+    let (status, _, _) = send(
+        &app,
+        "POST",
+        &approve,
+        &[FETCH, json_type, ("cookie", anna.as_str())],
+        "",
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 403, "approving needs the approver's password");
+    let (status, _, body) = send(&app, "POST", &approve, &as_anna, r#"{"note": "fine"}"#, LAN).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = send(&app, "POST", "/api/v1/tokens", &as_admin, &token, LAN).await;
+    assert_eq!(status, 200, "{body}");
+    let (status, _, _) = send(&app, "POST", "/api/v1/tokens", &as_admin, &token, LAN).await;
+    assert_eq!(status, 403, "an approval is used once");
+
+    // Through the core: the approver is in the core's audit line.
+    let (status, _, body) = send(&app, "POST", "/api/v1/key/reveal", &as_admin, "{}", LAN).await;
+    assert_eq!(status, 403);
+    let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        send(&app, "POST", &format!("/api/v1/approvals/{id}/approve"), &as_anna, "", LAN)
+            .await
+            .0,
+        200
+    );
+    let (status, _, _) = send(&app, "POST", "/api/v1/key/reveal", &as_admin, "{}", LAN).await;
+    assert_ne!(status, 403);
+    for path in [APPROVAL_NOTICE_PATH, "/api/v1/approvals/notice/x"] {
+        let (status, _, _) = send(&app, "POST", path, &as_admin, "{}", LAN).await;
+        assert!(
+            matches!(status, 404 | 405),
+            "the core's notice is the gateway's alone: {path} {status}"
+        );
+    }
+
+    // Denied, withdrawn; the last other admin cannot be removed.
+    let (_, _, body) = send(&app, "DELETE", "/api/v1/users/anna", &as_admin, "", LAN).await;
+    let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/api/v1/approvals/{id}/deny"),
+        &[FETCH, ("cookie", anna.as_str())],
+        r#"{"note": "no"}"#,
+        LAN,
+    )
+    .await;
+    assert_eq!((status, body.contains("denied")), (200, true));
+    let (_, _, body) = send(&app, "DELETE", "/api/v1/users/anna", &as_admin, "", LAN).await;
+    let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_ne!(id, "", "denied is not approved: asked again");
+    assert_eq!(
+        send(&app, "POST", &format!("/api/v1/approvals/{id}/approve"), &as_anna, "", LAN)
+            .await
+            .0,
+        200
+    );
+    let (status, _, body) = send(&app, "DELETE", "/api/v1/users/anna", &as_admin, "", LAN).await;
+    assert_eq!((status, body.contains("four_eyes_last_admin")), (409, true));
+    let (_, _, body) = send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &off, LAN).await;
+    let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = send(
+        &app,
+        "POST",
+        &format!("/api/v1/approvals/{id}/deny"),
+        &[FETCH, ("cookie", admin.as_str())],
+        "",
+        LAN,
+    )
+    .await;
+    assert_eq!((status, body.contains("cancelled")), (200, true));
+
+    // Off, with anna's approval.
+    let (_, _, body) = send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &off, LAN).await;
+    let id = serde_json::from_str::<Value>(&body).unwrap()["approval"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        send(&app, "POST", &format!("/api/v1/approvals/{id}/approve"), &as_anna, "", LAN)
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        send(&app, "PUT", "/api/v1/approvals/settings", &as_admin, &off, LAN).await.0,
+        200
+    );
+    assert!(!gateway.approvals.enabled());
+
+    let log = lines.lock().unwrap().join("\n");
+    for line in [
+        "AUDIT: Four-eyes approval turned on by \"admin\"",
+        "asked: POST /api/v1/tokens by \"admin\"",
+        "approved: POST /api/v1/tokens, asked by \"admin\" by \"anna\"",
+        "used: POST /api/v1/tokens, approved by \"anna\" by \"admin\"",
+        "denied: DELETE /api/v1/users/anna, asked by \"admin\" by \"anna\"",
+        "withdrawn: PUT /api/v1/approvals/settings",
+        "AUDIT: Four-eyes approval turned off by \"admin\"",
+    ] {
+        assert!(log.contains(line), "{line} not in {log}");
+    }
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == crate::consts::SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(
+        audit
+            .iter()
+            .any(|l| l.contains("POST /api/v1/key/reveal by \"admin\", approved by \"anna\"")),
+        "{audit:?}"
+    );
+}

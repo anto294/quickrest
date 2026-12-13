@@ -18,7 +18,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 |---|---|
 | `main.rs` | Entry point: core, gateway or version |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
-| `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls) |
+| `gateway/`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
 | `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |
 | `oidc.rs` | Single sign-on: the provider's discovery and keys, the login with PKCE, the ID token checked, roles from rules |
 | `tokens.rs` | API tokens: roles, plans they are kept to, end; only their hashes kept |
