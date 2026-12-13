@@ -8,6 +8,10 @@
 # plus dev/ for main: a deployment replaces the whole site, so both are built here, again
 # too when the documentation changes on main. Once a day it is built again, for the
 # count of pulls of the container image that the README's badge shows (badges/pulls.json).
+# Pages serves only what main deploys: a deployment made by the run of a release (its ref is
+# the tag) ends well and is never served. So a release does not build here: it starts this
+# workflow again on main, and each deployment is then read back from the site, so one that
+# is not served fails the run instead of leaving the repository a release behind.
 name: APT repository and documentation
 
 on:
@@ -36,10 +40,28 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  on-main:
+    name: Start again on main
+    # A release's own run has the tag as its ref: what it deployed would not be served.
+    if: github.event_name == 'release'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Start this workflow on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: gh workflow run apt.yml --repo "$REPO" --ref main
+
   build:
     name: Build and sign
+    if: github.event_name != 'release'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    outputs:
+      signed: ${{ steps.signed.outputs.sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -114,6 +136,9 @@ jobs:
               -o "site/dists/$suite/Release.gpg" "site/dists/$suite/Release"
           done
           rm -rf "$GNUPGHOME"
+      - name: Note the signed index, to find it on the site after the deployment
+        id: signed
+        run: echo "sha256=$(sha256sum < site/dists/noble/InRelease | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
@@ -122,7 +147,7 @@ jobs:
     name: Publish
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 20
     permissions:
       pages: write
       id-token: write
@@ -132,3 +157,21 @@ jobs:
     steps:
       - id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+      - name: Read the deployment back from the site
+        env:
+          PAGE: ${{ steps.deployment.outputs.page_url }}
+          SIGNED: ${{ needs.build.outputs.signed }}
+        run: |
+          # The signed index is new at every build (its date): the site serves this
+          # deployment when it serves this very file. The site's cache may keep the old one
+          # for some minutes.
+          for try in $(seq 1 40); do
+            served=$(curl -fsS --max-time 20 "${PAGE%/}/dists/noble/InRelease" | sha256sum | cut -d' ' -f1 || true)
+            if [ "$served" = "$SIGNED" ]; then
+              echo "the site serves this deployment"
+              exit 0
+            fi
+            sleep 15
+          done
+          echo "::error::the site does not serve this deployment: the APT repository is not up to date"
+          exit 1

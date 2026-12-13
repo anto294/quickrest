@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The test of a REST storage passed with a wrong username or password: nothing asked the server for a login until the first backup failed. The server's refusal (401) now fails the test, whether the storage is marked append-only or not.
 - A REST storage marked append-only on a server that does delete was reported as "cannot tell" instead of "not append-only": restic's rest-server answers 200, not 404, to the deletion of a file that is not there, and only 404 was read as a server that deletes.
+- The APT repository stayed one release behind after a release was published, until the next change of the documentation: GitHub Pages does not serve a deployment made by a run whose ref is a tag, though the run ends well. A release now starts the workflow again on main, and each deployment is read back from the site: one that is not served fails the run.
 - The subject of an email named the program twice ("QuickRest: QuickRest: test notification").
 
 ## [0.3.2] - 2026-12-13
