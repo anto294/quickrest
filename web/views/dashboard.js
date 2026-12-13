@@ -249,15 +249,15 @@ function operationsTable(ops, selected = null, onselect = null) {
   const target = (op) => (op.plan ? planName(op.plan) : repoName(op.repo));
   const oneTarget = ops.length > 1 && new Set(ops.map(target)).size === 1;
   const headers = [[t("operation.kind"), oneTarget ? "" : "fit"], oneTarget ? null : [t("operation.target"), ""], [t("operation.status"), "fit"], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]].filter(Boolean);
-  const table = el("table", { class: "list" },
+  const table = el("table", { class: "list ops" },
     el("thead", {}, el("tr", {}, selected ? el("th", { class: "fit" }) : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
       pick(op),
-      el("td", { class: oneTarget ? null : "fit", text: t(`kind.${op.kind}`) }),
-      oneTarget ? null : el("td", { text: target(op) }),
-      el("td", { class: "fit" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
-      ticking(el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
-      el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
+      el("td", { class: oneTarget ? "op-kind" : "fit op-kind", text: t(`kind.${op.kind}`) }),
+      oneTarget ? null : el("td", { class: "op-target", text: target(op) }),
+      el("td", { class: "fit op-status" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
+      ticking(el("td", { class: "fit op-when", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
+      el("td", { class: "fit op-duration", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
   return stickyHead(table);
 }
 
@@ -692,7 +692,7 @@ function plansCard(board) {
   });
   const head = ["plan", "state", "runs", "last", "tested", "size"].map((k) => el("th", { text: t(`dashboard.col_${k}`) }));
   return card(t("dashboard.plans_title"), link("#/plans", t("action.see_all")),
-    el("div", { class: "table-scroll" }, el("table", { class: "list" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))));
+    el("div", { class: "table-scroll" }, el("table", { class: "list board-plans" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))));
 }
 
 // ---------------------------

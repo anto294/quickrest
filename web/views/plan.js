@@ -550,7 +550,8 @@ async function planPage(view, id, tab) {
   setHeader(plan.name, ["plans", t("nav.plans")],
     can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "", "play") : null,
     declaredPlan || !can("admin") ? null : button(t("action.edit"), () => editPlanPanel(plan), "secondary", "edit"),
-    can("restore") ? button(t("action.find_file"), () => findFile(plan.id), "secondary", "search") : null,
+    // On a phone the search is its icon alone: the four buttons stay on one row.
+    can("restore") ? Object.assign(button(el("span", { class: "phone-hidden", text: t("action.find_file") }), () => findFile(plan.id), "secondary", "search"), { title: t("action.find_file"), ariaLabel: t("action.find_file") }) : null,
     can("run") ? menu(t("action.more"), [
       declaredPlan || !can("admin") ? null : plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
       plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
