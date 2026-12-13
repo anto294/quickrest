@@ -141,6 +141,12 @@ jobs:
         run: |
           deb=$(ls target/quickrest_*_amd64.deb)
           dpkg-deb --info "$deb"
+          # The folder of the settings is the package's, the file in it is not: without the
+          # folder, dpkg warns at the update from a version that shipped the file.
+          # (The list first, then the search: grep -q would end the pipe under dpkg-deb.)
+          list=$(dpkg-deb -c "$deb")
+          grep -q ' \./etc/quickrest/$' <<<"$list"
+          if grep -q ' \./etc/quickrest/env$' <<<"$list"; then echo "the .deb holds the settings file"; exit 1; fi
           sudo apt-get install -y "./$deb"
           id quickrest
           test "$(stat -c %a /etc/quickrest/env)" = 600
