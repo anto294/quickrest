@@ -20,7 +20,7 @@ convenience.
 | Create, change, delete plans and storages; settings | | | | ✓ |
 | Dry run, browse the machine's folders, the restic console | | | | ✓ |
 | Delete snapshots, unpin, maintenance of append-only storages | | | | ✓ |
-| Keys, the recovery kit, quickrest's state (copies, export, import) | | | | ✓ |
+| Keys, the recovery kit, QuickRest's state (copies, export, import) | | | | ✓ |
 | People, tokens, single sign-on, four eyes, updates | | | | ✓ |
 
 A route that the core does not list is for admins only, so anything new is closed until
@@ -70,7 +70,7 @@ owner is not locked out). The audit log says so.
 - A login gives a session cookie (HttpOnly, SameSite=Strict). A session ends after **12 hours
   without a request**, **7 days** after the login (12 hours for single sign-on), at once when
   an admin changes the person's roles or password or removes them, and at every restart of
-  quickrest (sessions live in memory).
+  QuickRest (sessions live in memory).
 - Wrong passwords are slowed down per address: 10 within 15 minutes refuse that address for a
   while. Behind a reverse proxy, set `WEBUI_TRUSTED_PROXIES`, or every person counts as the
   proxy's one address (see [Network and HTTPS](network-and-https.md#behind-a-reverse-proxy)).
@@ -87,7 +87,7 @@ so a provider shared with other applications lets nobody in by default.
 
 ### At the provider
 
-Make a client for quickrest:
+Make a client for QuickRest:
 
 - OpenID Connect, **authorization code** flow, **confidential** (with a secret; a public client
   with PKCE alone works too);
@@ -98,7 +98,7 @@ Make a client for quickrest:
   "Group Membership" mapper with the claim name `groups`; some providers need the `groups`
   scope).
 
-### In quickrest
+### In QuickRest
 
 **Settings → Sign-in and tokens → Set up single sign-on**:
 
@@ -133,7 +133,7 @@ OIDC_ROLES=group:admins=admin; group:ops=operator,restorer; user:anna=viewer; em
 - **Passwords log in too** (on by default): both ways work.
 - Off: only the provider logs in. It can be turned off only from a session of the provider
   (proof that its login works).
-- If the provider fails: start quickrest with `WEBUI_LOCAL_LOGIN=true` to get back in with a
+- If the provider fails: start QuickRest with `WEBUI_LOCAL_LOGIN=true` to get back in with a
   password.
 - A protected operation asks a person of the provider to sign in there again (a window opens;
   allow pop-ups), and the same person must come back; it then counts for 5 minutes.
@@ -179,7 +179,7 @@ hash is kept. Use it as a bearer token:
 curl -X POST -H "Authorization: Bearer qrt_…" https://backup.example.com:28470/api/v1/plans/<plan id>/run
 ```
 
-- A token **never** passes a protected operation: it cannot read or change a key, quickrest's
+- A token **never** passes a protected operation: it cannot read or change a key, QuickRest's
   state, people or tokens, so a leaked token can never make another one or read a key.
 - A wrong token counts like a wrong password.
 - **Revoke** ends it at once.

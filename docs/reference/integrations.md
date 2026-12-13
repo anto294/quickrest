@@ -1,6 +1,6 @@
 # Metrics, webhooks and hooks
 
-What quickrest sends to, and serves for, other systems: Prometheus metrics, the payload of each
+What QuickRest sends to, and serves for, other systems: Prometheus metrics, the payload of each
 notification service, health check pings, the environment of hook programs, and the audit
 sent to syslog.
 
@@ -10,7 +10,7 @@ sent to syslog.
 
 | Metric | Labels | Value |
 |---|---|---|
-| `quickrest_up` | `version` | 1 while quickrest runs |
+| `quickrest_up` | `version` | 1 while QuickRest runs |
 | `quickrest_operations_active` | — | operations queued or running |
 | `quickrest_backup_last_status` | `plan`, `id` | the plan's last backup: 0 success, 1 warning, 2 failed |
 | `quickrest_backup_last_success_timestamp_seconds` | `plan`, `id` | when its last successful backup ended (Unix time) |
@@ -52,7 +52,7 @@ groups:
 ```
 
 A plan's own [recovery point objective](../guide/monitoring.md#compliance-report) and
-notifications cover the same ground from inside quickrest.
+notifications cover the same ground from inside QuickRest.
 
 ## Notification payloads
 
@@ -123,8 +123,8 @@ With `AUDIT_SYSLOG`, every line of the audit log is also sent to a syslog server
 | `tcp://host:601` | TCP, each message framed with its length (RFC 6587) |
 | `tls://host:6514` | TLS (RFC 5425), framed the same way, the server's certificate checked against the system's authorities |
 
-Each line names who (a person, `token:<name>`, or quickrest itself), what, and from which
-address. A thread of its own sends them, so a slow or absent server never holds quickrest up:
+Each line names who (a person, `token:<name>`, or QuickRest itself), what, and from which
+address. A thread of its own sends them, so a slow or absent server never holds QuickRest up:
 lines that could not be sent are counted, and the next message says how many.
 
 ## The configuration in git

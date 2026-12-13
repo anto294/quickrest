@@ -1,7 +1,7 @@
 # Security
 
 > [!WARNING]
-> quickrest is a work in progress, usable with reservations: it has not been audited and comes with no warranty. Keep another backup of anything you cannot afford to lose, made by other means.
+> QuickRest is a work in progress, usable with reservations: it has not been audited and comes with no warranty. Keep another backup of anything you cannot afford to lose, made by other means.
 
 ## Reporting a vulnerability
 
@@ -11,7 +11,7 @@ Say which version, what you did and what happened. A confirmed flaw is fixed in 
 
 Only the latest release gets fixes.
 
-## How quickrest is protected
+## How QuickRest is protected
 
 The core needs root to read and restore a whole system, so everything is built to keep the network away from root:
 
@@ -30,7 +30,7 @@ The core needs root to read and restore a whole system, so everything is built t
 - **Delayed deletions** (optional, or forced by `DELETE_DELAY_HOURS`). No snapshot is deleted at once: a deletion chosen in the page, and what the retention would remove, waits the delay set, with a notification; anyone who may run operations keeps the snapshots until then. Shortening the delay needs the password again (and an approval, with four eyes on); the console cannot delete snapshots while it is on; a broken list of deletions is set aside, so its deletions do not happen.
 - **Four-eyes approval** (optional). Every protected operation then waits for another admin's approval, bound to the SHA-256 of the exact request and used once within an hour; nobody approves their own, and both people type their password. It cannot be turned on with one admin, no change may leave one while it is on, and turning it off needs an approval. The approver sees the request with its secrets masked; requests are kept in memory only.
 - **Single sign-on.** OpenID Connect with the authorization code and PKCE, a state bound to the browser by a cookie of the login's paths, and a nonce. The ID token's signature is checked with the provider's published keys (RSA, RSA-PSS, ECDSA, EdDSA; never `none` or an HMAC), and its issuer, audience and time; the provider's addresses must be https. Someone no rule names gets no role and is refused. A protected operation asks a person of the provider to sign in there again (`prompt=login`), and the same subject must come back. Passwords can be turned off only from a session of the provider, and `WEBUI_LOCAL_LOGIN=true` brings them back. The client secret is readable by the gateway only and never sent to the page.
-- **API tokens.** 256 random bits each, kept as a SHA-256 hash only and shown once; they start with `qrt_` so secret scanners can spot a leaked one. A token has roles of its own, can be kept to some plans and ends (or not) when made. It never passes a protected operation (keys, quickrest's own state, people, tokens), so a leaked token can never make another one or read a key. A wrong token counts like a wrong password.
+- **API tokens.** 256 random bits each, kept as a SHA-256 hash only and shown once; they start with `qrt_` so secret scanners can spot a leaked one. A token has roles of its own, can be kept to some plans and ends (or not) when made. It never passes a protected operation (keys, QuickRest's own state, people, tokens), so a leaked token can never make another one or read a key. A wrong token counts like a wrong password.
 - **Network.** Only private networks reach the port by default (`WEBUI_ALLOW`), and only LAN host names are answered (`WEBUI_HOSTS`), against DNS rebinding. Behind a reverse proxy every request comes from the proxy's address: name the proxy in `WEBUI_TRUSTED_PROXIES`, and the client is the one its `X-Forwarded-For` names (the last address that is not a trusted proxy's, so a client cannot write its own). Without it the header is ignored, the allowed networks see only the proxy, and the limit of wrong logins is one for everybody.
 - **Requests.** Every change needs a header other sites cannot send and a matching origin; cross-site fetches are refused.
 - **Headers.** A strict Content Security Policy (no inline script or style), no framing, no sniffing, no referrer, same-origin opener and resource policies, and no server version.

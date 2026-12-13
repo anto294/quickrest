@@ -1,10 +1,10 @@
 # Keys and recovery
 
-The keys that open the backups, the recovery kit, quickrest's own state (copies, export,
+The keys that open the backups, the recovery kit, QuickRest's own state (copies, export,
 import), what to do after losing the machine, and sealing the secrets kept on disk.
 
 > [!IMPORTANT]
-> Without the keys, nobody can read the backups: not you, not quickrest, not the project.
+> Without the keys, nobody can read the backups: not you, not QuickRest, not the project.
 > Save the recovery kit outside this machine as soon as the first plan exists.
 
 ## Keys
@@ -15,7 +15,7 @@ import), what to do after losing the machine, and sealing the secrets kept on di
 | **Key of its own** | one repository (a plan's, or a copy's) | the vault, the recovery kit |
 | **Recovery key** | one repository: a second restic key, made for each | the recovery kit only |
 
-Every key opens its repository with plain restic too: the backups never depend on quickrest.
+Every key opens its repository with plain restic too: the backups never depend on QuickRest.
 
 ### Set or change the global key
 
@@ -43,19 +43,19 @@ sheet with the global key, the own key and recovery key of each repository, and 
 with its secret options. With it, the backups can be read without this install.
 
 - **Download** or **Print** it; keep it offline, printed, or in a password manager.
-- Click **I saved it**: quickrest keeps the kit's fingerprint, and says **Out of date** as soon
+- Click **I saved it**: QuickRest keeps the kit's fingerprint, and says **Out of date** as soon
   as a key, a repository or a storage changes. Save it again then.
 - Anyone with the sheet can read every backup: keep it like the keys it holds.
 
 ## The configuration in the repositories
 
-After each backup, when the configuration changed, quickrest saves it as a snapshot (tag
+After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag
 `qr-config`) in every repository opened with the global key, sealed with a key derived from
 the global key. It holds the plans, the storages and their secrets, the notification and
 health check addresses; **never a key** (those come from the recovery kit). This is what
 [brings a configuration back](#bring-a-configuration-back) on a new install.
 
-## quickrest's state
+## QuickRest's state
 
 **Settings → Configuration.** The state is every plan, storage, setting and secret: what a
 lost or broken install needs to work again. The logins and the HTTPS certificate are never in
@@ -93,7 +93,7 @@ backups are.
 
 On a **new, empty install** (no plans yet):
 
-1. Install quickrest and do the first setup (account, mode).
+1. Install QuickRest and do the first setup (account, mode).
 2. Add **the storage** that holds the backups, as the kit describes it.
 3. **Settings → Configuration → Bring a configuration back**: choose that storage, the
    **folder of one of the repositories** (for example `documents`), and the **global key**.
@@ -112,18 +112,18 @@ in the repositories).
 ### Or: an exported file, or restic alone
 
 - With an **exported file** and its passphrase: Import (above), on any install.
-- **Without quickrest**: restic with the repository's address and key from the kit reads every
+- **Without QuickRest**: restic with the repository's address and key from the kit reads every
   snapshot ([how](../guide/restore.md#restore-without-quickrest)).
 
 ### Practice it
 
-Once, before you need it: install quickrest in a VM, bring the configuration back from your
+Once, before you need it: install QuickRest in a VM, bring the configuration back from your
 storage with the kit, restore a file. Then delete the VM's install (its plans would back up
 to the same repositories otherwise: pause them first).
 
 ## Secrets at rest
 
-The keys and passwords quickrest keeps (`secrets.json`, the copies of the state,
+The keys and passwords QuickRest keeps (`secrets.json`, the copies of the state,
 `rclone.conf`) are files that any copy of the disk shows. **Seal** them with a key kept
 elsewhere, chosen with `SECRETS_KEY` in the service's environment (never from the page):
 
@@ -219,7 +219,7 @@ EOF
 systemctl restart quickrest
 ```
 
-Vault is asked only when quickrest starts: if it cannot be reached then, quickrest does not
+Vault is asked only when QuickRest starts: if it cannot be reached then, QuickRest does not
 start. The AppRole's token is revoked once the key is had. `VAULT_TOKEN_FILE` can replace the
 AppRole; `VAULT_CACERT` trusts an authority of your own; `VAULT_NAMESPACE`,
 `VAULT_TRANSIT_MOUNT` and `VAULT_TRANSIT_KEY` change the defaults. A file named without a

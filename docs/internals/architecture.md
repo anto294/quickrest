@@ -1,6 +1,6 @@
 # Architecture
 
-> quickrest is a work in progress: this describes the current design, which may still change.
+> QuickRest is a work in progress: this describes the current design, which may still change.
 
 ## One binary, two processes
 
@@ -29,7 +29,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |
 | `vault.rs`, `keys.rs` | Secrets (write-only) and encryption keys |
 | `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
-| `selfbackup.rs` | quickrest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
+| `selfbackup.rs` | QuickRest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |

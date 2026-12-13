@@ -27,7 +27,7 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 | `BACKUP_HOST` | the machine's host name | the host name written in the snapshots |
 
 A folder of `RESTORE_ROOTS` or `REPO_ROOTS` (or one above it) that another user can change
-lets that user make root write anywhere: quickrest names such folders at the start, in the
+lets that user make root write anywhere: QuickRest names such folders at the start, in the
 log and in Settings → System.
 
 ## Web server
@@ -77,7 +77,7 @@ read only. See [People, sign-in, tokens](../admin/people-and-sign-in.md#single-s
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `PROTECT_SNAPSHOTS` | `false` | refuse every deletion of snapshots from quickrest |
+| `PROTECT_SNAPSHOTS` | `false` | refuse every deletion of snapshots from QuickRest |
 | `DELETE_DELAY_HOURS` | unset | hours a deletion of snapshots waits (0 to 720), fixed; a value that is not a number makes them wait 24 hours. Unset: Settings → Safeguards decides |
 | `FOUR_EYES` | unset | `true`: protected operations always need another admin's approval; `false`: never. Unset: the page decides |
 

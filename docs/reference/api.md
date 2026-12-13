@@ -5,7 +5,7 @@ with [API tokens](../admin/people-and-sign-in.md#api-tokens). This page lists ho
 authenticate, the conventions, and every route with the role it needs.
 
 > [!NOTE]
-> quickrest is 0.x: the API may still change between minor releases. Changes are in the
+> QuickRest is 0.x: the API may still change between minor releases. Changes are in the
 > [changelog](../../CHANGELOG.md). The bodies of requests and answers are the page's own; the
 > page's code (`web/`) is the most complete example of each.
 
@@ -27,7 +27,7 @@ BASE=https://backup.example.com:28470
 curl -fsS -H "Authorization: Bearer $TOKEN" "$BASE/api/v1/status"
 ```
 
-Use `--cacert` with quickrest's certificate (or your own) rather than `-k`.
+Use `--cacert` with QuickRest's certificate (or your own) rather than `-k`.
 
 ## Conventions
 
@@ -47,7 +47,7 @@ Use `--cacert` with quickrest's certificate (or your own) rather than `-k`.
 
 ### Protected operations
 
-Requests that touch keys, quickrest's state, people, tokens, or delete snapshots need the
+Requests that touch keys, QuickRest's state, people, tokens, or delete snapshots need the
 person's password again, in headers (percent-encoded):
 
 | Header | Value |

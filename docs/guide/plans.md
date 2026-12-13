@@ -153,14 +153,14 @@ storage's own maintenance" (see [append-only storages](storages.md#append-only-s
 | Try again | 2 times | 0 (report at once) to 5 |
 | Wait between tries | 10 minutes | 1 minute to 24 hours |
 
-A network or disk hiccup often passes: quickrest tries again before reporting the failure.
+A network or disk hiccup often passes: QuickRest tries again before reporting the failure.
 
 ### Runs and restarts
 
 | Option | Default | Meaning |
 |---|---|---|
-| Resume after a restart | on | a backup stopped by a restart of quickrest starts again first; what was uploaded is not uploaded again |
-| Make up a missed run | on | a run missed while quickrest was stopped is made at the next start, within a day |
+| Resume after a restart | on | a backup stopped by a restart of QuickRest starts again first; what was uploaded is not uploaded again |
+| Make up a missed run | on | a run missed while QuickRest was stopped is made at the next start, within a day |
 | Random start delay | none | each scheduled run waits a random time up to this (at most 120 minutes), so plans set for the same minute do not all start at once |
 | Low priority | off | the backup gives way to other programs for the processors and the disks (niceness 19, which also lowers its disk priority) |
 
@@ -186,7 +186,7 @@ notified, and the [report](monitoring.md#compliance-report) counts it.
 |---|---|---|
 | Compression | Automatic | Automatic, Off, or Maximum (slower) |
 | Pack size | restic's own (16 MiB) | 4 to 128 MiB. Larger packs mean fewer files and requests, which suits cloud storages that charge per request or slow down with many files; they need as much memory per upload. Only new data is written at the new size |
-| Tags | none | labels added to every snapshot, besides the plan's own (up to 20; tags starting with `qr-` are quickrest's) |
+| Tags | none | labels added to every snapshot, besides the plan's own (up to 20; tags starting with `qr-` are QuickRest's) |
 | Back up from a snapshot (ZFS, btrfs) | off | see [Filesystem snapshots](databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs) |
 
 ### Copies (3-2-1)
@@ -237,7 +237,7 @@ A chart shows the data added by each backup and the repository's size over time.
 ### Restic console
 
 For what the page does not offer, an admin can run restic commands on any of the plan's
-repositories, without typing "restic": quickrest adds the repository, its password and options.
+repositories, without typing "restic": QuickRest adds the repository, its password and options.
 
 - Commands that only read run at once: `snapshots`, `ls`, `find`, `diff`, `stats`, `check`,
   `list`, `cat config`, `cat snapshot`, `key list`, `version`, and `unlock` (stale locks only).
@@ -258,12 +258,12 @@ them together.
 ## Import an existing repository
 
 A restic repository that already exists in a storage, made by restic itself, by another
-program, or by a quickrest that is gone, can become a plan:
+program, or by a QuickRest that is gone, can become a plan:
 
 1. Add the storage that holds it.
 2. **Plans → Import a repository**: pick the storage, the folder that holds the repository
    (its `config` file and its `data`, `keys` and `snapshots` folders), and its password.
-3. **Open the repository**: quickrest reads it without changing anything and shows how many
+3. **Open the repository**: QuickRest reads it without changing anything and shows how many
    snapshots it holds, from when to when, from which hosts and which folders.
 4. **Make a plan of it**: the editor opens with the repository's place, its password as the
    plan's own key (added to the recovery kit), and the folders and filters of its newest
@@ -275,7 +275,7 @@ removes years of history. To let the retention count them, use **Make them the p
 the plan's page (admin, password again; not on append-only storages nor with
 `PROTECT_SNAPSHOTS`).
 
-If the repository holds a quickrest configuration and this install has no plans yet, the page
+If the repository holds a QuickRest configuration and this install has no plans yet, the page
 offers to bring every plan and storage back at once instead (see
 [Keys and recovery](../admin/keys-and-recovery.md#bring-a-configuration-back)).
 

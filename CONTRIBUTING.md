@@ -1,6 +1,6 @@
 # Contributing
 
-Thank you for helping. quickrest runs as root and holds the keys of people's backups, so a change is judged first by what it does to their safety, then by what it adds.
+Thank you for helping. QuickRest runs as root and holds the keys of people's backups, so a change is judged first by what it does to their safety, then by what it adds.
 
 ## Before you start
 
@@ -43,7 +43,7 @@ QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine
 ```
 
 The page is tested end to end in Chrome (`e2e/`, [Playwright](https://playwright.dev)): a
-quickrest of its own with the real engine, on port 28520, where a newcomer's first steps are
+QuickRest of its own with the real engine, on port 28520, where a newcomer's first steps are
 taken in basic mode (a local storage, a plan, a backup) and the file restored is read on disk:
 
 ```bash

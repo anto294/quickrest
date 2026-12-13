@@ -52,19 +52,19 @@ See [Plans](../guide/plans.md).
 
 ## Repository
 
-A restic repository: an encrypted, deduplicated store of snapshots. **In quickrest a
+A restic repository: an encrypted, deduplicated store of snapshots. **In QuickRest a
 repository belongs to one plan**: it is the plan's storage plus a path in it (for example
 storage `nas`, path `documents`). Repositories are never created on their own: they come from
 the plans (the plan's ID, or its copy's ID). Two repositories can never be the same place,
 nor one inside another.
 
 A repository that already exists in a storage (made by restic itself, another program or a
-lost quickrest) can be **imported**: it becomes a plan. See
+lost QuickRest) can be **imported**: it becomes a plan. See
 [Importing a repository](../guide/plans.md#import-an-existing-repository).
 
 ## Snapshot
 
-One backup: the state of the plan's sources at one moment. quickrest tags each snapshot
+One backup: the state of the plan's sources at one moment. QuickRest tags each snapshot
 with the plan it belongs to (`qr-plan-<id>`), so the plan's retention and copies touch only
 its own snapshots. A snapshot can be **pinned** (tag `qr-pin`): no retention removes it.
 
@@ -91,7 +91,7 @@ See [Keys and recovery](../admin/keys-and-recovery.md).
 
 ## Operations
 
-Everything quickrest does to a repository is an **operation**, queued, run, logged and kept
+Everything QuickRest does to a repository is an **operation**, queued, run, logged and kept
 in the history (Activity):
 
 | Operation | What it does |
@@ -173,7 +173,7 @@ Switching hides options, never resets them: nothing is lost.
 
 | Term | Meaning |
 |---|---|
-| Append-only | A storage that refuses deletions; quickrest never forgets nor prunes there |
+| Append-only | A storage that refuses deletions; QuickRest never forgets nor prunes there |
 | Configuration as code | Plans, storages and settings from a YAML file (`CONFIG_AS_CODE`) |
 | Delayed deletion | A deletion of snapshots that waits a set delay, during which it can be cancelled |
 | Dry run | Counts the files and size a plan would back up, without backing up |
@@ -183,4 +183,4 @@ Switching hides options, never resets them: nothing is lost.
 | Roots | `BACKUP_ROOTS`, `RESTORE_ROOTS`, `REPO_ROOTS`: the folders the core may use |
 | Sealed secrets | Secrets at rest encrypted with a key kept elsewhere (`SECRETS_KEY`) |
 | Staging | The local copy of a storage's folder that a plan backs up (`STAGING_DIR`) |
-| State | quickrest's configuration and secrets, as copied, exported or brought back |
+| State | QuickRest's configuration and secrets, as copied, exported or brought back |

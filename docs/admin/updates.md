@@ -5,7 +5,7 @@ back, and what changes between releases.
 
 ## Versions and what they promise
 
-quickrest follows semantic versioning, and is still **0.x**: the configuration, the API and
+QuickRest follows semantic versioning, and is still **0.x**: the configuration, the API and
 the files it writes may still change between minor releases (0.3 → 0.4). Every change a user
 would notice is in the [changelog](../../CHANGELOG.md), with what to do when something must be
 done by hand. Only the latest release gets fixes, security fixes included.
@@ -19,12 +19,12 @@ a copy of the state first costs nothing (see [Before a big update](#before-a-big
 
 ## Knowing a release is out
 
-Once a day quickrest asks GitHub for the latest release (one request; nothing about the install
+Once a day QuickRest asks GitHub for the latest release (one request; nothing about the install
 is sent) and says in the page when a newer one is out, with **What's new**.
 `UPDATE_CHECK=false` turns this off (an install without Internet, or kept up to date by other
 means). **Settings → General → Updates** shows when it last checked, and **Check now**.
 
-quickrest never installs anything by itself.
+QuickRest never installs anything by itself.
 
 ## Installing it
 

@@ -1,6 +1,6 @@
 # Files and paths
 
-Where quickrest keeps what, who owns it, and what each file holds. Paths are those of the
+Where QuickRest keeps what, who owns it, and what each file holds. Paths are those of the
 packages; in the container the configuration folder is `/config`.
 
 ## On the machine (packages)
@@ -51,7 +51,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `web-tls/` | root, readable by the gateway's group | a copy of `TLS_CERT` and `TLS_KEY`, made at each start |
 | the socket `core.sock` | root | the core's Unix socket, in a folder only root and the gateway's group can enter |
 
-### What to back up of quickrest itself
+### What to back up of QuickRest itself
 
 The state (configuration and secrets) is already handled: copies in `backups/`, an export to a
 file, and the configuration saved in every repository with the global key. The recovery kit
@@ -63,16 +63,16 @@ rely on the export (encrypted with a passphrase).
 
 ## In the repositories
 
-Each plan's repository is a plain restic repository. quickrest adds:
+Each plan's repository is a plain restic repository. QuickRest adds:
 
 | Mark | Where | Meaning |
 |---|---|---|
 | tag `qr-plan-<plan id>` | every snapshot a plan makes | the plan it belongs to: retention and copies touch only these |
 | tag `qr-pin` | pinned snapshots | kept by every retention (`--keep-tag qr-pin`) |
-| tag `qr-config` | one snapshot per repository opened with the global key | quickrest's configuration, sealed with a key derived from the global key, for [bringing it back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
+| tag `qr-config` | one snapshot per repository opened with the global key | QuickRest's configuration, sealed with a key derived from the global key, for [bringing it back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
 | a second restic key | each repository | the recovery key, in the recovery kit only |
 
-Tags starting with `qr-` are quickrest's: a plan cannot add one of its own. The host name in
+Tags starting with `qr-` are QuickRest's: a plan cannot add one of its own. The host name in
 the snapshots is the machine's (`BACKUP_HOST`).
 
 A database plan's snapshot holds one file, its dump, read from standard input.
@@ -84,4 +84,4 @@ A database plan's snapshot holds one file, its dump, read from standard input.
 | The page and the API | TCP `28470` (`WEBUI_PORT`), HTTPS and HTTP on the same port |
 | Outgoing | the storages; GitHub once a day (update check, `UPDATE_CHECK`); notification services; health check addresses; the syslog server; the single sign-on provider; Vault at start |
 
-quickrest opens no other port, and the core none at all.
+QuickRest opens no other port, and the core none at all.

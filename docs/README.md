@@ -1,6 +1,6 @@
 # Documentation
 
-Everything about quickrest, by what you want to do. New here? Read
+Everything about QuickRest, by what you want to do. New here? Read
 [Concepts](getting-started/concepts.md), then [Install](getting-started/install.md) and
 [First steps](getting-started/first-steps.md).
 
@@ -43,7 +43,7 @@ Everything about quickrest, by what you want to do. New here? Read
 | [Command line](reference/cli.md) | `quickrest` commands, exit codes, systemd, the engine |
 | [HTTP API](reference/api.md) | authentication, conventions, every route and the role it needs, examples |
 | [Metrics, webhooks, hooks](reference/integrations.md) | Prometheus metrics, notification payloads, health check pings, hook environment, syslog |
-| [Files and paths](reference/files.md) | every file quickrest installs and writes, owners and modes; marks in the repositories |
+| [Files and paths](reference/files.md) | every file QuickRest installs and writes, owners and modes; marks in the repositories |
 | [Limits and defaults](reference/limits.md) | every range and default of plans, storages, settings, logins and operations |
 
 ## Internals and project
