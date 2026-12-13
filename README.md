@@ -1,7 +1,7 @@
 # QuickRest
 
 > [!WARNING]
-> **Work in progress: usable, with reservations.** quickrest (0.x) runs real restic repositories and is tried end to end on the storages named in [Storages](docs/guide/storages.md#tested-end-to-end), but few people use it yet, and the configuration, the API and the files it writes may still change between releases.
+> **Work in progress: usable, with reservations.** QuickRest (0.x) runs real restic repositories and is tried end to end on the storages named in [Storages](docs/guide/storages.md#tested-end-to-end), but few people use it yet, and the configuration, the API and the files it writes may still change between releases.
 >
 > - It comes with **no warranty**: you use it at your own risk, and the author takes no responsibility for lost data or any other damage (see the [license](LICENSE)).
 > - Keep another backup of anything you cannot afford to lose, made by other means.
@@ -35,7 +35,7 @@ copy per release, or in [docs/](docs/README.md).
 
 ## What it does
 
-- **Install and go:** restic and rclone are built from source and shipped inside quickrest
+- **Install and go:** restic and rclone are built from source and shipped inside QuickRest
   (APT repository, `.deb`, `.rpm`, Arch, tarball, container).
 - **Storages**: local folders, USB disks, REST servers and every rclone backend (SFTP, S3, B2,
   Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow.
@@ -156,7 +156,7 @@ How to propose a change, what it must meet, and how to build and test: [CONTRIBU
 
 ## Support the project
 
-quickrest is free software, made in spare time. If it is useful to you, the simplest way to say
+QuickRest is free software, made in spare time. If it is useful to you, the simplest way to say
 so is to ⭐ **star the repository**: it helps others find it. To support its development, use
 the **Sponsor** button of the [repository](https://github.com/anto294/quickrest), or [buy me a coffee](https://buymeacoffee.com/anto294).
 
@@ -166,4 +166,4 @@ See [SECURITY.md](SECURITY.md). Please do not open a public issue for a vulnerab
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). quickrest is not affiliated with the restic or rclone projects.
+[GPL-3.0-or-later](LICENSE). QuickRest is not affiliated with the restic or rclone projects.

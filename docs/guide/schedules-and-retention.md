@@ -68,7 +68,7 @@ starts, a minute of the skipped hour never matches: a backup at 02:30 is skipped
 - **Already queued:** a run due while the same run is still queued is not queued twice.
 - **Random start delay:** a plan can wait up to 120 minutes after its time, so plans set for
   the same minute do not all start at once.
-- **Missed runs:** a run missed while quickrest was stopped is made at the next start, within
+- **Missed runs:** a run missed while QuickRest was stopped is made at the next start, within
   a day (per plan, on by default).
 - **Resumed backups:** a backup interrupted by a stop is queued again first at the next start
   (per plan, on by default).

@@ -1,6 +1,6 @@
 # Command line
 
-quickrest is one binary: the same `quickrest` program runs the service and answers a few
+QuickRest is one binary: the same `quickrest` program runs the service and answers a few
 commands on the machine. Everything else is done in the page or through the
 [HTTP API](api.md).
 

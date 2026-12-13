@@ -7,7 +7,7 @@ links to the page that covers it in full.
 
 1. Open `https://<machine>:28470`. The certificate is self-signed at the first start: accept
    it once, or set your own later ([Network and HTTPS](../admin/network-and-https.md)).
-2. Until an account exists, quickrest answers nothing but the **First setup** page, which asks
+2. Until an account exists, QuickRest answers nothing but the **First setup** page, which asks
    for the **setup code** written in its log on the line `FIRST SETUP`:
 
    ```bash
@@ -27,7 +27,7 @@ links to the page that covers it in full.
 
 ## 2. Choose how much the page shows
 
-At the first login quickrest asks for a **mode**:
+At the first login QuickRest asks for a **mode**:
 
 - **Basic**: what to back up, where, when and for how long. Safe defaults for the rest.
 - **Advanced**: every option.
@@ -48,7 +48,7 @@ to get 32 random characters, shown once; or type your own (at least 12 character
 repositories are encrypted with it unless their plan has a key of its own.
 
 > [!IMPORTANT]
-> Without the key, the backups cannot be read by anyone, quickrest included. Keep it outside
+> Without the key, the backups cannot be read by anyone, QuickRest included. Keep it outside
 > this machine: the recovery kit (next step) holds it.
 
 ## 5. Add a storage

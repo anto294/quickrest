@@ -1,6 +1,6 @@
 # Monitoring and notifications
 
-How to see what quickrest did and will do, how to be told when something goes wrong, and how
+How to see what QuickRest did and will do, how to be told when something goes wrong, and how
 to feed other systems: the dashboard, Activity, the compliance report, notifications, health
 check pings, metrics, the audit log.
 
@@ -39,12 +39,12 @@ and result; load more as you scroll.
 | Running | with its phase (before hook, downloading, backing up, retention, copying, after hook…), progress and time left |
 | Success | done |
 | Warning | done, with something to look at (files that could not be read, a copy that failed) |
-| Failed | did not complete: the error, and a hint when quickrest knows the cause |
+| Failed | did not complete: the error, and a hint when QuickRest knows the cause |
 | Cancelled | stopped from the page: restic stops cleanly and removes its lock |
-| Interrupted | stopped by a restart of quickrest (a backup is resumed if its plan says so) |
+| Interrupted | stopped by a restart of QuickRest (a backup is resumed if its plan says so) |
 
 **Started by**: Schedule, Manual, a missed run, resumed after a restart, a disk plugged in, a
-delayed deletion, or quickrest itself.
+delayed deletion, or QuickRest itself.
 
 Each finished backup keeps restic's summary: files new, changed and unchanged, data added
 (before and after compression), bytes read, duration, the snapshot's ID, and the copies.
@@ -53,7 +53,7 @@ Operators can **Stop** a running operation. Admins can remove operations from th
 (the snapshots they made stay; the removal is audited). In advanced mode the list exports as
 CSV or JSON.
 
-**Activity → Log** (advanced mode): the log of quickrest, filtered by source:
+**Activity → Log** (advanced mode): the log of QuickRest, filtered by source:
 
 | Source | What |
 |---|---|
@@ -141,7 +141,7 @@ Kuma's push monitors.
 
 ## Metrics (Prometheus)
 
-`GET /metrics` serves the state in the Prometheus text format: whether quickrest runs, the
+`GET /metrics` serves the state in the Prometheus text format: whether QuickRest runs, the
 operations queued or running, each plan's last backup (status, end time, duration, data
 added), and each repository's size and test state. Read it with any logged-in session or API token, or set
 `METRICS_TOKEN` (24 characters or more) and scrape with `Authorization: Bearer <token>`; that
@@ -164,5 +164,5 @@ takes this machine cannot erase what was already sent.
 
 The log goes to the journal (`journalctl -u quickrest`) and, with `LOG_FILE` (set by the
 packages to `/var/log/quickrest/quickrest.log`), to a file of mode 0640, group `adm`, rotated
-daily by logrotate into `/var/log/quickrest/archive`, compressed, kept a year. quickrest
+daily by logrotate into `/var/log/quickrest/archive`, compressed, kept a year. QuickRest
 reopens the file when logrotate moves it.

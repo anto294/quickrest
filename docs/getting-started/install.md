@@ -1,12 +1,12 @@
 # Install
 
-Every way to install quickrest, what each one puts on the machine, and how to check what you
+Every way to install QuickRest, what each one puts on the machine, and how to check what you
 downloaded. After installing, go on with [First steps](first-steps.md).
 
 > [!WARNING]
-> quickrest (0.x) is a work in progress, usable with reservations, and comes with no warranty.
+> QuickRest (0.x) is a work in progress, usable with reservations, and comes with no warranty.
 > Keep another backup of anything you cannot afford to lose, made by other means, and do not
-> expose quickrest to a network you do not fully trust.
+> expose QuickRest to a network you do not fully trust.
 
 ## Choose a way
 
@@ -117,7 +117,7 @@ From an extracted tarball:
 | `sudo ./install.sh --uninstall` | remove the program; keep settings, data and the user |
 | `sudo ./install.sh --purge` | remove settings, data and the user too |
 
-A machine where a package manager installed quickrest updates through it instead:
+A machine where a package manager installed QuickRest updates through it instead:
 `install.sh` says so and stops.
 
 ### In an LXC container (Proxmox and others)

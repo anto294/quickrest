@@ -23,7 +23,7 @@ space, time zone.
 | The page refuses the name you typed | the name is not a LAN name nor in `WEBUI_HOSTS` (DNS rebinding protection) | add it to `WEBUI_HOSTS`, or use the IP address |
 | The browser warns about the certificate | the self-signed certificate | accept it once, or set `TLS_CERT` and `TLS_KEY` ([how](network-and-https.md#https)) |
 | "This connection is not encrypted" on the login page | you opened `http://`, on an install without `FORCE_HTTPS=true` | use `https://`, and add `FORCE_HTTPS=true` to the env file |
-| Behind a proxy: every page says the proxy does not send `X-Forwarded-Proto`, and the API answers 403 `https_required` | the proxy speaks plain HTTP to quickrest and does not say the browser came over HTTPS | send `X-Forwarded-Proto: https` from the proxy, or let it speak HTTPS to quickrest ([how](network-and-https.md#behind-a-reverse-proxy)) |
+| Behind a proxy: every page says the proxy does not send `X-Forwarded-Proto`, and the API answers 403 `https_required` | the proxy speaks plain HTTP to QuickRest and does not say the browser came over HTTPS | send `X-Forwarded-Proto: https` from the proxy, or let it speak HTTPS to QuickRest ([how](network-and-https.md#behind-a-reverse-proxy)) |
 | Behind a proxy: changes are refused ("did not come from this page") | the proxy changes the `Host` header | pass `Host` through ([how](network-and-https.md#behind-a-reverse-proxy)) |
 | Behind a proxy: everyone is refused after a few wrong passwords | the proxy is not trusted, so everyone shares its address | set `WEBUI_TRUSTED_PROXIES` |
 
@@ -37,26 +37,26 @@ space, time zone.
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
 | "You signed in, but no rule gives you a role here" | single sign-on worked, but no rule names you: an admin adds a rule for your group, username or email |
 | Single sign-on: "Not reachable as given" | the issuer is wrong (it must match the provider's tokens exactly), or the provider's certificate is from your own CA (add it) |
-| Everyone was logged out | quickrest restarted (an update, a reboot): sessions live in memory |
+| Everyone was logged out | QuickRest restarted (an update, a reboot): sessions live in memory |
 
 ## At start: Settings → System says
 
 | Message | Meaning | Fix |
 |---|---|---|
 | `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | set it in `/etc/quickrest/env` and restart |
-| *path* can be changed by others than root | quickrest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
+| *path* can be changed by others than root | QuickRest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
 | QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |
 | The configuration could not be read | `config.json` is broken: nothing can be changed until it is fixed | restore a copy of the state (Settings → Configuration) or fix the file |
 | N parts of the configuration were dropped | parts that do not pass the checks were set aside | the log lists them; fix and save them again |
 | `PROTECT_SNAPSHOTS` is on | no snapshot is ever deleted | intended; remove the line to allow deletions |
 
-If quickrest does not start at all: with `SECRETS_KEY=vault`, Vault must answer at the start;
+If QuickRest does not start at all: with `SECRETS_KEY=vault`, Vault must answer at the start;
 with `systemd-creds`, the credential must be there; a `WEBUI_PORT` that is not a number stops
 it. The journal says which.
 
 ## Backups and other operations
 
-Each failed operation shows its error, and a hint when quickrest knows the cause:
+Each failed operation shows its error, and a hint when QuickRest knows the cause:
 
 | Hint | Fix |
 |---|---|
@@ -65,7 +65,7 @@ Each failed operation shows its error, and a hint when quickrest knows the cause
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
 | The storage is full | free some room, prune, keep fewer snapshots, or move the plan |
-| Permission refused | the login's rights on the storage, or quickrest's on the folders |
+| Permission refused | the login's rights on the storage, or QuickRest's on the folders |
 | SFTP: "The server's host key is not trusted yet" (`couldn't parse known_hosts_file`, `knownhosts: key is unknown` in the log) | the storage keeps no host key for the server: open it and, under *Server's host key*, [get it from the server](../guide/storages.md#sftp-the-servers-host-key) |
 | SFTP: "The server shows another host key than the one kept" | the server was reinstalled or its keys changed, or something stands in its place: only in the first case, remove the key in the storage and [get it again](../guide/storages.md#sftp-the-servers-host-key), comparing the fingerprint |
 | SFTP: "The server refused the login" (`unable to authenticate`, `unexpected message type 51` in the log) | check the user, the password or the key |
@@ -83,7 +83,7 @@ Other common cases:
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
 | Completed with warnings: files not read | files that vanished or could not be read during the backup; the summary counts them and the log names them |
-| A plan is late | its last scheduled run did not happen: quickrest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
+| A plan is late | its last scheduled run did not happen: QuickRest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
 
 ## Configuration as code
 

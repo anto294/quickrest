@@ -1,6 +1,6 @@
 # Limits and defaults
 
-Every limit quickrest enforces on what it is given, and the default of every setting. A value
+Every limit QuickRest enforces on what it is given, and the default of every setting. A value
 outside its range is refused with the field's name, by the page, the API and the
 configuration as code alike.
 

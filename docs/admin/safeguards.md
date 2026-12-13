@@ -1,7 +1,7 @@
 # Safeguards
 
 Backups are worth something only if one mistake, one stolen password or one intruder cannot
-destroy them. quickrest has several layers; each is off or on by your choice, and the strongest
+destroy them. QuickRest has several layers; each is off or on by your choice, and the strongest
 are set in the environment, where the page cannot undo them.
 
 | Threat | Safeguard | Set in |
@@ -38,7 +38,7 @@ not delete them; deleting them by hand later starts a new wait.
 Every **protected operation** waits for another admin's approval before it runs:
 
 - the global key, a repository's key, showing a key, the recovery kit;
-- quickrest's state: export, import, restoring a copy, removing a copy, bringing a
+- QuickRest's state: export, import, restoring a copy, removing a copy, bringing a
   configuration back;
 - deleting snapshots, unpinning one, making imported snapshots the plan's, maintenance of an
   append-only storage, the restic console's writes;
@@ -75,7 +75,7 @@ memory only: a restart forgets those waiting.
 ## PROTECT_SNAPSHOTS
 
 `PROTECT_SNAPSHOTS=true` in `/etc/quickrest/env` refuses every deletion of snapshots from
-quickrest: no forget, no retention, no deletion by hand, no pinning or unpinning (they rewrite
+QuickRest: no forget, no retention, no deletion by hand, no pinning or unpinning (they rewrite
 snapshots). Backups go on; the repositories only grow. Useful during an investigation, or for
 an archive. The page says it is on.
 
@@ -87,7 +87,7 @@ credentials: nothing on this machine can stop them from deleting the backups. A 
 - a REST server started with `rest-server --append-only`;
 - an S3 bucket with Object Lock, or an access key that cannot delete.
 
-Mark it **Append-only** in quickrest: it then never forgets nor prunes there, and checks at
+Mark it **Append-only** in QuickRest: it then never forgets nor prunes there, and checks at
 each test that the storage really refuses deletions. Retention and prune run as a
 **maintenance** with a login that may delete, typed for that one run and never kept. See
 [Storages](../guide/storages.md#append-only-storages-ransomware-protection).
@@ -98,7 +98,7 @@ retention, and copies to an append-only storage off-site.
 ## What none of these can do
 
 - Root on the running machine can read the keys from the core's memory, and can change
-  quickrest itself: only an append-only storage, and the audit already sent away, outlive
+  QuickRest itself: only an append-only storage, and the audit already sent away, outlive
   that.
 - A gateway taken over can act as an admin from the page (the core believes the gateway about
   who asks); the limits it cannot pass are the core's own: the roots, `PROTECT_SNAPSHOTS`,

@@ -67,7 +67,7 @@ socket without a password.
 
 ## Filesystem snapshots (ZFS, btrfs)
 
-With **Back up from a snapshot (ZFS, btrfs)** on, just before the backup quickrest takes a
+With **Back up from a snapshot (ZFS, btrfs)** on, just before the backup QuickRest takes a
 read-only snapshot of the folders' filesystem and backs up from it: files that change during
 the backup (databases, virtual machine images) are read as they were at one moment.
 
@@ -119,7 +119,7 @@ Hooks are **programs in the hooks folder**, chosen by name in the plan: never a 
 in the page. The folder is `hooks/` in the configuration folder (`/var/lib/quickrest/hooks`
 for the packages), or `HOOKS_DIR`.
 
-A hook runs as root, so quickrest refuses one that another user could change:
+A hook runs as root, so QuickRest refuses one that another user could change:
 
 - a regular, executable file directly in the hooks folder;
 - owned by root, not writable by the group or others, and so is its folder;

@@ -15,7 +15,7 @@ chosen above the list), newest first, with its time, ID, size and what changed:
 - **New files**, **Changed files**: compared with the snapshot before.
 - **Pinned**: kept by every retention.
 
-quickrest keeps the list and reads it again after each operation that may change it. What is
+QuickRest keeps the list and reads it again after each operation that may change it. What is
 changed from outside (another machine, restic by hand) shows within 6 hours, or at once with
 **Read again**, which also measures the repository's size again. A line says when the list
 was read.
@@ -75,7 +75,7 @@ A plan of a database holds one file, the dump (shown as "In the snapshot as …"
 or restore it into a folder, then load it with the database's own tool (`psql`,
 `pg_restore`, `mysql`, `mariadb`).
 
-### Restore without quickrest
+### Restore without QuickRest
 
 The repositories are plain restic repositories. With the recovery kit (the repository's
 address and its key, or the recovery key), restic alone can read them anywhere:
@@ -86,7 +86,7 @@ restic snapshots
 restic restore latest --target /tmp/restore
 ```
 
-To bring quickrest itself back after losing the machine, see
+To bring QuickRest itself back after losing the machine, see
 [Keys and recovery](../admin/keys-and-recovery.md#after-losing-the-machine).
 
 ## Restore tests

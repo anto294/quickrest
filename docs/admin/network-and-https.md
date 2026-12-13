@@ -1,6 +1,6 @@
 # Network and HTTPS
 
-Who can reach the page, under which names, with which certificate, and how to put quickrest
+Who can reach the page, under which names, with which certificate, and how to put QuickRest
 behind a reverse proxy. All of this is set in `/etc/quickrest/env` (or the container's
 environment) and takes effect at the next restart.
 
@@ -42,7 +42,7 @@ address may open a limited number of connections, and slow clients are cut off.
 A browser may reach the page by an IP address, `localhost`, a name without a dot, or a name of
 the LAN: `.local`, `.lan`, `.home.arpa`, `.internal`, `.localdomain`, `.fritz.box`, `.home`,
 `.ts.net`. Any other name is refused: an Internet name can be pointed at your server by anyone
-(DNS rebinding), and a page of theirs would then talk to quickrest from the browser of someone
+(DNS rebinding), and a page of theirs would then talk to QuickRest from the browser of someone
 on your LAN.
 
 Name the others in `WEBUI_HOSTS`, separated by spaces or commas; `*.example.com` allows every
@@ -84,7 +84,7 @@ TLS is rustls only, TLS 1.2 and 1.3, with post-quantum key exchange where the br
 
 ## Behind a reverse proxy
 
-A reverse proxy (nginx, Caddy, Traefik, HAProxy) can give quickrest a public name with a
+A reverse proxy (nginx, Caddy, Traefik, HAProxy) can give QuickRest a public name with a
 certificate of its own. Three things matter:
 
 1. **Trust the proxy**, so that the allowed networks, the limit of wrong logins and the audit
@@ -94,9 +94,9 @@ certificate of its own. Three things matter:
    the header is ignored and everybody shares the proxy's address and its limit of wrong
    logins.
 2. **Pass the Host header** as the browser sent it, and add the name to `WEBUI_HOSTS`: changes
-   are refused when the browser's `Origin` does not match the `Host` quickrest sees.
+   are refused when the browser's `Origin` does not match the `Host` QuickRest sees.
 3. **Tell it the scheme**: `X-Forwarded-Proto: https`, so the session cookie is marked Secure.
-   A proxy that speaks plain HTTP to quickrest needs it to get in at all with
+   A proxy that speaks plain HTTP to QuickRest needs it to get in at all with
    `FORCE_HTTPS=true`: without the header every page is one that says so.
 
 Also set the redirect URL of [single sign-on](people-and-sign-in.md#single-sign-on-openid-connect)
@@ -152,7 +152,7 @@ Set `WEBUI_TRUSTED_PROXIES` to the proxy's Docker network (for example `172.18.0
 address of Docker's gateway: limit the published port to one address, or use a firewall.
 
 > [!WARNING]
-> quickrest has not been audited: do not expose it to the Internet. If people need it from outside, prefer
+> QuickRest has not been audited: do not expose it to the Internet. If people need it from outside, prefer
 > a VPN (WireGuard, Tailscale: their addresses are already allowed) to a public proxy.
 
 ## Health check of the service

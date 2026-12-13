@@ -36,7 +36,7 @@ form or the API sends.
 Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Boxâ€¦) need a token:
 on any computer with a browser run `rclone authorize "<type>"` and paste the token it prints
 into the token field. Jottacloud signs in with a personal login token from its security
-settings: quickrest uses it once and keeps only the access it gets.
+settings: QuickRest uses it once and keeps only the access it gets.
 
 ## Test it: the green dot
 
@@ -74,7 +74,7 @@ the other kinds keep, for a whole run, the limit that held when it started.
 
 ## Wake-on-LAN
 
-For a machine that sleeps (a NAS, a backup server): quickrest sends it a magic packet before
+For a machine that sleeps (a NAS, a backup server): QuickRest sends it a magic packet before
 each operation and waits until it answers on its port.
 
 | Field | Default | Meaning |
@@ -83,7 +83,7 @@ each operation and waits until it answers on its port.
 | Broadcast address | `255.255.255.255` | the broadcast address of its network, when a router forwards it |
 | Wait at most (seconds) | 120 (10 to 900) | how long the machine has to answer; the operation goes on after that |
 
-For a local folder on a network mount, quickrest cannot tell when the machine is up: it waits
+For a local folder on a network mount, QuickRest cannot tell when the machine is up: it waits
 the whole time set.
 
 ## Certificates
@@ -92,7 +92,7 @@ A REST server at an https address, and rclone storages (WebDAV, an S3 of yoursâ€
 certificate of their own (self-signed, or signed by your own authority). The storage's
 **Certificate** section trusts it besides the public authorities:
 
-- **Get it from the server**: quickrest fetches the certificate the server shows, with its
+- **Get it from the server**: QuickRest fetches the certificate the server shows, with its
   SHA-256 fingerprint. Trust it only if the fingerprint is the server's own: compare it with
   `openssl x509 -noout -fingerprint -sha256 -in <its certificate>` on the server, since someone
   between here and the server could show another.
@@ -108,7 +108,7 @@ trusted on the first connection: someone between here and the server could show 
 
 In the storage's form, under **Server's host key**:
 
-1. Fill in the host and the port, then press **Get it from the server**. quickrest starts
+1. Fill in the host and the port, then press **Get it from the server**. QuickRest starts
    an SSH connection, takes the key the server shows (its ed25519 key when it has one, else
    ECDSA, else RSA) and shows its fingerprint. Nothing is trusted yet.
 2. On the server, print the fingerprint of its own key and compare:
@@ -125,7 +125,7 @@ Or **Paste as text** a line of a `known_hosts` file, of the server's `.pub` file
 `ssh-keyscan` prints: several lines for several keys (16 at most).
 
 The keys are kept in the storage itself (rclone's `host_keys` option, public keys only), so
-they are part of [quickrest's state](../admin/keys-and-recovery.md#quickrests-state): the
+they are part of [QuickRest's state](../admin/keys-and-recovery.md#quickrests-state): the
 copies of the configuration, the recovery kit and the
 [configuration as code](../admin/config-as-code.md) carry them, and a new install reaches the
 server with nothing written by hand. In a YAML file:
@@ -148,7 +148,7 @@ again, comparing the fingerprint; when nothing of the kind happened, do not: som
 standing in the server's place.
 
 A storage with no key of its own, as those made before 0.3.3, is still checked against
-quickrest's `known_hosts` file: `home/.ssh/known_hosts` in the configuration folder
+QuickRest's `known_hosts` file: `home/.ssh/known_hosts` in the configuration folder
 (`/var/lib/quickrest/home/.ssh/known_hosts` for a package). That file is not part of the
 state: open such a storage and get the key from the server, so it travels with the rest. A
 host certificate (`@cert-authority`) can only be trusted through that file.
@@ -161,7 +161,7 @@ credentials: nothing on this machine can keep them from deleting the backups. A 
 - a **REST server** started with `rest-server --append-only`;
 - a **bucket with Object Lock**, or an access key that cannot delete.
 
-Mark such a storage **Append-only**. quickrest then:
+Mark such a storage **Append-only**. QuickRest then:
 
 - never forgets nor prunes there (the plan's retention shows "Not applied here: the storage
   is append-only");
@@ -169,7 +169,7 @@ Mark such a storage **Append-only**. quickrest then:
   no repository holds, so nothing is ever deleted to find out;
 - runs the retention and the prune as a **maintenance**, with a login that may delete, typed
   on the plan's page for that one maintenance and kept only in that operation's memory (never
-  in the history, the log or the audit). quickrest's own password is asked too, as for any
+  in the history, the log or the audit). QuickRest's own password is asked too, as for any
   deletion.
 
 For a REST server, **Address for the maintenance** names a second server on the same
@@ -177,7 +177,7 @@ repositories, started without `--append-only` and reachable only by those who ma
 
 ## Edit or delete
 
-Editing a storage changes it for every plan that uses it. **Delete** removes it from quickrest
+Editing a storage changes it for every plan that uses it. **Delete** removes it from QuickRest
 only: what is in it stays. A storage used by plans cannot be deleted until they move or go.
 
 A storage named in the [configuration as code](../admin/config-as-code.md) file shows a
@@ -214,7 +214,7 @@ folder is a mount point.
 
 ## How fit each kind is
 
-A storage's **grade** is a judgement of the backend for restic repositories (consistency, quotas, limits, maturity in rclone), not a test. **Tested** lists only what was actually tried end to end with quickrest, and when. Every kind that rclone offers works through rclone; these notes only help choose.
+A storage's **grade** is a judgement of the backend for restic repositories (consistency, quotas, limits, maturity in rclone), not a test. **Tested** lists only what was actually tried end to end with QuickRest, and when. Every kind that rclone offers works through rclone; these notes only help choose.
 
 ### Grades
 
