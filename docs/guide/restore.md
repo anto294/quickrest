@@ -105,16 +105,30 @@ For a folder you choose and for **Where they were**:
 A **rollback** makes the chosen folders what they were at the time of the backup, like going
 back to a snapshot of a filesystem. It deletes only inside the folders chosen, and never what
 the plan leaves out of its backups: files matching its exclusions, cache folders, files over
-its size limit, other filesystems when the plan stays on one. When an exclusion cannot be
-followed safely (a pattern that says what to include again, or wildcards in the path of the
-folder itself), the rollback is refused and says so: choose **Replace the changed**, or roll
-back a folder further down.
+its size limit, other filesystems when the plan stays on one. That holds wherever the
+rollback starts: with the exclusion `**/.local/share/Trash`, a rollback of `.local/share`
+leaves its `Trash` alone.
+
+A folder made since the backup is deleted with all it holds, unless it holds something the
+plan leaves out: no backup could bring that back, so the folder is **left whole**, with
+everything in it. The preview and the operation's details name each folder kept this way;
+delete by hand what you no longer want there.
+
+What the plan leaves out is read from the plan as it is today. A file the plan left out when
+the snapshot was taken, and backs up now, is deleted like any other the snapshot does not
+hold: the backup taken first holds it.
+
+When what the plan leaves out cannot be told (an exclusion that starts with `!`, which says
+what to include again; or the folder chosen is itself left out of the backups, so no snapshot
+holds anything of it), the rollback is refused and says so: choose **Replace the changed**,
+or roll back another folder.
 
 ### The preview
 
 Before anything is written over files, **Preview** shows what the restore would do: how many
 files would be added, replaced, deleted and left as they are, the first 200 by name, the data
-to write and the space free there. Nothing is written by a preview. The restore button
+to write and the space free there; for a rollback, also the folders it keeps though the
+backup does not hold them. Nothing is written by a preview. The restore button
 appears only after it, and any change of a choice asks for a new one. A restore that would not
 fit in the free space is not offered.
 

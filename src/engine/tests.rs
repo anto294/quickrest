@@ -1131,6 +1131,28 @@ async fn restores_over_the_files_in_place() {
     let op = run(&engine, RESTORE, &repo, None, undo).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert_eq!((read("a.txt"), read("new.txt")), ("changed again".into(), "new".into()));
+    // Two folders made since, one with a file the plan leaves out: restic would delete both
+    // whole, whatever is inside. The one that holds what no backup has is kept as it is, and
+    // named; the other goes.
+    std::fs::create_dir_all(docs.join("build/out")).unwrap();
+    std::fs::write(docs.join("build/out/scratch.tmp"), "never in a backup").unwrap();
+    std::fs::write(docs.join("build/notes.txt"), "made since").unwrap();
+    std::fs::create_dir_all(docs.join("gone")).unwrap();
+    std::fs::write(docs.join("gone/x.txt"), "made since").unwrap();
+    let again = json!({"snapshot": before, "paths": [docs], "into": "in_place", "existing": "rollback"});
+    let op = run(&engine, RESTORE, &repo, None, again).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(read("build/out/scratch.tmp"), "never in a backup");
+    assert_eq!(read("build/notes.txt"), "made since");
+    assert!(!docs.join("gone").exists());
+    let summary = op.row().summary.unwrap();
+    assert_eq!(
+        (&summary["spared"], &summary["files_deleted"]),
+        (&json!([docs.join("build")]), &json!(2)),
+        "{summary}"
+    );
+    assert!(format!("{:?}", op.with_log()).contains("Kept though the snapshot does not hold it"));
+    std::fs::remove_dir_all(docs.join("build")).unwrap();
     // Only inside what the plan backs up; and nothing found is a failure, not a success.
     let outside = ask(json!([dir.path().join("inplace/x")]), json!({}));
     assert_eq!(

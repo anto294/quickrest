@@ -26,12 +26,22 @@
 //!   folders marked as caches and the files over the plan's size limit that are on the
 //!   disk now, and the filesystems mounted inside when the plan stays on one. A pattern
 //!   that cannot be told from the folder rolled back stops the rollback;
+//! - restic matches a restore's patterns from the folder it starts from, and a backup's
+//!   from "/": "**/.local/share/Trash" leaves the trash out of every backup, and means
+//!   nothing to a rollback of .local/share, where the trash is "/Trash". Each pattern is
+//!   therefore read as restic reads it (Pattern) and told again from the folder;
+//! - a folder the snapshot does not hold is deleted whole, whatever its files are named:
+//!   no pattern keeps a file inside it. So before a rollback deletes anything, restic is
+//!   asked what it would delete (a dry run), and whatever of that the backups leave out
+//!   is kept with the folder that holds it (Spared): the rollback then leaves that
+//!   folder as it is, and says so;
 //! - `--include` and `--exclude` cannot be used together, and both are patterns: a path
 //!   given as one has its pattern characters escaped.
 //!
 //! Everything here is asked twice: when the restore is queued, to refuse it at once, and
 //! when it runs. runs() looks at the disk: call it with `spawn_blocking`.
 
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 use serde_json::{Value, json};
@@ -44,6 +54,11 @@ use crate::restic::snapshot_id;
 pub const MAX_PATHS: usize = 100;
 /// Characters restic reads as a pattern in --include and --exclude.
 pub const PATTERN_CHARS: &[char] = &['*', '?', '[', ']', '\\'];
+/// A rollback asks restic what it would delete at most this many times: each time it keeps
+/// what the backups leave out, until nothing of it is left to delete.
+pub const SPARE_PASSES: usize = 4;
+/// A rollback that must keep more folders and files than this, one by one, is refused.
+pub const SPARED_MAX: usize = 500;
 
 // ---------------------------
 //   Destination
@@ -290,6 +305,9 @@ pub struct Run {
     pub overwrite: Option<&'static str>,
     /// --delete: only ever with the folder rolled back as the target.
     pub delete: bool,
+    /// What the plan's backups leave out, for a run that deletes: asked of each path
+    /// restic would delete before it deletes any (Spared).
+    pub guard: Option<Guard>,
 }
 
 // ---------------------------
@@ -322,6 +340,421 @@ impl Run {
             format!("{snapshot}:{}", self.subfolder)
         });
         args
+    }
+
+    /// restic's arguments to list what this run would delete, with nothing written and no
+    /// file read: a dry run that replaces nothing.
+    #[must_use]
+    pub fn deletions_args(&self, snapshot: &str, plan_id: &str) -> Vec<String> {
+        let listing = Self {
+            overwrite: Some(Existing::Keep.overwrite()),
+            ..self.clone()
+        };
+        listing.args(snapshot, plan_id, true)
+    }
+}
+
+// ---------------------------
+//   well_formed
+// ---------------------------
+/// Whether one part of a pattern (between two "/") is one Go's filepath.Match reads: every
+/// class closed, no "\" at the end.
+fn well_formed(part: &[char]) -> bool {
+    let mut at = 0;
+    while let Some(c) = part.get(at) {
+        at += match c {
+            '\\' if part.get(at + 1).is_none() => return false,
+            '\\' => 2,
+            '[' => match class(&part[at + 1..], None) {
+                Some((length, _)) => 1 + length,
+                None => return false,
+            },
+            _ => 1,
+        };
+    }
+    true
+}
+
+// ---------------------------
+//   class
+// ---------------------------
+/// A character class of a pattern, from after its opening bracket: how many characters it
+/// takes (the closing one included) and whether c is in it; None when it is not one (left open, empty, a
+/// range without an end), as in Go's filepath.Match.
+fn class(part: &[char], c: Option<char>) -> Option<(usize, bool)> {
+    /// The character at a place of a class, after its "\", and the place after it.
+    fn one(part: &[char], at: usize) -> Option<(char, usize)> {
+        match part.get(at)? {
+            '-' | ']' => None,
+            '\\' => Some((*part.get(at + 1)?, at + 2)),
+            c => Some((*c, at + 1)),
+        }
+    }
+    let negated = part.first() == Some(&'^');
+    let mut at = usize::from(negated);
+    let mut inside = false;
+    let mut ranges = 0;
+    loop {
+        if ranges > 0 && part.get(at) == Some(&']') {
+            return Some((at + 1, c.is_some() && inside != negated));
+        }
+        let (low, next) = one(part, at)?;
+        let (high, next) = if part.get(next) == Some(&'-') {
+            one(part, next + 1)?
+        } else {
+            (low, next)
+        };
+        inside |= c.is_some_and(|c| low <= c && c <= high);
+        at = next;
+        ranges += 1;
+    }
+}
+
+// ---------------------------
+//   glob
+// ---------------------------
+/// Whether a name matches one well-formed part of a pattern, as Go's filepath.Match:
+/// "*" any run of characters, "?" any one, "[a-z]" and "[^a-z]" classes, "\x" the
+/// character x itself.
+///
+/// In one walk: when a character does not match, the last "*" takes one more and the walk
+/// starts again after it, so a name full of look-alikes costs its length times the
+/// pattern's and no more.
+fn glob(part: &[char], name: &[char]) -> bool {
+    /// The place in part after what matches c at a place; None when c does not match.
+    fn step(part: &[char], at: usize, c: char) -> Option<usize> {
+        match part[at] {
+            '?' => Some(at + 1),
+            '[' => class(&part[at + 1..], Some(c)).and_then(|(length, inside)| inside.then_some(at + 1 + length)),
+            '\\' => (part.get(at + 1) == Some(&c)).then_some(at + 2),
+            other => (other == c).then_some(at + 1),
+        }
+    }
+    let (mut at, mut read) = (0, 0);
+    // After the last "*": where the pattern goes on, and how much of the name it took.
+    let mut star: Option<(usize, usize)> = None;
+    loop {
+        if part.get(at) == Some(&'*') {
+            star = Some((at + 1, read));
+            at += 1;
+            continue;
+        }
+        let next = match (part.get(at), name.get(read)) {
+            (None, None) => return true,
+            (Some(_), Some(c)) => step(part, at, *c),
+            _ => None,
+        };
+        match (next, star) {
+            (Some(next), _) => {
+                at = next;
+                read += 1;
+            }
+            (None, Some((after, taken))) if taken < name.len() => {
+                star = Some((after, taken + 1));
+                at = after;
+                read = taken + 1;
+            }
+            _ => return false,
+        }
+    }
+}
+
+// ---------------------------
+//   folded
+// ---------------------------
+/// The characters of a name or of a pattern's part, in lower case when case does not
+/// count: one for one, as restic folds them.
+fn folded(text: &str, any_case: bool) -> Vec<char> {
+    if any_case {
+        text.chars().map(|c| c.to_lowercase().next().unwrap_or(c)).collect()
+    } else {
+        text.chars().collect()
+    }
+}
+
+// ---------------------------
+//   Pattern
+// ---------------------------
+/// One exclude pattern of a plan, read as restic's backup reads it.
+///
+/// Its parts (between "/") are matched name by name against a path; "**" stands for any
+/// number of folders, none included. A pattern that starts with "/" is matched from the
+/// top, any other from any folder; and it matches whatever is inside what it matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pattern {
+    /// As the plan writes it.
+    text: String,
+    /// Its parts.
+    parts: Vec<String>,
+    /// The characters of each part, as they are compared.
+    globs: Vec<Vec<char>>,
+    /// Whether it starts with "/".
+    anchored: bool,
+    /// Whether upper and lower case are the same (an iexclude).
+    any_case: bool,
+}
+
+// ---------------------------
+//   Pattern impl
+// ---------------------------
+impl Pattern {
+    /// A pattern of a plan; None for one that cannot be followed: "!" takes back what an
+    /// earlier pattern left out (only restic can tell what remains), and a part that is not
+    /// well formed is one restic itself refuses.
+    fn parse(text: &str, any_case: bool) -> Option<Self> {
+        if text.starts_with('!') {
+            return None;
+        }
+        let parts: Vec<String> = text
+            .split('/')
+            .filter(|part| !part.is_empty() && *part != ".")
+            .map(str::to_string)
+            .collect();
+        let globs: Vec<Vec<char>> = parts.iter().map(|part| folded(part, any_case)).collect();
+        let sound = parts.iter().zip(&globs).all(|(part, glob)| part == "**" || well_formed(glob));
+        sound.then(|| Self {
+            text: text.to_string(),
+            parts,
+            globs,
+            anchored: text.starts_with('/'),
+            any_case,
+        })
+    }
+
+    /// Walk the pattern along names, all its ways at once: the places in it (how many parts
+    /// are matched) reached when the names end, each one what is still to match below
+    /// them. None when the pattern ends on the way, or only "**" is left of it: the last
+    /// name, or one above it, is what the pattern matches.
+    ///
+    /// A pattern from the top starts once; any other starts again at each name. Each name
+    /// costs the pattern's parts once, however many "**" there are.
+    fn walk(&self, names: &[&str]) -> Option<Vec<usize>> {
+        let last = self.parts.len();
+        // A "**" stands for no folder too: the place after it is reached with it.
+        let close = |at: &mut [bool]| {
+            for place in 0..last {
+                if at[place] && self.parts[place] == "**" {
+                    at[place + 1] = true;
+                }
+            }
+        };
+        let mut at = vec![false; last + 1];
+        at[0] = self.anchored;
+        close(&mut at);
+        if at[last] {
+            return None;
+        }
+        for name in names {
+            if !self.anchored {
+                at[0] = true;
+                close(&mut at);
+            }
+            let name = folded(name, self.any_case);
+            let mut next = vec![false; last + 1];
+            for place in (0..last).filter(|place| at[*place]) {
+                if self.parts[place] == "**" {
+                    next[place] = true;
+                } else if glob(&self.globs[place], &name) {
+                    next[place + 1] = true;
+                }
+            }
+            close(&mut next);
+            if next[last] {
+                return None;
+            }
+            at = next;
+        }
+        // The place after a "**" is told by the "**" itself.
+        let alone = |place: &usize| at[*place] && (*place == 0 || self.parts[*place - 1] != "**");
+        Some((0..last).filter(alone).collect())
+    }
+
+    /// Whether a backup leaves path out by this pattern: path itself, or a folder above it.
+    #[must_use]
+    pub fn matches(&self, path: &str) -> bool {
+        let names: Vec<&str> = path.split('/').filter(|name| !name.is_empty()).collect();
+        self.walk(&names).is_none()
+    }
+
+    /// The pattern as a restore that starts from folder must be told it, since restic
+    /// matches a restore's patterns from there: "/srv/docs/cache" is "/cache" for
+    /// /srv/docs, and "**/.local/share/Trash" is also "/Trash" for /home/a/.local/share.
+    /// None when the pattern leaves out the folder itself, or one above it, or all it
+    /// holds: no backup holds anything of it to go back to.
+    fn inside(&self, folder: &str) -> Option<Vec<String>> {
+        let names: Vec<&str> = folder.split('/').filter(|name| !name.is_empty()).collect();
+        let places = self.walk(&names)?;
+        // One that matches from any folder still does, inside.
+        let mut told: Vec<String> = Vec::new();
+        if !self.anchored {
+            told.push(self.text.clone());
+        }
+        // The whole of it, of one that matches from any folder: said already.
+        for place in places.into_iter().filter(|place| self.anchored || *place > 0) {
+            told.push(format!("/{}", self.parts[place..].join("/")));
+        }
+        Some(told)
+    }
+}
+
+// ---------------------------
+//   Guard
+// ---------------------------
+/// What the backups of a plan leave out: asked of each path a rollback would delete.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Guard {
+    /// The plan's patterns.
+    patterns: Vec<Pattern>,
+    /// Whether what folders marked as caches hold is left out.
+    caches: bool,
+    /// Files larger than this many bytes are left out.
+    larger: Option<u64>,
+    /// The filesystems mounted inside, which a plan that stays on one never reads.
+    mounts: Vec<String>,
+}
+
+// ---------------------------
+//   Guard impl
+// ---------------------------
+impl Guard {
+    /// Whether nothing is left out: no path needs asking.
+    fn idle(&self) -> bool {
+        self.patterns.is_empty() && !self.caches && self.larger.is_none() && self.mounts.is_empty()
+    }
+}
+
+// ---------------------------
+//   Spared
+// ---------------------------
+/// What a rollback of a folder must not delete though its snapshot does not hold it: what
+/// the backups leave out, and each folder restic would delete with such a file inside.
+///
+/// Fed with the lines of restic's dry run (line), once per pass (pass), until a pass finds
+/// nothing more (grew): restic lists a folder it would delete after what the folder holds,
+/// so one pass finds both, and a second one proves it.
+#[derive(Debug)]
+pub struct Spared {
+    /// What the backups leave out.
+    guard: Guard,
+    /// The folder rolled back.
+    folder: String,
+    /// What to keep: left out itself, or a folder to delete that holds something left out.
+    held: BTreeSet<String>,
+    /// Every folder above something held, below the folder rolled back.
+    above: HashSet<String>,
+    /// Folders looked at for a cache's mark.
+    marked: HashMap<String, bool>,
+    /// Whether this pass found something restic would still delete.
+    fresh: bool,
+}
+
+// ---------------------------
+//   Spared impl
+// ---------------------------
+impl Spared {
+    /// For a run that deletes and whose plan leaves something out; None for any other.
+    #[must_use]
+    pub fn of(run: &Run) -> Option<Self> {
+        let guard = run.guard.clone().filter(|guard| run.delete && !guard.idle())?;
+        Some(Self {
+            guard,
+            folder: run.target.clone(),
+            held: BTreeSet::new(),
+            above: HashSet::new(),
+            marked: HashMap::new(),
+            fresh: false,
+        })
+    }
+
+    /// Start a pass of restic's dry run.
+    pub fn pass(&mut self) {
+        self.fresh = false;
+    }
+
+    /// Whether the last pass found something to keep that restic would have deleted.
+    #[must_use]
+    pub fn grew(&self) -> bool {
+        self.fresh
+    }
+
+    /// Whether path is in a folder marked as a cache, inside the folder rolled back.
+    fn in_cache(&mut self, path: &str) -> bool {
+        let mut current = Path::new(path).parent();
+        while let Some(folder) = current {
+            let shown = folder.to_string_lossy().into_owned();
+            if below(&shown, &self.folder).is_none() {
+                return false;
+            }
+            if *self.marked.entry(shown).or_insert_with(|| paths::cache_marked(folder)) {
+                return true;
+            }
+            current = folder.parent();
+        }
+        false
+    }
+
+    /// Whether the backups leave path out, as it is on the disk now.
+    fn left_out(&mut self, path: &str) -> bool {
+        within(path, &self.guard.mounts)
+            || self.guard.patterns.iter().any(|pattern| pattern.matches(path))
+            || (self.guard.caches && self.in_cache(path))
+            || self
+                .guard
+                .larger
+                .is_some_and(|limit| std::fs::symlink_metadata(path).is_ok_and(|found| found.is_file() && found.len() > limit))
+    }
+
+    /// Take one line of the dry run: what restic says it would delete is kept when the
+    /// backups leave it out, or when it is a folder above something kept.
+    pub fn line(&mut self, data: &Value) {
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+        if text("message_type") != "verbose_status" || text("action") != "deleted" {
+            return;
+        }
+        let path = text("item");
+        if below(path, &self.folder).is_none() {
+            return;
+        }
+        // Still to delete though kept already: restic did not follow what it was told.
+        if self.held.contains(path) {
+            self.fresh = true;
+            return;
+        }
+        if !self.above.contains(path) && !self.left_out(path) {
+            return;
+        }
+        self.held.insert(path.to_string());
+        self.fresh = true;
+        let mut current = parent(path);
+        while let Some(folder) = current.filter(|folder| below(folder, &self.folder).is_some()) {
+            if !self.above.insert(folder.to_string()) {
+                break;
+            }
+            current = parent(folder);
+        }
+    }
+
+    /// What is kept, each folder once: nothing that is inside another one kept.
+    #[must_use]
+    pub fn paths(&self) -> Vec<String> {
+        let covered = |path: &str| {
+            let mut current = parent(path);
+            while let Some(folder) = current {
+                if self.held.contains(folder) {
+                    return true;
+                }
+                current = parent(folder);
+            }
+            false
+        };
+        self.held.iter().filter(|path| !covered(path)).cloned().collect()
+    }
+
+    /// The patterns that keep them, for a restore that starts from the folder.
+    #[must_use]
+    pub fn excludes(&self) -> Vec<String> {
+        let inner = |path: &String| below(path, &self.folder);
+        self.paths().iter().filter_map(inner).map(|p| literal(&p)).collect()
     }
 }
 
@@ -398,44 +831,6 @@ fn laid_out(request: &Request) -> (String, Vec<String>) {
 }
 
 // ---------------------------
-//   left_out
-// ---------------------------
-/// A pattern the plan's backups leave out, as a rollback of folder must be told it: Ok(None)
-/// when it cannot match inside folder, an error when that cannot be known.
-///
-/// restic matches a restore's patterns from the folder it starts from: "/srv/docs/cache"
-/// is "/cache" for a rollback of /srv/docs. A pattern that does not start with "/" matches
-/// at any depth, there as in a backup.
-fn left_out(pattern: &str, folder: &str, any_case: bool) -> Result<Option<String>, PathError> {
-    let refused = || PathError::new("restore_rollback_filters", pattern);
-    if pattern.is_empty() {
-        return Ok(None);
-    }
-    // "!" takes back what an earlier pattern left out: only restic can tell what remains.
-    if pattern.starts_with('!') {
-        return Err(refused());
-    }
-    if !pattern.starts_with('/') {
-        return Ok(Some(pattern.to_string()));
-    }
-    let same = |a: &str, b: &str| {
-        if any_case {
-            a.to_lowercase() == b.to_lowercase()
-        } else {
-            a == b
-        }
-    };
-    let head = pattern.get(..folder.len()).filter(|head| same(head, folder));
-    match head.map(|_| &pattern[folder.len()..]) {
-        Some(rest) if rest.starts_with('/') => Ok(Some(rest.to_string())),
-        // The folder itself, left out: its backups hold nothing of it to roll back to.
-        Some("") => Err(refused()),
-        _ if pattern.contains(PATTERN_CHARS) => Err(refused()),
-        _ => Ok(None),
-    }
-}
-
-// ---------------------------
 //   rollback_of
 // ---------------------------
 /// The run that rolls folder back to the snapshot: restic starts from it and deletes in it,
@@ -448,11 +843,21 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str) -> Result<Run, PathEr
         delete: true,
         ..Run::default()
     };
-    for pattern in &plan.excludes {
-        run.excludes.extend(left_out(pattern, folder, false)?);
-    }
-    for pattern in &plan.iexcludes {
-        run.iexcludes.extend(left_out(pattern, folder, true)?);
+    let mut guard = Guard::default();
+    for (texts, any_case) in [(&plan.excludes, false), (&plan.iexcludes, true)] {
+        for text in texts.iter().filter(|text| !text.is_empty()) {
+            // One that cannot be read, or that leaves out the folder itself: nothing to go back to.
+            let refused = || PathError::new("restore_rollback_filters", text);
+            let pattern = Pattern::parse(text, any_case).ok_or_else(refused)?;
+            let told = pattern.inside(folder).ok_or_else(refused)?;
+            let list = if any_case { &mut run.iexcludes } else { &mut run.excludes };
+            for one in told {
+                if !list.contains(&one) {
+                    list.push(one);
+                }
+            }
+            guard.patterns.push(pattern);
+        }
     }
     // The filesystems mounted inside, which a plan that stays on one never read.
     let mounted = if plan.one_file_system {
@@ -465,6 +870,11 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str) -> Result<Run, PathEr
     // What the plan leaves out by a cache's mark or by size has no pattern: restic is told
     // each such folder and file that is on the disk now.
     let refused = || PathError::new("restore_rollback_filters", folder);
+    // A folder that is a cache itself, or in one: the backups hold its mark and no more.
+    let marked = |path: &Path| within(&path.to_string_lossy(), &plan.paths) && paths::cache_marked(path);
+    if plan.exclude_caches && Path::new(folder).ancestors().any(marked) {
+        return Err(refused());
+    }
     let larger = match plan.exclude_larger_than.as_str() {
         "" => None,
         text => Some(size_limit(text).ok_or_else(refused)?),
@@ -473,6 +883,10 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str) -> Result<Run, PathEr
         let found = paths::left_out_on_disk(folder, plan.exclude_caches, larger, &mounted).ok_or_else(refused)?;
         run.excludes.extend(found.iter().map(|p| literal(p)));
     }
+    guard.caches = plan.exclude_caches;
+    guard.larger = larger;
+    guard.mounts = mounted;
+    run.guard = Some(guard);
     Ok(run)
 }
 
@@ -926,6 +1340,151 @@ mod tests {
         );
     }
 
+    /// A pattern of a plan that must be a sound one.
+    fn pattern(text: &str) -> Pattern {
+        Pattern::parse(text, false).unwrap()
+    }
+
+    #[test]
+    fn patterns_are_read_as_restic_reads_them() {
+        // One name: * ? classes and escapes, as Go's filepath.Match.
+        let name = |part: &str, name: &str| pattern(part).matches(&format!("/{name}"));
+        assert!(name("*.tmp", "a.tmp") && name("*.tmp", ".tmp") && !name("*.tmp", "a.tmp2"));
+        assert!(name("a?c", "abc") && !name("a?c", "ac") && !name("a?c", "abbc"));
+        assert!(name("[a-c]x", "bx") && !name("[a-c]x", "dx") && name("[^a-c]x", "dx") && !name("[^a-c]x", "ax"));
+        assert!(name("a\\*b", "a*b") && !name("a\\*b", "axb") && name("[\\]]", "]"));
+        assert!(name("*a*b*", "xxaxxbxx") && !name("*a*b*", "xxbxxaxx") && name("*", "anything"));
+        // What restic refuses, or what only restic can follow.
+        for bad in ["[a", "a\\", "[]", "[a-]", "!keep"] {
+            assert!(Pattern::parse(bad, false).is_none(), "{bad}");
+        }
+        // From any folder, or from the top; and whatever is inside a match.
+        assert!(pattern("cache").matches("/srv/docs/cache") && pattern("cache").matches("/srv/cache/a/b"));
+        assert!(!pattern("cache").matches("/srv/docs/cached"));
+        assert!(pattern("/srv/cache").matches("/srv/cache/a") && !pattern("/srv/cache").matches("/x/srv/cache"));
+        assert!(pattern("docs/cache").matches("/srv/docs/cache/x") && !pattern("docs/cache").matches("/srv/docs/a/cache"));
+        // "**": any number of folders, none included.
+        let trash = pattern("**/.local/share/Trash");
+        assert!(trash.matches("/home/a/.local/share/Trash/files/x") && !trash.matches("/home/a/.local/share/keep"));
+        let deep = pattern("/srv/**/tmp");
+        assert!(deep.matches("/srv/tmp") && deep.matches("/srv/a/b/tmp/x") && !deep.matches("/var/srv/a/tmp"));
+        // Many "*" against a name full of look-alikes, many "**" down a deep path: no wait.
+        assert!(!name(&"*a".repeat(40), &"a".repeat(39)) && name(&"*a".repeat(40), &"a".repeat(250)));
+        let stars = pattern(&format!("{}x", "**/".repeat(40)));
+        assert!(!stars.matches(&"/a".repeat(400)) && stars.matches(&format!("{}/x/y", "/a".repeat(400))));
+        // Any case.
+        let thumbs = Pattern::parse("*/THUMBS.db", true).unwrap();
+        assert!(thumbs.matches("/a/Thumbs.DB") && !pattern("*/THUMBS.db").matches("/a/Thumbs.DB"));
+    }
+
+    #[test]
+    fn a_pattern_is_told_again_from_the_folder_rolled_back() {
+        let inside = |text: &str, folder: &str| pattern(text).inside(folder);
+        let told = |list: &[&str]| Some(list.iter().map(|p| (*p).to_string()).collect::<Vec<_>>());
+        // From the top: cut to the folder, or nothing to say there.
+        assert_eq!(inside("/srv/docs/cache", "/srv/docs"), told(&["/cache"]));
+        assert_eq!(inside("/srv/*/cache/x", "/srv/docs"), told(&["/cache/x"]));
+        assert_eq!(inside("/elsewhere/x", "/srv/docs"), told(&[]));
+        assert_eq!(inside("/srv/**/tmp", "/srv/docs"), told(&["/**/tmp"]));
+        assert_eq!(inside("/**/docs/c*", "/srv/docs"), told(&["/**/docs/c*", "/c*"]));
+        // From any folder: as it is, and from the folder when it starts above it.
+        assert_eq!(inside("*.tmp", "/srv/docs"), told(&["*.tmp"]));
+        assert_eq!(
+            inside("**/.local/share/Trash", "/home/a/.local/share"),
+            told(&["**/.local/share/Trash", "/Trash"])
+        );
+        assert_eq!(
+            inside(".local/share/Trash", "/home/a/.local"),
+            told(&[".local/share/Trash", "/share/Trash"])
+        );
+        assert_eq!(inside("docs/cache", "/srv/docs"), told(&["docs/cache", "/cache"]));
+        // The folder itself left out, or one above it, or all it holds: nothing to go back to.
+        for (text, folder) in [
+            ("/srv/docs", "/srv/docs"),
+            ("/srv", "/srv/docs"),
+            ("docs", "/srv/docs/a"),
+            ("**/.cache", "/home/a/.cache/x"),
+            ("/srv/docs/**", "/srv/docs"),
+            (".*", "/home/a/.config"),
+        ] {
+            assert_eq!(inside(text, folder), None, "{text} in {folder}");
+        }
+    }
+
+    #[test]
+    fn what_the_backups_leave_out_is_spared_with_the_folder_that_holds_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let docs = dir.path().join("docs");
+        let shown = |path: &Path| path.to_string_lossy().into_owned();
+        std::fs::create_dir_all(docs.join("new/sub")).unwrap();
+        std::fs::create_dir_all(docs.join("new2")).unwrap();
+        std::fs::create_dir_all(docs.join("fresh/build")).unwrap();
+        std::fs::write(
+            docs.join("fresh/build/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+        std::fs::write(docs.join("new2/big.iso"), vec![0u8; 3000]).unwrap();
+        let roots = roots(&[&docs], &[]);
+        let mut plan = plan_of(&[&shown(&docs)]);
+        plan.excludes = vec!["*.tmp".into()];
+        plan.exclude_larger_than = "2K".into();
+        let data = json!({"snapshot": "abcd1234", "paths": [docs], "into": "in_place", "existing": "rollback"});
+        let run = runs(&request(&data), Some(&plan), &roots, true).unwrap().remove(0);
+        assert_eq!(
+            run.deletions_args("abcd1234", "pppp0000")[..4],
+            ["restore", "--json", "--dry-run", "-vv"]
+        );
+        assert!(
+            run.deletions_args("abcd1234", "pppp0000")
+                .contains(&"--overwrite=never".to_string())
+        );
+        let mut spared = Spared::of(&run).unwrap();
+        let deleted = |spared: &mut Spared, inner: &str| {
+            spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": shown(&docs.join(inner))}));
+        };
+        // As restic lists them: what a folder holds, then the folder.
+        spared.pass();
+        for inner in [
+            "old.txt",
+            "new/sub/deep.tmp",
+            "new/sub",
+            "new/file.txt",
+            "new",
+            "new2/big.iso",
+            "new2",
+            "fresh/build/CACHEDIR.TAG",
+            "fresh/build/object.o",
+            "fresh/build",
+            "fresh",
+            "gone/a.txt",
+            "gone",
+        ] {
+            deleted(&mut spared, inner);
+        }
+        spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": "/elsewhere/x.tmp"}));
+        spared.line(&json!({"message_type": "verbose_status", "action": "updated", "item": "/a.tmp"}));
+        assert!(spared.grew());
+        // Each folder once: the one restic would delete with something left out inside.
+        let kept: Vec<String> = ["fresh", "new", "new2"].iter().map(|n| shown(&docs.join(n))).collect();
+        assert_eq!(spared.paths(), kept);
+        assert_eq!(spared.excludes(), ["/fresh", "/new", "/new2"]);
+        // Told so, restic lists none of them again: nothing more to keep.
+        spared.pass();
+        deleted(&mut spared, "old.txt");
+        assert!(!spared.grew());
+        // One it still lists is one it did not follow: said, so the rollback stops.
+        spared.pass();
+        deleted(&mut spared, "new");
+        assert!(spared.grew());
+        // A plan that leaves nothing out, or a run that deletes nothing: nothing to ask.
+        plan.excludes.clear();
+        plan.exclude_larger_than = String::new();
+        plan.exclude_caches = false;
+        let plain = runs(&request(&data), Some(&plan), &roots, true).unwrap().remove(0);
+        assert!(Spared::of(&plain).is_none() && Spared::of(&Run::default()).is_none());
+    }
+
     #[test]
     fn a_rollback_deletes_only_what_the_backups_hold() {
         let dir = tempfile::tempdir().unwrap();
@@ -991,13 +1550,37 @@ mod tests {
         // What cannot be told to restic stops the rollback: it would delete what was left out.
         for change in [
             |p: &mut Plan| p.excludes.push("!keep.tmp".into()),
-            |p: &mut Plan| p.excludes.push("/*/a/cache".into()),
-            |p: &mut Plan| p.iexcludes.push("/srv/*/thumbs".into()),
+            |p: &mut Plan| p.excludes.push("build[".into()),
+            |p: &mut Plan| p.iexcludes.push("thumbs\\".into()),
         ] {
             let mut other = plan.clone();
             change(&mut other);
             assert_eq!(ask(&other, &docs.join("a")).unwrap_err().code, "restore_rollback_filters");
         }
+        // One over several folders is told again from the folder, however it reaches it.
+        let mut wide = plan.clone();
+        wide.excludes = vec!["**/docs/a/deep/Trash".into(), "/**/a/c*".into(), "a/*/logs".into()];
+        wide.iexcludes = vec!["**/DOCS/A/thumbs".into()];
+        let told = &ask(&wide, &docs.join("a")).unwrap()[0];
+        assert_eq!(
+            told.excludes,
+            [
+                "**/docs/a/deep/Trash",
+                "/deep/Trash",
+                "/**/a/c*",
+                "/c*",
+                "a/*/logs",
+                "/*/logs"
+            ]
+        );
+        assert_eq!(told.iexcludes, ["**/DOCS/A/thumbs", "/thumbs"]);
+        // A folder inside one the plan leaves out: no backup holds it.
+        let mut inner = plan.clone();
+        inner.excludes.push("**/docs/a".into());
+        assert_eq!(
+            ask(&inner, &docs.join("a/build [1]")).unwrap_err().code,
+            "restore_rollback_filters"
+        );
         // The folder itself left out by the plan.
         let mut own = plan.clone();
         own.excludes.push(shown(&docs.join("a")));
@@ -1028,12 +1611,6 @@ mod tests {
         assert_eq!(below("/a/b", "/").as_deref(), Some("/a/b"));
         assert_eq!(below("/ab", "/a"), None);
         assert_eq!(below("/a", "/a"), None);
-        assert_eq!(left_out("cache", "/srv", false).unwrap().as_deref(), Some("cache"));
-        assert_eq!(left_out("/srv/x/*.iso", "/srv", false).unwrap().as_deref(), Some("/x/*.iso"));
-        assert_eq!(left_out("/srvx/y", "/srv", false).unwrap(), None);
-        assert_eq!(left_out("/SRV/x", "/srv", false).unwrap(), None);
-        assert_eq!(left_out("/SRV/x", "/srv", true).unwrap().as_deref(), Some("/x"));
-        assert!(left_out("/s*/x", "/srv", false).is_err());
         assert_eq!(literal("/a[1]/b*?\\c"), "/a\\[1\\]/b\\*\\?\\\\c");
         assert_eq!(size_limit("512"), Some(512));
         assert_eq!(size_limit("2K"), Some(2048));

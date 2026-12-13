@@ -597,7 +597,7 @@ pub fn left_out_on_disk(folder: &str, caches: bool, larger: Option<u64>, skip: &
 // ---------------------------
 /// Whether a folder holds a CACHEDIR.TAG file that starts with the signature of the Cache
 /// Directory Tagging Standard: what restic's --exclude-caches looks for.
-fn cache_marked(folder: &Path) -> bool {
+pub(crate) fn cache_marked(folder: &Path) -> bool {
     use std::io::Read as _;
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let tag = folder.join("CACHEDIR.TAG");

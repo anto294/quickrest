@@ -500,6 +500,7 @@ impl Engine {
     ) -> OpResult<()> {
         let mut totals: Map<String, Value> = Map::new();
         for run in runs {
+            let run = self.sparing(op, request, repo, target, run).await?;
             let args = run.args(&request.snapshot, &repo.plan, false);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
@@ -522,6 +523,59 @@ impl Engine {
             return Err(OpError::failed("restore_nothing", &request.paths.join(", ")));
         }
         Ok(())
+    }
+
+    /// A run that deletes, told to keep what the plan's backups leave out wherever it is:
+    /// restic is asked what it would delete (a dry run, nothing written), and what of that
+    /// the backups never held stays, with the folder restic would have deleted around it.
+    /// Asked again until nothing of it is left to delete; any other run as it is.
+    async fn sparing(
+        &self,
+        op: &Operation,
+        request: &Request,
+        repo: &Repo,
+        target: &Target,
+        run: &restoring::Run,
+    ) -> OpResult<restoring::Run> {
+        let mut run = run.clone();
+        let Some(mut spared) = restoring::Spared::of(&run) else {
+            return Ok(run);
+        };
+        let refused = || OpError::failed("restore_rollback_filters", &run.target);
+        let told = run.excludes.len();
+        for pass in 0.. {
+            if pass == restoring::SPARE_PASSES {
+                return Err(refused());
+            }
+            spared.pass();
+            run.excludes.truncate(told);
+            run.excludes.extend(spared.excludes());
+            let args = run.deletions_args(&request.snapshot, &repo.plan);
+            let mut on_json = |data: &Value| spared.line(data);
+            self.restic(op, target, &args, Some(&mut on_json), None).await?;
+            if !spared.grew() {
+                break;
+            }
+        }
+        let kept = spared.paths();
+        if kept.len() > restoring::SPARED_MAX {
+            return Err(refused());
+        }
+        for path in &kept {
+            self.log(
+                op,
+                &format!("Kept though the snapshot does not hold it, with what the plan's backups leave out: {path}"),
+                SOURCE_RESTIC,
+            );
+        }
+        if !kept.is_empty() {
+            op.summary(|s| {
+                let mut all: Vec<Value> = s.get("spared").and_then(Value::as_array).cloned().unwrap_or_default();
+                all.extend(kept.iter().map(|path| json!(path)));
+                s.insert("spared".into(), json!(all));
+            });
+        }
+        Ok(run)
     }
 
     /// Change the key of a repository: restic key passwd with the new one (params new).

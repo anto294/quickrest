@@ -111,6 +111,8 @@ function restorePreviewNode(seen, writesOver) {
     el("td", { class: `diff-sign ${marks[c.action][1]}`, title: t(`restore.change_${c.action}`), text: marks[c.action][0] }),
     el("td", { class: "mono small", text: c.path })));
   const nothing = !seen.add && !seen.replace && !seen.delete;
+  // What a rollback leaves though the snapshot does not hold it.
+  const spared = seen.spared || [];
   return el("div", { class: "stack restore-preview" },
     el("div", { class: "diff-tiles" },
       tile(seen.add ? "ok" : "", "+", seen.add, t("restore.preview_add")),
@@ -121,6 +123,9 @@ function restorePreviewNode(seen, writesOver) {
       ? t("restore.preview_bytes", { size: bytes(seen.bytes) })
       : t(short ? "restore.preview_no_space" : "restore.preview_space", { size: bytes(seen.bytes), free: bytes(seen.free) }) }),
     seen.partial ? banner("warning", t("restore.preview_partial")) : null,
+    spared.length ? el("div", { class: "stack" },
+      el("p", { class: "muted small", text: t("restore.preview_spared") }),
+      el("ul", { class: "mono small" }, spared.slice(0, RESTORE_CHANGES_SHOWN).map((path) => el("li", { text: path })))) : null,
     nothing && !seen.partial ? el("p", { class: "muted", text: t("restore.preview_nothing") }) : null,
     rows.length ? el("div", { class: "table-scroll tall" }, el("table", { class: "list" }, el("tbody", {}, rows))) : null,
     seen.truncated || seen.changes.length > RESTORE_CHANGES_SHOWN ? el("p", { class: "muted small", text: t("restore.preview_more", { shown: Math.min(seen.changes.length, RESTORE_CHANGES_SHOWN) }) }) : null);

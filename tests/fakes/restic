@@ -45,6 +45,50 @@ def save(folder, data):
     os.replace(fresh, folder / "repo.json")
 
 
+def pattern_matches(pattern, inner, any_case):
+    """Whether a path inside what is restored matches a pattern, as restic's: its parts between "/" are
+    matched name by name (Go's filepath.Match: * ? [a-z] [^a-z] and \\x), "**" stands for any number of
+    folders, a pattern that starts with "/" is matched from the top and any other from any folder, and
+    what is inside a match matches too."""
+    import re
+
+    def part_regex(part):
+        text, at = "", 0
+        while at < len(part):
+            c = part[at]
+            if c == "*":
+                text += "[^/]*"
+            elif c == "?":
+                text += "[^/]"
+            elif c == "\\" and at + 1 < len(part):
+                at += 1
+                text += re.escape(part[at])
+            elif c == "[":
+                end = part.index("]", at + 2)
+                inside = part[at + 1:end]
+                negated = inside.startswith("^")
+                text += "[" + ("^" if negated else "") + inside[1 if negated else 0:].replace("\\", "\\\\") + "]"
+                at = end
+            else:
+                text += re.escape(c)
+            at += 1
+        return re.compile(text, re.IGNORECASE if any_case else 0)
+
+    names = [n for n in inner.split("/") if n]
+    parts = [p for p in pattern.split("/") if p]
+
+    def from_here(parts, names):
+        if not parts:
+            return True
+        if parts[0] == "**":
+            return from_here(parts[1:], names) or (bool(names) and from_here(parts, names[1:]))
+        return bool(names) and bool(part_regex(parts[0]).fullmatch(names[0])) and from_here(parts[1:], names[1:])
+
+    if pattern.startswith("/"):
+        return from_here(parts, names)
+    return any(from_here(parts, names[start:]) for start in range(len(names)))
+
+
 def options(args):
     """Split --name=value options and short flags from positional arguments (everything after -- is positional)."""
     opts, pos = {}, []
@@ -338,8 +382,8 @@ def main():
         # As restic: "snapshot:folder" starts from a folder of the snapshot; --overwrite
         # says what happens to a file that is there (always: when it differs), --delete
         # removes from the target what the snapshot does not hold (never what --exclude
-        # names), and --dry-run writes nothing and tells each file with -vv.
-        from fnmatch import fnmatch
+        # names; a folder deleted goes with all it holds), and --dry-run writes nothing and
+        # tells each file with -vv.
         ident, _, sub = pos[0].partition(":")
         snap = find(data, ident, opts.get("tag", []))
         target = Path(opts["target"][0])
@@ -349,20 +393,17 @@ def main():
             if not base.is_dir():
                 out({"message_type": "exit_error", "code": 1, "message": f"path {sub.strip('/')}: not found"})
                 sys.exit(1)
-        includes, excludes = opts.get("include", []), opts.get("exclude", []) + opts.get("iexclude", [])
+        includes = opts.get("include", [])
+        excludes = [(e, False) for e in opts.get("exclude", [])] + [(e, True) for e in opts.get("iexclude", [])]
         if includes and excludes:
             out({"message_type": "exit_error", "code": 1, "message": "Fatal: exclude and include patterns are mutually exclusive"})
             sys.exit(1)
         overwrite = opts.get("overwrite", ["always"])[0]
         dry = "dry-run" in opts
-        wanted = lambda inner: not includes or any(inner == i or inner.startswith(i.rstrip("/") + "/") for i in includes)
-        left_out = lambda inner: any(
-            (inner == e or inner.startswith(e + "/")) if e.startswith("/") else any(fnmatch(part, e) for part in inner.split("/"))
-            for e in excludes
-        )
+        wanted = lambda inner: not includes or any(pattern_matches(i, inner, False) for i in includes)
+        left_out = lambda inner: any(pattern_matches(e, inner, any_case) for e, any_case in excludes)
         tell = lambda action, item, size: dry and out({"message_type": "verbose_status", "action": action, "item": item, "size": size})
         restored = skipped = deleted = written = 0
-        held = set()
         for root, _dirs, names in os.walk(base):
             for name in names:
                 path = Path(root) / name
@@ -370,7 +411,6 @@ def main():
                 if not wanted(inner) or left_out(inner):
                     continue
                 dest = target / inner.lstrip("/")
-                held.add(dest)
                 there = dest.is_file()
                 keep = there and (
                     overwrite == "never"
@@ -387,17 +427,39 @@ def main():
                 if not dry:
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     shutil.copyfile(path, dest)
+
+        def remove(path):
+            """Delete a file, or a folder with all it holds, each told (what a folder holds first): its count."""
+            count = 0
+            if path.is_dir() and not path.is_symlink():
+                for child in sorted(path.iterdir()):
+                    count += remove(child)
+                tell("deleted", str(path), 0)
+                if not dry:
+                    path.rmdir()
+                return count + 1
+            tell("deleted", str(path), 0)
+            if not dry:
+                path.unlink()
+            return count + 1
+
+        def unexpected(folder, held):
+            """As restic: in a folder the snapshot holds, what it does not hold is deleted unless a pattern
+            names it. A folder deleted goes with all it holds, whatever a pattern says of what is inside."""
+            count = 0
+            for path in sorted(folder.iterdir()):
+                inner = "/" + str(path.relative_to(target))
+                twin = held / path.name
+                if not wanted(inner) or left_out(inner):
+                    continue
+                if path.is_dir() and not path.is_symlink() and twin.is_dir():
+                    count += unexpected(path, twin)
+                elif not twin.exists() or path.is_dir() != twin.is_dir():
+                    count += remove(path)
+            return count
+
         if "delete" in opts and target.is_dir():
-            for root, _dirs, names in os.walk(target):
-                for name in names:
-                    path = Path(root) / name
-                    inner = "/" + str(path.relative_to(target))
-                    if path in held or not wanted(inner) or left_out(inner):
-                        continue
-                    deleted += 1
-                    tell("deleted", str(path), 0)
-                    if not dry:
-                        path.unlink()
+            deleted = unexpected(target, base)
         out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,
              "files_deleted": deleted, "bytes_restored": written})
     elif command == "forget":
