@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
 ### Added
 
 - CONTRIBUTING.md: how to propose a change and what it must meet (security first, tests with the code, the style of the Rust and of the page, docs in the same pull request).
@@ -245,7 +247,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/anto294/quickrest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/anto294/quickrest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/anto294/quickrest/compare/v0.1.0...v0.1.1
