@@ -1,0 +1,1684 @@
+use super::*;
+use crate::rclone::tests::fake_rclone_reading;
+use crate::restic::tests::fake_restic;
+use crate::store::tests::{local_storage, plan_on, store_in};
+use std::os::unix::fs::PermissionsExt;
+
+/// An engine on a store in dir, with a global key, one local repository and one plan of data/.
+async fn setup(dir: &std::path::Path) -> (Arc<Engine>, String, String) {
+    let store = Arc::new(store_in(dir));
+    store.set_global_key("global-key-123").await.unwrap();
+    let disk = local_storage(&store, dir, "disk").await;
+    std::fs::create_dir_all(dir.join("data/docs")).unwrap();
+    std::fs::write(dir.join("data/docs/a.txt"), "hello").unwrap();
+    let plan = plan_on(
+        &store,
+        dir,
+        &disk,
+        "main",
+        json!({"retention": {"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}, "prune_budget": 50}),
+    )
+    .await;
+    let repo = store.config().repo(&plan.id).unwrap().clone();
+    let (restic, _) = fake_restic(dir);
+    let logs = LogBuffer::new(1000, false);
+    let engine = Engine::new(store, Arc::new(restic), logs, "testhost", dir.join("tmp"), false);
+    let init = engine
+        .restic
+        .run(
+            &engine.store.target(&repo, None).unwrap(),
+            &["init".into()],
+            None,
+            None,
+            None,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0);
+    (engine, repo.id, plan.id)
+}
+
+/// Run an operation and wait for its end.
+async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, params: Value) -> Arc<Operation> {
+    let op = engine.submit(kind, repo, plan, "manual", params).await.unwrap();
+    op.finished().await;
+    op
+}
+
+/// A console command's log keeps its last lines and counts those dropped; other
+/// operations' logs only keep their last lines.
+#[tokio::test]
+async fn console_log_counts_what_it_drops() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let op = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["version"]})).await;
+    let mut state = lock(&op.state).clone();
+    let before = state.log.len();
+    for n in 0..OP_LOG_LINES {
+        state.push_log(&n.to_string(), true);
+    }
+    assert_eq!(state.log.len(), OP_LOG_LINES);
+    assert_eq!(state.summary["log_dropped"], json!(before));
+    assert_eq!(state.log.front().map(String::as_str), Some("0"));
+    let mut other = lock(&op.state).clone();
+    for n in 0..OP_LOG_LINES {
+        other.push_log(&n.to_string(), false);
+    }
+    assert!(!other.summary.contains_key("log_dropped"));
+}
+
+/// A storage with Wake-on-LAN is woken before an operation, then not again for WAKE_FRESH.
+#[tokio::test]
+async fn wakes_the_storage_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, _) = setup(dir.path()).await;
+    let storage = engine.store.config().repo(&repo).unwrap().storage.clone();
+    let mut data = serde_json::to_value(engine.store.config().storage(&storage).unwrap()).unwrap();
+    data["wake_mac"] = json!("02:00:00:00:00:01");
+    data["wake_broadcast"] = json!("127.0.0.1");
+    data["wake_wait"] = json!(10);
+    engine.store.save_storage(Some(&storage), &data).await.unwrap();
+    let first = run(&engine, UNLOCK, &repo, None, Value::Null).await;
+    let log = first.with_log()["log"].to_string();
+    assert!(
+        log.contains("Waking disk (02:00:00:00:00:01)") && log.contains("disk is awake"),
+        "{log}"
+    );
+    let again = run(&engine, UNLOCK, &repo, None, Value::Null).await;
+    assert!(!again.with_log()["log"].to_string().contains("Waking"));
+}
+
+/// A replica on another storage with Wake-on-LAN: that storage is woken before the copy.
+#[tokio::test]
+async fn wakes_the_storage_of_a_replica() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let nas = local_storage(&store, dir.path(), "nas").await;
+    let mut data = serde_json::to_value(store.config().storage(&nas).unwrap()).unwrap();
+    data["wake_mac"] = json!("02:00:00:00:00:02");
+    data["wake_broadcast"] = json!("127.0.0.1");
+    data["wake_wait"] = json!(10);
+    store.save_storage(Some(&nas), &data).await.unwrap();
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": nas, "path": "copy"}]);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let log = op.with_log()["log"].to_string();
+    let (waking, copying) = (log.find("Waking nas (02:00:00:00:00:02)"), log.find("Copying to"));
+    assert!(waking.is_some() && waking < copying, "{log}");
+    assert!(!log.contains("Waking disk"), "{log}");
+}
+
+/// A plan of a database streams its dump into the repository as one file, with the
+/// password in the dump's environment only; a dump that fails saves nothing.
+#[tokio::test]
+async fn backs_up_database_dumps() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+    for (name, from) in [
+        ("pg_dump", "pg_dump"),
+        ("pg_dumpall", "pg_dump"),
+        ("mysqldump", "pg_dump"),
+        ("runuser", "runuser"),
+        ("docker", "docker"),
+    ] {
+        std::fs::copy(fakes.join(from), bin.join(name)).unwrap();
+    }
+    let at = |name: &str| bin.join(name).to_string_lossy().into_owned();
+    engine.store.set_dump_programs(crate::dbdump::Programs {
+        pg_dump: at("pg_dump"),
+        pg_dumpall: at("pg_dumpall"),
+        mysqldump: at("mysqldump"),
+        docker: at("docker"),
+        runuser: at("runuser"),
+        ..crate::dbdump::Programs::default()
+    });
+    let disk = engine.store.config().storages[0].id.clone();
+    let plan = crate::store::tests::plan_on(
+        &engine.store,
+        dir.path(),
+        &disk,
+        "db",
+        json!({"database": {"kind": "postgresql", "name": "nextcloud", "os_user": "postgres"}, "db_password": "db-pw-123"}),
+    )
+    .await;
+    assert!(plan.paths.is_empty());
+    assert_eq!(engine.store.vault().db_password(&plan.id), "db-pw-123");
+    let repo = plan.id.clone();
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let init = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0);
+    let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let log = op.with_log()["log"].to_string();
+    assert!(
+        log.contains("Dumping nextcloud (postgresql) into postgresql-nextcloud.sql"),
+        "{log}"
+    );
+    assert!(!log.contains("db-pw-123"), "{log}");
+    let stored = |name: &str| {
+        std::fs::read_dir(dir.path().join("repos/disk/db/data"))
+            .unwrap()
+            .map(|e| e.unwrap().path().join(name))
+            .filter(|p| p.exists())
+            .map(|p| std::fs::read_to_string(p).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let dumps = stored("postgresql-nextcloud.sql");
+    assert_eq!(dumps.len(), 1);
+    // As postgres, the password in its environment only, never restic's.
+    assert!(
+        dumps[0]
+            .starts_with("-- as postgres\n-- pg_dump --no-password --dbname=nextcloud\n-- environment: PGPASSWORD db-pw-123"),
+        "{}",
+        dumps[0]
+    );
+    assert!(dumps[0].contains("INSERT INTO t VALUES (99);"));
+    // The restore test reads the dump back (there is no file here to compare it with).
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+
+    // A dump that fails half-way: nothing saved, the server's words in the error.
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan.id).unwrap()).unwrap();
+    document["database"]["name"] = json!("broken");
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("dump_failed"), "{:?}", op.with_log());
+    assert!(
+        op.with_log()["error"]
+            .as_str()
+            .unwrap()
+            .contains("database \"broken\" does not exist")
+    );
+    assert!(stored("postgresql-broken.sql").is_empty());
+
+    // MySQL in a Docker container: every database, the password passed by name.
+    document["database"] = json!({"kind": "mysql", "runtime": "docker", "container": "db-1", "user": "root"});
+    document["db_password"] = json!("my-pw");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let dumps = stored("mysql-db-1-all-databases.sql");
+    assert!(
+        dumps[0].starts_with("-- container db-1 \n-- mysqldump --single-transaction"),
+        "{}",
+        dumps[0]
+    );
+    assert!(
+        dumps[0].contains("--all-databases\n-- environment: MYSQL_PWD my-pw"),
+        "{}",
+        dumps[0]
+    );
+    // A container that is not running.
+    document["database"]["container"] = json!("stopped");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+    assert!(op.with_log()["error"].as_str().unwrap().contains("is not running"));
+    // No program to dump with.
+    document["database"] = json!({"kind": "mariadb"});
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan.id), Value::Null).await;
+    assert_eq!(
+        op.status(),
+        SUCCESS,
+        "mysqldump stands in for mariadb-dump: {:?}",
+        op.with_log()
+    );
+    // Back to folders: the password is dropped.
+    document["database"] = Value::Null;
+    document["paths"] = json!([dir.path().join("data").to_string_lossy()]);
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    assert_eq!(engine.store.vault().db_password(&plan.id), "");
+}
+
+/// Whether this machine lets a user make a mount namespace in a user namespace of its own
+/// (some systems forbid it): the backups from snapshots run in one in the tests.
+async fn user_namespaces() -> bool {
+    let mut command = tokio::process::Command::new("/bin/true");
+    crate::fssnap::tests::user_binds().apply(command.as_std_mut());
+    command.status().await.is_ok_and(|s| s.success())
+}
+
+/// A backup reads its folders from snapshots of their filesystems, bound over them in
+/// restic's namespace: the paths in the repository are the folders', the leftovers of an
+/// interrupted run are removed first, and the snapshots after.
+#[tokio::test]
+async fn backs_up_from_snapshots() {
+    if !user_namespaces().await {
+        eprintln!("no user namespaces here: the backup from snapshots is not tried");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let data = dir.path().join("data");
+    let pool = data.join("pool");
+    std::fs::create_dir_all(&pool).unwrap();
+    std::fs::write(pool.join("db.bin"), "live").unwrap();
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
+    for name in ["zfs", "btrfs"] {
+        std::fs::copy(fakes.join(name), bin.join(name)).unwrap();
+    }
+    std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
+    // Two subvolumes inside the btrfs folder, one read-only: a snapshot of the folder
+    // leaves them empty, so each is read from its own (or, read-only, as it is).
+    for (name, file) in [("nested", "file.txt"), ("frozen", "old.txt"), ("frozen", ".readonly")] {
+        std::fs::create_dir_all(data.join(name)).unwrap();
+        std::fs::write(data.join(name).join(file), "inside").unwrap();
+    }
+    std::fs::write(
+        bin.join("subvolumes.txt"),
+        format!(
+            "ID 257 gen 9 top level 5 path nested\nID 258 gen 9 top level 5 path frozen\n\
+             ID 259 gen 9 top level 5 path {}/quickrest-{plan}-7\n",
+            crate::fssnap::SNAPSHOT_DIR
+        ),
+    )
+    .unwrap();
+    let mountinfo = dir.path().join("mountinfo");
+    std::fs::write(
+        &mountinfo,
+        format!(
+            "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n3 2 0:3 / {} rw - zfs tank/pool rw\n",
+            data.display(),
+            pool.display()
+        ),
+    )
+    .unwrap();
+    engine.store.set_snapshot_tools(crate::fssnap::Tools {
+        zfs: bin.join("zfs").to_string_lossy().into_owned(),
+        btrfs: bin.join("btrfs").to_string_lossy().into_owned(),
+        mountinfo,
+        namespace: true,
+        zfs_device: bin.clone(),
+        user_ns: true,
+        plain_subvolumes: true,
+    });
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["fs_snapshot"] = json!(true);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    // Left by a backup cut by a crash.
+    let left = data.join(crate::fssnap::SNAPSHOT_DIR).join(format!("quickrest-{plan}-7"));
+    std::fs::create_dir_all(&left).unwrap();
+    std::fs::create_dir_all(pool.join(format!(".zfs/snapshot/quickrest-{plan}-6"))).unwrap();
+
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("Removed 2 snapshots left by an interrupted backup"), "{log}");
+    assert!(
+        log.contains("from the btrfs snapshot") && log.contains("from the ZFS snapshot tank/pool@"),
+        "{log}"
+    );
+    assert!(log.contains("Snapshots removed"), "{log}");
+    // Read from the snapshots, at the folders' own paths.
+    let snapshot = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.join(data.strip_prefix("/").unwrap()).exists())
+        .unwrap();
+    let stored = |path: &std::path::Path| snapshot.join(path.strip_prefix("/").unwrap());
+    assert_eq!(
+        std::fs::read_to_string(stored(&data.join("BTRFS.txt"))).unwrap(),
+        "from the btrfs snapshot"
+    );
+    assert_eq!(
+        std::fs::read_to_string(stored(&pool.join("ZFS.txt"))).unwrap(),
+        "from the zfs snapshot"
+    );
+    assert_eq!(std::fs::read_to_string(stored(&pool.join("db.bin"))).unwrap(), "live");
+    // The subvolumes inside are in the backup: one from its own snapshot, the
+    // read-only one as it is.
+    assert_eq!(
+        std::fs::read_to_string(stored(&data.join("nested/file.txt"))).unwrap(),
+        "inside"
+    );
+    assert!(stored(&data.join("nested/BTRFS.txt")).exists());
+    assert_eq!(
+        std::fs::read_to_string(stored(&data.join("frozen/old.txt"))).unwrap(),
+        "inside"
+    );
+    assert!(!stored(&data.join("frozen/BTRFS.txt")).exists());
+    assert!(log.contains("a read-only subvolume does not change"), "{log}");
+    assert_eq!(
+        std::fs::read_dir(data.join("nested").join(crate::fssnap::SNAPSHOT_DIR))
+            .unwrap()
+            .count(),
+        0
+    );
+    // Nothing left, nothing changed outside restic's namespace.
+    assert_eq!(std::fs::read_dir(data.join(crate::fssnap::SNAPSHOT_DIR)).unwrap().count(), 0);
+    assert_eq!(std::fs::read_dir(pool.join(".zfs/snapshot")).unwrap().count(), 0);
+    assert!(!data.join("BTRFS.txt").exists());
+    let calls = std::fs::read_to_string(bin.join("tools.log")).unwrap();
+    assert!(
+        calls.contains(&format!("zfs snapshot tank/pool@quickrest-{plan}-{}", op.id)),
+        "{calls}"
+    );
+    assert!(calls.contains("btrfs subvolume snapshot -r"), "{calls}");
+
+    // Staying on one filesystem: the ZFS dataset inside is not snapshotted.
+    document["one_file_system"] = json!(true);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    std::fs::remove_file(bin.join("tools.log")).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(
+        !std::fs::read_to_string(bin.join("tools.log"))
+            .unwrap()
+            .contains("zfs snapshot")
+    );
+
+    // A snapshot that cannot be taken fails the backup, and what was taken is removed.
+    std::fs::write(bin.join("zfs.json"), json!({"fail": pool}).to_string()).unwrap();
+    let info = dir.path().join("mountinfo");
+    let text = std::fs::read_to_string(&info).unwrap().replace("tank/pool", "fail");
+    std::fs::write(&info, text).unwrap();
+    document["one_file_system"] = json!(false);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"));
+    assert!(op.with_log()["log"].to_string().contains("dataset is busy"));
+
+    // A folder on a filesystem without snapshots: refused when saved.
+    std::fs::write(&info, "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
+    assert!(format!("{err:?}").contains("snapshot_unsupported"), "{err:?}");
+}
+
+/// A plan that backs up from snapshots is refused when saved where the service may not
+/// make a mount namespace (the packaged sandbox): said then, not at the first backup.
+#[tokio::test]
+async fn snapshots_need_what_the_install_allows() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, plan) = setup(dir.path()).await;
+    let data = dir.path().join("data");
+    let mountinfo = dir.path().join("mountinfo");
+    std::fs::write(
+        &mountinfo,
+        format!(
+            "1 0 0:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:2 / {} rw - btrfs /dev/sdb rw\n",
+            data.display()
+        ),
+    )
+    .unwrap();
+    engine.store.set_snapshot_tools(crate::fssnap::Tools {
+        btrfs: "/bin/btrfs".into(),
+        mountinfo,
+        ..Default::default()
+    });
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["fs_snapshot"] = json!(true);
+    let err = engine.store.save_plan(Some(&plan), &document).await.unwrap_err();
+    assert!(format!("{err:?}").contains("snapshot_no_namespace"), "{err:?}");
+}
+
+#[test]
+fn prune_budget() {
+    assert_eq!(prune_args(0), vec!["prune"]);
+    assert_eq!(prune_args(50), vec!["prune", "--max-repack-size=50G"]);
+}
+
+/// A repository's snapshot list is kept until an operation that may change it ends;
+/// one read before such an end is never kept after it.
+#[tokio::test]
+async fn snapshot_lists_kept_and_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let list = json!({"snapshots": [], "at": 1.0});
+    engine
+        .keep_snapshot_list(&repo, engine.snapshot_list_generation(), list.clone())
+        .await;
+    assert_eq!(engine.cached_snapshot_list(&repo).await, Some(list.clone()));
+    // Commands that only read leave it; one that writes drops it.
+    run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+    assert!(engine.cached_snapshot_list(&repo).await.is_some());
+    run(&engine, STATS, &repo, None, Value::Null).await;
+    assert!(engine.cached_snapshot_list(&repo).await.is_some());
+    run(
+        &engine,
+        COMMAND,
+        &repo,
+        Some(&plan),
+        json!({"args": ["tag", "--add", "x", "latest"]}),
+    )
+    .await;
+    assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+    // Read before a drop, kept after it: never.
+    let before = engine.snapshot_list_generation();
+    engine.drop_snapshot_lists(vec![repo.clone()]).await;
+    engine.keep_snapshot_list(&repo, before, list.clone()).await;
+    assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+    // A backup drops it too.
+    engine
+        .keep_snapshot_list(&repo, engine.snapshot_list_generation(), list)
+        .await;
+    run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+    // Something else in meta is no list.
+    engine.history.set_meta(&snapshot_list_key(&repo), "{\"at\": 1}").unwrap();
+    assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+    // After the state is replaced, every list goes, and nothing else of meta.
+    let list = json!({"snapshots": [], "at": 1.0});
+    for id in [repo.as_str(), "other000"] {
+        engine
+            .keep_snapshot_list(id, engine.snapshot_list_generation(), list.clone())
+            .await;
+    }
+    engine.history.set_meta("stats:x", "{}").unwrap();
+    let before = engine.snapshot_list_generation();
+    engine.drop_all_snapshot_lists().await;
+    assert!(engine.snapshot_list_generation() > before);
+    assert_eq!(engine.cached_snapshot_list(&repo).await, None);
+    assert_eq!(engine.cached_snapshot_list("other000").await, None);
+    assert_eq!(engine.history.get_meta("stats:x").unwrap().as_deref(), Some("{}"));
+}
+
+#[tokio::test]
+async fn backups_with_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let done = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&done);
+    engine.set_on_done(Box::new(move |op| seen.lock().unwrap().push(op.status())));
+    for _ in 0..3 {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    }
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let summary = op.row().summary.unwrap();
+    assert_eq!(summary["forgot"], 1);
+    // Measured after each backup, for the use of the storage over time.
+    assert_eq!(
+        (summary["repo_size"].clone(), summary["repo_uncompressed"].clone()),
+        (json!(1234), json!(2000))
+    );
+    assert_eq!(done.lock().unwrap().len(), 4);
+    assert_eq!(engine.store.tested("repo", &repo)["state"], "ok");
+    let record = engine.history.get(op.id).unwrap().unwrap();
+    assert_eq!(record.row.status, SUCCESS);
+    assert!(record.log.unwrap().iter().any(|l| l.contains("Retention")));
+    let forget = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(forget.status(), SUCCESS);
+    let stats = run(&engine, STATS, &repo, None, Value::Null).await;
+    // The plan's two, and the configuration's.
+    assert_eq!(stats.row().summary.unwrap()["snapshots_count"], 3);
+    assert!(engine.history.get_meta(&format!("stats:{repo}")).unwrap().is_some());
+    for kind in [PRUNE, CHECK, UNLOCK] {
+        assert_eq!(run(&engine, kind, &repo, None, Value::Null).await.status(), SUCCESS, "{kind}");
+    }
+    let snapshots = engine
+        .restic
+        .json(
+            &engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap(),
+            &["snapshots"],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let id = snapshots[0]["id"].as_str().unwrap().to_string();
+    let chosen = run(&engine, FORGET, &repo, None, json!({"snapshots": [id]})).await;
+    assert_eq!(chosen.row().summary.unwrap()["forgot"], 1);
+}
+
+/// A pinned snapshot outlives the retention in the plan's repository and in its replica,
+/// where it is the same snapshot and not a second copy; it is not deleted by hand; once
+/// unpinned the retention removes it. Nothing is pinned with PROTECT_SNAPSHOTS.
+#[tokio::test]
+async fn pinned_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+    let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+    let replica = saved.replicas[0].id.clone();
+    let target_of = |id: &str| store.target(store.config().repo(id).unwrap(), None).unwrap();
+    let init = engine
+        .restic
+        .run(
+            &target_of(&replica),
+            &["init".into()],
+            None,
+            None,
+            None,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0);
+    // The plan's snapshots of a repository: (ID, first ID, pinned), oldest first.
+    let listed = async |id: &str| {
+        let list = engine
+            .restic
+            .json(&target_of(id), &["snapshots"], &CancellationToken::new())
+            .await
+            .unwrap();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| !has_tag(s, CONFIG_TAG))
+            .map(|s| (s["id"].as_str().unwrap().to_string(), first_id(s).to_string(), is_pinned(s)))
+            .collect::<Vec<_>>()
+    };
+    let backup = async || {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    };
+    backup().await;
+    let first = listed(&repo).await[0].0.clone();
+    // Pinned in both repositories; a second time changes nothing.
+    let op = run(&engine, PIN, &repo, None, json!({"snapshot": &first[..8], "pinned": true})).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap(), json!({"pinned": true, "snapshots": 2}));
+    let pinned = listed(&repo).await[0].clone();
+    assert_eq!((pinned.1.as_str(), pinned.2), (first.as_str(), true));
+    assert_ne!(pinned.0, first);
+    let again = run(&engine, PIN, &repo, None, json!({"snapshot": pinned.0, "pinned": true})).await;
+    assert_eq!(again.status(), SUCCESS);
+    assert_eq!(listed(&repo).await[0].0, pinned.0);
+    // The retention keeps two, and the pinned one besides, here and in the replica.
+    for _ in 0..3 {
+        backup().await;
+    }
+    for id in [&repo, &replica] {
+        let now = listed(id).await;
+        assert_eq!(now.len(), 3, "{id}: {now:?}");
+        assert_eq!(now.iter().filter(|s| s.2).count(), 1, "{id}: {now:?}");
+        assert!(now[0].2 && now[0].1 == first, "{id}: {now:?}");
+    }
+    // Not deleted by hand, alone or among others.
+    let other = listed(&repo).await[1].0.clone();
+    let forget = run(&engine, FORGET, &repo, None, json!({"snapshots": [other, pinned.0]})).await;
+    assert_eq!(forget.error_code().as_deref(), Some("snapshot_pinned"));
+    assert!(listed(&repo).await.iter().any(|s| s.0 == pinned.0));
+    // A snapshot that is not there, and the configuration's own.
+    let unknown = run(
+        &engine,
+        PIN,
+        &repo,
+        None,
+        json!({"snapshot": "0123456789abcdef", "pinned": true}),
+    )
+    .await;
+    assert_eq!(unknown.error_code().as_deref(), Some("snapshot_unknown"));
+    let list = engine
+        .restic
+        .json(&target_of(&repo), &["snapshots"], &CancellationToken::new())
+        .await
+        .unwrap();
+    let config = list.as_array().unwrap().iter().find(|s| has_tag(s, CONFIG_TAG)).unwrap();
+    let own = run(&engine, PIN, &repo, None, json!({"snapshot": config["id"], "pinned": true})).await;
+    assert_eq!(own.error_code().as_deref(), Some("snapshot_invalid"));
+    // Unpinned (asked on the replica, with the ID it has there): the retention removes it.
+    let there = listed(&replica).await[0].0.clone();
+    let op = run(&engine, PIN, &replica, None, json!({"snapshot": there, "pinned": false})).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap(), json!({"pinned": false, "snapshots": 2}));
+    backup().await;
+    for id in [&repo, &replica] {
+        let now = listed(id).await;
+        assert_eq!(now.len(), 2, "{id}: {now:?}");
+        assert!(now.iter().all(|s| !s.2 && s.1 != first), "{id}: {now:?}");
+    }
+    // With deletions that wait, the retention never writes a pinned snapshot down.
+    let oldest = listed(&repo).await[0].0.clone();
+    let op = run(&engine, PIN, &repo, None, json!({"snapshot": oldest, "pinned": true})).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let oldest = listed(&repo).await[0].clone();
+    assert!(oldest.2);
+    store.save_settings(&json!({"delete_delay": 24})).await.unwrap();
+    backup().await;
+    backup().await;
+    let waiting = engine.deletions.list();
+    assert_eq!(waiting.iter().filter(|d| d.repo == repo).count(), 1, "{waiting:?}");
+    assert!(waiting.iter().all(|d| d.snapshot != oldest.0), "{waiting:?}");
+    assert!(listed(&repo).await.iter().any(|s| s.0 == oldest.0));
+    // Where nothing may be removed, nothing is pinned: restic removes the old snapshot.
+    let protected = Engine::new(
+        Arc::clone(&store),
+        Arc::clone(&engine.restic),
+        LogBuffer::new(100, false),
+        "testhost",
+        dir.path().join("tmp2"),
+        true,
+    );
+    let newest = listed(&repo).await[0].0.clone();
+    let op = run(&protected, PIN, &repo, None, json!({"snapshot": newest, "pinned": true})).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
+}
+
+/// The snapshots a plan did not make (an imported repository's) are left alone by its
+/// retention until they are adopted; then they count as its own.
+#[tokio::test]
+async fn adopts_imported_snapshots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    // Made before the plan: by restic alone, and by a plan of an install that is no more.
+    for tag in ["--tag=mine", "--tag=qr-plan-gone0000"] {
+        let made = engine
+            .restic
+            .run(
+                &target,
+                &["backup".into(), tag.into(), "--".into(), data.clone()],
+                None,
+                None,
+                None,
+                false,
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(made.exit_code, 0);
+    }
+    let tags = async || {
+        let list = engine
+            .restic
+            .json(&target, &["snapshots"], &CancellationToken::new())
+            .await
+            .unwrap();
+        list.as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| !has_tag(s, CONFIG_TAG))
+            .map(|s| {
+                s["tags"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t.as_str().unwrap().to_string())
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>()
+    };
+    // The plan keeps two of its own: the two that were there stay.
+    for _ in 0..3 {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    }
+    let own = format!("qr-plan-{plan}");
+    let before = tags().await;
+    assert_eq!(before.len(), 4, "{before:?}");
+    assert_eq!(before.iter().filter(|t| t.contains(&own)).count(), 2, "{before:?}");
+    // Adopted: the plan's tag on each, the other plan's gone, the user's own kept.
+    let op = run(&engine, ADOPT, &repo, None, Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap()["adopted"], 2);
+    let after = tags().await;
+    assert!(after.iter().all(|t| t.contains(&own)), "{after:?}");
+    assert!(after.iter().all(|t| !t.iter().any(|x| x == "qr-plan-gone0000")), "{after:?}");
+    assert!(after.iter().any(|t| t.iter().any(|x| x == "mine")), "{after:?}");
+    // A second time finds none; the retention now counts them all.
+    let again = run(&engine, ADOPT, &repo, None, Value::Null).await;
+    assert_eq!(again.row().summary.unwrap()["adopted"], 0);
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(tags().await.len(), 2);
+}
+
+/// A plan at low priority: restic runs at the lowest niceness for its backup, its
+/// retention and the copy to its replica; a check of the same repository does not.
+#[tokio::test]
+async fn low_priority_plans() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let own = rustix::process::getpriority_process(None).unwrap();
+    let priorities = dir.path().join("priorities");
+    let said = || {
+        let text = std::fs::read_to_string(&priorities).unwrap();
+        std::fs::write(&priorities, "").unwrap();
+        text.lines()
+            .map(|l| {
+                l.split_once(' ')
+                    .map(|(c, n)| (c.to_string(), n.parse::<i32>().unwrap()))
+                    .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+    let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+    let replica = store.config().repo(&saved.replicas[0].id).unwrap().clone();
+    let target = store.target(&replica, None).unwrap();
+    let init = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0);
+    std::fs::write(&priorities, "").unwrap();
+    // As saved: every restic at the niceness quickrest itself has.
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let usual = said();
+    assert!(
+        usual.iter().any(|(c, _)| c == "backup") && usual.iter().any(|(c, _)| c == "copy"),
+        "{usual:?}"
+    );
+    assert!(usual.iter().all(|(_, n)| *n == own), "{usual:?}");
+    // At low priority: the backup, the retention, the copy.
+    document["low_priority"] = json!(true);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let low = said();
+    for command in ["backup", "forget", "copy"] {
+        assert!(low.iter().any(|(c, _)| c == command), "{command}: {low:?}");
+    }
+    assert!(low.iter().all(|(_, n)| *n == crate::procs::LOW_NICE), "{low:?}");
+    // A check is not the plan's backup.
+    assert_eq!(run(&engine, CHECK, &repo, None, Value::Null).await.status(), SUCCESS);
+    let check = said();
+    assert!(!check.is_empty() && check.iter().all(|(_, n)| *n == own), "{check:?}");
+}
+
+/// With a delay, the retention writes down what it would remove and deletes it once due,
+/// never what was kept; a deletion chosen in the page runs only once it waited, and the
+/// console deletes nothing.
+#[tokio::test]
+async fn deletions_wait() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let told = Arc::clone(&seen);
+    engine.set_on_delayed(Box::new(move |repo, count, _| {
+        told.lock().unwrap().push((repo.to_string(), count));
+    }));
+    assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (0, None));
+    engine.force_delete_delay(2);
+    assert_eq!((engine.delete_delay(), engine.delete_delay_forced()), (2, Some(2)));
+    let mut last = None;
+    for _ in 0..3 {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        last = Some(op);
+    }
+    let summary = last.unwrap().row().summary.unwrap();
+    assert_eq!((summary["forgot"].clone(), summary["delayed"].clone()), (json!(0), json!(1)));
+    assert_eq!(seen.lock().unwrap().len(), 1);
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let ids = |engine: Arc<Engine>, target: Target| async move {
+        let listed = engine
+            .restic
+            .json(&target, &["snapshots"], &CancellationToken::new())
+            .await
+            .unwrap();
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|s| !s["tags"].to_string().contains(CONFIG_TAG))
+            .map(|s| s["id"].as_str().unwrap().to_string())
+            .collect::<Vec<String>>()
+    };
+    let before = ids(Arc::clone(&engine), target.clone()).await;
+    assert_eq!(before.len(), 3);
+    // Kept: the retention never deletes it.
+    let first = engine.deletions.list()[0].clone();
+    assert_eq!(
+        (first.snapshot.as_str(), first.by.as_str()),
+        (before[0].as_str(), "retention")
+    );
+    engine.deletions.keep(&[first.id], "ann").await.unwrap();
+    // A fourth: the second waits too; made due now, the retention deletes it.
+    run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    engine.deletions.done(&repo, &[before[1].clone()]).await.unwrap();
+    engine
+        .deletions
+        .retention(&repo, &plan, &[before[0].clone(), before[1].clone()], 0, 0)
+        .await
+        .unwrap();
+    let forget = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(forget.row().summary.unwrap()["forgot"], 1, "{:?}", forget.with_log());
+    let after = ids(Arc::clone(&engine), target.clone()).await;
+    assert!(after.contains(&before[0]) && !after.contains(&before[1]));
+    // Chosen in the page: refused unless it waited its time.
+    let chosen = json!({"snapshots": [before[2]]});
+    let op = run(&engine, FORGET, &repo, None, chosen).await;
+    assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
+    let gone = "deadbeefdeadbeef".to_string();
+    engine
+        .deletions
+        .ask(&repo, &[before[2].clone(), gone.clone()], "ann", 0, 0)
+        .await
+        .unwrap();
+    let due = json!({"snapshots": [before[2], gone], "delayed": true});
+    let op = run(&engine, FORGET, &repo, None, due).await;
+    assert_eq!(op.row().summary.unwrap()["forgot"], 1, "{:?}", op.with_log());
+    assert!(!ids(Arc::clone(&engine), target).await.contains(&before[2]));
+    assert!(engine.deletions.list().iter().all(|d| d.plan.is_some()));
+    // Nothing left to delete: nothing runs.
+    let op = run(
+        &engine,
+        FORGET,
+        &repo,
+        None,
+        json!({"snapshots": [before[2]], "delayed": true}),
+    )
+    .await;
+    assert_eq!(op.row().summary.unwrap()["forgot"], 0);
+    let console = json!({"args": ["forget", before[0]]});
+    let op = run(&engine, COMMAND, &repo, Some(&plan), console).await;
+    assert_eq!(op.error_code().as_deref(), Some("deletions_delayed"));
+}
+
+/// A plan backing up a folder of a storage: downloaded into its local copy, the copy backed
+/// up; an empty copy fails; a copy not kept is removed after the backup.
+#[tokio::test]
+async fn backs_up_a_storage_folder_through_a_local_copy() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let cloud = engine
+        .store
+        .save_storage(None, &json!({"name": "Cloud", "kind": "rclone", "rclone_type": "b2"}))
+        .await
+        .unwrap()
+        .id;
+    let remote = dir.path().join("remote");
+    std::fs::create_dir_all(remote.join("Photos/2024")).unwrap();
+    std::fs::create_dir_all(remote.join("Empty")).unwrap();
+    std::fs::write(remote.join("Photos/a.jpg"), "a").unwrap();
+    std::fs::write(remote.join("Photos/2024/b.jpg"), "bb").unwrap();
+    let staging = dir.path().join("staging");
+    // Without sources set, a plan of a storage cannot run.
+    let disk = local_storage(&engine.store, dir.path(), "disk2").await;
+    let plan = plan_on(
+        &engine.store,
+        dir.path(),
+        &disk,
+        "photos",
+        json!({"source": cloud, "source_path": "Photos", "retention": {"keep_last": 5}}),
+    )
+    .await;
+    assert!(plan.paths.is_empty());
+    let repo = engine.store.config().repo(&plan.id).unwrap().clone();
+    engine
+        .restic
+        .run(
+            &engine.store.target(&repo, None).unwrap(),
+            &["init".into()],
+            None,
+            None,
+            None,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("staging_invalid"));
+    engine.set_sources(Arc::new(fake_rclone_reading(dir.path(), &remote)), staging.clone());
+    assert_eq!(engine.staging(), Some(staging.as_path()));
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let summary = op.row().summary.unwrap();
+    assert_eq!(
+        (summary["downloaded_files"].clone(), summary["total_files_processed"].clone()),
+        (json!(2), json!(2))
+    );
+    // The room of an rclone storage: measured, then kept for SPACE_EVERY.
+    engine.measure_space(&cloud).await;
+    let space: Value = serde_json::from_str(&engine.history.get_meta(&format!("space:{cloud}")).unwrap().unwrap()).unwrap();
+    assert_eq!((space["total"].clone(), space["free"].clone()), (json!(1000), json!(600)));
+    engine
+        .history
+        .set_meta(
+            &format!("space:{cloud}"),
+            &json!({"free": 1, "at": history::now()}).to_string(),
+        )
+        .unwrap();
+    engine.measure_space(&cloud).await;
+    assert!(
+        engine
+            .history
+            .get_meta(&format!("space:{cloud}"))
+            .unwrap()
+            .unwrap()
+            .contains("\"free\":1")
+    );
+    // A local storage is not asked: the page reads its filesystem.
+    engine.measure_space(&disk).await;
+    assert!(engine.history.get_meta(&format!("space:{disk}")).unwrap().is_none());
+    let copy = staging.join(&plan.id);
+    assert_eq!(std::fs::read_to_string(copy.join("2024/b.jpg")).unwrap(), "bb");
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("Downloading Cloud:/Photos into"), "{log}");
+    // restic backs up the copy from inside it: its content is at the top of the snapshot.
+    let snapshots = engine
+        .restic
+        .json(
+            &engine.store.target(&repo, None).unwrap(),
+            &["snapshots"],
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let last = snapshots
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|s| s["tags"][0] == json!(plan.tag()))
+        .unwrap();
+    assert_eq!(last["paths"], json!(["."]));
+    // The second run downloads only what changed.
+    std::fs::write(remote.join("Photos/c.jpg"), "c").unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.row().summary.unwrap()["downloaded_files"], 1);
+    // An empty folder makes no snapshot: the retention would keep it in place of the good ones.
+    let mut document = serde_json::to_value(&plan).unwrap();
+    document["source_path"] = json!("Empty");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("source_empty"));
+    assert_eq!(lock(&op.state).row.attempt, 1);
+    // A missing folder fails the download.
+    document["source_path"] = json!("Gone");
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("download_failed"));
+    // A copy not kept is gone after the backup.
+    document["source_path"] = json!("Photos");
+    document["source_keep"] = json!(false);
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap()["downloaded_files"], 3);
+    assert!(!copy.exists());
+    // A plan deleted, or back to folders of this machine, leaves no copy behind.
+    std::fs::create_dir_all(&copy).unwrap();
+    engine.tidy_copies(None).await;
+    assert!(copy.exists());
+    engine.tidy_copies(Some(&plan.id)).await;
+    assert!(!copy.exists());
+}
+
+#[tokio::test]
+async fn restores_into_a_new_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let docs = dir.path().join("data/docs").to_string_lossy().into_owned();
+    let op = run(
+        &engine,
+        RESTORE,
+        &repo,
+        None,
+        json!({"snapshot": "latest", "paths": [docs], "root": root, "name": "back"}),
+    )
+    .await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let restored = dir
+        .path()
+        .join("restore/back")
+        .join(dir.path().join("data/docs/a.txt").strip_prefix("/").unwrap());
+    assert_eq!(std::fs::read_to_string(restored).unwrap(), "hello");
+    let again = run(
+        &engine,
+        RESTORE,
+        &repo,
+        None,
+        json!({"snapshot": "latest", "paths": ["/"], "root": root, "name": "back"}),
+    )
+    .await;
+    assert_eq!(again.error_code().as_deref(), Some("restore_exists"));
+    let pattern = run(
+        &engine,
+        RESTORE,
+        &repo,
+        None,
+        json!({"snapshot": "latest", "paths": ["/a*"], "root": root, "name": "x"}),
+    )
+    .await;
+    assert_eq!(pattern.error_code().as_deref(), Some("restore_path_invalid"));
+}
+
+#[tokio::test]
+async fn keys_change_inside_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, _) = setup(dir.path()).await;
+    let op = run(&engine, KEY, &repo, None, json!({"new": "brand-new-key-1"})).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(*lock(&op.params), Value::Null);
+    assert!(
+        std::fs::read_dir(dir.path().join("tmp")).unwrap().next().is_none(),
+        "the key file is removed"
+    );
+    let wrong = run(&engine, STATS, &repo, None, Value::Null).await;
+    assert_eq!(wrong.error_code().as_deref(), Some("repo_wrong_password"));
+}
+
+#[tokio::test]
+async fn failures_hooks_and_replicas() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    // A replica that does not exist yet: the copy fails, the backup is a warning.
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let script = hooks.join("note.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\necho \"$QUICKREST_EVENT $QUICKREST_STATUS\" >> {}\necho said $QUICKREST_EVENT\n",
+            dir.path().join("hooks.log").display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let failing = hooks.join("fail.sh");
+    std::fs::write(&failing, "#!/bin/sh\necho no >&2\nexit 4\n").unwrap();
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+    document["hooks"] = json!({"before": "note.sh", "after": "note.sh", "failure": "note.sh"});
+    let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+    let replica = store.config().repo(&saved.replicas[0].id).unwrap().clone();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), WARNING, "{:?}", op.with_log());
+    assert_eq!(op.error_code().as_deref(), Some("replica_failed"));
+    assert_eq!(
+        std::fs::read_to_string(dir.path().join("hooks.log")).unwrap(),
+        "before running\nafter warning\n"
+    );
+    // Now the replica exists: the copy works.
+    let replica_target = store.target(&replica, None).unwrap();
+    engine
+        .restic
+        .run(
+            &replica_target,
+            &["init".into()],
+            None,
+            None,
+            None,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap()["replicas"][0]["ok"], true);
+    // A failing before hook stops the backup, and the failure hook runs.
+    document["hooks"] = json!({"before": "fail.sh", "failure": "note.sh"});
+    document["replicas"] = json!([]);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("hook_failed"));
+    assert!(
+        std::fs::read_to_string(dir.path().join("hooks.log"))
+            .unwrap()
+            .ends_with("failure running\n")
+    );
+    // A hook that became unsafe makes the plan invalid.
+    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("plan_invalid"));
+    // A plan and a repository that are gone.
+    assert_eq!(
+        run(&engine, BACKUP, &repo, Some("zzzz9999"), Value::Null)
+            .await
+            .error_code()
+            .as_deref(),
+        Some("plan_unknown")
+    );
+    assert_eq!(
+        run(&engine, PRUNE, "zzzz9999", None, Value::Null)
+            .await
+            .error_code()
+            .as_deref(),
+        Some("repo_unknown")
+    );
+    assert_eq!(
+        run(&engine, KEY, "zzzz9999", None, Value::Null).await.error_code().as_deref(),
+        Some("repo_unknown")
+    );
+    assert_eq!(
+        run(&engine, "other", &repo, None, Value::Null).await.error_code().as_deref(),
+        Some("internal_error")
+    );
+}
+
+#[tokio::test]
+async fn a_hold_stops_new_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let hold = engine.hold().await.expect("nothing runs");
+    assert!(engine.is_held());
+    assert!(engine.hold().await.is_none(), "one hold at a time");
+    assert!(matches!(
+        engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null).await,
+        Err(SubmitError::Held)
+    ));
+    drop(hold);
+    assert!(!engine.is_held());
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))
+        .await
+        .unwrap();
+    assert!(engine.hold().await.is_none(), "an operation is queued");
+    assert!(engine.cancel(op.id).await);
+    assert!(engine.hold().await.is_some());
+    engine.stop().await;
+}
+
+#[tokio::test]
+async fn retries_and_cancels() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(1);
+    document["retry_delay"] = json!(1);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    // Missing sources: no retry, a failure.
+    std::fs::remove_dir_all(dir.path().join("data/docs")).unwrap();
+    std::fs::remove_dir_all(dir.path().join("data")).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("paths_missing"));
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    // A failing restic is retried after a minute: cancel it while it waits.
+    let locked = engine.repo_lock(&repo);
+    let held = locked.write_owned().await;
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    assert!(matches!(
+        engine.submit(BACKUP, &repo, Some(&plan), "manual", Value::Null).await,
+        Err(SubmitError::Duplicate(_))
+    ));
+    assert_eq!(engine.status().len(), 1);
+    assert_eq!(engine.active_count(), 1);
+    assert!(engine.active(op.id).is_some());
+    assert!(engine.cancel(op.id).await);
+    drop(held);
+    assert_eq!(op.status(), CANCELLED);
+    assert!(!engine.cancel(op.id).await);
+    // A random start delay: queued, with when it starts, until a cancel.
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(op.status(), QUEUED);
+    assert!(op.public()["progress"]["starts_at"].as_f64().unwrap() > history::now() + 500.0);
+    assert!(engine.cancel(op.id).await);
+    assert_eq!(op.status(), CANCELLED);
+    let op = run(&engine, UNLOCK, &repo, None, json!({"delay": 1})).await;
+    assert_eq!(op.status(), SUCCESS);
+    assert!(op.with_log()["log"][0].as_str().unwrap().contains("random delay"));
+    // A wrong key is not retried.
+    store.set_global_key("not-the-key-000").await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("repo_wrong_password"));
+    assert_eq!(engine.store.tested("repo", &repo)["state"], "failed");
+    engine.resize();
+    engine.stop().await;
+    assert!(matches!(
+        engine.submit(PRUNE, &repo, None, "manual", Value::Null).await,
+        Err(SubmitError::ShuttingDown)
+    ));
+}
+
+/// A plan kept forever refuses its retention run by hand: the counts it keeps for a
+/// change of mind are never applied.
+#[tokio::test]
+async fn a_plan_kept_forever_is_never_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let disk = engine.store.config().storages[0].id.clone();
+    let extra = json!({"forget": false, "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}});
+    let plan = plan_on(&engine.store, dir.path(), &disk, "forever", extra).await;
+    let op = run(&engine, FORGET, &plan.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("retention_forever"));
+}
+
+#[tokio::test]
+async fn protected_snapshots_are_never_forgotten() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let protected = Engine::new(
+        Arc::clone(&engine.store),
+        Arc::clone(&engine.restic),
+        LogBuffer::new(10, false),
+        "h",
+        dir.path().join("tmp"),
+        true,
+    );
+    let op = run(&protected, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
+    let op = run(&protected, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS);
+    assert!(op.row().summary.unwrap().get("forgot").is_none());
+    // Nor by hand in the console; reading is fine.
+    let tag = json!({"args": ["tag", "--add", "x", "latest"]});
+    let op = run(&protected, COMMAND, &repo, Some(&plan), tag).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshots_protected"));
+    let op = run(&protected, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+    assert_eq!(op.status(), SUCCESS);
+}
+
+/// On a storage that refuses deletions, a backup leaves the retention to it, and a forget,
+/// a prune or a console command that writes is refused; reading still runs.
+#[tokio::test]
+async fn append_only_storages_are_never_pruned() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let storage = engine.store.config().repo(&repo).unwrap().storage.clone();
+    let prunes = |engine: &Arc<Engine>| {
+        crate::scheduler::schedules_of(&engine.store.config())
+            .iter()
+            .any(|s| s.repo == repo && s.kind == PRUNE)
+    };
+    engine.store.edit_config(|config| {
+        for r in &mut config.repos {
+            r.prune_schedule = "0 4 * * 0".into();
+        }
+    });
+    assert!(prunes(&engine));
+    engine.store.edit_config(|config| {
+        for s in &mut config.storages {
+            if s.id == storage {
+                s.append_only = true;
+            }
+        }
+    });
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS);
+    assert!(op.row().summary.unwrap().get("forgot").is_none());
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("Retention not applied in"), "{log}");
+    for (kind, params) in [
+        (FORGET, Value::Null),
+        (FORGET, json!({"snapshots": ["abcdef12"]})),
+        (PRUNE, Value::Null),
+        (COMMAND, json!({"args": ["tag", "--add", "x", "latest"]})),
+    ] {
+        let op = run(&engine, kind, &repo, Some(&plan), params).await;
+        assert_eq!(op.error_code().as_deref(), Some("storage_append_only"), "{kind}");
+    }
+    let op = run(&engine, COMMAND, &repo, Some(&plan), json!({"args": ["snapshots"]})).await;
+    assert_eq!(op.status(), SUCCESS);
+    // The scheduler leaves its prune out.
+    assert!(!prunes(&engine));
+}
+
+/// The maintenance of an append-only REST server goes to its maintenance address with the
+/// login typed, applies the retention and prunes; the storage's own login is refused there.
+#[tokio::test]
+async fn maintains_append_only_storages() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, local_repo, _) = setup(dir.path()).await;
+    let nas = engine
+        .store
+        .save_storage(
+            None,
+            &json!({"name": "nas", "kind": "rest", "location": "http://nas.test:8000/", "append_only": true,
+                "maintenance_location": "http://nas.test:8001/",
+                "secrets": {"RESTIC_REST_USERNAME": "writer", "RESTIC_REST_PASSWORD": "writer-pass"}}),
+        )
+        .await
+        .unwrap()
+        .id;
+    let plan = plan_on(
+        &engine.store,
+        dir.path(),
+        &nas,
+        "docs",
+        json!({"name": "Docs", "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}}),
+    )
+    .await;
+    let repo = engine.store.config().repo(&plan.id).unwrap().clone();
+    let target = engine.store.target(&repo, None).unwrap();
+    assert_eq!(target.env["RESTIC_REST_USERNAME"], "writer");
+    let init = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0);
+    std::fs::write(dir.path().join("rest-deleters"), "admin").unwrap();
+    for _ in 0..2 {
+        let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+    }
+    let maintain = |login: Value| json!({"login": login, "retention": true, "prune": true});
+    // Its own login cannot delete there.
+    let op = run(
+        &engine,
+        MAINTAIN,
+        &repo.id,
+        None,
+        maintain(json!({"user": "writer", "password": "w"})),
+    )
+    .await;
+    assert_eq!(op.status(), crate::history::FAILED);
+    let op = run(
+        &engine,
+        MAINTAIN,
+        &repo.id,
+        None,
+        maintain(json!({"user": "admin", "password": "secret-typed"})),
+    )
+    .await;
+    assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
+    assert_eq!(op.row().summary.unwrap()["forgot"], json!(1));
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("Maintenance of Docs") && !log.contains("secret-typed"), "{log}");
+    // Only for an append-only storage, and only the provider's own options for rclone.
+    let op = run(&engine, MAINTAIN, &local_repo, None, maintain(json!({}))).await;
+    assert_eq!(op.error_code().as_deref(), Some("not_append_only"));
+    let storage = crate::config::storage_from_json(
+        &json!({"name": "S3", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}, "append_only": true}),
+        "bkt00000",
+        None,
+    )
+    .unwrap();
+    let mut target = Target::default();
+    let login = |pairs: &[(&str, &str)]| pairs.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+    maintenance_target(
+        &storage,
+        &repo,
+        &mut target,
+        None,
+        &login(&[("secret_access_key", "s"), ("access_key_id", "a")]),
+    )
+    .unwrap();
+    assert_eq!(target.env["RCLONE_CONFIG_BKT00000_SECRET_ACCESS_KEY"], "s");
+    assert_eq!(target.env["RCLONE_CONFIG_BKT00000_ACCESS_KEY_ID"], "a");
+    let refused = maintenance_target(&storage, &repo, &mut target, None, &login(&[("type", "local")]));
+    assert_eq!(refused.unwrap_err().code(), "option_not_allowed");
+    // A password of rclone is given obscured, as rclone reads it; a key as it is.
+    engine.set_sources(
+        Arc::new(crate::rclone::tests::fake_rclone(dir.path())),
+        dir.path().join("staging"),
+    );
+    let sftp = crate::config::storage_from_json(
+        &json!({"name": "Sftp", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.test"}, "append_only": true}),
+        "sftp0000",
+        None,
+    )
+    .unwrap();
+    let typed = engine
+        .maintenance_login(&sftp, login(&[("user", "admin"), ("pass", "hunter2")]))
+        .await
+        .unwrap();
+    assert_eq!(
+        (typed["user"].as_str(), typed["pass"].as_str()),
+        ("admin", "obscured-2retnuh")
+    );
+    let typed = engine
+        .maintenance_login(&storage, login(&[("secret_access_key", "s")]))
+        .await
+        .unwrap();
+    assert_eq!(typed["secret_access_key"], "s");
+    // A REST address with a login in it is refused; one of its own is used.
+    let nas = engine.store.config().storage(&repo.storage).unwrap().clone();
+    let mut target = Target::default();
+    let refused = maintenance_target(&nas, &repo, &mut target, Some("http://u:p@nas.test:9/"), &login(&[]));
+    assert_eq!(refused.unwrap_err().code(), "location_invalid");
+    maintenance_target(&nas, &repo, &mut target, Some("https://other.test/"), &login(&[])).unwrap();
+    assert_eq!(target.url, "rest:https://other.test/docs");
+    assert!(!target.env.contains_key("RESTIC_REST_USERNAME"));
+}
+
+#[tokio::test]
+async fn interrupted_backups_resume() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    // A first backup gives the estimate.
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    // A before hook that waits while a flag exists: the backup is stopped inside it.
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let flag = dir.path().join("hold");
+    std::fs::write(&flag, "").unwrap();
+    let script = hooks.join("wait.sh");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh
+while [ -e {} ]; do sleep 0.05; done
+",
+            flag.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"before": "wait.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    let saved = loop {
+        let record = engine.history.get(op.id).unwrap().unwrap();
+        if record.progress.as_ref().is_some_and(|p| p["phase"] == "before_hook") {
+            break record;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(saved.row.status, RUNNING);
+    assert_eq!(saved.progress.unwrap()["estimate_files"], 1);
+    assert_eq!(op.public()["progress"]["estimate_bytes"], 5);
+    engine.stop().await;
+    let left = engine.history.get(op.id).unwrap().unwrap();
+    assert_eq!(left.row.status, RUNNING);
+    assert!(left.log.unwrap().iter().any(|l| l.contains("Interrupted by a stop")));
+    std::fs::remove_file(&flag).unwrap();
+    drop(store);
+    drop(engine);
+    // The next start: queued again first, as a resume.
+    let restart = |dir: &std::path::Path| {
+        let store = Arc::new(store_in(dir));
+        let (restic, _) = fake_restic(dir);
+        Engine::new(
+            store,
+            Arc::new(restic),
+            LogBuffer::new(1000, false),
+            "testhost",
+            dir.join("tmp"),
+            false,
+        )
+    };
+    let engine = restart(dir.path());
+    engine.resume().await;
+    let ops = engine.status();
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0]["trigger"], RESUME);
+    let resumed = engine.active(ops[0]["id"].as_i64().unwrap()).unwrap();
+    resumed.finished().await;
+    assert_eq!(resumed.status(), SUCCESS, "{:?}", resumed.with_log());
+    let summary = resumed.row().summary.unwrap();
+    assert_eq!(summary["resumes"], 1);
+    assert_eq!(summary["resumed_from"], op.id);
+    let old = engine.history.get(op.id).unwrap().unwrap();
+    assert_eq!(old.row.status, history::INTERRUPTED);
+    assert_eq!(old.progress.unwrap()["phase"], "before_hook");
+    assert!(engine.history.get(resumed.id).unwrap().unwrap().progress.is_none());
+    // A second resume() finds nothing.
+    engine.resume().await;
+    assert_eq!(engine.active_count(), 0);
+    // Interrupted MAX_RESUMES times already, or of a plan with resume off: not queued again.
+    let interrupted = |summary: Value| {
+        let row = OpRow {
+            kind: BACKUP.into(),
+            plan: Some(plan.clone()),
+            repo: Some(repo.clone()),
+            trigger: RESUME.into(),
+            status: RUNNING.into(),
+            queued: history::now(),
+            attempt: 1,
+            summary: Some(summary),
+            ..OpRow::default()
+        };
+        let id = engine.history.add(&row).unwrap();
+        engine.history.update(id, &row, None).unwrap();
+    };
+    interrupted(json!({"resumes": MAX_RESUMES}));
+    let engine = {
+        drop(engine);
+        restart(dir.path())
+    };
+    engine.resume().await;
+    assert_eq!(engine.active_count(), 0);
+    assert!(engine.logs.since(0).iter().any(|l| l.text.contains("not queued again")));
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["resume"] = json!(false);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let row = OpRow {
+        kind: BACKUP.into(),
+        plan: Some(plan.clone()),
+        repo: Some(repo.clone()),
+        trigger: "manual".into(),
+        status: QUEUED.into(),
+        queued: history::now(),
+        attempt: 1,
+        ..OpRow::default()
+    };
+    engine.history.add(&row).unwrap();
+    let engine = {
+        drop(engine);
+        restart(dir.path())
+    };
+    engine.resume().await;
+    assert_eq!(engine.active_count(), 0);
+}
+
+#[tokio::test]
+async fn checks_rotate_over_slices() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["check_subset"] = json!("*/3");
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let mut slices = Vec::new();
+    for _ in 0..4 {
+        let op = run(&engine, CHECK, &repo, None, Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        slices.push(op.row().summary.unwrap()["slice"].as_str().unwrap().to_string());
+    }
+    assert_eq!(slices, ["1/3", "2/3", "3/3", "1/3"]);
+    // Fewer slices now: the next one stays inside them.
+    document["check_subset"] = json!("*/2");
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, CHECK, &repo, None, Value::Null).await;
+    assert_eq!(op.row().summary.unwrap()["slice"], "2/2");
+    // A fixed share has no slice.
+    document["check_subset"] = json!("10%");
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, CHECK, &repo, None, Value::Null).await;
+    assert!(op.row().summary.is_none());
+}
+
+#[tokio::test]
+async fn restore_tests_read_back_and_compare() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    // Nothing to test before the first backup.
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("no_snapshot"));
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let summary = op.row().summary.unwrap();
+    assert_eq!((summary["files"].clone(), summary["compared"].clone()), (json!(1), json!(1)));
+    let recorded: Value =
+        serde_json::from_str(&engine.history.get_meta(&format!("verified:{repo}")).unwrap().unwrap()).unwrap();
+    assert_eq!(recorded["files"], 1);
+    // The source changed since: read back, not compared.
+    let source = dir.path().join("data/docs/a.txt");
+    std::fs::write(&source, "HELLO").unwrap();
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap()["compared"], 0);
+    // What the repository gives back differs from the unchanged source: a failure.
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS);
+    let stored = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join(source.strip_prefix("/").unwrap()))
+        .find(|p| p.exists() && std::fs::read_to_string(p).unwrap() == "HELLO")
+        .unwrap();
+    let times = std::fs::metadata(&stored).unwrap().modified().unwrap();
+    std::fs::write(&stored, "HELLx").unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&stored)
+        .unwrap()
+        .set_modified(times)
+        .unwrap();
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"), "{:?}", op.with_log());
+}
+
+#[test]
+fn sources_compared_only_when_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    let roots = vec![dir.path().join("data").to_string_lossy().into_owned()];
+    std::fs::create_dir(dir.path().join("data")).unwrap();
+    let file = dir.path().join("data/f");
+    std::fs::write(&file, "abc").unwrap();
+    let stamp = crate::clock::rfc3339_nanos(std::fs::metadata(&file).unwrap().modified().unwrap());
+    let path = file.to_string_lossy().into_owned();
+    let hash = unchanged_source_hash(&path, &roots, 3, &stamp).unwrap();
+    assert_eq!(
+        hex::encode(hash),
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
+    assert!(unchanged_source_hash(&path, &roots, 4, &stamp).is_none());
+    assert!(unchanged_source_hash(&path, &roots, 3, "2001-01-01T00:00:00Z").is_none());
+    assert!(unchanged_source_hash(&path, &roots, 3, "yesterday").is_none());
+    assert!(unchanged_source_hash(&path, &["/elsewhere".to_string()], 3, &stamp).is_none());
+    let link = dir.path().join("data/link");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    assert!(unchanged_source_hash(&link.to_string_lossy(), &roots, 3, &stamp).is_none());
+}
+
+#[test]
+fn estimates() {
+    let summary = json!({"total_files_processed": 4, "total_bytes_processed": 90});
+    assert_eq!(
+        Value::Object(estimate_of_summary(&summary).unwrap()),
+        json!({"estimate_files": 4, "estimate_bytes": 90})
+    );
+    assert!(estimate_of_summary(&json!({"total_files_processed": 4})).is_none());
+    // A scan that went further than the last estimate wins; one that did not, loses.
+    let further = json!({"total_files": 9, "total_bytes": 200, "estimate_files": 4, "estimate_bytes": 90});
+    assert_eq!(estimate_of_progress(&further).unwrap()["estimate_bytes"], 200);
+    let early = json!({"total_files": 1, "total_bytes": 10, "estimate_files": 4, "estimate_bytes": 90});
+    assert_eq!(estimate_of_progress(&early).unwrap()["estimate_bytes"], 90);
+    assert!(estimate_of_progress(&json!({})).is_none());
+}
+
+#[test]
+fn progress_fields() {
+    let progress = progress_of(&json!({"percent_done": 0.5, "total_files": "x", "current_files": ["/a/b"]}));
+    assert_eq!(Value::Object(progress), json!({"percent_done": 0.5, "current": "/a/b"}));
+    assert_eq!(OpError::Cancelled.code(), "cancelled");
+    assert_eq!(OpError::Cancelled.text(), "cancelled");
+    assert_eq!(OpError::from(ResticError::cancelled()), OpError::Cancelled);
+}

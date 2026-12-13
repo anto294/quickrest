@@ -31,7 +31,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
 | `selfbackup.rs` | quickrest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
+| `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |

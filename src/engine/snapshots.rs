@@ -1,0 +1,426 @@
+//! Removing snapshots (now or after a delay), pinning them and adopting those of an
+//! imported repository.
+
+use super::{
+    ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, Repo, SOURCE_RESTIC, Target, Value,
+    code_of, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds, same_snapshot, snapshot_id,
+};
+
+impl Engine {
+    /// restic forget with the plan's retention, on its snapshots only; how many were removed.
+    /// With deletions that wait (or some written down before), delayed_forget does it.
+    pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        let delay = self.delete_delay();
+        if delay > 0 || self.deletions.has(&repo.id) {
+            return self.delayed_forget(op, plan, repo, target, delay).await;
+        }
+        let mut args = vec![
+            "forget".to_string(),
+            "--json".into(),
+            format!("--tag={}", plan.tag()),
+            "--group-by=".into(),
+            // A pinned snapshot is kept, whatever the counts.
+            format!("--keep-tag={PIN_TAG}"),
+        ];
+        args.extend(plan.retention.args());
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run(target, &args, None, Some(&mut on_text), None, true, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(
+                &code_of(outcome.exit_code, "forget_failed"),
+                &outcome.error_text(),
+            ));
+        }
+        let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
+        let removed: u64 = groups.as_array().map_or(0, |groups| {
+            groups
+                .iter()
+                .map(|g| g.get("remove").and_then(Value::as_array).map_or(0, |r| r.len() as u64))
+                .sum()
+        });
+        self.log(op, &format!("Retention: {removed} snapshots removed"), SOURCE_RESTIC);
+        Ok(removed)
+    }
+
+    /// The retention when deletions wait: what restic would remove (a dry run) is written
+    /// down, due delay hours from now; only what waited its time, and was not kept, is
+    /// forgotten. How many were removed; the summary says how many wait.
+    pub(super) async fn delayed_forget(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        repo: &Repo,
+        target: &Target,
+        delay: i64,
+    ) -> OpResult<u64> {
+        let mut args = vec![
+            "forget".to_string(),
+            "--json".into(),
+            "--dry-run".into(),
+            format!("--tag={}", plan.tag()),
+            "--group-by=".into(),
+            // A pinned snapshot is kept, whatever the counts.
+            format!("--keep-tag={PIN_TAG}"),
+        ];
+        args.extend(plan.retention.args());
+        let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(
+                &code_of(outcome.exit_code, "forget_failed"),
+                &outcome.error_text(),
+            ));
+        }
+        let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
+        let remove: Vec<String> = groups
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|g| g.get("remove").and_then(Value::as_array))
+            .flatten()
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        let now = now_seconds();
+        let marked = self
+            .deletions
+            .retention(&repo.id, &plan.id, &remove, now, delay)
+            .await
+            .map_err(|failure| OpError::failed(failure.code, &failure.text))?;
+        if !marked.now.is_empty() {
+            let mut args = vec!["forget".to_string(), "--".into()];
+            args.extend(marked.now.iter().cloned());
+            self.restic(op, target, &args, None, None).await?;
+            if let Err(err) = self.deletions.done(&repo.id, &marked.now).await {
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+            }
+        }
+        let removed = marked.now.len() as u64;
+        let text = match marked.next {
+            Some(next) => format!(
+                "Retention: {removed} snapshots removed, {} waiting to be deleted (the first after {})",
+                marked.waiting,
+                local_time(next)
+            ),
+            None => format!("Retention: {removed} snapshots removed"),
+        };
+        self.log(op, &text, SOURCE_RESTIC);
+        if marked.added > 0 && delay > 0 {
+            self.delayed(repo, marked.added, now + delay * 3600);
+        }
+        op.summary(|s| {
+            s.insert("delayed".into(), json!(marked.waiting));
+        });
+        Ok(removed)
+    }
+
+    /// Of the snapshots ids that a queued deletion names, those still to delete: their wait
+    /// is over, nobody kept them, and they are in the repository (the deletions of those
+    /// gone end here).
+    pub(super) async fn chosen_due(
+        &self,
+        op: &Operation,
+        repo: &Repo,
+        target: &Target,
+        ids: &[String],
+    ) -> OpResult<Vec<String>> {
+        let due: Vec<String> = self
+            .deletions
+            .chosen_due(&repo.id, now_seconds())
+            .into_iter()
+            .filter(|d| ids.iter().any(|i| same_snapshot(d, i)))
+            .collect();
+        if due.is_empty() {
+            return Ok(due);
+        }
+        let listed = self.restic.json(target, &["snapshots"], &op.cancel).await?;
+        // A pinned snapshot is not deleted: its deletion ends here, as that of one gone.
+        let there: Vec<&str> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| !is_pinned(s))
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .collect();
+        let (present, gone): (Vec<String>, Vec<String>) =
+            due.into_iter().partition(|d| there.iter().any(|t| same_snapshot(d, t)));
+        if !gone.is_empty() {
+            self.log(
+                op,
+                &format!("{} snapshots to delete are no longer there, or are pinned", gone.len()),
+                SOURCE_RESTIC,
+            );
+            if let Err(err) = self.deletions.done(&repo.id, &gone).await {
+                self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+            }
+        }
+        Ok(present)
+    }
+
+    // ---- other operations ----
+
+    /// forget with a plan's retention, alone; or of the snapshots chosen in the page (params
+    /// snapshots), at once, or when they waited their time (params delayed: those not kept).
+    pub(super) async fn forget_op(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let params = lock(&op.params).clone();
+        let chosen: Option<Vec<String>> = params
+            .get("snapshots")
+            .and_then(Value::as_array)
+            .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect());
+        if let Some(ids) = chosen {
+            let delayed = params.get("delayed").and_then(Value::as_bool).unwrap_or(false);
+            // Deletions wait: one chosen in the page is written down first (the API does).
+            if !delayed && self.delete_delay() > 0 {
+                return Err(OpError::failed("deletions_delayed", ""));
+            }
+            let (repo, target) = self.repo(&op.repo)?;
+            if let Some(code) = self.keeps_all(&repo) {
+                return Err(OpError::failed(code, ""));
+            }
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            self.start(op);
+            let ids = if delayed {
+                self.chosen_due(op, &repo, &target, &ids).await?
+            } else {
+                let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+                let pinned = listed.as_array().into_iter().flatten().any(|s| {
+                    is_pinned(s)
+                        && s.get("id")
+                            .and_then(Value::as_str)
+                            .is_some_and(|id| ids.iter().any(|i| same_snapshot(i, id)))
+                });
+                if pinned {
+                    return Err(OpError::failed("snapshot_pinned", ""));
+                }
+                ids
+            };
+            if !ids.is_empty() {
+                let mut args = vec!["forget".to_string(), "--".into()];
+                args.extend(ids.iter().cloned());
+                self.restic(op, &target, &args, None, None).await?;
+                if let Err(err) = self.deletions.done(&repo.id, &ids).await {
+                    self.log(op, &format!("The list of deletions was not saved: {err}"), SOURCE_RESTIC);
+                }
+            }
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(ids.len()));
+            });
+            return Ok(());
+        }
+        let plan = self
+            .store
+            .config()
+            .plan(op.plan.as_deref().unwrap_or_default())
+            .cloned()
+            .ok_or_else(|| OpError::failed("plan_unknown", ""))?;
+        // A plan kept forever has counts saved for a change of mind, never to be applied.
+        if !plan.forget {
+            return Err(OpError::failed("retention_forever", ""));
+        }
+        if plan.retention.empty() {
+            return Err(OpError::failed("retention_empty", ""));
+        }
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        let removed = self.forget(op, &plan, &repo, &target).await?;
+        op.summary(|s| {
+            s.insert("forgot".into(), json!(removed));
+        });
+        Ok(())
+    }
+
+    /// Pin or unpin a snapshot (params snapshot, pinned): the tag config::PIN_TAG is added
+    /// to it, or taken away, in the repository asked and in the others of its plan, where
+    /// the same backup was copied.
+    ///
+    /// restic writes a snapshot with another tag as a new one (a new ID, its first ID kept
+    /// as "original") and removes the old; a copy keeps the first ID of its source the same
+    /// way. So the same backup is found in each repository by that first ID. A replica left
+    /// as it was would get the snapshot copied again at the next backup, as a second one.
+    /// A repository that cannot be changed now (its storage refuses deletions, its disk is
+    /// away, it does not answer) is a warning, never a failure of the one asked.
+    pub(super) async fn pin(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let params = lock(&op.params).clone();
+        let pinned = params.get("pinned").and_then(Value::as_bool).unwrap_or(true);
+        let asked = snapshot_id(params.get("snapshot").and_then(Value::as_str))
+            .filter(|id| id != "latest")
+            .ok_or_else(|| OpError::failed("snapshot_invalid", ""))?;
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let first = {
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            self.start(op);
+            let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+            let found = listed
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|s| {
+                    s.get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| same_snapshot(id, &asked))
+                })
+                .cloned()
+                .ok_or_else(|| OpError::failed("snapshot_unknown", &asked))?;
+            // The configuration's own snapshots are not a plan's: nothing to keep or let go.
+            if has_tag(&found, CONFIG_TAG) {
+                return Err(OpError::failed("snapshot_invalid", ""));
+            }
+            let first = first_id(&found).to_string();
+            self.set_pin(op, &target, &[found], pinned).await?;
+            first
+        };
+        let mut changed = 1;
+        let others: Vec<Repo> = self
+            .store
+            .config()
+            .repos
+            .iter()
+            .filter(|r| r.plan == repo.plan && r.id != repo.id)
+            .cloned()
+            .collect();
+        for other in others {
+            let result = async {
+                if let Some(name) = self.waits_for_disk(&other.id) {
+                    return Err(OpError::failed("disk_absent", &name));
+                }
+                if let Some(code) = self.keeps_all(&other) {
+                    return Err(OpError::failed(code, ""));
+                }
+                let (other, other_target) = self.repo(&other.id)?;
+                self.wake(op, &other.storage).await;
+                let _alone = self.exclusive(&other.id, &op.cancel).await?;
+                let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
+                let same: Vec<Value> = listed
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|s| first_id(s) == first && !has_tag(s, CONFIG_TAG))
+                    .cloned()
+                    .collect();
+                self.set_pin(op, &other_target, &same, pinned).await?;
+                Ok(same.len())
+            }
+            .await;
+            match result {
+                Ok(count) => changed += count,
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    self.log(
+                        op,
+                        &format!("Not done in {}: {} {}", other.name, err.code(), err.text()),
+                        SOURCE_RESTIC,
+                    );
+                    op.warn("pin_replica_failed", &other.name);
+                }
+            }
+        }
+        op.summary(|s| {
+            s.insert("pinned".into(), json!(pinned));
+            s.insert("snapshots".into(), json!(changed));
+        });
+        Ok(())
+    }
+
+    /// Make the plan's own the snapshots of its repository that it did not make (those of an
+    /// imported repository): its tag is added to them, and the tag of another QuickRest
+    /// plan taken away, so its retention counts them and its copies take them. Until then
+    /// they are left alone: no retention removes them. How many, in the summary.
+    ///
+    /// restic writes each again with a new ID and removes the old, so nothing is adopted
+    /// where nothing may be removed. The configuration's own snapshots are no plan's.
+    pub(super) async fn adopt(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, target) = self.repo(&op.repo)?;
+        if let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
+        let others: Vec<&Value> = listed
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|s| !has_tag(s, CONFIG_TAG) && !has_tag(s, &tag))
+            .collect();
+        // The tags of plans that are no more (another install's), taken away with it.
+        let mut stale: Vec<&str> = others
+            .iter()
+            .filter_map(|s| s.get("tags").and_then(Value::as_array))
+            .flatten()
+            .filter_map(Value::as_str)
+            .filter(|t| t.starts_with(config::PLAN_TAG_PREFIX))
+            .collect();
+        stale.sort_unstable();
+        stale.dedup();
+        let ids: Vec<&str> = others.iter().filter_map(|s| s.get("id").and_then(Value::as_str)).collect();
+        for chunk in ids.chunks(ADOPT_CHUNK) {
+            let mut args = vec!["tag".to_string(), format!("--add={tag}")];
+            args.extend(stale.iter().map(|t| format!("--remove={t}")));
+            args.push("--".into());
+            args.extend(chunk.iter().map(|id| (*id).to_string()));
+            self.restic(op, &target, &args, None, None).await?;
+        }
+        self.log(op, &format!("{} snapshots are now the plan's", ids.len()), SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("adopted".into(), json!(ids.len()));
+        });
+        Ok(())
+    }
+
+    /// Add the pin tag to snapshots of a repository, or take it away; those that have it
+    /// already (or not) are left as they are, so their IDs do not change for nothing.
+    pub(super) async fn set_pin(&self, op: &Operation, target: &Target, snapshots: &[Value], pinned: bool) -> OpResult<()> {
+        let ids: Vec<String> = snapshots
+            .iter()
+            .filter(|s| is_pinned(s) != pinned)
+            .filter_map(|s| s.get("id").and_then(Value::as_str))
+            .map(str::to_string)
+            .collect();
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut args = vec![
+            "tag".to_string(),
+            format!("--{}={PIN_TAG}", if pinned { "add" } else { "remove" }),
+            "--".into(),
+        ];
+        args.extend(ids);
+        self.restic(op, target, &args, None, None).await?;
+        Ok(())
+    }
+
+    /// prune or unlock: one restic command on the repository, held alone.
+    pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
+        let (repo, target) = self.repo(&op.repo)?;
+        {
+            let _slot = self.slot(kind, &[&repo.storage], &op.cancel).await?;
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            self.start(op);
+            let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+            self.restic(op, &target, &args, None, None).await?;
+        }
+        if record {
+            self.tested(&repo, true, "").await;
+        }
+        Ok(())
+    }
+}
