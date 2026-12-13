@@ -1301,10 +1301,10 @@ mod tests {
         assert!(read_file(&file).unwrap_err().contains("written by others"));
     }
 
-    /// The file of docs/config-as-code.md is one QuickRest takes, its secrets read.
+    /// The file of docs/admin/config-as-code.md is one QuickRest takes, its secrets read.
     #[tokio::test]
     async fn the_documented_file_is_taken() {
-        let guide = include_str!("../docs/config-as-code.md");
+        let guide = include_str!("../docs/admin/config-as-code.md");
         let start = guide.find("```yaml\nversion: 1").unwrap() + "```yaml\n".len();
         let text = &guide[start..start + guide[start..].find("```").unwrap()];
         let dir = tempfile::tempdir().unwrap();

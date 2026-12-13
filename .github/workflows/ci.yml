@@ -105,6 +105,8 @@ jobs:
         run: |
           python3 -I packaging/docs-site.py "$RUNNER_TEMP/site" "$REPO"
           test -s "$RUNNER_TEMP/site/index.html"
+          test -s "$RUNNER_TEMP/site/dev/index.html"
+          test -s "$RUNNER_TEMP/site/versions.html"
       - name: Read the Go version
         id: go
         run: echo "version=$(sed -n 's/^GO_VERSION=//p' engine/versions)" >> "$GITHUB_OUTPUT"

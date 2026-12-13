@@ -78,37 +78,151 @@ header {
   text-decoration: none;
 }
 
-nav {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.25rem;
+/* The version picker: a list opened without script. */
+.versions {
+  position: relative;
 }
 
-nav a {
+.versions summary {
   padding: 0.25rem 0.6rem;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+  cursor: pointer;
+  list-style: none;
+}
+
+.versions summary::after {
+  content: " ▾";
+}
+
+.versions ul {
+  position: absolute;
+  z-index: 2;
+  margin: 0.25rem 0 0;
+  padding: 0.25rem;
+  min-width: 12rem;
+  list-style: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.versions li a {
+  display: block;
+  padding: 0.25rem 0.6rem;
+  border-radius: 6px;
+  color: var(--text);
+  text-decoration: none;
+}
+
+.versions li a:hover,
+.versions li a[aria-current="true"] {
+  background: var(--surface-2);
+}
+
+.versions li.all {
+  margin-top: 0.25rem;
+  padding-top: 0.25rem;
+  border-top: 1px solid var(--border);
+}
+
+.github {
+  margin-left: auto;
+  color: var(--muted);
+  text-decoration: none;
+}
+
+/* ---------------------------
+     Layout: sections, page, its headings
+   --------------------------- */
+.layout {
+  display: grid;
+  grid-template-columns: 15rem minmax(0, 1fr) 14rem;
+  gap: 1.5rem;
+  max-width: 1440px;
+  margin: 1.5rem auto;
+  padding: 0 1.5rem;
+  align-items: start;
+}
+
+.layout.single {
+  grid-template-columns: minmax(0, 980px);
+  justify-content: center;
+}
+
+.sections,
+.contents {
+  position: sticky;
+  top: 4.5rem;
+  max-height: calc(100vh - 5.5rem);
+  overflow-y: auto;
+  font-size: 0.9rem;
+}
+
+.sections .section,
+.contents .section {
+  margin: 1rem 0 0.25rem;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.sections .section:first-child,
+.contents .section:first-child {
+  margin-top: 0;
+}
+
+.sections ul,
+.contents ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.sections a,
+.contents a {
+  display: block;
+  padding: 0.2rem 0.6rem;
   border-radius: 6px;
   color: var(--muted);
   text-decoration: none;
 }
 
-nav a:hover {
+.sections a:hover,
+.contents a:hover {
   background: var(--surface-2);
   color: var(--text);
 }
 
-nav a[aria-current="page"] {
+.sections a[aria-current="page"] {
   background: var(--surface-2);
   color: var(--text);
   font-weight: 600;
 }
 
+.contents li.level-3 a {
+  padding-left: 1.4rem;
+  font-size: 0.85rem;
+}
+
 main {
-  max-width: 980px;
-  margin: 1.5rem auto;
+  min-width: 0;
   padding: 1.5rem 2rem;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;
+}
+
+.version-note {
+  margin-top: 0;
+}
+
+/* On a phone the sections fold into one line above the page. */
+.mobile-sections {
+  display: none;
 }
 
 footer {
@@ -247,16 +361,61 @@ footer {
 }
 
 /* ---------------------------
-     Phones
+     Narrow screens
    --------------------------- */
-@media (max-width: 640px) {
+@media (max-width: 1180px) {
+  .layout {
+    grid-template-columns: 14rem minmax(0, 1fr);
+  }
+
+  .contents {
+    display: none;
+  }
+}
+
+@media (max-width: 800px) {
   header {
     position: static;
     padding: 0.75rem 1rem;
   }
 
-  main {
+  .layout {
+    grid-template-columns: minmax(0, 1fr);
     margin: 0;
+    padding: 0;
+    gap: 0;
+  }
+
+  .layout > .sections {
+    display: none;
+  }
+
+  .mobile-sections {
+    display: block;
+    padding: 0.75rem 1rem;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .mobile-sections summary {
+    color: var(--muted);
+    font-weight: 600;
+    cursor: pointer;
+  }
+
+  .mobile-sections .sections {
+    position: static;
+    max-height: none;
+    padding-top: 0.5rem;
+  }
+
+  .sections ul {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.25rem;
+  }
+
+  main {
     padding: 1rem;
     border: 0;
     border-radius: 0;

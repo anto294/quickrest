@@ -186,13 +186,15 @@ mod tests {
 
     #[test]
     fn every_kind_has_a_grade_in_the_docs() {
-        let doc = include_str!("../docs/storages.md");
-        let (_, doc) = doc.split_once("## Every kind").expect("docs/storages.md lists every kind");
+        let doc = include_str!("../docs/guide/storages.md");
+        let (_, doc) = doc
+            .split_once("## Every kind")
+            .expect("docs/guide/storages.md lists every kind");
         for kind in kinds().into_iter().chain(["local", "rest"]) {
             let row = doc
                 .lines()
                 .find(|line| line.contains(&format!("(`{kind}`) |")))
-                .unwrap_or_else(|| panic!("{kind} is not in docs/storages.md"));
+                .unwrap_or_else(|| panic!("{kind} is not in docs/guide/storages.md"));
             let grade = row.split('|').nth(2).map(str::trim);
             assert!(matches!(grade, Some("A" | "B" | "C" | "D")), "{kind} has no grade");
         }
