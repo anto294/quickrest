@@ -1,0 +1,146 @@
+# Schedules and retention
+
+When a plan runs, how its runs share the machine, and which snapshots stay.
+
+## Schedules
+
+Backups, prunes, checks and restore tests each have a schedule, set with the same picker. It
+always shows the schedule in words and the **next 5 runs**.
+
+| Mode | Example | Written as |
+|---|---|---|
+| Off | manual only | `""` |
+| Every day | at 02:00 and 14:00 | `0 2,14 * * *` |
+| Every week | Mon, Wed, Fri at 21:30 | `30 21 * * 1,3,5` |
+| Every month | day 15 at 03:00 | `0 3 15 * *` |
+| Every month, first day | at 03:00 | `0 3 1 * *` |
+| Every month, last day | at 23:00 | `0 23 L * *` |
+| Custom: every few hours | every 6 hours at minute 15 | `15 */6 * * *` |
+| Custom: every few minutes | every 30 minutes from 08:00 to 17:59 | `*/30 8-17 * * *` |
+| Custom: a weekday of the month | the first Monday at 04:00 | `0 4 * * mon#1` |
+| Cron | anything else | a cron expression |
+
+All the times of one day share the same minute (`0 2,14` is fine, 02:00 and 14:30 are not):
+use a cron expression otherwise, or two plans.
+
+### Cron syntax
+
+Five fields, as in crontab(5): **minute hour day-of-month month day-of-week**.
+
+| Field | Values | Names |
+|---|---|---|
+| minute | 0–59 | |
+| hour | 0–23 | |
+| day of month | 1–31, `L` | |
+| month | 1–12 | `jan`…`dec` |
+| day of week | 0–7 (0 and 7 are Sunday) | `sun`…`sat` |
+
+Each field takes `*`, a number, a range `a-b`, a step `*/n`, `a-b/n` or `a/n`, and lists of
+those joined by commas. Two additions:
+
+- `L` in the day of the month is its last day, in a list too: `0 3 1,15,L * *`.
+- `day#n` in the day of the week is the n-th such day of the month, n from 1 to 5:
+  `0 4 * * sat#2` is the second Saturday.
+
+Macros: `@hourly`, `@daily` (or `@midnight`), `@weekly`, `@monthly`, `@yearly` (or
+`@annually`).
+
+As in Vixie cron, when both the day of the month and the day of the week are restricted, a
+day that matches **either** matches: `0 3 1 * mon` runs on the 1st and on every Monday.
+
+A month without the day asked skips it (day 31 in April). In the
+[configuration as code](../admin/config-as-code.md) file, write cron expressions in quotes:
+`"0 3 * * *"`.
+
+### Time zone
+
+Schedules use the server's local time: the host's time zone, or `TZ` in a container (UTC if
+unset). The dashboard shows the zone ("Server time · Europe/Rome"). When daylight saving time
+starts, a minute of the skipped hour never matches: a backup at 02:30 is skipped that night.
+
+### How runs share the machine
+
+- **Queue and limits:** a heavy operation (backup, prune, check) starts when both its storage
+  and the node have room ([limits](storages.md#concurrency-and-limits)); otherwise it waits,
+  queued, in order.
+- **One repository, one operation:** operations on the same repository never overlap. A
+  prune or a check due while the plan's backup runs moves after it.
+- **Already queued:** a run due while the same run is still queued is not queued twice.
+- **Random start delay:** a plan can wait up to 120 minutes after its time, so plans set for
+  the same minute do not all start at once.
+- **Missed runs:** a run missed while quickrest was stopped is made at the next start, within
+  a day (per plan, on by default).
+- **Resumed backups:** a backup interrupted by a stop is queued again first at the next start
+  (per plan, on by default).
+- **USB disks away:** scheduled runs of a plan whose disk is not plugged in are not queued;
+  the plan backs up when the disk is plugged in, if that option is on.
+
+### Calendar
+
+**Activity → Calendar** shows every scheduled run of the month, plan by plan, so overlaps and
+queues show before they happen. The dashboard lists the next 24 hours.
+
+## Retention
+
+The retention says which snapshots of the plan stay; the others are removed by a **forget**,
+which runs after each successful backup (on by default) and on each copy. The space they took
+is freed by the next **prune**.
+
+### Presets
+
+| Preset | Keeps |
+|---|---|
+| Recent | the last 14 snapshots |
+| Standard | 7 daily, 4 weekly, 12 monthly |
+| Long | 7 daily, 4 weekly, 12 monthly, 3 yearly |
+| Frequent | 24 hourly, 14 daily, 8 weekly, 12 monthly, 2 yearly |
+| Forever | every snapshot: nothing is ever removed |
+
+### Counts
+
+Each count keeps the newest snapshot of that many periods; they add up, and a snapshot kept by
+one count is kept.
+
+| Field | restic option | Keeps |
+|---|---|---|
+| Last | `--keep-last` | the newest n snapshots |
+| Hourly | `--keep-hourly` | the newest snapshot of each of the last n hours that have one |
+| Daily | `--keep-daily` | the same per day |
+| Weekly | `--keep-weekly` | per week |
+| Monthly | `--keep-monthly` | per month |
+| Yearly | `--keep-yearly` | per year |
+| Keep everything within | `--keep-within` | every snapshot this recent: `1y6m`, `30d`, `12h` |
+
+Counts go up to 100,000. A retention that is on must keep something (at least one count, or a
+"within").
+
+### What it would do
+
+The retention step draws a **timeline** of the snapshots kept per month with a daily backup,
+says how many stay and how old the oldest is, and, for an existing plan, what it would do to
+the snapshots there now: "N of M stay, K removed".
+
+### What the retention never removes
+
+- **Pinned** snapshots (tag `qr-pin`): see [pinned snapshots](restore.md#pin-a-snapshot).
+- Snapshots that are **not the plan's**: those of an imported repository until made the
+  plan's, and anything else in the repository without the plan's tag.
+- Anything on an **append-only** storage: there it runs only as a maintenance with a login
+  that may delete.
+- Anything at all with `PROTECT_SNAPSHOTS=true`.
+
+With **delayed deletions** on, what the retention would remove waits the delay first, with a
+notification, and can be kept until then. See [Safeguards](../admin/safeguards.md#delayed-deletions).
+
+### Safer changes
+
+A change to a plan that makes it keep fewer snapshots (counts lowered, the retention turned
+on) asks for the password again, and with four-eyes approval on, a second admin's approval.
+
+### Prune
+
+Removing snapshots does not free space by itself: the data they alone used stays in the
+repository until a **prune** rewrites it. Prune locks the repository, so schedule it when no
+backup runs (default for a new plan in the page: Sundays 04:00). **Rewrite at most (GiB) per
+prune** spreads a large cleanup, or a change of pack size, over several nights instead of
+locking the repository for a day.

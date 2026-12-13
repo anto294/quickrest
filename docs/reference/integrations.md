@@ -1,0 +1,134 @@
+# Metrics, webhooks and hooks
+
+What quickrest sends to, and serves for, other systems: Prometheus metrics, the payload of each
+notification service, health check pings, the environment of hook programs, and the audit
+sent to syslog.
+
+## Prometheus metrics
+
+`GET /metrics`, in the Prometheus text format (version 0.0.4). Every metric is a gauge.
+
+| Metric | Labels | Value |
+|---|---|---|
+| `quickrest_up` | `version` | 1 while quickrest runs |
+| `quickrest_operations_active` | — | operations queued or running |
+| `quickrest_backup_last_status` | `plan`, `id` | the plan's last backup: 0 success, 1 warning, 2 failed |
+| `quickrest_backup_last_success_timestamp_seconds` | `plan`, `id` | when its last successful backup ended (Unix time) |
+| `quickrest_backup_last_duration_seconds` | `plan`, `id` | how long that backup took |
+| `quickrest_backup_last_added_bytes` | `plan`, `id` | bytes it added, before compression |
+| `quickrest_repo_size_bytes` | `repo`, `id` | the repository's size at its last measure |
+| `quickrest_repo_tested` | `repo`, `id` | 1 when the repository was tested with its current configuration |
+
+Access: any logged-in session or API token, or `METRICS_TOKEN` (24 characters or more) as a
+bearer token that reads `/metrics` and nothing else.
+
+```yaml
+# prometheus.yml
+scrape_configs:
+  - job_name: quickrest
+    scheme: https
+    tls_config:
+      ca_file: /etc/prometheus/quickrest.pem   # quickrest's certificate, or your CA
+    authorization:
+      credentials_file: /etc/prometheus/quickrest-token
+    static_configs:
+      - targets: ["backup.lan:28470"]
+```
+
+Alerts:
+
+```yaml
+groups:
+  - name: quickrest
+    rules:
+      - alert: QuickrestBackupFailed
+        expr: quickrest_backup_last_status == 2
+        for: 15m
+      - alert: QuickrestNoRecentBackup
+        expr: time() - quickrest_backup_last_success_timestamp_seconds > 36 * 3600
+      - alert: QuickrestDown
+        expr: up{job="quickrest"} == 0
+        for: 10m
+```
+
+A plan's own [recovery point objective](../guide/monitoring.md#compliance-report) and
+notifications cover the same ground from inside quickrest.
+
+## Notification payloads
+
+Each notification is one message: `quickrest: <what happened>` (with the install's name in
+front when one is set), and whether it is **urgent** (failures, warnings, a plan out of its
+objective, deletions waiting, approvals, a week that needs a look). It is sent with a POST,
+within 10 seconds; an answer of 300 or more is a failure, written in the log.
+
+| Service | Request |
+|---|---|
+| ntfy | the text as the body (`text/plain`), headers `Title: quickrest`, `Priority: high` or `default`, `Tags: warning` or `white_check_mark` |
+| Gotify | JSON `{"title": "quickrest", "message": "…", "priority": 8 or 4}` (the token in the address) |
+| Discord | JSON `{"content": "**quickrest**: …", "allowed_mentions": {"parse": []}}`, cut at 2,000 characters, mentioning nobody |
+| Slack | JSON `{"text": "quickrest: …"}` |
+| Telegram | the Bot API's `sendMessage`: JSON with `chat_id`, `text` (plain, never parsed as markup), `disable_notification` when not urgent, no link preview, and `message_thread_id` for a topic |
+| JSON webhook | JSON `{"title": "quickrest", "message": "…", "level": "alert" or "ok"}` |
+| Email | SMTP over TLS (465) or STARTTLS, always required (587); the server's certificate checked; subject and text in base64 |
+
+A JSON webhook receives, for example:
+
+```json
+{"title": "quickrest", "message": "quickrest: Backup Documents failed: the server did not answer", "level": "alert"}
+```
+
+Addresses on loopback, link-local, multicast or `0.0.0.0` are refused, whatever name leads
+there (every address a name resolves to is checked), and redirects are never followed: reach a
+service on the same machine by its LAN address.
+
+## Health check pings
+
+A plan's **Address to call** gets, with a `text/plain` body of the last lines of the
+operation's log (up to 10,000 characters):
+
+| When | Request |
+|---|---|
+| a backup starts | `POST <address>/start` |
+| it succeeds | `POST <address>` |
+| it fails, or ends with warnings | `POST <address>/fail` |
+
+This is the healthchecks.io convention (hosted or self-hosted), also understood by services
+that copy it.
+
+## Hooks
+
+Programs in the hooks folder, run by a plan before and after its backups. Rules, examples and
+when each runs: [Hooks](../guide/databases-snapshots-hooks.md#hooks). Their environment:
+
+| Variable | Value |
+|---|---|
+| `QUICKREST_EVENT` | `before`, `after` or `failure` |
+| `QUICKREST_PLAN_ID`, `QUICKREST_PLAN_NAME` | the plan |
+| `QUICKREST_REPO_NAME` | the repository |
+| `QUICKREST_OPERATION_ID` | the operation's number |
+| `QUICKREST_STATUS` | the operation's status so far |
+| `QUICKREST_SNAPSHOT_ID` | the new snapshot (after a backup) |
+| `QUICKREST_ERROR` | the error (after a failure), secrets masked, at most 2,000 characters |
+| `PATH`, `LANG` | the service's `PATH`; `C.UTF-8` |
+
+No arguments, no other variable, no shell. 15 minutes at most (one minute after a cancel).
+
+## Audit to syslog
+
+With `AUDIT_SYSLOG`, every line of the audit log is also sent to a syslog server, in RFC 5424:
+
+| Value | Transport |
+|---|---|
+| `udp://host:514` | UDP |
+| `tcp://host:601` | TCP, each message framed with its length (RFC 6587) |
+| `tls://host:6514` | TLS (RFC 5425), framed the same way, the server's certificate checked against the system's authorities |
+
+Each line names who (a person, `token:<name>`, or quickrest itself), what, and from which
+address. A thread of its own sends them, so a slow or absent server never holds quickrest up:
+lines that could not be sent are counted, and the next message says how many.
+
+## The configuration in git
+
+[Configuration as code](../admin/config-as-code.md) reads plans, storages and settings from a
+YAML file deployed by Ansible, Salt, Puppet or `scp`, with `quickrest config check` as the
+validation step.

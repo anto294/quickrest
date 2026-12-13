@@ -1,0 +1,117 @@
+# Troubleshooting
+
+What a message means and what to do, from the page that does not open to the backup that
+fails. Start with the log: it usually names the cause.
+
+```bash
+journalctl -u quickrest -e              # the service (packages)
+journalctl -u quickrest-update -e       # an update from the page
+docker compose logs quickrest           # a container
+less /var/log/quickrest/quickrest.log   # the log file (packages)
+```
+
+In the page: **Activity → Operations** (each operation's log and error) and, in advanced
+mode, **Activity → Log**. **Settings → System** checks the install: programs, roots, disk
+space, time zone.
+
+## The page does not open
+
+| Symptom | Cause | Fix |
+|---|---|---|
+| The connection is refused or times out | the service is down, or a firewall | `systemctl status quickrest`; open port 28470 (`WEBUI_PORT`) |
+| The connection is closed at once | your address is outside `WEBUI_ALLOW` (private networks by default) | add your network to `WEBUI_ALLOW`; the log names refused addresses |
+| The page refuses the name you typed | the name is not a LAN name nor in `WEBUI_HOSTS` (DNS rebinding protection) | add it to `WEBUI_HOSTS`, or use the IP address |
+| The browser warns about the certificate | the self-signed certificate | accept it once, or set `TLS_CERT` and `TLS_KEY` ([how](network-and-https.md#https)) |
+| "This connection is not encrypted" on the login page | you opened `http://` | use `https://`, or set `FORCE_HTTPS=true` |
+| Behind a proxy: changes are refused ("did not come from this page") | the proxy changes the `Host` header | pass `Host` through ([how](network-and-https.md#behind-a-reverse-proxy)) |
+| Behind a proxy: everyone is refused after a few wrong passwords | the proxy is not trusted, so everyone shares its address | set `WEBUI_TRUSTED_PROXIES` |
+
+## Logging in
+
+| Symptom | Fix |
+|---|---|
+| The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`/usr/libexec/quickrest/first-start` prints it); a new one at every start |
+| "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address |
+| One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
+| Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
+| "You signed in, but no rule gives you a role here" | single sign-on worked, but no rule names you: an admin adds a rule for your group, username or email |
+| Single sign-on: "Not reachable as given" | the issuer is wrong (it must match the provider's tokens exactly), or the provider's certificate is from your own CA (add it) |
+| Everyone was logged out | quickrest restarted (an update, a reboot): sessions live in memory |
+
+## At start: Settings → System says
+
+| Message | Meaning | Fix |
+|---|---|---|
+| `BACKUP_ROOTS` (or another root) is not set | nothing may be backed up (restored, stored locally) | set it in `/etc/quickrest/env` and restart |
+| *path* can be changed by others than root | quickrest writes there as root, so that user could have it write anywhere | `chown root` and `chmod 755` the folder (and those above it) |
+| QuickRest does not run as root | it may not read everything it backs up | run the service as root (the packages do) |
+| The configuration could not be read | `config.json` is broken: nothing can be changed until it is fixed | restore a copy of the state (Settings → Configuration) or fix the file |
+| N parts of the configuration were dropped | parts that do not pass the checks were set aside | the log lists them; fix and save them again |
+| `PROTECT_SNAPSHOTS` is on | no snapshot is ever deleted | intended; remove the line to allow deletions |
+
+If quickrest does not start at all: with `SECRETS_KEY=vault`, Vault must answer at the start;
+with `systemd-creds`, the credential must be there; a `WEBUI_PORT` that is not a number stops
+it. The journal says which.
+
+## Backups and other operations
+
+Each failed operation shows its error, and a hint when quickrest knows the cause:
+
+| Hint | Fix |
+|---|---|
+| The repository is locked by a run that did not end | **Unlock** on the plan's page (Repositories), once nothing else runs on it |
+| The key does not open the repository | check the plan's key, or the global key (a repository changed elsewhere?) |
+| The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
+| The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
+| The storage is full | free some room, prune, keep fewer snapshots, or move the plan |
+| Permission refused | the login's rights on the storage, or quickrest's on the folders |
+
+Other common cases:
+
+| Message | Fix |
+|---|---|
+| The repository is not where it should be | a disk not mounted? mount it and test again; an emptied folder? **Create the repository again** (the old snapshots are not brought back) |
+| Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
+| The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
+| Already queued or running | the same run is waiting or running: see Activity |
+| The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
+| Podman cannot be used for database dumps | reach the database by its port or socket instead ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |
+| Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
+| The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
+| Completed with warnings: files not read | files that vanished or could not be read during the backup; the summary counts them and the log names them |
+| A plan is late | its last scheduled run did not happen: quickrest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
+
+## Configuration as code
+
+| State in Settings → General | Fix |
+|---|---|
+| Refused: nothing in it was applied | the dashboard and the log list each problem; `sudo quickrest config check FILE` shows them too |
+| Applied in part | some changes failed when applied (a storage that did not answer): the log says which |
+| File missing | the file named by `CONFIG_AS_CODE` is not there |
+| "The file of configuration as code sets this" | change it in the file, then `systemctl reload quickrest` |
+
+A file or secret file that is not root's, or that others may write, is refused. See
+[Configuration as code](config-as-code.md).
+
+## Notifications
+
+| Symptom | Fix |
+|---|---|
+| The test fails with an address on this machine | notifications may not go to loopback (`localhost`, `127.0.0.1`): use the machine's LAN address or name |
+| Email: refused | the port and encryption must match (465 with TLS, 587 with STARTTLS); STARTTLS is required, never skipped |
+| Telegram: no chat | write to the bot first, or add it to the group; the chat of a group starts with `-100` |
+| Nothing arrives | **Notify** may be set to Never; the log (source Notifications) names failures |
+
+## Updates
+
+| Symptom | Fix |
+|---|---|
+| "Update now" is not offered | only APT installs with `UPDATE_FROM_UI=true` |
+| The update does not start | `sudo systemctl enable --now quickrest-update.path` |
+| "The APT repository had no newer version yet" | the repository is published a few minutes after the release: try again |
+
+## Reporting a bug
+
+Open an issue with the bug form: the version (`quickrest --version`), what you did, what
+happened, and the log lines around it. Leave out passwords, keys and addresses. A security
+problem goes privately: see [SECURITY.md](../../SECURITY.md).

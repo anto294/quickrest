@@ -1,0 +1,168 @@
+# Monitoring and notifications
+
+How to see what quickrest did and will do, how to be told when something goes wrong, and how
+to feed other systems: the dashboard, Activity, the compliance report, notifications, health
+check pings, metrics, the audit log.
+
+## Dashboard
+
+The first page. From top to bottom:
+
+- **The headline**: "Everything is protected", or what is wrong first (a backup failing, a
+  plan late or paused, a plan with no backup yet), with "N of M plans on time" and how many
+  were restored in a test lately.
+- **Needs attention**: problems to act on (a storage full soon, a plan out of its objective,
+  snapshots waiting to be deleted, approvals waiting, a newer release, a configuration as code
+  refused).
+- **Make the backups safe**: the checklist of the [first steps](../getting-started/first-steps.md#the-checklist),
+  until done.
+- Figures: plans protected, success rate over 90 days, the next run.
+- **Running now** and **Next 24 hours**.
+- **Plans**: each plan's state, last backup, size, when a restore was last tested, and its last
+  days as a row of squares (one a day, coloured by its worst backup).
+- **Space used**: what the repositories take at the end of each day, per storage, with the
+  pace ("grows about 3 GiB a month") and a forecast ("full in about 40 days at this pace")
+  once a week has been measured.
+- **Latest events**.
+
+The dashboard shows the server's time zone ("Server time · Europe/Rome").
+
+## Activity
+
+**Activity → Operations**: every operation, newest first, with its plan or repository, who or
+what started it, when, how long it took, its result, and its log. Filter by operation, plan
+and result; load more as you scroll.
+
+| Result | Meaning |
+|---|---|
+| Queued | waiting for room (limits) or for its repository |
+| Running | with its phase (before hook, downloading, backing up, retention, copying, after hook…), progress and time left |
+| Success | done |
+| Warning | done, with something to look at (files that could not be read, a copy that failed) |
+| Failed | did not complete: the error, and a hint when quickrest knows the cause |
+| Cancelled | stopped from the page: restic stops cleanly and removes its lock |
+| Interrupted | stopped by a restart of quickrest (a backup is resumed if its plan says so) |
+
+**Started by**: Schedule, Manual, a missed run, resumed after a restart, a disk plugged in, a
+delayed deletion, or quickrest itself.
+
+Each finished backup keeps restic's summary: files new, changed and unchanged, data added
+(before and after compression), bytes read, duration, the snapshot's ID, and the copies.
+
+Operators can **Stop** a running operation. Admins can remove operations from the history
+(the snapshots they made stay; the removal is audited). In advanced mode the list exports as
+CSV or JSON.
+
+**Activity → Log** (advanced mode): the log of quickrest, filtered by source:
+
+| Source | What |
+|---|---|
+| QuickRest | the core: start, configuration, checks |
+| Scheduler | runs queued by schedules |
+| Restic, Rclone | the programs' output |
+| Hooks | hook programs' output |
+| Notifications | notifications sent or failed |
+| Web server | the gateway: logins, refusals |
+| Audit: changes made | every change: who, what, from where |
+
+**Activity → Calendar**: every scheduled run of the month.
+
+## Compliance report
+
+**Report** shows, for a period of 7, 30, 90, 180 or 365 days, how each plan kept its
+[recovery point objective](../getting-started/concepts.md#recovery-point-objective-rpo):
+
+- per plan: its objective, the time within it (as a percentage), the breaches and the longest
+  gap, the last backup, backups and failures, restore tests, checks, copies (and how many are
+  off this machine), retention;
+- in all: plans with an objective, those within it now, the average time within;
+- the encryption used.
+
+A recovery point is the start of a backup that went well (with or without warnings). Plans
+paused or never backed up are not measured. **Print** it or save it as PDF for an audit; CSV
+and JSON exports carry the same figures (`GET /api/v1/report?days=N` too).
+
+## Notifications
+
+**Settings → Notifications.** One service, chosen once, gets every notification:
+
+| Service | Address to give |
+|---|---|
+| ntfy | the topic address, for example `https://ntfy.sh/my-topic` |
+| Gotify | the message address with its token: `https://gotify.example.com/message?token=…` |
+| Discord | a channel's webhook address |
+| Slack | a channel's incoming webhook address |
+| Telegram | the bot token (from @BotFather) and the chat (a number; a group's starts with `-100`; or `@channel`) |
+| JSON webhook | any http or https address: it receives a JSON document per notification |
+| Email | an SMTP server, always encrypted: TLS from the start (usually 465) or STARTTLS, required (usually 587); sender; up to 10 recipients; a user and password if the server needs them |
+
+**Notify**: on **Failures and warnings** (default), **Every operation**, or **Never**.
+**Send a test** checks the address. The address is kept with the secrets, never shown again.
+
+Notification addresses may not be loopback, link-local, multicast or `0.0.0.0` addresses: a
+service on the same machine is reached by its LAN address or name, not `localhost`.
+
+What is notified:
+
+| Event | Urgent |
+|---|---|
+| An operation failed, or completed with warnings | yes |
+| An operation completed (with "Every operation") | no |
+| A plan went out of its recovery point objective, and when it is back | yes / no |
+| Snapshots will be deleted after a delay (delayed deletions) | yes |
+| A request waits for an admin's approval (four eyes) | yes |
+| A USB disk's backups are done: it can be unplugged | no, yes if some failed |
+| The summary of the week | yes when a plan needs a look |
+
+Each notification starts with the install's name when one is set (Settings → General →
+Name), to tell several installs apart. The payload of each service is in
+[Integrations](../reference/integrations.md#notification-payloads).
+
+### Summary of the week
+
+On Mondays at 08:00 by default (**Summary of the week**, any schedule, or off): how the last 7
+days went, the number of backups and how many went well, and the plans that need a look (last
+backup failed, late, never backed up). Sent unless notifications are set to Never.
+
+## Health check pings
+
+A plan's **Address to call** (advanced → Outside monitoring) follows the healthchecks.io
+convention:
+
+| When | Request |
+|---|---|
+| A backup starts | `POST <address>/start` |
+| It succeeds | `POST <address>` |
+| It fails, or ends with warnings | `POST <address>/fail` |
+
+The body carries the last lines of the operation's log (up to 10,000 characters). Works with
+healthchecks.io (hosted or self-hosted) and services that copy its format, such as Uptime
+Kuma's push monitors.
+
+## Metrics (Prometheus)
+
+`GET /metrics` serves the state in the Prometheus text format: whether quickrest runs, the
+operations queued or running, each plan's last backup (status, end time, duration, data
+added), and each repository's size and test state. Read it with any logged-in session or API token, or set
+`METRICS_TOKEN` (24 characters or more) and scrape with `Authorization: Bearer <token>`; that
+token reads `/metrics` and nothing else. The list of metrics and an alert example:
+[Integrations](../reference/integrations.md#prometheus-metrics).
+
+## Audit log
+
+Every change (plans, storages, settings, keys, people, tokens, approvals), every login (good
+or not), every request refused by role, and every protected operation is written to the audit
+log with who, what and from which address. Read it in **Activity → Log**, source "Audit:
+changes made", or in the journal.
+
+To keep it outside this machine (a SIEM), set `AUDIT_SYSLOG`: every audit line is also sent
+to a syslog server in RFC 5424, over `udp://host:514`, `tcp://host:601` or
+`tls://host:6514` (the server's certificate checked against the system's authorities). Whoever
+takes this machine cannot erase what was already sent.
+
+## Log files
+
+The log goes to the journal (`journalctl -u quickrest`) and, with `LOG_FILE` (set by the
+packages to `/var/log/quickrest/quickrest.log`), to a file of mode 0640, group `adm`, rotated
+daily by logrotate into `/var/log/quickrest/archive`, compressed, kept a year. quickrest
+reopens the file when logrotate moves it.

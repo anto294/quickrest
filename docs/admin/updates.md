@@ -1,0 +1,78 @@
+# Updates
+
+How to know a new release is out, how to install it for each way of installing, how to go
+back, and what changes between releases.
+
+## Versions and what they promise
+
+quickrest follows semantic versioning, and is still **0.x**: the configuration, the API and
+the files it writes may still change between minor releases (0.3 → 0.4). Every change a user
+would notice is in the [changelog](../../CHANGELOG.md), with what to do when something must be
+done by hand. Only the latest release gets fixes, security fixes included.
+
+The documentation is versioned with the releases: the site shows the latest release, and each
+release keeps its own copy (see **Every version** at the top of any page).
+
+An update never rewrites the repositories: they are plain restic repositories. The new
+release reads the configuration of the older one, giving new settings their defaults. Making
+a copy of the state first costs nothing (see [Before a big update](#before-a-big-update)).
+
+## Knowing a release is out
+
+Once a day quickrest asks GitHub for the latest release (one request; nothing about the install
+is sent) and says in the page when a newer one is out, with **What's new**.
+`UPDATE_CHECK=false` turns this off (an install without Internet, or kept up to date by other
+means). **Settings → General → Updates** shows when it last checked, and **Check now**.
+
+quickrest never installs anything by itself.
+
+## Installing it
+
+| Installed with | Update |
+|---|---|
+| APT repository | `sudo apt update && sudo apt upgrade`, or [from the page](#from-the-page) |
+| A package file | download the new release's package and install it the same way |
+| Tarball | `sudo sh get.sh` (downloads, checks and installs the latest) |
+| Container | `docker compose pull && docker compose up -d` |
+| From source | build the new release and install it again |
+
+The page knows how it was installed and shows the right command under **How to update**.
+
+During an update the service restarts: running backups are stopped and, with **Resume after a
+restart** on, start again first; what was already uploaded is not uploaded again. Everyone
+logs in again (sessions live in memory).
+
+## From the page
+
+For an install from the APT repository only, where apt checks the package against the
+repository's key:
+
+1. Add `UPDATE_FROM_UI=true` to `/etc/quickrest/env` and restart once. The page can never turn
+   this on.
+2. **Update now** (admins; password again, and a second admin with four eyes on).
+
+The core writes a request file; the package's `quickrest-update.path` sees it and starts
+`quickrest-update.service`, a unit outside the service's sandbox that runs `quickrest update`:
+`apt-get update`, then `apt-get install --only-upgrade quickrest`. The page reloads by itself
+when the new release answers.
+
+If nothing happens: `journalctl -u quickrest-update`. If nothing ran there at all, the unit
+that starts updates may be off: `sudo systemctl enable --now quickrest-update.path`. If apt
+found no newer version yet, try again in a few minutes.
+
+## Going back
+
+- **APT:** the repository keeps the three newest releases:
+  `sudo apt install quickrest=<version>` (see `apt list -a quickrest`).
+- **Package files, tarball:** install the older release's file (`sudo sh get.sh v0.3.0`).
+- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.0`).
+
+A configuration saved by a newer release may hold settings an older one does not know: restore
+the copy of the state made before the update (**Settings → Configuration → Copies**), or an
+export.
+
+## Before a big update
+
+- Read the changelog between your release and the new one.
+- Make a copy of the state (**Make a copy now**) or an export.
+- Check that the recovery kit is current.

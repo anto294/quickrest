@@ -1,6 +1,6 @@
 # Roadmap
 
-> quickrest is under heavy development. This is the plan towards the first release (v1); it will change as the work goes on. Why each choice was made is in [decisions.md](decisions.md).
+> quickrest is under heavy development. This is the plan towards the first release (v1); it will change as the work goes on. Why each choice was made is in [decisions.md](../internals/decisions.md).
 
 ## 1. Foundations (done)
 
@@ -65,7 +65,7 @@
 - **Signed releases:** checksums, SBOMs and build provenance (Sigstore) for every file and for the image.
 - **Update notice** in the web UI, never an automatic install. An install from the APT repository can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
 
-What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest) is in the [changelog](../CHANGELOG.md).
+What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest) is in the [changelog](../../CHANGELOG.md).
 
 ## After v1
 

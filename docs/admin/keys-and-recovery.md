@@ -1,0 +1,231 @@
+# Keys and recovery
+
+The keys that open the backups, the recovery kit, quickrest's own state (copies, export,
+import), what to do after losing the machine, and sealing the secrets kept on disk.
+
+> [!IMPORTANT]
+> Without the keys, nobody can read the backups: not you, not quickrest, not the project.
+> Save the recovery kit outside this machine as soon as the first plan exists.
+
+## Keys
+
+| Key | Opens | Where it is kept |
+|---|---|---|
+| **Global key** | every repository that does not have its own | the vault (`secrets.json`), the recovery kit |
+| **Key of its own** | one repository (a plan's, or a copy's) | the vault, the recovery kit |
+| **Recovery key** | one repository: a second restic key, made for each | the recovery kit only |
+
+Every key opens its repository with plain restic too: the backups never depend on quickrest.
+
+### Set or change the global key
+
+**Settings → Keys and recovery → Global encryption key.** Leave the field empty to generate
+32 random characters (shown once), or type your own (at least 12 characters).
+
+Changing it **re-keys every repository that uses it**: the new key is set inside each
+repository first (`restic key passwd`), then saved. A repository that cannot be changed now
+(a storage unreachable, a disk away) keeps the old key as a key of its own, and the page names
+it; it still opens, and can be moved to the global key later. Changing the key asks for the
+password, a typed phrase to confirm, and a few seconds' wait; save the new key at once.
+
+### A repository's key
+
+On the plan's page, **Repositories → Change the key**: a new key of its own (empty generates
+one), or **Use the global key**. As above, the repository is changed first, then the vault.
+
+**Show the key** (admins, password again) shows a repository's key or the global key, for
+restic by hand.
+
+## Recovery kit
+
+**Settings → Keys and recovery → Recovery kit → Save the recovery kit** (password again): one
+sheet with the global key, the own key and recovery key of each repository, and each storage
+with its secret options. With it, the backups can be read without this install.
+
+- **Download** or **Print** it; keep it offline, printed, or in a password manager.
+- Click **I saved it**: quickrest keeps the kit's fingerprint, and says **Out of date** as soon
+  as a key, a repository or a storage changes. Save it again then.
+- Anyone with the sheet can read every backup: keep it like the keys it holds.
+
+## The configuration in the repositories
+
+After each backup, when the configuration changed, quickrest saves it as a snapshot (tag
+`qr-config`) in every repository opened with the global key, sealed with a key derived from
+the global key. It holds the plans, the storages and their secrets, the notification and
+health check addresses; **never a key** (those come from the recovery kit). This is what
+[brings a configuration back](#bring-a-configuration-back) on a new install.
+
+## quickrest's state
+
+**Settings → Configuration.** The state is every plan, storage, setting and secret: what a
+lost or broken install needs to work again. The logins and the HTTPS certificate are never in
+it: they belong to the install.
+
+### Copies on this machine
+
+| Setting | Default | Meaning |
+|---|---|---|
+| When | every night at 00:15 | a copy of the state in `backups/` of the configuration folder, root's alone |
+| Copies kept | 14 (0 makes none, at most 365) | the newest scheduled copies |
+
+A copy is also made **before every import or restore** (the newest 5 of those stay), and by
+hand with **Make a copy now** (kept until removed). Manual copies and those made before a
+change also hold the history. **Restore** goes back to a copy, with or without its history; a
+copy of the current state is made first, so it can be undone.
+
+### Export to a file, import from a file
+
+To move to another install, or keep the state away from this machine:
+
+- **Export**: the whole state in one file, encrypted with a passphrase you choose (at least 12
+  characters; AES-256-GCM, its key derived with scrypt). The passphrase is not saved anywhere.
+- **Import**: every plan, storage, setting and key is replaced by those in the file. A copy of
+  the current state is made first.
+
+Both are protected operations: password again, and a second admin with four eyes on.
+
+## After losing the machine
+
+What you need: the **recovery kit** (or at least the global key), and the storage where the
+backups are.
+
+### Bring a configuration back
+
+On a **new, empty install** (no plans yet):
+
+1. Install quickrest and do the first setup (account, mode).
+2. Add **the storage** that holds the backups, as the kit describes it.
+3. **Settings → Configuration → Bring a configuration back**: choose that storage, the
+   **folder of one of the repositories** (for example `documents`), and the **global key**.
+   Add the keys of repositories that have their own, one per line as
+   `<repository ID>=<key>`, from the kit.
+4. Every plan and storage saved with it comes back. Repositories with keys of their own not
+   given are named: add their keys later on each plan's page.
+
+The schedules start again; the history of operations starts empty (it is not in the
+repositories).
+
+### Or: an exported file, or restic alone
+
+- With an **exported file** and its passphrase: Import (above), on any install.
+- **Without quickrest**: restic with the repository's address and key from the kit reads every
+  snapshot ([how](../guide/restore.md#restore-without-quickrest)).
+
+### Practice it
+
+Once, before you need it: install quickrest in a VM, bring the configuration back from your
+storage with the kit, restore a file. Then delete the VM's install (its plans would back up
+to the same repositories otherwise: pause them first).
+
+## Secrets at rest
+
+The keys and passwords quickrest keeps (`secrets.json`, the copies of the state,
+`rclone.conf`) are files that any copy of the disk shows. **Seal** them with a key kept
+elsewhere, chosen with `SECRETS_KEY` in the service's environment (never from the page):
+
+| `SECRETS_KEY` | The key comes from | For |
+|---|---|---|
+| `systemd-creds` | a systemd credential sealed by the TPM2 chip (and the machine's own key) | a machine with systemd 250 or later, ideally a TPM2 |
+| `file:/path` | a file of 32 random bytes or more | Docker or Kubernetes secrets, a separate disk |
+| `vault` | HashiCorp Vault's or OpenBao's transit engine | companies with Vault |
+| `none` | — | unseal: back to plain files |
+
+The files are sealed with AES-256-GCM under a data key, itself wrapped by that key;
+`rclone.conf` is encrypted by rclone's own means with a password derived from it. A copy of the
+disk, a backup of the machine or a stolen configuration folder then holds no readable secret.
+The page shows **Sealed** or **Not sealed**, and how.
+
+> [!WARNING]
+> First keep the recovery kit and an exported state somewhere else: if the key is lost (a TPM
+> replaced, a Vault gone), nothing in the configuration folder opens again, and those bring it
+> back.
+
+### With the TPM (systemd)
+
+```bash
+# 1. Check the TPM: "yes" means the key will be sealed by it.
+systemd-creds has-tpm2
+
+# 2. Make a random key and seal it.
+install -d -m 0700 /etc/credstore.encrypted
+head -c 32 /dev/urandom | systemd-creds encrypt --with-key=auto --name=quickrest-secrets - /etc/credstore.encrypted/quickrest-secrets
+
+# 3. Give it to the service, and restart it.
+mkdir -p /etc/systemd/system/quickrest.service.d
+cat > /etc/systemd/system/quickrest.service.d/secrets.conf <<'EOF'
+[Service]
+LoadCredentialEncrypted=quickrest-secrets:/etc/credstore.encrypted/quickrest-secrets
+Environment=SECRETS_KEY=systemd-creds
+EOF
+systemctl daemon-reload
+systemctl restart quickrest
+```
+
+At the start, the log says "Secrets sealed with the systemd credential quickrest-secrets".
+Without a TPM, the machine's own key seals it: a copy of the configuration folder stays
+closed, a copy of the whole disk does not.
+
+### With a key file (Docker)
+
+```bash
+umask 077
+head -c 32 /dev/urandom > quickrest-secrets.key
+```
+
+```yaml
+services:
+  quickrest:
+    environment:
+      SECRETS_KEY: file:/run/secrets/quickrest-secrets
+    secrets:
+      - quickrest-secrets
+secrets:
+  quickrest-secrets:
+    file: ./quickrest-secrets.key
+```
+
+Then `docker compose up -d`. Keep the key file out of the configuration folder and out of its
+backups. `SECRETS_KEY=file:/path` works outside Docker too.
+
+### With Vault or OpenBao
+
+```bash
+# 1. A transit key, and a policy that may wrap and unwrap with it, nothing else.
+vault secrets enable transit
+vault write -f transit/keys/quickrest
+vault policy write quickrest - <<'EOF'
+path "transit/encrypt/quickrest" { capabilities = ["update"] }
+path "transit/decrypt/quickrest" { capabilities = ["update"] }
+path "transit/rewrap/quickrest" { capabilities = ["update"] }
+EOF
+
+# 2. An AppRole for quickrest: note its role ID; its secret ID goes into a file of root's.
+vault auth enable approle
+vault write auth/approle/role/quickrest token_policies=quickrest token_ttl=5m
+vault read -field=role_id auth/approle/role/quickrest/role-id
+(umask 077; vault write -f -field=secret_id auth/approle/role/quickrest/secret-id > /etc/quickrest/vault-secret-id)
+
+# 3. Point quickrest at Vault, and restart it.
+cat >> /etc/quickrest/env <<'EOF'
+SECRETS_KEY=vault
+VAULT_ADDR=https://vault.example.com:8200
+VAULT_ROLE_ID=<role_id>
+VAULT_SECRET_ID_FILE=/etc/quickrest/vault-secret-id
+EOF
+systemctl restart quickrest
+```
+
+Vault is asked only when quickrest starts: if it cannot be reached then, quickrest does not
+start. The AppRole's token is revoked once the key is had. `VAULT_TOKEN_FILE` can replace the
+AppRole; `VAULT_CACERT` trusts an authority of your own; `VAULT_NAMESPACE`,
+`VAULT_TRANSIT_MOUNT` and `VAULT_TRANSIT_KEY` change the defaults. A file named without a
+leading `/` is a systemd credential, so the secret ID can itself be sealed by the TPM.
+
+### Change or undo
+
+To move to another method, set the new one: the files are sealed again at the next start,
+with the same data key inside. To unseal, set `SECRETS_KEY=none` and restart.
+
+The data key lives in the core's memory while it runs: root on the running machine can still
+ask the same source. Sealing protects copies of the disk, not a machine taken while running;
+for that, see [append-only storages](safeguards.md#append-only-storages).

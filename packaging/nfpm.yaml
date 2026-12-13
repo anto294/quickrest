@@ -17,7 +17,7 @@ section: admin
 priority: optional
 maintainer: anto294 <10341813+anto294@users.noreply.github.com>
 description: |-
-  Secure web UI for restic backups.
+  Secure backups with restic and rclone: a web UI, an HTTP API and a command line.
   Plans, schedules, retention, replicas and storages on every rclone backend, set from a
   web page; restic and rclone are built in. The web server runs unprivileged, the core
   (root) listens on a Unix socket only.

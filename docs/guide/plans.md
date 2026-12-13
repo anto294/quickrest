@@ -1,0 +1,283 @@
+# Plans
+
+A plan says what to back up, where, when, and how long to keep it. Each plan writes to its
+own restic repository on a storage, and can copy every new snapshot to more storages. This
+page goes through the plan editor step by step, then the plan's page, the list of plans, and
+importing a repository made elsewhere.
+
+Schedules and retention have a page of their own: [Schedules and retention](schedules-and-retention.md).
+Database dumps, filesystem snapshots and hooks too: [Databases, snapshots, hooks](databases-snapshots-hooks.md).
+
+## Create a plan
+
+**Plans → New plan** (or **New plan on it** from a storage). Start from a template or from a
+blank plan:
+
+| Template | Backs up | Leaves out | When | Keeps |
+|---|---|---|---|---|
+| Home folders | `/home` | `**/.cache`, `**/node_modules`, `**/.local/share/Trash`, `**/*.tmp` | every day 02:00 | 7 daily, 4 weekly, 12 monthly |
+| Server settings | `/etc`, `/root` | nothing | every day 02:30 | 7 daily, 4 weekly, 12 monthly, 3 yearly |
+| Services and apps | `/srv`, `/opt` | `**/cache`, `**/*.tmp` | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
+| Docker volumes | `/var/lib/docker/volumes` | nothing | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
+| Blank | what you choose | nothing | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
+
+A template keeps only the folders that `BACKUP_ROOTS` allows; one whose folders are all
+outside it is greyed out and says which root it needs.
+
+The editor goes in steps; **Step N of M** shows where you are, and each step can be left and
+come back to. Editing an existing plan opens the same sections in a side panel.
+
+| Step | Holds | Mode |
+|---|---|---|
+| What | the sources, filters, dry run | both |
+| Where | the storage, the folder, the key | both |
+| When | the schedule | both |
+| Retention | which snapshots stay | both |
+| Maintenance | prune, check, restore test | advanced |
+| Advanced | failures, hooks, monitoring, repository options, copies | advanced; low priority, the recovery point objective and copies in both |
+| Summary | the plan in one sentence; save | both |
+
+In basic mode the advanced options keep their defaults, listed below.
+
+## What: the sources
+
+**Back up from** one of three kinds:
+
+| Source | What is backed up |
+|---|---|
+| **Folders of this machine** | folders and files inside `BACKUP_ROOTS` |
+| **A folder of a storage** | a folder of an rclone storage (a cloud, a server): downloaded into a local copy first, then backed up; the storage is only read |
+| **A database** | the dump of a PostgreSQL, MySQL or MariaDB server, here or in a container ([details](databases-snapshots-hooks.md#database-dumps)) |
+
+### Folders of this machine
+
+Type one folder or file per line, or **Choose in the folders**: a tree of the allowed
+folders, where ticking a folder backs it up whole and unticking something inside it leaves
+that out (it becomes an exclude). Up to 100 paths.
+
+### A folder of a storage
+
+For backing up a cloud drive or a remote server (remote to local, or remote to remote):
+
+1. QuickRest downloads the storage's folder into a copy on this machine, in `STAGING_DIR`
+   (`staging/` in the configuration folder by default);
+2. it backs up that copy to the plan's repository.
+
+**Keep the copy between backups** (on by default) downloads only what changed next time; off
+frees the space after each backup but downloads everything every time. The copy takes as much
+space as the folder: the page shows the room left there.
+
+### Filters
+
+| Option | Default | Meaning |
+|---|---|---|
+| Often left out | none | chips that add a set of patterns each (below); a second click takes them away |
+| Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500) |
+| Leave out, by pattern, whatever the case | none | the same, `*.jpg` also matching `PHOTO.JPG` (advanced) |
+| Leave out cache folders | on | folders with a `CACHEDIR.TAG` file inside, which programs rebuild by themselves |
+| Stay on the same disk | off | another disk or share mounted inside these folders is not backed up (advanced) |
+| Leave out files larger than | none | for example `500M` or `2G` (advanced) |
+
+The chips:
+
+| Chip | Patterns |
+|---|---|
+| Caches | `**/.cache`, `**/__pycache__`, `**/.thumbnails` |
+| Downloaded packages | `**/node_modules`, `**/.venv`, `**/.npm`, `**/.cargo/registry`, `**/.gradle/caches`, `**/.m2/repository` |
+| Trash | `**/.local/share/Trash`, `**/.Trash-*`, `**/.Trashes`, `**/$RECYCLE.BIN`, `**/#recycle`, `**/.recycle` |
+| Temporary files | `**/*.tmp`, `**/*.temp`, `**/*.swp`, `**/*~` |
+| Desktop system files | `**/.DS_Store`, `**/Thumbs.db`, `**/desktop.ini` |
+
+### Dry run
+
+**Count what a backup would take** counts the files and their size in the folders chosen,
+less what the filters leave out, folder by folder, with restic's own scanner and filters (so
+the count is the backup's). Nothing is saved and no file is read: only names and sizes. It
+names folders that are not there now and items that cannot be read (a backup would end with a
+warning). It stops after a minute and then shows "at least". Admins only, since it walks
+whole folders as root.
+
+## Where: storage, folder, key
+
+- **Storage**: where the repository goes. A storage must exist first.
+- **Folder in the storage**: the folder that holds the plan's own repository, for example
+  `documents`. If a repository is already there, it is used when the key opens it (see
+  [Import](#import-an-existing-repository)).
+- **Key**: the global key, or **Key of its own** (advanced): generated for you, shown once,
+  and added to the recovery kit. It keeps this repository apart from the others.
+
+If no global key is set yet, the editor says so and offers **Set the key** in place, or a key
+of the plan's own.
+
+## When
+
+The schedule picker: Off (manual only), Every day, Every week, Every month, Custom, or a cron
+expression, with the next five runs shown. Full details:
+[Schedules and retention](schedules-and-retention.md#schedules).
+
+**Run on schedule** off pauses the plan: it keeps everything and runs only when started.
+
+## Retention
+
+Which snapshots stay: presets (Recent, Standard, Long, Frequent, Forever) or counts per hour,
+day, week, month, year, plus "keep everything within". The timeline shows what would stay,
+and the step shows what it would do to the snapshots there now. Full details:
+[Schedules and retention](schedules-and-retention.md#retention).
+
+A change that makes the retention remove more than before asks for the password again (and
+an approval with four-eyes on).
+
+## Maintenance
+
+Each task keeps the repository healthy on its own schedule:
+
+| Task | New plan in the page | What it does |
+|---|---|---|
+| **Prune** | Sundays 04:00 | frees the space of removed snapshots; locks the repository, so best when no backup runs |
+| Rewrite at most (GiB) per prune | no limit | a prune that would rewrite more stops there, and the next prunes go on with the rest |
+| **Check** | the 1st of each month, 05:00 | proves the repository is sound |
+| Data read by each check | a rotating 1/12 | the structure only (fast); a rotating 1/n (all the data every n checks); a percentage; all the data each time (slow). Reading data costs downloads on cloud storages |
+| **Restore test** | Sundays 06:00 | reads a few random files of the newest snapshot back and compares them with the source; the plan then shows "Restorable · tested …" |
+
+A prune or a check never overlaps the plan's backup: it waits for it.
+
+On an append-only storage, prune and retention cannot run from here: the page says "By the
+storage's own maintenance" (see [append-only storages](storages.md#append-only-storages-ransomware-protection)).
+
+## Advanced
+
+### When a backup fails
+
+| Option | Default | Range |
+|---|---|---|
+| Try again | 2 times | 0 (report at once) to 5 |
+| Wait between tries | 10 minutes | 1 minute to 24 hours |
+
+A network or disk hiccup often passes: quickrest tries again before reporting the failure.
+
+### Runs and restarts
+
+| Option | Default | Meaning |
+|---|---|---|
+| Resume after a restart | on | a backup stopped by a restart of quickrest starts again first; what was uploaded is not uploaded again |
+| Make up a missed run | on | a run missed while quickrest was stopped is made at the next start, within a day |
+| Random start delay | none | each scheduled run waits a random time up to this (at most 120 minutes), so plans set for the same minute do not all start at once |
+| Low priority | off | the backup gives way to other programs for the processors and the disks (niceness 19, which also lowers its disk priority) |
+
+### Commands before and after (hooks)
+
+Programs from the hooks folder to run **before the backup** (its failure stops the backup),
+**after a backup** that went well, and **after a failure**. See
+[Hooks](databases-snapshots-hooks.md#hooks).
+
+### Outside monitoring
+
+**Address to call**: a health check service (healthchecks.io, Uptime Kuma, …) called when a
+backup starts, ends and fails; if the calls stop, the service warns you. See
+[Integrations](../reference/integrations.md#health-check-pings).
+
+**Recovery point objective**: the most data you accept to lose (hours, days, weeks; up to a
+year). When the last good backup is older than this, the plan is out of its objective, you are
+notified, and the [report](monitoring.md#compliance-report) counts it.
+
+### Repository
+
+| Option | Default | Meaning |
+|---|---|---|
+| Compression | Automatic | Automatic, Off, or Maximum (slower) |
+| Pack size | restic's own (16 MiB) | 4 to 128 MiB. Larger packs mean fewer files and requests, which suits cloud storages that charge per request or slow down with many files; they need as much memory per upload. Only new data is written at the new size |
+| Tags | none | labels added to every snapshot, besides the plan's own (up to 20; tags starting with `qr-` are quickrest's) |
+| Back up from a snapshot (ZFS, btrfs) | off | see [Filesystem snapshots](databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs) |
+
+### Copies (3-2-1)
+
+**Add a copy**: after each backup, the new snapshot is copied to another storage (up to five
+copies). Each copy is a repository of its own, with the global key or a key of its own. The
+plan's retention applies to each copy too, and pinned snapshots stay pinned in them.
+
+A copy to a USB disk that is away waits for the next time the disk is plugged in.
+
+## Summary and save
+
+The summary says what the plan does in one sentence, for example:
+
+> Every day at 03:00: back up /home to NAS, keep 7 daily, 4 weekly, 12 monthly. Then copy it
+> to Backblaze.
+
+**Save** or **Save and back up now**. Saving creates the repository (or opens the one there)
+and tests it; if the test fails the plan is still saved and the page says why.
+
+## The plan's page
+
+At the top: the plan's state, the last backup, the next run, the size (stored, and without
+compression), whether it is restorable and when that was tested, and the actions.
+
+| Action | Who | Does |
+|---|---|---|
+| Run it | operator | a backup now |
+| Apply the retention now | operator | the retention alone, without a backup |
+| Test a restore now | operator | a restore test |
+| Check now, Prune now, Measure now, Unlock | operator | that operation on a repository |
+| Pause / Resume | admin | turns the schedule off or on |
+| Edit, Delete | admin | deleting the plan leaves its backups in the storage, where they can be brought back |
+| Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
+| Change the key | admin | a new key for a repository |
+| Maintenance with a login… | admin | retention and prune of an append-only storage, with a login that may delete |
+
+Tabs:
+
+- **Runs**: the latest backups, with what each added, its duration and its log.
+- **Snapshots**: browse, compare, find, restore, pin, delete: see
+  [Snapshots and restore](restore.md).
+- **Repositories**: the main repository and each copy: storage, format, key, size, packs,
+  connections; their own actions.
+
+A chart shows the data added by each backup and the repository's size over time.
+
+### Restic console
+
+For what the page does not offer, an admin can run restic commands on any of the plan's
+repositories, without typing "restic": quickrest adds the repository, its password and options.
+
+- Commands that only read run at once: `snapshots`, `ls`, `find`, `diff`, `stats`, `check`,
+  `list`, `cat config`, `cat snapshot`, `key list`, `version`, and `unlock` (stale locks only).
+- Commands that change the repository ask for the password (and the one-time code) each time,
+  and are audited: `tag`, `forget`, `prune`, `repair index`, `repair snapshots`. With delayed
+  deletions on, the console cannot delete snapshots.
+- Every command is an operation in Activity, with the last 400 lines of its output.
+
+## The list of plans
+
+**Plans** shows every plan with its state, last backup, next run and size. Search by plan,
+folder or storage; filter by state, storage or tag; sort by name, state, last backup, next
+run or size, or group by tag.
+
+In advanced mode, plans can be chosen several at a time to back up, test, pause or resume
+them together.
+
+## Import an existing repository
+
+A restic repository that already exists in a storage, made by restic itself, by another
+program, or by a quickrest that is gone, can become a plan:
+
+1. Add the storage that holds it.
+2. **Plans → Import a repository**: pick the storage, the folder that holds the repository
+   (its `config` file and its `data`, `keys` and `snapshots` folders), and its password.
+3. **Open the repository**: quickrest reads it without changing anything and shows how many
+   snapshots it holds, from when to when, from which hosts and which folders.
+4. **Make a plan of it**: the editor opens with the repository's place, its password as the
+   plan's own key (added to the recovery kit), and the folders and filters of its newest
+   snapshot that `BACKUP_ROOTS` allows.
+
+Nothing in the repository changes until the plan's first backup. **The snapshots that were
+there are not the plan's**: its retention leaves them alone, so a short retention never
+removes years of history. To let the retention count them, use **Make them the plan's** on
+the plan's page (admin, password again; not on append-only storages nor with
+`PROTECT_SNAPSHOTS`).
+
+If the repository holds a quickrest configuration and this install has no plans yet, the page
+offers to bring every plan and storage back at once instead (see
+[Keys and recovery](../admin/keys-and-recovery.md#bring-a-configuration-back)).
+
+A repository at the top of its storage cannot be imported as it is: a plan's repository is a
+folder inside its storage, so set the storage one folder above.
