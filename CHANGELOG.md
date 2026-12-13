@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - A restore into a folder name that is not one (a path, `..`, an empty name) is refused when it is asked (400 `restore_name_invalid`), no longer queued to fail when it runs.
+- The restic console refuses a command with a word that is not a text (400 `argument_not_allowed`): such words were left out and the rest was run.
 
 ### Fixed
 

@@ -249,11 +249,14 @@ pub(super) async fn console_command(app: &App, id: &str, body: &[u8], reauthenti
     if !config.repos.iter().any(|r| r.id == repo && r.plan == plan.id) {
         return error(404, "repo_unknown");
     }
-    let words: Vec<String> = data
-        .get("args")
-        .and_then(Value::as_array)
-        .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
-        .unwrap_or_default();
+    // Every word a text: one that is not is refused, never left out of the command.
+    let words: Option<Vec<String>> = data.get("args").and_then(Value::as_array).map_or_else(
+        || Some(Vec::new()),
+        |a| a.iter().map(|w| w.as_str().map(str::to_string)).collect(),
+    );
+    let Some(words) = words else {
+        return error(400, "argument_not_allowed");
+    };
     match crate::console::check_command(&words) {
         Ok((_, true)) if app.parts.protect => error(403, "snapshots_protected"),
         Ok((_, true)) if append_only(&config, &repo) => error(409, "storage_append_only"),

@@ -1168,6 +1168,9 @@ async fn restic_console() {
         (json!(["cat", "masterkey"]), "argument_not_allowed"),
         (json!(["snapshots", "&", "touch", "/tmp/x"]), "argument_not_allowed"),
         (json!(["snapshots & touch /tmp/x"]), "argument_not_allowed"),
+        // A word that is no text is refused, not left out.
+        (json!(["snapshots", 7]), "argument_not_allowed"),
+        (json!(["snapshots", ["--repo", "/x"]]), "argument_not_allowed"),
         (json!([]), "command_empty"),
     ] {
         let (status, _, body) = call(socket, "POST", &path, &[], &command(args.clone())).await;
