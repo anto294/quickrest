@@ -11,8 +11,12 @@
 >
 > Feedback and bug reports are welcome.
 
-[![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
+[![Latest release](https://img.shields.io/github/v/release/anto294/quickrest?sort=semver)](https://github.com/anto294/quickrest/releases/latest)
+[![Downloads](https://img.shields.io/github/downloads/anto294/quickrest/total)](https://github.com/anto294/quickrest/releases)
+[![Stars](https://img.shields.io/github/stars/anto294/quickrest?style=flat)](https://github.com/anto294/quickrest/stargazers)
 [![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)
+[![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)
 
 Secure backups with [restic](https://restic.net) and [rclone](https://rclone.org), run from a

@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - quickrest is described as what it is: secure backups with restic and rclone, run from a web UI, an HTTP API and a command line (the README, the packages, the image, the service). The README is shorter and leads to the documentation; the development commands moved to CONTRIBUTING.md.
 - The APT instructions use the suite `noble` everywhere: the packages hold static binaries, so it serves Debian and its derivatives as well as Ubuntu. The README's way, the machine's own codename, found no suite on Debian.
+- The README's badges show the latest release, the downloads, the stars and the OpenSSF Scorecard, besides CI, the license and the status.
 - The documents of `docs/` moved into folders by category (`docs/guide/storages.md`, `docs/admin/config-as-code.md`, `docs/internals/decisions.md`…); `docs/site.json` lists the site's pages and sections.
 
 ### Fixed
