@@ -130,6 +130,12 @@ them, and how to verify a download: [Install](docs/getting-started/install.md). 
 
 How to propose a change, what it must meet, and how to build and test: [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Support the project
+
+quickrest is free software, made in spare time. If it is useful to you, the simplest way to say
+so is to ⭐ **star the repository**: it helps others find it. To support its development, use
+the **Sponsor** button of the [repository](https://github.com/anto294/quickrest), or [buy me a coffee](https://buymeacoffee.com/anto294).
+
 ## Reporting a vulnerability
 
 See [SECURITY.md](SECURITY.md). Please do not open a public issue for a vulnerability.
