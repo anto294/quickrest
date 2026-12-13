@@ -3,7 +3,7 @@
 > [!CAUTION]
 > # 🚧 EARLY DEVELOPMENT: KEEP ANOTHER COPY OF WHAT MATTERS 🚧
 >
-> **quickrest is young (0.1.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [docs/storages.md](docs/storages.md)), by few people. The configuration, the API and the files it writes **may still change between releases**.
+> **quickrest is young (0.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [docs/storages.md](docs/storages.md)), by few people. The configuration, the API and the files it writes **may still change between releases**.
 >
 > - Keep another backup of anything you cannot afford to lose, made by other means.
 > - Do **not** expose it to a network you do not fully trust.
@@ -16,6 +16,8 @@
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)
 
 A secure web UI for [restic](https://restic.net) backups, with [rclone](https://rclone.org) remotes configured from the same page. One static Rust binary, built security first: when convenience and safety disagree, safety wins.
+
+The documentation is also on the web, one page each, at [anto294.github.io/quickrest](https://anto294.github.io/quickrest/).
 
 ## What it does
 

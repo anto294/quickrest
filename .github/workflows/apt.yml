@@ -4,11 +4,22 @@
 # signed with the repository's own key (secret APT_SIGNING_KEY, an armored private key
 # without passphrase used for nothing else; its public half is served as quickrest.asc).
 # The packages hold static binaries, so both suites share one pool.
-name: APT repository
+# The same site carries the documentation (packaging/docs-site.py): a deployment replaces
+# the whole site, so both are built here, again too when the documentation changes on main.
+name: APT repository and documentation
 
 on:
   release:
     types: [published]
+  push:
+    branches: [main]
+    paths:
+      - README.md
+      - SECURITY.md
+      - CHANGELOG.md
+      - docs/**
+      - packaging/docs-site.py
+      - packaging/docs.css
   workflow_dispatch:
 
 permissions:
@@ -24,8 +35,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Install the tools
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends apt-utils gnupg
+      - name: Write the documentation pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: python3 -I packaging/docs-site.py site "$REPO"
       - name: Download the packages of the last releases
         env:
           GH_TOKEN: ${{ github.token }}

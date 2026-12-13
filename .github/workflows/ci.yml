@@ -97,7 +97,14 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --shell=sh packaging/install.sh packaging/get.sh packaging/first-start \
-            packaging/scripts/*.sh
+            packaging/scripts/*.sh e2e/serve.sh
+      - name: The documentation pages build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 -I packaging/docs-site.py "$RUNNER_TEMP/site" "$REPO"
+          test -s "$RUNNER_TEMP/site/index.html"
       - name: Read the Go version
         id: go
         run: echo "version=$(sed -n 's/^GO_VERSION=//p' engine/versions)" >> "$GITHUB_OUTPUT"
