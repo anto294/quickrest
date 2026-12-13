@@ -211,6 +211,8 @@ cd e2e && npm ci --ignore-scripts && npx playwright install --only-shell chromiu
 npx playwright test
 ```
 
+With a Keycloak running the realm of `e2e/keycloak/realm.json` (CI starts one), `E2E_KEYCLOAK=http://localhost:8080 npx playwright test` also signs in through it: an admin, a viewer whom the core refuses a change, and someone no rule names, who is refused. Without it those tests are skipped.
+
 ## Reporting a vulnerability
 
 See [SECURITY.md](SECURITY.md). Please do not open a public issue for a vulnerability.

@@ -258,11 +258,26 @@ jobs:
         # the runner's own Chrome.
         run: npm ci --ignore-scripts
         working-directory: e2e
-      - name: Back up and restore in the page
+      - name: Start Keycloak, the provider of single sign-on
+        # Keycloak 26.4.7, pinned to its digest, with the realm of e2e/keycloak/realm.json.
+        run: |
+          docker run -d --name keycloak -p 127.0.0.1:8080:8080 \
+            -e KC_BOOTSTRAP_ADMIN_USERNAME=admin -e KC_BOOTSTRAP_ADMIN_PASSWORD=admin-e2e \
+            -v "$PWD/e2e/keycloak:/opt/keycloak/data/import:ro" \
+            quay.io/keycloak/keycloak@sha256:4ee8200b0fd00de0e3743b48220f4feadbdb52deb29730ed804f9364bc2be23f \
+            start-dev --import-realm
+          for _ in $(seq 1 60); do
+            curl -fs http://localhost:8080/realms/quickrest/.well-known/openid-configuration >/dev/null && exit 0
+            sleep 3
+          done
+          docker logs keycloak
+          exit 1
+      - name: Back up, restore and sign in through Keycloak in the page
         run: npx --no-install playwright test
         working-directory: e2e
         env:
           CI: "1"
+          E2E_KEYCLOAK: http://localhost:8080
       - name: Keep the report of a failed run
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

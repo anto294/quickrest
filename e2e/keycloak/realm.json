@@ -1,0 +1,70 @@
+{
+  "realm": "quickrest",
+  "enabled": true,
+  "sslRequired": "none",
+  "groups": [
+    { "name": "admins" },
+    { "name": "viewers" }
+  ],
+  "users": [
+    {
+      "username": "anna",
+      "enabled": true,
+      "email": "anna@example.test",
+      "emailVerified": true,
+      "firstName": "Anna",
+      "lastName": "Admin",
+      "credentials": [{ "type": "password", "value": "anna-e2e-password", "temporary": false }],
+      "groups": ["/admins"]
+    },
+    {
+      "username": "bruno",
+      "enabled": true,
+      "email": "bruno@example.test",
+      "emailVerified": true,
+      "firstName": "Bruno",
+      "lastName": "Viewer",
+      "credentials": [{ "type": "password", "value": "bruno-e2e-password", "temporary": false }],
+      "groups": ["/viewers"]
+    },
+    {
+      "username": "eve",
+      "enabled": true,
+      "email": "eve@example.test",
+      "emailVerified": true,
+      "firstName": "Eve",
+      "lastName": "Nobody",
+      "credentials": [{ "type": "password", "value": "eve-e2e-password", "temporary": false }]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "quickrest",
+      "name": "QuickRest end-to-end",
+      "enabled": true,
+      "protocol": "openid-connect",
+      "publicClient": false,
+      "secret": "quickrest-e2e-client-secret",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": false,
+      "implicitFlowEnabled": false,
+      "redirectUris": ["http://localhost:28520/login/oidc/callback"],
+      "webOrigins": [],
+      "attributes": { "pkce.code.challenge.method": "S256" },
+      "protocolMappers": [
+        {
+          "name": "groups",
+          "protocol": "openid-connect",
+          "protocolMapper": "oidc-group-membership-mapper",
+          "config": {
+            "claim.name": "groups",
+            "full.path": "false",
+            "id.token.claim": "true",
+            "access.token.claim": "true",
+            "userinfo.token.claim": "true"
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -9,6 +9,20 @@ const port = Number(process.env.E2E_PORT || 28520);
 const repo = path.resolve(__dirname, "..");
 process.env.E2E_ROOT = process.env.E2E_ROOT || path.join(__dirname, "run");
 
+// With a Keycloak running the realm of keycloak/realm.json (E2E_KEYCLOAK, its address), single
+// sign-on is set by the environment: the provider's admins group is admin, viewers viewer.
+const keycloak = process.env.E2E_KEYCLOAK || "";
+const sso = keycloak
+  ? {
+      OIDC_ISSUER: `${keycloak}/realms/quickrest`,
+      OIDC_NAME: "Keycloak",
+      OIDC_CLIENT_ID: "quickrest",
+      OIDC_CLIENT_SECRET: "quickrest-e2e-client-secret",
+      OIDC_REDIRECT_URL: `http://localhost:${port}/login/oidc/callback`,
+      OIDC_ROLES: "group:admins=admin; group:viewers=viewer",
+    }
+  : {};
+
 module.exports = defineConfig({
   testDir: "tests",
   timeout: 120_000,
@@ -31,6 +45,7 @@ module.exports = defineConfig({
       E2E_ROOT: process.env.E2E_ROOT,
       QUICKREST_BIN: process.env.QUICKREST_BIN || path.join(repo, "target/debug/quickrest"),
       ENGINE_BIN: process.env.ENGINE_BIN || path.join(repo, "target/engine/quickrest-engine"),
+      ...sso,
     },
   },
 });
