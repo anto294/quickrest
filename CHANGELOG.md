@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.2] - 2026-12-13
+
 ### Added
 
 - Documentation, written out in full and sorted by what you want to do: Getting started (concepts, install, first steps), Guide (storages, plans, schedules and retention, databases and snapshots and hooks, restore, monitoring), Administration (people and sign-in, safeguards, keys and recovery, network and HTTPS, configuration as code, updates, troubleshooting) and Reference (every environment variable, the command line, every API route with the role it needs, metrics and webhooks and hooks, files and paths, every limit and default). Five variables the README never named are documented: `WEBUI_HOST`, `BACKUP_HOST`, `CACHE_DIR`, `RESTIC_HOME`, `WEBUI_RESET_2FA`.
@@ -267,7 +269,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.2...HEAD
+[0.3.2]: https://github.com/anto294/quickrest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/anto294/quickrest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/anto294/quickrest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0
