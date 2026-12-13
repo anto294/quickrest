@@ -29,6 +29,8 @@ const MAX_LINE: usize = 1024;
 const MAX_LINES: usize = 64;
 /// The name the client gives in EHLO.
 const CLIENT_NAME: &str = "quickrest.localdomain";
+/// What every subject starts with, so a mailbox can filter on it.
+const SUBJECT_PREFIX: &str = "QuickRest: ";
 
 // ---------------------------
 //   Email
@@ -122,8 +124,10 @@ async fn send_with(email: &Email, text: &str, urgent: bool, forbidden: fn(IpAddr
 // ---------------------------
 /// The message: headers and the text in base64, lines ending in CRLF.
 fn compose(email: &Email, text: &str, urgent: bool) -> String {
+    // The subject is the first line, under the program's name once: most texts start with it.
     let first = text.lines().next().unwrap_or_default();
-    let subject = format!("QuickRest: {}", first.chars().take(120).collect::<String>());
+    let first = first.strip_prefix(SUBJECT_PREFIX).unwrap_or(first);
+    let subject = format!("{SUBJECT_PREFIX}{}", first.chars().take(120).collect::<String>());
     let encoded_subject = format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(subject));
     let body = base64::engine::general_purpose::STANDARD.encode(text);
     let mut lines = vec![
@@ -411,6 +415,18 @@ mod tests {
         assert!(seen.contains("To: a@example.com, b@example.com\r\n"));
         let body = base64::engine::general_purpose::STANDARD.encode("Backup of Photos failed\nsecond line");
         assert!(seen.contains(&body));
+        // The program's name is in the subject once, whether the text starts with it or not.
+        let subject = |text: &str| {
+            let message = compose(&mail, text, false);
+            let line = message.lines().find(|l| l.starts_with("Subject: ")).unwrap().to_string();
+            let coded = line
+                .trim_start_matches("Subject: =?UTF-8?B?")
+                .trim_end_matches("?=")
+                .to_string();
+            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(coded).unwrap()).unwrap()
+        };
+        assert_eq!(subject("Backup of Photos failed\nmore"), "QuickRest: Backup of Photos failed");
+        assert_eq!(subject("QuickRest: test notification"), "QuickRest: test notification");
         assert!(seen.ends_with("\r\n.\r\nQUIT\r\n"));
     }
 
