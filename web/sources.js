@@ -139,12 +139,6 @@ function sourceTree(draft, onchange) {
   return tree;
 }
 
-// A list of chosen paths, each with a button to take it away; empty text when none.
-function pathChips(paths, emptyText, onremove) {
-  if (!paths.length) return el("p", { class: "muted small", text: emptyText });
-  return el("ul", { class: "path-chips" }, paths.map((path) => el("li", {}, el("span", { class: "mono", text: path }), iconButton("close", t("action.remove"), () => onremove(path)))));
-}
-
 // ---------------------------
 //   A folder of a storage
 // ---------------------------

@@ -3506,44 +3506,6 @@ button.tag:hover {
   padding-left: 0.3rem;
 }
 
-.path-chips {
-  list-style: none;
-  margin: 0;
-  padding: 0;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0.4rem;
-}
-
-.path-chips li {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.2rem;
-  border: 1px solid var(--border);
-  border-radius: 999px;
-  padding: 0.1rem 0.2rem 0.1rem 0.7rem;
-  font-size: 0.85rem;
-  max-width: 100%;
-}
-
-.path-chips li button {
-  background: none;
-  color: var(--muted);
-  width: 1.6rem;
-  height: 1.6rem;
-  padding: 0;
-}
-
-.path-chips li button:hover {
-  color: var(--text);
-}
-
-.path-chips li span {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .stack.tight {
   gap: 0.4rem;
 }
@@ -3629,8 +3591,7 @@ details.more > summary .more-title {
   gap: 0.4rem;
 }
 
-.time-row button.icon-only,
-.path-chips li button.icon-only {
+.time-row button.icon-only {
   background: none;
   color: var(--muted);
 }

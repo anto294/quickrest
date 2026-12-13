@@ -303,27 +303,28 @@ function planSections(draft, isNew, picker = null) {
       pathInput.value = draft.path;
     }
   } });
-  // The tree, the lists of what is in and out, and the filters: each edits the draft and
-  // redraws the others.
-  const chosen = el("div", { class: "stack tight" });
-  const drawChosen = () => {
-    const out = draft.excludes.map(exactPath).filter(Boolean);
-    clear(chosen).append(
-      el("h4", { text: t("plan.chosen_in") }),
-      pathChips(draft.paths, t("plan.chosen_none"), (path) => {
-        draft.paths = draft.paths.filter((p) => p !== path);
-        synced();
-      }),
-      ...(out.length ? [el("h4", { text: t("plan.chosen_out") }), pathChips(out, "", (path) => {
-        draft.excludes = draft.excludes.filter((e) => exactPath(e) !== path);
-        synced();
-      })] : []));
-  };
-  const tree = sourceTree(draft, () => synced(tree));
-  const sources = listInput(draft.paths, { class: "mono", placeholder: (STATE.config.roots.backup[0] || "/data") + "/…", oninput: () => {
+  // What is backed up is one list, as text; the tree of the folders opens on demand and
+  // writes the same list. The filters edit the draft too: each redraws the others.
+  const sources = listInput(draft.paths, { class: "mono", rows: 4, placeholder: (STATE.config.roots.backup[0] || "/data") + "/…", oninput: () => {
     draft.paths = sources.values();
     synced(sources);
   } });
+  // The folders left out inside the chosen ones, in a line under the list: the tree's unticks.
+  const leftOut = el("p", { class: "muted small" });
+  const drawLeftOut = () => {
+    const out = draft.excludes.map(exactPath).filter(Boolean);
+    leftOut.textContent = out.length ? t("plan.left_out_inside", { paths: out.join(", ") }) : "";
+    leftOut.hidden = !out.length;
+  };
+  // The tree in the dialog, made again at each opening from the draft as it is.
+  const browse = button(t("action.browse_folders"), () => {
+    const tree = sourceTree(draft, () => synced());
+    openDialog(t("plan.browse_title"), el("div", { class: "stack" },
+      el("p", { class: "muted small", text: t("plan.tree_help") }),
+      tree,
+      el("div", { class: "actions" }, button(t("action.done"), closeDialog))), () => synced());
+  }, "secondary small", "folder");
+  browse.disabled = !STATE.config.roots.backup.length;
   const excludes = listInput(draft.excludes, { class: "mono", placeholder: "*.tmp\n**/node_modules", oninput: () => {
     draft.excludes = excludes.values();
     synced(excludes);
@@ -343,13 +344,12 @@ function planSections(draft, isNew, picker = null) {
   };
   // After a change in one place: the others show it.
   const synced = (from = null) => {
-    if (from !== tree) tree.update();
     if (from !== sources) sources.value = draft.paths.join("\n");
     if (from !== excludes) excludes.value = draft.excludes.join("\n");
-    drawChosen();
+    drawLeftOut();
     drawPresets();
   };
-  drawChosen();
+  drawLeftOut();
   drawPresets();
   // Where the files come from: folders of this machine, or a folder of a storage copied here
   // first. Each keeps its own choices, so going from one to the other loses nothing. The
@@ -365,13 +365,11 @@ function planSections(draft, isNew, picker = null) {
     ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
-  const localPart = el("div", { class: "stack" },
-    picker,
-    named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
-    chosen,
-    snapshotToggle,
-    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
-      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
+  // The list labelled as a field, the button and the line of what is left out under it.
+  const pathsField = named("paths", field(t("plan.paths"), sources,
+    STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true));
+  sources.after(el("div", { class: "actions start" }, browse), leftOut);
+  const localPart = el("div", { class: "stack" }, picker, pathsField, snapshotToggle);
   // Filters choose among files: a dump has none. Basic mode keeps the patterns and the caches;
   // the rarer filters only once set.
   const filters = more(t("plan.more_filters"), t(advancedMode() ? "plan.more_filters_help" : "plan.more_filters_help_basic"),
