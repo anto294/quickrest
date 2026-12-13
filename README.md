@@ -199,6 +199,14 @@ cargo test
 
 The tests use a fake engine (`tests/fakes/`), so they need no Go. To run one test against the real engine too: `engine/build.sh && QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine`.
 
+The page is tested end to end in Chrome (`e2e/`, [Playwright](https://playwright.dev)): a quickrest of its own with the real engine, on port 28520, where a newcomer's first steps are taken in basic mode (a local storage, a plan, a backup) and the file restored is read on disk:
+
+```bash
+cargo build && engine/build.sh
+cd e2e && npm ci --ignore-scripts && npx playwright install --only-shell chromium
+npx playwright test
+```
+
 ## Reporting a vulnerability
 
 See [SECURITY.md](SECURITY.md). Please do not open a public issue for a vulnerability.
