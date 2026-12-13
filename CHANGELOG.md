@@ -10,6 +10,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- A hook installed with mode 0755, as the guide says, lost its execute permission at the next start of the service (the files of the configuration folder are closed to other users, and the owner's permission went with the others'): the plan then failed with an unknown hook. Only the group's and others' permissions are removed now.
 - Updating the `.deb` from 0.3.2 or older printed `dpkg: warning: unable to delete old directory '/etc/quickrest': Directory not empty`. Nothing was wrong or lost: the package no longer held the folder of the settings, only left it in place. The folder is the package's again.
 
 ## [0.3.3] - 2026-12-13

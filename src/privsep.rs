@@ -329,11 +329,12 @@ fn close_config(config_dir: &Path, user: &WebUser, log: Log<'_>) -> Result<(), S
 // ---------------------------
 //   tighten_config
 // ---------------------------
-/// Make root's files of /config readable by root only: files 0600, folders 0700.
+/// Make root's files and folders of /config root's alone: nothing for the group or others.
 ///
-/// The core writes them with umask 077; a file copied in by hand may be 0644. The gateway's
-/// folder (web/) and root's copy for its group (web-tls/) keep their modes, and no link is
-/// followed.
+/// The core writes them with umask 077; a file copied in by hand may be 0644. What the
+/// owner may do stays as it is: a hook placed with mode 0755 is still a program to run
+/// (0700). The gateway's folder (web/) and root's copy for its group (web-tls/) keep their
+/// modes, and no link is followed.
 pub fn tighten_config(config_dir: &Path, log: Log<'_>) {
     let skip = [config_dir.join(WEB_DIR), config_dir.join(GIVEN_TLS_DIR)];
     let mut changed = 0;
@@ -346,18 +347,15 @@ pub fn tighten_config(config_dir: &Path, log: Log<'_>) {
             if info.file_type().is_symlink() || skip.contains(&path) {
                 continue;
             }
-            let wanted = if info.is_dir() {
+            if info.is_dir() {
                 folders.push(path.clone());
-                0o700
-            } else {
-                0o600
-            };
+            }
             let mode = info.mode() & 0o7777;
             // Nothing for the group or others: already closed.
             if mode.trailing_zeros() >= 6 {
                 continue;
             }
-            match fs::set_permissions(&path, fs::Permissions::from_mode(mode & wanted)) {
+            match fs::set_permissions(&path, fs::Permissions::from_mode(mode & 0o700)) {
                 Ok(()) => changed += 1,
                 Err(err) => log(&format!("Cannot close {} to other users: {err}", path.display())),
             }
@@ -667,10 +665,14 @@ mod tests {
         fs::set_permissions(config.join("sub/a.json"), fs::Permissions::from_mode(0o644)).unwrap();
         fs::set_permissions(config.join("sub"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(config.join("b.json"), fs::Permissions::from_mode(0o600)).unwrap();
+        // A hook placed as the guide says: still a program once closed.
+        fs::write(config.join("sub/hook"), "#!/bin/sh\n").unwrap();
+        fs::set_permissions(config.join("sub/hook"), fs::Permissions::from_mode(0o755)).unwrap();
         fs::set_permissions(config.join(WEB_DIR), fs::Permissions::from_mode(0o755)).unwrap();
         std::os::unix::fs::symlink("/etc/hostname", config.join("link")).unwrap();
         tighten_config(config, &|t| add(&lines, t));
         assert_eq!(mode(&config.join("sub/a.json")), 0o600);
+        assert_eq!(mode(&config.join("sub/hook")), 0o700);
         assert_eq!(mode(&config.join("sub")), 0o700);
         assert_eq!(mode(&config.join(WEB_DIR)), 0o755);
         assert_eq!(lines.borrow().len(), 1);
