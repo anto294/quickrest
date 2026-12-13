@@ -1734,11 +1734,39 @@ pub fn build(env: &Env, log: &Log) -> Result<Built, String> {
 }
 
 // ---------------------------
+//   follow_parent
+// ---------------------------
+/// How often the gateway looks whether the core that started it is still there.
+const PARENT_CHECK: Duration = Duration::from_secs(2);
+
+/// Stop the gateway once its parent is gone (it is then adopted): a core killed without a word leaves no gateway behind holding the port.
+async fn follow_parent(parent: u32, log: Log, stop: tokio_util::sync::CancellationToken) {
+    let mut ticks = tokio::time::interval(PARENT_CHECK);
+    loop {
+        tokio::select! {
+            () = stop.cancelled() => return,
+            _ = ticks.tick() => {
+                if std::os::unix::process::parent_id() != parent {
+                    log("the core that started the gateway is gone: stopping");
+                    stop.cancel();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------
 //   run
 // ---------------------------
 /// Run the gateway as started by the core until stop: the socket of the core and the web folder come in env.
 pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken) -> Result<(), String> {
     let built = build(env, log)?;
+    tokio::spawn(follow_parent(
+        std::os::unix::process::parent_id(),
+        Arc::clone(log),
+        stop.clone(),
+    ));
     let listener = tokio::net::TcpListener::bind((built.host.as_str(), built.port))
         .await
         .map_err(|err| format!("cannot listen on {}:{}: {err}", built.host, built.port))?;

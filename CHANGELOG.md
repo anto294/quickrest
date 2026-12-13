@@ -17,6 +17,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - Dashboard, storages: the pace a storage grows at, and the day it is full, are read from the last 14 days only, once 7 of them are measured, as the median of the slopes between every two days (Theil-Sen). They were read from the first and the last day measured, so the first uploads of a plan, or a repack, made a storage that grows little "grow 36 TiB a month". Until then the row says there are too few days for a pace.
+- Gateway: it stops itself within two seconds once the core that started it is gone. A core killed with SIGKILL left the gateway running, holding the web page's port, so the next start could not listen.
 
 ### Security
 

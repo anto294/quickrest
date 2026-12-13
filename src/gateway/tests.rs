@@ -673,6 +673,25 @@ async fn https_only_and_bad_settings() {
     assert!(run(&env, &log, tokio_util::sync::CancellationToken::new()).await.is_err());
 }
 
+/// The gateway stops itself once the core that started it is gone, and keeps running while it is there.
+#[tokio::test]
+async fn gateway_stops_without_its_core() {
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&lines);
+    let log: Log = Arc::new(move |t: &str| kept.lock().unwrap().push(t.to_string()));
+    let stop = tokio_util::sync::CancellationToken::new();
+    let parent = std::os::unix::process::parent_id();
+    let alive = tokio::spawn(follow_parent(parent, Arc::clone(&log), stop.clone()));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!stop.is_cancelled());
+    stop.cancel();
+    alive.await.unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    follow_parent(parent.wrapping_add(1), log, stop.clone()).await;
+    assert!(stop.is_cancelled());
+    assert!(lines.lock().unwrap().iter().any(|line| line.contains("is gone")));
+}
+
 /// People added by an admin: their roles reach the core, a viewer cannot add anyone, the
 /// changes are audited and need the admin's password again, and a change of a person ends
 /// their sessions.
