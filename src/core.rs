@@ -347,7 +347,11 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
     // user can change lets that user have root write elsewhere. Said in the log and in the
     // settings (quiet: no banner on the dashboard, a share a person owns is a choice).
     if nix::unistd::geteuid().is_root() {
-        let named = [("RESTORE_ROOTS", roots.restore.clone()), ("REPO_ROOTS", roots.repo.clone())];
+        let named = [
+            ("RESTORE_ROOTS", roots.restore.clone()),
+            ("RESTORE_INPLACE_ROOTS", roots.inplace.clone()),
+            ("REPO_ROOTS", roots.repo.clone()),
+        ];
         let open = tokio::task::spawn_blocking(move || {
             let mut open = Vec::new();
             for (name, folders) in named {
@@ -364,6 +368,22 @@ pub async fn startup_checks(parts: &Parts) -> Vec<Value> {
         for (name, path, who) in open {
             found.push(json!({"code": "roots_open", "quiet": true, "params": {"name": name, "path": path, "who": who}}));
         }
+    }
+    // A folder a restore may write over that cannot be written here (a read-only mount, or
+    // the sandbox of the service, which closes /etc and /usr): said before a restore fails there.
+    let inplace = roots.inplace.clone();
+    let closed = tokio::task::spawn_blocking(move || {
+        inplace
+            .into_iter()
+            .filter(|folder| crate::paths::read_only(std::path::Path::new(folder)))
+            .collect::<Vec<_>>()
+    })
+    .await
+    .unwrap_or_default();
+    for path in closed {
+        found.push(
+            json!({"code": "roots_read_only", "quiet": true, "params": {"name": "RESTORE_INPLACE_ROOTS", "path": path}}),
+        );
     }
     if let Some(text) = parts.store.broken() {
         found.push(json!({"code": "config_broken", "params": {"text": text}}));

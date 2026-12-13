@@ -87,8 +87,9 @@ use self::metrics::labels;
 use self::plans::{delete_plan, plan_operation, plan_write_command, post_plan_dry_run, save_new_plan, save_plan};
 pub use self::plans::{plan_deleted, plan_saved, repo_urls};
 use self::snapshots::{
-    deletions_waiting, get_deletions, get_diff, get_download, get_find, get_ls, get_snapshots, post_adopt_snapshots,
-    post_forget_snapshots, post_keep_deletions, post_maintain, post_pin_snapshot, post_restore, post_unpin_snapshot,
+    deletions_waiting, get_deletions, get_diff, get_download, get_find, get_ls, get_restore_folders, get_snapshots,
+    post_adopt_snapshots, post_forget_snapshots, post_keep_deletions, post_maintain, post_pin_snapshot, post_restore,
+    post_restore_preview, post_unpin_snapshot,
 };
 #[cfg(test)]
 use self::snapshots::{download_name, name_matches};
@@ -130,8 +131,10 @@ const MAX_LOGIN_VALUE: usize = 1024;
 /// How long a read of the page waits for a repository held alone (a prune, a check, a
 /// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
-/// A restore of more paths than this at once is refused.
-pub const RESTORE_MAX_PATHS: usize = 100;
+/// How long the preview of a restore may take in all, like a search (FIND_TIME).
+const PREVIEW_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
+/// One preview of a restore at a time: it reads the files in place to compare them.
+static PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// Removing more operations than this at once is refused.
 pub const OPERATIONS_REMOVE_MAX: usize = 500;
 /// The IDs named one by one in the audit line of a removal; the rest are counted.
@@ -521,6 +524,8 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/repos/{repo}/find", get(get_find))
         .route("/api/v1/repos/{repo}/download", get(get_download))
         .route("/api/v1/repos/{repo}/restore", post(post_restore))
+        .route("/api/v1/repos/{repo}/restore/preview", post(post_restore_preview))
+        .route("/api/v1/restore/folders", get(get_restore_folders))
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
         .route("/api/v1/plans", post(save_new_plan))
         .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
@@ -671,7 +676,7 @@ async fn get_config(State(app): State<App>) -> Response {
     };
     let parts = &app.parts;
     let roots = &parts.store.roots;
-    data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "repo": roots.repo});
+    data["roots"] = json!({"backup": roots.backup, "restore": roots.restore, "inplace": roots.inplace, "repo": roots.repo});
     // Whether a plan can read its folders from snapshots: some ZFS or btrfs in BACKUP_ROOTS;
     // and what this install lacks to take and use one (its sandbox), "" when nothing.
     let (store, backup) = (Arc::clone(&parts.store), roots.backup.clone());

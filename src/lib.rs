@@ -44,6 +44,7 @@ pub mod random;
 pub mod rclone;
 pub mod recovery;
 pub mod restic;
+pub mod restoring;
 pub mod roles;
 pub mod rpo;
 pub mod scheduler;

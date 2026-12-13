@@ -49,7 +49,7 @@
 - **Dry run** of a plan before saving it: the files and the size a backup would take, folder by folder, counted with restic's own filters.
 - **Pinned snapshots** that no retention removes (for example "before the upgrade"), in the plan's repository and in its copies.
 - **Import** of a restic repository that is already in a storage: it becomes a plan, and its snapshots become the plan's when asked.
-- **Restore into a new folder** under `RESTORE_ROOTS`. Never over the files in place: root writes there, so a restore never overwrites.
+- **Restore into a new folder** under `RESTORE_ROOTS`, with a name proposed; and, where root sets `RESTORE_INPLACE_ROOTS`, **into a folder chosen or back where the files were**: keep, replace or roll back the files there, a preview first, the password again, a backup first, "Put back" for one file, hooks around.
 
 ## 5. Operations (done)
 

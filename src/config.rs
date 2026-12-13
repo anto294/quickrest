@@ -13,8 +13,10 @@
 //! over can send any configuration):
 //!
 //! - BACKUP_ROOTS: the folders a plan may back up;
-//! - RESTORE_ROOTS: the folders a restore may write into (always a new subfolder, never
-//!   over existing files);
+//! - RESTORE_ROOTS: the folders a restore may make a new folder in (never over existing
+//!   files);
+//! - RESTORE_INPLACE_ROOTS: the folders a restore may write over what is there (back
+//!   where the files were, or into a folder chosen there);
 //! - REPO_ROOTS: the folders a local storage may live in.
 //!
 //! Unset means none. Paths are compared once cleaned, and again, at run time, as real paths
@@ -74,6 +76,8 @@ const MAX_STATE_COPIES: i64 = 365;
 const MAX_EMAIL: usize = 254;
 /// When to notify.
 const NOTIFY_ON: &[&str] = &["failure", "always", "never"];
+/// The hooks of a plan, as its document names them (the order of Hooks).
+const HOOK_KEYS: [&str; 5] = ["before", "after", "failure", "restore_before", "restore_after"];
 /// The modes of the page ("" until one is chosen).
 const UI_MODES: &[&str] = &["", "basic", "advanced"];
 /// The languages of the notifications (those of the page).
@@ -240,7 +244,7 @@ fn normalize(path: &str) -> String {
 // ---------------------------
 //   parse_roots
 // ---------------------------
-/// The folders of BACKUP_ROOTS, RESTORE_ROOTS or REPO_ROOTS (by ":" or spaces): absolute, cleaned, without repeats.
+/// The folders of a roots variable (BACKUP_ROOTS, RESTORE_ROOTS...), by ":" or spaces: absolute, cleaned, without repeats.
 ///
 /// "/" stands for every path: allowed, since the administrator sets it in the
 /// environment, but never a default.
@@ -280,13 +284,15 @@ pub fn within<S: AsRef<str>>(path: &str, roots: &[S]) -> bool {
 // ---------------------------
 //   Roots
 // ---------------------------
-/// The folders of BACKUP_ROOTS, RESTORE_ROOTS and REPO_ROOTS.
+/// The folders of BACKUP_ROOTS, RESTORE_ROOTS, RESTORE_INPLACE_ROOTS and REPO_ROOTS.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Roots {
     /// What a plan may back up.
     pub backup: Vec<String>,
-    /// Where a restore may write.
+    /// Where a restore may make a new folder.
     pub restore: Vec<String>,
+    /// Where a restore may write over what is there.
+    pub inplace: Vec<String>,
     /// Where a local repository may live.
     pub repo: Vec<String>,
 }
@@ -295,12 +301,13 @@ pub struct Roots {
 //   Roots impl
 // ---------------------------
 impl Roots {
-    /// Read the three variables.
+    /// Read the four variables.
     pub fn from_env(env: &Env) -> Self {
         let get = |name: &str| parse_roots(env.get(name).map(String::as_str));
         Self {
             backup: get("BACKUP_ROOTS"),
             restore: get("RESTORE_ROOTS"),
+            inplace: get("RESTORE_INPLACE_ROOTS"),
             repo: get("REPO_ROOTS"),
         }
     }
@@ -685,7 +692,8 @@ pub struct Remote {
 // ---------------------------
 //   Hooks
 // ---------------------------
-/// Names of programs of HOOKS_DIR run around a backup; empty for none.
+/// Names of programs of HOOKS_DIR run around a backup, and around a restore that puts
+/// files back where they were; empty for none.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct Hooks {
     /// Before the backup; its failure stops it.
@@ -694,6 +702,10 @@ pub struct Hooks {
     pub after: String,
     /// After a failed one.
     pub failure: String,
+    /// Before a restore in place (to stop what uses the files); its failure stops it.
+    pub restore_before: String,
+    /// After a restore in place, however it ended (to start it again).
+    pub restore_after: String,
 }
 
 // ---------------------------
@@ -1822,8 +1834,8 @@ pub fn plan_from_json(
             &*EMPTY
         }
     };
-    let mut hook_values = [String::new(), String::new(), String::new()];
-    for (index, key) in ["before", "after", "failure"].iter().enumerate() {
+    let mut hook_values: [String; HOOK_KEYS.len()] = Default::default();
+    for (index, key) in HOOK_KEYS.iter().enumerate() {
         match hooks_data.get(*key) {
             None => {}
             Some(Value::String(value)) if value.is_empty() => {}
@@ -1853,7 +1865,7 @@ pub fn plan_from_json(
             replicas.push(replica);
         }
     }
-    let [before, after, failure] = hook_values;
+    let [before, after, failure, restore_before, restore_after] = hook_values;
     let [excludes, iexcludes] = patterns;
     let plan = Plan {
         id: id.to_string(),
@@ -1894,7 +1906,13 @@ pub fn plan_from_json(
         low_priority: check.flag("low_priority", false),
         retention,
         forget,
-        hooks: Hooks { before, after, failure },
+        hooks: Hooks {
+            before,
+            after,
+            failure,
+            restore_before,
+            restore_after,
+        },
         retries: check.number("retries", 2, 0, MAX_RETRIES),
         retry_delay: check.number("retry_delay", 10, 1, MAX_RETRY_DELAY),
         replicas,
@@ -2348,6 +2366,7 @@ mod tests {
         Roots {
             backup: owned(backup),
             restore: owned(restore),
+            inplace: Vec::new(),
             repo: owned(repo),
         }
     }

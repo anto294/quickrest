@@ -4,8 +4,9 @@ Browsing what the backups hold, finding a lost file, comparing two backups, down
 restoring, testing restores, pinning and deleting snapshots.
 
 Who may do what: everyone sees the list of snapshots; **restorers** (and admins) browse their
-files, download and restore; **operators** pin and keep snapshots; deleting and unpinning are
-for **admins**, with the password again.
+files, download and restore (a restore over existing files asks for the password again);
+**operators** pin and keep snapshots; deleting and unpinning are for **admins**, with the
+password again.
 
 ## The list of snapshots
 
@@ -29,7 +30,9 @@ program) are listed with a note: the plan's retention leaves them alone.
 
 - **Download** a file, or a folder as a **zip** or **tar** archive (streamed by `restic dump`:
   nothing is written on the server);
-- **Restore** it ([below](#restore)).
+- **Restore** it, alone or with the other entries ticked ([below](#restore));
+- **Put back** it where it was, in one step ([below](#put-back-one-file)), where root opened
+  the restore over files.
 
 Folders with more than 5,000 entries show the first 5,000.
 
@@ -41,7 +44,7 @@ download its folder as an archive, or restore it.
 **Find a file** (on the plan's page, or from the dashboard): type a part of the name, in any
 case, or a pattern such as `*.pdf`; choose the plan. Every version the backups hold is listed,
 newest first, with its size, modification time, and the backups it is in ("in the backups from
-… to …"). Download or restore any version.
+… to …"). Download, restore or put back any version.
 
 The search stops early on too many matches or when it takes too long, and says so: type more
 of the name.
@@ -54,20 +57,107 @@ are listed.
 
 ## Restore
 
-A restore **always writes into a new folder**, under `RESTORE_ROOTS`; it never overwrites a
-file in place. Root writes there, so a restore must not be able to replace system files.
+Pick what to restore: a whole snapshot, a folder, a file, or several entries ticked (from
+Browse or Find). Then choose **where to**:
 
-1. Pick what to restore: a whole snapshot, a folder or a file (from Browse or Find).
-2. Choose **Into**: one of the folders of `RESTORE_ROOTS`.
-3. Name the **New folder** (it must not exist).
-4. **Restore**: an operation is queued; follow it in Activity.
+| Where to | What it does | Open when |
+| --- | --- | --- |
+| **A new folder** | writes into a folder that does not exist yet: nothing existing is touched. A name is proposed (`restore-<plan>-<date>-<time>`) | `RESTORE_ROOTS` is set (the packages use `/srv/quickrest/restore`) |
+| **A folder I choose** | writes into a folder of your choice, made if it is not there | the folder is inside `RESTORE_INPLACE_ROOTS` |
+| **Where they were** | puts the files back at the paths they were backed up from | those paths are inside `RESTORE_INPLACE_ROOTS`, and still among the folders the plan backs up |
 
-Then move what you need from the restore folder to its place yourself. Ownership and
-permissions are restored as they were.
+A new folder is restored at once. Ownership, permissions and times are restored as they were.
 
-> [!NOTE]
-> With no `RESTORE_ROOTS` set, nothing can be restored from the page: download instead, or set
-> it in `/etc/quickrest/env` (the packages use `/srv/quickrest/restore`).
+**The environment decides, not the page.** A restore over existing files is closed until root
+names the folders it may write in, in `/etc/quickrest/env` (or the container's environment),
+then restarts the service:
+
+```bash
+# Folders where a restore may write over existing files. Unset: only new folders.
+RESTORE_INPLACE_ROOTS=/srv/documents:/home
+```
+
+A choice that is closed is still shown, with the exact line to add.
+
+> [!IMPORTANT]
+> QuickRest writes a restore as root. Open `RESTORE_INPLACE_ROOTS` only on folders whose
+> contents you would let a restorer replace, and prefer folders that only trusted people can
+> change: see [what stays closed](#what-stays-closed).
+
+### Without the whole path
+
+Into a folder (new or chosen), what you picked lands **by its name**: restoring
+`/srv/documents/invoices` into `/srv/restore/x` gives `/srv/restore/x/invoices`. Turn on
+**Keep the whole path** to have `/srv/restore/x/srv/documents/invoices` instead. Entries picked
+from different folders always keep their whole path, so that two of the same name cannot mix.
+
+### Files already there
+
+For a folder you choose and for **Where they were**:
+
+| Choice | Existing files | Files the backup does not hold |
+| --- | --- | --- |
+| **Keep them** | never touched: only what is missing is written | stay |
+| **Replace the older** | replaced when the one in the backup is newer | stay |
+| **Replace the changed** | replaced when they differ from the backup (the content is compared, not only the date) | stay |
+| **Roll back** (only where they were) | replaced when they differ | **deleted** |
+
+A **rollback** makes the chosen folders what they were at the time of the backup, like going
+back to a snapshot of a filesystem. It deletes only inside the folders chosen, and never what
+the plan leaves out of its backups: files matching its exclusions, cache folders, files over
+its size limit, other filesystems when the plan stays on one. When an exclusion cannot be
+followed safely (a pattern that says what to include again, or wildcards in the path of the
+folder itself), the rollback is refused and says so: choose **Replace the changed**, or roll
+back a folder further down.
+
+### The preview
+
+Before anything is written over files, **Preview** shows what the restore would do: how many
+files would be added, replaced, deleted and left as they are, the first 200 by name, the data
+to write and the space free there. Nothing is written by a preview. The restore button
+appears only after it, and any change of a choice asks for a new one. A restore that would not
+fit in the free space is not offered.
+
+A preview of a very large restore may stop after 90 seconds: it then says its numbers are
+partial, and asks you to agree before going on. A new folder can be previewed too.
+
+### Safeguards of a restore over files
+
+- **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a
+  second admin who sees where the restore writes and how.
+- **Back up first** (ticked): the plan backs up the files as they are now before anything is
+  written, so the restore itself can be undone from that snapshot. If that backup fails,
+  nothing is restored.
+- **No backup of the same plan runs meanwhile**: it waits for the restore to end, so no
+  snapshot holds files half written.
+- **Only under what the plan backs up now**, for **Where they were**: a path the plan no longer
+  reads is restored into a folder instead.
+- **Hooks**: a plan may run a program [before and after](databases-snapshots-hooks.md#hooks) a
+  restore in place, for example to stop a service and start it again.
+- **The audit log** names who asked, the snapshot, where it writes and what happens to the
+  files there.
+
+### Put back one file
+
+**Put back**, beside a file or folder in Browse and in Find, opens the restore on **Where they
+were** and **Replace the changed**. For a single file, **Keep the current file beside it**
+(ticked) first renames the file in place to `name.before-restore-<date>`, so both versions are
+there afterwards; if the restore then writes nothing there, the file takes its name again. The preview and the password are asked as for any restore over files.
+
+### What stays closed
+
+- With no `RESTORE_ROOTS` and no `RESTORE_INPLACE_ROOTS`, nothing can be restored from the
+  page: download instead.
+- The packaged service keeps `/etc`, `/usr` and `/boot` read-only for itself: a restore over
+  files there is refused even when `RESTORE_INPLACE_ROOTS` names them (Settings, System says
+  so). Restore such files into a folder and move them by hand.
+- A plan of a database or of a storage is restored into a folder, never "where it was".
+- A folder is never made, and a file never set aside, through a link that leads outside
+  `RESTORE_INPLACE_ROOTS`. restic replaces a link that stands where the backup holds a folder
+  by a real folder: it does not write through it. One case is not closed: someone who can
+  change a folder being restored could swap a folder for a link at the very moment root writes
+  there. If the folders you open belong to people you would not trust with that, restore into
+  a new folder instead.
 
 ### Restore a database
 

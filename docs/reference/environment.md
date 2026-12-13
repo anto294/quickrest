@@ -16,19 +16,22 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 | Variable | Default | Meaning |
 |---|---|---|
 | `BACKUP_ROOTS` | none (packages: `/etc:/home:/root:/srv:/opt`; image: `/source`) | folders a plan may back up, separated by `:` or spaces. Unset: nothing |
-| `RESTORE_ROOTS` | none (packages: `/srv/quickrest/restore`; image: `/restore`) | folders a restore may write into (always into a new folder) |
+| `RESTORE_ROOTS` | none (packages: `/srv/quickrest/restore`; image: `/restore`) | folders a restore may make a new folder in: nothing existing is written over there |
+| `RESTORE_INPLACE_ROOTS` | none | folders where a restore may write over existing files: into a folder of one's choice inside them, or back where the files were. Unset: only new folders. See [Restore](../guide/restore.md#restore) |
 | `REPO_ROOTS` | none (packages: `/srv/quickrest/repositories`; image: `/repositories`) | folders a local storage may be in |
 | `CONFIG_DIR` | `/config` (packages: `/var/lib/quickrest`) | configuration, secrets, history, cache, copies of the state |
-| `HOOKS_DIR` | `hooks/` in `CONFIG_DIR` | programs a plan may run before or after a backup (root's, not writable by others) |
+| `HOOKS_DIR` | `hooks/` in `CONFIG_DIR` | programs a plan may run before or after a backup, or a restore in place (root's, not writable by others) |
 | `STAGING_DIR` | `staging/` in `CONFIG_DIR` | local copies of the storage folders that plans back up (as large as those folders; give it a folder of its own) |
 | `CACHE_DIR` | `cache/` in `CONFIG_DIR` | restic's cache |
 | `RESTIC_HOME` | `home/` in `CONFIG_DIR` | the home of restic, rclone and ssh (`known_hosts` for the SFTP storages without a host key of their own) |
 | `ENGINE_BIN` | `quickrest-engine` next to `quickrest` (packages: `/usr/libexec/quickrest/quickrest-engine`) | the engine: an absolute path, root's |
 | `BACKUP_HOST` | the machine's host name | the host name written in the snapshots |
 
-A folder of `RESTORE_ROOTS` or `REPO_ROOTS` (or one above it) that another user can change
-lets that user make root write anywhere: QuickRest names such folders at the start, in the
-log and in Settings → System.
+A folder of `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS` or `REPO_ROOTS` (or one above it) that
+another user can change lets that user make root write anywhere: QuickRest names such folders
+at the start, in the log and in Settings → System. It also names a folder of
+`RESTORE_INPLACE_ROOTS` that the service cannot write: the packaged service keeps `/etc`,
+`/usr` and `/boot` read-only for itself, so a restore over the files there is refused.
 
 ## Web server
 

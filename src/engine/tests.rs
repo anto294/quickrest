@@ -1062,7 +1062,190 @@ async fn restores_into_a_new_folder() {
         json!({"snapshot": "latest", "paths": ["/a*"], "root": root, "name": "x"}),
     )
     .await;
-    assert_eq!(pattern.error_code().as_deref(), Some("restore_path_invalid"));
+    // A name with pattern characters is asked for as itself; the snapshot holds none such.
+    assert_eq!(pattern.error_code().as_deref(), Some("restore_nothing"));
+}
+
+#[tokio::test]
+async fn restores_over_the_files_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let docs = dir.path().join("data/docs");
+    let shown = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    let read = |name: &str| std::fs::read_to_string(docs.join(name)).unwrap_or_default();
+    std::fs::write(docs.join("b.txt"), "second").unwrap();
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["excludes"] = json!(["*.tmp"]);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let backup = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(backup.status(), SUCCESS, "{:?}", backup.with_log());
+    let first = backup.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+    // Since then: a file rewritten, one removed, one added, one the plan leaves out.
+    std::fs::write(docs.join("a.txt"), "changed").unwrap();
+    std::fs::remove_file(docs.join("b.txt")).unwrap();
+    std::fs::write(docs.join("new.txt"), "new").unwrap();
+    std::fs::write(docs.join("scratch.tmp"), "left out").unwrap();
+    let ask = |paths: Value, extra: Value| {
+        let mut data = json!({"snapshot": first, "paths": paths, "into": "in_place"});
+        data.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        data
+    };
+    // Keeping what is there: only the missing file comes back.
+    let op = run(&engine, RESTORE, &repo, None, ask(json!([docs]), json!({"existing": "keep"}))).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(
+        (read("a.txt"), read("b.txt"), read("new.txt")),
+        ("changed".into(), "second".into(), "new".into())
+    );
+    let summary = op.row().summary.unwrap();
+    assert_eq!((&summary["into"], &summary["existing"]), (&json!("in_place"), &json!("keep")));
+    // One file put back, the one in place kept beside it.
+    let one = ask(
+        json!([docs.join("a.txt")]),
+        json!({"existing": "replace", "keep_current": true}),
+    );
+    let op = run(&engine, RESTORE, &repo, None, one).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(read("a.txt"), "hello");
+    let kept = op.row().summary.unwrap()["kept"][0].as_str().unwrap().to_string();
+    assert!(
+        kept.starts_with(&format!("{}.before-restore-", shown(&docs.join("a.txt")))),
+        "{kept}"
+    );
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "changed");
+    // A rollback, with a backup first: what the snapshot does not hold is deleted, what
+    // the plan leaves out is not, and the backup made first can bring the rest back.
+    std::fs::write(docs.join("a.txt"), "changed again").unwrap();
+    let rollback = ask(json!([docs]), json!({"existing": "rollback", "backup_first": true}));
+    let op = run(&engine, RESTORE, &repo, None, rollback).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!((read("a.txt"), read("b.txt")), ("hello".into(), "second".into()));
+    assert!(!docs.join("new.txt").exists() && !std::path::Path::new(&kept).exists());
+    assert_eq!(read("scratch.tmp"), "left out");
+    let summary = op.row().summary.unwrap();
+    assert_eq!(summary["files_deleted"], 2, "{summary}");
+    let before = summary["backup_snapshot"].as_str().unwrap().to_string();
+    assert_ne!(before, first);
+    let undo = json!({"snapshot": before, "paths": [docs], "into": "in_place", "existing": "rollback"});
+    let op = run(&engine, RESTORE, &repo, None, undo).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!((read("a.txt"), read("new.txt")), ("changed again".into(), "new".into()));
+    // Only inside what the plan backs up; and nothing found is a failure, not a success.
+    let outside = ask(json!([dir.path().join("inplace/x")]), json!({}));
+    assert_eq!(
+        run(&engine, RESTORE, &repo, None, outside).await.error_code().as_deref(),
+        Some("restore_outside_plan")
+    );
+    let none = ask(json!([docs.join("never-there.txt")]), json!({"existing": "replace"}));
+    assert_eq!(
+        run(&engine, RESTORE, &repo, None, none).await.error_code().as_deref(),
+        Some("restore_nothing")
+    );
+    // A file that is there but not in the snapshot: set aside, then back in its place,
+    // since nothing was restored over it.
+    let absent = ask(
+        json!([docs.join("new.txt")]),
+        json!({"existing": "replace", "keep_current": true}),
+    );
+    let op = run(&engine, RESTORE, &repo, None, absent).await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_nothing"), "{:?}", op.with_log());
+    assert_eq!(read("new.txt"), "new");
+    assert!(op.row().summary.unwrap().get("kept").is_none());
+    let beside = std::fs::read_dir(&docs).unwrap().flatten();
+    assert!(
+        !beside
+            .into_iter()
+            .any(|e| e.file_name().to_string_lossy().starts_with("new.txt.before-restore-"))
+    );
+    // Into a folder chosen, straight into it, over what it holds.
+    let folder = dir.path().join("inplace/back/here");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("a.txt"), "old copy").unwrap();
+    let into = |existing: &str| {
+        json!({"snapshot": first, "paths": [docs.join("a.txt"), docs.join("b.txt")], "into": "folder", "folder": folder,
+            "existing": existing, "full_paths": false})
+    };
+    let op = run(&engine, RESTORE, &repo, None, into("keep")).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let held = |name: &str| std::fs::read_to_string(folder.join(name)).unwrap_or_default();
+    assert_eq!((held("a.txt"), held("b.txt")), ("old copy".into(), "second".into()));
+    let op = run(&engine, RESTORE, &repo, None, into("replace")).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(held("a.txt"), "hello");
+    let elsewhere = json!({"snapshot": first, "paths": [docs], "into": "folder", "folder": dir.path().join("restore/x")});
+    assert_eq!(
+        run(&engine, RESTORE, &repo, None, elsewhere).await.error_code().as_deref(),
+        Some("restore_outside_inplace")
+    );
+}
+
+#[tokio::test]
+async fn a_restore_in_place_runs_its_hooks_and_holds_the_backups() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let docs = dir.path().join("data/docs");
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let log = dir.path().join("hooks.log");
+    let script = |name: &str, body: &str| {
+        let path = hooks.join(name);
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\necho \"$QUICKREST_EVENT $QUICKREST_ERROR\" >> {}\n{body}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    script("note.sh", "");
+    script("slow.sh", "sleep 1");
+    script("fail.sh", "exit 3");
+    let backup = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let first = backup.row().summary.unwrap()["snapshot_id"].as_str().unwrap().to_string();
+    let set_hooks = async |before: &str| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["hooks"] = json!({"restore_before": before, "restore_after": "note.sh"});
+        store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    let restore = json!({"snapshot": first, "paths": [docs], "into": "in_place", "existing": "replace"});
+    // Both hooks run around the restore; a backup of the plan asked meanwhile waits for its end.
+    set_hooks("slow.sh").await;
+    std::fs::write(docs.join("a.txt"), "changed").unwrap();
+    let restoring = engine.submit(RESTORE, &repo, None, "manual", restore.clone()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let waiting = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    restoring.finished().await;
+    waiting.finished().await;
+    assert_eq!(restoring.status(), SUCCESS, "{:?}", restoring.with_log());
+    assert_eq!(waiting.status(), SUCCESS, "{:?}", waiting.with_log());
+    assert!(waiting.row().started.unwrap() >= restoring.row().ended.unwrap());
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "hello");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "restore_before \nrestore_after \n");
+    // A failing hook before stops the restore with nothing written; the one after still runs.
+    set_hooks("fail.sh").await;
+    std::fs::write(docs.join("a.txt"), "changed").unwrap();
+    std::fs::write(&log, "").unwrap();
+    let op = run(&engine, RESTORE, &repo, None, restore.clone()).await;
+    assert_eq!(op.error_code().as_deref(), Some("hook_failed"));
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "changed");
+    let said = std::fs::read_to_string(&log).unwrap();
+    assert!(
+        said.starts_with("restore_before \nrestore_after fail.sh exited with code 3"),
+        "{said}"
+    );
+    // A restore into a new folder is not the plan's files: no hook.
+    std::fs::write(&log, "").unwrap();
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let new = json!({"snapshot": first, "paths": [docs], "root": root, "name": "n1"});
+    assert_eq!(run(&engine, RESTORE, &repo, None, new).await.status(), SUCCESS);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
 }
 
 #[tokio::test]

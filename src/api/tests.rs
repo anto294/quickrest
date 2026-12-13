@@ -770,6 +770,137 @@ async fn repositories_plans_and_operations() {
         );
     }
     assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/restore", &[], "{}").await.0, 404);
+    // Over the files in place: previewed with nothing written, then asked with the password again.
+    let (restore_path, preview_path) = (
+        format!("/api/v1/repos/{id}/restore"),
+        format!("/api/v1/repos/{id}/restore/preview"),
+    );
+    let extra = format!("{data}/extra.txt");
+    std::fs::write(&file, "changed").unwrap();
+    std::fs::write(&extra, "new").unwrap();
+    let back = json!({"snapshot": snapshot, "paths": [data], "into": "in_place", "existing": "rollback"}).to_string();
+    let (status, _, body) = call(socket, "POST", &preview_path, &[], &back).await;
+    let seen = parsed(&body);
+    assert_eq!(status, 200, "{seen}");
+    assert_eq!(
+        (&seen["replace"], &seen["delete"], &seen["add"]),
+        (&json!(1), &json!(2), &json!(0)),
+        "the file rewritten, and the two the snapshot does not hold: {seen}"
+    );
+    assert_eq!(
+        (&seen["bytes"], &seen["partial"], &seen["truncated"]),
+        (&json!(7), &json!(false), &json!(false))
+    );
+    assert!(seen["free"].as_u64().is_some_and(|free| free > 0));
+    let changes = seen["changes"].as_array().unwrap();
+    assert!(changes.contains(&json!({"action": "replace", "path": file})), "{seen}");
+    assert!(changes.contains(&json!({"action": "delete", "path": extra})), "{seen}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed", "a preview writes nothing");
+    assert!(std::path::Path::new(&extra).exists());
+    // A preview of a new folder makes no folder, and no operation.
+    let fresh =
+        json!({"snapshot": snapshot, "paths": [file], "root": root, "name": "seen-only", "full_paths": false}).to_string();
+    let (status, _, body) = call(socket, "POST", &preview_path, &[], &fresh).await;
+    assert_eq!(
+        (status, parsed(&body)["add"].clone()),
+        (200, json!(1)),
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(!dir.path().join("restore/seen-only").exists());
+    assert_eq!(core.parts.engine.active_count(), 0);
+    let (status, _, body) = call(socket, "POST", &restore_path, &[], &back).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+    // What is refused is refused before the password is asked for, and in a preview too.
+    for (document, code) in [
+        (
+            json!({"snapshot": snapshot, "paths": ["/etc/passwd"], "into": "in_place"}),
+            "restore_outside_plan",
+        ),
+        (
+            json!({"snapshot": snapshot, "paths": [data], "into": "folder", "folder": "/etc"}),
+            "restore_outside_inplace",
+        ),
+        (
+            json!({"snapshot": snapshot, "paths": [data], "into": "folder", "folder": "x"}),
+            "restore_folder_invalid",
+        ),
+        (
+            json!({"snapshot": snapshot, "paths": [data], "into": "nowhere"}),
+            "restore_into_invalid",
+        ),
+        (
+            json!({"snapshot": snapshot, "paths": [data], "into": "in_place", "existing": "all"}),
+            "restore_existing_invalid",
+        ),
+        (
+            json!({"snapshot": snapshot, "paths": [data], "root": root, "name": "n", "existing": "rollback"}),
+            "restore_option_invalid",
+        ),
+        (
+            json!({"snapshot": "latest", "paths": [data], "into": "in_place", "backup_first": true}),
+            "restore_option_invalid",
+        ),
+        (
+            json!({"snapshot": snapshot, "paths": [data], "root": root, "name": "r1"}),
+            "restore_exists",
+        ),
+    ] {
+        for path in [&restore_path, &preview_path] {
+            let (status, _, body) = call(socket, "POST", path, &[(HEADER_REAUTH, "1")], &document.to_string()).await;
+            assert_eq!(
+                (status, parsed(&body)["error"].clone()),
+                (400, json!(code)),
+                "{path} {document}"
+            );
+        }
+    }
+    // A restorer may, with the password again; an operator may not even look.
+    let restorer = [(HEADER_ROLES, "restorer"), (HEADER_REAUTH, "1")];
+    for roles in ["viewer", "operator"] {
+        for path in [&restore_path, &preview_path] {
+            assert_eq!(
+                call(socket, "POST", path, &[(HEADER_ROLES, roles), (HEADER_REAUTH, "1")], &back)
+                    .await
+                    .0,
+                403
+            );
+        }
+        assert_eq!(
+            call(socket, "GET", "/api/v1/restore/folders", &[(HEADER_ROLES, roles)], "")
+                .await
+                .0,
+            403
+        );
+    }
+    // Replacing what differs deletes nothing: the files made since stay.
+    let replace = back.replace("rollback", "replace");
+    assert_eq!(call(socket, "POST", &restore_path, &restorer, &replace).await.0, 202);
+    idle(&core).await;
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "content");
+    std::fs::remove_file(&extra).unwrap();
+    let said = core.parts.logs.since(0).iter().any(|l| {
+        l.source == SOURCE_AUDIT
+            && l.text
+                .contains("over existing files (where they were, existing files: replace)")
+    });
+    assert!(said, "a restore over files is in the audit");
+    // The folders a restore may be sent to: names only, inside RESTORE_INPLACE_ROOTS.
+    let inplace = dir.path().join("inplace");
+    std::fs::create_dir_all(inplace.join("team")).unwrap();
+    std::fs::write(inplace.join("a-file"), "x").unwrap();
+    let (_, _, body) = call(socket, "GET", "/api/v1/restore/folders", &[(HEADER_ROLES, "restorer")], "").await;
+    assert_eq!(parsed(&body)["folders"], json!([data, inplace]));
+    let listed = format!("/api/v1/restore/folders?path={}", inplace.display());
+    let (_, _, body) = call(socket, "GET", &listed, &[], "").await;
+    assert_eq!(
+        (parsed(&body)["folders"].clone(), parsed(&body).get("files").cloned()),
+        (json!(["team"]), None)
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/restore/folders?path=/etc", &[], "").await.0, 400);
+    let (_, _, body) = call(socket, "GET", "/api/v1/config", &[], "").await;
+    assert_eq!(parsed(&body)["roots"]["inplace"], json!([data, inplace]));
     // Repository operations and a duplicate.
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/repos/{id}/stats"), &[], "").await.0,

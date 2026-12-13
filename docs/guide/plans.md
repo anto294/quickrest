@@ -167,8 +167,9 @@ A network or disk hiccup often passes: QuickRest tries again before reporting th
 ### Commands before and after (hooks)
 
 Programs from the hooks folder to run **before the backup** (its failure stops the backup),
-**after a backup** that went well, and **after a failure**. See
-[Hooks](databases-snapshots-hooks.md#hooks).
+**after a backup** that went well, and **after a failure**; and **before and after a restore
+in place**, which puts files back where they were (for example to stop a service and start it
+again). See [Hooks](databases-snapshots-hooks.md#hooks).
 
 ### Outside monitoring
 

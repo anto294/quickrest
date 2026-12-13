@@ -120,7 +120,12 @@ function findItem(planId, group) {
       el("div", { class: "find-version-text" },
         el("span", { text: folder ? t("find.folder_version") : t("find.version", { size: bytes(v.size || 0), time: v.mtime ? when(Date.parse(v.mtime) / 1000) : "—" }) }),
         el("small", { class: "muted", text: kept })),
-      el("div", { class: "row-actions" }, ...downloads, button(t("action.restore"), () => findRestore(planId, group.path, v.newest), "small", "restore")));
+      el("div", { class: "row-actions" }, ...downloads,
+        canPutBack(planId, group.path) ? button(t("action.put_back"), () => putBackDialog(planId, v.newest, group.path, !folder, () => {
+          closeDialog();
+          toast(t("find.restore_queued"), "ok");
+        }), "secondary small", "restore") : null,
+        button(t("action.restore"), () => findRestore(planId, group.path, v.newest), "small", "restore")));
   }));
   return el("li", { class: "find-item" },
     el("div", { class: "find-path" }, icon(folder ? "folder" : "file"),
@@ -129,7 +134,7 @@ function findItem(planId, group) {
     versions);
 }
 
-// Restore one path as a snapshot holds it, into a new folder.
+// Restore one path as a snapshot holds it: into a folder, or back where it was.
 function findRestore(planId, path, snap) {
   openDialog(t("find.restore_title", { name: path.slice(path.lastIndexOf("/") + 1) || path }), el("div", { class: "stack" },
     el("p", { class: "muted", text: t("find.restore_text", { time: snapTime(snap), path }) }),

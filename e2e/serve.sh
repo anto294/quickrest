@@ -1,6 +1,7 @@
 #!/bin/sh
 # Start a quickrest of its own for the end-to-end tests: an empty state under E2E_ROOT, a
-# folder with a file to back up, a folder for the repositories and one to restore into.
+# folder with a file to back up (where a restore may also write over files), a folder for
+# the repositories and one to restore into.
 # The account is a test one, set for this run only.
 set -eu
 root="${E2E_ROOT:?}"
@@ -11,6 +12,7 @@ exec env \
   CONFIG_DIR="$root/config" \
   BACKUP_ROOTS="$root/data" \
   RESTORE_ROOTS="$root/restore" \
+  RESTORE_INPLACE_ROOTS="$root/data" \
   REPO_ROOTS="$root/repos" \
   ENABLE_TLS=false \
   WEBUI_PORT="${E2E_PORT:?}" \

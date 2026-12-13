@@ -4,12 +4,13 @@
 
 use super::{
     ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, EXIT_OK, FIND_BATCH,
-    FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_USER, HashMap, HeaderMap, HeaderValue, IntoResponse, Json,
-    LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE,
-    RESTORE_MAX_PATHS, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value, append_only, clean_path,
-    error, header, header_name, history, json, latest_filter, query, read_json, read_repo, repo_plan, repo_target,
-    restic_error, snapshot_id, submit, utf8_percent_encode,
+    FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue,
+    IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, PREVIEW,
+    PREVIEW_TIME, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value,
+    append_only, blocking, clean_path, error, header, header_name, history, json, latest_filter, paths, query, read_json,
+    read_repo, repo_plan, repo_target, restic_error, snapshot_id, submit, utf8_percent_encode,
 };
+use crate::restoring::{self, Request};
 
 // ---------------------------
 //   get_snapshots
@@ -404,45 +405,220 @@ pub(super) fn shared_none() -> tokio::sync::OwnedRwLockReadGuard<()> {
 }
 
 // ---------------------------
+//   restore_asked
+// ---------------------------
+/// The restore a request asks of a repository, checked against the roots and the plan as
+/// they are now (nothing made); else the answer to give.
+async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request, Response> {
+    let config = parts.store.config();
+    let Some(repo) = config.repo(id) else {
+        return Err(error(404, "not_found"));
+    };
+    let request = Request::parse(&read_json(body)?).map_err(|code| error(400, code))?;
+    let (asked, plan, roots) = (request.clone(), config.plan(&repo.plan).cloned(), parts.store.roots.clone());
+    match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await? {
+        Ok(_) => Ok(request),
+        Err(err) => Err(error(400, err.code)),
+    }
+}
+
+// ---------------------------
 //   post_restore
 // ---------------------------
-/// Queue a restore of paths of a snapshot into a new folder (root of RESTORE_ROOTS, name).
-pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+/// Queue a restore of paths of a snapshot (restoring.rs): into a new folder, into a
+/// folder chosen, or back where the files were.
+///
+/// One that may write over files needs the password again: the gateway checks one sent
+/// with any request and says so in HEADER_REAUTH (and, with four eyes on, has another
+/// admin approve the very request first).
+pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     let parts = &app.parts;
-    if parts.store.config().repo(&id).is_none() {
-        return error(404, "not_found");
-    }
-    let data = match read_json(&body) {
-        Ok(data) if data.is_object() => data,
-        Ok(_) => return error(400, "invalid_document"),
+    // Refused here and now; the engine checks it all again when it runs.
+    let request = match restore_asked(parts, &id, &body).await {
+        Ok(request) => request,
         Err(response) => return response,
     };
-    let Some(snapshot) = snapshot_id(data.get("snapshot").and_then(Value::as_str)) else {
-        return error(400, "snapshot_invalid");
-    };
-    let raw = data.get("paths").and_then(Value::as_array).cloned().unwrap_or_default();
-    if raw.is_empty() || raw.len() > RESTORE_MAX_PATHS {
-        return error(400, "restore_paths_invalid");
+    if request.writes_over() {
+        if headers.get(HEADER_REAUTH).is_none_or(|v| v != "1") {
+            return error(403, "reauth_required");
+        }
+        let name = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
+        parts.logs.add(
+            SOURCE_AUDIT,
+            &format!(
+                "Restore of snapshot {} of {name} over existing files ({}, existing files: {}) asked by {:?}: {}",
+                request.snapshot,
+                if request.in_place() {
+                    "where they were"
+                } else {
+                    "into a folder"
+                },
+                request.existing.name(),
+                header_name(&headers, HEADER_USER),
+                crate::text::one_line(&request.shown()),
+            ),
+        );
     }
-    let paths: Option<Vec<String>> = raw.iter().map(|p| p.as_str().and_then(clean_path)).collect();
-    let Some(paths) = paths else {
-        return error(400, "path_invalid");
+    submit(parts, RESTORE, &id, None, request.document()).await
+}
+
+// ---------------------------
+//   post_restore_preview
+// ---------------------------
+/// What a restore would do, with nothing written (restic's dry run): how many files it
+/// would add, replace, delete and leave, the bytes it would write and the bytes free where
+/// it writes, and the first LS_LIMIT changes as {action, path}.
+///
+/// One at a time, within PREVIEW_TIME: a preview stopped there says so (partial), with
+/// what it had counted.
+pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let request = match restore_asked(parts, &id, &body).await {
+        Ok(request) => request,
+        Err(response) => return response,
     };
-    let (Some(root), Some(name)) = (
-        data.get("root").and_then(Value::as_str),
-        data.get("name").and_then(Value::as_str),
-    ) else {
-        return error(400, "invalid_document");
+    let target = match repo_target(parts, &id).await {
+        Ok(target) => target,
+        Err(response) => return response,
     };
-    if !parts.store.roots.restore.iter().any(|r| r == root) {
-        return error(400, "restore_outside_roots");
+    let Ok(_one) = PREVIEW.try_acquire() else {
+        return error(409, "preview_busy");
+    };
+    let config = parts.store.config();
+    let plan_id = repo_plan(parts, &id);
+    let (asked, plan, roots) = (request.clone(), config.plan(&plan_id).cloned(), parts.store.roots.clone());
+    let runs = match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await {
+        Ok(Ok(runs)) => runs,
+        Ok(Err(err)) => return error(400, err.code),
+        Err(response) => return response,
+    };
+    let _shared = match read_repo(parts, &id).await {
+        Ok(shared) => shared,
+        Err(busy) => return busy,
+    };
+    let deadline = tokio::time::Instant::now() + PREVIEW_TIME;
+    let mut seen = Preview::default();
+    let mut partial = false;
+    for run in &runs {
+        let args = run.args(&request.snapshot, &plan_id, true);
+        let cancel = CancellationToken::new();
+        let mut on_json = |data: &Value| seen.line(data, &run.target);
+        let work = parts
+            .restic
+            .run(&target, &args, Some(&mut on_json), None, None, false, &cancel);
+        match tokio::time::timeout_at(deadline, work).await {
+            Ok(Ok(outcome)) if outcome.exit_code == EXIT_OK => {}
+            Ok(Ok(outcome)) => return restic_error("restic_failed", &outcome.error_text()),
+            Ok(Err(err)) => return restic_error(&err.code, &err.text),
+            Err(_) => {
+                cancel.cancel();
+                partial = true;
+                break;
+            }
+        }
     }
-    // Refused here and now; the engine checks it again where it makes the folder.
-    if !crate::paths::restore_name(name.trim()) {
-        return error(400, "restore_name_invalid");
+    let folder = std::path::PathBuf::from(runs.first().map(|r| r.target.clone()).unwrap_or_default());
+    let free = blocking(move || paths::free_space(&folder)).await.ok().flatten();
+    Json(json!({
+        "add": seen.add,
+        "replace": seen.replace,
+        "delete": seen.delete,
+        "same": seen.same,
+        "bytes": seen.bytes,
+        "free": free,
+        "changes": seen.changes,
+        "truncated": seen.truncated,
+        "partial": partial,
+    }))
+    .into_response()
+}
+
+// ---------------------------
+//   Preview
+// ---------------------------
+/// What the dry runs of a restore said so far.
+#[derive(Default)]
+struct Preview {
+    /// Files and folders that would be made.
+    add: u64,
+    /// Files whose content or metadata would be written again.
+    replace: u64,
+    /// Files and folders that would be deleted.
+    delete: u64,
+    /// Files left as they are.
+    same: u64,
+    /// The bytes that would be written.
+    bytes: u64,
+    /// The first changes, each {action, path}.
+    changes: Vec<Value>,
+    /// Whether there were more changes than LS_LIMIT.
+    truncated: bool,
+}
+
+// ---------------------------
+//   Preview impl
+// ---------------------------
+impl Preview {
+    /// Take one line of a dry run that writes into target.
+    ///
+    /// restic names what it would restore from the folder it starts from, and what it would
+    /// delete by its whole path. It says "restored" of every folder on the way, there or
+    /// not, since it writes their owner and times again: a folder that is there is not a
+    /// change worth showing, and is left out.
+    fn line(&mut self, data: &Value, target: &str) {
+        let text = |key: &str| data.get(key).and_then(Value::as_str).unwrap_or_default();
+        match text("message_type") {
+            "summary" => self.bytes += data.get("bytes_restored").and_then(Value::as_u64).unwrap_or(0),
+            "verbose_status" => {
+                let item = text("item");
+                let path = if text("action") == "deleted" {
+                    item.to_string()
+                } else {
+                    format!("{}/{}", target.trim_end_matches('/'), item.trim_start_matches('/'))
+                };
+                let action = match text("action") {
+                    "restored" if paths::real_folder(&path) => return,
+                    "restored" => {
+                        self.add += 1;
+                        "add"
+                    }
+                    "updated" => {
+                        self.replace += 1;
+                        "replace"
+                    }
+                    "deleted" => {
+                        self.delete += 1;
+                        "delete"
+                    }
+                    _ => {
+                        self.same += 1;
+                        return;
+                    }
+                };
+                if self.changes.len() < LS_LIMIT {
+                    self.changes.push(json!({"action": action, "path": path}));
+                } else {
+                    self.truncated = true;
+                }
+            }
+            _ => {}
+        }
     }
-    let params = json!({"snapshot": snapshot, "paths": paths, "root": root, "name": name.trim()});
-    submit(parts, RESTORE, &id, None, params).await
+}
+
+// ---------------------------
+//   get_restore_folders
+// ---------------------------
+/// The folders in a folder of RESTORE_INPLACE_ROOTS (the roots themselves without
+/// "?path="), for the page's choice of where to restore: names only.
+pub(super) async fn get_restore_folders(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let roots = app.parts.store.roots.inplace.clone();
+    let path = self::query(&query, "path").to_string();
+    match blocking(move || paths::folders_in(&path, &roots)).await {
+        Ok(Ok(found)) => Json(found).into_response(),
+        Ok(Err(err)) => error(400, err.code),
+        Err(response) => response,
+    }
 }
 
 // ---------------------------

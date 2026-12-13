@@ -44,7 +44,7 @@ function newPlanDocument() {
     check_schedule: "0 5 1 * *",
     check_subset: "*/12",
     verify_schedule: "0 6 * * 0",
-    hooks: { before: "", after: "", failure: "" },
+    hooks: { before: "", after: "", failure: "", restore_before: "", restore_after: "" },
     retries: 2,
     retry_delay: 10,
     replicas: [],
@@ -615,7 +615,7 @@ function planSections(draft, isNew, picker = null) {
   // ones folded.
   const tags = textInput(draft.tags.join(", "), { oninput: (e) => (draft.tags = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)) });
   const health = secretInput(draft.healthcheck_set, { oninput: (e) => (draft.healthcheck_url = e.target.value) });
-  const hook = (key) => named(`hooks.${key}`, field(t(`plan.hook_${key}`), select(hooks, draft.hooks[key], { onchange: (e) => (draft.hooks[key] = e.target.value) })));
+  const hook = (key) => named(`hooks.${key}`, field(t(`plan.hook_${key}`), select(hooks, draft.hooks[key] || "", { onchange: (e) => (draft.hooks[key] = e.target.value) })));
   const retryCounts = [...new Set([0, 1, 2, 3, 5, 10, draft.retries])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.retry_times", { n }) : t("plan.retry_never")]);
   const delays = [...new Set([1, 5, 10, 15, 30, 60, 120, 240, draft.retry_delay])].sort((a, b) => a - b).map((n) => [n, minutes(n)]);
   const retryDelay = select(delays, draft.retry_delay, { onchange: (e) => (draft.retry_delay = Number(e.target.value)) });
@@ -641,7 +641,7 @@ function planSections(draft, isNew, picker = null) {
       named("healthcheck_url", field(t("plan.healthcheck_url"), health, t("plan.healthcheck_help"), true))),
     more(t("plan.section_hooks"), t("plan.hooks_help"),
       STATE.config.hooks.length
-        ? el("div", { class: "grid-fields" }, hook("before"), hook("after"), hook("failure"))
+        ? el("div", { class: "grid-fields" }, hook("before"), hook("after"), hook("failure"), hook("restore_before"), hook("restore_after"))
         : el("p", { class: "muted small", text: t("plan.no_hooks") })),
     more(t("plan.tags"), t("plan.tags_more_help"),
       named("tags", field(t("plan.tags"), tags, t("plan.tags_help")))));

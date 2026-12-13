@@ -95,7 +95,8 @@ A backup never restored is a hope. On the plan's page:
   them with the source; the plan then shows "Restorable · tested on …". It also runs weekly by
   default.
 - Or restore something yourself: **Snapshots → Browse**, pick a file, **Restore** into a new
-  folder under `RESTORE_ROOTS`. Nothing in place is ever overwritten.
+  folder under `RESTORE_ROOTS`: a name is proposed, and nothing in place is overwritten.
+  Putting files back where they were is closed until root opens it (`RESTORE_INPLACE_ROOTS`).
 
 See [Snapshots and restore](../guide/restore.md).
 

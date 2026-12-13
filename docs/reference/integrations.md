@@ -97,12 +97,13 @@ that copy it.
 
 ## Hooks
 
-Programs in the hooks folder, run by a plan before and after its backups. Rules, examples and
+Programs in the hooks folder, run by a plan before and after its backups, and around a
+restore that puts files back where they were. Rules, examples and
 when each runs: [Hooks](../guide/databases-snapshots-hooks.md#hooks). Their environment:
 
 | Variable | Value |
 |---|---|
-| `QUICKREST_EVENT` | `before`, `after` or `failure` |
+| `QUICKREST_EVENT` | `before`, `after`, `failure`, `restore_before` or `restore_after` |
 | `QUICKREST_PLAN_ID`, `QUICKREST_PLAN_NAME` | the plan |
 | `QUICKREST_REPO_NAME` | the repository |
 | `QUICKREST_OPERATION_ID` | the operation's number |

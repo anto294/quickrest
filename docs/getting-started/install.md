@@ -162,6 +162,9 @@ services:
 
 In the image the roots are already set: `BACKUP_ROOTS=/source`, `RESTORE_ROOTS=/restore`,
 `REPO_ROOTS=/repositories`, `CONFIG_DIR=/config`. Mount what to back up under `/source`.
+To let a restore put files back where they were, mount those folders read-write and name
+them in `RESTORE_INPLACE_ROOTS` (for example `/source/documents`); mounted read-only, as is
+safest for a backup, they can only be restored into `/restore`.
 
 - **Setup code:** `docker compose logs quickrest`.
 - **Time zone:** set `TZ`, or schedules run in UTC.

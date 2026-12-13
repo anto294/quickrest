@@ -16,7 +16,8 @@ convenience.
 | Test a storage or a repository, cancel an operation | | ✓ | | ✓ |
 | Pin a snapshot, keep snapshots waiting to be deleted | | ✓ | | ✓ |
 | Browse the files of snapshots, find, compare, download | | | ✓ | ✓ |
-| Restore (into a new folder in `RESTORE_ROOTS`) | | | ✓ | ✓ |
+| Restore into a new folder in `RESTORE_ROOTS` | | | ✓ | ✓ |
+| Restore over existing files in `RESTORE_INPLACE_ROOTS` (password again; a second admin with four eyes on) | | | ✓ | ✓ |
 | Create, change, delete plans and storages; settings | | | | ✓ |
 | Dry run, browse the machine's folders, the restic console | | | | ✓ |
 | Delete snapshots, unpin, maintenance of append-only storages | | | | ✓ |

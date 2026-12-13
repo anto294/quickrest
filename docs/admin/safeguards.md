@@ -42,6 +42,7 @@ Every **protected operation** waits for another admin's approval before it runs:
   configuration back;
 - deleting snapshots, unpinning one, making imported snapshots the plan's, maintenance of an
   append-only storage, the restic console's writes;
+- a restore that writes over existing files (into a folder chosen, or where the files were);
 - a change of a plan that makes it keep fewer snapshots, a shorter delay of deletions;
 - people, API tokens, single sign-on, turning four eyes off;
 - installing an update.

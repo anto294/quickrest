@@ -4,6 +4,17 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- A restore has three destinations, in one dialog: **a new folder** as before (a name is now proposed, so nothing must be typed), **a folder you choose** (browsed or typed, made if it is not there), and **where the files were**. The last two write over existing files and are closed until root names the folders allowed in `RESTORE_INPLACE_ROOTS` (unset by default; `RESTORE_ROOTS` still means new folders only). A choice that is closed is shown with the exact line to add to `/etc/quickrest/env`.
+- For the files already there: **keep them** (only what is missing is written), **replace the older**, **replace the changed** (the content is compared), or **roll back**: the folders chosen become what they were in the backup, and what the backup does not hold is deleted, as with a snapshot of a filesystem. A rollback never deletes what the plan leaves out of its backups (exclusions, cache folders, files over the size limit, other filesystems), and is refused when an exclusion cannot be followed safely.
+- A **preview** before anything is written over files: how many files would be added, replaced, deleted and left alone, the first by name, the data to write and the free space (`POST /api/v1/repos/{repo}/restore/preview`). The page offers the restore only after it, and not when it would not fit.
+- A restore over files asks for the **password again** (and a second admin with four eyes on), is audited with where it writes, **backs the plan up first** unless unticked so that it can be undone, and holds the plan's backups until it ends. In place, only paths the plan still backs up.
+- **Put back**, beside each file and folder in Browse and in Find: back where it was in one step. For a single file, the current one is kept beside it as `name.before-restore-<date>`.
+- Into a folder, what is chosen lands **by its name** (`folder/invoices`), not under its whole path (`folder/srv/documents/invoices`); **Keep the whole path** brings the old layout back, and the API keeps it by default (`full_paths`).
+- A plan can run a program **before and after a restore in place** (`restore_before`, `restore_after` in its hooks), for example to stop a service and start it again.
+- Settings, System shows `RESTORE_INPLACE_ROOTS`; the start names a folder of it that the service cannot write (the packaged service keeps `/etc`, `/usr` and `/boot` read-only), and a restore there is refused before it starts.
+
 ### Changed
 
 - The README's screenshots are in the dark theme, and its first lines say who QuickRest is meant for: everyone, from a single server to a company.
