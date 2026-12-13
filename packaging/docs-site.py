@@ -3,7 +3,7 @@
 
     packaging/docs-site.py OUT [OWNER/REPO]
 
-README.md becomes OUT/index.html; docs/*.md, SECURITY.md and CHANGELOG.md a page each.
+README.md becomes OUT/index.html; docs/*.md, SECURITY.md, CONTRIBUTING.md and CHANGELOG.md a page each.
 The Markdown is rendered by GitHub's own API (gh api markdown, the same HTML GitHub
 shows, already sanitized), then put in one template: a bar of the pages, a style sheet of
 the site's own and a Content Security Policy that allows no script at all. Links between
@@ -32,6 +32,7 @@ PAGES = [
     ("docs/architecture.md", "architecture.html", "Architecture"),
     ("docs/decisions.md", "decisions.html", "Decisions"),
     ("SECURITY.md", "security.html", "Security"),
+    ("CONTRIBUTING.md", "contributing.html", "Contributing"),
     ("docs/roadmap.md", "roadmap.html", "Roadmap"),
     ("CHANGELOG.md", "changelog.html", "Changes"),
 ]

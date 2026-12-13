@@ -16,6 +16,7 @@ on:
     paths:
       - README.md
       - SECURITY.md
+      - CONTRIBUTING.md
       - CHANGELOG.md
       - docs/**
       - packaging/docs-site.py

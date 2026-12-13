@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- CONTRIBUTING.md: how to propose a change and what it must meet (security first, tests with the code, the style of the Rust and of the page, docs in the same pull request).
 - Documentation site on GitHub Pages, next to the APT repository: the README, the documents of `docs/`, the security policy and the changes, one page each, rendered by GitHub as on the repository, with no script at all. Rebuilt with each release and each change of the documentation on main.
 - End-to-end test of the page (`e2e/`, CI job "End-to-end"): a quickrest of its own with the real engine, driven in Chrome as a newcomer would in basic mode: log in, a local storage, a plan with the global key set in its Where step, a backup now, the snapshot restored into a new folder and its file read on disk.
 

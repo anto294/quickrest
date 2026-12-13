@@ -193,6 +193,8 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 
 ## Development
 
+How to propose a change, and what it must meet: [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
