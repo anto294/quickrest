@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - The README's screenshots are in the dark theme, and its first lines say who QuickRest is meant for: everyone, from a single server to a company.
+- Where only single sign-on logs in, `POST /api/v1/login` answers `local_login_off` before it looks at the password, as Basic authentication already did: until now it checked the password first and said so only when it was right, which told a guess from the password and made the server hash passwords for anyone.
 
 ### Fixed
 

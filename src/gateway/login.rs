@@ -24,6 +24,11 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
     ) else {
         return error(400, "invalid_document");
     };
+    // Single sign-on only: no password is the way in, so none is checked. Nothing is told of a
+    // guess, and nobody makes the server hash passwords.
+    if !gateway.local_login() {
+        return error(403, "local_login_off");
+    }
     if gateway.logins.blocked(&address) {
         return error(429, "too_many_attempts");
     }
@@ -78,10 +83,6 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
             error(429, "code_locked")
         }
         Ok(Ok(Login::Right(who))) => {
-            if !gateway.local_login() {
-                // Single sign-on only: the password was right, but it is not the way in.
-                return error(403, "local_login_off");
-            }
             gateway.logins.succeeded(&address);
             gateway.audit(&who.audit_name(), &address, "Login");
             with_session(&gateway, who, json!({"ok": true}), secure)
