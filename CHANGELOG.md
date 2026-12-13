@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The engine's build is reproducible from any commit of QuickRest: Go stamped the commit of the checkout around restic's sources into the binary, so the same engine came out different at each commit, and nobody could rebuild a release's engine byte for byte from another one. It and its folder are also 0755 whatever the umask: under a umask of 002 (Debian's for users with a group of their own) they came out group-writable, and the core refused the engine. CI now fails if the engine carries version control information.
+
 ## [0.3.1] - 2026-12-13
 
 ### Added

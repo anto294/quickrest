@@ -9,7 +9,7 @@
 #
 # The restic source archive is checked against RESTIC_SHA256; every Go module against
 # go.sum and the Go checksum database. The build is reproducible: no paths, no build id,
-# no cgo, the pinned Go toolchain.
+# no version control stamp, no cgo, the pinned Go toolchain.
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -61,9 +61,14 @@ update() {
 build() {
     fetch_restic
     cp "$here/go.mod" "$here/go.sum" "$out/src/"
-    (cd "$out/src" && go build -trimpath -mod=readonly \
+    # -buildvcs=false: the sources sit inside QuickRest's own git checkout, whose commit Go
+    # would otherwise stamp in the binary, so the engine would change with every commit.
+    (cd "$out/src" && go build -trimpath -mod=readonly -buildvcs=false \
         -ldflags "-s -w -buildid= -X github.com/rclone/rclone/fs.VersionSuffix=" \
         -o "$out/quickrest-engine" ./cmd/restic)
+    # Its mode and its folder's are set, not left to the umask: the core refuses an engine
+    # that others may write, or that sits in a folder others may write.
+    chmod 0755 "$out" "$out/quickrest-engine"
     mkdir -p "$out/licenses"
     install -m 0644 "$out/src/LICENSE" "$out/licenses/restic.txt"
     install -m 0644 "$(cd "$out/src" && go list -m -f '{{.Dir}}' github.com/rclone/rclone)/COPYING" "$out/licenses/rclone.txt"

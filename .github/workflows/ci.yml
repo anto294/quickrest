@@ -209,6 +209,11 @@ jobs:
         run: engine/build.sh
       - name: Check that the build is reproducible
         run: |
+          # Nothing of this checkout's commit in it: the same sources give the same engine.
+          if go version -m target/engine/quickrest-engine | grep -q 'vcs\.'; then
+            echo "::error::the engine carries version control information"
+            exit 1
+          fi
           first="$(sha256sum < target/engine/quickrest-engine)"
           engine/build.sh
           test "$first" = "$(sha256sum < target/engine/quickrest-engine)"
