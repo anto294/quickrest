@@ -59,6 +59,26 @@ jobs:
       - name: Build and test
         run: cargo test --locked
 
+  # The releases are static binaries built with musl, whose C library lacks calls glibc
+  # has: code that only builds with glibc would be found at the release, after the tag.
+  static:
+    name: Static build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install the musl C toolchain
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - name: Check with the target of the releases
+        run: cargo check --locked --all-targets --target x86_64-unknown-linux-musl
+
   web:
     name: Web page scripts
     runs-on: ubuntu-latest

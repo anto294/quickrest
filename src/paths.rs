@@ -500,14 +500,7 @@ pub fn set_aside(path: &str, stamp: &str, roots: &[String]) -> Result<Option<Str
         return Ok(None);
     }
     let aside = format!("{path}.before-restore-{stamp}");
-    nix::fcntl::renameat2(
-        nix::fcntl::AT_FDCWD,
-        path,
-        nix::fcntl::AT_FDCWD,
-        aside.as_str(),
-        nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-    )
-    .map_err(|_| PathError::new("restore_keep_failed", path))?;
+    rename_new(path, &aside).map_err(|_| PathError::new("restore_keep_failed", path))?;
     Ok(Some(aside))
 }
 
@@ -517,14 +510,18 @@ pub fn set_aside(path: &str, stamp: &str, roots: &[String]) -> Result<Option<Str
 /// Undo set_aside after a restore that wrote nothing at path: the file kept as aside takes
 /// its name again, never over a file that is there now. Whether it went back.
 pub fn put_back_aside(aside: &str, path: &str) -> bool {
-    nix::fcntl::renameat2(
-        nix::fcntl::AT_FDCWD,
-        aside,
-        nix::fcntl::AT_FDCWD,
-        path,
-        nix::fcntl::RenameFlags::RENAME_NOREPLACE,
-    )
-    .is_ok()
+    rename_new(aside, path).is_ok()
+}
+
+// ---------------------------
+//   rename_new
+// ---------------------------
+/// Rename from to to, never over something that is there (RENAME_NOREPLACE): one step of
+/// the kernel, so nothing can take the name between a look and the rename. Asked of the
+/// kernel itself (rustix), since the C library of the static builds (musl) has no call for
+/// it in the nix crate.
+fn rename_new(from: &str, to: &str) -> rustix::io::Result<()> {
+    rustix::fs::renameat_with(rustix::fs::CWD, from, rustix::fs::CWD, to, rustix::fs::RenameFlags::NOREPLACE)
 }
 
 // ---------------------------
