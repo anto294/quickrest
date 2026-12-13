@@ -3,9 +3,10 @@
 Every way to install quickrest, what each one puts on the machine, and how to check what you
 downloaded. After installing, go on with [First steps](first-steps.md).
 
-> [!CAUTION]
-> quickrest is young (0.x). Keep another backup of anything you cannot afford to lose, made
-> by other means, and do not expose quickrest to a network you do not fully trust.
+> [!WARNING]
+> quickrest (0.x) is a work in progress, usable with reservations, and comes with no warranty.
+> Keep another backup of anything you cannot afford to lose, made by other means, and do not
+> expose quickrest to a network you do not fully trust.
 
 ## Choose a way
 

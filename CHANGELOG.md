@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Changed
 
+- quickrest is no longer described as pre-alpha under heavy development: it is a work in progress, usable with reservations, that comes with no warranty (the README, SECURITY.md, the install guide, the roadmap). The advice stays: keep another backup made by other means, and do not expose it to a network you do not trust.
 - The README's badges look as in the author's other projects: the release and the downloads in the same colour, the pulls with Docker's logo, the platform, CI and CodeQL, the stars last.
 - A new install refuses plain HTTP: the env file of the packages and the compose file now set `FORCE_HTTPS=true`, so `http://` on the port gets a page that moves the browser to `https://` and no login or API call is taken over it. An existing install keeps its own env file and is not changed: add `FORCE_HTTPS=true` to `/etc/quickrest/env` (or to the container's environment) and restart to get the same. Behind a reverse proxy that speaks plain HTTP to quickrest, the proxy must send `X-Forwarded-Proto: https` (Caddy and Traefik do by themselves).
 - A restore into a folder name that is not one (a path, `..`, an empty name) is refused when it is asked (400 `restore_name_invalid`), no longer queued to fail when it runs.

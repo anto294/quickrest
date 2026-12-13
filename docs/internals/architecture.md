@@ -1,6 +1,6 @@
 # Architecture
 
-> quickrest is under heavy development: this describes the current design, which may still change.
+> quickrest is a work in progress: this describes the current design, which may still change.
 
 ## One binary, two processes
 

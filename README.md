@@ -1,13 +1,11 @@
 # quickrest
 
-> [!CAUTION]
-> # 🚧 EARLY DEVELOPMENT: KEEP ANOTHER COPY OF WHAT MATTERS 🚧
+> [!WARNING]
+> **Work in progress: usable, with reservations.** quickrest (0.x) runs real restic repositories and is tried end to end on the storages named in [Storages](docs/guide/storages.md#tested-end-to-end), but few people use it yet, and the configuration, the API and the files it writes may still change between releases.
 >
-> **quickrest is young (0.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [Storages](docs/guide/storages.md#tested-end-to-end)), by few people. The configuration, the API and the files it writes **may still change between releases**.
->
+> - It comes with **no warranty**: you use it at your own risk, and the author takes no responsibility for lost data or any other damage (see the [license](LICENSE)).
 > - Keep another backup of anything you cannot afford to lose, made by other means.
-> - Do **not** expose it to a network you do not fully trust.
-> - Expect bugs, missing features and breaking changes between releases.
+> - Do not expose it to a network you do not fully trust.
 >
 > Feedback and bug reports are welcome.
 
@@ -16,7 +14,7 @@
 [![Docker pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fanto294.github.io%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
 [![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational?logo=linux&logoColor=white)](#install)
-[![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)](#quickrest)
+[![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-yellow)](#quickrest)
 [![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/anto294/quickrest/actions/workflows/codeql.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)

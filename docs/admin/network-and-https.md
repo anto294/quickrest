@@ -152,7 +152,7 @@ Set `WEBUI_TRUSTED_PROXIES` to the proxy's Docker network (for example `172.18.0
 address of Docker's gateway: limit the published port to one address, or use a firewall.
 
 > [!WARNING]
-> quickrest is young: do not expose it to the Internet. If people need it from outside, prefer
+> quickrest has not been audited: do not expose it to the Internet. If people need it from outside, prefer
 > a VPN (WireGuard, Tailscale: their addresses are already allowed) to a public proxy.
 
 ## Health check of the service
