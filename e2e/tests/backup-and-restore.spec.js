@@ -88,10 +88,13 @@ test("a file changed since its backup is put back where it was", async ({ page }
   await page.getByText("Documents", { exact: true }).first().click();
   await page.getByRole("button", { name: "Browse", exact: true }).click();
 
-  // Down to the folder of the file, then "Put back" on its row.
+  // Down to the folder of the file, then "Put back" on its row. Each folder is waited for
+  // in the path shown: two folders of the same name may follow each other.
   const snapshot = page.getByRole("dialog");
-  for (const part of docs.split("/").filter(Boolean)) {
+  const parts = docs.split("/").filter(Boolean);
+  for (const [depth, part] of parts.entries()) {
     await snapshot.locator("table.files").getByRole("button", { name: part, exact: true }).click();
+    await expect(snapshot.locator(".path-crumbs button")).toHaveCount(depth + 2);
   }
   await snapshot.getByRole("row", { name: /note\.txt/ }).getByRole("button", { name: "Put back" }).click();
   await expect(page.getByRole("heading", { name: "Put back note.txt" })).toBeVisible();
