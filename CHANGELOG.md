@@ -24,6 +24,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A hook installed with mode 0755, as the guide says, lost its execute permission at the next start of the service (the files of the configuration folder are closed to other users, and the owner's permission went with the others'): the plan then failed with an unknown hook. Only the group's and others' permissions are removed now.
 - Updating the `.deb` from 0.3.2 or older printed `dpkg: warning: unable to delete old directory '/etc/quickrest': Directory not empty`. Nothing was wrong or lost: the package no longer held the folder of the settings, only left it in place. The folder is the package's again.
 
+### Security
+
+- Backups from btrfs snapshots of a folder that belongs to someone who is not root (a home): its owner could put a folder of their own in place of `.quickrest-snapshots`, with links named as the next snapshots, and root then took the snapshot inside the folder a link pointed to and backed that folder up in place of the snapshot. The files of a folder only root could read went into the backup of the owner's folder, where whoever may restore that plan reads them. It needs a local account that owns a folder backed up from snapshots on btrfs, on the same filesystem as the folder aimed at, and a restore of that plan; found in a review, not known to have been used. `.quickrest-snapshots` is now used only if it is root's own folder with mode 0700 (never a link, never a folder somebody put there: the backup stops and says so), and what restic's namespace binds (a snapshot, a subvolume read as it is, a mount inside the folder) must be the very folder that was made, by its device and inode. ZFS was not concerned for its own snapshots (`.zfs` is the filesystem's).
+
 ## [0.3.3] - 2026-12-13
 
 ### Added

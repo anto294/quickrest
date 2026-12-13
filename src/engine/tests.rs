@@ -318,9 +318,10 @@ async fn backs_up_from_snapshots() {
     let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
     document["fs_snapshot"] = json!(true);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
-    // Left by a backup cut by a crash.
+    // Left by a backup cut by a crash, in the folder the service made (its own, closed).
     let left = data.join(crate::fssnap::SNAPSHOT_DIR).join(format!("quickrest-{plan}-7"));
     std::fs::create_dir_all(&left).unwrap();
+    std::fs::set_permissions(left.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::create_dir_all(pool.join(format!(".zfs/snapshot/quickrest-{plan}-6"))).unwrap();
 
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
@@ -386,6 +387,36 @@ async fn backs_up_from_snapshots() {
     // Staying on one filesystem: the ZFS dataset inside is not snapshotted.
     document["one_file_system"] = json!(true);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
+
+    // The owner of the folder puts a link, or a folder open to others, where the snapshots
+    // go: nothing is made through it, nothing in it is removed, and the backup says why.
+    let snapshots = data.join(crate::fssnap::SNAPSHOT_DIR);
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join(format!("quickrest-{plan}-3"))).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&snapshots).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &snapshots).unwrap();
+    let before = std::fs::read_to_string(bin.join("tools.log")).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"), "{:?}", op.with_log());
+    assert!(
+        op.row().error.unwrap().contains("is not a folder QuickRest made"),
+        "{:?}",
+        op.row()
+    );
+    assert!(elsewhere.join(format!("quickrest-{plan}-3")).is_dir());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("tools.log")).unwrap(),
+        before,
+        "no program was run"
+    );
+    std::fs::remove_file(&snapshots).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"), "{:?}", op.with_log());
+    std::fs::remove_dir(&snapshots).unwrap();
     std::fs::remove_file(bin.join("tools.log")).unwrap();
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
