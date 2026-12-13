@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The test of a REST storage passed with a wrong username or password: nothing asked the server for a login until the first backup failed. The server's refusal (401) now fails the test, whether the storage is marked append-only or not.
+- A REST storage marked append-only on a server that does delete was reported as "cannot tell" instead of "not append-only": restic's rest-server answers 200, not 404, to the deletion of a file that is not there, and only 404 was read as a server that deletes.
+
 ## [0.3.2] - 2026-12-13
 
 ### Added

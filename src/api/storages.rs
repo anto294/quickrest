@@ -102,8 +102,9 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
 // ---------------------------
 /// Whether a REST server refuses deletions as its storage says: append_only_refuted when it
 /// is marked append-only and deletes, append_only_unmarked when it refuses them unmarked
-/// (each retention would fail). A server that does not tell is the storage's failure only
-/// when marked.
+/// (each retention would fail). A server that refuses the login fails the test whatever the
+/// mark (nothing else here asks it for one: no repository may exist yet); one that does not
+/// tell is the storage's failure only when marked.
 pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
     let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
     let login = crate::appendonly::Login {
@@ -113,7 +114,7 @@ pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::conf
     match crate::appendonly::probe(&storage.location, &storage.ca_cert, &login).await {
         Ok(true) if !storage.append_only => Err(("append_only_unmarked".into(), String::new())),
         Ok(false) if storage.append_only => Err(("append_only_refuted".into(), String::new())),
-        Err(failure) if storage.append_only => Err(failure),
+        Err(failure) if storage.append_only || failure.0 == "storage_auth" => Err(failure),
         _ => Ok(()),
     }
 }

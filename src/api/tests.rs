@@ -2002,6 +2002,14 @@ async fn storage_append_only() {
     assert_eq!(test(deletes, true).await.1, "append_only_refuted");
     assert_eq!(test(odd.clone(), true).await.1, "append_only_unknown");
     assert_eq!(test(odd, false).await.0, "ok");
+    // What restic's rest-server answers when it deletes a file that is not there.
+    let (done, _) = crate::appendonly::tests::server(200).await;
+    assert_eq!(test(done.clone(), false).await.0, "ok");
+    assert_eq!(test(done, true).await.1, "append_only_refuted");
+    // A login the server refuses fails the test, marked or not.
+    let (locked, _) = crate::appendonly::tests::server(401).await;
+    assert_eq!(test(locked.clone(), false).await.1, "storage_auth");
+    assert_eq!(test(locked, true).await.1, "storage_auth");
     core.stop.cancel();
 }
 
