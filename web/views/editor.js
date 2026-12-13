@@ -358,9 +358,10 @@ function planSections(draft, isNew, picker = null) {
   let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
   // Snapshots of the filesystem: offered where BACKUP_ROOTS has ZFS or btrfs, or once set.
   // Where this install cannot take or use one (the service's sandbox, a container), the
-  // switch says what is missing and cannot be turned on: only off, if it was on.
+  // switch says what is missing and cannot be turned on: only off, if it was on. Basic mode
+  // leaves out a switch that could not be turned on.
   const snapshotProblem = STATE.config.snapshots_problem ? t(`error.${STATE.config.snapshots_problem}`) : "";
-  const snapshotToggle = STATE.config.snapshots_possible || draft.fs_snapshot
+  const snapshotToggle = (STATE.config.snapshots_possible && (advancedMode() || !snapshotProblem)) || draft.fs_snapshot
     ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
@@ -371,13 +372,14 @@ function planSections(draft, isNew, picker = null) {
     snapshotToggle,
     more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
       field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
-  // Filters choose among files: a dump has none.
-  const filters = more(t("plan.more_filters"), t("plan.more_filters_help"),
+  // Filters choose among files: a dump has none. Basic mode keeps the patterns and the caches;
+  // the rarer filters only once set.
+  const filters = more(t("plan.more_filters"), t(advancedMode() ? "plan.more_filters_help" : "plan.more_filters_help_basic"),
     named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
-    named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
-    named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
+    shownOption(!draft.iexcludes.length) && named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
+    shownOption(!draft.exclude_larger_than) && named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
     toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
-    toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
+    shownOption(!draft.one_file_system) && toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
   const presetPart = el("div", { class: "field wide" }, el("span", { text: t("plan.presets") }), presets, el("small", { class: "muted", text: t("plan.presets_help") }));
   // A dry run: what a backup of the folders and filters as they are now would take, counted
   // by the core without reading a file. Nothing is saved; the core checks the folders again.
@@ -471,8 +473,10 @@ function planSections(draft, isNew, picker = null) {
     drawKept();
   }, disabled: !isNew && !STATE.config.storages.length });
   const keyBox = el("div");
+  // The global key is the safe choice: basic mode shows a key of the plan's own only once set.
   const drawKey = () => {
     clear(keyBox);
+    if (!shownOption(!draft.own_key)) return;
     if (!isNew) {
       // Read only once made: named as every other field.
       keyBox.append(el("div", { class: "field" }, el("span", { text: t("where.key") }), el("small", { class: "muted", text: draft.own_key ? t("plan.own_key_set") : t("plan.global_key_used") })));
@@ -540,8 +544,9 @@ function planSections(draft, isNew, picker = null) {
   const rpo = select(objectives, draft.rpo_hours || 0, { onchange: (e) => (draft.rpo_hours = Number(e.target.value)) });
   const when_ = el("div", { class: "stack" },
     named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
-    toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
-    toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
+    // On by default and hardly ever turned off: basic mode shows them only once off.
+    shownOption(draft.run_missed) && toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
+    shownOption(draft.resume) && toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
     toggle(t("plan.low_priority"), Boolean(draft.low_priority), t("plan.low_priority_help"), (e) => (draft.low_priority = e.target.checked)),
     shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))),
     named("rpo_hours", field(t("plan.rpo"), rpo, t("plan.rpo_help"))));
@@ -770,7 +775,7 @@ async function planEditorPage(view, template = "") {
     [t("kind.prune"), draft.prune_schedule ? describeSchedule(draft.prune_schedule) : t("schedule.never")],
     [t("kind.check"), draft.check_schedule ? describeSchedule(draft.check_schedule) : t("schedule.never")],
     [t("kind.verify"), draft.verify_schedule ? describeSchedule(draft.verify_schedule) : t("schedule.never")],
-    [t("plan.own_key"), draft.own_key ? t("value.on") : t("value.off")],
+    shownOption(!draft.own_key) ? [t("plan.own_key"), draft.own_key ? t("value.on") : t("value.off")] : null,
   ]));
   // Forward only past steps that have what they need: the first one missing something stays.
   const show = (index) => {
