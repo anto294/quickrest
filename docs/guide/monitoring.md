@@ -106,8 +106,8 @@ What is notified:
 
 | Event | Urgent |
 |---|---|
-| An operation failed, or completed with warnings | yes |
-| An operation completed (with "Every operation") | no |
+| A backup, a restore test, a check, a prune, a retention run, a restore or a maintenance failed, or completed with warnings | yes |
+| One of them completed (with "Every operation") | no |
 | A plan went out of its recovery point objective, and when it is back | yes / no |
 | Snapshots will be deleted after a delay (delayed deletions) | yes |
 | A request waits for an admin's approval (four eyes) | yes |

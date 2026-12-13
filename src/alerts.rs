@@ -1,7 +1,9 @@
 //! Notifications of the operations that ended, in the language of the settings.
 //!
 //! settings.notify_on: "failure" sends the operations that failed or ended with a warning,
-//! "always" every backup, prune, check and restore that succeeded too, "never" nothing. The
+//! "always" those that succeeded too, "never" nothing. The operations are those that run with
+//! nobody watching, or that people wait for (NOTIFIED_KINDS): backups, retention (the delayed
+//! deletions run by themselves), prunes, checks, restore tests, restores, maintenance. The
 //! texts are the notify.* keys of web/i18n/<lang>.json, the same files the page uses,
 //! embedded in the binary. Messages go through a queue of at most QUEUE_SIZE to one sender
 //! task, so an operation never waits for the server; a message that cannot be sent is
@@ -19,7 +21,7 @@ use crate::assets;
 use crate::config::LANGUAGES;
 use crate::consts::SOURCE_ALERTS;
 use crate::email::{self, Email};
-use crate::engine::{BACKUP, CHECK, MAINTAIN, Operation, PRUNE, RESTORE};
+use crate::engine::{BACKUP, CHECK, FORGET, MAINTAIN, Operation, PRUNE, RESTORE, VERIFY};
 use crate::history::{FAILED, SUCCESS, WARNING};
 use crate::notify::{self, NotifyError};
 use crate::procs::{LogBuffer, lock};
@@ -29,8 +31,9 @@ use crate::store::Store;
 const SUMMARY_DAYS: i64 = 7;
 /// The messages waiting to be sent, at most.
 pub const QUEUE_SIZE: usize = 100;
-/// The kinds of operations notified.
-pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, PRUNE, CHECK, RESTORE, MAINTAIN];
+/// The kinds of operations notified: those a schedule runs with nobody watching (a restore
+/// test that fails is the news it exists for) and those people wait for.
+pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, FORGET, PRUNE, CHECK, VERIFY, RESTORE, MAINTAIN];
 /// How long stop waits for the message being sent.
 const STOP_WAIT: Duration = Duration::from_secs(15);
 
@@ -572,6 +575,11 @@ mod tests {
             .unwrap();
         key.finished().await;
         notifier.done(&key);
+        // A restore test that fails is told: here the repository cannot even be read.
+        let test = engine.submit(VERIFY, &repo.id, None, "schedule", Value::Null).await.unwrap();
+        test.finished().await;
+        assert_eq!(test.status(), FAILED);
+        notifier.done(&test);
         notifier.summary(Arc::clone(&engine.history)).await;
         notifier.objective("Main", 24, &breach);
         notifier.deletions("Main", 2, 0);
@@ -584,7 +592,7 @@ mod tests {
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 5, "{lines:?}");
+        assert_eq!(lines.len(), 6, "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.starts_with("Summary")).count(), 1, "{lines:?}");
         assert!(
             lines
