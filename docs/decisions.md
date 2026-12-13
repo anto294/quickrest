@@ -375,7 +375,7 @@ Words in a state's color take that color with a fifth of the text's in it (`--ok
 
 A state is never told by color alone: a failed square is striped and a warning dotted, a chip and a status have words, so a color-blind eye or a grey print reads them the same. The browser's tab says what one would come back for, a backup running (its percent) or how many plans fail, in its title and with a red dot on the icon, drawn in the page as an image of data, so a server need not serve it. The search remembers the last pages opened in the browser's own storage, names and addresses only, never a secret nor the result of a request; it is the browser's, not the server's, and goes with it. The same holds for compact rows and for the first steps set aside: a preference of one browser, not of the account. The page asked for before a login waits there, for the provider's round trip, only as an address of this site (`#/...`); anything else is dropped, so a login never leads elsewhere.
 
-Guidance shows only while it helps: the first steps go once done, and a part of the settings says in one line what it holds. What an action will do is said before it is done: a plan in one sentence while it is written, the snapshots a retention would remove while it is changed.
+Guidance shows only while it helps: the first steps go once done, and a part of the settings says in one line what it holds. What an action will do is said before it is done: a plan in one sentence at the end of the steps of a new one (before, it would say mostly defaults not chosen yet) and above the editor of a saved one, the snapshots a retention would remove while it is changed.
 
 ## Telegram: the chat in the address, the text plain
 

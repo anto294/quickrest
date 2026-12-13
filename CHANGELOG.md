@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- New plan: the name comes first in What, before where the files come from. The plan in one sentence opens the summary instead of standing above every step, where it read mostly defaults not chosen yet; the editor of a saved plan keeps it above its tabs.
+
 ### Security
 
 - A path or a storage's location with a C1 control character (U+0080 to U+009F) is refused, as one with a C0 control character already was: in a log read in a terminal, U+009B starts an escape sequence. Found by the new fuzz targets.

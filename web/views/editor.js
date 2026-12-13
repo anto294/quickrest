@@ -451,14 +451,15 @@ function planSections(draft, isNew, picker = null) {
     if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft));
   };
   drawKinds();
-  // First where the files come from; the templates and the folders only for this machine.
+  // First the plan's name, then where the files come from; the templates and the folders
+  // only for this machine.
   const what = el("div", { class: "stack" },
+    named("name", field(t("plan.name"), name, t("plan.name_help"))),
     el("h3", { text: t("source.title") }),
     kinds,
     localPart,
     storagePart,
     databasePart,
-    named("name", field(t("plan.name"), name, t("plan.name_help"))),
     presetPart,
     filters,
     dryPart);
@@ -728,7 +729,8 @@ async function savePlan(draft, id, root, errorBox) {
 //   Steps (new plan)
 // ---------------------------
 
-// The page of a new plan: one step at a time, then a summary.
+// The page of a new plan: one step at a time, then a summary that opens with the plan in
+// one sentence.
 async function planEditorPage(view, template = "") {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
   // What the import page found is used once: going back to a new plan starts empty.
@@ -754,7 +756,9 @@ async function planEditorPage(view, template = "") {
   const next = button(t("action.next"), () => show(current + 1), "", "arrow_right");
   const save = button(t("action.save"), () => finish(false), "secondary");
   const saveRun = button(t("action.save_and_run"), () => finish(true), "", "play");
-  const summary = () => facts([
+  // The summary: what the plan will do in one sentence, then each choice. The sentence waits
+  // for this step: before it, most of it would be defaults not chosen yet.
+  const summary = () => el("div", { class: "stack" }, el("p", { class: "plan-sentence" }, icon("info"), el("span", { text: planSentence(draft) })), facts([
     [t("plan.name"), draft.name || "—"],
     [t("plan.what"), dumpsDatabase(draft) ? databaseText(draft) : draft.source ? sourceText(draft) : draft.paths.join(", ") || "—"],
     draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
@@ -767,7 +771,7 @@ async function planEditorPage(view, template = "") {
     [t("kind.check"), draft.check_schedule ? describeSchedule(draft.check_schedule) : t("schedule.never")],
     [t("kind.verify"), draft.verify_schedule ? describeSchedule(draft.verify_schedule) : t("schedule.never")],
     [t("plan.own_key"), draft.own_key ? t("value.on") : t("value.off")],
-  ]);
+  ]));
   // Forward only past steps that have what they need: the first one missing something stays.
   const show = (index) => {
     errorBox.textContent = "";
@@ -825,7 +829,7 @@ async function planEditorPage(view, template = "") {
   const page = guardForm(el("div", { class: "editor" }));
   // An imported repository: said at the top of the card, in every step.
   const notice = imported ? [banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) }))] : [];
-  page.append(rail, card(null, null, ...notice, sentenceOf(draft, page), body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
+  page.append(rail, card(null, null, ...notice, body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
   view.append(page);
   show(0);
 }
@@ -913,7 +917,8 @@ function planSentence(draft) {
 }
 
 // The sentence of a plan, kept in step with root: any typing, choice or click in it
-// writes the sentence again once the draft took the change.
+// writes the sentence again once the draft took the change. Used by the editor of a saved
+// plan, whose every value is a choice already made.
 function sentenceOf(draft, root) {
   const line = el("p", { class: "plan-sentence", "aria-live": "polite" }, icon("info"), el("span", { text: planSentence(draft) }));
   const redo = () => requestAnimationFrame(() => (line.lastChild.textContent = planSentence(draft)));
