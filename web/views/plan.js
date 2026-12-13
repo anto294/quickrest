@@ -113,6 +113,7 @@ function planFacts(plan) {
     plan.database.runtime ? t(`db.runtime_${plan.database.runtime}`) : t("db.runtime_here"),
     plan.database.os_user ? t("db.as_user", { user: plan.database.os_user }) : null,
     plan.database.user ? t("db.login_as", { user: plan.database.user }) : null,
+    plan.database.events ? t("db.with_events") : null,
   ].filter(Boolean).join(" · ") : [
     excludes ? t("plan.exclusions", { count: excludes }) : t("plan.no_exclusions"),
     plan.exclude_caches ? t("plan.caches_left_out") : null,

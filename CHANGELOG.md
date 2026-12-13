@@ -9,6 +9,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - SFTP storages keep their server's host key themselves. In the storage's form, **Get it from the server** shows the fingerprint of the key the server presents, to compare with the server's own (`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub`) before trusting it; a line of a `known_hosts` or `.pub` file can be pasted instead. The key is saved with the storage (rclone's `host_keys` option), so the copies of the configuration, the recovery kit and the configuration as code carry it: a new install reaches its SFTP servers with nothing written by hand, where before every SFTP storage failed after a recovery until `known_hosts` was written again as root. A storage without a key of its own is still checked against `known_hosts`, as before. `POST /api/v1/host-keys` does the same for the API.
 - The test of an SFTP storage says what is wrong in the page's own words: the server's host key is not trusted yet, the server shows another key than the one kept, or the server refused the login. Before, all three were "Rclone failed".
 
+- A plan that dumps a MySQL or MariaDB database can dump the scheduled events too (**Scheduled events too**, `events: true`): they were left out of every dump. Off unless turned on, since the database user then needs the `EVENT` privilege.
+
 ### Changed
 
 - quickrest is no longer described as pre-alpha under heavy development: it is a work in progress, usable with reservations, that comes with no warranty (the README, SECURITY.md, the install guide, the roadmap). The advice stays: keep another backup made by other means, and do not expose it to a network you do not trust.
@@ -20,7 +22,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The install guide names the files of the current release, and a test keeps it so at each release.
 - rclone's `pin_host_key` (trust the first key an SFTP server shows) is no longer offered among the advanced options, and is never written for rclone; it had no effect before. A storage saved with it is kept, without it.
 - SFTP storages no longer show a *Certificate* part: SSH has none.
-- Documented: what `FOUR_EYES=false` leaves as the page chose, that a MySQL or MariaDB dump does not hold the scheduled events, and that a file named with a control character is downloaded with its folder.
+- Documented: what `FOUR_EYES=false` leaves as the page chose, and that a file named with a control character is downloaded with its folder.
 
 ### Fixed
 

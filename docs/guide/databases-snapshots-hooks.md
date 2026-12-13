@@ -36,9 +36,14 @@ no snapshot ever holds half a database.
 | Run the dump as | root | a user of this machine (or of the container) that the database lets in without a password, such as `postgres` |
 
 A MySQL or MariaDB dump holds the tables, the views, the routines and the triggers, read in
-one transaction (`--single-transaction`, so InnoDB tables are consistent without a lock). It
-does not hold the scheduled events (`CREATE EVENT`): if you use them, keep their definitions
-elsewhere.
+one transaction (`--single-transaction`, so InnoDB tables are consistent without a lock). The
+events of the scheduler (`CREATE EVENT`) are dumped too when the plan's **Scheduled events
+too** is on (`events: true` in a YAML file). It is off unless you turn it on, since the
+database user then needs the `EVENT` privilege and a dump without it fails:
+
+```sql
+GRANT EVENT ON *.* TO 'backup'@'localhost';
+```
 
 The snapshot holds one file, named after the database (the page shows "In the snapshot as
 …"). To restore, download it and load it with `psql`, `pg_restore`, `mysql` or `mariadb`.

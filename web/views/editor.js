@@ -258,6 +258,15 @@ function databaseSourcePart(draft) {
   const containerField = named("database.container", field(t("db.container"), container, t("db.container_help")));
   const osUser = text("os_user", { placeholder: "postgres" });
   const osUserField = named("database.os_user", field(t("db.os_user"), osUser, t("db.os_user_help")));
+  // MySQL and MariaDB keep the scheduler's events apart from the rest: dumped when asked.
+  const events = named("database.events", toggle(t("db.events"), db.events, t("db.events_help"), (e) => (db.events = e.target.checked)));
+  const drawEvents = () => {
+    events.hidden = db.kind === "postgresql";
+    if (events.hidden) {
+      db.events = false;
+      events.input.checked = false;
+    }
+  };
   // Where this install cannot run a dump inside a Podman container (the service's sandbox),
   // choosing it says why: the plan would not save.
   const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? t(`error.${STATE.config.podman_problem}`) : "" });
@@ -272,6 +281,7 @@ function databaseSourcePart(draft) {
       db.os_user = "";
       osUser.value = "";
     }
+    drawEvents();
     drawFile();
   });
   const runtime = segmented([["", t("db.runtime_here")], ["docker", "Docker"], ["podman", "Podman"]], db.runtime || "", (value) => {
@@ -290,6 +300,7 @@ function databaseSourcePart(draft) {
     containerField,
     named("database.name", field(t("db.name"), text("name", { placeholder: t("db.all") }), t("db.name_help"))),
     file,
+    events,
     more(t("db.login"), t("db.login_help"),
       el("div", { class: "grid-fields" },
         named("database.user", field(t("db.user"), text("user"), t("db.user_help"))),
@@ -298,6 +309,7 @@ function databaseSourcePart(draft) {
         named("database.port", field(t("db.port"), port)),
         osUserField)));
   drawWhere();
+  drawEvents();
   drawFile();
   return node;
 }
@@ -437,7 +449,7 @@ function planSections(draft, isNew, picker = null) {
   const kinds = el("div", { class: "template-list mode-list source-kinds", role: "radiogroup", "aria-label": t("source.title") });
   // The three sources keep their own choices, so going from one to another loses nothing.
   let mode = dumpsDatabase(draft) ? "database" : draft.source ? "storage" : "local";
-  let lastDatabase = dumpsDatabase(draft) ? { ...draft.database } : { kind: "postgresql", runtime: "", container: "", host: "", port: 0, user: "", name: "", os_user: "postgres" };
+  let lastDatabase = dumpsDatabase(draft) ? { ...draft.database } : { kind: "postgresql", runtime: "", container: "", host: "", port: 0, user: "", name: "", os_user: "postgres", events: false };
   const drawKinds = () => {
     const card = (key, iconName) => {
       const on = mode === key;

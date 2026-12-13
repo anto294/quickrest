@@ -721,6 +721,9 @@ pub struct Database {
     /// The user of this machine (or of the container) the dump runs as, "" for root: a
     /// PostgreSQL server lets its own user in without a password.
     pub os_user: String,
+    /// MySQL and MariaDB: dump the scheduled events too (--events). Off unless asked: the
+    /// login then needs the EVENT privilege, and a dump without it fails.
+    pub events: bool,
 }
 
 // ---------------------------
@@ -1957,6 +1960,8 @@ fn database_of(data: Option<&Value>, parent: &mut Checker<'_>) -> Database {
         user: named(&mut check, "user", &DB_NAME, 128),
         name: named(&mut check, "name", &DB_NAME, 128),
         os_user: named(&mut check, "os_user", &OS_USER, 32),
+        // PostgreSQL has no such thing: its dump is whole.
+        events: check.flag("events", false) && kind != "postgresql",
         kind,
         runtime,
         container,
@@ -2768,6 +2773,10 @@ mod tests {
         assert_eq!(plan.database.file_name(), "postgresql-nextcloud.sql");
         let docker = make(json!({"kind": "mariadb", "runtime": "docker", "container": "maria-1", "host": "fd00::5"})).unwrap();
         assert_eq!(docker.database.file_name(), "mariadb-maria-1-all-databases.sql");
+        // The scheduled events: asked for, MySQL and MariaDB only.
+        assert!(!docker.database.events);
+        assert!(make(json!({"kind": "mysql", "events": true})).unwrap().database.events);
+        assert!(!make(json!({"kind": "postgresql", "events": true})).unwrap().database.events);
         // None: a plan of folders, which needs them.
         let fields = |data: Value| {
             make(data)
@@ -2811,6 +2820,7 @@ mod tests {
             fields(json!({"kind": "mysql", "os_user": "Root"})),
             pair("os_user", "format_invalid")
         );
+        assert_eq!(fields(json!({"kind": "mysql", "events": "yes"})), pair("events", "not_bool"));
         assert_eq!(
             fields(json!({"kind": "mysql", "port": 70000})).first().map(|p| p.0.clone()),
             Some("database.port".to_string())

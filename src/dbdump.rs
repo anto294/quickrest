@@ -173,6 +173,10 @@ fn dump_args(db: &Database) -> (&'static str, Vec<String>) {
         let program = if db.kind == "mariadb" { "mariadb-dump" } else { "mysqldump" };
         // One consistent moment for InnoDB tables, read row by row, with the code stored in them.
         args.extend(["--single-transaction", "--quick", "--routines", "--triggers"].map(String::from));
+        // The events of the scheduler only when asked: they need a privilege of their own.
+        if db.events {
+            args.push("--events".into());
+        }
         if !db.host.is_empty() {
             if db.host.starts_with('/') {
                 args.push(format!("--socket={}", db.host));
@@ -436,6 +440,12 @@ pub(crate) mod tests {
         assert_eq!(&cmd.args[..6], ["exec", "-i", "--user", "mysql", "maria", "mariadb-dump"]);
         assert!(cmd.args.contains(&"--socket=/run/mysqld/mysqld.sock".to_string()));
         assert!(cmd.args.contains(&"--port=3307".to_string()) && cmd.args.contains(&"--all-databases".to_string()));
+        // The scheduled events only when the plan asks for them.
+        assert!(!cmd.args.contains(&"--events".to_string()));
+        let mut with_events = podman.clone();
+        with_events.events = true;
+        let cmd = command(&with_events, "", &programs()).unwrap();
+        assert!(cmd.args.contains(&"--events".to_string()) && cmd.args.contains(&"--triggers".to_string()));
         // MariaDB here without mariadb-dump: mysqldump.
         let maria = db("mariadb", |d| d.host = "127.0.0.1".into());
         let mut some = programs();
