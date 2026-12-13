@@ -26,6 +26,10 @@ rclone built in, built security first: when convenience and safety disagree, saf
 Made for a homelab and for a company alike: guided when you want it, every option when you
 need it.
 
+<p align="center">
+  <img src="img/screenshots/dashboard.png" alt="The quickrest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
+</p>
+
 📖 **Documentation:** [anto294.github.io/quickrest](https://anto294.github.io/quickrest/), one
 copy per release, or in [docs/](docs/README.md).
 
@@ -62,6 +66,25 @@ copy per release, or in [docs/](docs/README.md).
   nothing lost when switching.
 
 What is planned next is in the [roadmap](docs/project/roadmap.md).
+
+## A look at it
+
+<table>
+  <tr>
+    <td width="50%"><img src="img/screenshots/plan.png" alt="The page of a plan: what it backs up, where, when, how long it keeps, its copy on a second storage, its last restore test and the size of its repository"><br><sub><b>A plan at a glance</b>: what, where, when and for how long, the copy on a second storage, the last restore test.</sub></td>
+    <td width="50%"><img src="img/screenshots/providers.png" alt="Adding a storage: the kinds to choose from, the most used first, with a search"><br><sub><b>Storages, guided</b>: a disk, a NAS, a server or one of rclone's 50+ providers, tested before it is saved.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="img/screenshots/schedule.png" alt="The schedule of a new plan: every day at 03:00, with the next times it will run"><br><sub><b>Schedules you can read</b>: the next runs are shown as you choose; a cron expression only if you want one.</sub></td>
+    <td><img src="img/screenshots/retention.png" alt="The retention of a new plan: ready-made choices and a drawing of the snapshots that are kept over a year"><br><sub><b>Retention you can see</b>: which snapshots stay, drawn over time.</sub></td>
+  </tr>
+  <tr>
+    <td><img src="img/screenshots/restore.png" alt="The files of a snapshot, two of them chosen, to restore into a new folder or download"><br><sub><b>Browse and restore</b>: into a new folder, never over the files in place, or as a download.</sub></td>
+    <td align="center"><img src="img/screenshots/phone.png" alt="The list of plans on a phone" width="220"><br><sub><b>On a phone</b>, the same page.</sub></td>
+  </tr>
+</table>
+
+The pictures are of a demonstration install, with made-up names and data.
 
 ## Three ways to drive it
 

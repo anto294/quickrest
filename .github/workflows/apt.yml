@@ -25,6 +25,7 @@ on:
       - CONTRIBUTING.md
       - CHANGELOG.md
       - docs/**
+      - img/**
       - packaging/docs-site.py
       - packaging/docs.css
       - packaging/pulls-badge.py
