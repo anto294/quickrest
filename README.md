@@ -1,4 +1,4 @@
-# quickrest
+# QuickRest
 
 > [!WARNING]
 > **Work in progress: usable, with reservations.** quickrest (0.x) runs real restic repositories and is tried end to end on the storages named in [Storages](docs/guide/storages.md#tested-end-to-end), but few people use it yet, and the configuration, the API and the files it writes may still change between releases.
