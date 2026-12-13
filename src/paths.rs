@@ -349,6 +349,21 @@ pub fn open_to_others(path: &Path) -> Option<(PathBuf, String)> {
 }
 
 // ---------------------------
+//   restore_name
+// ---------------------------
+/// Whether name can be the new folder of a restore: one printable name, not a path, no "."
+/// or "..". Asked when the restore is queued (to refuse it at once) and again when it runs.
+#[must_use]
+pub fn restore_name(name: &str) -> bool {
+    !(name.is_empty()
+        || name.chars().count() > RESTORE_FOLDER_MAX
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || !text::printable(name))
+}
+
+// ---------------------------
 //   restore_target
 // ---------------------------
 /// Make the new, empty folder a restore writes into: root/name, root one of RESTORE_ROOTS.
@@ -363,13 +378,7 @@ pub fn restore_target(root: &str, name: &str, roots: &[String]) -> Result<PathBu
     if !roots.iter().any(|r| r == root) {
         return Err(PathError::new("restore_outside_roots", root));
     }
-    if name.is_empty()
-        || name.chars().count() > RESTORE_FOLDER_MAX
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || !text::printable(name)
-    {
+    if !restore_name(name) {
         return Err(PathError::new("restore_name_invalid", name));
     }
     if !real_within(root, roots) {

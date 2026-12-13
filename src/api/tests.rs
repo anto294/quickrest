@@ -759,6 +759,16 @@ async fn repositories_plans_and_operations() {
         .0,
         400
     );
+    // A folder name that is a path, climbs or is empty: refused when asked, not when it runs.
+    for name in ["../up", "a/b", "..", ".", "", "  ", "a\nb"] {
+        let document = json!({"snapshot": "latest", "paths": ["/"], "root": root, "name": name}).to_string();
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/restore"), &[], &document).await;
+        assert_eq!(
+            (status, parsed(&body)["error"].clone()),
+            (400, json!("restore_name_invalid")),
+            "{name:?}"
+        );
+    }
     assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/restore", &[], "{}").await.0, 404);
     // Repository operations and a duplicate.
     assert_eq!(

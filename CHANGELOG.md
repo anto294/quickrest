@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- A restore into a folder name that is not one (a path, `..`, an empty name) is refused when it is asked (400 `restore_name_invalid`), no longer queued to fail when it runs.
+
 ### Fixed
 
 - The test of a REST storage passed with a wrong username or password: nothing asked the server for a login until the first backup failed. The server's refusal (401) now fails the test, whether the storage is marked append-only or not.
