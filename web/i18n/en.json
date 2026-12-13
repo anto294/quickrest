@@ -1216,7 +1216,7 @@
   "plan.rpo_missed": "out of its objective",
   "plan.rpo_missed_badge": "Out of its objective",
   "plan.run_missed": "Make up a missed run",
-  "plan.run_missed_help": "A run missed while QuickRest was stopped is made at the next start, within a day.",
+  "plan.run_missed_help": "A run missed while QuickRest was stopped, or the machine suspended, is made at the next start or when it wakes, within a day.",
   "plan.saved": "{name} saved.",
   "plan.saved_untested": "Saved, but the repository test failed: {error}",
   "plan.schedule": "Schedule",

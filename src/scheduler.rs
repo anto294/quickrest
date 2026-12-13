@@ -2,10 +2,14 @@
 //! copies of quickrest's own state, the hourly housekeeping.
 //!
 //! Every minute (on the minute, local time, as cron), each schedule whose cron expression
-//! matches that minute queues its operation. A minute the loop missed (a busy or suspended
-//! host) is caught up, up to CATCH_UP minutes back. When a schedule queues, the time is kept
-//! in history.db's meta ("ran:<key>"), so after a stop a plan with run_missed makes the run
-//! it missed, once, if it was due within MISSED_WINDOW.
+//! matches that minute queues its operation. A minute the loop missed (a busy host) is
+//! caught up, up to CATCH_UP minutes back. When a schedule queues, the time is kept in
+//! history.db's meta ("ran:<key>"), so after a stop a plan with run_missed makes the run it
+//! missed, once, if it was due within MISSED_WINDOW. A host that was suspended, or whose clock
+//! was set forward, is a stop too: when more minutes went by than are caught up, the runs
+//! missed before them are made the same way. A clock set back by more than CATCH_UP minutes
+//! is followed from the minute it shows; set back by less, the loop waits for it to pass the
+//! minutes already ticked.
 //!
 //! The first time a schedule is seen nothing is made up: its time starts now.
 //!
@@ -208,6 +212,13 @@ impl Scheduler {
 
     /// At the start: queue the runs missed while stopped (plans with run_missed), once each.
     pub async fn missed(&self) {
+        self.missed_until(self.now()).await;
+    }
+
+    /// Queue the runs of plans with run_missed that were due at until or before and were not
+    /// made, once each: until is now at the start, and the last minute not caught up after a
+    /// suspension (the minutes after it are ticked).
+    pub async fn missed_until(&self, until: i64) {
         let now = self.now();
         for schedule in self.schedules() {
             let Some(last) = self.get_meta(format!("ran:{}", schedule.key)).await else {
@@ -217,7 +228,7 @@ impl Scheduler {
             // Older versions kept a float.
             let Ok(last) = last.parse::<f64>() else { continue };
             let Ok(cron) = cron::parse(&schedule.cron) else { continue };
-            if let Some(due) = cron.previous(now) {
+            if let Some(due) = cron.previous(until) {
                 #[allow(clippy::cast_precision_loss)]
                 let due_after_last = due as f64 > last;
                 if schedule.run_missed && due_after_last && now - due < MISSED_WINDOW {
@@ -376,6 +387,20 @@ impl Scheduler {
         }
     }
 
+    /// The last minute that is not caught up after sleeping from last to now_minute: None
+    /// unless more minutes went by than CATCH_UP (a suspended host, a clock set forward).
+    pub fn skipped(last: i64, now_minute: i64) -> Option<i64> {
+        let minutes = (now_minute - last) / 60;
+        (minutes > CATCH_UP).then(|| last + (minutes - CATCH_UP) * 60)
+    }
+
+    /// Whether the clock was set back since the minute last ticked, by more than CATCH_UP
+    /// minutes: the schedules then start again from now (a few minutes back are waited out
+    /// instead, so that no minute is ticked twice).
+    pub fn set_back(last: i64, now_minute: i64) -> bool {
+        now_minute + CATCH_UP * 60 < last
+    }
+
     /// The minutes to tick after sleeping from last to now_minute: at most CATCH_UP of them.
     pub fn due_minutes(last: i64, now_minute: i64) -> Vec<i64> {
         let minutes = (now_minute - last) / 60;
@@ -392,13 +417,27 @@ impl Scheduler {
         }
         let mut last = self.now() / 60 * 60;
         loop {
+            // Never longer than a minute: a clock set back must not put the loop to sleep
+            // until the time it had before.
             #[allow(clippy::cast_precision_loss)]
-            let wait = ((last + 60) as f64 - (self.clock)() + 0.2).max(0.5);
+            let wait = ((last + 60) as f64 - (self.clock)() + 0.2).clamp(0.5, 60.5);
             tokio::select! {
                 () = tokio::time::sleep(Duration::from_secs_f64(wait)) => {}
                 () = stop.cancelled() => return,
             }
             let now_minute = self.now() / 60 * 60;
+            if Self::set_back(last, now_minute) {
+                self.log("The clock was set back: the schedules follow it from this minute");
+                last = now_minute - 60;
+            }
+            // The runs due in the minutes that are not caught up are made as after a stop.
+            if let Some(until) = Self::skipped(last, now_minute) {
+                self.log("More minutes went by than are caught up (a suspended host?): looking for missed runs");
+                tokio::select! {
+                    () = self.missed_until(until) => {}
+                    () = stop.cancelled() => return,
+                }
+            }
             for minute in Self::due_minutes(last, now_minute) {
                 tokio::select! {
                     () = self.tick(minute) => {}
@@ -690,6 +729,51 @@ mod tests {
         // A broken value is ignored.
         engine.history.set_meta(&format!("ran:plan:{plan}"), "x").unwrap();
         scheduler.missed().await;
+    }
+
+    #[tokio::test]
+    async fn makes_the_run_missed_while_suspended() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, _, plan) = setup(dir.path()).await;
+        let (clock, now) = clock(at(2, 0));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        scheduler.missed().await;
+        // Suspended at 02:00, awake at 03:05: 03:00 is one of the minutes caught up, so it is
+        // left to its tick.
+        *now.lock().unwrap() = at(3, 5);
+        let until = Scheduler::skipped(at(2, 0), at(3, 5)).unwrap();
+        assert_eq!(until, at(2, 55));
+        assert_eq!(Scheduler::due_minutes(at(2, 0), at(3, 5))[0], at(2, 56));
+        scheduler.missed_until(until).await;
+        assert_eq!(engine.active_count(), 0);
+        // Awake at 05:00 only: 03:00 is before the minutes caught up, and the run is made once.
+        *now.lock().unwrap() = at(5, 0);
+        let until = Scheduler::skipped(at(2, 0), at(5, 0)).unwrap();
+        assert_eq!(until, at(4, 50));
+        scheduler.missed_until(until).await;
+        let ops = engine.status();
+        assert_eq!(ops.len(), 1);
+        assert_eq!((&ops[0]["trigger"], &ops[0]["plan"]), (&json!("missed"), &json!(plan)));
+        engine.stop().await;
+        let before = engine.history.list(None, None, None, 100).unwrap().len();
+        scheduler.missed_until(until).await;
+        assert_eq!(engine.history.list(None, None, None, 100).unwrap().len(), before);
+        // A minute or ten late is no suspension.
+        assert_eq!(Scheduler::skipped(600, 660), None);
+        assert_eq!(Scheduler::skipped(0, 600), None);
+        assert_eq!(Scheduler::skipped(0, 660), Some(60));
+    }
+
+    #[test]
+    fn a_clock_set_back_is_followed() {
+        // Two hours back: the loop starts again from now, and ticks this minute.
+        assert!(Scheduler::set_back(7200, 0));
+        assert_eq!(Scheduler::due_minutes(-60, 0), vec![0]);
+        // A few minutes back are waited out: nothing is due until the clock is past them.
+        assert!(!Scheduler::set_back(600, 0));
+        assert!(!Scheduler::set_back(600, 540));
+        assert!(Scheduler::due_minutes(600, 540).is_empty());
+        assert!(!Scheduler::set_back(600, 660));
     }
 
     #[test]
