@@ -176,28 +176,44 @@ function pickStoragePath(storage, start, onpick) {
 //   Sections
 // ---------------------------
 
-// One maintenance task: its name, its schedule in words and a button that opens the
-// picker; extra controls of the task (what a check reads) below. name is its field.
-function maintenanceTask(name, title, help, expression, onchange, extra = null) {
-  const words = el("span", { class: "muted", text: describeSchedule(expression) });
-  const picker = schedulePicker(expression, true, (cron) => {
-    words.textContent = describeSchedule(cron);
-    onchange(cron);
+// One maintenance task in a line: its name, its schedule in words with what it does each
+// time (detail(), redrawn at each change), and a button that opens the picker and the
+// task's other controls (what a check reads), which most plans keep. name is its field.
+function maintenanceTask(name, title, help, expression, onchange, extra = null, detail = () => "") {
+  let cron = expression;
+  const words = el("span", { class: "muted" });
+  const draw = () => {
+    const extraText = detail();
+    words.textContent = extraText ? `${describeSchedule(cron)} · ${extraText}` : describeSchedule(cron);
+  };
+  const picker = schedulePicker(expression, true, (value) => {
+    cron = value;
+    onchange(value);
+    draw();
   });
-  const body = el("div", { class: "task-body" }, picker);
+  const body = el("div", { class: "task-body stack" }, picker, extra);
   body.hidden = true;
+  for (const kind of ["input", "change"]) body.addEventListener(kind, () => requestAnimationFrame(draw));
   const change = button(t("action.change"), () => {
     body.hidden = !body.hidden;
     change.setAttribute("aria-expanded", String(!body.hidden));
   }, "secondary small", "calendar");
   change.setAttribute("aria-expanded", "false");
+  draw();
+  // The task's own error first: its field's problems are looked for in the first one.
   return named(name, el("section", { class: "task" },
     el("div", { class: "task-head" },
       el("div", { class: "task-text" }, el("strong", { text: title }), words, el("small", { class: "muted", text: help })),
       change),
-    body,
     el("small", { class: "field-error", role: "alert" }),
-    extra));
+    body));
+}
+
+// What each check reads, in a few words.
+function checkSubsetText(subset) {
+  const preset = CHECK_SUBSETS.find(([value]) => value === subset);
+  if (preset) return t(preset[1], preset[2] || {});
+  return /%$/.test(subset) ? t("plan.check_percent", { n: parseFloat(subset) }) : subset;
 }
 
 // The presets of how much data a check reads: [value, label key, parameters].
@@ -222,11 +238,10 @@ function checkSubsetField(draft) {
 }
 
 // The most a prune rewrites in one run, in GiB (0: no limit); what is left waits for the next prune.
-// Advanced: shown in basic mode only when set.
 function pruneBudgetField(draft) {
   const budget = numberInput(draft.prune_budget || "", 0, 100000, { placeholder: t("plan.prune_budget_none"),
     oninput: (e) => (draft.prune_budget = Number(e.target.value) || 0) });
-  return shownOption(!draft.prune_budget) && named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
+  return named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
 }
 
 // The database a plan dumps: which, where it runs, and how the dump logs in. Each field
@@ -574,8 +589,10 @@ function planSections(draft, isNew, picker = null) {
   // Maintenance: one compact row per task, its schedule in words; its picker opens on demand.
   const checks = el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("plan.maintenance_help") }),
-    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron), pruneBudgetField(draft)),
-    maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft)),
+    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron), pruneBudgetField(draft),
+      () => (draft.prune_schedule && draft.prune_budget ? t("plan.prune_budget_is", { n: number(draft.prune_budget) }) : "")),
+    maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft),
+      () => (draft.check_schedule ? checkSubsetText(draft.check_subset) : "")),
     maintenanceTask("verify_schedule", t("plan.verify_schedule"), t("plan.verify_help"), draft.verify_schedule, (cron) => (draft.verify_schedule = cron)));
 
   // Advanced: what most plans keep as it is, each part with what it does; the rarer

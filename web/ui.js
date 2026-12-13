@@ -646,8 +646,10 @@ function showProblems(root, data, box) {
     const target = root.querySelector(`[data-field="${CSS.escape(problem.field)}"] .field-error`);
     if (target) {
       target.textContent = t(`error.${problem.code}`, problem.params || {});
-      // A folded part with a problem in it opens.
+      // A folded part with a problem in it opens, and so does a maintenance task's.
       for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
+      const task = target.closest(".task-body");
+      if (task) task.hidden = false;
     } else {
       rest.push(problemText(problem));
     }
