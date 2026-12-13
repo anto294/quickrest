@@ -19,7 +19,10 @@ sanitized; with GH_TOKEN when it is set, else anonymously), then put in one temp
 sections at the side, the headings of the page at the other, a style sheet of the site's
 own and a Content Security Policy that allows no script at all. Links between the pages of a
 version lead to their pages; links to any other file of the repository lead to it on
-GitHub, as it was in that version. Runs with the Python standard library and git only.
+GitHub, as it was in that version. A picture of the repository that a page shows (the
+README's screenshots) is copied into the version's pictures/ folder, so each copy of the
+documentation shows the pictures of its own release, from the site itself. Runs with the
+Python standard library and git only.
 """
 
 import hashlib
@@ -41,6 +44,13 @@ from pathlib import Path
 # ---------------------------
 # The site's files copied as they are, from the working tree: (from the repository, to the site).
 ASSETS = [("web/logo.svg", "logo.svg"), ("web/favicon.svg", "favicon.svg"), ("packaging/docs.css", "docs.css")]
+
+# The pictures of the repository a page may show, by their ending; anything else is not copied.
+PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
+
+# The folder of a version that holds its pictures, each under its path in the repository:
+# beside the pages, and no name the repository uses can meet a page or another version.
+PICTURE_FOLDER = "pictures"
 
 # No script, no frame, nothing sent anywhere: the pages and the badges' pictures only.
 CSP = (
@@ -101,6 +111,16 @@ class Tree:
             return None
         return git(self.root, "show", f"{self.ref}:{name}")
 
+    def data(self, name: str) -> bytes | None:
+        """The bytes of the file name, or None when this version has none."""
+        if self.ref is None:
+            path = self.root / name
+            return path.read_bytes() if path.is_file() else None
+        if name not in self.files:
+            return None
+        done = subprocess.run(["git", "-C", str(self.root), "show", f"{self.ref}:{name}"], capture_output=True, check=False)
+        return done.stdout if done.returncode == 0 else None
+
     def kind(self, name: str) -> str:
         """How GitHub names name's page: tree for a folder, blob for anything else."""
         if self.ref is None:
@@ -122,7 +142,7 @@ class Tree:
 #   Version
 # ---------------------------
 class Version:
-    """One copy of the documentation: its tree, its label, its folder in the site, its pages."""
+    """One copy of the documentation: its tree, its label, its folder in the site, its pages, the pictures they show."""
 
     def __init__(self, tree: Tree, label: str, folder: str, released: str):
         """A version read from tree, shown as label, written into folder ("" for the top)."""
@@ -132,6 +152,8 @@ class Version:
         self.released = released
         self.sections = sections_of(tree)
         self.pages = {page["file"]: page for _, pages in self.sections for page in pages}
+        # Filled by pictures() as the pages are written: path in the repository -> bytes.
+        self.pictures: dict[str, bytes] = {}
 
     @property
     def github_ref(self) -> str:
@@ -230,10 +252,42 @@ class Renderer:
 
 
 # ---------------------------
+#   pictures
+# ---------------------------
+def pictures(page_html: str, source: str, version: Version) -> str:
+    """page_html with each picture of the repository led to the version's own copy of it, which version.pictures then holds.
+
+    A picture from elsewhere (a badge) is left as it is. One the working tree does not have,
+    or that is no picture, ends the run: it can still be mended. A release keeps its page as
+    it was, with a line on the standard error.
+    """
+
+    def mend(match: re.Match) -> str:
+        target = html.unescape(match.group(1))
+        if re.match(r"^([a-z][a-z0-9+.-]*:|#|//)", target, re.IGNORECASE):
+            return match.group(0)
+        path = re.split(r"[?#]", target, maxsplit=1)[0]
+        name = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
+        inside = not name.startswith(("/", "../")) and name != ".."
+        if name not in version.pictures:
+            data = version.tree.data(name) if inside and name.lower().endswith(PICTURES) else None
+            if data is None:
+                problem = f"docs-site: {source} of {version.label} shows {target}: not a picture of the repository"
+                if version.tree.ref is None:
+                    sys.exit(problem)
+                print(problem, file=sys.stderr)
+                return match.group(0)
+            version.pictures[name] = data
+        return f'src="{html.escape(f"{PICTURE_FOLDER}/{name}", quote=True)}"'
+
+    return re.sub(r'\bsrc="([^"]*)"', mend, page_html)
+
+
+# ---------------------------
 #   relink
 # ---------------------------
 def relink(page_html: str, source: str, repo: str, version: Version) -> str:
-    """page_html with its links mended: to the pages of the version, else to the file on GitHub as it was in the version."""
+    """page_html with its links mended: to the pages of the version and its pictures, else to the file on GitHub as it was in the version."""
 
     def mend(match: re.Match) -> str:
         target = html.unescape(match.group(2))
@@ -243,6 +297,8 @@ def relink(page_html: str, source: str, repo: str, version: Version) -> str:
         name = posixpath.normpath(posixpath.join(posixpath.dirname(source), path))
         if name in version.pages:
             new = f"{version.pages[name]['page']}.html"
+        elif name in version.pictures:
+            new = f"{PICTURE_FOLDER}/{name}"
         else:
             new = f"https://github.com/{repo}/{version.tree.kind(name)}/{version.github_ref}/{name}"
         new += f"#{anchor}" if anchor else ""
@@ -471,15 +527,19 @@ The top of this site always shows the latest release.</p>
 def write_version(
     out: Path, version: Version, versions: list[Version], latest: Version | None, renderer: Renderer, repo: str
 ) -> None:
-    """Every page of version, in its folder of out."""
+    """Every page of version and the pictures they show, in its folder of out."""
     folder = out / version.folder if version.folder else out
     folder.mkdir(parents=True, exist_ok=True)
     for item in version.pages.values():
         text = version.tree.read(item["file"]) or ""
-        content = alerts(uncamo(relink(renderer.render(text), item["file"], repo, version)))
+        content = alerts(uncamo(relink(pictures(renderer.render(text), item["file"], version), item["file"], repo, version)))
         title = "quickrest" if item["page"] == "index" else item["title"]
         (folder / f"{item['page']}.html").write_text(page(title, version, versions, latest, item, content, repo))
-    print(f"{version.label}: {len(version.pages)} pages -> {version.folder or '.'}/")
+    for name, data in version.pictures.items():
+        target = folder / PICTURE_FOLDER / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(data)
+    print(f"{version.label}: {len(version.pages)} pages, {len(version.pictures)} pictures -> {version.folder or '.'}/")
 
 
 # ---------------------------
