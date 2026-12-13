@@ -33,6 +33,9 @@ program) are listed with a note: the plan's retention leaves them alone.
 
 Folders with more than 5,000 entries show the first 5,000.
 
+A file whose name holds a control character (a line break, a tab) cannot be downloaded alone:
+download its folder as an archive, or restore it.
+
 ## Find a lost file
 
 **Find a file** (on the plan's page, or from the dashboard): type a part of the name, in any

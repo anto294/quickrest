@@ -10,6 +10,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The restic console refuses a command with a word that is not a text (400 `argument_not_allowed`): such words were left out and the rest was run.
 - `quickrest config check` refuses, as the service does, a file with a secret written in it that others may read: before, the check passed and the reload then refused the file.
 - The install guide names the files of the current release, and a test keeps it so at each release.
+- Documented: the host key an SFTP storage needs in quickrest's `known_hosts` (and that a new install needs it again), what `FOUR_EYES=false` leaves as the page chose, that a MySQL or MariaDB dump does not hold the scheduled events, and that a file named with a control character is downloaded with its folder.
 
 ### Fixed
 

@@ -68,6 +68,9 @@ memory only: a restart forgets those waiting.
 - Turning it off needs an approval too.
 - `FOUR_EYES=true` keeps it on whatever the page says; `FOUR_EYES=false` keeps it off (the way
   back when no second admin is left). Unset, the page decides.
+- `FOUR_EYES=false` does not change what the page chose: take the line away and four eyes is on
+  again. So while it is set, add the second admin (or turn four eyes off in the page), and
+  only then remove the line.
 
 ## PROTECT_SNAPSHOTS
 

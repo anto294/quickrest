@@ -101,6 +101,28 @@ certificate of their own (self-signed, or signed by your own authority). The sto
 The page shows each certificate's name, issuer and end date. A certificate of a public
 authority (Let's Encrypt) needs nothing.
 
+## SFTP: the server's host key
+
+An SFTP storage connects only to a server whose host key is in quickrest's own
+`known_hosts`: `home/.ssh/known_hosts` in the configuration folder
+(`/var/lib/quickrest/home/.ssh/known_hosts` for a package, `./config/home/.ssh/known_hosts`
+beside the compose file for a container). A key is never trusted on the first connection, so
+add the server's before the first test, as root:
+
+```sh
+sudo install -d -m 0700 /var/lib/quickrest/home/.ssh
+ssh-keyscan -p 22 nas.lan | sudo tee -a /var/lib/quickrest/home/.ssh/known_hosts
+sudo ssh-keygen -lf /var/lib/quickrest/home/.ssh/known_hosts    # the fingerprints
+```
+
+Trust it only if a fingerprint is the server's own: compare with
+`ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` run on the server, since someone between
+here and the server could show another key. Without the file the test says
+`couldn't parse known_hosts_file`; with another key in it, `knownhosts: key mismatch`.
+
+The file is not part of [quickrest's state](../admin/keys-and-recovery.md#quickrests-state):
+on a new install, after bringing a configuration back or importing one, add the keys again.
+
 ## Append-only storages (ransomware protection)
 
 Whoever takes root on this machine has the repositories' passwords and the storages'
