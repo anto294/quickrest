@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A run missed while the machine was **suspended** (a laptop, a workstation that sleeps), or while its clock was far behind (a board without a clock, before the network sets it), was not made when it woke: only the last ten minutes were caught up, and **Make up a missed run** looked at a start of QuickRest only. It is now made when the machine wakes, once, within a day, as after a stop. And a clock set **back** by more than ten minutes (a clock that was ahead at boot) stopped every schedule until the clock reached the time it had before: the schedules now follow the clock from the minute it shows.
 - The night daylight saving time ends, a schedule inside the hour that happens twice ran **twice** (a backup at 02:30, at each 02:30), while the calendar and the next runs showed it once. It now runs the first time only.
 - Two runs of the same operation asked at the same instant (two clicks in two tabs, a schedule and a click) could both be queued: the look for one already queued and its own place in the queue were not one step. The second is now told of the first, as when it comes a moment later.
+- Two errors were shown as their code: a folder name that cannot hold a repository (`repo_path_invalid`), now with what a name may hold, and an answer of restic that cannot be read (`restic_bad_output`).
 
 ### Security
 
