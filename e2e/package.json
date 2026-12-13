@@ -1,0 +1,11 @@
+{
+  "name": "quickrest-e2e",
+  "private": true,
+  "description": "End-to-end tests of the web page: a real quickrest and engine, driven in Chrome.",
+  "scripts": {
+    "test": "playwright test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.66.0"
+  }
+}

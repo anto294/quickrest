@@ -1,0 +1,671 @@
+//! Backups: their hooks, retries, the folder of a storage copied first, a database dump,
+//! then the retention, the replicas, the size measured and the configuration saved in the
+//! repository.
+
+use super::{
+    Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
+    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, HOOK_TIMEOUT, OpError, OpResult, Operation, PathBuf, Plan,
+    QUEUED, Redactor, Repo, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, code_of, config,
+    download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
+};
+
+impl Engine {
+    // ---- backup ----
+
+    /// A backup with its hooks, retention and replicas.
+    pub(super) async fn backup(&self, op: &Operation) -> OpResult<()> {
+        let config = self.store.config();
+        let plan = config
+            .plan(op.plan.as_deref().unwrap_or_default())
+            .cloned()
+            .ok_or_else(|| OpError::failed("plan_unknown", ""))?;
+        let store = Arc::clone(&self.store);
+        let hooks = tokio::task::spawn_blocking(move || store.hooks()).await.unwrap_or_default();
+        let document = serde_json::to_value(&plan).unwrap_or_default();
+        let others: Vec<Plan> = config.plans.iter().filter(|p| p.id != plan.id).cloned().collect();
+        if let Err(problems) = config::plan_from_json(
+            &document,
+            &plan.id,
+            Some(&self.store.roots),
+            &config.storages,
+            &others,
+            Some(&hooks),
+        ) {
+            let text: Vec<String> = problems.iter().map(|p| format!("{}: {}", p.field, p.code)).collect();
+            return Err(OpError::failed("plan_invalid", &text.join("; ")));
+        }
+        let (repo, mut target) = self.repo(&plan.id)?;
+        target.low_priority = plan.low_priority;
+        self.prepare_backup(op, &plan).await;
+        let health = self.store.vault().healthcheck_url(&plan.id).to_string();
+        self.ping(op, &health, "start", "").await;
+        let result = async {
+            if !plan.hooks.before.is_empty() {
+                self.start(op);
+                op.phase("before_hook");
+                self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
+                    .await?;
+            }
+            let backed = self.backup_with_retries(op, &plan, &repo, &target).await;
+            if !plan.source.is_empty() && !plan.source_keep {
+                self.tidy_copies(Some(&plan.id)).await;
+            }
+            backed?;
+            self.after_backup(op, &plan, &repo, &target).await
+        }
+        .await;
+        let log = || lock(&op.state).log.iter().cloned().collect::<Vec<_>>().join("\n");
+        if let Err(err) = result {
+            if !plan.hooks.failure.is_empty() {
+                op.phase("failure_hook");
+                // After a cancel the hook still runs, briefly, with a token of its own.
+                let limit = if err == OpError::Cancelled {
+                    CANCELLED_HOOK_TIMEOUT
+                } else {
+                    HOOK_TIMEOUT
+                };
+                let _ = self
+                    .hook(
+                        op,
+                        &plan,
+                        &repo,
+                        &plan.hooks.failure,
+                        "failure",
+                        err.text(),
+                        &CancellationToken::new(),
+                        limit,
+                    )
+                    .await;
+            }
+            self.ping(op, &health, "fail", &log()).await;
+            return Err(err);
+        }
+        if !plan.hooks.after.is_empty() {
+            op.phase("after_hook");
+            self.hook(op, &plan, &repo, &plan.hooks.after, "after", "", &op.cancel, HOOK_TIMEOUT)
+                .await?;
+        }
+        let event = if op.status() == WARNING { "fail" } else { "success" };
+        self.ping(op, &health, event, &log()).await;
+        Ok(())
+    }
+
+    /// Before a backup: note a resumed one in its log and summary, and set the estimate of the
+    /// totals (from the interrupted run's scan, else from the last backup that ended).
+    pub(super) async fn prepare_backup(&self, op: &Operation, plan: &Plan) {
+        let (resumes, resumed_from, estimate) = {
+            let params = lock(&op.params);
+            (
+                params.get("resumes").and_then(Value::as_u64),
+                params.get("resumed_from").and_then(Value::as_i64),
+                params.get("estimate").and_then(Value::as_object).cloned(),
+            )
+        };
+        if let (Some(resumes), Some(from)) = (resumes, resumed_from) {
+            op.summary(|s| {
+                s.insert("resumes".into(), json!(resumes));
+                s.insert("resumed_from".into(), json!(from));
+            });
+            self.log(
+                op,
+                &format!("Resuming the backup #{from}, interrupted by a stop"),
+                SOURCE_RESTIC,
+            );
+        }
+        let estimate = if estimate.is_some() {
+            estimate
+        } else {
+            let history = Arc::clone(&self.history);
+            let id = plan.id.clone();
+            tokio::task::spawn_blocking(move || history.last(BACKUP, Some(&id), None, &[SUCCESS, WARNING]))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|r| r.row.summary)
+                .as_ref()
+                .and_then(estimate_of_summary)
+        };
+        if let Some(estimate) = estimate {
+            lock(&op.state).extra = estimate;
+        }
+    }
+
+    /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass.
+    pub(super) async fn backup_with_retries(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+        loop {
+            let attempt = async {
+                let copy = if plan.source.is_empty() {
+                    None
+                } else {
+                    Some(self.download(op, plan).await?)
+                };
+                let _slot = self.slot(BACKUP, &[&repo.storage], &op.cancel).await?;
+                let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+                self.start(op);
+                op.phase("backup");
+                self.backup_once(op, plan, repo, target, copy).await
+            }
+            .await;
+            match attempt {
+                Ok(()) => {
+                    self.tested(repo, true, "").await;
+                    return Ok(());
+                }
+                Err(OpError::Failed { code, text, retry }) => {
+                    if code == "repo_missing" || code == "repo_wrong_password" {
+                        self.tested(repo, false, &code).await;
+                    }
+                    let attempt = lock(&op.state).row.attempt;
+                    if !retry || attempt > plan.retries {
+                        return Err(OpError::Failed { code, text, retry });
+                    }
+                    let wait = u64::try_from(plan.retry_delay * 60).unwrap_or(60);
+                    self.log(
+                        op,
+                        &format!("Failed ({text}); trying again in {} min", plan.retry_delay),
+                        SOURCE_RESTIC,
+                    );
+                    {
+                        let mut state = lock(&op.state);
+                        state.progress =
+                            json!({"retry_at": history::now() + f64::from(u32::try_from(wait).unwrap_or(u32::MAX))})
+                                .as_object()
+                                .cloned()
+                                .unwrap_or_default();
+                        state.row.status = QUEUED.to_string();
+                    }
+                    self.record(op).await;
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_secs(wait)) => {}
+                        () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+                    }
+                    lock(&op.state).row.attempt += 1;
+                }
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+            }
+        }
+    }
+
+    /// Bring the folder of the plan's source storage into its local copy: the folder restic backs up.
+    pub(super) async fn download(&self, op: &Operation, plan: &Plan) -> OpResult<PathBuf> {
+        let (rclone, staging) = self
+            .sources
+            .get()
+            .cloned()
+            .ok_or_else(|| OpError::failed("staging_invalid", "no folder for local copies"))?;
+        let config = self.store.config();
+        let (Some(storage), Some(remote)) = (config.storage(&plan.source).cloned(), config.remote(&plan.source).cloned())
+        else {
+            return Err(OpError::failed("source_storage_invalid", &plan.source));
+        };
+        let id = plan.id.clone();
+        let copy = tokio::task::spawn_blocking(move || paths::staging_copy(&staging, &id))
+            .await
+            .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
+        let _slot = self.slot(BACKUP, &[&storage.id], &op.cancel).await?;
+        self.wake(op, &storage.id).await;
+        self.start(op);
+        op.phase("download");
+        self.log(
+            op,
+            &format!("Downloading {}:/{} into {}", storage.name, plan.source_path, copy.display()),
+            SOURCE_RCLONE,
+        );
+        let secrets: Vec<String> = self
+            .store
+            .vault()
+            .storage_secrets(&storage.id, &storage.secret_names)
+            .into_values()
+            .collect();
+        let redact = Redactor::new(secrets);
+        let mut last = Value::Null;
+        let mut on_stats = |stats: &Value| {
+            op.progress(download_progress(stats));
+            last = stats.clone();
+        };
+        let mut messages: u64 = 0;
+        let mut on_message = |text: &str| {
+            messages += 1;
+            if messages <= FILE_ERRORS_LOGGED {
+                self.log(op, text, SOURCE_RCLONE);
+            }
+        };
+        let outcome = rclone
+            .sync_into(
+                &remote,
+                &plan.source_path,
+                &copy,
+                &config::download_limit(&storage),
+                &redact,
+                &mut on_stats,
+                &mut on_message,
+                &op.cancel,
+            )
+            .await;
+        match outcome {
+            Ok(()) => {}
+            Err(err) if err.code == "cancelled" => return Err(OpError::Cancelled),
+            Err(err) => {
+                return Err(OpError::Failed {
+                    code: err.code.to_string(),
+                    text: err.text,
+                    retry: err.code != "rclone_missing",
+                });
+            }
+        }
+        let files = last.get("transfers").and_then(Value::as_u64).unwrap_or(0);
+        let size = last.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+        let deleted = last.get("deletes").and_then(Value::as_u64).unwrap_or(0);
+        op.summary(|s| {
+            s.insert("downloaded_files".into(), json!(files));
+            s.insert("downloaded_bytes".into(), json!(size));
+            s.insert("downloaded_deleted".into(), json!(deleted));
+        });
+        self.log(
+            op,
+            &format!("Downloaded {files} changed files ({size} bytes), {deleted} removed"),
+            SOURCE_RCLONE,
+        );
+        let checked = copy.clone();
+        if tokio::task::spawn_blocking(move || paths::folder_is_empty(&checked))
+            .await
+            .unwrap_or(true)
+        {
+            return Err(OpError::Failed {
+                code: "source_empty".into(),
+                text: format!("{}:/{} is empty", storage.name, plan.source_path),
+                retry: false,
+            });
+        }
+        Ok(copy)
+    }
+
+    /// One run of restic backup: of the plan's folders, or of its local copy when it backs up a storage.
+    pub(super) async fn backup_once(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        repo: &Repo,
+        target: &Target,
+        copy: Option<PathBuf>,
+    ) -> OpResult<()> {
+        if plan.database.is_set() {
+            return self.backup_dump(op, plan, repo, target).await;
+        }
+        // A local copy is backed up as "." from inside it: its content is at the top of the
+        // snapshot, as it is in the storage, whatever STAGING_DIR is.
+        let present = if copy.is_some() {
+            vec![".".to_string()]
+        } else {
+            let (wanted, roots) = (plan.paths.clone(), self.store.roots.backup.clone());
+            tokio::task::spawn_blocking(move || paths::check_sources(&wanted, &roots))
+                .await
+                .map_err(|err| OpError::failed("internal_error", &err.to_string()))??
+        };
+        for missing in plan.paths.iter().filter(|p| !present.contains(p)) {
+            self.log(op, &format!("Missing, left out: {missing}"), SOURCE_RESTIC);
+        }
+        let mut args = vec![
+            "backup".to_string(),
+            "--json".into(),
+            format!("--host={}", self.host),
+            format!("--tag={}", plan.tag()),
+            format!("--compression={}", repo.compression),
+        ];
+        args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
+        args.extend(plan.sources().filter_args());
+        // The folders read from snapshots of their filesystems, taken now (not for a local copy).
+        let taken = if plan.fs_snapshot && copy.is_none() {
+            op.phase("snapshot");
+            let tools = self.store.snapshot_tools();
+            let taken = crate::fssnap::take(&tools, &present, &plan.id, op.id, !plan.one_file_system)
+                .await
+                .map_err(|err| OpError::failed(err.code, &err.text))?;
+            for line in &taken.described {
+                self.log(op, line, SOURCE_RESTIC);
+            }
+            op.phase("backup");
+            args.extend(taken.excludes.iter().map(|p| format!("--exclude={p}")));
+            Some(taken)
+        } else {
+            None
+        };
+        args.push("--".into());
+        args.extend(present.iter().cloned());
+        let mut file_errors: u64 = 0;
+        let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+            Some("status") => op.progress(progress_of(data)),
+            Some("error") => {
+                file_errors += 1;
+                if file_errors <= FILE_ERRORS_LOGGED {
+                    let message = data
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map_or_else(|| data.get("error").map(Value::to_string).unwrap_or_default(), str::to_string);
+                    let item = data.get("item").and_then(Value::as_str).unwrap_or("?");
+                    self.log(op, &format!("Cannot read {item}: {message}"), SOURCE_RESTIC);
+                }
+            }
+            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            _ => {}
+        };
+        let exit_code = match taken {
+            Some(taken) => {
+                let ran = self.restic_bound(op, target, &args, &mut on_json, &taken.binds).await;
+                // Removed whatever restic did, even after a cancel.
+                let failed = taken.release().await;
+                if failed.is_empty() {
+                    self.log(op, "Snapshots removed", SOURCE_RESTIC);
+                }
+                for text in failed {
+                    self.log(op, &format!("Cannot remove a snapshot: {text}"), SOURCE_RESTIC);
+                }
+                ran?
+            }
+            None => {
+                self.restic_in(op, copy.as_deref(), target, &args, Some(&mut on_json), None)
+                    .await?
+            }
+        };
+        let missing = plan.paths.iter().filter(|p| !present.contains(p)).count();
+        op.summary(|summary| {
+            if file_errors > 0 {
+                summary.insert("file_errors".into(), json!(file_errors));
+            }
+            if missing > 0 {
+                summary.insert("missing_paths".into(), json!(missing));
+            }
+        });
+        if exit_code == EXIT_INCOMPLETE || missing > 0 {
+            let text = if file_errors > 0 {
+                format!("{file_errors} files could not be read")
+            } else {
+                "some paths are missing".to_string()
+            };
+            op.warn("backup_incomplete", &text);
+        }
+        Ok(())
+    }
+
+    /// One run of restic backup of a plan's database: its dump, streamed into the repository
+    /// as one file (Database::file_name). A dump that fails saves nothing.
+    pub(super) async fn backup_dump(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+        let db = &plan.database;
+        let password = self.store.vault().db_password(&plan.id).to_string();
+        let redact = Redactor::new(vec![password.clone()]);
+        let dump = crate::dbdump::command(db, &password, &self.store.dump_programs())
+            .map_err(|err| OpError::failed(err.code, &err.text))?;
+        let what = if db.name.is_empty() {
+            "every database".to_string()
+        } else {
+            db.name.clone()
+        };
+        let place = if db.container.is_empty() {
+            String::new()
+        } else {
+            format!(" in {}", db.container)
+        };
+        self.log(
+            op,
+            &format!("Dumping {what} ({}{place}) into {}", db.kind, db.file_name()),
+            SOURCE_RESTIC,
+        );
+        let mut args = vec![
+            "backup".to_string(),
+            "--json".into(),
+            format!("--host={}", self.host),
+            format!("--tag={}", plan.tag()),
+            format!("--compression={}", repo.compression),
+        ];
+        args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
+        args.extend(["--stdin".to_string(), format!("--stdin-filename={}", db.file_name())]);
+        let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+            Some("status") => op.progress(progress_of(data)),
+            Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
+            _ => {}
+        };
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run_fed(target, &args, Some(&mut on_json), Some(&mut on_text), &dump, &op.cancel)
+            .await
+            .map_err(|err| {
+                if err.code.starts_with("dump_") {
+                    // A database that does not answer may answer at the next try.
+                    OpError::Failed {
+                        code: err.code.clone(),
+                        text: redact.apply(&err.text),
+                        retry: err.code == "dump_failed",
+                    }
+                } else {
+                    OpError::from(err)
+                }
+            })?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
+        }
+        Ok(())
+    }
+
+    /// Retention on the repository, then copy to each replica and retention there; a replica's failure is a warning.
+    pub(super) async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+        let forget = plan.forget && !self.protect_snapshots;
+        if forget && self.keeps_all(repo).is_some() {
+            self.log(
+                op,
+                &format!("Retention not applied in {}: its storage is append-only", repo.name),
+                SOURCE_RESTIC,
+            );
+        } else if forget {
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            op.phase("retention");
+            let removed = self.forget(op, plan, repo, target).await?;
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(removed));
+            });
+        }
+        self.save_config(op, repo, target).await?;
+        self.measure(op, repo, target).await?;
+        let mut replicas = Vec::new();
+        for replica_id in plan.replicas.iter().map(|r| &r.id) {
+            // A copy on a disk that is away waits for it to be plugged in: not a failure.
+            if let Some(name) = self.waits_for_disk(replica_id) {
+                self.log(
+                    op,
+                    &format!("Not copied to {name}: its disk is not plugged in"),
+                    SOURCE_RESTIC,
+                );
+                replicas.push(json!({"repo": replica_id, "ok": true, "waiting": "disk_absent"}));
+                continue;
+            }
+            let result = async {
+                if let Some(name) = self.disk_not_mounted(replica_id).await {
+                    return Err(OpError::failed("disk_not_mounted", &name));
+                }
+                let (replica, mut replica_target) = self.repo(replica_id)?;
+                replica_target.low_priority = plan.low_priority;
+                self.wake(op, &replica.storage).await;
+                {
+                    let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;
+                    let _shared = self.shared(&[&repo.id, &replica.id], &op.cancel).await?;
+                    let conflict: Vec<&String> = replica_target
+                        .env
+                        .iter()
+                        .filter(|(n, v)| target.env.get(*n).is_some_and(|w| w != *v))
+                        .map(|(n, _)| n)
+                        .collect();
+                    if !conflict.is_empty() {
+                        let names: Vec<&str> = conflict.iter().map(|n| n.as_str()).collect();
+                        return Err(OpError::failed("replica_env_conflict", &names.join(", ")));
+                    }
+                    op.phase("replicas");
+                    self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
+                    self.restic(
+                        op,
+                        &replica_target,
+                        &["copy".to_string(), format!("--tag={}", plan.tag())],
+                        None,
+                        Some(target),
+                    )
+                    .await?;
+                }
+                if forget && self.keeps_all(&replica).is_none() {
+                    let _alone = self.exclusive(&replica.id, &op.cancel).await?;
+                    self.forget(op, plan, &replica, &replica_target).await?;
+                }
+                self.save_config(op, &replica, &replica_target).await?;
+                self.tested(&replica, true, "").await;
+                Ok(())
+            }
+            .await;
+            match result {
+                Ok(()) => replicas.push(json!({"repo": replica_id, "ok": true})),
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    self.log(op, &format!("Replica {replica_id} failed: {}", err.text()), SOURCE_RESTIC);
+                    replicas.push(json!({"repo": replica_id, "ok": false, "code": err.code()}));
+                    op.warn("replica_failed", err.text());
+                }
+            }
+        }
+        if !replicas.is_empty() {
+            op.summary(|s| {
+                s.insert("replicas".into(), Value::Array(replicas));
+            });
+        }
+        Ok(())
+    }
+
+    /// The size of the repository after a backup (restic stats --mode raw-data, which reads the
+    /// index only), in the summary (repo_size, repo_uncompressed) and in history.db's meta
+    /// "stats:<repo>": the page draws the use of each storage over time from it. Only a cancel
+    /// is an error; a failure is logged.
+    pub(super) async fn measure(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
+        op.phase("size");
+        let found = {
+            let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+            self.restic.json(target, &["stats", "--mode=raw-data"], &op.cancel).await
+        };
+        match found {
+            Ok(data) => {
+                let mut stored = pick(
+                    &data,
+                    &[
+                        "total_size",
+                        "total_uncompressed_size",
+                        "snapshots_count",
+                        "compression_ratio",
+                    ],
+                );
+                stored.insert("at".into(), json!(history::now()));
+                op.summary(|s| {
+                    s.insert("repo_size".into(), data.get("total_size").cloned().unwrap_or(Value::Null));
+                    s.insert(
+                        "repo_uncompressed".into(),
+                        data.get("total_uncompressed_size").cloned().unwrap_or(Value::Null),
+                    );
+                });
+                let history = Arc::clone(&self.history);
+                let key = format!("stats:{}", repo.id);
+                let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(stored).to_string())).await;
+                Ok(())
+            }
+            Err(err) if err.is_cancelled() => Err(OpError::Cancelled),
+            Err(err) => {
+                self.log(op, &format!("Cannot measure the repository: {}", err.text), SOURCE_RESTIC);
+                Ok(())
+            }
+        }
+    }
+
+    /// Save the configuration bundle in a repository opened with the global key, when it changed
+    /// since the last one saved there, and keep the last CONFIG_KEEP. Only a cancel is an error;
+    /// a failure is a warning.
+    pub(super) async fn save_config(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
+        if repo.own_key {
+            return Ok(());
+        }
+        let bundle = recovery::bundle(&self.store.config(), &self.store.vault(), &self.host);
+        let fingerprint = bundle["fingerprint"].as_str().unwrap_or_default().to_string();
+        let key = format!("config_saved:{}", repo.id);
+        let history = Arc::clone(&self.history);
+        let lookup = key.clone();
+        let saved = tokio::task::spawn_blocking(move || history.get_meta(&lookup))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten();
+        if saved.as_deref() == Some(fingerprint.as_str()) {
+            return Ok(());
+        }
+        op.phase("configuration");
+        let global_key = target.password.clone();
+        let result = async {
+            let sealed = tokio::task::spawn_blocking(move || recovery::seal(&bundle, &global_key).to_string())
+                .await
+                .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+            {
+                let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+                let args = vec![
+                    "backup".to_string(),
+                    "--stdin".into(),
+                    format!("--stdin-filename={}", recovery::BUNDLE_FILE),
+                    format!("--tag={CONFIG_TAG}"),
+                    format!("--host={}", self.host),
+                ];
+                let outcome = self.restic.run_input(target, &args, sealed.into_bytes(), &op.cancel).await?;
+                if outcome.exit_code != EXIT_OK {
+                    return Err(OpError::failed(
+                        &code_of(outcome.exit_code, "config_backup_failed"),
+                        &outcome.error_text(),
+                    ));
+                }
+            }
+            if self.keeps_all(repo).is_none() {
+                let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+                let args = vec![
+                    "forget".to_string(),
+                    format!("--tag={CONFIG_TAG}"),
+                    "--group-by=".into(),
+                    format!("--keep-last={CONFIG_KEEP}"),
+                ];
+                let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+                if outcome.exit_code != EXIT_OK {
+                    return Err(OpError::failed(
+                        &code_of(outcome.exit_code, "config_backup_failed"),
+                        &outcome.error_text(),
+                    ));
+                }
+            }
+            Ok(())
+        }
+        .await;
+        match result {
+            Ok(()) => {
+                let history = Arc::clone(&self.history);
+                let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &fingerprint)).await;
+                if !matches!(stored, Ok(Ok(()))) {
+                    self.logs
+                        .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
+                }
+                self.log(op, &format!("Configuration saved in {}", repo.name), SOURCE_RESTIC);
+                Ok(())
+            }
+            Err(OpError::Cancelled) => Err(OpError::Cancelled),
+            Err(err) => {
+                self.log(
+                    op,
+                    &format!("Configuration not saved in {}: {}", repo.name, err.text()),
+                    SOURCE_RESTIC,
+                );
+                op.warn("config_backup_failed", err.text());
+                Ok(())
+            }
+        }
+    }
+}

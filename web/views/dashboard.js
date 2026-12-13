@@ -249,15 +249,15 @@ function operationsTable(ops, selected = null, onselect = null) {
   const target = (op) => (op.plan ? planName(op.plan) : repoName(op.repo));
   const oneTarget = ops.length > 1 && new Set(ops.map(target)).size === 1;
   const headers = [[t("operation.kind"), oneTarget ? "" : "fit"], oneTarget ? null : [t("operation.target"), ""], [t("operation.status"), "fit"], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]].filter(Boolean);
-  const table = el("table", { class: "list" },
+  const table = el("table", { class: "list ops" },
     el("thead", {}, el("tr", {}, selected ? el("th", { class: "fit" }) : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
       pick(op),
-      el("td", { class: oneTarget ? null : "fit", text: t(`kind.${op.kind}`) }),
-      oneTarget ? null : el("td", { text: target(op) }),
-      el("td", { class: "fit" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
-      ticking(el("td", { class: "fit", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
-      el("td", { class: "fit", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
+      el("td", { class: oneTarget ? "op-kind" : "fit op-kind", text: t(`kind.${op.kind}`) }),
+      oneTarget ? null : el("td", { class: "op-target", text: target(op) }),
+      el("td", { class: "fit op-status" }, statusBadge(op.status), op.error_code ? el("small", { class: "muted block wrap", text: t(`error.${op.error_code}`) }) : null),
+      ticking(el("td", { class: "fit op-when", title: when(op.started || op.queued), text: relative(op.started || op.queued) }), op.started || op.queued),
+      el("td", { class: "fit op-duration", text: op.started && op.ended ? duration(op.ended - op.started) : "—" })))));
   return stickyHead(table);
 }
 
@@ -560,14 +560,29 @@ const NEXT_SHOWN = 6;
 //   Storages
 // ---------------------------
 
+// The days of sizes a storage's pace is read from, the last ones, and how many of them must
+// be measured: the first uploads of a plan, or a repack, grow a storage for a few days only,
+// and a pace read from them would say it fills in weeks.
+const GROWTH_WINDOW = 14;
+const GROWTH_MIN_DAYS = 7;
+
 // A storage's growth a month from its sizes over the days (null where unknown), or null
-// when measured fewer than two days.
+// when fewer than GROWTH_MIN_DAYS of the last GROWTH_WINDOW were measured. The pace is the
+// median of the slopes between every two days measured (Theil-Sen): a day or two that
+// jump, a plan's first backup or a prune, move it little, where the first and last days
+// alone would be all jump.
 function monthlyGrowth(values) {
-  const known = values.map((v, i) => [i, v]).filter(([, v]) => typeof v === "number");
-  if (known.length < 2) return null;
-  const [i0, v0] = known[0];
-  const [i1, v1] = known[known.length - 1];
-  return ((v1 - v0) / Math.max(1, i1 - i0)) * 30;
+  const start = Math.max(0, values.length - GROWTH_WINDOW);
+  const known = values.map((v, i) => [i, v]).filter(([i, v]) => i >= start && typeof v === "number");
+  if (known.length < GROWTH_MIN_DAYS) return null;
+  const slopes = [];
+  for (let a = 0; a < known.length; a += 1) {
+    for (let b = a + 1; b < known.length; b += 1) slopes.push((known[b][1] - known[a][1]) / (known[b][0] - known[a][0]));
+  }
+  slopes.sort((x, y) => x - y);
+  const middle = slopes.length >> 1;
+  const median = slopes.length % 2 ? slopes[middle] : (slopes[middle - 1] + slopes[middle]) / 2;
+  return median * 30;
 }
 
 // In how many days a storage with free bytes is full at monthly growth; null when it does not grow.
@@ -590,7 +605,8 @@ function storagesCard(board) {
     let trend = t("dashboard.storage_unknown");
     if (monthly !== null) {
       trend = Math.abs(monthly) < 1048576 ? t("dashboard.storage_flat") : t(monthly > 0 ? "dashboard.storage_grows" : "dashboard.storage_shrinks", { size: bytes(Math.abs(monthly)) });
-    } else if (last !== null) trend = t("dashboard.storage_one");
+    } else if (known.length > 1) trend = t("dashboard.storage_few");
+    else if (last !== null) trend = t("dashboard.storage_one");
     const space = (board.space || {})[storage.id];
     const left = space ? daysLeft(space.free, monthly) : null;
     const room = space ? (left !== null && left < 3650 ? t("dashboard.storage_full_in", { free: bytes(space.free), count: left }) : t("dashboard.storage_free", { free: bytes(space.free) })) : null;
@@ -676,7 +692,7 @@ function plansCard(board) {
   });
   const head = ["plan", "state", "runs", "last", "tested", "size"].map((k) => el("th", { text: t(`dashboard.col_${k}`) }));
   return card(t("dashboard.plans_title"), link("#/plans", t("action.see_all")),
-    el("div", { class: "table-scroll" }, el("table", { class: "list" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))));
+    el("div", { class: "table-scroll" }, el("table", { class: "list board-plans" }, el("thead", {}, el("tr", {}, head)), el("tbody", {}, rows))));
 }
 
 // ---------------------------

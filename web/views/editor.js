@@ -176,28 +176,44 @@ function pickStoragePath(storage, start, onpick) {
 //   Sections
 // ---------------------------
 
-// One maintenance task: its name, its schedule in words and a button that opens the
-// picker; extra controls of the task (what a check reads) below. name is its field.
-function maintenanceTask(name, title, help, expression, onchange, extra = null) {
-  const words = el("span", { class: "muted", text: describeSchedule(expression) });
-  const picker = schedulePicker(expression, true, (cron) => {
-    words.textContent = describeSchedule(cron);
-    onchange(cron);
+// One maintenance task in a line: its name, its schedule in words with what it does each
+// time (detail(), redrawn at each change), and a button that opens the picker and the
+// task's other controls (what a check reads), which most plans keep. name is its field.
+function maintenanceTask(name, title, help, expression, onchange, extra = null, detail = () => "") {
+  let cron = expression;
+  const words = el("span", { class: "muted" });
+  const draw = () => {
+    const extraText = detail();
+    words.textContent = extraText ? `${describeSchedule(cron)} · ${extraText}` : describeSchedule(cron);
+  };
+  const picker = schedulePicker(expression, true, (value) => {
+    cron = value;
+    onchange(value);
+    draw();
   });
-  const body = el("div", { class: "task-body" }, picker);
+  const body = el("div", { class: "task-body stack" }, picker, extra);
   body.hidden = true;
+  for (const kind of ["input", "change"]) body.addEventListener(kind, () => requestAnimationFrame(draw));
   const change = button(t("action.change"), () => {
     body.hidden = !body.hidden;
     change.setAttribute("aria-expanded", String(!body.hidden));
   }, "secondary small", "calendar");
   change.setAttribute("aria-expanded", "false");
+  draw();
+  // The task's own error first: its field's problems are looked for in the first one.
   return named(name, el("section", { class: "task" },
     el("div", { class: "task-head" },
       el("div", { class: "task-text" }, el("strong", { text: title }), words, el("small", { class: "muted", text: help })),
       change),
-    body,
     el("small", { class: "field-error", role: "alert" }),
-    extra));
+    body));
+}
+
+// What each check reads, in a few words.
+function checkSubsetText(subset) {
+  const preset = CHECK_SUBSETS.find(([value]) => value === subset);
+  if (preset) return t(preset[1], preset[2] || {});
+  return /%$/.test(subset) ? t("plan.check_percent", { n: parseFloat(subset) }) : subset;
 }
 
 // The presets of how much data a check reads: [value, label key, parameters].
@@ -222,11 +238,10 @@ function checkSubsetField(draft) {
 }
 
 // The most a prune rewrites in one run, in GiB (0: no limit); what is left waits for the next prune.
-// Advanced: shown in basic mode only when set.
 function pruneBudgetField(draft) {
   const budget = numberInput(draft.prune_budget || "", 0, 100000, { placeholder: t("plan.prune_budget_none"),
     oninput: (e) => (draft.prune_budget = Number(e.target.value) || 0) });
-  return shownOption(!draft.prune_budget) && named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
+  return named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
 }
 
 // The database a plan dumps: which, where it runs, and how the dump logs in. Each field
@@ -303,27 +318,28 @@ function planSections(draft, isNew, picker = null) {
       pathInput.value = draft.path;
     }
   } });
-  // The tree, the lists of what is in and out, and the filters: each edits the draft and
-  // redraws the others.
-  const chosen = el("div", { class: "stack tight" });
-  const drawChosen = () => {
-    const out = draft.excludes.map(exactPath).filter(Boolean);
-    clear(chosen).append(
-      el("h4", { text: t("plan.chosen_in") }),
-      pathChips(draft.paths, t("plan.chosen_none"), (path) => {
-        draft.paths = draft.paths.filter((p) => p !== path);
-        synced();
-      }),
-      ...(out.length ? [el("h4", { text: t("plan.chosen_out") }), pathChips(out, "", (path) => {
-        draft.excludes = draft.excludes.filter((e) => exactPath(e) !== path);
-        synced();
-      })] : []));
-  };
-  const tree = sourceTree(draft, () => synced(tree));
-  const sources = listInput(draft.paths, { class: "mono", placeholder: (STATE.config.roots.backup[0] || "/data") + "/…", oninput: () => {
+  // What is backed up is one list, as text; the tree of the folders opens on demand and
+  // writes the same list. The filters edit the draft too: each redraws the others.
+  const sources = listInput(draft.paths, { class: "mono", rows: 4, placeholder: (STATE.config.roots.backup[0] || "/data") + "/…", oninput: () => {
     draft.paths = sources.values();
     synced(sources);
   } });
+  // The folders left out inside the chosen ones, in a line under the list: the tree's unticks.
+  const leftOut = el("p", { class: "muted small" });
+  const drawLeftOut = () => {
+    const out = draft.excludes.map(exactPath).filter(Boolean);
+    leftOut.textContent = out.length ? t("plan.left_out_inside", { paths: out.join(", ") }) : "";
+    leftOut.hidden = !out.length;
+  };
+  // The tree in the dialog, made again at each opening from the draft as it is.
+  const browse = button(t("action.browse_folders"), () => {
+    const tree = sourceTree(draft, () => synced());
+    openDialog(t("plan.browse_title"), el("div", { class: "stack" },
+      el("p", { class: "muted small", text: t("plan.tree_help") }),
+      tree,
+      el("div", { class: "actions" }, button(t("action.done"), closeDialog))), () => synced());
+  }, "secondary small", "folder");
+  browse.disabled = !STATE.config.roots.backup.length;
   const excludes = listInput(draft.excludes, { class: "mono", placeholder: "*.tmp\n**/node_modules", oninput: () => {
     draft.excludes = excludes.values();
     synced(excludes);
@@ -343,13 +359,12 @@ function planSections(draft, isNew, picker = null) {
   };
   // After a change in one place: the others show it.
   const synced = (from = null) => {
-    if (from !== tree) tree.update();
     if (from !== sources) sources.value = draft.paths.join("\n");
     if (from !== excludes) excludes.value = draft.excludes.join("\n");
-    drawChosen();
+    drawLeftOut();
     drawPresets();
   };
-  drawChosen();
+  drawLeftOut();
   drawPresets();
   // Where the files come from: folders of this machine, or a folder of a storage copied here
   // first. Each keeps its own choices, so going from one to the other loses nothing. The
@@ -358,26 +373,26 @@ function planSections(draft, isNew, picker = null) {
   let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
   // Snapshots of the filesystem: offered where BACKUP_ROOTS has ZFS or btrfs, or once set.
   // Where this install cannot take or use one (the service's sandbox, a container), the
-  // switch says what is missing and cannot be turned on: only off, if it was on.
+  // switch says what is missing and cannot be turned on: only off, if it was on. Basic mode
+  // leaves out a switch that could not be turned on.
   const snapshotProblem = STATE.config.snapshots_problem ? t(`error.${STATE.config.snapshots_problem}`) : "";
-  const snapshotToggle = STATE.config.snapshots_possible || draft.fs_snapshot
+  const snapshotToggle = (STATE.config.snapshots_possible && (advancedMode() || !snapshotProblem)) || draft.fs_snapshot
     ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
-  const localPart = el("div", { class: "stack" },
-    picker,
-    named("paths", field(t("plan.paths"), tree, t("plan.tree_help"), true)),
-    chosen,
-    snapshotToggle,
-    more(t("plan.paths_as_text"), t("plan.paths_as_text_help"),
-      field(t("plan.paths"), sources, STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true)));
-  // Filters choose among files: a dump has none.
-  const filters = more(t("plan.more_filters"), t("plan.more_filters_help"),
+  // The list labelled as a field, the button and the line of what is left out under it.
+  const pathsField = named("paths", field(t("plan.paths"), sources,
+    STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true));
+  sources.after(el("div", { class: "actions start" }, browse), leftOut);
+  const localPart = el("div", { class: "stack" }, picker, pathsField, snapshotToggle);
+  // Filters choose among files: a dump has none. Basic mode keeps the patterns and the caches;
+  // the rarer filters only once set.
+  const filters = more(t("plan.more_filters"), t(advancedMode() ? "plan.more_filters_help" : "plan.more_filters_help_basic"),
     named("excludes", field(t("plan.excludes"), excludes, t("plan.excludes_help"), true)),
-    named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
-    named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
+    shownOption(!draft.iexcludes.length) && named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
+    shownOption(!draft.exclude_larger_than) && named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
     toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
-    toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
+    shownOption(!draft.one_file_system) && toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
   const presetPart = el("div", { class: "field wide" }, el("span", { text: t("plan.presets") }), presets, el("small", { class: "muted", text: t("plan.presets_help") }));
   // A dry run: what a backup of the folders and filters as they are now would take, counted
   // by the core without reading a file. Nothing is saved; the core checks the folders again.
@@ -451,14 +466,15 @@ function planSections(draft, isNew, picker = null) {
     if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft));
   };
   drawKinds();
-  // First where the files come from; the templates and the folders only for this machine.
+  // First the plan's name, then where the files come from; the templates and the folders
+  // only for this machine.
   const what = el("div", { class: "stack" },
+    named("name", field(t("plan.name"), name, t("plan.name_help"))),
     el("h3", { text: t("source.title") }),
     kinds,
     localPart,
     storagePart,
     databasePart,
-    named("name", field(t("plan.name"), name, t("plan.name_help"))),
     presetPart,
     filters,
     dryPart);
@@ -470,8 +486,12 @@ function planSections(draft, isNew, picker = null) {
     drawKept();
   }, disabled: !isNew && !STATE.config.storages.length });
   const keyBox = el("div");
+  // The global key is the safe choice: basic mode shows a key of the plan's own only once set,
+  // or while there is no global key yet, so a new plan can still be saved.
   const drawKey = () => {
     clear(keyBox);
+    const noGlobal = isNew && !STATE.config.settings.global_key_set;
+    if (!noGlobal && !shownOption(!draft.own_key)) return;
     if (!isNew) {
       // Read only once made: named as every other field.
       keyBox.append(el("div", { class: "field" }, el("span", { text: t("where.key") }), el("small", { class: "muted", text: draft.own_key ? t("plan.own_key_set") : t("plan.global_key_used") })));
@@ -483,6 +503,8 @@ function planSections(draft, isNew, picker = null) {
       if (!draft.own_key) delete draft.password;
       drawKey();
     });
+    // Set here, the global key leaves the plan as it is written: the view is not drawn again.
+    if (noGlobal && !draft.own_key) keyBox.append(banner("info", t("plan.global_key_needed"), button(t("action.set_key"), () => globalKeyDialog(drawKey), "", "key")));
     keyBox.append(named("own_key", el("div", {}, own, el("small", { class: "field-error", role: "alert" }))));
     if (draft.own_key) {
       const input = textInput(draft.password, { class: "mono", oninput: (e) => (draft.password = e.target.value) });
@@ -539,8 +561,9 @@ function planSections(draft, isNew, picker = null) {
   const rpo = select(objectives, draft.rpo_hours || 0, { onchange: (e) => (draft.rpo_hours = Number(e.target.value)) });
   const when_ = el("div", { class: "stack" },
     named("schedule", el("div", {}, schedulePicker(draft.schedule, true, (cron) => (draft.schedule = cron)), el("small", { class: "field-error", role: "alert" }))),
-    toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
-    toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
+    // On by default and hardly ever turned off: basic mode shows them only once off.
+    shownOption(draft.run_missed) && toggle(t("plan.run_missed"), draft.run_missed, t("plan.run_missed_help"), (e) => (draft.run_missed = e.target.checked)),
+    shownOption(draft.resume) && toggle(t("plan.resume"), draft.resume, t("plan.resume_help"), (e) => (draft.resume = e.target.checked)),
     toggle(t("plan.low_priority"), Boolean(draft.low_priority), t("plan.low_priority_help"), (e) => (draft.low_priority = e.target.checked)),
     shownOption(!draft.start_delay) && named("start_delay", field(t("plan.start_delay"), delay, t("plan.start_delay_help"))),
     named("rpo_hours", field(t("plan.rpo"), rpo, t("plan.rpo_help"))));
@@ -570,8 +593,10 @@ function planSections(draft, isNew, picker = null) {
   // Maintenance: one compact row per task, its schedule in words; its picker opens on demand.
   const checks = el("div", { class: "stack" },
     el("p", { class: "muted small", text: t("plan.maintenance_help") }),
-    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron), pruneBudgetField(draft)),
-    maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft)),
+    maintenanceTask("prune_schedule", t("plan.prune_schedule"), t("plan.prune_help"), draft.prune_schedule, (cron) => (draft.prune_schedule = cron), pruneBudgetField(draft),
+      () => (draft.prune_schedule && draft.prune_budget ? t("plan.prune_budget_is", { n: number(draft.prune_budget) }) : "")),
+    maintenanceTask("check_schedule", t("plan.check_schedule"), t("plan.check_help"), draft.check_schedule, (cron) => (draft.check_schedule = cron), checkSubsetField(draft),
+      () => (draft.check_schedule ? checkSubsetText(draft.check_subset) : "")),
     maintenanceTask("verify_schedule", t("plan.verify_schedule"), t("plan.verify_help"), draft.verify_schedule, (cron) => (draft.verify_schedule = cron)));
 
   // Advanced: what most plans keep as it is, each part with what it does; the rarer
@@ -728,7 +753,8 @@ async function savePlan(draft, id, root, errorBox) {
 //   Steps (new plan)
 // ---------------------------
 
-// The page of a new plan: one step at a time, then a summary.
+// The page of a new plan: one step at a time, then a summary that opens with the plan in
+// one sentence.
 async function planEditorPage(view, template = "") {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
   // What the import page found is used once: going back to a new plan starts empty.
@@ -754,7 +780,9 @@ async function planEditorPage(view, template = "") {
   const next = button(t("action.next"), () => show(current + 1), "", "arrow_right");
   const save = button(t("action.save"), () => finish(false), "secondary");
   const saveRun = button(t("action.save_and_run"), () => finish(true), "", "play");
-  const summary = () => facts([
+  // The summary: what the plan will do in one sentence, then each choice. The sentence waits
+  // for this step: before it, most of it would be defaults not chosen yet.
+  const summary = () => el("div", { class: "stack" }, el("p", { class: "plan-sentence" }, icon("info"), el("span", { text: planSentence(draft) })), facts([
     [t("plan.name"), draft.name || "—"],
     [t("plan.what"), dumpsDatabase(draft) ? databaseText(draft) : draft.source ? sourceText(draft) : draft.paths.join(", ") || "—"],
     draft.excludes.length || draft.iexcludes.length ? [t("plan.chosen_out"), [...draft.excludes, ...draft.iexcludes].join(", ")] : null,
@@ -766,8 +794,8 @@ async function planEditorPage(view, template = "") {
     [t("kind.prune"), draft.prune_schedule ? describeSchedule(draft.prune_schedule) : t("schedule.never")],
     [t("kind.check"), draft.check_schedule ? describeSchedule(draft.check_schedule) : t("schedule.never")],
     [t("kind.verify"), draft.verify_schedule ? describeSchedule(draft.verify_schedule) : t("schedule.never")],
-    [t("plan.own_key"), draft.own_key ? t("value.on") : t("value.off")],
-  ]);
+    shownOption(!draft.own_key) ? [t("plan.own_key"), draft.own_key ? t("value.on") : t("value.off")] : null,
+  ]));
   // Forward only past steps that have what they need: the first one missing something stays.
   const show = (index) => {
     errorBox.textContent = "";
@@ -809,8 +837,11 @@ async function planEditorPage(view, template = "") {
     const answer = await savePlan(draft, null, holder, errorBox);
     save.disabled = saveRun.disabled = false;
     if (!answer.ok) {
+      // The step with the first problem, the core's words kept: going to a step clears the box.
+      const said = errorBox.textContent;
       const first = (answer.data.problems || [])[0];
       if (first) show(sections.findIndex(([key]) => key === sectionOf(first.field)));
+      errorBox.textContent = said;
       body.append(errorBox);
       return;
     }
@@ -825,7 +856,7 @@ async function planEditorPage(view, template = "") {
   const page = guardForm(el("div", { class: "editor" }));
   // An imported repository: said at the top of the card, in every step.
   const notice = imported ? [banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) }))] : [];
-  page.append(rail, card(null, null, ...notice, sentenceOf(draft, page), body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
+  page.append(rail, card(null, null, ...notice, body, errorBox, el("div", { class: "actions step-actions" }, back, where, el("span", { class: "spacer" }), next, save, saveRun)));
   view.append(page);
   show(0);
 }
@@ -913,7 +944,8 @@ function planSentence(draft) {
 }
 
 // The sentence of a plan, kept in step with root: any typing, choice or click in it
-// writes the sentence again once the draft took the change.
+// writes the sentence again once the draft took the change. Used by the editor of a saved
+// plan, whose every value is a choice already made.
 function sentenceOf(draft, root) {
   const line = el("p", { class: "plan-sentence", "aria-live": "polite" }, icon("info"), el("span", { text: planSentence(draft) }));
   const redo = () => requestAnimationFrame(() => (line.lastChild.textContent = planSentence(draft)));

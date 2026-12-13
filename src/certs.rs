@@ -224,9 +224,7 @@ fn time_of(tag: u8, value: &[u8]) -> Option<i64> {
         0x18 if text.len() == 14 => text.to_string(),
         _ => return None,
     };
-    chrono::NaiveDateTime::parse_from_str(&full, "%Y%m%d%H%M%S")
-        .ok()
-        .map(|t| t.and_utc().timestamp())
+    crate::clock::parse_utc_digits(&full)
 }
 
 // ---------------------------

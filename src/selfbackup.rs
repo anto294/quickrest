@@ -148,7 +148,7 @@ impl Copies {
     pub fn make(&self, document: &Value, history: Option<&History>) -> io::Result<String> {
         fs::DirBuilder::new().recursive(true).mode(0o700).create(&self.dir)?;
         fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700))?;
-        let stamp = chrono::Utc::now().format("state-%Y%m%dT%H%M%SZ").to_string();
+        let stamp = crate::clock::utc_text("state-%Y%m%dT%H%M%SZ", 0);
         // A name is taken by creating its .lock (create_new): two copies of the same second
         // never pick the same one, and each removes only files it made.
         let (name, lock) = (0..1000)
@@ -451,7 +451,7 @@ mod tests {
         // Every name of this second (and the next, if it ticks) is being made elsewhere.
         fs::create_dir_all(copies.dir()).unwrap();
         for second in 0..2 {
-            let stamp = (chrono::Utc::now() + chrono::Duration::seconds(second)).format("state-%Y%m%dT%H%M%SZ");
+            let stamp = crate::clock::utc_text("state-%Y%m%dT%H%M%SZ", second);
             fs::write(copies.dir().join(format!("{stamp}.lock")), "").unwrap();
         }
         let name = copies.make(&json!({}), Some(&history)).unwrap();

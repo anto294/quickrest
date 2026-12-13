@@ -46,9 +46,9 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 // ---------------------------
 /// The minutes since midnight now, in the server's time zone.
 fn minute_of_day() -> u32 {
-    use chrono::Timelike;
-    let now = chrono::Local::now();
-    now.hour() * 60 + now.minute()
+    let now = crate::clock::now();
+    // An hour and a minute of a day: never negative.
+    u32::from(now.hour().unsigned_abs()) * 60 + u32::from(now.minute().unsigned_abs())
 }
 
 // ---------------------------

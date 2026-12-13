@@ -4,6 +4,30 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-13
+
+### Added
+
+- CONTRIBUTING.md: how to propose a change and what it must meet (security first, tests with the code, the style of the Rust and of the page, docs in the same pull request).
+- Documentation site on GitHub Pages, next to the APT repository: the README, the documents of `docs/`, the security policy and the changes, one page each, rendered by GitHub as on the repository, with no script at all. Rebuilt with each release and each change of the documentation on main.
+- End-to-end test of the page (`e2e/`, CI job "End-to-end"): a quickrest of its own with the real engine, driven in Chrome as a newcomer would in basic mode: log in, a local storage, a plan with the global key set in its Where step, a backup now, the snapshot restored into a new folder and its file read on disk.
+
+### Changed
+
+- New plan: the name comes first in What, before where the files come from. The plan in one sentence opens the summary instead of standing above every step, where it read mostly defaults not chosen yet; the editor of a saved plan keeps it above its tabs.
+- The source: the core's API, the engine and the gateway, each a file of 4,500 to 6,400 lines, are folders with a file for each area (routes of snapshots, storages, plans…; backups, snapshots, upkeep; login, people, single sign-on, four eyes). Nothing changes in what they do.
+- Dates and times are handled by jiff instead of chrono, which is no longer maintained (RUSTSEC-2026-0543 is no longer ignored by the audits). Every use goes through one module; schedules keep their meaning, a local time skipped by daylight saving time still never runs and one that happens twice runs at the earlier.
+- Plans, What: what is backed up is one list, as text, one folder or file per line; "Choose in the folders" opens the tree in a dialog and writes the same list, and a line under it says what was left out inside. The tree, the chips of what is backed up and left out, and the same list as text no longer show the same thing three times.
+- Plans, Maintenance: each task is one line, its schedule in words with what it does each time ("· the structure only", "· at most 50 GiB each"); its picker, how much a check reads and the most a prune rewrites open with Change, and open by themselves on a problem.
+- On a phone: the plans of the dashboard and the operations of Activity are two lines each (the name and its state, then the last runs or the plan and when; why an operation failed on a third), where they were a card of five or six lines; a plan's Find a file is its icon, so its buttons stay on one row; a maintenance task's Change goes under its text; the foot of a new plan's steps is one line.
+- Basic mode shows less in a plan's editor: a key of the plan's own, the rarer filters (ignoring case, files larger than, one filesystem), running missed backups and resuming interrupted ones go to advanced mode, and the switch of filesystem snapshots is left out where this install cannot take one. As for every option basic mode hides, one set to other than its default still shows. The low priority, the recovery point objective and the copies to other storages stay in basic mode.
+
+### Fixed
+
+- Dashboard, storages: the pace a storage grows at, and the day it is full, are read from the last 14 days only, once 7 of them are measured, as the median of the slopes between every two days (Theil-Sen). They were read from the first and the last day measured, so the first uploads of a plan, or a repack, made a storage that grows little "grow 36 TiB a month". Until then the row says there are too few days for a pace.
+- New plan, basic mode: on an install without a global encryption key the plan could not be saved, and nothing said why: the key's choice is hidden in basic mode, and going back to the step with the problem wiped the message. The Where step now says the key is missing, with a button that sets it there without losing the plan written (or the plan gets a key of its own), and a plan that cannot be saved keeps the core's message in every mode.
+- Gateway: it stops itself within two seconds once the core that started it is gone. A core killed with SIGKILL left the gateway running, holding the web page's port, so the next start could not listen.
+
 ### Security
 
 - A path or a storage's location with a C1 control character (U+0080 to U+009F) is refused, as one with a C0 control character already was: in a log read in a terminal, U+009B starts an escape sequence. Found by the new fuzz targets.
@@ -223,7 +247,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/anto294/quickrest/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/anto294/quickrest/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/anto294/quickrest/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/anto294/quickrest/compare/v0.1.0...v0.1.1

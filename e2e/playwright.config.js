@@ -1,0 +1,36 @@
+// @ts-check
+// The end-to-end tests: a quickrest of its own (serve.sh) with the real engine, driven in
+// Chrome. QUICKREST_BIN and ENGINE_BIN name the binaries (by default those of a debug
+// build); on CI the Chrome of the runner is used, elsewhere Playwright's own Chromium.
+const path = require("node:path");
+const { defineConfig } = require("@playwright/test");
+
+const port = Number(process.env.E2E_PORT || 28520);
+const repo = path.resolve(__dirname, "..");
+process.env.E2E_ROOT = process.env.E2E_ROOT || path.join(__dirname, "run");
+
+module.exports = defineConfig({
+  testDir: "tests",
+  timeout: 120_000,
+  expect: { timeout: 15_000 },
+  workers: 1,
+  retries: 0,
+  reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
+  use: {
+    baseURL: `http://localhost:${port}`,
+    channel: process.env.CI ? "chrome" : undefined,
+    trace: "retain-on-failure",
+  },
+  webServer: {
+    command: path.join(__dirname, "serve.sh"),
+    url: `http://localhost:${port}/healthz`,
+    timeout: 60_000,
+    reuseExistingServer: false,
+    env: {
+      E2E_PORT: String(port),
+      E2E_ROOT: process.env.E2E_ROOT,
+      QUICKREST_BIN: process.env.QUICKREST_BIN || path.join(repo, "target/debug/quickrest"),
+      ENGINE_BIN: process.env.ENGINE_BIN || path.join(repo, "target/engine/quickrest-engine"),
+    },
+  },
+});

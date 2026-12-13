@@ -130,7 +130,7 @@ fn compose(email: &Email, text: &str, urgent: bool) -> String {
         format!("From: QuickRest <{}>", email.from),
         format!("To: {}", email.to.join(", ")),
         format!("Subject: {encoded_subject}"),
-        format!("Date: {}", chrono::Utc::now().to_rfc2822()),
+        format!("Date: {}", crate::clock::mail_date()),
         format!("Message-ID: <{}@quickrest>", random::token(24)),
         "MIME-Version: 1.0".to_string(),
         "Content-Type: text/plain; charset=utf-8".to_string(),

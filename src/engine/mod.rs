@@ -1,0 +1,1505 @@
+//! The operations: backups (with their hooks, retention and replicas), forget, prune, check, restore, unlock, stats, key changes.
+//!
+//! Each operation is queued, then run in a task of its own, and recorded in history.db. Two
+//! limits order them:
+//!
+//! - a lock per repository: operations that only add or read (backup, copy into it, restore,
+//!   stats) share it; those that remove or rewrite (forget, prune, check, unlock, key change)
+//!   take it alone, and once one waits, new sharers wait behind it. restic has locks of its
+//!   own; this keeps quickrest from starting what restic would make wait or refuse. Two
+//!   locks are always taken in the order of the repositories' IDs, so a copy between two
+//!   repositories can never wait on another going the other way;
+//! - places for the heavy ones (backup, prune, check): one of the storage's max_concurrent
+//!   (of each storage, for a copy between two), then one of settings.max_concurrent, so
+//!   neither a storage nor the host is swamped; a restore or a listing never waits behind
+//!   a long backup. The storage's place is taken first: an operation waiting for a busy
+//!   storage never holds a place another storage's operation could use.
+//!
+//! A backup runs: the health check start ping, the "before" hook (its failure stops the
+//! backup), restic backup (retried after retry_delay minutes, up to retries times, unless the
+//! key is wrong or the repository missing), forget with the plan's retention (unless
+//! PROTECT_SNAPSHOTS), the copy to each replica and forget there, then the "after" or
+//! "failure" hook, the ping and the notification. A backup whose source could not be read
+//! whole (exit 3) is a warning: the snapshot exists, without what was unreadable.
+//!
+//! Every path is checked again here, as real paths, before restic or a hook starts
+//! (paths.rs): the configuration may predate a change of the roots.
+//!
+//! A plan that backs up a folder of a storage first brings it into its local copy (phase
+//! "download": rclone sync, one way, rclone.rs), with a place of the source storage, then
+//! backs up that copy; a failed download is retried like a failed backup. A copy left empty
+//! fails the backup (source_empty): a wrong folder must not make empty snapshots that the
+//! retention would then keep in place of the good ones. With source_keep off the copy is
+//! removed after the backup, whatever its outcome.
+//!
+//! After the retention, the repository is measured (restic stats --mode raw-data, the index
+//! only): the size goes to the summary, and the page draws the use of each storage from it.
+//!
+//! A cancel (the page, or the core stopping) stops restic with SIGINT, so it removes its lock;
+//! the failure hook and the fail ping still run.
+//!
+//! After a backup, and after each copy to a replica, the configuration bundle (recovery.rs) is
+//! saved in the repository, when it is opened with the global key and the bundle changed since
+//! the last one saved there (history.db's meta "config_saved:<repo>"); the last CONFIG_KEEP are
+//! kept. A failure is a warning: the backup itself is there.
+//!
+//! A restore test (verify) reads back VERIFY_FILES files chosen at random in the plan's newest
+//! snapshot of a repository (restic dump, hashed as it comes, nothing written): restic checks
+//! each piece against the repository, the size must be the one in the snapshot and, when the
+//! source file did not change since (same size and time), its SHA-256 the source's. The
+//! outcome goes to history.db's meta "verified:<repo>".
+//!
+//! While an operation runs, its progress (with the phase, and for a backup an estimate of the
+//! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
+//! resume() queues again, before anything else, each backup a stop interrupted, when its plan
+//! has resume on (trigger "resume"). restic does not upload again what the interrupted run
+//! already indexed in the repository. A backup interrupted MAX_RESUMES times in a row is not
+//! queued again: a backup that brings the host down must not do it at every start.
+//!
+//! This file holds the queue, the slots and locks, and what every operation shares; the
+//! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+use nix::sys::signal::Signal;
+use serde_json::{Map, Value, json};
+use tokio::io::BufReader;
+use tokio::process::Command;
+use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch};
+use tokio_util::sync::CancellationToken;
+
+use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
+use crate::consts::{SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
+use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
+use crate::keys;
+use crate::notify;
+use crate::paths;
+use crate::procs::{Line, LogBuffer, Running, lock, new_session, next_line, stop_child};
+use crate::random;
+use crate::rclone::Rclone;
+use crate::recovery;
+use crate::restic::{
+    EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of, snapshot_id,
+};
+use crate::store::{KeyMissing, Store};
+
+mod backup;
+mod snapshots;
+#[cfg(test)]
+mod tests;
+mod upkeep;
+
+/// A backup of a plan.
+pub const BACKUP: &str = "backup";
+/// A plan's retention, or snapshots chosen in the page.
+pub const FORGET: &str = "forget";
+/// restic prune.
+pub const PRUNE: &str = "prune";
+/// restic check.
+pub const CHECK: &str = "check";
+/// A restore into a new folder.
+pub const RESTORE: &str = "restore";
+/// restic unlock.
+pub const UNLOCK: &str = "unlock";
+/// restic stats.
+pub const STATS: &str = "stats";
+/// A key change of a repository.
+pub const KEY: &str = "key";
+/// A recovery key added to a repository that has none.
+pub const RECOVERY: &str = "recovery";
+/// A restore test: a few files of the newest snapshot read back and compared.
+pub const VERIFY: &str = "verify";
+/// A command of the restic console (params "args", checked by console::check_command).
+pub const COMMAND: &str = "command";
+/// A snapshot pinned or unpinned (params "snapshot", "pinned"), in every repository of its plan.
+pub const PIN: &str = "pin";
+/// The snapshots of an imported repository made the plan's own (its tag added to them).
+pub const ADOPT: &str = "adopt";
+/// Snapshots given a tag in one run of restic, at most: their IDs are its arguments.
+const ADOPT_CHUNK: usize = 500;
+/// The retention and prune of a repository on an append-only storage, with a login typed in
+/// the page (params "login", "address", "retention", "prune"; never kept).
+pub const MAINTAIN: &str = "maintain";
+/// A storage woken this recently is not woken again.
+const WAKE_FRESH: Duration = Duration::from_secs(600);
+/// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
+const SPACE_EVERY: f64 = 6.0 * 3600.0;
+/// The kinds that take a place among max_concurrent.
+const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
+/// The files a restore test reads back.
+const VERIFY_FILES: usize = 5;
+/// A file larger than this is not chosen by a restore test.
+const VERIFY_MAX_SIZE: u64 = 256 * 1024 * 1024;
+/// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
+const HOOK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// A failure hook run after a cancel gets this long.
+const CANCELLED_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
+/// The lines of an operation's log kept in memory.
+const OP_LOG_LINES: usize = history::LOG_LINES;
+/// Errors restic reports for single files during a backup: at most this many reach the log.
+const FILE_ERRORS_LOGGED: u64 = 50;
+/// How often the progress of a running operation is saved in history.db.
+#[cfg(not(test))]
+const PROGRESS_SAVE: Duration = Duration::from_secs(5);
+/// How often the progress of a running operation is saved in history.db (short, for the tests).
+#[cfg(test)]
+const PROGRESS_SAVE: Duration = Duration::from_millis(100);
+/// The configuration snapshots kept in each repository.
+const CONFIG_KEEP: u32 = 10;
+/// A backup interrupted this many times in a row is not queued again.
+const MAX_RESUMES: u64 = 3;
+/// The trigger of a backup queued again after a stop.
+pub const RESUME: &str = "resume";
+/// Characters of a path inside a snapshot that restic's --include would read as a pattern.
+const PATTERN_CHARS: &[char] = &['*', '?', '[', ']', '\\'];
+/// The fields of a status line of restic the page shows.
+const PROGRESS_KEYS: &[&str] = &[
+    "percent_done",
+    "total_files",
+    "files_done",
+    "total_bytes",
+    "bytes_done",
+    "seconds_elapsed",
+    "seconds_remaining",
+    "files_restored",
+    "bytes_restored",
+];
+/// The fields of restic backup's summary kept in the history.
+const SUMMARY_KEYS: &[&str] = &[
+    "snapshot_id",
+    "files_new",
+    "files_changed",
+    "files_unmodified",
+    "dirs_new",
+    "dirs_changed",
+    "data_added",
+    "data_added_packed",
+    "total_files_processed",
+    "total_bytes_processed",
+    "total_duration",
+];
+
+// ---------------------------
+//   OpError
+// ---------------------------
+/// Why an operation did not succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OpError {
+    /// It failed; code is error.<code> of the page; retry: whether trying again may help.
+    Failed {
+        /// The page's code.
+        code: String,
+        /// For the log.
+        text: String,
+        /// Whether a retry may help.
+        retry: bool,
+    },
+    /// It was cancelled.
+    Cancelled,
+}
+
+// ---------------------------
+//   OpError impl
+// ---------------------------
+impl OpError {
+    /// A failure that a retry will not fix.
+    pub fn failed(code: &str, text: &str) -> Self {
+        Self::Failed {
+            code: code.to_string(),
+            text: if text.is_empty() { code.to_string() } else { text.to_string() },
+            retry: false,
+        }
+    }
+
+    /// The page's code.
+    pub fn code(&self) -> &str {
+        match self {
+            Self::Failed { code, .. } => code,
+            Self::Cancelled => "cancelled",
+        }
+    }
+
+    /// The text for the log.
+    pub fn text(&self) -> &str {
+        match self {
+            Self::Failed { text, .. } => text,
+            Self::Cancelled => "cancelled",
+        }
+    }
+}
+
+// ---------------------------
+//   OpError From
+// ---------------------------
+impl From<ResticError> for OpError {
+    /// A cancelled run is a cancel; any other error a failure.
+    fn from(err: ResticError) -> Self {
+        if err.is_cancelled() {
+            Self::Cancelled
+        } else {
+            Self::failed(&err.code, &err.text)
+        }
+    }
+}
+
+// ---------------------------
+//   OpError From KeyMissing
+// ---------------------------
+impl From<KeyMissing> for OpError {
+    /// No global key.
+    fn from(_: KeyMissing) -> Self {
+        Self::failed("global_key_unset", "no global encryption key is set")
+    }
+}
+
+// ---------------------------
+//   OpError From PathError
+// ---------------------------
+impl From<paths::PathError> for OpError {
+    /// A path that may not be used.
+    fn from(err: paths::PathError) -> Self {
+        Self::failed(err.code, &err.to_string())
+    }
+}
+
+/// The result of a step of an operation.
+type OpResult<T> = Result<T, OpError>;
+
+// ---------------------------
+//   SubmitError
+// ---------------------------
+/// An operation that was not queued.
+#[derive(Debug, Clone)]
+pub enum SubmitError {
+    /// The same one is queued or running: its public state.
+    Duplicate(Value),
+    /// The core is stopping.
+    ShuttingDown,
+    /// The state is being replaced (Engine::hold): nothing starts until it is in.
+    Held,
+    /// history.db refused it.
+    Storage(String),
+}
+
+// ---------------------------
+//   OpState
+// ---------------------------
+/// What changes while an operation runs.
+#[derive(Debug, Clone)]
+struct OpState {
+    /// The row history.db keeps.
+    row: OpRow,
+    /// The last status line of restic.
+    progress: Map<String, Value>,
+    /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
+    phase: String,
+    /// Fields shown with every progress (a backup's estimate).
+    extra: Map<String, Value>,
+    /// What it did so far.
+    summary: Map<String, Value>,
+    /// Its log.
+    log: VecDeque<String>,
+}
+
+// ---------------------------
+//   OpState impl
+// ---------------------------
+impl OpState {
+    /// Add a line to the log, the oldest dropped past OP_LOG_LINES. For a console command
+    /// the lines dropped are counted in its summary ("log_dropped"), so the page knows
+    /// where each line kept stands in the whole output.
+    fn push_log(&mut self, text: &str, count: bool) {
+        if self.log.len() >= OP_LOG_LINES {
+            self.log.pop_front();
+            if count {
+                let dropped = self.summary.get("log_dropped").and_then(Value::as_u64).unwrap_or(0);
+                self.summary.insert("log_dropped".into(), json!(dropped + 1));
+            }
+        }
+        self.log.push_back(text.to_string());
+    }
+
+    /// The row, with the summary.
+    fn full_row(&self) -> OpRow {
+        let mut row = self.row.clone();
+        row.summary = (!self.summary.is_empty()).then(|| Value::Object(self.summary.clone()));
+        row
+    }
+
+    /// The progress, with the phase and the extra fields.
+    fn full_progress(&self) -> Map<String, Value> {
+        let mut progress = self.extra.clone();
+        progress.extend(self.progress.clone());
+        if !self.phase.is_empty() {
+            progress.insert("phase".into(), json!(self.phase));
+        }
+        progress
+    }
+}
+
+// ---------------------------
+//   Operation
+// ---------------------------
+/// One queued or running operation.
+pub struct Operation {
+    /// Its ID in history.db.
+    pub id: i64,
+    /// backup, forget...
+    pub kind: String,
+    /// The repository.
+    pub repo: String,
+    /// The plan, for a backup or a plan's forget.
+    pub plan: Option<String>,
+    /// What it needs (a restore's paths, a new key): never shown.
+    params: Mutex<Value>,
+    /// What changes.
+    state: Mutex<OpState>,
+    /// Stops it.
+    cancel: CancellationToken,
+    /// True once it ended and was recorded. Set with send_replace: send drops the value
+    /// when nobody listens yet, and a wait that starts after the end would never end.
+    done: watch::Sender<bool>,
+}
+
+// ---------------------------
+//   Operation impl
+// ---------------------------
+impl Operation {
+    /// For the page: the row, the ID and the progress; never params (a key change holds a key).
+    pub fn public(&self) -> Value {
+        let state = lock(&self.state);
+        let mut value = serde_json::to_value(state.full_row()).unwrap_or_default();
+        value["id"] = json!(self.id);
+        value["progress"] = Value::Object(state.full_progress());
+        value
+    }
+
+    /// The public state with the log.
+    pub fn with_log(&self) -> Value {
+        let mut value = self.public();
+        value["log"] = json!(lock(&self.state).log.iter().collect::<Vec<_>>());
+        value
+    }
+
+    /// The row as it is now.
+    pub fn row(&self) -> OpRow {
+        lock(&self.state).full_row()
+    }
+
+    /// The status now.
+    pub fn status(&self) -> String {
+        lock(&self.state).row.status.clone()
+    }
+
+    /// The error code, when it failed.
+    pub fn error_code(&self) -> Option<String> {
+        lock(&self.state).row.error_code.clone()
+    }
+
+    /// Wait until it ended and was recorded.
+    pub async fn finished(&self) {
+        let mut receiver = self.done.subscribe();
+        let _ = receiver.wait_for(|done| *done).await;
+    }
+
+    /// Change the summary.
+    fn summary(&self, change: impl FnOnce(&mut Map<String, Value>)) {
+        change(&mut lock(&self.state).summary);
+    }
+
+    /// Set the progress.
+    fn progress(&self, progress: Map<String, Value>) {
+        lock(&self.state).progress = progress;
+    }
+
+    /// Set the phase; the progress of the one before is dropped.
+    fn phase(&self, phase: &str) {
+        let mut state = lock(&self.state);
+        if state.phase != phase {
+            phase.clone_into(&mut state.phase);
+            state.progress = Map::new();
+        }
+    }
+
+    /// End with a warning (the first reason is kept).
+    fn warn(&self, code: &str, text: &str) {
+        let mut state = lock(&self.state);
+        state.row.status = WARNING.to_string();
+        state.row.error_code.get_or_insert_with(|| code.to_string());
+        state.row.error.get_or_insert_with(|| text.to_string());
+    }
+}
+
+/// A repository's lock held to share it.
+type Shared = OwnedRwLockReadGuard<()>;
+/// A repository's lock held alone.
+type Exclusive = OwnedRwLockWriteGuard<()>;
+/// Called with each operation that ended.
+pub type OnDone = Box<dyn Fn(&Operation) + Send + Sync>;
+/// Called when snapshots of a repository start to wait to be deleted: its name, how many,
+/// and when they are due (the notification).
+pub type OnDelayed = Box<dyn Fn(&str, usize, i64) + Send + Sync>;
+
+// ---------------------------
+//   Engine
+// ---------------------------
+/// Queue and run the operations.
+pub struct Engine {
+    /// The configuration and secrets.
+    pub store: Arc<Store>,
+    /// Runs restic.
+    pub restic: Arc<Restic>,
+    /// The record of the operations.
+    pub history: Arc<History>,
+    /// The log of the core.
+    pub logs: Arc<LogBuffer>,
+    /// The host name recorded in every snapshot (stable, so restic finds the parent snapshot).
+    pub host: String,
+    /// Where a new key waits for restic.
+    tmp_dir: PathBuf,
+    /// PROTECT_SNAPSHOTS: no forget at all.
+    pub protect_snapshots: bool,
+    /// Called with each operation that ended.
+    on_done: Mutex<Option<OnDone>>,
+    /// Called when snapshots start to wait to be deleted.
+    on_delayed: Mutex<Option<OnDelayed>>,
+    /// The deletions that wait (settings.delete_delay).
+    pub deletions: Deletions,
+    /// DELETE_DELAY_HOURS: the delay, over the setting's.
+    delay_forced: OnceLock<i64>,
+    /// The queued and running operations.
+    active: Mutex<BTreeMap<i64, Arc<Operation>>>,
+    /// The lock of each repository.
+    locks: Mutex<HashMap<String, Arc<RwLock<()>>>>,
+    /// (size, semaphore) of the heavy operations.
+    slots: Mutex<(i64, Arc<Semaphore>)>,
+    /// (size, semaphore) of the heavy operations of each storage.
+    storage_slots: Mutex<HashMap<String, (i64, Arc<Semaphore>)>>,
+    /// No new operation once the core stops.
+    closing: AtomicBool,
+    /// No new operation while the state is replaced (Engine::hold).
+    held: AtomicBool,
+    /// Taken by every submit until its operation is in `active`, and by hold to see none is
+    /// on its way: a hold never misses an operation queued at the same moment.
+    gate: RwLock<()>,
+    /// What brings a storage's folder into a plan's local copy: rclone, and STAGING_DIR.
+    sources: OnceLock<(Arc<Rclone>, PathBuf)>,
+    /// Counts the times cached snapshot lists were dropped: a list read before a drop is
+    /// never kept after it (see keep_snapshot_list).
+    lists: Arc<Mutex<u64>>,
+    /// When each storage with Wake-on-LAN was last woken.
+    woken: Mutex<HashMap<String, std::time::Instant>>,
+    /// Which disks plugged in when needed are there; unset, every storage is.
+    disks: OnceLock<Arc<crate::disks::Watch>>,
+}
+
+// ---------------------------
+//   Hold
+// ---------------------------
+/// While it lives, no operation is queued (Engine::hold).
+pub struct Hold {
+    /// The engine held.
+    engine: Arc<Engine>,
+}
+
+impl Drop for Hold {
+    /// Let operations be queued again.
+    fn drop(&mut self) {
+        self.engine.held.store(false, Ordering::SeqCst);
+    }
+}
+
+// ---------------------------
+//   Engine impl
+// ---------------------------
+impl Engine {
+    /// An engine for store, running restic.
+    pub fn new(
+        store: Arc<Store>,
+        restic: Arc<Restic>,
+        logs: Arc<LogBuffer>,
+        host: &str,
+        tmp_dir: PathBuf,
+        protect_snapshots: bool,
+    ) -> Arc<Self> {
+        let size = store.config().settings.max_concurrent;
+        let (deletions, problem) = Deletions::open(&store.dir());
+        if let Some(problem) = problem {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: the list of deletions that wait cannot be read, it was set aside: {problem}"),
+            );
+        }
+        Arc::new(Self {
+            history: Arc::clone(&store.history),
+            store,
+            restic,
+            logs,
+            host: host.to_string(),
+            tmp_dir,
+            protect_snapshots,
+            on_done: Mutex::new(None),
+            on_delayed: Mutex::new(None),
+            deletions,
+            delay_forced: OnceLock::new(),
+            active: Mutex::new(BTreeMap::new()),
+            locks: Mutex::new(HashMap::new()),
+            slots: Mutex::new((size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))))),
+            storage_slots: Mutex::new(HashMap::new()),
+            closing: AtomicBool::new(false),
+            held: AtomicBool::new(false),
+            gate: RwLock::new(()),
+            sources: OnceLock::new(),
+            lists: Arc::new(Mutex::new(0)),
+            woken: Mutex::new(HashMap::new()),
+            disks: OnceLock::new(),
+        })
+    }
+
+    /// The cached snapshot list of a repository (history.db's meta "snapshots:<repo>"):
+    /// {"at": when it was read, "snapshots": [...]}, when there is one.
+    pub async fn cached_snapshot_list(&self, repo: &str) -> Option<Value> {
+        let history = Arc::clone(&self.history);
+        let key = snapshot_list_key(repo);
+        tokio::task::spawn_blocking(move || history.get_meta(&key))
+            .await
+            .ok()?
+            .ok()?
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|list| list.get("snapshots").is_some_and(Value::is_array))
+    }
+
+    /// The count of drops, to give keep_snapshot_list: read it before reading the list.
+    pub fn snapshot_list_generation(&self) -> u64 {
+        *lock(&self.lists)
+    }
+
+    /// Keep a repository's snapshot list, read from it at a moment of generation; not
+    /// when a list was dropped since (an operation may have changed it while it was read).
+    pub async fn keep_snapshot_list(&self, repo: &str, generation: u64, list: Value) {
+        let (history, lists, key) = (Arc::clone(&self.history), Arc::clone(&self.lists), snapshot_list_key(repo));
+        let _ = tokio::task::spawn_blocking(move || {
+            let now = lock(&lists);
+            if *now == generation {
+                let _ = history.set_meta(&key, &list.to_string());
+            }
+        })
+        .await;
+    }
+
+    /// Drop the cached snapshot lists of repositories: the next look reads them again.
+    pub async fn drop_snapshot_lists(&self, repos: Vec<String>) {
+        let (history, lists) = (Arc::clone(&self.history), Arc::clone(&self.lists));
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut count = lock(&lists);
+            *count += 1;
+            for repo in repos {
+                let _ = history.delete_meta(&snapshot_list_key(&repo));
+            }
+        })
+        .await;
+    }
+
+    /// Drop every cached snapshot list: after the state or the history were replaced, a
+    /// repository ID may now be another repository, and a history brought back holds
+    /// the lists of its own day.
+    pub async fn drop_all_snapshot_lists(&self) {
+        let (history, lists) = (Arc::clone(&self.history), Arc::clone(&self.lists));
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut count = lock(&lists);
+            *count += 1;
+            let _ = history.delete_meta_prefix(&snapshot_list_key(""));
+        })
+        .await;
+    }
+
+    /// The repositories an operation may have changed the snapshots of: none for one that
+    /// only reads; else its own and the others of its plan (a backup copies to replicas).
+    fn changed_repos(&self, op: &Operation) -> Vec<String> {
+        let changes = match op.kind.as_str() {
+            BACKUP | FORGET | MAINTAIN | PIN | ADOPT => true,
+            COMMAND => {
+                let words: Vec<String> = lock(&op.params)
+                    .get("args")
+                    .and_then(Value::as_array)
+                    .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+                    .unwrap_or_default();
+                crate::console::check_command(&words).is_ok_and(|(_, writes)| writes)
+            }
+            _ => false,
+        };
+        if !changes {
+            return Vec::new();
+        }
+        let config = self.store.config();
+        let plan = op
+            .plan
+            .clone()
+            .or_else(|| config.repo(&op.repo).map(|r| r.plan.clone()))
+            .unwrap_or_default();
+        let mut repos: Vec<String> = config
+            .repos
+            .iter()
+            .filter(|r| !plan.is_empty() && r.plan == plan)
+            .map(|r| r.id.clone())
+            .collect();
+        if !repos.contains(&op.repo) {
+            repos.push(op.repo.clone());
+        }
+        repos
+    }
+
+    /// Let plans back up a folder of a storage: rclone downloads it into a copy in staging.
+    pub fn set_sources(&self, rclone: Arc<Rclone>, staging: PathBuf) {
+        let _ = self.sources.set((rclone, staging));
+    }
+
+    /// STAGING_DIR, where the local copies are; None when plans cannot back up a storage.
+    pub fn staging(&self) -> Option<&std::path::Path> {
+        self.sources.get().map(|(_, dir)| dir.as_path())
+    }
+
+    /// Remove the local copies no plan backs up into any more, and drop's (a plan deleted or changed).
+    pub async fn tidy_copies(&self, drop: Option<&str>) {
+        let Some(staging) = self.staging().map(std::path::Path::to_path_buf) else {
+            return;
+        };
+        let keep: Vec<String> = self
+            .store
+            .config()
+            .plans
+            .iter()
+            .filter(|p| !p.source.is_empty())
+            .map(|p| p.id.clone())
+            .collect();
+        let drop = drop.map(str::to_string);
+        let removed = tokio::task::spawn_blocking(move || paths::tidy_staging(&staging, &keep, drop.as_deref()))
+            .await
+            .unwrap_or_default();
+        for name in removed {
+            self.logs.add(SOURCE_RCLONE, &format!("Removed the local copy of {name}"));
+        }
+    }
+
+    /// Call on_done with each operation that ended (the notifications).
+    pub fn set_on_done(&self, on_done: OnDone) {
+        *lock(&self.on_done) = Some(on_done);
+    }
+
+    /// Call on_delayed when snapshots start to wait to be deleted (the notifications).
+    pub fn set_on_delayed(&self, on_delayed: OnDelayed) {
+        *lock(&self.on_delayed) = Some(on_delayed);
+    }
+
+    /// Say that count snapshots of a repository wait to be deleted until due.
+    pub fn delayed(&self, repo: &Repo, count: usize, due: i64) {
+        if let Some(on_delayed) = lock(&self.on_delayed).as_ref() {
+            on_delayed(&repo.name, count, due);
+        }
+    }
+
+    /// Set the delay of deletions from DELETE_DELAY_HOURS: the page cannot change it then.
+    pub fn force_delete_delay(&self, hours: i64) {
+        let _ = self.delay_forced.set(hours.clamp(0, MAX_DELAY_HOURS));
+    }
+
+    /// The delay set by DELETE_DELAY_HOURS, if any.
+    pub fn delete_delay_forced(&self) -> Option<i64> {
+        self.delay_forced.get().copied()
+    }
+
+    /// How long a deletion of snapshots waits, in hours (0: none).
+    pub fn delete_delay(&self) -> i64 {
+        self.delete_delay_forced()
+            .unwrap_or_else(|| self.store.config().settings.delete_delay)
+    }
+
+    /// Tell which disks plugged in when needed are there.
+    pub fn set_disks(&self, disks: Arc<crate::disks::Watch>) {
+        let _ = self.disks.set(disks);
+    }
+
+    /// The name of the storage of a repository when it is on a disk that is not plugged in.
+    pub fn waits_for_disk(&self, repo_id: &str) -> Option<String> {
+        let disks = self.disks.get()?;
+        let config = self.store.config();
+        let storage = config.repo(repo_id).and_then(|r| config.storage(&r.storage))?;
+        (!disks.present(storage)).then(|| storage.name.clone())
+    }
+
+    /// The name of the storage of a repository when its disk is plugged in but not mounted
+    /// at the storage's folder (disks::Watch::not_mounted): nothing may be written there.
+    pub async fn disk_not_mounted(&self, repo_id: &str) -> Option<String> {
+        let disks = self.disks.get()?;
+        let config = self.store.config();
+        let storage = config.repo(repo_id).and_then(|r| config.storage(&r.storage))?;
+        disks.not_mounted(storage).await.then(|| storage.name.clone())
+    }
+
+    /// The lock of a repository.
+    pub fn repo_lock(&self, repo_id: &str) -> Arc<RwLock<()>> {
+        Arc::clone(lock(&self.locks).entry(repo_id.to_string()).or_default())
+    }
+
+    /// Follow a change of max_concurrent (for the operations queued from now on).
+    pub fn resize(&self) {
+        let size = self.store.config().settings.max_concurrent;
+        let mut slots = lock(&self.slots);
+        if slots.0 != size {
+            *slots = (size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))));
+        }
+    }
+
+    /// An operation queued or running.
+    pub fn active(&self, id: i64) -> Option<Arc<Operation>> {
+        lock(&self.active).get(&id).cloned()
+    }
+
+    /// How many operations are queued or running.
+    pub fn active_count(&self) -> usize {
+        lock(&self.active).len()
+    }
+
+    /// Queue an operation; Duplicate when the same one (kind, plan or repository) is queued or running.
+    pub async fn submit(
+        self: &Arc<Self>,
+        kind: &str,
+        repo: &str,
+        plan: Option<&str>,
+        trigger: &str,
+        params: Value,
+    ) -> Result<Arc<Operation>, SubmitError> {
+        if self.closing.load(Ordering::SeqCst) {
+            return Err(SubmitError::ShuttingDown);
+        }
+        let _gate = self.gate.read().await;
+        if self.held.load(Ordering::SeqCst) {
+            return Err(SubmitError::Held);
+        }
+        if kind != RESTORE {
+            let active = lock(&self.active);
+            if let Some(op) = active
+                .values()
+                .find(|op| op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
+            {
+                return Err(SubmitError::Duplicate(op.public()));
+            }
+        }
+        let row = OpRow {
+            kind: kind.to_string(),
+            plan: plan.map(str::to_string),
+            repo: Some(repo.to_string()),
+            trigger: trigger.to_string(),
+            status: QUEUED.to_string(),
+            queued: history::now(),
+            attempt: 1,
+            ..OpRow::default()
+        };
+        let history = Arc::clone(&self.history);
+        let added = row.clone();
+        let id = tokio::task::spawn_blocking(move || history.add(&added))
+            .await
+            .map_err(|err| SubmitError::Storage(err.to_string()))?
+            .map_err(|err| SubmitError::Storage(err.to_string()))?;
+        let op = Arc::new(Operation {
+            id,
+            kind: kind.to_string(),
+            repo: repo.to_string(),
+            plan: plan.map(str::to_string),
+            params: Mutex::new(params),
+            state: Mutex::new(OpState {
+                row,
+                progress: Map::new(),
+                phase: String::new(),
+                extra: Map::new(),
+                summary: Map::new(),
+                log: VecDeque::new(),
+            }),
+            cancel: CancellationToken::new(),
+            done: watch::channel(false).0,
+        });
+        lock(&self.active).insert(id, Arc::clone(&op));
+        let engine = Arc::clone(self);
+        let running = Arc::clone(&op);
+        tokio::spawn(async move { engine.run(running).await });
+        Ok(op)
+    }
+
+    /// Stop new operations while the state is replaced, if none is queued or running (and
+    /// none is being queued); None when one is, or another hold is in force.
+    pub async fn hold(self: &Arc<Self>) -> Option<Hold> {
+        let _gate = self.gate.write().await;
+        if !lock(&self.active).is_empty() || self.held.swap(true, Ordering::SeqCst) {
+            return None;
+        }
+        Some(Hold {
+            engine: Arc::clone(self),
+        })
+    }
+
+    /// Whether a hold is in force: the state is being replaced.
+    pub fn is_held(&self) -> bool {
+        self.held.load(Ordering::SeqCst)
+    }
+
+    /// Cancel a queued or running operation and wait for its end; whether there was one.
+    pub async fn cancel(&self, id: i64) -> bool {
+        let Some(op) = self.active(id) else {
+            return false;
+        };
+        op.cancel.cancel();
+        op.finished().await;
+        true
+    }
+
+    /// Cancel every operation and wait for them (restic is stopped and unlocks).
+    pub async fn stop(&self) {
+        self.closing.store(true, Ordering::SeqCst);
+        let all: Vec<Arc<Operation>> = lock(&self.active).values().cloned().collect();
+        for op in &all {
+            op.cancel.cancel();
+        }
+        for op in all {
+            op.finished().await;
+        }
+    }
+
+    /// The queued and running operations, for the page.
+    pub fn status(&self) -> Vec<Value> {
+        lock(&self.active).values().map(|op| op.public()).collect()
+    }
+
+    /// Add a line to an operation's log, and to the log buffer with its ID.
+    fn log(&self, op: &Operation, text: &str, source: &str) {
+        lock(&op.state).push_log(text, op.kind == COMMAND);
+        self.logs.add(source, &format!("#{} {text}", op.id));
+    }
+
+    /// Queue again each backup a stop interrupted, for plans with resume on; call once, at the start.
+    pub async fn resume(self: &Arc<Self>) {
+        let history = Arc::clone(&self.history);
+        let interrupted = tokio::task::spawn_blocking(move || history.take_interrupted())
+            .await
+            .unwrap_or_default();
+        let config = self.store.config();
+        for old in interrupted.iter().filter(|r| r.row.kind == BACKUP) {
+            let Some(plan) = old.row.plan.as_deref().and_then(|id| config.plan(id)) else {
+                continue;
+            };
+            if !plan.resume {
+                continue;
+            }
+            let resumes = old
+                .row
+                .summary
+                .as_ref()
+                .and_then(|s| s.get("resumes"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0)
+                + 1;
+            if resumes > MAX_RESUMES {
+                self.logs.add(
+                    SOURCE_RESTIC,
+                    &format!("#{} interrupted {MAX_RESUMES} times in a row: not queued again", old.id),
+                );
+                continue;
+            }
+            let mut params = json!({"resumes": resumes, "resumed_from": old.id});
+            if let Some(estimate) = old.progress.as_ref().and_then(estimate_of_progress) {
+                params["estimate"] = Value::Object(estimate);
+            }
+            match self.submit(BACKUP, &plan.id, Some(&plan.id), RESUME, params).await {
+                Ok(op) => self
+                    .logs
+                    .add(SOURCE_RESTIC, &format!("#{} queued again as #{}", old.id, op.id)),
+                Err(err) => self
+                    .logs
+                    .add(SOURCE_RESTIC, &format!("#{} cannot be queued again: {err:?}", old.id)),
+            }
+        }
+    }
+
+    /// Run an operation to its end, saving its progress every PROGRESS_SAVE, and record it.
+    async fn run(self: Arc<Self>, op: Arc<Operation>) {
+        let work = async {
+            self.wait_delay(&op).await?;
+            if let Some(name) = self.waits_for_disk(&op.repo) {
+                return Err(OpError::failed("disk_absent", &name));
+            }
+            if let Some(name) = self.disk_not_mounted(&op.repo).await {
+                return Err(OpError::failed("disk_not_mounted", &name));
+            }
+            self.wake_repo(&op, &op.repo).await;
+            match op.kind.as_str() {
+                BACKUP => self.backup(&op).await,
+                FORGET => self.forget_op(&op).await,
+                PRUNE => self.prune(&op).await,
+                CHECK => self.check(&op).await,
+                RESTORE => self.restore(&op).await,
+                UNLOCK => self.simple(&op, UNLOCK, &["unlock"], false).await,
+                STATS => self.stats(&op).await,
+                KEY => self.key(&op).await,
+                RECOVERY => self.recovery(&op).await,
+                VERIFY => self.verify(&op).await,
+                COMMAND => self.command(&op).await,
+                PIN => self.pin(&op).await,
+                ADOPT => self.adopt(&op).await,
+                MAINTAIN => self.maintain(&op).await,
+                other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
+            }
+        };
+        tokio::pin!(work);
+        let mut save = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_SAVE, PROGRESS_SAVE);
+        let result = loop {
+            tokio::select! {
+                result = &mut work => break result,
+                _ = save.tick() => self.save_progress(&op).await,
+            }
+        };
+        if result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst) {
+            // Stopped with the core: left queued or running in history.db, with its progress,
+            // so the next start sees it interrupted (and resume() may queue it again).
+            self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);
+            // It may have changed them before it was stopped (a backup in its replicas).
+            let changed = self.changed_repos(&op);
+            if !changed.is_empty() {
+                self.drop_snapshot_lists(changed).await;
+            }
+            *lock(&op.params) = Value::Null;
+            lock(&self.active).remove(&op.id);
+            self.record_interrupted(&op).await;
+            op.done.send_replace(true);
+            return;
+        }
+        {
+            let mut state = lock(&op.state);
+            match &result {
+                Ok(()) if state.row.status != WARNING => state.row.status = SUCCESS.to_string(),
+                Ok(()) => {}
+                Err(OpError::Cancelled) => {
+                    state.row.status = CANCELLED.to_string();
+                    state.row.error_code = Some("cancelled".into());
+                    state.row.error = Some("cancelled".into());
+                }
+                Err(err) => {
+                    state.row.status = FAILED.to_string();
+                    state.row.error_code = Some(err.code().to_string());
+                    state.row.error = Some(err.text().to_string());
+                }
+            }
+            state.row.ended = Some(history::now());
+            state.progress = Map::new();
+            state.phase.clear();
+            state.extra = Map::new();
+        }
+        match &result {
+            Err(OpError::Cancelled) => self.log(&op, "Cancelled", SOURCE_RESTIC),
+            Err(err) => self.log(&op, &format!("Failed: {}", err.text()), SOURCE_RESTIC),
+            Ok(()) => {}
+        }
+        let changed = self.changed_repos(&op);
+        *lock(&op.params) = Value::Null;
+        if !changed.is_empty() {
+            self.drop_snapshot_lists(changed).await;
+        }
+        lock(&self.active).remove(&op.id);
+        self.record(&op).await;
+        if let Some(on_done) = lock(&self.on_done).as_ref() {
+            on_done(&op);
+        }
+        op.done.send_replace(true);
+    }
+
+    /// Wait the random delay of a scheduled run (params "delay", in seconds), still queued;
+    /// the page sees when it starts. A cancel stops the wait.
+    async fn wait_delay(&self, op: &Operation) -> Result<(), OpError> {
+        let delay = lock(&op.params).get("delay").and_then(Value::as_u64).unwrap_or(0);
+        if delay == 0 {
+            return Ok(());
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let starts = history::now() + delay as f64;
+        lock(&op.state).extra.insert("starts_at".into(), json!(starts));
+        self.log(op, &format!("Starts in {delay} s (random delay)"), SOURCE_RESTIC);
+        tokio::select! {
+            () = tokio::time::sleep(Duration::from_secs(delay)) => {}
+            () = op.cancel.cancelled() => return Err(OpError::Cancelled),
+        }
+        lock(&op.state).extra.remove("starts_at");
+        Ok(())
+    }
+
+    /// Save an operation in history.db; a failure is logged, never raised.
+    async fn record(&self, op: &Operation) {
+        let history = Arc::clone(&self.history);
+        let (row, log) = {
+            let state = lock(&op.state);
+            (state.full_row(), state.log.iter().cloned().collect::<Vec<_>>())
+        };
+        let id = op.id;
+        let saved = tokio::task::spawn_blocking(move || history.update(id, &row, Some(&log))).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot record the operation"));
+        }
+    }
+
+    /// Save an operation a stop interrupted as it is, with its log and progress; a failure is logged, never raised.
+    async fn record_interrupted(&self, op: &Operation) {
+        let history = Arc::clone(&self.history);
+        let (row, log, progress) = {
+            let state = lock(&op.state);
+            (
+                state.full_row(),
+                state.log.iter().cloned().collect::<Vec<_>>(),
+                Value::Object(state.full_progress()),
+            )
+        };
+        let id = op.id;
+        let saved = tokio::task::spawn_blocking(move || {
+            history.update(id, &row, Some(&log))?;
+            history.save_progress(id, &row, &progress)
+        })
+        .await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot record the operation"));
+        }
+    }
+
+    /// Save the row and progress of a running operation; a failure is logged, never raised.
+    async fn save_progress(&self, op: &Operation) {
+        let (row, progress) = {
+            let state = lock(&op.state);
+            if state.row.status != RUNNING {
+                return;
+            }
+            (state.full_row(), Value::Object(state.full_progress()))
+        };
+        let history = Arc::clone(&self.history);
+        let id = op.id;
+        let saved = tokio::task::spawn_blocking(move || history.save_progress(id, &row, &progress)).await;
+        if !matches!(saved, Ok(Ok(()))) {
+            self.logs.add(SOURCE_RESTIC, &format!("#{id} cannot save the progress"));
+        }
+    }
+
+    /// Mark an operation as running (once per attempt).
+    fn start(&self, op: &Operation) {
+        let attempt = {
+            let mut state = lock(&op.state);
+            if state.row.status == RUNNING {
+                return;
+            }
+            state.row.status = RUNNING.to_string();
+            state.row.started.get_or_insert_with(history::now);
+            state.row.attempt
+        };
+        let suffix = if attempt > 1 {
+            format!(" (attempt {attempt})")
+        } else {
+            String::new()
+        };
+        self.log(op, &format!("Started {}{suffix}", op.kind), SOURCE_RESTIC);
+    }
+
+    /// The places of a heavy operation on these storages: one of each storage's, then one of the node's; none for the others.
+    async fn slot(&self, kind: &str, storages: &[&str], cancel: &CancellationToken) -> OpResult<Vec<OwnedSemaphorePermit>> {
+        if !HEAVY.contains(&kind) {
+            return Ok(Vec::new());
+        }
+        let mut ids: Vec<&str> = storages.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut semaphores: Vec<Arc<Semaphore>> = ids.iter().map(|id| self.storage_semaphore(id)).collect();
+        semaphores.push(Arc::clone(&lock(&self.slots).1));
+        let mut permits = Vec::new();
+        for semaphore in semaphores {
+            tokio::select! {
+                permit = semaphore.acquire_owned() => permits.extend(permit.ok()),
+                () = cancel.cancelled() => return Err(OpError::Cancelled),
+            }
+        }
+        Ok(permits)
+    }
+
+    /// The semaphore of a storage, made again when its max_concurrent changed (for the operations from now on).
+    fn storage_semaphore(&self, storage_id: &str) -> Arc<Semaphore> {
+        let size = self.store.config().storage(storage_id).map_or(1, |s| s.max_concurrent);
+        let mut slots = lock(&self.storage_slots);
+        let entry = slots
+            .entry(storage_id.to_string())
+            .or_insert_with(|| (size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1)))));
+        if entry.0 != size {
+            *entry = (size, Arc::new(Semaphore::new(usize::try_from(size).unwrap_or(1))));
+        }
+        Arc::clone(&entry.1)
+    }
+
+    /// Share the locks of these repositories, taken in the order of their IDs.
+    async fn shared(&self, repos: &[&str], cancel: &CancellationToken) -> OpResult<Vec<Shared>> {
+        let mut ids: Vec<&str> = repos.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut guards = Vec::new();
+        for id in ids {
+            let lock = self.repo_lock(id);
+            tokio::select! {
+                guard = lock.read_owned() => guards.push(guard),
+                () = cancel.cancelled() => return Err(OpError::Cancelled),
+            }
+        }
+        Ok(guards)
+    }
+
+    /// Hold the lock of a repository alone.
+    async fn exclusive(&self, repo: &str, cancel: &CancellationToken) -> OpResult<Exclusive> {
+        let lock = self.repo_lock(repo);
+        tokio::select! {
+            guard = lock.write_owned() => Ok(guard),
+            () = cancel.cancelled() => Err(OpError::Cancelled),
+        }
+    }
+
+    /// Why nothing may be removed from a repository here: snapshots_protected
+    /// (PROTECT_SNAPSHOTS), storage_append_only (its storage refuses deletions); None when
+    /// its snapshots may be forgotten and its packs pruned.
+    pub fn keeps_all(&self, repo: &Repo) -> Option<&'static str> {
+        if self.protect_snapshots {
+            return Some("snapshots_protected");
+        }
+        let config = self.store.config();
+        config
+            .storage(&repo.storage)
+            .is_some_and(|s| s.append_only)
+            .then_some("storage_append_only")
+    }
+
+    /// A repository and how to reach it; a failure when it is gone or local outside REPO_ROOTS.
+    fn repo(&self, id: &str) -> OpResult<(Repo, Target)> {
+        let repo = self
+            .store
+            .config()
+            .repo(id)
+            .cloned()
+            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
+        paths::check_local_repo(&repo.url, &self.store.roots.repo)?;
+        let target = self.store.target(&repo, None)?;
+        Ok((repo, target))
+    }
+
+    /// Run restic for an operation, its text into the log; the exit code (0 or 3).
+    async fn restic(
+        &self,
+        op: &Operation,
+        target: &Target,
+        args: &[String],
+        on_json: Option<crate::restic::OnJson<'_>>,
+        source: Option<&Target>,
+    ) -> OpResult<i32> {
+        self.restic_in(op, None, target, args, on_json, source).await
+    }
+
+    /// restic, run in folder dir when given (a backup of a local copy, as ".").
+    async fn restic_in(
+        &self,
+        op: &Operation,
+        dir: Option<&std::path::Path>,
+        target: &Target,
+        args: &[String],
+        on_json: Option<crate::restic::OnJson<'_>>,
+        source: Option<&Target>,
+    ) -> OpResult<i32> {
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = match dir {
+            Some(dir) => {
+                self.restic
+                    .run_in(dir, target, args, on_json, Some(&mut on_text), &op.cancel)
+                    .await?
+            }
+            None => {
+                self.restic
+                    .run(target, args, on_json, Some(&mut on_text), source, false, &op.cancel)
+                    .await?
+            }
+        };
+        if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
+        }
+        Ok(outcome.exit_code)
+    }
+
+    /// Run restic with binds (snapshots over the folders) for op; its exit code (an error past
+    /// the codes of a finished backup, as restic_in).
+    async fn restic_bound(
+        &self,
+        op: &Operation,
+        target: &Target,
+        args: &[String],
+        on_json: crate::restic::OnJson<'_>,
+        binds: &crate::fssnap::Binds,
+    ) -> OpResult<i32> {
+        let mut on_text = |text: &str| self.log(op, text, SOURCE_RESTIC);
+        let outcome = self
+            .restic
+            .run_bound(target, args, Some(on_json), Some(&mut on_text), binds, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
+            });
+        }
+        Ok(outcome.exit_code)
+    }
+
+    /// Record that an operation reached a repository (or could not); never fails.
+    async fn tested(&self, repo: &Repo, ok: bool, code: &str) {
+        let store = Arc::clone(&self.store);
+        let (id, code) = (repo.id.clone(), code.to_string());
+        let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, None)).await;
+    }
+}
+
+// ---------------------------
+//   pick
+// ---------------------------
+/// The fields of keys found in data.
+fn pick(data: &Value, keys: &[&str]) -> Map<String, Value> {
+    keys.iter()
+        .filter_map(|k| data.get(*k).map(|v| ((*k).to_string(), v.clone())))
+        .collect()
+}
+
+// ---------------------------
+//   unchanged_source_hash
+// ---------------------------
+/// The SHA-256 of a source file that a restore test may read and that did not change since the
+/// snapshot (the same size, and the time restic recorded); None otherwise. Blocking.
+fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    use std::io::Read as _;
+    if !paths::readable_source(path, roots) {
+        return None;
+    }
+    let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if metadata.len() != size || !crate::clock::same_instant(mtime, metadata.modified().ok()?) {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 64 * 1024];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(count) => hasher.update(&buffer[..count]),
+            Err(_) => return None,
+        }
+    }
+    Some(hasher.finalize().into())
+}
+
+// ---------------------------
+//   estimate_of_summary
+// ---------------------------
+/// The estimate of a backup's totals from the summary of the last one that ended.
+fn estimate_of_summary(summary: &Value) -> Option<Map<String, Value>> {
+    estimate(summary, "total_files_processed", "total_bytes_processed")
+}
+
+// ---------------------------
+//   estimate_of_progress
+// ---------------------------
+/// The estimate of a backup's totals from the progress an interrupted one saved (its scan's
+/// totals so far, or its own estimate when its scan had not counted anything).
+fn estimate_of_progress(progress: &Value) -> Option<Map<String, Value>> {
+    let scanned = estimate(progress, "total_files", "total_bytes");
+    let earlier = estimate(progress, "estimate_files", "estimate_bytes");
+    let size = |e: &Option<Map<String, Value>>| {
+        e.as_ref()
+            .and_then(|e| e.get("estimate_bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    if size(&scanned) >= size(&earlier) { scanned } else { earlier }
+}
+
+// ---------------------------
+//   estimate
+// ---------------------------
+/// {estimate_files, estimate_bytes} from two numeric fields of data, when both are there.
+fn estimate(data: &Value, files: &str, bytes: &str) -> Option<Map<String, Value>> {
+    let files = data.get(files).and_then(Value::as_u64)?;
+    let bytes = data.get(bytes).and_then(Value::as_u64)?;
+    let mut estimate = Map::new();
+    estimate.insert("estimate_files".into(), json!(files));
+    estimate.insert("estimate_bytes".into(), json!(bytes));
+    Some(estimate)
+}
+
+// ---------------------------
+//   has_tag
+// ---------------------------
+/// Whether a snapshot, as restic lists it, has a tag.
+fn has_tag(snapshot: &Value, tag: &str) -> bool {
+    snapshot
+        .get("tags")
+        .and_then(Value::as_array)
+        .is_some_and(|tags| tags.iter().any(|t| t == tag))
+}
+
+// ---------------------------
+//   is_pinned
+// ---------------------------
+/// Whether a snapshot, as restic lists it, is pinned.
+pub fn is_pinned(snapshot: &Value) -> bool {
+    has_tag(snapshot, PIN_TAG)
+}
+
+// ---------------------------
+//   first_id
+// ---------------------------
+/// The ID a snapshot had when its backup was made: restic keeps it as "original" when the
+/// snapshot is written again (a tag changed) or copied to another repository; else its ID.
+fn first_id(snapshot: &Value) -> &str {
+    snapshot
+        .get("original")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        .or_else(|| snapshot.get("id").and_then(Value::as_str))
+        .unwrap_or_default()
+}
+
+// ---------------------------
+//   snapshot_list_key
+// ---------------------------
+/// The meta key of a repository's cached snapshot list in history.db.
+#[must_use]
+pub fn snapshot_list_key(repo: &str) -> String {
+    format!("snapshots:{repo}")
+}
+
+// ---------------------------
+//   download_progress
+// ---------------------------
+/// The progress of a download from rclone's statistics, in the fields of restic's.
+fn download_progress(stats: &Value) -> Map<String, Value> {
+    let number = |key: &str| stats.get(key).and_then(Value::as_f64).filter(|n| n.is_finite() && *n >= 0.0);
+    let mut progress = Map::new();
+    for (from, to) in [
+        ("transfers", "files_done"),
+        ("totalTransfers", "total_files"),
+        ("bytes", "bytes_done"),
+        ("totalBytes", "total_bytes"),
+        ("elapsedTime", "seconds_elapsed"),
+        ("eta", "seconds_remaining"),
+    ] {
+        if let Some(value) = number(from) {
+            progress.insert(to.into(), json!(value));
+        }
+    }
+    if let (Some(done), Some(total)) = (number("bytes"), number("totalBytes"))
+        && total > 0.0
+    {
+        progress.insert("percent_done".into(), json!((done / total).min(1.0)));
+    }
+    progress
+}
+
+// ---------------------------
+//   progress_of
+// ---------------------------
+/// The fields of a status line of restic the page shows.
+fn progress_of(data: &Value) -> Map<String, Value> {
+    let mut progress: Map<String, Value> = PROGRESS_KEYS
+        .iter()
+        .filter_map(|k| data.get(*k).filter(|v| v.is_number()).map(|v| ((*k).to_string(), v.clone())))
+        .collect();
+    if let Some(current) = data.get("current_files").and_then(Value::as_array).and_then(|c| c.first()) {
+        let text = current.as_str().map_or_else(|| current.to_string(), str::to_string);
+        let skip = text.chars().count().saturating_sub(300);
+        progress.insert("current".into(), json!(text.chars().skip(skip).collect::<String>()));
+    }
+    progress
+}
+
+// ---------------------------
+//   maintenance_target
+// ---------------------------
+/// Point target, a repository's own, at where its storage lets a maintenance delete: a REST
+/// server's maintenance address (address, else the one saved, else its own) with the login
+/// typed (user, password); an rclone storage with the provider's options typed (its
+/// credentials) over its own. The code of what is wrong with the login otherwise.
+fn maintenance_target(
+    storage: &crate::config::Storage,
+    repo: &Repo,
+    target: &mut Target,
+    address: Option<&str>,
+    login: &BTreeMap<String, String>,
+) -> OpResult<()> {
+    let invalid = |code: &str| OpError::failed(code, "");
+    if !storage.append_only {
+        return Err(invalid("not_append_only"));
+    }
+    match storage.kind.as_str() {
+        "rest" => {
+            let address = address
+                .filter(|a| !a.is_empty())
+                .or(Some(storage.maintenance_location.as_str()).filter(|a| !a.is_empty()))
+                .unwrap_or(&storage.location);
+            if crate::config::maintenance_address_problem(address).is_some() {
+                return Err(invalid("location_invalid"));
+            }
+            let base = format!("rest:{}/", storage.location.trim_end_matches('/'));
+            let path = repo.url.strip_prefix(&base).ok_or_else(|| invalid("location_invalid"))?;
+            target.url = format!("rest:{}/{path}", address.trim_end_matches('/'));
+            for name in crate::config::REST_ENV {
+                target.env.remove(*name);
+            }
+            for (key, name) in [("user", crate::config::REST_ENV[0]), ("password", crate::config::REST_ENV[1])] {
+                if let Some(value) = login.get(key).filter(|v| !v.is_empty()) {
+                    target.env.insert((*name).to_string(), value.clone());
+                }
+            }
+        }
+        "rclone" => {
+            let provider = crate::providers::find(&storage.rclone_type).ok_or_else(|| invalid("storage_unknown"))?;
+            let allowed: Vec<&str> = provider.plain().into_iter().chain(provider.secrets()).collect();
+            for (name, value) in login {
+                if !allowed.contains(&name.as_str()) {
+                    return Err(invalid("option_not_allowed"));
+                }
+                target.env.insert(
+                    format!(
+                        "RCLONE_CONFIG_{}_{}",
+                        storage.id.to_ascii_uppercase(),
+                        name.to_ascii_uppercase()
+                    ),
+                    value.clone(),
+                );
+            }
+        }
+        _ => return Err(invalid("append_only_not_here")),
+    }
+    Ok(())
+}
+
+// ---------------------------
+//   prune_args
+// ---------------------------
+/// restic's words for a prune that rewrites at most budget GiB (0: no limit).
+fn prune_args(budget: i64) -> Vec<String> {
+    let mut args = vec!["prune".to_string()];
+    if budget > 0 {
+        args.push(format!("--max-repack-size={budget}G"));
+    }
+    args
+}

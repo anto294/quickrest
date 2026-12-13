@@ -167,11 +167,7 @@ pub fn now() -> i64 {
 // ---------------------------
 /// A time (Unix seconds) as the host's local date and time, to the minute.
 pub fn local_time(at: i64) -> String {
-    use chrono::TimeZone;
-    chrono::Local
-        .timestamp_opt(at, 0)
-        .earliest()
-        .map_or_else(|| at.to_string(), |t| t.format("%Y-%m-%d %H:%M").to_string())
+    crate::clock::local_text(at, "%Y-%m-%d %H:%M").unwrap_or_else(|| at.to_string())
 }
 
 // ---------------------------

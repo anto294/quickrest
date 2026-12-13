@@ -760,7 +760,11 @@ mod tests {
             .collect();
         let reads = regex::Regex::new(r#"(?:env_text\(env, |env_flag\(env, |\bget\()"([A-Z][A-Z0-9_]+)""#).unwrap();
         let sources = [
-            include_str!("gateway.rs"),
+            include_str!("gateway/mod.rs"),
+            include_str!("gateway/login.rs"),
+            include_str!("gateway/people.rs"),
+            include_str!("gateway/sso.rs"),
+            include_str!("gateway/four_eyes.rs"),
             include_str!("auth.rs"),
             include_str!("oidc.rs"),
             include_str!("approvals.rs"),

@@ -18,12 +18,12 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 |---|---|
 | `main.rs` | Entry point: core, gateway or version |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
-| `gateway.rs`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls) |
+| `gateway/`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
 | `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |
 | `oidc.rs` | Single sign-on: the provider's discovery and keys, the login with PKCE, the ID token checked, roles from rules |
 | `tokens.rs` | API tokens: roles, plans they are kept to, end; only their hashes kept |
 | `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
-| `api.rs` | The core's JSON API |
+| `api/` | The core's JSON API: the guard and the router in `mod.rs`, the routes in a file for each area (snapshots, storages, plans, activity, system, keyring, state, metrics) |
 | `config.rs` | The configuration and the only place its values are checked |
 | `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |
 | `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |
@@ -31,10 +31,11 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `recovery.rs` | The recovery kit, and the sealed configuration bundle saved in the repositories |
 | `selfbackup.rs` | quickrest's own state: copies in `backups/`, and a file sealed with a passphrase to export or import |
 | `store.rs`, `storage.rs` | Atomic, private files |
-| `engine.rs` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed |
+| `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
 | `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |
+| `clock.rs` | Dates and times through one door: the host's time zone, local dates, the formats of the log, the mails and the certificates (jiff) |
 | `dashboard.rs` | The dashboard (backups per day, success rate, storage use, plan states, each plan's worst backup of each day) and the calendar of scheduled runs |
 | `history.rs` | History of the operations (SQLite), with the progress of the running ones |
 | `alerts.rs`, `notify.rs` | Notifications and health check pings |

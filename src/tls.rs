@@ -79,11 +79,9 @@ pub fn make_certificate(cert: &Path, key: &Path) -> Result<(), String> {
     names.dedup();
     let mut params = rcgen::CertificateParams::new(names).map_err(|err| format!("cannot make a certificate: {err}"))?;
     params.distinguished_name.push(rcgen::DnType::CommonName, host);
-    let now = chrono::Utc::now();
-    let end = now + chrono::Duration::days(CERT_DAYS);
-    let (year, month, day) = ymd(now);
+    let (year, month, day) = crate::clock::utc_ymd(0);
     params.not_before = rcgen::date_time_ymd(year, month, day);
-    let (year, month, day) = ymd(end);
+    let (year, month, day) = crate::clock::utc_ymd(CERT_DAYS);
     params.not_after = rcgen::date_time_ymd(year, month, day);
     let pair = rcgen::KeyPair::generate().map_err(|err| format!("cannot make a key: {err}"))?;
     let signed = params
@@ -95,16 +93,6 @@ pub fn make_certificate(cert: &Path, key: &Path) -> Result<(), String> {
     // The key first, mode 0600: a certificate is never left without its key.
     write_atomic(key, pair.serialize_pem().as_bytes()).map_err(|err| format!("cannot write {}: {err}", key.display()))?;
     write_atomic(cert, signed.pem().as_bytes()).map_err(|err| format!("cannot write {}: {err}", cert.display()))
-}
-
-/// The year, month and day of a time, as rcgen takes them.
-fn ymd(at: chrono::DateTime<chrono::Utc>) -> (i32, u8, u8) {
-    use chrono::Datelike;
-    (
-        at.year(),
-        u8::try_from(at.month()).unwrap_or(1),
-        u8::try_from(at.day()).unwrap_or(1),
-    )
 }
 
 // ---------------------------

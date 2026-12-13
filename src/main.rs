@@ -1,5 +1,6 @@
 //! Start quickrest: `quickrest` runs the core (as root), `quickrest gateway` the gateway (started by the core).
 
+use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -47,7 +48,10 @@ async fn main() -> ExitCode {
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
         [] => run_core(&env, stop).await,
         ["gateway"] => {
-            let log: gateway::Log = Arc::new(|text: &str| println!("{text}"));
+            // Not println!, which panics once the core reading the output is gone.
+            let log: gateway::Log = Arc::new(|text: &str| {
+                let _ = writeln!(std::io::stdout(), "{text}");
+            });
             gateway::run(&env, &log, stop).await
         }
         ["update"] => quickrest::updates::run_update(&env, "apt-get").await,

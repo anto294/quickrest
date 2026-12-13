@@ -186,8 +186,9 @@ function repoKeyDialog(repo) {
 }
 
 // Set the global key the first time, or change it: then a warning to read, the phrase to
-// type and a wait before the button works, besides the password.
-function globalKeyDialog() {
+// type and a wait before the button works, besides the password. With after, only the
+// configuration is read again and after is called: the view under it is not drawn again.
+function globalKeyDialog(after) {
   const set = STATE.config.settings.global_key_set;
   const newKey = textInput("", { class: "mono", placeholder: t("key.generated_if_empty"), autocomplete: "off" });
   const phrase = textInput("", { class: "mono", autocomplete: "off", spellcheck: "false", placeholder: KEY_CHANGE_PHRASE });
@@ -214,7 +215,12 @@ function globalKeyDialog() {
     }
     const failed = (answer.data.repos || []).filter((r) => !r.ok);
     if (failed.length) toast(t("key.some_kept", { names: failed.map((r) => repoName(r.repo)).join(", ") }), "warning");
-    await refresh();
+    if (after) {
+      await loadConfig();
+      after();
+    } else {
+      await refresh();
+    }
     if (answer.data.key) showKey(answer.data.key);
     else closeDialog();
   });
@@ -672,7 +678,7 @@ function keysPane(pane) {
     showKey(answer.data.key);
     return "";
   }), "secondary small", "eye") : null;
-  const change = button(set ? t("action.change_key") : t("action.set_key"), globalKeyDialog, set ? "secondary small" : "small", "key");
+  const change = button(set ? t("action.change_key") : t("action.set_key"), () => globalKeyDialog(), set ? "secondary small" : "small", "key");
   const kitState = el("span", { class: `state ${kit.state === "saved" ? "ok" : "late"}`, text: t(`kit.state_${kit.state || "unsaved"}`) });
   pane.append(el("div", { class: "stack" },
     settingGroup("key", t("key.global_title"),

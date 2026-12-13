@@ -12,7 +12,7 @@
 
 use std::collections::BTreeMap;
 
-use chrono::{Local, TimeZone};
+use crate::clock;
 use serde_json::{Value, json};
 
 use crate::config::Config;
@@ -58,11 +58,7 @@ pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusql
 fn day_of(stamp: f64) -> String {
     // A timestamp in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
-    Local
-        .timestamp_opt(stamp.floor() as i64, 0)
-        .earliest()
-        .map(|t| t.format("%Y-%m-%d").to_string())
-        .unwrap_or_default()
+    clock::local_text(stamp.floor() as i64, "%Y-%m-%d").unwrap_or_default()
 }
 
 // ---------------------------
@@ -284,9 +280,10 @@ mod tests {
     use crate::store::tests::{local_storage, plan_on, store_in};
 
     /// A local time as a timestamp.
-    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> f64 {
+    fn at(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> f64 {
+        let day = jiff::civil::Date::new(y, mo, d).unwrap();
         #[allow(clippy::cast_precision_loss)]
-        let stamp = Local.with_ymd_and_hms(y, mo, d, h, mi, 0).earliest().unwrap().timestamp() as f64;
+        let stamp = clock::local_stamp(&clock::zone(), day, h, mi).unwrap() as f64;
         stamp
     }
 

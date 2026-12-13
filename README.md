@@ -3,7 +3,7 @@
 > [!CAUTION]
 > # 🚧 EARLY DEVELOPMENT: KEEP ANOTHER COPY OF WHAT MATTERS 🚧
 >
-> **quickrest is young (0.1.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [docs/storages.md](docs/storages.md)), by few people. The configuration, the API and the files it writes **may still change between releases**.
+> **quickrest is young (0.x).** It runs real restic repositories and has been tried end to end on a few storages only (see [docs/storages.md](docs/storages.md)), by few people. The configuration, the API and the files it writes **may still change between releases**.
 >
 > - Keep another backup of anything you cannot afford to lose, made by other means.
 > - Do **not** expose it to a network you do not fully trust.
@@ -16,6 +16,8 @@
 ![Status: pre-alpha](https://img.shields.io/badge/status-pre--alpha-red)
 
 A secure web UI for [restic](https://restic.net) backups, with [rclone](https://rclone.org) remotes configured from the same page. One static Rust binary, built security first: when convenience and safety disagree, safety wins.
+
+The documentation is also on the web, one page each, at [anto294.github.io/quickrest](https://anto294.github.io/quickrest/).
 
 ## What it does
 
@@ -191,6 +193,8 @@ The log shows a `FIRST SETUP` code (a new one at every start). Open `https://<ho
 
 ## Development
 
+How to propose a change, and what it must meet: [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ```bash
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
@@ -198,6 +202,14 @@ cargo test
 ```
 
 The tests use a fake engine (`tests/fakes/`), so they need no Go. To run one test against the real engine too: `engine/build.sh && QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine`.
+
+The page is tested end to end in Chrome (`e2e/`, [Playwright](https://playwright.dev)): a quickrest of its own with the real engine, on port 28520, where a newcomer's first steps are taken in basic mode (a local storage, a plan, a backup) and the file restored is read on disk:
+
+```bash
+cargo build && engine/build.sh
+cd e2e && npm ci --ignore-scripts && npx playwright install --only-shell chromium
+npx playwright test
+```
 
 ## Reporting a vulnerability
 

@@ -1,4 +1,4 @@
-# Dependabot: the Rust crates, the actions of the workflows and the image base, once a week (each
+# Dependabot: the Rust crates, the actions of the workflows, the image base and the end-to-end test runner, once a week (each
 # version a week old at least), grouped so
 # that one pull request carries the minor updates. The engine's Go modules follow the
 # pinned restic and rclone versions (engine/build.sh update); the daily audit watches them.
@@ -43,3 +43,14 @@ updates:
       default-days: 7
     commit-message:
       prefix: image
+
+  - package-ecosystem: npm
+    directory: /e2e
+    schedule:
+      interval: weekly
+      day: monday
+    # A new version waits a week: time for a hijacked release to be found and pulled.
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: e2e

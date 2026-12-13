@@ -1,0 +1,669 @@
+//! The other operations: waking a storage's machine, prune, maintenance with a login typed
+//! for it, the console, check, stats, restore, keys, the restore test, the recovery copy,
+//! hooks and health check pings.
+
+use super::{
+    Arc, BTreeMap, BufReader, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, Engine, Line, OpError, OpResult,
+    Operation, PATTERN_CHARS, PRUNE, Plan, Redactor, Repo, Running, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, Signal, VERIFY,
+    VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, code_of, config, history, json, keys, lock, maintenance_target,
+    new_session, next_line, notify, paths, pick, progress_of, prune_args, random, stop_child, unchanged_source_hash,
+};
+use std::io::Write as _;
+
+impl Engine {
+    /// Wake the machine of a repository's storage before the operation uses it (wake).
+    pub(super) async fn wake_repo(&self, op: &Operation, repo_id: &str) {
+        let storage = self.store.config().repo(repo_id).map(|r| r.storage.clone());
+        if let Some(storage) = storage {
+            self.wake(op, &storage).await;
+        }
+    }
+
+    /// Wake the machine of a storage (Wake-on-LAN) before the operation uses it, when it has a
+    /// MAC and was not woken in the last WAKE_FRESH, and wait until it answers (at most its
+    /// wake_wait). A machine that does not answer is logged; the operation goes on and fails
+    /// if it must. Every storage an operation uses is woken: its repository's, the one a plan
+    /// reads its files from, and each replica's.
+    pub(super) async fn wake(&self, op: &Operation, storage_id: &str) {
+        let Some(storage) = self.store.config().storage(storage_id).cloned() else {
+            return;
+        };
+        let Some(mac) = crate::wake::parse_mac(&storage.wake_mac) else {
+            return;
+        };
+        if lock(&self.woken).get(&storage.id).is_some_and(|at| at.elapsed() < WAKE_FRESH) {
+            return;
+        }
+        let broadcast = storage.wake_broadcast.parse().unwrap_or(std::net::Ipv4Addr::BROADCAST);
+        if let Err(err) = crate::wake::send(mac, broadcast) {
+            self.log(op, &format!("Cannot wake {}: {err}", storage.name), SOURCE_RESTIC);
+            return;
+        }
+        self.log(op, &format!("Waking {} ({})", storage.name, storage.wake_mac), SOURCE_RESTIC);
+        let wait = Duration::from_secs(u64::try_from(storage.wake_wait).unwrap_or(0));
+        if crate::wake::wait_for(storage.wake_address(), wait, &op.cancel).await {
+            lock(&self.woken).insert(storage.id.clone(), std::time::Instant::now());
+            self.log(op, &format!("{} is awake", storage.name), SOURCE_RESTIC);
+        } else {
+            self.log(
+                op,
+                &format!("{} did not answer within {}s", storage.name, storage.wake_wait),
+                SOURCE_RESTIC,
+            );
+        }
+    }
+
+    /// A prune, rewriting at most the plan's budget (the rest waits for the next prune).
+    pub(super) async fn prune(&self, op: &Operation) -> OpResult<()> {
+        if let Some(code) = self.store.config().repo(&op.repo).and_then(|r| self.keeps_all(r)) {
+            return Err(OpError::failed(code, ""));
+        }
+        let budget = self.store.config().repo(&op.repo).map_or(0, |r| r.prune_budget);
+        let args = prune_args(budget);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        self.simple(op, PRUNE, &args, true).await
+    }
+
+    /// The maintenance of a repository on an append-only storage: the plan's retention and a
+    /// prune, through a login that may delete, typed in the page and kept in memory only. A
+    /// REST server is reached at the maintenance address (a second server without
+    /// --append-only) with that login; an rclone storage with the options typed over its own
+    /// (RCLONE_CONFIG_<REMOTE>_<OPTION>, which rclone reads before rclone.conf).
+    pub(super) async fn maintain(&self, op: &Operation) -> OpResult<()> {
+        if self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, mut target) = self.repo(&op.repo)?;
+        let config = self.store.config();
+        let storage = config
+            .storage(&repo.storage)
+            .cloned()
+            .ok_or_else(|| OpError::failed("storage_unknown", ""))?;
+        let plan = config
+            .plan(&repo.plan)
+            .cloned()
+            .ok_or_else(|| OpError::failed("plan_unknown", ""))?;
+        let params = lock(&op.params).clone();
+        let login: BTreeMap<String, String> = params
+            .get("login")
+            .and_then(Value::as_object)
+            .map(|o| {
+                o.iter()
+                    .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let login = self.maintenance_login(&storage, login).await?;
+        maintenance_target(
+            &storage,
+            &repo,
+            &mut target,
+            params.get("address").and_then(Value::as_str),
+            &login,
+        )?;
+        let retention =
+            params.get("retention").and_then(Value::as_bool).unwrap_or(false) && plan.forget && !plan.retention.empty();
+        let prune = params.get("prune").and_then(Value::as_bool).unwrap_or(false);
+        let _slot = self.slot(PRUNE, &[&repo.storage], &op.cancel).await?;
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        self.log(
+            op,
+            &format!("Maintenance of {} with a login typed now", repo.name),
+            SOURCE_RESTIC,
+        );
+        if retention {
+            op.phase("retention");
+            let removed = self.forget(op, &plan, &repo, &target).await?;
+            op.summary(|s| {
+                s.insert("forgot".into(), json!(removed));
+            });
+        }
+        if prune {
+            op.phase("prune");
+            self.restic(op, &target, &prune_args(repo.prune_budget), None, None).await?;
+        }
+        Ok(())
+    }
+
+    /// The login typed for a maintenance as the storage's programs want it: for an rclone
+    /// storage, each option rclone keeps obscured (its passwords: SFTP's, WebDAV's, SMB's)
+    /// is obscured. rclone reveals such a value wherever it reads it, its environment
+    /// included: given as typed, the login would never work.
+    pub(super) async fn maintenance_login(
+        &self,
+        storage: &crate::config::Storage,
+        mut login: BTreeMap<String, String>,
+    ) -> OpResult<BTreeMap<String, String>> {
+        if storage.kind != "rclone" {
+            return Ok(login);
+        }
+        for (name, value) in &mut login {
+            if value.is_empty() || !crate::providers::obscured(&storage.rclone_type, name) {
+                continue;
+            }
+            let (rclone, _) = self
+                .sources
+                .get()
+                .ok_or_else(|| OpError::failed("rclone_failed", "rclone is not set"))?;
+            *value = rclone
+                .obscure(value)
+                .await
+                .map_err(|err| OpError::failed(err.code, "rclone cannot obscure the password typed"))?;
+        }
+        Ok(login)
+    }
+
+    /// A command of the restic console on a repository, alone on it. The words are checked
+    /// again here, whoever queued them. Its output goes to the operation's log only (the
+    /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
+    pub(super) async fn command(&self, op: &Operation) -> OpResult<()> {
+        let words: Vec<String> = lock(&op.params)
+            .get("args")
+            .and_then(Value::as_array)
+            .map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        let (args, writes) = crate::console::check_command(&words).map_err(|code| OpError::failed(code, ""))?;
+        // PROTECT_SNAPSHOTS: nothing from the console changes the snapshots either.
+        if writes && self.protect_snapshots {
+            return Err(OpError::failed("snapshots_protected", ""));
+        }
+        let (repo, target) = self.repo(&op.repo)?;
+        if writes && let Some(code) = self.keeps_all(&repo) {
+            return Err(OpError::failed(code, ""));
+        }
+        // Deletions wait: the console deletes no snapshot, it would not wait.
+        if crate::console::deletes_snapshots(&args) && self.delete_delay() > 0 {
+            return Err(OpError::failed("deletions_delayed", ""));
+        }
+        // A prune or a check typed here keeps to the storage's places, as a queued one does.
+        let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
+        let _slot = self.slot(heavy, &[&repo.storage], &op.cancel).await?;
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
+        let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
+        let outcome = self
+            .restic
+            .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
+            .await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::Failed {
+                code: code_of(outcome.exit_code, "restic_failed"),
+                text: outcome.error_text(),
+                retry: false,
+            });
+        }
+        Ok(())
+    }
+
+    /// restic check, reading the share of the data the repository asks for; with "*/m", the
+    /// slice after the last one checked whole (history.db's meta "check_slice:<repo>").
+    pub(super) async fn check(&self, op: &Operation) -> OpResult<()> {
+        let (repo, target) = self.repo(&op.repo)?;
+        let mut args = vec!["check".to_string()];
+        let mut slice = None;
+        if let Some(slices) = repo.check_subset.strip_prefix("*/").and_then(|m| m.parse::<u64>().ok()) {
+            let history = Arc::clone(&self.history);
+            let key = format!("check_slice:{}", repo.id);
+            let last = tokio::task::spawn_blocking(move || history.get_meta(&key))
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .flatten()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or(0);
+            let next = last % slices + 1;
+            slice = Some(next);
+            args.push(format!("--read-data-subset={next}/{slices}"));
+            op.summary(|s| {
+                s.insert("slice".into(), json!(format!("{next}/{slices}")));
+            });
+        } else if !repo.check_subset.is_empty() {
+            args.push(format!("--read-data-subset={}", repo.check_subset));
+        }
+        {
+            let _slot = self.slot(CHECK, &[&repo.storage], &op.cancel).await?;
+            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            self.start(op);
+            self.restic(op, &target, &args, None, None).await?;
+        }
+        if let Some(next) = slice {
+            let history = Arc::clone(&self.history);
+            let key = format!("check_slice:{}", repo.id);
+            let saved = tokio::task::spawn_blocking(move || history.set_meta(&key, &next.to_string())).await;
+            if !matches!(saved, Ok(Ok(()))) {
+                self.logs
+                    .add(SOURCE_RESTIC, &format!("#{} cannot save the slice checked", op.id));
+            }
+        }
+        self.tested(&repo, true, "").await;
+        Ok(())
+    }
+
+    /// restic stats in raw-data mode: the size the repository takes.
+    pub(super) async fn stats(&self, op: &Operation) -> OpResult<()> {
+        let (repo, target) = self.repo(&op.repo)?;
+        let data = {
+            let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+            self.start(op);
+            self.restic.json(&target, &["stats", "--mode=raw-data"], &op.cancel).await?
+        };
+        let summary = pick(
+            &data,
+            &[
+                "total_size",
+                "total_uncompressed_size",
+                "snapshots_count",
+                "compression_ratio",
+                "total_blob_count",
+            ],
+        );
+        let mut stored = summary.clone();
+        stored.insert("at".into(), json!(history::now()));
+        op.summary(|s| *s = summary);
+        let history = Arc::clone(&self.history);
+        let key = format!("stats:{}", repo.id);
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(stored).to_string())).await;
+        self.measure_space(&repo.storage).await;
+        Ok(())
+    }
+
+    /// Ask an rclone storage how much room it has (rclone about), at most every SPACE_EVERY,
+    /// for the forecast of when it is full: kept in history.db as space:<storage>, with when.
+    /// A backend that cannot tell, or a failure, leaves the last measure as it is.
+    pub(super) async fn measure_space(&self, storage: &str) {
+        let Some((rclone, _)) = self.sources.get().cloned() else {
+            return;
+        };
+        let Some(remote) = self.store.config().remote(storage).cloned() else {
+            return;
+        };
+        let key = format!("space:{storage}");
+        let history = Arc::clone(&self.history);
+        let read = key.clone();
+        let last = tokio::task::spawn_blocking(move || history.get_meta(&read))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .flatten()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        if last
+            .and_then(|l| l.get("at").and_then(Value::as_f64))
+            .is_some_and(|at| history::now() - at < SPACE_EVERY)
+        {
+            return;
+        }
+        let Ok(mut space) = rclone.about(&remote).await else {
+            return;
+        };
+        space.insert("at".into(), json!(history::now()));
+        let history = Arc::clone(&self.history);
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &Value::Object(space).to_string())).await;
+    }
+
+    /// restic restore of paths of a snapshot into a new folder inside a restore root.
+    pub(super) async fn restore(&self, op: &Operation) -> OpResult<()> {
+        let (repo, target) = self.repo(&op.repo)?;
+        let params = lock(&op.params).clone();
+        let text = |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let (snapshot, root, name) = (text("snapshot"), text("root"), text("name"));
+        let paths: Vec<String> = params
+            .get("paths")
+            .and_then(Value::as_array)
+            .map(|p| p.iter().filter_map(Value::as_str).map(str::to_string).collect())
+            .unwrap_or_default();
+        for path in &paths {
+            if config::clean_path(path).as_deref() != Some(path.as_str()) || path.contains(PATTERN_CHARS) {
+                return Err(OpError::failed("restore_path_invalid", path));
+            }
+        }
+        let roots = self.store.roots.restore.clone();
+        let folder = tokio::task::spawn_blocking(move || paths::restore_target(&root, &name, &roots))
+            .await
+            .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
+        let shown = folder.to_string_lossy().into_owned();
+        op.summary(|s| {
+            s.insert("target".into(), json!(shown));
+        });
+        let mut args = vec!["restore".to_string(), "--json".into(), format!("--target={shown}")];
+        args.extend(paths.iter().filter(|p| *p != "/").map(|p| format!("--include={p}")));
+        args.extend(config::latest_filter(&snapshot, &repo.plan));
+        args.push("--".into());
+        args.push(snapshot);
+        let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
+            Some("status") => op.progress(progress_of(data)),
+            Some("summary") => op.summary(|s| {
+                for (key, value) in data.as_object().into_iter().flatten().filter(|(k, _)| *k != "message_type") {
+                    s.insert(key.clone(), value.clone());
+                }
+            }),
+            _ => {}
+        };
+        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        self.start(op);
+        self.restic(op, &target, &args, Some(&mut on_json), None).await?;
+        Ok(())
+    }
+
+    /// Change the key of a repository: restic key passwd with the new one (params new).
+    pub(super) async fn key(&self, op: &Operation) -> OpResult<()> {
+        let repo = self
+            .store
+            .config()
+            .repo(&op.repo)
+            .cloned()
+            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
+        // Opened with the key in force now: the vault changes only once this succeeded (keys.rs).
+        let target = self.store.target(&repo, None)?;
+        let new = lock(&op.params)
+            .get("new")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        self.start(op);
+        std::fs::create_dir_all(&self.tmp_dir).map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        // A new file with a random name, mode 0600, removed when this ends (the drop).
+        let mut file = tempfile::Builder::new()
+            .prefix(".key-")
+            .tempfile_in(&self.tmp_dir)
+            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        file.write_all(new.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        let args = vec![
+            "key".to_string(),
+            "passwd".into(),
+            format!("--new-password-file={}", file.path().display()),
+        ];
+        let result = self.restic(op, &target, &args, None, None).await;
+        drop(file);
+        *lock(&op.params) = Value::Null;
+        result.map(|_| ())
+    }
+
+    /// A restore test of the plan's newest snapshot in a repository: see the module's notes.
+    pub(super) async fn verify(&self, op: &Operation) -> OpResult<()> {
+        let (repo, target) = self.repo(&op.repo)?;
+        let _slot = self.slot(VERIFY, &[&repo.storage], &op.cancel).await?;
+        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        self.start(op);
+        let tag = format!("--tag={}{}", config::PLAN_TAG_PREFIX, repo.plan);
+        let found = self
+            .restic
+            .json(&target, &["snapshots", &tag, "--latest=1"], &op.cancel)
+            .await?;
+        let Some(snapshot) = found
+            .as_array()
+            .and_then(|l| l.last())
+            .and_then(|s| s.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Err(OpError::failed("no_snapshot", ""));
+        };
+        // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling).
+        let mut seen: u64 = 0;
+        let mut chosen: Vec<Value> = Vec::new();
+        let mut on_json = |node: &Value| {
+            let size = node.get("size").and_then(Value::as_u64).unwrap_or(0);
+            if node.get("type").and_then(Value::as_str) != Some("file") || size > VERIFY_MAX_SIZE {
+                return;
+            }
+            seen += 1;
+            if chosen.len() < VERIFY_FILES {
+                chosen.push(node.clone());
+            } else {
+                let pick = u64::from_le_bytes(random::bytes(8).try_into().unwrap_or_default()) % seen;
+                if let Some(slot) = usize::try_from(pick).ok().and_then(|i| chosen.get_mut(i)) {
+                    *slot = node.clone();
+                }
+            }
+        };
+        let args = vec!["ls".to_string(), "--json".into(), "--".into(), snapshot.clone()];
+        let listed = self
+            .restic
+            .run(&target, &args, Some(&mut on_json), None, None, false, &op.cancel)
+            .await?;
+        if listed.exit_code != EXIT_OK {
+            return Err(OpError::failed(
+                &code_of(listed.exit_code, "restore_test_failed"),
+                &listed.error_text(),
+            ));
+        }
+        let roots = self.store.roots.backup.clone();
+        let mut compared = 0;
+        for (index, node) in chosen.iter().enumerate() {
+            let path = node.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
+            let size = node.get("size").and_then(Value::as_u64).unwrap_or(0);
+            op.progress(
+                json!({"files_done": index, "total_files": chosen.len(), "current": path})
+                    .as_object()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            let args = vec!["dump".to_string(), "--".into(), snapshot.clone(), path.clone()];
+            let (read, hash) = self.restic.dump_hash(&target, &args, &op.cancel).await?;
+            if read != size {
+                return Err(OpError::failed(
+                    "restore_mismatch",
+                    &format!("{path}: {read} bytes read back, {size} in the snapshot"),
+                ));
+            }
+            let mtime = node.get("mtime").and_then(Value::as_str).unwrap_or_default().to_string();
+            let source = (path.clone(), roots.clone());
+            let live = tokio::task::spawn_blocking(move || unchanged_source_hash(&source.0, &source.1, size, &mtime))
+                .await
+                .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+            if let Some(live) = live {
+                if live != hash {
+                    return Err(OpError::failed(
+                        "restore_mismatch",
+                        &format!("{path}: what was read back differs from the unchanged source"),
+                    ));
+                }
+                compared += 1;
+            }
+        }
+        let outcome = json!({
+            "time": history::now(),
+            "snapshot": snapshot,
+            "files": chosen.len(),
+            "compared": compared,
+        });
+        let summary = outcome.clone();
+        op.summary(|s| {
+            s.extend(summary.as_object().cloned().unwrap_or_default());
+        });
+        self.log(
+            op,
+            &format!(
+                "Restore test: {} files read back, {compared} compared with their source",
+                chosen.len()
+            ),
+            SOURCE_RESTIC,
+        );
+        let history = Arc::clone(&self.history);
+        let key = format!("verified:{}", repo.id);
+        let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &outcome.to_string())).await;
+        if !matches!(stored, Ok(Ok(()))) {
+            self.logs
+                .add(SOURCE_RESTIC, &format!("#{} cannot record the restore test", op.id));
+        }
+        Ok(())
+    }
+
+    /// Add a recovery key to a repository that has none (restic key add), then save it in the
+    /// vault. A key added whose save failed is a random one nobody knows: it opens nothing.
+    pub(super) async fn recovery(&self, op: &Operation) -> OpResult<()> {
+        let repo = self
+            .store
+            .config()
+            .repo(&op.repo)
+            .cloned()
+            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
+        if !self.store.vault().recovery_key(&repo.id).is_empty() {
+            op.summary(|s| {
+                s.insert("added".into(), json!(false));
+            });
+            return Ok(());
+        }
+        let key = random::token(keys::GENERATED_LENGTH);
+        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        // Opened with the key in force once the lock is held: a key change may have ended meanwhile.
+        let target = self.store.target(&repo, None)?;
+        self.start(op);
+        std::fs::create_dir_all(&self.tmp_dir).map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        let mut file = tempfile::Builder::new()
+            .prefix(".key-")
+            .tempfile_in(&self.tmp_dir)
+            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        file.write_all(key.as_bytes())
+            .and_then(|()| file.flush())
+            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        let args = vec![
+            "key".to_string(),
+            "add".into(),
+            "--user=recovery".into(),
+            format!("--host={}", self.host),
+            format!("--new-password-file={}", file.path().display()),
+        ];
+        let result = self.restic(op, &target, &args, None, None).await;
+        drop(file);
+        result?;
+        self.store
+            .set_recovery_key(&repo.id, &key)
+            .await
+            .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))?;
+        self.log(op, "Recovery key added", SOURCE_RESTIC);
+        op.summary(|s| {
+            s.insert("added".into(), json!(true));
+        });
+        Ok(())
+    }
+
+    // ---- hooks and pings ----
+
+    /// Run a hook program, without a shell, with what it may want to know in its environment.
+    ///
+    /// It never gets a secret: no key, no backend variable, no address of the vault.
+    // The hook, what it runs for, and how it may be stopped: all needed, none worth a struct.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn hook(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        repo: &Repo,
+        name: &str,
+        event: &str,
+        error: &str,
+        cancel: &CancellationToken,
+        limit: Duration,
+    ) -> OpResult<()> {
+        let (folder, hook_name) = (self.store.hooks_dir.clone(), name.to_string());
+        let path = tokio::task::spawn_blocking(move || paths::hook(&folder, &hook_name))
+            .await
+            .map_err(|err| OpError::failed("internal_error", &err.to_string()))?
+            .map_err(|err| OpError::failed(err.code, name))?;
+        let secrets = self.store.target(repo, None).map(|t| t.secrets()).unwrap_or_default();
+        let error: String = Redactor::new(secrets).apply(error).chars().take(2000).collect();
+        let (status, snapshot) = {
+            let state = lock(&op.state);
+            (
+                state.row.status.clone(),
+                state
+                    .summary
+                    .get("snapshot_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_string(),
+            )
+        };
+        let env = [
+            (
+                "PATH",
+                std::env::var("PATH").unwrap_or_else(|_| "/usr/sbin:/usr/bin:/sbin:/bin".into()),
+            ),
+            ("LANG", "C.UTF-8".into()),
+            ("QUICKREST_EVENT", event.into()),
+            ("QUICKREST_PLAN_ID", plan.id.clone()),
+            ("QUICKREST_PLAN_NAME", plan.name.clone()),
+            ("QUICKREST_REPO_NAME", repo.name.clone()),
+            ("QUICKREST_OPERATION_ID", op.id.to_string()),
+            ("QUICKREST_STATUS", status),
+            ("QUICKREST_SNAPSHOT_ID", snapshot),
+            ("QUICKREST_ERROR", error),
+        ];
+        self.log(op, &format!("Running the {event} hook {name}"), SOURCE_HOOK);
+        let mut command = Command::new(&path);
+        command
+            .env_clear()
+            .envs(env)
+            .current_dir("/")
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        new_session(&mut command);
+        let mut child = command
+            .spawn()
+            .map_err(|err| OpError::failed("hook_failed", &format!("{name}: {err}")))?;
+        let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+        let mut running = Running::new(child);
+        let read = async {
+            let lines = |stream| async move {
+                let mut found = Vec::new();
+                if let Some(stream) = stream {
+                    let mut reader = BufReader::new(stream);
+                    while let Ok(Some(Line::Text(text))) = next_line(&mut reader, 64 * 1024).await {
+                        found.push(text);
+                    }
+                }
+                found
+            };
+            let out = async {
+                if let Some(stream) = stdout {
+                    let mut reader = BufReader::new(stream);
+                    while let Ok(Some(line)) = next_line(&mut reader, 64 * 1024).await {
+                        if let Line::Text(text) = line {
+                            self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
+                        }
+                    }
+                }
+            };
+            let ((), errors) = tokio::join!(out, lines(stderr));
+            for text in errors {
+                self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
+            }
+            running.wait().await
+        };
+        let status = tokio::select! {
+            status = tokio::time::timeout(limit, read) => status,
+            () = cancel.cancelled() => {
+                running.stop(Signal::SIGTERM).await;
+                return Err(OpError::Cancelled);
+            }
+        };
+        match status {
+            Ok(Ok(status)) if status.success() => Ok(()),
+            Ok(Ok(status)) => Err(OpError::failed(
+                "hook_failed",
+                &format!("{name} exited with code {}", status.code().unwrap_or(-1)),
+            )),
+            Ok(Err(err)) => Err(OpError::failed("hook_failed", &format!("{name}: {err}"))),
+            Err(_) => {
+                stop_child(running.child(), Signal::SIGKILL, Duration::from_secs(5)).await;
+                Err(OpError::failed("hook_timeout", name))
+            }
+        }
+    }
+
+    /// Ping a plan's health check address; a failure is logged, never raised.
+    pub(super) async fn ping(&self, op: &Operation, url: &str, event: &str, body: &str) {
+        if url.is_empty() {
+            return;
+        }
+        if let Err(err) = notify::ping(url, event, body).await {
+            self.log(op, &format!("Health check ping failed: {err}"), SOURCE_RESTIC);
+        }
+    }
+}
