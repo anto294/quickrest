@@ -23,7 +23,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `oidc.rs` | Single sign-on: the provider's discovery and keys, the login with PKCE, the ID token checked, roles from rules |
 | `tokens.rs` | API tokens: roles, plans they are kept to, end; only their hashes kept |
 | `roles.rs` | The roles, and what each route of the core needs: the gateway says who, the core decides |
-| `api.rs` | The core's JSON API |
+| `api/` | The core's JSON API: the guard and the router in `mod.rs`, the routes in a file for each area (snapshots, storages, plans, activity, system, keyring, state, metrics) |
 | `config.rs` | The configuration and the only place its values are checked |
 | `email.rs` | Email notifications: SMTP over TLS or with STARTTLS required |
 | `providers.rs` | The rclone backends and options a storage may use (`web/providers.json`, written by `engine/providers.py`) |

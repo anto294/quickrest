@@ -1,0 +1,509 @@
+//! The storages: their tests, saving and deleting them, signing in to a provider,
+//! their certificates, the repositories already in them and their folders.
+
+use super::{
+    App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, HashMap, ID, IntoResponse, JOTTACLOUD, Json, LOGIN_TOKEN,
+    PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode, TEST_TIMEOUT,
+    Target, Value, blocking, check_local_repo, check_repo_path, error, error_with, json, paths, query, read_json,
+    restic_error, store_error,
+};
+
+// ---------------------------
+//   test_storage_now
+// ---------------------------
+/// Reach a storage; record and return the outcome.
+///
+/// local: the folder exists, inside REPO_ROOTS as a real path. rest: the server answers a
+/// TCP connection, and at an https address a TLS handshake (its certificate trusted, by the
+/// system or by the storage's own). rclone: rclone lists its top.
+pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Value {
+    let config = parts.store.config();
+    let Some(storage) = config.storage(storage_id).cloned() else {
+        return json!({"state": "failed", "code": "not_found"});
+    };
+    // A disk that is away is not tested (its folder would be empty, or mount it in vain).
+    if !parts.disks.present(&storage) {
+        let mut state = parts.store.tested("storage", storage_id);
+        if let Value::Object(map) = &mut state {
+            map.insert("waiting".into(), json!("disk_absent"));
+        }
+        return state;
+    }
+    let fingerprint = parts.store.fingerprint("storage", storage_id);
+    let result: Result<(), (String, String)> = match storage.kind.as_str() {
+        // Plugged in but not mounted: the folder is not the disk.
+        _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
+        "local" => {
+            let (location, roots) = (storage.location.clone(), parts.store.roots.repo.clone());
+            match blocking(move || {
+                check_local_repo(&location, &roots)
+                    .map_err(|e| e.code.to_string())
+                    .and_then(|()| {
+                        if std::path::Path::new(&location).is_dir() {
+                            Ok(())
+                        } else {
+                            Err("storage_missing".to_string())
+                        }
+                    })
+            })
+            .await
+            {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(code)) => Err((code, storage.location.clone())),
+                Err(_) => Err(("internal_error".into(), String::new())),
+            }
+        }
+        // At an https address, a handshake: the server's certificate is trusted, for its name.
+        // Then whether it refuses deletions, as the storage says.
+        "rest" => {
+            let reached = if storage.location.starts_with("https://") {
+                crate::certs::check(&storage.location, &storage.ca_cert).await
+            } else {
+                reach(&storage.location).await
+            };
+            match reached {
+                Ok(()) => append_only_agrees(parts, &storage).await,
+                failed => failed,
+            }
+        }
+        _ => match config.remote(&storage.id) {
+            Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
+                let secrets: Vec<String> = parts
+                    .store
+                    .vault()
+                    .storage_secrets(&storage.id, &storage.secret_names)
+                    .into_values()
+                    .collect();
+                (err.code.to_string(), Redactor::new(secrets).apply(&err.text))
+            }),
+            None => Err(("not_found".into(), String::new())),
+        },
+    };
+    let code = match result {
+        Ok(()) => String::new(),
+        Err((code, text)) => {
+            parts
+                .logs
+                .add(SOURCE_RCLONE, &format!("Test of {} failed: {code} {text}", storage.name));
+            code
+        }
+    };
+    let (store, id) = (Arc::clone(&parts.store), storage_id.to_string());
+    blocking(move || {
+        store.record_test("storage", &id, code.is_empty(), &code, Some(fingerprint));
+        store.tested("storage", &id)
+    })
+    .await
+    .unwrap_or_default()
+}
+
+// ---------------------------
+//   append_only_agrees
+// ---------------------------
+/// Whether a REST server refuses deletions as its storage says: append_only_refuted when it
+/// is marked append-only and deletes, append_only_unmarked when it refuses them unmarked
+/// (each retention would fail). A server that does not tell is the storage's failure only
+/// when marked.
+pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Result<(), (String, String)> {
+    let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
+    let login = crate::appendonly::Login {
+        user: secrets.get(crate::config::REST_ENV[0]).cloned().unwrap_or_default(),
+        password: secrets.get(crate::config::REST_ENV[1]).cloned().unwrap_or_default(),
+    };
+    match crate::appendonly::probe(&storage.location, &storage.ca_cert, &login).await {
+        Ok(true) if !storage.append_only => Err(("append_only_unmarked".into(), String::new())),
+        Ok(false) if storage.append_only => Err(("append_only_refuted".into(), String::new())),
+        Err(failure) if storage.append_only => Err(failure),
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------
+//   reach
+// ---------------------------
+/// Open a TCP connection to the host and port of an http(s) address, within TEST_TIMEOUT.
+pub(super) async fn reach(address: &str) -> Result<(), (String, String)> {
+    let parsed = url::Url::parse(address).map_err(|_| ("location_invalid".to_string(), String::new()))?;
+    let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
+    let port = parsed.port_or_known_default().unwrap_or(443);
+    match tokio::time::timeout(TEST_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => Err(("storage_unreachable".into(), err.to_string())),
+        Err(_) => Err(("test_timeout".into(), String::new())),
+    }
+}
+
+// ---------------------------
+//   save_new_storage
+// ---------------------------
+/// Add a storage.
+pub(super) async fn save_new_storage(State(app): State<App>, body: Bytes) -> Response {
+    write_storage(&app, None, &body).await
+}
+
+// ---------------------------
+//   save_storage
+// ---------------------------
+/// Change a storage.
+pub(super) async fn save_storage(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    if !ID.is_match(&id) {
+        return error(404, "not_found");
+    }
+    write_storage(&app, Some(&id), &body).await
+}
+
+// ---------------------------
+//   write_storage
+// ---------------------------
+/// Add or change a storage, then test it.
+pub(super) async fn write_storage(app: &App, id: Option<&str>, body: &Bytes) -> Response {
+    let data = match read_json(body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let named = |name: &str| app.parts.declared.names("storages", name);
+    let current = id.and_then(|id| app.parts.store.config().storage(id).map(|s| s.name.clone()));
+    if current.as_deref().is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
+        return error(409, "managed_by_file");
+    }
+    let data = match sign_in(&app.parts, data).await {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    // A disk's storage is where the disk is mounted: a folder inside that place would
+    // count as not mounted for ever. Said now, with where the disk is.
+    let text = |name: &str| data.get(name).and_then(Value::as_str).unwrap_or_default().to_string();
+    let (uuid, folder, disks) = (text("disk_uuid"), text("location"), Arc::clone(&app.parts.disks));
+    if !uuid.is_empty() {
+        let inside = blocking(move || {
+            disks
+                .disks()
+                .and_then(|found| crate::disks::folder_inside(&found, &uuid, &folder))
+        })
+        .await
+        .ok()
+        .flatten();
+        if let Some(point) = inside {
+            let problem = crate::config::Problem::new("location", "disk_folder_inside", json!({"point": point}));
+            return error_with(400, "invalid_config", &json!([problem]));
+        }
+    }
+    let storage = match app.parts.store.save_storage(id, &data).await {
+        Ok(storage) => storage,
+        Err(err) => return store_error(&app.parts, err),
+    };
+    let tested = storage_saved(&app.parts, &storage).await;
+    let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
+    (status, Json(json!({"storage": storage, "tested": tested}))).into_response()
+}
+
+// ---------------------------
+//   storage_saved
+// ---------------------------
+/// After a storage is saved (from the page or the file): its repositories' snapshots read
+/// again (they may be somewhere else now), and the storage tested: the test's result.
+pub async fn storage_saved(parts: &Arc<Parts>, storage: &crate::config::Storage) -> Value {
+    let repos: Vec<String> = parts
+        .store
+        .config()
+        .repos
+        .iter()
+        .filter(|r| r.storage == storage.id)
+        .map(|r| r.id.clone())
+        .collect();
+    parts.engine.drop_snapshot_lists(repos).await;
+    test_storage_now(parts, &storage.id).await
+}
+
+// ---------------------------
+//   sign_in
+// ---------------------------
+/// A Jottacloud storage sent with a personal login token: the token exchanged for the OAuth
+/// token rclone needs, which goes into its secrets (client_id into its options). The login
+/// token itself is never kept, for any storage.
+pub(super) async fn sign_in(parts: &Parts, mut data: Value) -> Result<Value, Response> {
+    let jottacloud = data.get("kind").and_then(Value::as_str) == Some("rclone")
+        && data.get("rclone_type").and_then(Value::as_str) == Some(JOTTACLOUD);
+    let login = data
+        .get_mut("secrets")
+        .and_then(Value::as_object_mut)
+        .and_then(|secrets| secrets.remove(LOGIN_TOKEN));
+    let login = match login {
+        Some(Value::String(login)) if jottacloud && !login.trim().is_empty() => login,
+        _ => return Ok(data),
+    };
+    match parts.store.rclone.jottacloud_login(&login).await {
+        Ok(found) => {
+            for (key, value) in found {
+                let place = if key == "client_id" { "options" } else { "secrets" };
+                if !data.get(place).is_some_and(Value::is_object) {
+                    data[place] = json!({});
+                }
+                data[place][key] = Value::String(value);
+            }
+            parts
+                .logs
+                .add(SOURCE_RCLONE, "Jottacloud: signed in with a personal login token");
+            Ok(data)
+        }
+        Err(err) => {
+            let text = Redactor::new([login.as_str()]).apply(&err.text);
+            parts
+                .logs
+                .add(SOURCE_RCLONE, &format!("ERROR: Jottacloud sign-in failed: {text}"));
+            Err(error_with(
+                400,
+                err.code,
+                &json!([{"field": format!("secrets.{LOGIN_TOKEN}"), "code": err.code, "params": {}}]),
+            ))
+        }
+    }
+}
+
+// ---------------------------
+//   test_storage
+// ---------------------------
+/// Test a storage now.
+pub(super) async fn test_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if app.parts.store.config().storage(&id).is_none() {
+        return error(404, "not_found");
+    }
+    Json(test_storage_now(&app.parts, &id).await).into_response()
+}
+
+// ---------------------------
+//   post_certificates
+// ---------------------------
+/// Certificates for a storage to trust, before it is saved: those of "pem" (pasted or read
+/// from a file) written again, or those an https server at "address" shows, for the user to
+/// compare their fingerprints before trusting them. Each with its subject, issuer, end and
+/// SHA-256.
+pub(super) async fn post_certificates(body: Bytes) -> Response {
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let pem = match (
+        data.get("pem").and_then(Value::as_str),
+        data.get("address").and_then(Value::as_str),
+    ) {
+        (Some(pem), None) => match crate::certs::parse(pem) {
+            Ok(certs) => crate::certs::to_pem(&certs),
+            Err(code) => return error_with(400, code, &json!([{"field": "ca_cert", "code": code}])),
+        },
+        (None, Some(address)) => match crate::certs::fetch(address.trim()).await {
+            Ok(pem) => pem,
+            Err((code, text)) => {
+                return error_with(502, &code, &json!([{"field": "", "code": code, "params": {"text": text}}]));
+            }
+        },
+        _ => return error(400, "invalid_json"),
+    };
+    let certs = crate::certs::describe(&pem);
+    Json(json!({"pem": pem, "certs": certs})).into_response()
+}
+
+// ---------------------------
+//   post_probe_repository
+// ---------------------------
+/// What a repository that is already in a storage holds, opened with the password typed
+/// ({path, password}), before it is imported as a plan: {snapshots, first, last, hosts,
+/// paths and excludes of the newest, plans (those made by a QuickRest plan), config
+/// (whether it holds a QuickRest configuration)}.
+///
+/// Nothing is saved and nothing is written: restic lists the snapshots without a lock of
+/// its own (--no-lock), so a repository that only lets itself be read answers too. The
+/// password travels as a plan's own key does, and is kept nowhere.
+pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
+    let parts = &app.parts;
+    let config = parts.store.config();
+    let Some(storage) = config.storage(&id).cloned() else {
+        return error(404, "not_found");
+    };
+    if !parts.disks.present(&storage) {
+        return error(409, "disk_absent");
+    }
+    if parts.disks.not_mounted(&storage).await {
+        return error(409, "disk_not_mounted");
+    }
+    let data = match read_json(&body) {
+        Ok(data) if data.is_object() => data,
+        Ok(_) => return error(400, "invalid_document"),
+        Err(response) => return response,
+    };
+    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
+        Ok(path) => path,
+        Err(code) => return error_with(400, "invalid_config", &json!([{"field": "path", "code": code, "params": {}}])),
+    };
+    let password = data.get("password").and_then(Value::as_str).unwrap_or_default();
+    if password.is_empty() || !crate::config::check_secret(password) {
+        return error_with(
+            400,
+            "invalid_config",
+            &json!([{"field": "password", "code": if password.is_empty() { "required" } else { "secret_invalid" }, "params": {"limit": crate::config::MAX_SECRET}}]),
+        );
+    }
+    let url = storage.repo_url(&path);
+    // A folder that is a plan's repository already is not imported twice.
+    if config.repos.iter().any(|r| r.url == url) {
+        return error_with(
+            409,
+            "invalid_config",
+            &json!([{"field": "path", "code": "repo_path_taken", "params": {}}]),
+        );
+    }
+    let target = Target {
+        url,
+        password: password.to_string(),
+        env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
+        options: Vec::new(),
+        limit_upload: storage.limit_upload,
+        limit_download: storage.limit_download,
+        pack_size: 0,
+        bwlimit: String::new(),
+        ca_cert: parts.store.ca_file(&storage),
+        low_priority: false,
+    };
+    let (address, roots) = (target.url.clone(), parts.store.roots.repo.clone());
+    match blocking(move || check_local_repo(&address, &roots)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => return error(409, err.code),
+        Err(response) => return response,
+    }
+    let cancel = CancellationToken::new();
+    let listed =
+        match tokio::time::timeout(TEST_TIMEOUT, parts.restic.json(&target, &["snapshots", "--no-lock"], &cancel)).await {
+            Ok(Ok(listed)) => listed,
+            Ok(Err(err)) => return restic_error(&err.code, &err.text),
+            Err(_) => {
+                cancel.cancel();
+                return error(504, "test_timeout");
+            }
+        };
+    Json(repository_summary(&listed)).into_response()
+}
+
+// ---------------------------
+//   repository_summary
+// ---------------------------
+/// What the snapshots of a repository say of it, for an import: how many there are (the
+/// configuration's own left out), the first and the last time, the hosts (at most
+/// PROBE_NAMES), the folders and the patterns left out of the newest, how many were made by
+/// a QuickRest plan, and whether a QuickRest configuration is there.
+pub(super) fn repository_summary(listed: &Value) -> Value {
+    let has = |snapshot: &Value, wanted: &dyn Fn(&str) -> bool| {
+        snapshot["tags"]
+            .as_array()
+            .is_some_and(|tags| tags.iter().filter_map(Value::as_str).any(wanted))
+    };
+    let all: Vec<&Value> = listed.as_array().into_iter().flatten().collect();
+    let config = all.iter().any(|s| has(s, &|t| t == CONFIG_TAG));
+    let mut snapshots: Vec<&Value> = all.into_iter().filter(|s| !has(s, &|t| t == CONFIG_TAG)).collect();
+    snapshots.sort_by_key(|s| s["time"].as_str().unwrap_or_default().to_string());
+    let mut hosts: Vec<&str> = snapshots.iter().filter_map(|s| s["hostname"].as_str()).collect();
+    hosts.sort_unstable();
+    hosts.dedup();
+    hosts.truncate(PROBE_NAMES);
+    let texts = |value: &Value| -> Vec<String> {
+        value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .take(PROBE_NAMES)
+            .map(str::to_string)
+            .collect()
+    };
+    let newest = snapshots.last();
+    json!({
+        "snapshots": snapshots.len(),
+        "first": snapshots.first().map(|s| s["time"].clone()),
+        "last": newest.map(|s| s["time"].clone()),
+        "hosts": hosts,
+        "paths": newest.map(|s| texts(&s["paths"])).unwrap_or_default(),
+        "excludes": newest.map(|s| texts(&s["excludes"])).unwrap_or_default(),
+        "plans": snapshots.iter().filter(|s| has(s, &|t| t.starts_with(PLAN_TAG_PREFIX))).count(),
+        "config": config,
+    })
+}
+
+// ---------------------------
+//   get_storage_folders
+// ---------------------------
+/// The folders directly in a path of a storage ("" for its top), for the plan's path picker,
+/// and whether that path already holds a restic repository. A REST server cannot be listed.
+pub(super) async fn get_storage_folders(
+    State(app): State<App>,
+    Path(id): Path<String>,
+    Query(query): Query<HashMap<String, String>>,
+) -> Response {
+    let config = app.parts.store.config();
+    let Some(storage) = config.storage(&id).cloned() else {
+        return error(404, "not_found");
+    };
+    if !app.parts.disks.present(&storage) {
+        return error(409, "disk_absent");
+    }
+    if app.parts.disks.not_mounted(&storage).await {
+        return error(409, "disk_not_mounted");
+    }
+    let path = match self::query(&query, "path") {
+        "" => String::new(),
+        wanted => match check_repo_path(wanted) {
+            Ok(clean) => clean,
+            Err(code) => return error(400, code),
+        },
+    };
+    let listed = match storage.kind.as_str() {
+        "local" => {
+            let (location, roots, wanted) = (storage.location.clone(), app.parts.store.roots.repo.clone(), path.clone());
+            match blocking(move || paths::list_folder(&location, &wanted, &roots, FOLDER_LIMIT)).await {
+                Ok(found) => found.map_err(|err| err.code.to_string()),
+                Err(response) => return response,
+            }
+        }
+        "rclone" => match config.remote(&storage.id) {
+            Some(remote) => app.parts.rclone.list(remote, &path, FOLDER_LIMIT).await.map_err(|err| {
+                let secrets: Vec<String> = app
+                    .parts
+                    .store
+                    .vault()
+                    .storage_secrets(&storage.id, &storage.secret_names)
+                    .into_values()
+                    .collect();
+                let text = Redactor::new(secrets).apply(&err.text);
+                app.parts
+                    .logs
+                    .add(SOURCE_RCLONE, &format!("Listing {} of {} failed: {text}", path, storage.name));
+                err.code.to_string()
+            }),
+            None => Err("not_found".to_string()),
+        },
+        _ => Err("browse_unsupported".to_string()),
+    };
+    match listed {
+        Ok((entries, more)) => {
+            let repo =
+                entries.iter().any(|(n, dir)| n == "config" && !dir) && entries.iter().any(|(n, dir)| n == "keys" && *dir);
+            let folders: Vec<&String> = entries.iter().filter(|(_, dir)| *dir).map(|(n, _)| n).collect();
+            Json(json!({"path": path, "folders": folders, "truncated": more, "repo": repo})).into_response()
+        }
+        Err(code) => error(400, &code),
+    }
+}
+
+// ---------------------------
+//   delete_storage
+// ---------------------------
+/// Remove a storage; its data stays.
+pub(super) async fn delete_storage(State(app): State<App>, Path(id): Path<String>) -> Response {
+    if let Some(storage) = app.parts.store.config().storage(&id)
+        && app.parts.declared.names("storages", &storage.name)
+    {
+        return error(409, "managed_by_file");
+    }
+    match app.parts.store.delete_storage(&id).await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => store_error(&app.parts, err),
+    }
+}

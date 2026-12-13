@@ -1,0 +1,2615 @@
+//! Tests, and a client over a Unix socket the gateway's tests use too.
+use super::*;
+use crate::procs::LogBuffer;
+use crate::restic::tests::fake_restic;
+use crate::store::tests::store_in;
+use http_body_util::{BodyExt, Full};
+use hyper::client::conn::http1;
+use hyper_util::rt::TokioIo;
+use std::path::{Path as FsPath, PathBuf};
+
+/// Send one request over the Unix socket at path: (status, headers, body).
+pub async fn call(
+    socket: &FsPath,
+    method: &str,
+    uri: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, HeaderMap, Vec<u8>) {
+    let stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+    tokio::spawn(connection);
+    let mut request = hyper::Request::builder().method(method).uri(uri).header("host", "core");
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let response = sender
+        .send_request(request.body(Full::new(Bytes::from(body.to_string()))).unwrap())
+        .await
+        .unwrap();
+    let status = response.status().as_u16();
+    let headers = response.headers().clone();
+    let body = response
+        .into_body()
+        .collect()
+        .await
+        .map_or_else(|_| b"<broken>".to_vec(), |b| b.to_bytes().to_vec());
+    (status, headers, body)
+}
+
+/// A running core API in dir: its socket, its parts and the stop token.
+pub struct Core {
+    /// The socket.
+    pub socket: PathBuf,
+    /// What the handlers use.
+    pub parts: Arc<Parts>,
+    /// Stops the server.
+    pub stop: CancellationToken,
+}
+
+/// Start a core API on a store in dir (global key set), with peers.
+pub async fn start(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool) -> Core {
+    start_with(dir, peers, protect, None).await
+}
+
+/// Start a core API as start does, its configuration as code in declared.
+pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, declared: Option<PathBuf>) -> Core {
+    let store = Arc::new(store_in(dir));
+    if store.broken().is_none() {
+        store.set_global_key("global-key-123").await.unwrap();
+    }
+    let (restic, _) = fake_restic(dir);
+    let restic = Arc::new(restic);
+    let logs = LogBuffer::new(1000, false);
+    let engine = Engine::new(
+        Arc::clone(&store),
+        Arc::clone(&restic),
+        Arc::clone(&logs),
+        "testhost",
+        dir.join("tmp"),
+        protect,
+    );
+    std::fs::create_dir_all(dir.join("staging")).unwrap();
+    engine.set_sources(Arc::clone(&store.rclone), dir.join("staging"));
+    // The disks of a test: none plugged in, until a test says so (crate::disks::tests).
+    let disks = Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir)));
+    engine.set_disks(Arc::clone(&disks));
+    let notifier = Notifier::start(Arc::clone(&store), Arc::clone(&logs));
+    let parts = Arc::new(Parts {
+        rclone: Arc::clone(&store.rclone),
+        history: Arc::clone(&store.history),
+        store,
+        engine,
+        restic,
+        logs,
+        notifier,
+        host: "testhost".into(),
+        protect,
+        checks: vec![json!({"code": "x", "params": {}})],
+        updates: Updates::new(
+            &[("UPDATE_URL".to_string(), "http://127.0.0.1:9/none".to_string())]
+                .into_iter()
+                .collect(),
+            Arc::new(History::open(&dir.join("updates.db")).unwrap()),
+            FsPath::new("/usr/local/bin/quickrest"),
+            dir,
+        ),
+        config_dir: dir.to_path_buf(),
+        started: history::now(),
+        declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
+        disks,
+    });
+    let socket = dir.join("core.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (router, _) = router(Arc::clone(&parts), peers);
+    let stop = CancellationToken::new();
+    tokio::spawn(serve(listener, router, stop.clone()));
+    Core { socket, parts, stop }
+}
+
+/// The JSON of a body.
+fn parsed(body: &[u8]) -> Value {
+    serde_json::from_slice(body).unwrap_or(Value::Null)
+}
+
+/// Wait until no operation runs.
+async fn idle(core: &Core) {
+    while core.parts.engine.active_count() > 0 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[test]
+fn numbers_as_python_prints_them() {
+    assert_eq!(g15(1.0), "1");
+    assert_eq!(g15(0.0), "0");
+    assert_eq!(g15(1_700_000_000.5), "1700000000.5");
+    assert_eq!(g15(0.1), "0.1");
+    assert_eq!(g15(1e20), "1e+20");
+    assert_eq!(g15(1.5e-7), "1.5e-07");
+    assert_eq!(g15(123_456_789_012_345_678.0), "1.23456789012346e+17");
+    assert_eq!(g15(f64::NAN), "NaN");
+    assert_eq!(g15(f64::INFINITY), "+Inf");
+    assert_eq!(g15(f64::NEG_INFINITY), "-Inf");
+    assert_eq!(labels(&[("a", "x\"y\\\n")]), "{a=\"x\\\"y\\\\\\n\"}");
+    assert_eq!(download_name("/a/b c.txt", ""), "b_c.txt");
+    assert_eq!(download_name("/", "zip"), "snapshot.zip");
+}
+
+#[test]
+fn names_and_globs() {
+    for (pattern, name) in [
+        ("*doc*", "My Docs.txt"),
+        ("*.JPG", "a.jpg"),
+        ("?.txt", "a.txt"),
+        ("[a-c]x", "Bx"),
+        ("[^a]x", "bx"),
+        // As Go's filepath.Match: ! is a character in a set, and \ takes the next one.
+        ("[!a]x", "ax"),
+        ("[!a]x", "!x"),
+        ("a\\*b", "a*b"),
+        ("a\\b", "ab"),
+        ("[a\\]]x", "]x"),
+    ] {
+        assert!(name_matches(pattern, name), "{pattern} {name}");
+    }
+    for (pattern, name) in [
+        ("*doc*", "a.txt"),
+        ("?.txt", "ab.txt"),
+        ("[a-c]x", "dx"),
+        ("[^a]x", "ax"),
+        ("[!a]x", "bx"),
+        ("a\\*b", "axb"),
+        ("*.jpg", "a.jpg.bak"),
+        // Broken patterns match nothing (restic refuses them).
+        ("[", "["),
+        ("[]a]", "a"),
+        ("[a-]x", "ax"),
+        ("x[a", "xa"),
+        ("a\\", "a\\"),
+    ] {
+        assert!(!name_matches(pattern, name), "{pattern} {name}");
+    }
+    // Many stars against a long name that never matches: at once.
+    let started = Instant::now();
+    assert!(!name_matches(&format!("{}b", "*a".repeat(90)), &"a".repeat(200)));
+    assert!(name_matches(&"*a".repeat(90), &"a".repeat(200)));
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test]
+async fn guards_the_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), Some(vec![u32::MAX - 1]), false).await;
+    let (status, _, body) = call(&core.socket, "GET", "/api/v1/status", &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("forbidden")));
+    core.stop.cancel();
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), Some(vec![nix::unistd::getuid().as_raw()]), false).await;
+    assert_eq!(call(&core.socket, "GET", "/healthz", &[], "").await.2, b"ok");
+    let (status, _, body) = call(&core.socket, "POST", "/api/v1/key/reveal", &[], "{}").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    let (status, _, body) = call(
+        &core.socket,
+        "POST",
+        "/api/v1/state/copies/%73tate-20261211T001500Z/restore",
+        &[],
+        "{}",
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("bad_request")));
+    let (status, _, body) = call(
+        &core.socket,
+        "POST",
+        "/api/v1/key/reveal",
+        &[(HEADER_REAUTH, "1"), (HEADER_USER, "ann\"x")],
+        "{}",
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["key"].clone()), (200, json!("global-key-123")));
+    let (status, _, _) = call(&core.socket, "POST", "/api/v1/key/reveal", &[(HEADER_REAUTH, "1")], "{").await;
+    assert_eq!(status, 400);
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(audit.iter().any(|l| l.contains("by \"ann\\\"x\"")), "{audit:?}");
+    assert!(audit.iter().any(|l| l == "Encryption key shown (global)"));
+    assert_eq!(call(&core.socket, "GET", "/nothing", &[], "").await.0, 404);
+    let big = "x".repeat(MAX_BODY + 1);
+    assert_eq!(call(&core.socket, "PUT", "/api/v1/settings", &[], &big).await.0, 413);
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn audit_counts_repeats() {
+    let logs = LogBuffer::new(100, false);
+    let audit = AuditLog::new(Arc::clone(&logs));
+    audit.write("a");
+    audit.write("a");
+    audit.write("a");
+    audit.write("b");
+    audit.flush();
+    let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
+    assert_eq!(lines, vec!["a", "a (and 2 more like it)", "b"]);
+}
+
+/// DELETE_DELAY_HOURS: the page cannot change the delay.
+#[tokio::test]
+async fn forced_delete_delay() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    core.parts.engine.force_delete_delay(5);
+    let (status, _, body) = call(&core.socket, "PUT", "/api/v1/settings", &[], "{\"delete_delay\": 1}").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("delete_delay_forced")));
+    assert_eq!(
+        call(&core.socket, "PUT", "/api/v1/settings", &[], "{\"delete_delay\": 0}")
+            .await
+            .0,
+        200
+    );
+    let (_, _, body) = call(&core.socket, "GET", "/api/v1/deletions", &[], "").await;
+    assert_eq!(
+        (parsed(&body)["delay"].clone(), parsed(&body)["forced"].clone()),
+        (json!(5), json!(true))
+    );
+}
+
+#[tokio::test]
+async fn approval_notice() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let notice = json!({"who": "anna", "what": "POST /api/v1/key", "reason": "rotation"}).to_string();
+    assert_eq!(call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &[], &notice).await.0, 200);
+    assert_eq!(call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &[], "{").await.0, 400);
+    // Asked by the gateway alone, which audits the request itself.
+    let notice_role = [(HEADER_ROLES, "operator")];
+    assert_eq!(
+        call(&core.socket, "POST", APPROVAL_NOTICE_PATH, &notice_role, &notice)
+            .await
+            .0,
+        403
+    );
+    assert!(
+        !core
+            .parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.source == SOURCE_AUDIT && l.text.contains("notice: 200"))
+    );
+}
+
+#[tokio::test]
+async fn repositories_plans_and_operations() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    // A storage whose folder is missing fails its test; once made, it passes.
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    assert_eq!(status, 201);
+    let body = parsed(&body);
+    assert_eq!(body["tested"]["code"], "storage_missing");
+    let storage = body["storage"]["id"].as_str().unwrap().to_string();
+    std::fs::create_dir_all(&location).unwrap();
+    let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{storage}"), &[], &document).await;
+    assert_eq!((status, parsed(&body)["tested"]["state"].clone()), (200, json!("ok")));
+    assert_eq!(
+        parsed(
+            &call(socket, "POST", &format!("/api/v1/storages/{storage}/test"), &[], "")
+                .await
+                .2
+        )["state"],
+        "ok"
+    );
+    assert_eq!(call(socket, "PUT", "/api/v1/storages/BAD", &[], "{}").await.0, 404);
+    assert_eq!(call(socket, "POST", "/api/v1/storages", &[], "[1]").await.0, 400);
+    assert_eq!(call(socket, "POST", "/api/v1/storages/zzzz9999/test", &[], "").await.0, 404);
+    assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/test", &[], "").await.0, 404);
+    // A plan: its repository is made when it is saved; then it runs now.
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/plans",
+        &[],
+        &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data], "schedule": "0 3 * * *"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let body = parsed(&body);
+    let plan = body["plan"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["tested"][&plan]["state"], "ok", "{body}");
+    let id = plan.clone();
+    assert_eq!(
+        parsed(&call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await.2)["state"],
+        "ok"
+    );
+    // Its folder in the storage, which now holds a repository.
+    let folders = |path: &str| format!("/api/v1/storages/{storage}/folders?path={path}");
+    let top = parsed(&call(socket, "GET", &folders(""), &[], "").await.2);
+    assert_eq!((top["folders"].clone(), top["repo"].clone()), (json!(["main"]), json!(false)));
+    assert_eq!(parsed(&call(socket, "GET", &folders("main"), &[], "").await.2)["repo"], true);
+    assert_eq!(call(socket, "GET", &folders("..%2Fx"), &[], "").await.0, 400);
+    assert_eq!(call(socket, "GET", &folders("missing"), &[], "").await.0, 400);
+    assert_eq!(call(socket, "GET", "/api/v1/storages/zzzz9999/folders", &[], "").await.0, 404);
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+            .await
+            .0,
+        409
+    );
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    let op = parsed(&body)["id"].as_i64().unwrap();
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await;
+    assert_eq!(parsed(&body)["status"], SUCCESS);
+    // The backup, and the recovery key added when the repository was created.
+    let kinds: Vec<Value> = parsed(&call(socket, "GET", "/api/v1/operations?limit=5", &[], "").await.2)
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o["kind"].clone())
+        .collect();
+    assert_eq!(kinds, [json!("backup"), json!("recovery")]);
+    // The dashboard and the calendar.
+    let board = parsed(&call(socket, "GET", "/api/v1/dashboard?days=7", &[], "").await.2);
+    assert_eq!(
+        (board["backups"].clone(), board["success_rate"].clone()),
+        (json!(1), json!(1.0))
+    );
+    assert_eq!(board["days"].as_array().unwrap().len(), 7);
+    assert_eq!(board["plans"][0]["state"], "ok");
+    assert_eq!(
+        (board["plans"][0]["size"].clone(), board["plans"][0]["uncompressed"].clone()),
+        (json!(1234), json!(2000))
+    );
+    assert_eq!(board["sizes"][&storage].as_array().unwrap().last().unwrap(), 1234);
+    assert_eq!(call(socket, "GET", "/api/v1/dashboard?days=0", &[], "").await.0, 400);
+    // The room of a local storage is its filesystem's; an rclone one's, what it last told.
+    assert!(board["space"][&storage]["total"].as_u64().unwrap() > 0);
+    let mut cloud = core.parts.store.config().storage(&storage).unwrap().clone();
+    cloud.kind = "rclone".into();
+    let history = &core.parts.history;
+    assert_eq!(
+        storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+        Value::Null
+    );
+    history
+        .set_meta(&format!("space:{storage}"), &json!({"used": 5, "at": 1.0}).to_string())
+        .unwrap();
+    assert_eq!(
+        storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+        Value::Null
+    );
+    let told = json!({"total": 10, "free": 4, "used": 6, "at": 1.0});
+    history.set_meta(&format!("space:{storage}"), &told.to_string()).unwrap();
+    assert_eq!(
+        storage_space(&cloud, history, &crate::disks::Watch::new(crate::disks::Paths::system())).unwrap(),
+        told
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let now = history::now() as i64;
+    let (status, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/calendar?from={now}&to={}", now + 86400),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert!(
+        parsed(&body)["runs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["kind"] == "backup" && r["plan"] == json!(plan))
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5", &[], "").await.0, 400);
+    assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5&to=4", &[], "").await.0, 400);
+    assert_eq!(call(socket, "GET", "/api/v1/operations?before=x", &[], "").await.0, 400);
+    assert_eq!(call(socket, "GET", "/api/v1/operations/x", &[], "").await.0, 400);
+    assert_eq!(call(socket, "GET", "/api/v1/operations/999", &[], "").await.0, 404);
+    assert_eq!(call(socket, "POST", "/api/v1/operations/999/cancel", &[], "").await.0, 404);
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/other"), &[], "").await.0,
+        404
+    );
+    assert_eq!(
+        call(
+            socket,
+            "PUT",
+            &format!("/api/v1/plans/{plan}"),
+            &[],
+            &json!({"name": "Data", "storage": storage, "path": "main", "paths": [data]}).to_string()
+        )
+        .await
+        .0,
+        200
+    );
+    // A retention that removes more needs the password again; one that keeps more does not.
+    let retention = |last: i64| {
+        json!({"name": "Data", "storage": storage, "path": "main", "paths": [data],
+               "retention": {"keep_last": last, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0, "keep_yearly": 0}})
+        .to_string()
+    };
+    let path = format!("/api/v1/plans/{plan}");
+    // Only the last ones, where the default also kept days, weeks and months: removes more.
+    assert_eq!(call(socket, "PUT", &path, &[], &retention(50)).await.0, 403);
+    assert_eq!(
+        call(socket, "PUT", &path, &[(HEADER_REAUTH, "1")], &retention(50)).await.0,
+        200
+    );
+    let (status, _, body) = call(socket, "PUT", &path, &[], &retention(3)).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    assert_eq!(core.parts.store.config().plan(&plan).unwrap().retention.keep_last, 50);
+    assert_eq!(
+        call(socket, "PUT", &path, &[(HEADER_REAUTH, "1")], &retention(3)).await.0,
+        200
+    );
+    assert_eq!(call(socket, "PUT", &path, &[], &retention(4)).await.0, 200);
+    // Status and metrics.
+    let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+    assert_eq!(status["plans"][0]["last"]["status"], SUCCESS);
+    assert_eq!(status["checks"][0]["code"], "x");
+    assert!(status["zone"]["offset"].is_string());
+    assert_eq!(status["update"]["check"], true);
+    assert_eq!(status["update"]["from_ui"], false);
+    // The health of the install.
+    let system = parsed(&call(socket, "GET", "/api/v1/system", &[], "").await.2);
+    assert_eq!(system["version"], json!(*VERSION));
+    assert_eq!(system["host"], "testhost");
+    assert!(system["history_size"].as_u64().is_some_and(|n| n > 0), "{system}");
+    let disk = &system["disks"][0];
+    assert!(disk["total"].as_u64().unwrap() >= disk["free"].as_u64().unwrap(), "{system}");
+    assert_eq!(
+        disk["folders"][0],
+        json!({"use": "config", "path": dir.path().to_string_lossy()})
+    );
+    assert!(disk_space(&[("config", "/nonexistent/x".to_string())]).is_empty());
+    // Two folders of one filesystem are one disk; /proc is another.
+    let here = dir.path().to_string_lossy().into_owned();
+    let sub = dir.path().join("repos").to_string_lossy().into_owned();
+    let disks = disk_space(&[("config", here.clone()), ("repo", sub.clone()), ("restore", "/proc".into())]);
+    assert_eq!(
+        disks[0]["folders"],
+        json!([{"use": "config", "path": here}, {"use": "repo", "path": sub}])
+    );
+    assert_eq!(disks.len(), 2, "{disks:?}");
+    // No release server here; installing needs the password again, then UPDATE_FROM_UI.
+    assert_eq!(call(socket, "POST", "/api/v1/update/check", &[], "").await.0, 502);
+    assert_eq!(call(socket, "POST", "/api/v1/update/install", &[], "").await.0, 403);
+    let (code, _, body) = call(socket, "POST", "/api/v1/update/install", &[(HEADER_REAUTH, "1")], "").await;
+    assert_eq!((code, parsed(&body)["error"].clone()), (409, json!("update_not_allowed")));
+    let (_, _, metrics) = call(socket, "GET", "/metrics", &[], "").await;
+    let metrics = String::from_utf8(metrics).unwrap();
+    assert!(
+        metrics.contains(&format!("quickrest_backup_last_status{{plan=\"Data\",id=\"{plan}\"}} 0")),
+        "{metrics}"
+    );
+    assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
+    // Snapshots, listing, download, restore.
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
+    let listed = parsed(&body);
+    assert_eq!(listed["cached"], false, "read from the repository the first time");
+    let snapshots = &listed["snapshots"];
+    assert_eq!(snapshots[0]["plan"], plan);
+    // Then kept, until an operation may change it, or asked again.
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
+    assert_eq!(
+        (parsed(&body)["cached"].clone(), parsed(&body)["at"].clone()),
+        (json!(true), listed["at"].clone())
+    );
+    let (_, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/snapshots?meta=1&refresh=1"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(parsed(&body)["cached"], false);
+    // Without meta, the list as it always was: v1 stays as it is for other clients.
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    assert_eq!(&parsed(&body), snapshots);
+    let snapshot = snapshots[0]["id"].as_str().unwrap().to_string();
+    let (status, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/ls?snapshot={snapshot}&path={data}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(parsed(&body)["entries"][0]["name"], "f.txt");
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/repos/{id}/ls?snapshot=-x"), &[], "")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{id}/ls?snapshot=latest&path=a/../b"),
+            &[],
+            ""
+        )
+        .await
+        .0,
+        400
+    );
+    // What changed between two snapshots: a second backup with one more file.
+    std::fs::write(format!("{data}/g.txt"), "more").unwrap();
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    // The backup dropped the kept list: the new snapshot is in it.
+    let listed = parsed(
+        &call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "")
+            .await
+            .2,
+    );
+    assert_eq!(listed["cached"], false);
+    let newest = listed["snapshots"][0]["id"].as_str().unwrap().to_string();
+    assert_ne!(newest, snapshot);
+    let (status, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/diff?from={snapshot}&to={newest}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let diff = parsed(&body);
+    assert_eq!(diff["changes"], json!([{"path": format!("{data}/g.txt"), "modifier": "+"}]));
+    assert_eq!(
+        (diff["stats"]["added"]["files"].clone(), diff["truncated"].clone()),
+        (json!(1), json!(false))
+    );
+    for query in [
+        format!("from={snapshot}&to=latest"),
+        format!("from=-x&to={newest}"),
+        "from=&to=".into(),
+    ] {
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/repos/{id}/diff?{query}"), &[], "")
+                .await
+                .0,
+            400
+        );
+    }
+    // Finding a file by a part of its name, in any case, or by a glob.
+    let found = parsed(
+        &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=G.TX"), &[], "")
+            .await
+            .2,
+    );
+    assert_eq!(
+        found["found"],
+        json!([{"path": format!("{data}/g.txt"), "type": "file", "size": 4, "mtime": "2026-01-01T00:00:00Z", "snapshot": newest}])
+    );
+    // With the snapshots the matches are in, read with the search.
+    assert_eq!(found["snapshots"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        (found["snapshots"][0]["id"].as_str(), found["snapshots"][0]["plan"].as_str()),
+        (Some(newest.as_str()), Some(plan.as_str()))
+    );
+    let found = parsed(
+        &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=*.txt"), &[], "")
+            .await
+            .2,
+    );
+    assert_eq!(
+        (found["found"].as_array().unwrap().len(), found["truncated"].clone()),
+        (3, json!(false))
+    );
+    assert_eq!(found["snapshots"].as_array().unwrap().len(), 2);
+    assert!(found["snapshots"][0]["time"].as_str() > found["snapshots"][1]["time"].as_str());
+    // A folder whose name matches does not bring every file inside it along.
+    let found = parsed(
+        &call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern=dat"), &[], "")
+            .await
+            .2,
+    );
+    assert!(
+        found["found"].as_array().unwrap().iter().all(|f| f["type"] == "dir"),
+        "{found}"
+    );
+    for pattern in ["", "-x", "%0A", &"a".repeat(201)] {
+        assert_eq!(
+            call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern={pattern}"), &[], "")
+                .await
+                .0,
+            400,
+            "{pattern}"
+        );
+    }
+    let file = format!("{data}/f.txt");
+    let (status, headers, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/download?snapshot={snapshot}&path={file}"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_slice()), (200, b"content".as_slice()));
+    assert!(
+        headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("filename=\"f.txt\"")
+    );
+    assert_eq!(
+        call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{id}/download?snapshot=latest&archive=rar"),
+            &[],
+            ""
+        )
+        .await
+        .0,
+        400
+    );
+    let (status, _, _) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/download?snapshot=latest&path=/missing"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 502);
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let restore =
+        |paths: Value, root: &str| json!({"snapshot": "latest", "paths": paths, "root": root, "name": "r1"}).to_string();
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/restore"),
+            &[],
+            &restore(json!([file]), &root)
+        )
+        .await
+        .0,
+        202
+    );
+    idle(&core).await;
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/restore"),
+            &[],
+            &restore(json!([]), &root)
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/restore"),
+            &[],
+            &restore(json!(["a/../b"]), &root)
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/restore"),
+            &[],
+            &restore(json!(["/"]), "/etc")
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/restore"), &[], "[]")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/restore"),
+            &[],
+            "{\"snapshot\": \"-\"}"
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/restore"),
+            &[],
+            &json!({"snapshot": "latest", "paths": ["/"]}).to_string()
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/restore", &[], "{}").await.0, 404);
+    // Repository operations and a duplicate.
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/stats"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let lock = core.parts.engine.repo_lock(&id);
+    let held = lock.write_owned().await;
+    // Held alone: a read of the page says so, rather than waiting past the gateway.
+    for path in [
+        format!("/api/v1/repos/{id}/snapshots?refresh=1"),
+        format!("/api/v1/repos/{id}/find?pattern=x"),
+        format!("/api/v1/repos/{id}/ls?snapshot=latest&path=/"),
+    ] {
+        let (status, _, body) = call(socket, "GET", &path, &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("repo_busy")), "{path}");
+    }
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await.0,
+        202
+    );
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("already_queued")));
+    let running = parsed(&body)["operation"]["id"].as_i64().unwrap();
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/operations/{running}/cancel"), &[], "")
+            .await
+            .0,
+        200
+    );
+    drop(held);
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/nothing"), &[], "").await.0,
+        404
+    );
+    assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/check", &[], "").await.0, 404);
+    // Forget chosen snapshots.
+    let forget = |ids: Value| json!({"snapshots": ids}).to_string();
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1")],
+            &forget(json!(["latest"]))
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1")],
+            &forget(json!([]))
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/snapshots/forget"),
+            &[(HEADER_REAUTH, "1")],
+            &forget(json!([snapshot]))
+        )
+        .await
+        .0,
+        202
+    );
+    idle(&core).await;
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            "/api/v1/repos/zzzz9999/snapshots/forget",
+            &[(HEADER_REAUTH, "1")],
+            "{}"
+        )
+        .await
+        .0,
+        404
+    );
+    // Deleting snapshots needs the password again.
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        &format!("/api/v1/repos/{id}/snapshots/forget"),
+        &[],
+        &forget(json!([snapshot])),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    // With a delay, a deletion waits: written down, listed, kept by an operator.
+    let delay = |hours: i64| json!({"delete_delay": hours}).to_string();
+    assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(2)).await.0, 200);
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        &format!("/api/v1/repos/{id}/snapshots/forget"),
+        &[(HEADER_REAUTH, "1"), (HEADER_USER, "sso:j%C3%BCrgen")],
+        &forget(json!([snapshot])),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["delayed"].clone()), (200, json!(1)));
+    let viewer = [(HEADER_ROLES, "viewer")];
+    let (status, _, body) = call(socket, "GET", "/api/v1/deletions", &viewer, "").await;
+    let list = parsed(&body);
+    assert_eq!(
+        (status, list["delay"].clone(), list["forced"].clone()),
+        (200, json!(2), json!(false))
+    );
+    assert_eq!(list["deletions"][0]["by"], "sso:jürgen", "a name the gateway encoded");
+    let deletion = list["deletions"][0]["id"].as_str().unwrap().to_string();
+    let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+    assert_eq!(parsed(&body)["delete_delay"], 2);
+    assert_eq!(parsed(&body)["deletions"]["waiting"], 1);
+    // A body without the delay keeps it: leaving it out is no way to end it.
+    assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "{}").await.0, 200);
+    let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+    assert_eq!(parsed(&body)["delete_delay"], 2);
+    // A shorter delay needs the password again; a longer one does not.
+    let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &[], &delay(1)).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], &delay(3)).await.0, 200);
+    let keep = json!({"ids": [deletion]}).to_string();
+    assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &viewer, &keep).await.0, 403);
+    let operator = [(HEADER_ROLES, "operator"), (HEADER_USER, "olga")];
+    let (status, _, body) = call(socket, "POST", "/api/v1/deletions/keep", &operator, &keep).await;
+    assert_eq!((status, parsed(&body)["kept"].clone()), (200, json!(1)));
+    assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, &keep).await.0, 404);
+    assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, "{}").await.0, 400);
+    assert_eq!(call(socket, "POST", "/api/v1/deletions/keep", &operator, "[").await.0, 400);
+    assert!(core.parts.logs.since(0).iter().any(|l| l.source == SOURCE_AUDIT
+        && l.text.contains(&format!("Snapshot {snapshot}"))
+        && l.text.contains("kept by \"olga\"")));
+    assert!(core.parts.engine.deletions.list().is_empty());
+    let reauth = [(HEADER_REAUTH, "1")];
+    // Nor from the console: it would not wait.
+    let typed = json!({"args": ["forget", snapshot]}).to_string();
+    let write = format!("/api/v1/plans/{plan}/command/write");
+    let (status, _, body) = call(socket, "POST", &write, &reauth, &typed).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("deletions_delayed")));
+    assert_eq!(call(socket, "PUT", "/api/v1/settings", &reauth, &delay(0)).await.0, 200);
+    // Pinning a snapshot: an operator may, a viewer may not; the list says it is pinned,
+    // under its new ID, and leaves QuickRest's tag out of its tags.
+    let pin = format!("/api/v1/repos/{id}/snapshots/pin");
+    let unpin = format!("/api/v1/repos/{id}/snapshots/unpin");
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let snapshot = parsed(&body)[0]["id"].as_str().unwrap().to_string();
+    let one = json!({"snapshot": snapshot}).to_string();
+    assert_eq!(call(socket, "POST", &pin, &viewer, &one).await.0, 403);
+    assert_eq!(call(socket, "POST", &pin, &operator, "{}").await.0, 400);
+    assert_eq!(
+        call(socket, "POST", &pin, &operator, r#"{"snapshot": "latest"}"#).await.0,
+        400
+    );
+    assert_eq!(
+        call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/pin", &operator, &one)
+            .await
+            .0,
+        404
+    );
+    assert_eq!(call(socket, "POST", &pin, &operator, &one).await.0, 202);
+    idle(&core).await;
+    assert!(core.parts.logs.since(0).iter().any(|l| l.source == SOURCE_AUDIT
+        && l.text.contains(&format!("Snapshot {snapshot}"))
+        && l.text.contains("pinned by \"olga\"")));
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let listed = parsed(&body);
+    let pinned: Vec<&Value> = listed.as_array().unwrap().iter().filter(|s| s["pinned"] == true).collect();
+    assert_eq!(pinned.len(), 1, "{listed}");
+    assert_ne!(pinned[0]["id"], snapshot);
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|s| s["tags"].as_array().unwrap().iter().all(|t| t != "qr-pin")),
+        "{listed}"
+    );
+    let snapshot = pinned[0]["id"].as_str().unwrap().to_string();
+    let one = json!({"snapshot": snapshot}).to_string();
+    // Unpinning lets the retention remove it: the password again, and an admin.
+    let (status, _, body) = call(socket, "POST", &unpin, &[], &one).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    let operator_again = [(HEADER_ROLES, "operator"), (HEADER_REAUTH, "1")];
+    assert_eq!(call(socket, "POST", &unpin, &operator_again, &one).await.0, 403);
+    assert_eq!(call(socket, "POST", &unpin, &reauth, &one).await.0, 202);
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let listed = parsed(&body);
+    assert!(listed.as_array().unwrap().iter().all(|s| s["pinned"] == false), "{listed}");
+    let snapshot = listed[0]["id"].as_str().unwrap().to_string();
+    // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
+    core.parts.store.edit_config(|config| {
+        for s in &mut config.storages {
+            s.append_only = true;
+        }
+    });
+    for path in [format!("/api/v1/plans/{plan}/forget"), format!("/api/v1/repos/{id}/prune")] {
+        let (status, _, body) = call(socket, "POST", &path, &[], "").await;
+        assert_eq!(
+            (status, parsed(&body)["error"].clone()),
+            (409, json!("storage_append_only")),
+            "{path}"
+        );
+    }
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        &format!("/api/v1/repos/{id}/snapshots/forget"),
+        &[(HEADER_REAUTH, "1")],
+        &forget(json!([snapshot])),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+    // Nor pinned: restic removes the snapshot it writes again.
+    let (status, _, body) = call(socket, "POST", &pin, &operator, &json!({"snapshot": snapshot}).to_string()).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        &format!("/api/v1/plans/{plan}/command/write"),
+        &[(HEADER_REAUTH, "1")],
+        &json!({"args": ["tag", "--add", "x", "latest"]}).to_string(),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("storage_append_only")));
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/check"), &[], "").await.0,
+        202
+    );
+    // Its maintenance takes a login typed now, behind the password.
+    let maintain = format!("/api/v1/repos/{id}/maintain");
+    let reauth = [(HEADER_REAUTH, "1")];
+    assert_eq!(call(socket, "POST", &maintain, &[], "{}").await.0, 403);
+    for (document, code) in [
+        (json!({"login": {"user": 3}, "prune": true}), "login_invalid"),
+        (json!({"login": {"User": "x"}, "prune": true}), "login_invalid"),
+        (json!({"login": {"user": "a\nb"}, "prune": true}), "login_invalid"),
+        (json!({"address": "ftp://x/", "prune": true}), "location_invalid"),
+        (json!({"address": "http://u:p@nas/", "prune": true}), "location_invalid"),
+        (json!({"login": {}}), "maintenance_empty"),
+    ] {
+        let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!(code)), "{document}");
+    }
+    let document = json!({"login": {"user": "admin", "password": "pw"}, "address": "http://nas.lan:8001/", "retention": true});
+    assert_eq!(call(socket, "POST", &maintain, &reauth, &document.to_string()).await.0, 202);
+    assert_eq!(
+        call(socket, "POST", "/api/v1/repos/zzzz9999/maintain", &reauth, "{}").await.0,
+        404
+    );
+    core.parts.store.edit_config(|config| {
+        for s in &mut config.storages {
+            s.append_only = false;
+        }
+    });
+    let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("not_append_only")));
+    // Delete: plan first (a storage in use cannot go).
+    assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
+    assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 404);
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/storages/{storage}"), &[], "")
+            .await
+            .0,
+        404
+    );
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn recovery_kit() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let reauth = [(HEADER_REAUTH, "1")];
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let document = json!({"name": "R", "storage": storage, "path": "r", "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    // The new repository got its recovery key.
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+    let state = parsed(&body)["recovery_kit"].clone();
+    assert_eq!(state, json!({"state": "unsaved", "missing_recovery_keys": []}));
+    // The kit needs the password again.
+    assert_eq!(call(socket, "POST", "/api/v1/recovery-kit", &[], "").await.0, 403);
+    let (status, _, body) = call(socket, "POST", "/api/v1/recovery-kit", &reauth, "").await;
+    assert_eq!(status, 200);
+    let kit = parsed(&body);
+    assert_eq!(kit["repositories"][0]["id"], id);
+    let recovery_key = kit["repositories"][0]["recovery_key"].as_str().unwrap().to_string();
+    assert_eq!(recovery_key.len(), keys::GENERATED_LENGTH);
+    assert!(kit["created"].is_number());
+    let saved = |fingerprint: &str| json!({"fingerprint": fingerprint}).to_string();
+    assert_eq!(
+        call(socket, "POST", "/api/v1/recovery-kit/saved", &[], &saved("0000"))
+            .await
+            .0,
+        409
+    );
+    assert_eq!(call(socket, "POST", "/api/v1/recovery-kit/saved", &[], "{").await.0, 400);
+    let fingerprint = kit["fingerprint"].as_str().unwrap();
+    let (status, _, body) = call(socket, "POST", "/api/v1/recovery-kit/saved", &[], &saved(fingerprint)).await;
+    assert_eq!((status, parsed(&body)["state"].clone()), (200, json!("saved")));
+    // Asked again, the recovery key stays the one in the kit.
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/recovery"), &[], "").await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    idle(&core).await;
+    assert_eq!(core.parts.store.vault().recovery_key(&id), recovery_key);
+    // The recovery key opens the repository.
+    let repo = core.parts.store.config().repo(&id).unwrap().clone();
+    let mut target = core.parts.store.target(&repo, None).unwrap();
+    target.password = recovery_key;
+    let opened = core
+        .parts
+        .restic
+        .run(
+            &target,
+            &["cat".into(), "config".into()],
+            None,
+            None,
+            None,
+            true,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(opened.exit_code, EXIT_OK);
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(audit.iter().any(|l| l.contains("Recovery kit shown")));
+    assert!(audit.iter().any(|l| l.contains("Recovery kit saved")));
+    core.stop.cancel();
+}
+
+/// The restic console runs what is on its list on the plan's repositories, and refuses
+/// the rest before anything is queued.
+#[tokio::test]
+async fn restic_console() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let document = json!({"name": "P", "storage": storage, "path": "p", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    let path = format!("/api/v1/plans/{plan}/command");
+    let command = |args: Value| json!({"args": args}).to_string();
+    let (status, _, body) = call(socket, "POST", &path, &[], &command(json!(["restic", "snapshots", "--json"]))).await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let op = parsed(&body)["id"].as_i64().unwrap();
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await;
+    let record = parsed(&body);
+    assert_eq!(record["kind"], "command", "{record}");
+    assert_eq!(record["status"], SUCCESS, "{record}");
+    assert_eq!(record["log"][1], "$ restic snapshots --json", "{record}");
+    assert_eq!(record["log"][2], "[]", "the output, in the log");
+    for (args, code) in [
+        (json!(["restore", "latest", "--target", "/"]), "command_not_allowed"),
+        (json!(["snapshots", "--password-command=sh"]), "flag_not_allowed"),
+        (json!(["snapshots", "-o", "rclone.program=/bin/sh"]), "flag_not_allowed"),
+        (json!(["cat", "masterkey"]), "argument_not_allowed"),
+        (json!(["snapshots", "&", "touch", "/tmp/x"]), "argument_not_allowed"),
+        (json!(["snapshots & touch /tmp/x"]), "argument_not_allowed"),
+        (json!([]), "command_empty"),
+    ] {
+        let (status, _, body) = call(socket, "POST", &path, &[], &command(args.clone())).await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!(code)), "{args}");
+    }
+    // What changes the repository: only on the write path, behind the password.
+    let tag = command(json!(["tag", "--add", "kept", "latest"]));
+    let (status, _, body) = call(socket, "POST", &path, &[], &tag).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    let write = format!("{path}/write");
+    let (status, _, body) = call(socket, "POST", &write, &[], &tag).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    let reauth = [(HEADER_REAUTH, "1")];
+    let (status, _, body) = call(socket, "POST", &write, &reauth, &tag).await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    idle(&core).await;
+    let (status, _, body) = call(socket, "POST", &write, &reauth, &command(json!(["key", "passwd"]))).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("argument_not_allowed")));
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(
+        audit
+            .iter()
+            .any(|l| l.contains(r#"restic ["tag", "--add", "kept", "latest"]"#)),
+        "{audit:?}"
+    );
+    let elsewhere = json!({"args": ["snapshots"], "repo": "zzzz9999"}).to_string();
+    assert_eq!(call(socket, "POST", &path, &[], &elsewhere).await.0, 404);
+    assert_eq!(call(socket, "POST", &path, &[], "[").await.0, 400);
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            "/api/v1/plans/zzzz9999/command",
+            &[],
+            &command(json!(["version"]))
+        )
+        .await
+        .0,
+        404
+    );
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn operations_removed_from_the_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let document = json!({"name": "P", "storage": storage, "path": "p", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    let backup = parsed(&body)["id"].as_i64().unwrap();
+    idle(&core).await;
+    let remove = |ids: Value| json!({"ids": ids}).to_string();
+    for wrong in [remove(json!([])), remove(json!(["1"])), "{}".to_string(), "[".to_string()] {
+        assert_eq!(
+            call(socket, "POST", "/api/v1/operations/remove", &[], &wrong).await.0,
+            400,
+            "{wrong}"
+        );
+    }
+    let too_many: Vec<i64> = (1..=501).collect();
+    assert_eq!(
+        call(socket, "POST", "/api/v1/operations/remove", &[], &remove(json!(too_many)))
+            .await
+            .0,
+        400
+    );
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/operations/remove",
+        &[],
+        &remove(json!([backup, backup, 9999])),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)), (200, json!({"removed": [backup]})));
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/operations/{backup}"), &[], "").await.0,
+        404
+    );
+    let (_, _, body) = call(socket, "POST", "/api/v1/operations/remove", &[], &remove(json!([backup]))).await;
+    assert_eq!(parsed(&body), json!({"removed": []}));
+    // A long removal names the first IDs and counts the rest.
+    let many: Vec<i64> = (0..25)
+        .map(|_| {
+            core.parts
+                .history
+                .add(&crate::history::OpRow {
+                    kind: BACKUP.into(),
+                    plan: Some(plan.clone()),
+                    repo: Some(plan.clone()),
+                    trigger: "manual".into(),
+                    status: crate::history::SUCCESS.into(),
+                    ..Default::default()
+                })
+                .unwrap()
+        })
+        .collect();
+    let (_, _, body) = call(socket, "POST", "/api/v1/operations/remove", &[], &remove(json!(many))).await;
+    assert_eq!(parsed(&body)["removed"].as_array().unwrap().len(), 25);
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(audit.iter().any(|l| l.ends_with(&format!("history: #{backup}"))), "{audit:?}");
+    assert!(audit.iter().any(|l| l.ends_with("and 5 more")), "{audit:?}");
+    // A repository gone is not created again by a test, only when asked.
+    std::fs::remove_dir_all(dir.path().join("repos/disk/p")).unwrap();
+    let test = format!("/api/v1/repos/{plan}/test");
+    let (_, _, body) = call(socket, "POST", &test, &[], "").await;
+    assert_eq!(parsed(&body)["code"], "repo_missing");
+    assert_eq!(call(socket, "POST", &test, &[], "{").await.0, 400);
+    let (_, _, body) = call(socket, "POST", &test, &[], &json!({"create": true}).to_string()).await;
+    assert_eq!(parsed(&body)["state"], "ok", "{body:?}");
+    assert!(dir.path().join("repos/disk/p/config").exists());
+    // Asked again, nothing is created, and the audit says nothing was.
+    let created = || {
+        core.parts
+            .logs
+            .since(0)
+            .into_iter()
+            .filter(|l| l.source == SOURCE_AUDIT && l.text.starts_with("Repository "))
+            .count()
+    };
+    let before = created();
+    assert!(before >= 1);
+    let (_, _, body) = call(socket, "POST", &test, &[], &json!({"create": true}).to_string()).await;
+    assert_eq!(parsed(&body)["state"], "ok", "{body:?}");
+    assert_eq!(created(), before);
+    core.stop.cancel();
+}
+
+#[test]
+fn what_needs_the_password_again() {
+    for path in [
+        "/api/v1/key",
+        "/api/v1/key/reveal",
+        "/api/v1/repos/abcd1234/key",
+        "/api/v1/recovery-kit",
+        "/api/v1/recovery/restore",
+        "/api/v1/state/export",
+        STATE_IMPORT_PATH,
+        "/api/v1/state/copies/state-20261211T001500Z/restore",
+        "/api/v1/state/copies/state-20261211T001500Z-2/restore",
+        "/api/v1/state/copies/state-20261211T001500Z",
+        "/api/v1/repos/abcd1234/snapshots/unpin",
+        "/api/v1/repos/abcd1234/snapshots/adopt",
+    ] {
+        assert!(REAUTH_PATHS.is_match(path), "{path}");
+    }
+    for path in [
+        "/api/v1/state/copies",
+        "/api/v1/state/export/x",
+        "/api/v1/repos/abcd1234/snapshots/pin",
+    ] {
+        assert!(!REAUTH_PATHS.is_match(path), "{path}");
+    }
+}
+
+/// A repository that is already in a storage is opened with its password, imported as
+/// a plan with a key of its own, and its snapshots made the plan's when asked.
+#[tokio::test]
+async fn dry_run_of_a_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let data = dir.path().join("data");
+    std::fs::create_dir_all(data.join("docs/cache")).unwrap();
+    std::fs::create_dir_all(data.join("photos")).unwrap();
+    std::fs::write(data.join("docs/a.txt"), "12345").unwrap();
+    std::fs::write(data.join("docs/cache/b.tmp"), "123").unwrap();
+    std::fs::write(data.join("photos/c.jpg"), "1234567").unwrap();
+    let at = |name: &str| data.join(name).to_string_lossy().into_owned();
+    let dry = "/api/v1/plans/dry-run";
+    // A draft: no name, no storage yet. Each folder counted, the one that is not there told.
+    let draft = json!({"paths": [at("docs"), at("photos"), at("gone")]});
+    let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+    let found = parsed(&body);
+    assert_eq!(status, 200, "{found}");
+    assert_eq!((found["files"].clone(), found["bytes"].clone()), (json!(3), json!(15)));
+    assert_eq!(found["folders"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        found["folders"][0],
+        json!({"path": at("docs"), "files": 2, "dirs": 2, "others": 0, "bytes": 8})
+    );
+    assert_eq!(found["missing"], json!([at("gone")]));
+    assert_eq!(
+        (found["errors"].clone(), found["truncated"].clone()),
+        (json!(0), json!(false))
+    );
+    // What the filters leave out is not counted.
+    let draft = json!({"paths": [at("docs"), at("photos")], "excludes": ["*.tmp"]});
+    let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+    assert_eq!(
+        (parsed(&body)["files"].clone(), parsed(&body)["bytes"].clone()),
+        (json!(2), json!(12))
+    );
+    // Nothing was saved and no operation was started.
+    assert!(core.parts.store.config().plans.is_empty());
+    let (_, _, body) = call(socket, "GET", "/api/v1/operations", &[], "").await;
+    assert_eq!(parsed(&body), json!([]));
+    // Only an admin.
+    for roles in ["viewer", "operator", "restorer"] {
+        assert_eq!(
+            call(socket, "POST", dry, &[(HEADER_ROLES, roles)], &draft.to_string())
+                .await
+                .0,
+            403
+        );
+    }
+    // Folders checked as a saved plan's are; none of this machine in a plan of a database.
+    for (draft, code) in [
+        (json!({}), "required"),
+        (json!({"paths": ["/etc"]}), "path_outside_roots"),
+        (json!({"paths": [at("docs")], "excludes": [""]}), "pattern_invalid"),
+        (json!({"database": {"kind": "postgres"}}), "dry_run_folders_only"),
+    ] {
+        let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+        assert_eq!(
+            (status, parsed(&body)["problems"][0]["code"].clone()),
+            (400, json!(code)),
+            "{draft}"
+        );
+    }
+    let (status, _, body) = call(socket, "POST", dry, &[], &json!({"paths": [at("gone")]}).to_string()).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (409, json!("paths_missing"))
+    );
+    // A link out of the roots is not followed.
+    std::os::unix::fs::symlink("/etc", data.join("out")).unwrap();
+    let (status, _, body) = call(socket, "POST", dry, &[], &json!({"paths": [at("out")]}).to_string()).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (409, json!("path_outside_roots"))
+    );
+    // Out of time: what was counted until then; one at a time.
+    std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+    let draft = json!({"paths": [at("docs")]}).to_string();
+    let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        call(socket, "POST", dry, &[], &draft).await
+    });
+    assert_eq!((second.0, parsed(&second.2)["error"].clone()), (409, json!("dry_run_busy")));
+    assert_eq!(
+        (
+            first.0,
+            parsed(&first.2)["truncated"].clone(),
+            parsed(&first.2)["files"].clone()
+        ),
+        (200, json!(true), json!(2))
+    );
+}
+
+#[tokio::test]
+async fn imports_a_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk");
+    std::fs::create_dir_all(location.join("old")).unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    assert_eq!(status, 201);
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    // Made by restic alone, long before: two snapshots, one with a tag of the user's.
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let old = Target {
+        url: location.join("old").to_string_lossy().into_owned(),
+        password: "old-secret".into(),
+        ..Target::default()
+    };
+    for args in [
+        vec!["init"],
+        vec!["backup", "--host=nas", "--", &data],
+        vec!["backup", "--host=nas", "--tag=mine", "--", &data],
+    ] {
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let made = core
+            .parts
+            .restic
+            .run(&old, &args, None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(made.exit_code, 0, "{args:?}");
+    }
+    let probe = format!("/api/v1/storages/{storage}/repository");
+    let ask = |path: &str, password: &str| json!({"path": path, "password": password}).to_string();
+    // Only an admin; a path and a password; the right password; a repository there.
+    for roles in ["viewer", "operator", "restorer"] {
+        assert_eq!(
+            call(socket, "POST", &probe, &[(HEADER_ROLES, roles)], &ask("old", "old-secret"))
+                .await
+                .0,
+            403
+        );
+    }
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("", "old-secret")).await;
+    assert_eq!((status, parsed(&body)["problems"][0]["field"].clone()), (400, json!("path")));
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "")).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (400, json!("required"))
+    );
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "wrong")).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("repo_wrong_password")));
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("nothing", "old-secret")).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("repo_missing")));
+    assert_eq!(
+        call(socket, "POST", "/api/v1/storages/zzzz9999/repository", &[], &ask("old", "x"))
+            .await
+            .0,
+        404
+    );
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "old-secret")).await;
+    let found = parsed(&body);
+    assert_eq!(status, 200, "{found}");
+    assert_eq!(
+        (found["snapshots"].clone(), found["hosts"].clone(), found["paths"].clone()),
+        (json!(2), json!(["nas"]), json!([data]))
+    );
+    assert_eq!((found["plans"].clone(), found["config"].clone()), (json!(0), json!(false)));
+    assert!(found["first"].as_str().unwrap() < found["last"].as_str().unwrap(), "{found}");
+    // Imported: a plan with that password as its own key; the repository is not made anew.
+    let plan = json!({"name": "Old", "storage": storage, "path": "old", "own_key": true, "password": "old-secret", "paths": [data], "retention": {"keep_last": 1, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    let saved = parsed(&body);
+    assert_eq!(status, 201, "{saved}");
+    let id = saved["plan"]["id"].as_str().unwrap().to_string();
+    assert_eq!(saved["tested"][&id]["state"], "ok", "{saved}");
+    assert!(
+        !core
+            .parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.text.contains("Repository Old created"))
+    );
+    let snapshots = format!("/api/v1/repos/{id}/snapshots");
+    let listed = parsed(&call(socket, "GET", &snapshots, &[], "").await.2);
+    assert_eq!(listed.as_array().unwrap().len(), 2, "{listed}");
+    assert!(listed.as_array().unwrap().iter().all(|s| s["plan"].is_null()), "{listed}");
+    // The folder is a plan's now: not imported a second time.
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "old-secret")).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (409, json!("repo_path_taken"))
+    );
+    // Its backups keep one; the two that were there are left alone.
+    for _ in 0..2 {
+        assert_eq!(call(socket, "POST", &format!("/api/v1/plans/{id}/run"), &[], "").await.0, 202);
+        idle(&core).await;
+    }
+    let listed = parsed(&call(socket, "GET", &snapshots, &[], "").await.2);
+    assert_eq!(
+        listed.as_array().unwrap().iter().filter(|s| s["plan"].is_null()).count(),
+        2,
+        "{listed}"
+    );
+    assert_eq!(
+        listed.as_array().unwrap().iter().filter(|s| s["plan"] == id.as_str()).count(),
+        1,
+        "{listed}"
+    );
+    // Adopted (the password again, an admin): the plan's, with the user's tag kept.
+    let adopt = format!("/api/v1/repos/{id}/snapshots/adopt");
+    let (status, _, body) = call(socket, "POST", &adopt, &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
+    let operator = [(HEADER_ROLES, "operator"), (HEADER_REAUTH, "1")];
+    assert_eq!(call(socket, "POST", &adopt, &operator, "").await.0, 403);
+    let admin = [(HEADER_REAUTH, "1"), (HEADER_USER, "anna")];
+    assert_eq!(call(socket, "POST", &adopt, &admin, "").await.0, 202);
+    idle(&core).await;
+    assert!(
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.source == SOURCE_AUDIT && l.text.contains("made the plan's by \"anna\""))
+    );
+    let listed = parsed(&call(socket, "GET", &snapshots, &[], "").await.2);
+    assert_eq!(listed.as_array().unwrap().len(), 3, "{listed}");
+    assert!(
+        listed.as_array().unwrap().iter().all(|s| s["plan"] == id.as_str()),
+        "{listed}"
+    );
+    assert!(
+        listed.as_array().unwrap().iter().any(|s| s["tags"] == json!(["mine"])),
+        "{listed}"
+    );
+    assert_eq!(
+        call(socket, "POST", "/api/v1/repos/zzzz9999/snapshots/adopt", &admin, "")
+            .await
+            .0,
+        404
+    );
+}
+
+#[tokio::test]
+async fn a_broken_state_is_neither_copied_nor_exported() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("config.json"), "{nope").unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let reauth = [(HEADER_REAUTH, "1")];
+    let export = json!({"passphrase": "a-long-passphrase-123"}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_broken")));
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn state_exported_imported_copied_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let reauth = [(HEADER_REAUTH, "1")];
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let plan = |name: &str| json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan("first")).await.0, 201);
+    idle(&core).await;
+    // The export needs the password again, and a passphrase as long as a key.
+    let export = |passphrase: &str, copy: Option<&str>| json!({"passphrase": passphrase, "copy": copy}).to_string();
+    let long = "a long passphrase";
+    assert_eq!(
+        call(socket, "POST", "/api/v1/state/export", &[], &export(long, None)).await.0,
+        403
+    );
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export("short", None)).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("passphrase_too_short")));
+    assert_eq!(
+        call(socket, "POST", "/api/v1/state/export", &reauth, &export("", None))
+            .await
+            .0,
+        400
+    );
+    assert_eq!(call(socket, "POST", "/api/v1/state/export", &reauth, "{").await.0, 400);
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export(long, None)).await;
+    assert_eq!(status, 200);
+    let sealed = parsed(&body);
+    assert_eq!(sealed["format"], "quickrest-state-sealed");
+    assert!(!String::from_utf8_lossy(&body).contains("global-key-123"));
+    // A copy now, then a second plan.
+    let (status, _, body) = call(socket, "GET", "/api/v1/state/copies", &[], "").await;
+    assert_eq!((status, parsed(&body)["copies"].clone()), (200, json!([])));
+    // Not while the state is being replaced.
+    let hold = core.parts.engine.hold().await.unwrap();
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("state_changing")));
+    drop(hold);
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/copies", &[], "").await;
+    assert_eq!(status, 201);
+    let manual = parsed(&body)["name"].as_str().unwrap().to_string();
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan("second")).await.0, 201);
+    idle(&core).await;
+    assert_eq!(core.parts.store.config().plans.len(), 2);
+    // The import needs the password again, the file and its passphrase.
+    let import = |file: &Value, passphrase: &str| json!({"file": file, "passphrase": passphrase}).to_string();
+    assert_eq!(
+        call(socket, "POST", STATE_IMPORT_PATH, &[], &import(&sealed, long)).await.0,
+        403
+    );
+    let cases = [
+        (import(&json!("text"), long), 400, "state_invalid"),
+        (import(&sealed, ""), 400, "passphrase_required"),
+        (import(&sealed, "another passphrase"), 409, "passphrase_wrong"),
+        (import(&json!({"format": "x"}), long), 409, "state_invalid"),
+        ("[".to_string(), 400, "invalid_json"),
+    ];
+    for (body, status, code) in cases {
+        let (got, _, answer) = call(socket, "POST", STATE_IMPORT_PATH, &reauth, &body).await;
+        assert_eq!((got, parsed(&answer)["error"].clone()), (status, json!(code)), "{body}");
+    }
+    let (status, _, body) = call(socket, "POST", STATE_IMPORT_PATH, &reauth, &import(&sealed, long)).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let summary = parsed(&body);
+    assert_eq!(summary["plans"], 1);
+    let before = summary["before"].as_str().unwrap().to_string();
+    assert_eq!(core.parts.store.config().plans.len(), 1);
+    assert_eq!(core.parts.store.vault().global_password(), "global-key-123");
+    let (_, _, body) = call(socket, "GET", "/api/v1/state/copies", &[], "").await;
+    let list = parsed(&body)["copies"].clone();
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["reason"], "before-import");
+    assert_eq!(list[0]["plans"], 2);
+    // The copy made before the import brings the second plan back, with its history.
+    let restore = |name: &str| format!("/api/v1/state/copies/{name}/restore");
+    let with_history = json!({"history": true}).to_string();
+    assert_eq!(call(socket, "POST", &restore(&before), &[], "").await.0, 403);
+    assert_eq!(
+        call(socket, "POST", &restore("state-20200101T000000Z"), &reauth, "").await.0,
+        404
+    );
+    assert_eq!(call(socket, "POST", &restore(&before), &reauth, "{").await.0, 400);
+    let (status, _, body) = call(socket, "POST", &restore(&before), &reauth, &with_history).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(core.parts.store.config().plans.len(), 2);
+    // A history that does not open stops the restore before anything changes.
+    let copies = core.parts.store.copies();
+    std::fs::write(copies.history_path(&manual).unwrap(), "not a database").unwrap();
+    let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_history_invalid")));
+    assert_eq!(core.parts.store.config().plans.len(), 2);
+    // Without its history, a copy cannot bring one back; without asking, it does not need one.
+    std::fs::remove_file(copies.history_path(&manual).unwrap()).unwrap();
+    let (status, _, body) = call(socket, "POST", &restore(&manual), &reauth, &with_history).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("copy_has_no_history")));
+    assert_eq!(call(socket, "POST", &restore(&manual), &reauth, "").await.0, 200);
+    assert_eq!(core.parts.store.config().plans.len(), 1);
+    // A copy can be taken away sealed, and removed.
+    let (status, _, body) = call(socket, "POST", "/api/v1/state/export", &reauth, &export(long, Some(&manual))).await;
+    assert_eq!(status, 200);
+    let opened = recovery::unseal_as(&STATE_SEAL, &body, long).unwrap();
+    assert_eq!(opened["reason"], "manual");
+    let missing = export(long, Some("state-20200101T000000Z"));
+    assert_eq!(call(socket, "POST", "/api/v1/state/export", &reauth, &missing).await.0, 404);
+    let gone = format!("/api/v1/state/copies/{manual}");
+    assert_eq!(call(socket, "DELETE", &gone, &[], "").await.0, 403);
+    assert_eq!(call(socket, "DELETE", &gone, &reauth, "").await.0, 204);
+    assert_eq!(call(socket, "DELETE", &gone, &reauth, "").await.0, 404);
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    for line in [
+        "State exported",
+        "State copied",
+        "State imported",
+        "State brought back",
+        "State copy removed",
+    ] {
+        assert!(audit.iter().any(|l| l.contains(line)), "{line}");
+    }
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn configuration_saved_and_restored() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let reauth = [(HEADER_REAUTH, "1")];
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "a").unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let document = json!({"name": "Saved", "storage": storage, "path": "s", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let plan = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    idle(&core).await;
+    // PROTECT_SNAPSHOTS: the console changes nothing, even with the password.
+    let tag = json!({"args": ["tag", "--add", "x", "latest"]}).to_string();
+    let write = format!("/api/v1/plans/{plan}/command/write");
+    let (status, _, body) = call(socket, "POST", &write, &[(HEADER_REAUTH, "1")], &tag).await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("snapshots_protected")));
+    // A backup saves the configuration; a second one, unchanged, does not again.
+    for _ in 0..2 {
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+        idle(&core).await;
+    }
+    let repo = core.parts.store.config().repo(&plan).unwrap().clone();
+    let target = core.parts.store.target(&repo, None).unwrap();
+    let cancel = CancellationToken::new();
+    let all = core.parts.restic.json(&target, &["snapshots"], &cancel).await.unwrap();
+    let saved: Vec<&Value> = all
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["tags"].as_array().unwrap().contains(&json!(CONFIG_TAG)))
+        .collect();
+    assert_eq!(saved.len(), 1);
+    // A restore test of the plan's newest snapshot shows in the status.
+    let (status, _, _) = call(socket, "POST", &format!("/api/v1/repos/{plan}/verify"), &[], "").await;
+    assert_eq!(status, 202);
+    idle(&core).await;
+    let (_, _, body) = call(socket, "GET", "/api/v1/status", &[], "").await;
+    assert_eq!(parsed(&body)["plans"][0]["verified"]["files"], 1);
+    // The page sees only the plan's snapshots.
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{plan}/snapshots"), &[], "").await;
+    assert_eq!(parsed(&body).as_array().unwrap().len(), 2);
+    // Not on an install with plans.
+    let restore = |storage: &str, path: &str, key: &str| json!({"storage": storage, "path": path, "key": key}).to_string();
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/recovery/restore",
+        &reauth,
+        &restore(&storage, "s", "global-key-123"),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("config_not_empty")));
+    assert_eq!(call(socket, "DELETE", &format!("/api/v1/plans/{plan}"), &[], "").await.0, 200);
+    // Without the password again, or with wrong values: refused.
+    assert_eq!(
+        call(socket, "POST", "/api/v1/recovery/restore", &[], &restore(&storage, "s", "k"))
+            .await
+            .0,
+        403
+    );
+    for (body, code) in [
+        (restore(&storage, "s", ""), "key_required"),
+        (restore("zzzz9999", "s", "k"), "storage_unknown"),
+        (restore(&storage, "../x", "k"), "repo_path_invalid"),
+        (
+            json!({"storage": storage, "path": "s", "key": "k", "keys": 1}).to_string(),
+            "keys_invalid",
+        ),
+    ] {
+        let (_, _, answer) = call(socket, "POST", "/api/v1/recovery/restore", &reauth, &body).await;
+        assert_eq!(parsed(&answer)["error"], code, "{body}");
+    }
+    let (status, _, _) = call(
+        socket,
+        "POST",
+        "/api/v1/recovery/restore",
+        &reauth,
+        &restore(&storage, "s", "wrong-key-0000"),
+    )
+    .await;
+    assert_eq!(status, 502);
+    std::fs::create_dir_all(dir.path().join("repos/disk/empty")).unwrap();
+    let empty = core
+        .parts
+        .restic
+        .run(
+            &Target {
+                url: format!("{location}/empty"),
+                password: "global-key-123".into(),
+                ..target.clone()
+            },
+            &["init".into()],
+            None,
+            None,
+            None,
+            false,
+            &cancel,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty.exit_code, EXIT_OK);
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/recovery/restore",
+        &reauth,
+        &restore(&storage, "empty", "global-key-123"),
+    )
+    .await;
+    assert_eq!(
+        (status, parsed(&body)["error"].clone()),
+        (404, json!("config_backup_missing"))
+    );
+    // Restored: the plan is back, with its ID.
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/recovery/restore",
+        &reauth,
+        &restore(&storage, "s", "global-key-123"),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert_eq!(parsed(&body)["plans"], 1);
+    assert_eq!(parsed(&body)["own_keys_missing"], json!([]));
+    assert_eq!(core.parts.store.config().plan(&plan).unwrap().name, "Saved");
+    assert_eq!(core.parts.store.vault().global_password(), "global-key-123");
+    let audit: Vec<String> = core
+        .parts
+        .logs
+        .since(0)
+        .into_iter()
+        .filter(|l| l.source == SOURCE_AUDIT)
+        .map(|l| l.text)
+        .collect();
+    assert!(audit.iter().any(|l| l.contains("Configuration restored from Disk (s)")));
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn storage_certificates() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let (cert, key) = crate::certs::tests::self_signed("localhost");
+    let address = crate::certs::tests::server(cert, key).await;
+    // The certificate the server shows, to compare before trusting it.
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/certificates",
+        &[],
+        &json!({"address": address}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let shown = parsed(&body);
+    let pem = shown["pem"].as_str().unwrap().to_string();
+    assert_eq!(shown["certs"][0]["subject"], "Test server");
+    assert_eq!(shown["certs"][0]["sha256"].as_str().unwrap().len(), 95);
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/certificates",
+        &[],
+        &json!({"pem": format!("x\n{pem}")}).to_string(),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(parsed(&body)["pem"], pem.as_str());
+    let (status, _, body) = call(socket, "POST", "/api/v1/certificates", &[], "{\"pem\": \"x\"}").await;
+    assert_eq!((status, parsed(&body)["error"].as_str()), (400, Some("cert_invalid")));
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/certificates",
+        &[],
+        "{\"address\": \"http://localhost:1/\"}",
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].as_str()), (502, Some("cert_needs_https")));
+    assert_eq!(call(socket, "POST", "/api/v1/certificates", &[], "{}").await.0, 400);
+    assert_eq!(call(socket, "POST", "/api/v1/certificates", &[], "[").await.0, 400);
+
+    // Without it the server is not trusted; with it, it is, and its file is written.
+    let document = json!({"name": "Nas", "kind": "rest", "location": address});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["code"], "cert_untrusted", "{}", String::from_utf8_lossy(&body));
+    let mut document = document;
+    document["ca_cert"] = json!(pem);
+    let (status, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["state"], "ok", "{}", String::from_utf8_lossy(&body));
+    let file = crate::certs::file_of(&core.parts.store.dir(), &id);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), pem);
+    let (_, _, body) = call(socket, "GET", "/api/v1/config", &[], "").await;
+    let config = parsed(&body);
+    let saved = config["storages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == id.as_str())
+        .unwrap()
+        .clone();
+    assert_eq!(saved["ca_certs"][0]["subject"], "Test server");
+    assert!(saved["ca_certs"][0]["self_signed"].as_bool().unwrap());
+    // Taken away: so is its file.
+    document["ca_cert"] = json!("");
+    assert_eq!(
+        call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string())
+            .await
+            .0,
+        200
+    );
+    assert!(!file.exists());
+}
+
+/// The compliance report, over the days asked for.
+#[tokio::test]
+async fn compliance_report() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let (status, _, body) = call(&core.socket, "GET", "/api/v1/report?days=90", &[], "").await;
+    assert_eq!(status, 200);
+    assert_eq!(parsed(&body)["days"], 90);
+    for days in ["0", "366", "x"] {
+        let (status, _, body) = call(&core.socket, "GET", &format!("/api/v1/report?days={days}"), &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("days_invalid")));
+    }
+    assert_eq!(
+        parsed(&call(&core.socket, "GET", "/api/v1/report", &[], "").await.2)["days"],
+        30
+    );
+    core.stop.cancel();
+}
+
+/// A REST server's test says whether it refuses deletions as its storage says.
+#[tokio::test]
+async fn storage_append_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let test = |address: String, append_only: bool| async move {
+        let document = json!({"name": "Nas", "kind": "rest", "location": address, "append_only": append_only});
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let id = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+        let answer = parsed(&body);
+        (
+            answer["state"].as_str().unwrap_or_default().to_string(),
+            answer["code"].as_str().unwrap_or_default().to_string(),
+        )
+    };
+    let (refuses, _) = crate::appendonly::tests::server(403).await;
+    let (deletes, _) = crate::appendonly::tests::server(404).await;
+    let (odd, _) = crate::appendonly::tests::server(500).await;
+    assert_eq!(test(refuses.clone(), true).await.0, "ok");
+    assert_eq!(test(deletes.clone(), false).await.0, "ok");
+    assert_eq!(test(refuses, false).await.1, "append_only_unmarked");
+    assert_eq!(test(deletes, true).await.1, "append_only_refuted");
+    assert_eq!(test(odd.clone(), true).await.1, "append_only_unknown");
+    assert_eq!(test(odd, false).await.0, "ok");
+    core.stop.cancel();
+}
+
+#[tokio::test]
+async fn keys_remotes_and_helpers() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let reauth = [(HEADER_REAUTH, "1")];
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let document = json!({"name": "K", "storage": storage, "path": "k", "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    // A generated repository key is shown once.
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/key"), &reauth, "{}").await;
+    assert_eq!(status, 200);
+    let key = parsed(&body)["key"].as_str().unwrap().to_string();
+    let (_, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/key/reveal",
+        &reauth,
+        &json!({"repo": id}).to_string(),
+    )
+    .await;
+    assert_eq!(parsed(&body)["key"], key);
+    assert_eq!(
+        call(socket, "POST", "/api/v1/key/reveal", &reauth, "{\"repo\": \"zzzz9999\"}")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/key"),
+            &reauth,
+            "{\"use_global\": 1}"
+        )
+        .await
+        .0,
+        400
+    );
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/key"), &reauth, "{\"new\": 1}")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(call(socket, "POST", "/api/v1/repos/zzzz9999/key", &reauth, "{}").await.0, 404);
+    assert_eq!(
+        call(
+            socket,
+            "POST",
+            &format!("/api/v1/repos/{id}/key"),
+            &reauth,
+            "{\"new\": \"short\"}"
+        )
+        .await
+        .0,
+        400
+    );
+    // The global key: the repository has its own, so none moves.
+    let generate = json!({"confirm": keys::CHANGE_PHRASE}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &generate).await;
+    let body = parsed(&body);
+    assert_eq!(body["repos"], json!([]));
+    assert_eq!(body["key"].as_str().unwrap().len(), keys::GENERATED_LENGTH);
+    assert_eq!(call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": 5}").await.0, 400);
+    // Once set, changing it needs the phrase typed.
+    let (status, _, body) = call(socket, "POST", "/api/v1/key", &reauth, "{\"new\": \"a-given-key-12\"}").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("confirm_phrase")));
+    let change = json!({"new": "a-given-key-12", "confirm": keys::CHANGE_PHRASE}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/key", &reauth, &change).await;
+    assert!(parsed(&body).get("key").is_none());
+    // Protected snapshots: not even with the password.
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/snapshots/forget"), &reauth, "{}").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("snapshots_protected")));
+    // An rclone storage: tested through its remote, named by the storage id.
+    let document =
+        json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "example.com", "user": "u"}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let body = parsed(&body);
+    let remote = body["storage"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["tested"]["state"], "ok", "{body}");
+    assert_eq!(
+        parsed(
+            &call(socket, "POST", &format!("/api/v1/storages/{remote}/test"), &[], "")
+                .await
+                .2
+        )["state"],
+        "ok"
+    );
+    let listing = parsed(
+        &call(socket, "GET", &format!("/api/v1/storages/{remote}/folders"), &[], "")
+            .await
+            .2,
+    );
+    assert_eq!(
+        (listing["folders"].clone(), listing["repo"].clone()),
+        (json!([]), json!(false))
+    );
+    // Jottacloud: the login token is exchanged, never kept; a refused one saves nothing.
+    let jotta = |token: &str| {
+        json!({"name": "Jotta", "kind": "rclone", "rclone_type": "jottacloud", "options": {"hard_delete": "true"},
+            "secrets": {"login_token": token}})
+        .to_string()
+    };
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &jotta("bad-token")).await;
+    let body = parsed(&body);
+    assert_eq!((status, body["error"].clone()), (400, json!("login_failed")), "{body}");
+    assert_eq!(body["problems"][0]["field"], "secrets.login_token");
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &jotta("Zm9vYmFy")).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let body = parsed(&body);
+    let jotta_id = body["storage"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["storage"]["options"]["client_id"], "jottacli");
+    let names = body["storage"]["secret_names"].clone();
+    assert!(
+        names.as_array().unwrap().contains(&json!("token")) && !names.to_string().contains("login"),
+        "{names}"
+    );
+    let conf = std::fs::read_to_string(&core.parts.store.rclone.conf).unwrap();
+    assert!(
+        conf.contains("at-Zm9vYmFy") && conf.contains("configVersion = 1") && !conf.contains("login_token"),
+        "{conf}"
+    );
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/storages/{jotta_id}"), &[], "")
+            .await
+            .0,
+        200
+    );
+    let document =
+        json!({"name": "Box", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "bad.example.com", "user": "u"}});
+    let (_, _, body) = call(
+        socket,
+        "PUT",
+        &format!("/api/v1/storages/{remote}"),
+        &[],
+        &document.to_string(),
+    )
+    .await;
+    assert_eq!(parsed(&body)["tested"]["state"], "failed");
+    let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{remote}/folders"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("rclone_failed")));
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
+        200
+    );
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/storages/{remote}"), &[], "").await.0,
+        404
+    );
+    // Settings, notifications, cron, browse, logs, config.
+    assert_eq!(
+        call(socket, "PUT", "/api/v1/settings", &[], "{\"max_concurrent\": 2}")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(socket, "PUT", "/api/v1/settings", &[], "{\"max_concurrent\": 0}")
+            .await
+            .0,
+        400
+    );
+    assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "x").await.0, 400);
+    let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("notify_unset")));
+    assert_eq!(
+        parsed(&call(socket, "GET", "/api/v1/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/cron?expr=x", &[], "").await.0, 400);
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/browse?path={data}"), &[], "").await.0,
+        200
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/browse?path=/etc", &[], "").await.0, 400);
+    assert!(
+        !parsed(&call(socket, "GET", "/api/v1/logs?since=0", &[], "").await.2)
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/logs?since=x", &[], "").await.0, 400);
+    let config = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    assert_eq!(config["protect"], true);
+    assert_eq!(config["host"], "testhost");
+    assert!(config["roots"]["backup"].is_array());
+    assert!(config["snapshots_possible"].is_boolean());
+    assert!(config["snapshots_problem"].is_string());
+    assert!(config["podman_problem"].is_string());
+    assert!(config["staging"]["path"].as_str().unwrap().ends_with("/staging"));
+    assert!(config["staging"]["free"].as_u64().is_some());
+    core.stop.cancel();
+}
+
+/// The file of the configuration as code is applied through the page's saves, again to
+/// no change; what it names is refused from the page; a problem applies nothing;
+/// exclusive mode removes what it does not name.
+#[tokio::test]
+async fn configuration_as_code() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("quickrest.yaml");
+    let ntfy = dir.path().join("ntfy");
+    std::fs::write(&ntfy, "https://ntfy.example/backups\n").unwrap();
+    let disk = dir.path().join("repos/disk");
+    std::fs::create_dir_all(&disk).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let write = |schedule: &str, extra: &str| {
+        std::fs::write(
+            &file,
+            format!(
+                "version: 1\n{extra}settings:\n  instance_name: Office\n  notify_url: {{file: {}}}\nstorages:\n  - name: Disk\n    kind: local\n    location: {}\nplans:\n  - name: Docs\n    storage: Disk\n    path: docs\n    paths: [{data}]\n    schedule: \"{schedule}\"\n    retention: {{keep_daily: 3}}\n",
+                ntfy.display(),
+                disk.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    write("0 3 * * *", "");
+    let core = start_with(dir.path(), None, false, Some(file.clone())).await;
+    let declared = Arc::clone(&core.parts.declared);
+    declared.run(&core.parts, "test").await;
+    assert_eq!(declared.status()["state"], "applied", "{}", declared.status());
+    let config = core.parts.store.config();
+    let storage = config.storages.iter().find(|s| s.name == "Disk").unwrap().clone();
+    let plan = config.plans.iter().find(|p| p.name == "Docs").unwrap().clone();
+    assert_eq!((plan.storage.as_str(), plan.retention.keep_daily), (storage.id.as_str(), 3));
+    assert_eq!(config.settings.instance_name, "Office");
+    assert_eq!(core.parts.store.vault().notify_url(), "https://ntfy.example/backups");
+    assert!(
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.text.contains("Configuration as code applied"))
+    );
+
+    // Again: nothing changes.
+    declared.run(&core.parts, "test").await;
+    assert_eq!(declared.status()["state"], "unchanged");
+
+    // The page may not change what the file names.
+    let (status, _, body) = call(
+        &core.socket,
+        "PUT",
+        &format!("/api/v1/plans/{}", plan.id),
+        &[],
+        &json!({"name": "Docs", "storage": storage.id, "path": "docs", "paths": [data]}).to_string(),
+    )
+    .await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("managed_by_file")));
+    assert_eq!(
+        call(&core.socket, "DELETE", &format!("/api/v1/storages/{}", storage.id), &[], "")
+            .await
+            .0,
+        409
+    );
+    assert_eq!(
+        call(
+            &core.socket,
+            "PUT",
+            "/api/v1/settings",
+            &[],
+            &json!({"instance_name": "Home"}).to_string()
+        )
+        .await
+        .0,
+        409
+    );
+    assert_eq!(
+        call(
+            &core.socket,
+            "PUT",
+            "/api/v1/settings",
+            &[],
+            &json!({"instance_name": "Office", "ui_mode": "advanced"}).to_string()
+        )
+        .await
+        .0,
+        200
+    );
+    let (status, _, body) = call(&core.socket, "GET", "/api/v1/declared/export", &[], "").await;
+    assert_eq!(status, 200);
+    assert!(String::from_utf8_lossy(&body).contains("name: Docs"));
+
+    // A change of the file changes the plan, its ID kept.
+    write("0 2 * * *", "");
+    declared.run(&core.parts, "reload").await;
+    assert_eq!(declared.status()["state"], "applied");
+    let changed = core.parts.store.config().plan(&plan.id).unwrap().clone();
+    assert_eq!(changed.schedule, "0 2 * * *");
+
+    // A problem: nothing is applied.
+    write("0 1 * * *", "colour: blue\n");
+    declared.run(&core.parts, "reload").await;
+    assert_eq!(declared.status()["state"], "refused");
+    assert_eq!(core.parts.store.config().plan(&plan.id).unwrap().schedule, "0 2 * * *");
+    // A file that does not read keeps what it named its own.
+    std::fs::write(&file, "plans: [\n").unwrap();
+    declared.run(&core.parts, "reload").await;
+    assert_eq!(declared.status()["state"], "refused");
+    assert!(
+        declared.names("plans", "Docs") && declared.names("storages", "Disk"),
+        "{}",
+        declared.status()
+    );
+
+    // Exclusive: a plan made in the page goes, its backups stay.
+    let other =
+        crate::store::tests::plan_on(&core.parts.store, dir.path(), &storage.id, "other", json!({"name": "Other"})).await;
+    write("0 2 * * *", "mode: exclusive\n");
+    declared.run(&core.parts, "reload").await;
+    assert_eq!(declared.status()["state"], "applied", "{}", declared.status());
+    assert!(core.parts.store.config().plan(&other.id).is_none());
+    assert!(core.parts.store.config().plan(&plan.id).is_some());
+
+    // A file others may write is refused.
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
+    declared.run(&core.parts, "reload").await;
+    assert!(
+        declared.status()["problems"][0]
+            .as_str()
+            .unwrap()
+            .contains("written by others")
+    );
+    core.stop.cancel();
+}
+
+/// A storage on a disk plugged in when needed: away, its runs are refused, its plan's
+/// repository waits to be made and a copy to it waits; plugged in, the repository is made
+/// and the plans that write to it back up.
+#[tokio::test]
+async fn disk_plugged_in_when_needed() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let location = dir.path().join("repos/usb");
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/f.txt"), "content").unwrap();
+    let document =
+        json!({"name": "Usb", "kind": "local", "location": location.to_string_lossy(), "disk_uuid": "2f6c1b2e-9a7d"})
+            .to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let body = parsed(&body);
+    assert_eq!(body["tested"]["waiting"], "disk_absent");
+    let usb = body["storage"]["id"].as_str().unwrap().to_string();
+    assert_eq!(body["storage"]["on_plug"], true);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "Here").await;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let plan_on = |name: &str, storage: &str, replicas: Value| {
+        json!({"name": name, "storage": storage, "path": name.to_lowercase(), "paths": [data], "replicas": replicas})
+            .to_string()
+    };
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan_on("Docs", &usb, json!([]))).await;
+    assert_eq!(status, 201);
+    let docs = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    assert_eq!(parsed(&body)["tested"][&docs]["waiting"], "disk_absent");
+    let (status, _, body) = call(
+        socket,
+        "POST",
+        "/api/v1/plans",
+        &[],
+        &plan_on("Mail", &disk, json!([{"storage": usb, "path": "mail"}])),
+    )
+    .await;
+    assert_eq!(status, 201);
+    let mail = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    // Away: a run is refused, a backup copies nowhere and says so, the disks are listed.
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{docs}/run"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")));
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{mail}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    let op = parsed(&body)["id"].as_i64().unwrap();
+    idle(&core).await;
+    let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
+    assert_eq!(op["status"], SUCCESS, "{op}");
+    assert_eq!(op["summary"]["replicas"][0]["waiting"], "disk_absent");
+    let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
+    assert_eq!(listed["disks"], Value::Null);
+    for uri in [
+        format!("/api/v1/repos/{docs}/snapshots"),
+        format!("/api/v1/storages/{usb}/folders"),
+    ] {
+        let (status, _, body) = call(socket, "GET", &uri, &[], "").await;
+        assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_absent")), "{uri}");
+    }
+    // Plugged in: listed with its storage, its plan's repository made, both plans backed up.
+    crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+    let listed = parsed(&call(socket, "GET", "/api/v1/disks", &[], "").await.2);
+    assert_eq!(
+        (listed["disks"][0]["uuid"].clone(), listed["disks"][0]["storage"].clone()),
+        (json!("2f6c1b2e-9a7d"), json!(usb))
+    );
+    // Plugged in but not mounted at its folder: nothing is tested, created or written there.
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/storages/{usb}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["code"], "disk_not_mounted", "{}", parsed(&body));
+    let (_, _, body) = call(
+        socket,
+        "POST",
+        &format!("/api/v1/repos/{docs}/test"),
+        &[],
+        "{\"create\": true}",
+    )
+    .await;
+    assert_eq!(parsed(&body)["code"], "disk_not_mounted");
+    assert!(!location.join("docs/config").exists());
+    let (status, _, body) = call(socket, "GET", &format!("/api/v1/storages/{usb}/folders"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("disk_not_mounted")));
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{docs}/run"), &[], "").await;
+    assert_eq!(status, 202);
+    let op = parsed(&body)["id"].as_i64().unwrap();
+    idle(&core).await;
+    let op = parsed(&call(socket, "GET", &format!("/api/v1/operations/{op}"), &[], "").await.2);
+    assert_eq!(op["error_code"], "disk_not_mounted", "{op}");
+    // Mounted.
+    std::fs::write(
+        &paths.mountinfo,
+        format!("81 1 8:17 / {} rw - ext4 /dev/sdb1 rw\n", location.to_string_lossy()),
+    )
+    .unwrap();
+    let storage = core.parts.store.config().storage(&usb).unwrap().clone();
+    Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+    assert_eq!(core.parts.store.tested("repo", &docs)["state"], "ok");
+    idle(&core).await;
+    let ops = parsed(&call(socket, "GET", "/api/v1/operations?limit=10", &[], "").await.2);
+    let plugged: Vec<(Value, Value)> = ops
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|o| o["trigger"] == "plug")
+        .map(|o| (o["plan"].clone(), o["status"].clone()))
+        .collect();
+    assert_eq!(plugged.len(), 2, "{ops}");
+    assert!(plugged.iter().all(|(_, status)| status == SUCCESS), "{ops}");
+    // The end of the plug: flushed, not mounted (so it can be unplugged), in the status.
+    std::fs::write(&paths.mountinfo, "").unwrap();
+    // Up to 30 s: the flush (syncfs) waits for the whole filesystem, slow on a busy runner.
+    for _ in 0..1500 {
+        if !core.parts.disks.status(&core.parts.store.config())[&usb]["last"].is_null() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+    assert_eq!(status["disks"][&usb]["last"]["ok"], 2, "{}", status["disks"]);
+    assert_eq!(status["disks"][&usb]["last"]["unmounted"], true);
+    assert!(
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.text.contains("Usb: 2 backups done, 0 failed; it can be unplugged"))
+    );
+}
+
+/// Roles: a viewer reads and changes nothing, an operator runs, a restorer browses, and a
+/// token kept to one plan reaches that plan's paths and operations only.
+#[tokio::test]
+async fn roles_and_scopes() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    crate::store::tests::local_storage(&core.parts.store, dir.path(), "Here").await;
+    let storage = core.parts.store.config().storages[0].id.clone();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let plan = |name: &str| json!({"name": name, "storage": storage, "path": name, "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan("One")).await;
+    assert_eq!(status, 201);
+    let one = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan("Two")).await;
+    let two = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+
+    let viewer = [(HEADER_ROLES, "viewer")];
+    assert_eq!(call(socket, "GET", "/api/v1/status", &viewer, "").await.0, 200);
+    assert_eq!(call(socket, "GET", "/api/v1/config", &viewer, "").await.0, 200);
+    let (status, _, body) = call(socket, "PUT", "/api/v1/settings", &viewer, "{}").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("role_forbidden")));
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &viewer, "").await.0,
+        403
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/browse?path=/", &viewer, "").await.0, 403);
+    assert_eq!(
+        call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{one}/ls?snapshot=abcdef12&path=/"),
+            &viewer,
+            ""
+        )
+        .await
+        .0,
+        403
+    );
+    // A header naming no role gives none.
+    assert_eq!(
+        call(socket, "GET", "/api/v1/status", &[(HEADER_ROLES, "root")], "").await.0,
+        403
+    );
+
+    let operator = [(HEADER_ROLES, "operator")];
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &operator, "").await;
+    assert_eq!(status, 202, "{}", String::from_utf8_lossy(&body));
+    let op = parsed(&body)["id"].as_i64().unwrap();
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{one}/command"), &operator, "{}")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call(socket, "DELETE", &format!("/api/v1/plans/{two}"), &operator, "").await.0,
+        403
+    );
+    let restorer = [(HEADER_ROLES, "viewer,restorer")];
+    assert_ne!(
+        call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{one}/ls?snapshot=abcdef12&path=/"),
+            &restorer,
+            ""
+        )
+        .await
+        .0,
+        403
+    );
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{one}/run"), &restorer, "")
+            .await
+            .0,
+        403
+    );
+
+    // A token kept to plan one.
+    let token = [(HEADER_ROLES, "operator"), (HEADER_PLANS, one.as_str())];
+    assert_eq!(call(socket, "GET", "/api/v1/status", &token, "").await.0, 403);
+    assert_eq!(call(socket, "GET", "/api/v1/operations", &token, "").await.0, 403);
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{two}/run"), &token, "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("token_out_of_scope")));
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/repos/{two}/snapshots"), &token, "")
+            .await
+            .0,
+        403
+    );
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/repos/{one}/snapshots"), &token, "")
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/operations/{op}"), &token, "").await.0,
+        200
+    );
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{two}/run"), &operator, "").await;
+    assert_eq!(status, 202);
+    let other = parsed(&body)["id"].as_i64().unwrap();
+    assert_eq!(
+        call(socket, "GET", &format!("/api/v1/operations/{other}"), &token, "")
+            .await
+            .0,
+        404
+    );
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/operations/{other}/cancel"), &token, "")
+            .await
+            .0,
+        404
+    );
+    // Every change is audited with who sent it.
+    let (status, ..) = call(
+        socket,
+        "POST",
+        &format!("/api/v1/operations/{other}/cancel"),
+        &[(HEADER_ROLES, "operator"), (HEADER_USER, "token:ci")],
+        "",
+    )
+    .await;
+    assert!(status == 200 || status == 404);
+    assert!(
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
+    );
+}

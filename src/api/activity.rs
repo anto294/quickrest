@@ -1,0 +1,160 @@
+//! The operations and the log: listing, removing, reading and cancelling operations,
+//! the approvals' notice and the test notification.
+
+use super::{
+    AUDIT_IDS, App, Arc, Bytes, Caller, Extension, HashMap, IntoResponse, Json, OPERATIONS_REMOVE_MAX, Path, Query, Response,
+    SOURCE_AUDIT, State, Value, blocking, error, json, query, read_json,
+};
+
+// ---------------------------
+//   get_operations
+// ---------------------------
+/// The history of the operations, newest first, by plan or repository, a page at a time (before: an ID).
+pub(super) async fn get_operations(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let before = match query.get("before").map(|b| b.parse::<i64>()) {
+        None => None,
+        Some(Ok(before)) => Some(before),
+        Some(Err(_)) => return error(400, "invalid_query"),
+    };
+    let Ok(limit) = query.get("limit").map_or("100", String::as_str).parse::<i64>() else {
+        return error(400, "invalid_query");
+    };
+    let history = Arc::clone(&app.parts.history);
+    let plan = Some(self::query(&query, "plan").to_string()).filter(|p| !p.is_empty());
+    let repo = Some(self::query(&query, "repo").to_string()).filter(|r| !r.is_empty());
+    match blocking(move || history.list(plan.as_deref(), repo.as_deref(), before, limit.clamp(1, 500))).await {
+        Ok(Ok(rows)) => Json(rows).into_response(),
+        _ => error(500, "internal_error"),
+    }
+}
+
+// ---------------------------
+//   post_remove_operations
+// ---------------------------
+/// Remove finished operations from the history ({"ids": [...]}, at most OPERATIONS_REMOVE_MAX):
+/// the IDs removed. A queued or running one stays.
+pub(super) async fn post_remove_operations(State(app): State<App>, body: Bytes) -> Response {
+    let parts = Arc::clone(&app.parts);
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let ids: Option<Vec<i64>> = data
+        .get("ids")
+        .and_then(Value::as_array)
+        .and_then(|ids| ids.iter().map(Value::as_i64).collect());
+    let Some(ids) = ids.filter(|ids| !ids.is_empty() && ids.len() <= OPERATIONS_REMOVE_MAX) else {
+        return error(400, "ids_invalid");
+    };
+    let history = Arc::clone(&parts.history);
+    let Ok(Ok(removed)) = blocking(move || history.remove(&ids)).await else {
+        return error(500, "internal_error");
+    };
+    if !removed.is_empty() {
+        let shown: Vec<String> = removed.iter().take(AUDIT_IDS).map(|id| format!("#{id}")).collect();
+        let rest = removed.len().saturating_sub(AUDIT_IDS);
+        let more = if rest > 0 {
+            format!(" and {rest} more")
+        } else {
+            String::new()
+        };
+        parts.logs.add(
+            SOURCE_AUDIT,
+            &format!("Operations removed from the history: {}{more}", shown.join(", ")),
+        );
+    }
+    Json(json!({"removed": removed})).into_response()
+}
+
+// ---------------------------
+//   get_operation
+// ---------------------------
+/// One operation with its log; a running one with its live log and progress.
+pub(super) async fn get_operation(
+    State(app): State<App>,
+    Extension(caller): Extension<Caller>,
+    Path(op): Path<String>,
+) -> Response {
+    let Ok(id) = op.parse::<i64>() else {
+        return error(400, "invalid_query");
+    };
+    let config = app.parts.store.config();
+    if let Some(op) = app.parts.engine.active(id) {
+        if !caller.sees_repo(&config, &op.repo) {
+            return error(404, "not_found");
+        }
+        return Json(op.with_log()).into_response();
+    }
+    let history = Arc::clone(&app.parts.history);
+    match blocking(move || history.get(id)).await {
+        Ok(Ok(Some(record))) if !caller.sees_repo(&config, record.row.repo.as_deref().unwrap_or_default()) => {
+            error(404, "not_found")
+        }
+        Ok(Ok(Some(record))) => Json(record).into_response(),
+        Ok(Ok(None)) => error(404, "not_found"),
+        _ => error(500, "internal_error"),
+    }
+}
+
+// ---------------------------
+//   cancel_operation
+// ---------------------------
+/// Cancel a queued or running operation.
+pub(super) async fn cancel_operation(
+    State(app): State<App>,
+    Extension(caller): Extension<Caller>,
+    Path(op): Path<String>,
+) -> Response {
+    let Ok(id) = op.parse::<i64>() else {
+        return error(400, "invalid_query");
+    };
+    let config = app.parts.store.config();
+    if app
+        .parts
+        .engine
+        .active(id)
+        .is_some_and(|op| !caller.sees_repo(&config, &op.repo))
+    {
+        return error(404, "not_found");
+    }
+    if app.parts.engine.cancel(id).await {
+        Json(json!({"ok": true})).into_response()
+    } else {
+        error(404, "not_found")
+    }
+}
+
+// ---------------------------
+//   get_logs
+// ---------------------------
+/// The log lines newer than since.
+pub(super) async fn get_logs(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let Ok(since) = query.get("since").map_or("0", String::as_str).parse::<u64>() else {
+        return error(400, "invalid_query");
+    };
+    Json(app.parts.logs.since(since)).into_response()
+}
+
+// ---------------------------
+//   post_approval_notice
+// ---------------------------
+/// The gateway asks to tell the admins that someone waits for an approval ({who, what, reason}).
+pub(super) async fn post_approval_notice(State(app): State<App>, body: Bytes) -> Response {
+    let Ok(data) = serde_json::from_slice::<Value>(&body) else {
+        return error(400, "invalid_json");
+    };
+    let text = |name: &str| crate::text::clip(data[name].as_str().unwrap_or_default(), 300);
+    app.parts.notifier.approval(&text("who"), &text("what"), &text("reason"));
+    Json(json!({"ok": true})).into_response()
+}
+
+// ---------------------------
+//   post_notify_test
+// ---------------------------
+/// Send a test notification with the saved settings.
+pub(super) async fn post_notify_test(State(app): State<App>) -> Response {
+    match app.parts.notifier.test().await {
+        Ok(()) => Json(json!({"ok": true})).into_response(),
+        Err(err) => error(502, err.code),
+    }
+}
