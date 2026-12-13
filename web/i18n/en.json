@@ -311,6 +311,7 @@
   "dashboard.stat_next": "Next run",
   "dashboard.stat_protected": "Protected",
   "dashboard.stat_success": "Success, 90 days",
+  "dashboard.storage_few": "Too few days measured lately for a pace: it shows after a week",
   "dashboard.storage_flat": "About the same size lately",
   "dashboard.storage_free": "{free} free",
   "dashboard.storage_full_in": "{free} free: full in about {count} days at this pace",

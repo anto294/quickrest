@@ -9,6 +9,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - New plan: the name comes first in What, before where the files come from. The plan in one sentence opens the summary instead of standing above every step, where it read mostly defaults not chosen yet; the editor of a saved plan keeps it above its tabs.
 - Basic mode shows less in a plan's editor: a key of the plan's own, the rarer filters (ignoring case, files larger than, one filesystem), running missed backups and resuming interrupted ones go to advanced mode, and the switch of filesystem snapshots is left out where this install cannot take one. As for every option basic mode hides, one set to other than its default still shows. The low priority, the recovery point objective and the copies to other storages stay in basic mode.
 
+### Fixed
+
+- Dashboard, storages: the pace a storage grows at, and the day it is full, are read from the last 14 days only, once 7 of them are measured, as the median of the slopes between every two days (Theil-Sen). They were read from the first and the last day measured, so the first uploads of a plan, or a repack, made a storage that grows little "grow 36 TiB a month". Until then the row says there are too few days for a pace.
+
 ### Security
 
 - A path or a storage's location with a C1 control character (U+0080 to U+009F) is refused, as one with a C0 control character already was: in a log read in a terminal, U+009B starts an escape sequence. Found by the new fuzz targets.
