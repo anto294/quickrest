@@ -416,7 +416,6 @@ mod tests {
     use crate::procs::LogBuffer;
     use crate::restic::tests::fake_restic;
     use crate::store::tests::{local_storage, plan_on, store_in};
-    use chrono::{Local, TimeZone};
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -446,13 +445,8 @@ mod tests {
     }
 
     /// A local time of today as a timestamp.
-    fn at(hour: u32, minute: u32) -> i64 {
-        let day = Local::now().date_naive();
-        Local
-            .from_local_datetime(&day.and_hms_opt(hour, minute, 0).unwrap())
-            .earliest()
-            .unwrap()
-            .timestamp()
+    fn at(hour: i8, minute: i8) -> i64 {
+        crate::clock::local_stamp(&crate::clock::zone(), crate::clock::now().date(), hour, minute).unwrap()
     }
 
     /// A clock that tests move.

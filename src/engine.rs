@@ -3001,11 +3001,9 @@ fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str) -
     if !paths::readable_source(path, roots) {
         return None;
     }
-    let recorded = chrono::DateTime::parse_from_rfc3339(mtime).ok()?;
     let mut file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
-    let modified: chrono::DateTime<chrono::Utc> = metadata.modified().ok()?.into();
-    if metadata.len() != size || modified != recorded {
+    if metadata.len() != size || !crate::clock::same_instant(mtime, metadata.modified().ok()?) {
         return None;
     }
     let mut hasher = Sha256::new();
@@ -4866,8 +4864,7 @@ while [ -e {} ]; do sleep 0.05; done
         std::fs::create_dir(dir.path().join("data")).unwrap();
         let file = dir.path().join("data/f");
         std::fs::write(&file, "abc").unwrap();
-        let modified: chrono::DateTime<chrono::Utc> = std::fs::metadata(&file).unwrap().modified().unwrap().into();
-        let stamp = modified.to_rfc3339_opts(chrono::SecondsFormat::Nanos, false);
+        let stamp = crate::clock::rfc3339_nanos(std::fs::metadata(&file).unwrap().modified().unwrap());
         let path = file.to_string_lossy().into_owned();
         let hash = unchanged_source_hash(&path, &roots, 3, &stamp).unwrap();
         assert_eq!(

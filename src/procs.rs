@@ -21,7 +21,6 @@ use std::sync::mpsc::{SyncSender, TrySendError, sync_channel};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use chrono::{SecondsFormat, Utc};
 use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde::Serialize;
@@ -231,7 +230,7 @@ impl LogBuffer {
     pub fn add(&self, source: &str, text: &str) {
         let text = crate::text::one_line(text.trim_end());
         let text = text.as_ref();
-        let time = Utc::now().to_rfc3339_opts(SecondsFormat::Micros, false);
+        let time = crate::clock::log_stamp();
         {
             let mut inner = lock(&self.inner);
             inner.1 += 1;

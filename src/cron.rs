@@ -18,8 +18,10 @@
 use std::collections::HashMap;
 use std::sync::{LazyLock, Mutex};
 
-use chrono::{Datelike, Duration, Local, NaiveDate, TimeZone, Timelike};
+use jiff::civil::Date;
 use serde_json::{Map, Value, json};
+
+use crate::clock;
 
 /// The macros and what they stand for.
 const MACROS: [(&str, &str); 7] = [
@@ -111,14 +113,16 @@ pub struct Cron {
 // ---------------------------
 impl Cron {
     /// Whether some minute of this day may match.
-    pub fn matches_day(&self, day: NaiveDate) -> bool {
-        if self.months & (1 << day.month()) == 0 {
+    pub fn matches_day(&self, day: Date) -> bool {
+        // Month 1 to 12, day 1 to 31: the shifts stay inside their masks.
+        let (month, month_day) = (day.month().unsigned_abs(), day.day().unsigned_abs());
+        if self.months & (1 << month) == 0 {
             return false;
         }
-        let last = self.last_day && (day + Duration::days(1)).month() != day.month();
-        let by_month_day = self.days & (1 << day.day()) != 0 || last;
-        let weekday = day.weekday().num_days_from_sunday() as usize;
-        let nth = self.nth[weekday] & (1 << day.day().div_ceil(7)) != 0;
+        let last = self.last_day && month_day == day.days_in_month().unsigned_abs();
+        let by_month_day = self.days & (1 << month_day) != 0 || last;
+        let weekday = usize::from(day.weekday().to_sunday_zero_offset().unsigned_abs());
+        let nth = self.nth[weekday] & (1 << month_day.div_ceil(7)) != 0;
         let by_weekday = self.weekdays & (1 << weekday) != 0 || nth;
         if self.either_day {
             by_month_day || by_weekday
@@ -129,25 +133,23 @@ impl Cron {
 
     /// Whether the minute of this timestamp matches, in local time.
     pub fn matches(&self, now: i64) -> bool {
-        let Some(local) = Local.timestamp_opt(now, 0).earliest() else {
+        let Some(local) = clock::local(now) else {
             return false;
         };
-        self.minutes & (1 << local.minute()) != 0
-            && self.hours & (1 << local.hour()) != 0
-            && self.matches_day(local.date_naive())
+        self.minutes & (1 << local.minute().unsigned_abs()) != 0
+            && self.hours & (1 << local.hour().unsigned_abs()) != 0
+            && self.matches_day(local.date())
     }
 
     /// The timestamps of the matching minutes of a day that matches, in order (or in reverse).
-    fn runs_of(&self, day: NaiveDate, reverse: bool) -> Vec<i64> {
+    fn runs_of(&self, day: Date, reverse: bool) -> Vec<i64> {
+        let zone = clock::zone();
         let mut runs = Vec::new();
-        for hour in (0..24).filter(|h| self.hours & (1 << h) != 0) {
-            for minute in (0..60).filter(|m| self.minutes & (1 << m) != 0) {
-                let Some(naive) = day.and_hms_opt(hour, minute, 0) else {
-                    continue;
-                };
+        for hour in (0..24i8).filter(|h| self.hours & (1 << h) != 0) {
+            for minute in (0..60i8).filter(|m| self.minutes & (1 << m) != 0) {
                 // A minute skipped by daylight saving time has no local time at all.
-                if let Some(stamp) = Local.from_local_datetime(&naive).earliest() {
-                    runs.push(stamp.timestamp());
+                if let Some(stamp) = clock::local_stamp(&zone, day, hour, minute) {
+                    runs.push(stamp);
                 }
             }
         }
@@ -159,16 +161,20 @@ impl Cron {
 
     /// The matching minutes from from to to (timestamps, both included), in order, at most limit.
     pub fn runs_between(&self, from: i64, to: i64, limit: usize) -> Vec<i64> {
-        let (Some(start), Some(end)) = (Local.timestamp_opt(from, 0).earliest(), Local.timestamp_opt(to, 0).earliest()) else {
+        let (Some(start), Some(end)) = (clock::local(from), clock::local(to)) else {
             return Vec::new();
         };
-        let (mut day, last) = (start.date_naive(), end.date_naive());
+        let (mut day, last) = (start.date(), end.date());
         let mut runs = Vec::new();
         while day <= last && runs.len() < limit {
             if self.matches_day(day) {
                 runs.extend(self.runs_of(day, false).into_iter().filter(|s| (from..=to).contains(s)));
             }
-            day += Duration::days(1);
+            let after = clock::day_after(day);
+            if after == day {
+                break;
+            }
+            day = after;
         }
         runs.truncate(limit);
         runs
@@ -176,28 +182,28 @@ impl Cron {
 
     /// The first matching minute strictly after this timestamp, or None within SEARCH_DAYS.
     pub fn next(&self, after: i64) -> Option<i64> {
-        let mut day = Local.timestamp_opt(after, 0).earliest()?.date_naive();
+        let mut day = clock::local(after)?.date();
         for _ in 0..SEARCH_DAYS {
             if self.matches_day(day)
                 && let Some(stamp) = self.runs_of(day, false).into_iter().find(|s| *s > after)
             {
                 return Some(stamp);
             }
-            day += Duration::days(1);
+            day = clock::day_after(day);
         }
         None
     }
 
     /// The last matching minute at or before this timestamp, or None within SEARCH_DAYS.
     pub fn previous(&self, at: i64) -> Option<i64> {
-        let mut day = Local.timestamp_opt(at, 0).earliest()?.date_naive();
+        let mut day = clock::local(at)?.date();
         for _ in 0..SEARCH_DAYS {
             if self.matches_day(day)
                 && let Some(stamp) = self.runs_of(day, true).into_iter().find(|s| *s <= at)
             {
                 return Some(stamp);
             }
-            day -= Duration::days(1);
+            day = clock::day_before(day);
         }
         None
     }
@@ -350,8 +356,16 @@ fn parse_uncached(expression: &str) -> Result<Cron, CronError> {
         nth,
         either_day: !parts[2].starts_with('*') && !parts[4].starts_with('*'),
     };
-    let start = NaiveDate::from_ymd_opt(2028, 1, 1).unwrap_or_default();
-    if !(0..SEARCH_DAYS).any(|n| cron.matches_day(start + Duration::days(n))) {
+    let mut day = Date::new(2028, 1, 1).unwrap_or_default();
+    let mut ever = false;
+    for _ in 0..SEARCH_DAYS {
+        if cron.matches_day(day) {
+            ever = true;
+            break;
+        }
+        day = clock::day_after(day);
+    }
+    if !ever {
         return Err(CronError::bare("cron_never"));
     }
     Ok(cron)
@@ -380,7 +394,7 @@ pub fn zone() -> Value {
                 .map(|text| text.trim().to_string())
                 .filter(|zone| !zone.is_empty())
         });
-    json!({"name": name, "offset": Local::now().format("%:z").to_string()})
+    json!({"name": name, "offset": clock::now().strftime("%:z").to_string()})
 }
 
 #[cfg(test)]
@@ -388,8 +402,8 @@ mod tests {
     use super::*;
 
     /// A local timestamp.
-    fn at(y: i32, mo: u32, d: u32, h: u32, mi: u32) -> i64 {
-        Local.with_ymd_and_hms(y, mo, d, h, mi, 0).earliest().unwrap().timestamp()
+    fn at(y: i16, mo: i8, d: i8, h: i8, mi: i8) -> i64 {
+        clock::local_stamp(&clock::zone(), Date::new(y, mo, d).unwrap(), h, mi).unwrap()
     }
 
     #[test]

@@ -1261,10 +1261,8 @@ pub mod tests {
                 .filter_map(|l| serde_json::from_str::<Value>(l).ok())
                 .find(|n| n["name"] == "f.txt")
                 .unwrap();
-            let recorded = chrono::DateTime::parse_from_rfc3339(node["mtime"].as_str().unwrap()).unwrap();
-            let actual: chrono::DateTime<chrono::Utc> =
-                std::fs::metadata(data.join("f.txt")).unwrap().modified().unwrap().into();
-            assert_eq!(recorded, actual, "{url}");
+            let actual = std::fs::metadata(data.join("f.txt")).unwrap().modified().unwrap();
+            assert!(crate::clock::same_instant(node["mtime"].as_str().unwrap(), actual), "{url}");
             let dump = [
                 "dump".to_string(),
                 "--".into(),

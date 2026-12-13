@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - New plan: the name comes first in What, before where the files come from. The plan in one sentence opens the summary instead of standing above every step, where it read mostly defaults not chosen yet; the editor of a saved plan keeps it above its tabs.
+- Dates and times are handled by jiff instead of chrono, which is no longer maintained (RUSTSEC-2026-0543 is no longer ignored by the audits). Every use goes through one module; schedules keep their meaning, a local time skipped by daylight saving time still never runs and one that happens twice runs at the earlier.
 - Basic mode shows less in a plan's editor: a key of the plan's own, the rarer filters (ignoring case, files larger than, one filesystem), running missed backups and resuming interrupted ones go to advanced mode, and the switch of filesystem snapshots is left out where this install cannot take one. As for every option basic mode hides, one set to other than its default still shows. The low priority, the recovery point objective and the copies to other storages stay in basic mode.
 
 ### Fixed
