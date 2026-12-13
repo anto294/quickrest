@@ -470,7 +470,8 @@ pub(super) async fn post_restore(State(app): State<App>, Path(id): Path<String>,
 /// it writes, and the first LS_LIMIT changes as {action, path}.
 ///
 /// One at a time, within PREVIEW_TIME: a preview stopped there says so (partial), with
-/// what it had counted.
+/// what it had counted. "spared" names what a rollback leaves though the snapshot does not
+/// hold it: folders with files the plan's backups leave out.
 pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<String>, body: Bytes) -> Response {
     let parts = &app.parts;
     let request = match restore_asked(parts, &id, &body).await {
@@ -499,7 +500,46 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
     let deadline = tokio::time::Instant::now() + PREVIEW_TIME;
     let mut seen = Preview::default();
     let mut partial = false;
-    for run in &runs {
+    let mut spared_all: Vec<String> = Vec::new();
+    'runs: for run in &runs {
+        // A run that deletes is first asked what it would delete, as the restore itself
+        // does (Engine::sparing): what the backups leave out is kept, and shown as kept.
+        let mut run = run.clone();
+        if let Some(mut spared) = restoring::Spared::of(&run) {
+            let told = run.excludes.len();
+            for pass in 0.. {
+                if pass == restoring::SPARE_PASSES {
+                    return error(400, "restore_rollback_filters");
+                }
+                spared.pass();
+                run.excludes.truncate(told);
+                run.excludes.extend(spared.excludes());
+                let args = run.deletions_args(&request.snapshot, &plan_id);
+                let cancel = CancellationToken::new();
+                let mut on_json = |data: &Value| spared.line(data);
+                let work = parts
+                    .restic
+                    .run(&target, &args, Some(&mut on_json), None, None, false, &cancel);
+                match tokio::time::timeout_at(deadline, work).await {
+                    Ok(Ok(outcome)) if outcome.exit_code == EXIT_OK => {}
+                    Ok(Ok(outcome)) => return restic_error("restic_failed", &outcome.error_text()),
+                    Ok(Err(err)) => return restic_error(&err.code, &err.text),
+                    Err(_) => {
+                        cancel.cancel();
+                        partial = true;
+                        break 'runs;
+                    }
+                }
+                if !spared.grew() {
+                    break;
+                }
+            }
+            let kept = spared.paths();
+            if kept.len() > restoring::SPARED_MAX {
+                return error(400, "restore_rollback_filters");
+            }
+            spared_all.extend(kept);
+        }
         let args = run.args(&request.snapshot, &plan_id, true);
         let cancel = CancellationToken::new();
         let mut on_json = |data: &Value| seen.line(data, &run.target);
@@ -529,6 +569,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         "changes": seen.changes,
         "truncated": seen.truncated,
         "partial": partial,
+        "spared": spared_all,
     }))
     .into_response()
 }

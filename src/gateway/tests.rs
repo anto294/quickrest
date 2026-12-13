@@ -1153,6 +1153,10 @@ async fn single_sign_on() {
     assert_eq!(status, 401);
     let (status, _, body) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &login, LAN).await;
     assert_eq!((status, body.contains("local_login_off")), (403, true));
+    // A wrong one gets the same answer: nothing tells a guess from the password.
+    let wrong = json!({"username": "admin", "password": "not-the-password"}).to_string();
+    let (status, _, body) = send(&app, "POST", "/api/v1/login", &[FETCH, json_type], &wrong, LAN).await;
+    assert_eq!((status, body.contains("local_login_off")), (403, true));
     let (status, _, _) = send(
         &app,
         "GET",

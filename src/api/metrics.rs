@@ -75,7 +75,7 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
                 let _ = writeln!(text, "quickrest_{name}{} {}", labels(&pairs), g15(*value));
             }
         };
-        metric("up", "quickrest runs.", &vec![(vec![("version", VERSION.clone())], 1.0)]);
+        metric("up", "QuickRest runs.", &vec![(vec![("version", VERSION.clone())], 1.0)]);
         #[allow(clippy::cast_precision_loss)]
         let active = parts.engine.active_count() as f64;
         metric("operations_active", "Operations queued or running.", &vec![(vec![], active)]);

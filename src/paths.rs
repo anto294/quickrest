@@ -94,7 +94,7 @@ pub fn staging_copy(staging: &Path, plan_id: &str) -> Result<PathBuf, PathError>
         if !folder_is_empty(staging) {
             return Err(PathError::new("staging_not_empty", &shown));
         }
-        fs::write(&mark, "The local copies of quickrest: do not put anything else here.\n")
+        fs::write(&mark, "The local copies of QuickRest: do not put anything else here.\n")
             .map_err(|_| PathError::new("staging_invalid", &shown))?;
     }
     let copy = staging.join(plan_id);
@@ -597,7 +597,7 @@ pub fn left_out_on_disk(folder: &str, caches: bool, larger: Option<u64>, skip: &
 // ---------------------------
 /// Whether a folder holds a CACHEDIR.TAG file that starts with the signature of the Cache
 /// Directory Tagging Standard: what restic's --exclude-caches looks for.
-fn cache_marked(folder: &Path) -> bool {
+pub(crate) fn cache_marked(folder: &Path) -> bool {
     use std::io::Read as _;
     const SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
     let tag = folder.join("CACHEDIR.TAG");

@@ -318,9 +318,10 @@ async fn backs_up_from_snapshots() {
     let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
     document["fs_snapshot"] = json!(true);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
-    // Left by a backup cut by a crash.
+    // Left by a backup cut by a crash, in the folder the service made (its own, closed).
     let left = data.join(crate::fssnap::SNAPSHOT_DIR).join(format!("quickrest-{plan}-7"));
     std::fs::create_dir_all(&left).unwrap();
+    std::fs::set_permissions(left.parent().unwrap(), std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::create_dir_all(pool.join(format!(".zfs/snapshot/quickrest-{plan}-6"))).unwrap();
 
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
@@ -386,6 +387,36 @@ async fn backs_up_from_snapshots() {
     // Staying on one filesystem: the ZFS dataset inside is not snapshotted.
     document["one_file_system"] = json!(true);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
+
+    // The owner of the folder puts a link, or a folder open to others, where the snapshots
+    // go: nothing is made through it, nothing in it is removed, and the backup says why.
+    let snapshots = data.join(crate::fssnap::SNAPSHOT_DIR);
+    let elsewhere = dir.path().join("elsewhere");
+    std::fs::create_dir_all(elsewhere.join(format!("quickrest-{plan}-3"))).unwrap();
+    std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o700)).unwrap();
+    std::fs::remove_dir(&snapshots).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, &snapshots).unwrap();
+    let before = std::fs::read_to_string(bin.join("tools.log")).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"), "{:?}", op.with_log());
+    assert!(
+        op.row().error.unwrap().contains("is not a folder QuickRest made"),
+        "{:?}",
+        op.row()
+    );
+    assert!(elsewhere.join(format!("quickrest-{plan}-3")).is_dir());
+    assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("tools.log")).unwrap(),
+        before,
+        "no program was run"
+    );
+    std::fs::remove_file(&snapshots).unwrap();
+    std::fs::create_dir(&snapshots).unwrap();
+    std::fs::set_permissions(&snapshots, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("snapshot_failed"), "{:?}", op.with_log());
+    std::fs::remove_dir(&snapshots).unwrap();
     std::fs::remove_file(bin.join("tools.log")).unwrap();
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
@@ -1131,6 +1162,28 @@ async fn restores_over_the_files_in_place() {
     let op = run(&engine, RESTORE, &repo, None, undo).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert_eq!((read("a.txt"), read("new.txt")), ("changed again".into(), "new".into()));
+    // Two folders made since, one with a file the plan leaves out: restic would delete both
+    // whole, whatever is inside. The one that holds what no backup has is kept as it is, and
+    // named; the other goes.
+    std::fs::create_dir_all(docs.join("build/out")).unwrap();
+    std::fs::write(docs.join("build/out/scratch.tmp"), "never in a backup").unwrap();
+    std::fs::write(docs.join("build/notes.txt"), "made since").unwrap();
+    std::fs::create_dir_all(docs.join("gone")).unwrap();
+    std::fs::write(docs.join("gone/x.txt"), "made since").unwrap();
+    let again = json!({"snapshot": before, "paths": [docs], "into": "in_place", "existing": "rollback"});
+    let op = run(&engine, RESTORE, &repo, None, again).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(read("build/out/scratch.tmp"), "never in a backup");
+    assert_eq!(read("build/notes.txt"), "made since");
+    assert!(!docs.join("gone").exists());
+    let summary = op.row().summary.unwrap();
+    assert_eq!(
+        (&summary["spared"], &summary["files_deleted"]),
+        (&json!([docs.join("build")]), &json!(2)),
+        "{summary}"
+    );
+    assert!(format!("{:?}", op.with_log()).contains("Kept though the snapshot does not hold it"));
+    std::fs::remove_dir_all(docs.join("build")).unwrap();
     // Only inside what the plan backs up; and nothing found is a failure, not a success.
     let outside = ask(json!([dir.path().join("inplace/x")]), json!({}));
     assert_eq!(
@@ -1410,6 +1463,18 @@ async fn retries_and_cancels() {
     drop(held);
     assert_eq!(op.status(), CANCELLED);
     assert!(!engine.cancel(op.id).await);
+    // Two of the same asked at the same instant (two clicks, a schedule and a click): one is
+    // queued, the other is told of it.
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let (first, second) = tokio::join!(
+        engine.submit(BACKUP, &repo, Some(&plan), "manual", Value::Null),
+        engine.submit(BACKUP, &repo, Some(&plan), "schedule", Value::Null)
+    );
+    let op = first.unwrap();
+    assert!(matches!(second, Err(SubmitError::Duplicate(found)) if found["id"] == op.id));
+    assert_eq!(engine.active_count(), 1);
+    assert!(engine.cancel(op.id).await);
+    drop(held);
     // A random start delay: queued, with when it starts, until a cancel.
     let op = engine
         .submit(BACKUP, &repo, Some(&plan), "schedule", json!({"delay": 600}))

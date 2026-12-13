@@ -78,6 +78,9 @@ the backup (databases, virtual machine images) are read as they were at one mome
   only what changed, and a restore puts files back where they were.
 - The snapshots are removed after the backup, whatever its outcome; those of a run that was
   cut (a crash, a power cut) are removed before the next run of the same plan.
+- `.quickrest-snapshots` is root's own folder, with mode 0700. In a folder that belongs to
+  someone else (a home), anything else at that name (a link, a folder of theirs) stops the
+  backup, which says so: remove it and the next backup makes the folder again.
 
 ### Allow it
 

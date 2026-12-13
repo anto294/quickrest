@@ -599,7 +599,15 @@ impl Restic {
     ) -> Result<Outcome, ResticError> {
         let (running, redact) = self
             .spawn_with(target, args, None, false, Path::new("/"), Some(binds))
-            .map_err(|err| ResticError::new(&format!("cannot start restic: {err}"), "snapshot_failed"))?;
+            .map_err(|err| {
+                // The namespace found another folder where a snapshot was (fssnap::Binds).
+                let text = if err.raw_os_error() == Some(nix::libc::ESTALE) {
+                    "a snapshot is no longer the folder that was made: something else was put at its name".to_string()
+                } else {
+                    format!("cannot start restic: {err}")
+                };
+                ResticError::new(&text, "snapshot_failed")
+            })?;
         self.run_spawned(running, redact, on_json, on_text, false, cancel).await
     }
 

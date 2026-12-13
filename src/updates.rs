@@ -283,7 +283,7 @@ impl Updates {
                     if Self::newer(found.as_ref()) && after != before {
                         logs.add(
                             SOURCE_QUICKREST,
-                            &format!("quickrest {} is out (this is {})", after.unwrap_or_default(), *VERSION),
+                            &format!("QuickRest {} is out (this is {})", after.unwrap_or_default(), *VERSION),
                         );
                     }
                 }

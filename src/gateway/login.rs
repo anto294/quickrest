@@ -7,6 +7,9 @@ use super::{
     header_decoded, is_https, json, read_object, totp, with_session,
 };
 
+/// The name an authenticator app shows beside the account.
+const TOTP_ISSUER: &str = "QuickRest";
+
 // ---------------------------
 //   post_login
 // ---------------------------
@@ -24,6 +27,11 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
     ) else {
         return error(400, "invalid_document");
     };
+    // Single sign-on only: no password is the way in, so none is checked. Nothing is told of a
+    // guess, and nobody makes the server hash passwords.
+    if !gateway.local_login() {
+        return error(403, "local_login_off");
+    }
     if gateway.logins.blocked(&address) {
         return error(429, "too_many_attempts");
     }
@@ -78,10 +86,6 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
             error(429, "code_locked")
         }
         Ok(Ok(Login::Right(who))) => {
-            if !gateway.local_login() {
-                // Single sign-on only: the password was right, but it is not the way in.
-                return error(403, "local_login_off");
-            }
             gateway.logins.succeeded(&address);
             gateway.audit(&who.audit_name(), &address, "Login");
             with_session(&gateway, who, json!({"ok": true}), secure)
@@ -292,7 +296,7 @@ pub(super) async fn post_totp(State(gateway): State<Arc<Gateway>>, request: Requ
         Err(response) => return response,
     };
     match gateway.auth.begin_totp(&who.name) {
-        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &who.name, "quickrest"), "secret": secret})).into_response(),
+        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &who.name, TOTP_ISSUER), "secret": secret})).into_response(),
         Err(AuthError::Code(code)) => error(409, code),
         Err(AuthError::Io(err)) => save_failed(&gateway, &err),
     }

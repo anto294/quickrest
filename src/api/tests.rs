@@ -797,6 +797,27 @@ async fn repositories_plans_and_operations() {
     assert!(changes.contains(&json!({"action": "delete", "path": extra})), "{seen}");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed", "a preview writes nothing");
     assert!(std::path::Path::new(&extra).exists());
+    assert_eq!(seen["spared"], json!([]));
+    // A folder made since, holding a file the plan's backups leave out: restic would delete
+    // the folder whole, so it is kept as it is, and the preview says so.
+    let mut document = serde_json::to_value(core.parts.store.config().plan(&plan).unwrap()).unwrap();
+    document["excludes"] = json!(["*.tmp"]);
+    core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
+    let made = format!("{data}/made-since");
+    std::fs::create_dir_all(format!("{made}/deep")).unwrap();
+    std::fs::write(format!("{made}/deep/scratch.tmp"), "never in a backup").unwrap();
+    std::fs::write(format!("{made}/notes.txt"), "new").unwrap();
+    let (status, _, body) = call(socket, "POST", &preview_path, &[], &back).await;
+    let seen = parsed(&body);
+    assert_eq!(
+        (status, &seen["spared"], &seen["delete"]),
+        (200, &json!([made]), &json!(2)),
+        "{seen}"
+    );
+    assert!(std::path::Path::new(&format!("{made}/deep/scratch.tmp")).exists());
+    std::fs::remove_dir_all(&made).unwrap();
+    document["excludes"] = json!([]);
+    core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
     // A preview of a new folder makes no folder, and no operation.
     let fresh =
         json!({"snapshot": snapshot, "paths": [file], "root": root, "name": "seen-only", "full_paths": false}).to_string();

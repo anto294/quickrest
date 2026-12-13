@@ -4,10 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.4] - 2026-12-13
+
 ### Added
 
 - A restore has three destinations, in one dialog: **a new folder** as before (a name is now proposed, so nothing must be typed), **a folder you choose** (browsed or typed, made if it is not there), and **where the files were**. The last two write over existing files and are closed until root names the folders allowed in `RESTORE_INPLACE_ROOTS` (unset by default; `RESTORE_ROOTS` still means new folders only). A choice that is closed is shown with the exact line to add to `/etc/quickrest/env`.
-- For the files already there: **keep them** (only what is missing is written), **replace the older**, **replace the changed** (the content is compared), or **roll back**: the folders chosen become what they were in the backup, and what the backup does not hold is deleted, as with a snapshot of a filesystem. A rollback never deletes what the plan leaves out of its backups (exclusions, cache folders, files over the size limit, other filesystems), and is refused when an exclusion cannot be followed safely.
+- For the files already there: **keep them** (only what is missing is written), **replace the older**, **replace the changed** (the content is compared), or **roll back**: the folders chosen become what they were in the backup, and what the backup does not hold is deleted, as with a snapshot of a filesystem. A rollback never deletes what the plan leaves out of its backups (exclusions, cache folders, files over the size limit, other filesystems), wherever it starts: an exclusion over several folders such as `**/.local/share/Trash` holds for a rollback of `.local/share` too. A folder made since the backup that holds such files is left whole, and named in the preview and in the operation. A rollback is refused when what the plan leaves out cannot be told (an exclusion that starts with `!`, or the folder itself left out).
 - A **preview** before anything is written over files: how many files would be added, replaced, deleted and left alone, the first by name, the data to write and the free space (`POST /api/v1/repos/{repo}/restore/preview`). The page offers the restore only after it, and not when it would not fit.
 - A restore over files asks for the **password again** (and a second admin with four eyes on), is audited with where it writes, **backs the plan up first** unless unticked so that it can be undone, and holds the plan's backups until it ends. In place, only paths the plan still backs up.
 - **Put back**, beside each file and folder in Browse and in Find: back where it was in one step. For a single file, the current one is kept beside it as `name.before-restore-<date>`.
@@ -18,11 +20,22 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - The README's screenshots are in the dark theme, and its first lines say who QuickRest is meant for: everyone, from a single server to a company.
+- Where only single sign-on logs in, `POST /api/v1/login` answers `local_login_off` before it looks at the password, as Basic authentication already did: until now it checked the password first and said so only when it was right, which told a guess from the password and made the server hash passwords for anyone.
+- Notifications name the program **QuickRest**, as the page does, and once: the title of ntfy, Gotify and the JSON webhook was `quickrest` (a filter on that title must follow), and a Slack, Discord or Telegram message started with `quickrest: QuickRest: …`; with a name of the install set, an email's subject held the name twice. A message is now `QuickRest: [name] what happened`; the text of ntfy, Gotify and the JSON webhook is unchanged. The same name is on the page shown over plain HTTP, on the app installed from the browser, and beside a new second factor in the authenticator app (one already set up keeps its label and works as before).
 
 ### Fixed
 
 - A hook installed with mode 0755, as the guide says, lost its execute permission at the next start of the service (the files of the configuration folder are closed to other users, and the owner's permission went with the others'): the plan then failed with an unknown hook. Only the group's and others' permissions are removed now.
 - Updating the `.deb` from 0.3.2 or older printed `dpkg: warning: unable to delete old directory '/etc/quickrest': Directory not empty`. Nothing was wrong or lost: the package no longer held the folder of the settings, only left it in place. The folder is the package's again.
+- A **restore test that failed** was never notified, nor a retention run (the delayed deletions the scheduler makes): only backups, prunes, checks, restores and maintenance were. A weekly restore test that found a file different from its source, or a repository that no longer opens, said so only on the page. Both are now notified like the others, and told when they end well with **Every operation**.
+- A run missed while the machine was **suspended** (a laptop, a workstation that sleeps), or while its clock was far behind (a board without a clock, before the network sets it), was not made when it woke: only the last ten minutes were caught up, and **Make up a missed run** looked at a start of QuickRest only. It is now made when the machine wakes, once, within a day, as after a stop. And a clock set **back** by more than ten minutes (a clock that was ahead at boot) stopped every schedule until the clock reached the time it had before: the schedules now follow the clock from the minute it shows.
+- The night daylight saving time ends, a schedule inside the hour that happens twice ran **twice** (a backup at 02:30, at each 02:30), while the calendar and the next runs showed it once. It now runs the first time only.
+- Two runs of the same operation asked at the same instant (two clicks in two tabs, a schedule and a click) could both be queued: the look for one already queued and its own place in the queue were not one step. The second is now told of the first, as when it comes a moment later.
+- Two errors were shown as their code: a folder name that cannot hold a repository (`repo_path_invalid`), now with what a name may hold, and an answer of restic that cannot be read (`restic_bad_output`).
+
+### Security
+
+- Backups from btrfs snapshots of a folder that belongs to someone who is not root (a home): its owner could put a folder of their own in place of `.quickrest-snapshots`, with links named as the next snapshots, and root then took the snapshot inside the folder a link pointed to and backed that folder up in place of the snapshot. The files of a folder only root could read went into the backup of the owner's folder, where whoever may restore that plan reads them. It needs a local account that owns a folder backed up from snapshots on btrfs, on the same filesystem as the folder aimed at, and a restore of that plan; found in a review, not known to have been used. `.quickrest-snapshots` is now used only if it is root's own folder with mode 0700 (never a link, never a folder somebody put there: the backup stops and says so), and what restic's namespace binds (a snapshot, a subvolume read as it is, a mount inside the folder) must be the very folder that was made, by its device and inode. ZFS was not concerned for its own snapshots (`.zfs` is the filesystem's).
 
 ## [0.3.3] - 2026-12-13
 
@@ -321,7 +334,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.3...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.4...HEAD
+[0.3.4]: https://github.com/anto294/quickrest/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/anto294/quickrest/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/anto294/quickrest/compare/v0.3.1...v0.3.2
 [0.3.1]: https://github.com/anto294/quickrest/compare/v0.3.0...v0.3.1

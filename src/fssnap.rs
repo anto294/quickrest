@@ -19,6 +19,14 @@
 //!
 //! No shell: zfs and btrfs are found at fixed paths and given each value as one argument.
 //!
+//! A folder backed up may belong to someone who is not root, and `.quickrest-snapshots` is
+//! made in it. So that folder is used only if it is a real folder of the service's own user,
+//! with mode 0700 (never a link, never one somebody else put there), and what is bound in
+//! restic's namespace (a snapshot, a subvolume read as it is, a mount inside the folder)
+//! must be the very folder that was seen: its device and inode are kept and compared in the
+//! namespace, where it is opened. Whoever owns the folder can still make its backup fail,
+//! never make root read another folder in its place.
+//!
 //! A mount namespace needs CAP_SYS_ADMIN, and zfs its device: the packaged service's sandbox
 //! and the container give neither. Whether this install can is tried at the start (problem),
 //! so the plan editor and a plan's save say what is missing, not the first backup.
@@ -567,6 +575,9 @@ enum Undo {
 pub struct Binds {
     /// The source (a snapshot's folder) and the folder it goes over.
     pairs: Vec<(CString, CString)>,
+    /// For each pair, the device and inode its source must have when it is opened; None for
+    /// one that nobody but root could have changed.
+    pins: Vec<Option<(u64, u64)>>,
     /// Tests: the user's own uid and gid, mapped in a user namespace.
     #[cfg(test)]
     user: Option<(CString, CString)>,
@@ -601,14 +612,16 @@ fn fd_link(buffer: &mut [u8; 32], fd: i32) -> &std::ffi::CStr {
 //   Binds impl
 // ---------------------------
 impl Binds {
-    /// Bind source over folder.
-    fn add(&mut self, source: &Path, folder: &Path) -> std::io::Result<()> {
+    /// Bind source over folder; with a pin, only if the source is still the folder of that
+    /// device and inode when restic's namespace opens it.
+    fn add(&mut self, source: &Path, folder: &Path, pin: Option<(u64, u64)>) -> std::io::Result<()> {
         if !source.is_dir() {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "not a folder"));
         }
         let from = CString::new(source.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
         let onto = CString::new(folder.as_os_str().as_bytes()).map_err(std::io::Error::other)?;
         self.pairs.push((from, onto));
+        self.pins.push(pin);
         Ok(())
     }
 
@@ -622,6 +635,7 @@ impl Binds {
     pub fn apply(&self, command: &mut std::process::Command) {
         use std::os::unix::process::CommandExt as _;
         let pairs = self.pairs.clone();
+        let pins = self.pins.clone();
         // Room for every source, made now: the closure must not allocate.
         let mut opened: Vec<OwnedFd> = Vec::with_capacity(pairs.len());
         #[cfg(test)]
@@ -653,9 +667,20 @@ impl Binds {
                 None::<&std::ffi::CStr>,
             )?;
             opened.clear();
-            for (source, _) in &pairs {
+            for (index, (source, _)) in pairs.iter().enumerate() {
                 let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC;
-                opened.push(nix::fcntl::open(source.as_c_str(), flags, Mode::empty())?);
+                let fd = nix::fcntl::open(source.as_c_str(), flags, Mode::empty())?;
+                // The folder that was made, not one put at its name since.
+                if let Some(Some((device, inode))) = pins.get(index) {
+                    let found = nix::sys::stat::fstat(&fd)?;
+                    // The same types on the platforms built for; a conversion on the others.
+                    #[allow(clippy::useless_conversion)]
+                    let same = u64::from(found.st_dev) == *device && u64::from(found.st_ino) == *inode;
+                    if !same {
+                        return Err(std::io::Error::from_raw_os_error(nix::libc::ESTALE));
+                    }
+                }
+                opened.push(fd);
             }
             for (fd, (_, onto)) in opened.iter().zip(&pairs) {
                 let mut buffer = [0u8; 32];
@@ -673,7 +698,7 @@ impl Binds {
         // SAFETY: the closure runs in the child between fork and exec. It allocates nothing:
         // its strings and the room for its descriptors were made before, the paths it opens
         // (tests only) are short enough for the standard library's stack buffer, and
-        // unshare(2), mount(2) and open(2) are system calls.
+        // unshare(2), mount(2), open(2) and fstat(2) are system calls.
         unsafe {
             command.pre_exec(work);
         }
@@ -756,7 +781,12 @@ async fn leftovers(tools: &Tools, sources: &[(PathBuf, Source)], prefix: &str) -
             }
             Source::Btrfs => {
                 let dir = folder.join(SNAPSHOT_DIR);
+                // Only in a folder of the service's own: what another put at its name holds
+                // nothing of an earlier backup (make refuses it, and says so).
                 let names = tokio::task::spawn_blocking(move || {
+                    if !matches!(own_folder(&dir), Ok(true)) {
+                        return Vec::new();
+                    }
                     std::fs::read_dir(&dir)
                         .map(|entries| entries.flatten().map(|e| e.path()).collect::<Vec<_>>())
                         .unwrap_or_default()
@@ -809,7 +839,7 @@ pub async fn take(tools: &Tools, paths: &[String], plan: &str, op: i64, nested: 
     let mut undo: Vec<Undo> = Vec::new();
     let made = make(tools, &sources, &name, &mut undo, &mut described).await;
     let result = match made {
-        Ok(excludes) => {
+        Ok(Made { excludes, pins }) => {
             let (wanted, named) = (paths.to_vec(), name.clone());
             #[cfg(test)]
             let user_ns = tools.user_ns;
@@ -825,8 +855,16 @@ pub async fn take(tools: &Tools, paths: &[String], plan: &str, op: i64, nested: 
                     ));
                 }
                 for (from, onto) in &reads {
+                    // What is bound whole (a snapshot, a subvolume read as it is, a mount) is
+                    // the folder seen now, never a link, and the same one when the namespace
+                    // opens it. A folder inside the system's own snapshot is root's all the way.
+                    let pin = match pins.iter().find(|(snapshot, _)| snapshot == from) {
+                        Some((_, pin)) => Some(*pin),
+                        None if sources.iter().any(|(folder, _)| folder == onto) => Some(identity(from, true)?),
+                        None => None,
+                    };
                     binds
-                        .add(from, onto)
+                        .add(from, onto, pin)
                         .map_err(|err| SnapError::new("snapshot_failed", format!("{}: {err}", from.display())))?;
                 }
                 Ok::<_, SnapError>((binds, excludes))
@@ -920,7 +958,11 @@ async fn make(
     name: &str,
     undo: &mut Vec<Undo>,
     described: &mut Vec<String>,
-) -> Result<Vec<String>, SnapError> {
+) -> Result<Made, SnapError> {
+    #[cfg(test)]
+    let plain = tools.plain_subvolumes;
+    #[cfg(not(test))]
+    let plain = false;
     // ZFS: one command per pool, so the datasets of a pool are taken at the same moment.
     let mut pools: std::collections::BTreeMap<&str, Vec<String>> = std::collections::BTreeMap::new();
     for (_, source) in sources {
@@ -935,7 +977,7 @@ async fn make(
         run_tool(&tools.zfs, &args).await?;
         undo.extend(names.iter().cloned().map(Undo::Zfs));
     }
-    let mut excludes = Vec::new();
+    let (mut excludes, mut pins) = (Vec::new(), Vec::new());
     for (folder, source) in sources {
         match source {
             Source::Zfs(dataset) => {
@@ -947,14 +989,28 @@ async fn make(
             Source::Btrfs => {
                 let dir = folder.join(SNAPSHOT_DIR);
                 let made = dir.clone();
-                tokio::task::spawn_blocking(move || std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&made))
-                    .await
-                    .map_err(|err| SnapError::new("snapshot_failed", err.to_string()))?
-                    .map_err(|err| SnapError::new("snapshot_failed", format!("{}: {err}", dir.display())))?;
+                // The service's own folder before and after it is made: never what the owner
+                // of the folder backed up put at its name.
+                tokio::task::spawn_blocking(move || {
+                    own_folder(&made)?;
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&made)
+                        .map_err(|err| SnapError::new("snapshot_failed", format!("{}: {err}", made.display())))?;
+                    own_folder(&made)
+                })
+                .await
+                .map_err(|err| SnapError::new("snapshot_failed", err.to_string()))??;
                 let into = dir.join(name);
                 let (from, to) = (folder.to_string_lossy(), into.to_string_lossy());
                 run_tool(&tools.btrfs, &["subvolume", "snapshot", "-r", &from, &to]).await?;
                 undo.push(Undo::Btrfs(into.clone()));
+                let taken = into.clone();
+                let pin = tokio::task::spawn_blocking(move || identity(&taken, plain))
+                    .await
+                    .map_err(|err| SnapError::new("snapshot_failed", err.to_string()))??;
+                pins.push((into.clone(), pin));
                 excludes.push(dir.to_string_lossy().into_owned());
                 described.push(format!(
                     "Reading {} from the btrfs snapshot {}",
@@ -976,7 +1032,62 @@ async fn make(
             }
         }
     }
-    Ok(excludes)
+    Ok(Made { excludes, pins })
+}
+
+// ---------------------------
+//   Made
+// ---------------------------
+/// What making the snapshots gave.
+struct Made {
+    /// The folders restic leaves out: those of the btrfs snapshots.
+    excludes: Vec<String>,
+    /// Each btrfs snapshot and its device and inode, for the bind to be of that folder only.
+    pins: Vec<(PathBuf, (u64, u64))>,
+}
+
+// ---------------------------
+//   own_folder
+// ---------------------------
+/// Whether the folder of the snapshots is there and is the service's own: false when nothing
+/// is at its name, an error for anything else (a link, a file, a folder of another owner or
+/// of another mode than 0700), which is what the owner of the folder backed up could have put
+/// there.
+fn own_folder(dir: &Path) -> Result<bool, SnapError> {
+    let found = match std::fs::symlink_metadata(dir) {
+        Ok(found) => found,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(SnapError::new("snapshot_failed", format!("{}: {err}", dir.display()))),
+    };
+    // As it is made: a folder of this user, with mode 0700.
+    if found.file_type().is_dir() && found.uid() == nix::unistd::geteuid().as_raw() && found.mode() & 0o7777 == 0o700 {
+        return Ok(true);
+    }
+    Err(SnapError::new(
+        "snapshot_failed",
+        format!(
+            "{} is not a folder QuickRest made (a link, or a folder of another owner or with another mode than 0700): remove it",
+            dir.display()
+        ),
+    ))
+}
+
+// ---------------------------
+//   identity
+// ---------------------------
+/// The device and inode of a snapshot just made, read without following a link: an error
+/// when a link or a file is at its name, or what is there is not the top of a subvolume
+/// (plain: the tests' snapshots are folders).
+fn identity(snapshot: &Path, plain: bool) -> Result<(u64, u64), SnapError> {
+    let found = std::fs::symlink_metadata(snapshot)
+        .map_err(|err| SnapError::new("snapshot_failed", format!("{}: {err}", snapshot.display())))?;
+    if !found.file_type().is_dir() || !(plain || found.ino() == SUBVOLUME_INODE) {
+        return Err(SnapError::new(
+            "snapshot_failed",
+            format!("{} is not the snapshot that was made", snapshot.display()),
+        ));
+    }
+    Ok((found.dev(), found.ino()))
 }
 
 #[cfg(test)]
@@ -1003,9 +1114,71 @@ pub(crate) mod tests {
         assert_eq!(fd_link(&mut buffer, 1_234_567), c"/proc/self/fd/1234567");
         assert_eq!(fd_link(&mut buffer, i32::MAX), c"/proc/self/fd/2147483647");
         let mut binds = Binds::default();
-        assert!(binds.add(Path::new("/nonexistent"), Path::new("/x")).is_err());
-        binds.add(Path::new("/"), Path::new("/x")).unwrap();
+        assert!(binds.add(Path::new("/nonexistent"), Path::new("/x"), None).is_err());
+        binds.add(Path::new("/"), Path::new("/x"), None).unwrap();
         assert_eq!(binds.pairs, vec![(c"/".to_owned(), c"/x".to_owned())]);
+    }
+
+    #[test]
+    fn a_bind_is_of_the_folder_that_was_made() {
+        let mut probe = std::process::Command::new("/bin/true");
+        user_binds().apply(&mut probe);
+        if !probe.status().is_ok_and(|s| s.success()) {
+            eprintln!("no user namespaces here: the binds are not tried");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (snapshot, folder, other) = (
+            dir.path().join("snapshot"),
+            dir.path().join("folder"),
+            dir.path().join("other"),
+        );
+        for (made, file) in [
+            (&snapshot, "from-the-snapshot"),
+            (&folder, "live"),
+            (&other, "of-another-folder"),
+        ] {
+            std::fs::create_dir_all(made).unwrap();
+            std::fs::write(made.join(file), "x").unwrap();
+        }
+        let found = std::fs::metadata(&snapshot).unwrap();
+        let pin = Some((found.dev(), found.ino()));
+        let list = |pin: Option<(u64, u64)>| {
+            let mut binds = user_binds();
+            binds.add(&snapshot, &folder, pin).unwrap();
+            let mut command = std::process::Command::new("/bin/ls");
+            command.arg(&folder).stderr(std::process::Stdio::null());
+            binds.apply(&mut command);
+            command
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+        };
+        // The folder that was made is bound, here as in a namespace without a pin.
+        assert_eq!(list(pin).unwrap(), "from-the-snapshot");
+        assert_eq!(list(None).unwrap(), "from-the-snapshot");
+        // A link to another folder put at its name since: the program does not start.
+        std::fs::rename(&snapshot, dir.path().join("away")).unwrap();
+        std::os::unix::fs::symlink(&other, &snapshot).unwrap();
+        assert_eq!(list(pin).unwrap_err().raw_os_error(), Some(nix::libc::ESTALE));
+        // Without the pin it would have read the other folder: what the pin is for.
+        assert_eq!(list(None).unwrap(), "of-another-folder");
+        // What is made and what is not the service's own.
+        let made = dir.path().join(SNAPSHOT_DIR);
+        assert_eq!(own_folder(&made), Ok(false));
+        std::fs::DirBuilder::new().mode(0o700).create(&made).unwrap();
+        assert_eq!(own_folder(&made), Ok(true));
+        std::fs::set_permissions(&made, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        assert!(own_folder(&made).unwrap_err().text.contains("is not a folder QuickRest made"));
+        std::fs::remove_dir(&made).unwrap();
+        std::os::unix::fs::symlink(&other, &made).unwrap();
+        assert!(own_folder(&made).is_err());
+        // A snapshot is a folder, the top of a subvolume; never a link.
+        assert!(identity(&snapshot, true).is_err());
+        assert_eq!(
+            identity(&other, true),
+            Ok((found.dev(), std::fs::metadata(&other).unwrap().ino()))
+        );
+        assert!(identity(&other, false).is_err(), "inode 256 only on a subvolume");
     }
 
     #[test]

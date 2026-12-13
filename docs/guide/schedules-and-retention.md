@@ -57,6 +57,7 @@ A month without the day asked skips it (day 31 in April). In the
 Schedules use the server's local time: the host's time zone, or `TZ` in a container (UTC if
 unset). The dashboard shows the zone ("Server time · Europe/Rome"). When daylight saving time
 starts, a minute of the skipped hour never matches: a backup at 02:30 is skipped that night.
+When it ends, the hour that happens twice counts the first time only: that backup runs once.
 
 ### How runs share the machine
 
@@ -68,8 +69,8 @@ starts, a minute of the skipped hour never matches: a backup at 02:30 is skipped
 - **Already queued:** a run due while the same run is still queued is not queued twice.
 - **Random start delay:** a plan can wait up to 120 minutes after its time, so plans set for
   the same minute do not all start at once.
-- **Missed runs:** a run missed while QuickRest was stopped is made at the next start, within
-  a day (per plan, on by default).
+- **Missed runs:** a run missed while QuickRest was stopped, or the machine suspended, is made
+  at the next start or when it wakes, within a day (per plan, on by default).
 - **Resumed backups:** a backup interrupted by a stop is queued again first at the next start
   (per plan, on by default).
 - **USB disks away:** scheduled runs of a plan whose disk is not plugged in are not queued;
