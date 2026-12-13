@@ -70,10 +70,11 @@ def short(count: int) -> str:
 
 
 def badge(count: int | None) -> dict:
-    """The endpoint badge for count: its number in blue, or n/a in grey when it is not known."""
+    """The endpoint badge for count: its number beside Docker's logo, or n/a in grey when it is not known."""
+    look = {"schemaVersion": 1, "label": "pulls", "namedLogo": "docker", "logoColor": "white"}
     if count is None:
-        return {"schemaVersion": 1, "label": "pulls", "message": "n/a", "color": "lightgrey"}
-    return {"schemaVersion": 1, "label": "pulls", "message": short(count), "color": "blue"}
+        return {**look, "message": "n/a", "color": "lightgrey"}
+    return {**look, "message": short(count), "color": "2f8cff"}
 
 
 def main() -> int:
