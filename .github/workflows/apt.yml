@@ -6,7 +6,8 @@
 # The packages hold static binaries, so both suites share one pool.
 # The same site carries the documentation (packaging/docs-site.py), one copy per release
 # plus dev/ for main: a deployment replaces the whole site, so both are built here, again
-# too when the documentation changes on main.
+# too when the documentation changes on main. Once a day it is built again, for the
+# count of pulls of the container image that the README's badge shows (badges/pulls.json).
 name: APT repository and documentation
 
 on:
@@ -22,6 +23,9 @@ on:
       - docs/**
       - packaging/docs-site.py
       - packaging/docs.css
+      - packaging/pulls-badge.py
+  schedule:
+    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -49,6 +53,10 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 -I packaging/docs-site.py site "$REPO"
+      - name: Write the count of pulls of the container image
+        env:
+          REPO: ${{ github.repository }}
+        run: python3 -I packaging/pulls-badge.py site/badges/pulls.json "$REPO"
       - name: Download the packages of the last releases
         env:
           GH_TOKEN: ${{ github.token }}

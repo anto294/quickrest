@@ -13,6 +13,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/anto294/quickrest?sort=semver)](https://github.com/anto294/quickrest/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/anto294/quickrest/total)](https://github.com/anto294/quickrest/releases)
+[![Container pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fanto294.github.io%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
 [![Stars](https://img.shields.io/github/stars/anto294/quickrest?style=flat)](https://github.com/anto294/quickrest/stargazers)
 [![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)
