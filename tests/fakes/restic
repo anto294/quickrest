@@ -37,7 +37,12 @@ def load(url, password):
 
 
 def save(folder, data):
-    (folder / "repo.json").write_text(json.dumps(data))
+    """Write repo.json in one step: another command may read it at the same moment (the
+    recovery key is added in the background while the repository is tested), and half a
+    file is not JSON."""
+    fresh = folder / f"repo.json.{os.getpid()}.tmp"
+    fresh.write_text(json.dumps(data))
+    os.replace(fresh, folder / "repo.json")
 
 
 def options(args):
