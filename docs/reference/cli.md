@@ -27,7 +27,8 @@ sudo quickrest config check /etc/quickrest/quickrest.yaml
 ```
 
 - Reads the file as the core would: its ownership and mode, YAML limits, every field, every
-  secret it names (`{credential: …}` is read from `$CREDENTIALS_DIRECTORY` when set).
+  secret it names (`{credential: …}` is read from `$CREDENTIALS_DIRECTORY` when set). A file
+  with a secret written in it that others may read is a problem here too (`chmod 600`).
 - Compares it with the configuration in force (`config.json` in `CONFIG_DIR`; when unset,
   `/var/lib/quickrest` if a configuration is there) and prints each change, one per line, or
   `FILE: no change`. Secrets are not compared: they are the core's.

@@ -144,6 +144,17 @@ fn check_file(path: &Path, what: &str, private: bool) -> Result<(), String> {
 }
 
 // ---------------------------
+//   exposed
+// ---------------------------
+/// The problem of a file with a secret written in it (review found one) that others may
+/// read. Asked by the core before it applies the file and by `config check`, so both refuse
+/// the same files.
+#[must_use]
+pub fn exposed(path: &Path, review: &Review) -> Option<String> {
+    review.literal.then(|| check_file(path, "the file", true).err()).flatten()
+}
+
+// ---------------------------
 //   read_file
 // ---------------------------
 /// The document of the file at path, its ownership and mode checked.
@@ -962,11 +973,7 @@ impl Declared {
         let config = parts.store.config();
         let vault = parts.store.vault();
         let mut review = review(&document, &self.secrets, &config, Some(&vault), Some(&parts.store.roots));
-        if review.literal
-            && let Err(err) = check_file(&path, "the file", true)
-        {
-            review.problems.push(err);
-        }
+        review.problems.extend(exposed(&path, &review));
         status["exclusive"] = json!(review.exclusive);
         status["settings"] = json!(review.settings);
         status["storages"] = json!(review.storages);
@@ -1254,6 +1261,14 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(check_file(&file, "x", false).is_ok());
         assert!(check_file(&file, "x", true).unwrap_err().contains("read by others"));
+        // A file others may read is a problem only with a secret written in it.
+        let mut review = Review::default();
+        assert_eq!(exposed(&file, &review), None);
+        review.literal = true;
+        assert!(exposed(&file, &review).unwrap().contains("read by others"));
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(exposed(&file, &review), None);
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let secrets = Secrets {
             credentials: Some(dir.path().to_path_buf()),
         };
