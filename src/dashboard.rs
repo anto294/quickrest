@@ -74,9 +74,10 @@ pub fn summary(
     days: i64,
 ) -> Value {
     let mut per_day: BTreeMap<String, BTreeMap<&str, u64>> = BTreeMap::new();
-    for step in (0..days).rev() {
-        #[allow(clippy::cast_precision_loss)]
-        per_day.insert(day_of(now - (step * 86400) as f64), BTreeMap::new());
+    // A timestamp in seconds fits an i64.
+    #[allow(clippy::cast_possible_truncation)]
+    for day in clock::last_days(&clock::zone(), now.floor() as i64, days) {
+        per_day.insert(day, BTreeMap::new());
     }
     let (mut good, mut counted) = (0u64, 0u64);
     for backup in backups {
