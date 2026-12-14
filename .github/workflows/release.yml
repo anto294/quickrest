@@ -149,6 +149,7 @@ jobs:
         working-directory: dist
         run: sha256sum -- * > SHA256SUMS
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: provenance
         with:
           subject-path: |
             dist/*.tar.gz
@@ -157,6 +158,15 @@ jobs:
             dist/*.pkg.tar.zst
             dist/*.json
             dist/SHA256SUMS
+      # The same provenance as a file of the release: it can be checked without asking GitHub
+      # for it (gh attestation verify --bundle), and who looks at a release sees it is signed.
+      - name: The provenance beside the files
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          [ -s "$BUNDLE" ] || { echo "no provenance bundle at $BUNDLE"; exit 1; }
+          cp -- "$BUNDLE" "dist/quickrest-${TAG}.intoto.jsonl"
       - name: Draft the release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -168,7 +178,7 @@ jobs:
           case "$TAG" in *-*) prerelease="--prerelease" ;; esac
           gh release create "$TAG" --repo "$REPO" --verify-tag --draft $prerelease \
             --title "$TAG" --generate-notes \
-            dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.json dist/SHA256SUMS
+            dist/*.tar.gz dist/*.deb dist/*.rpm dist/*.pkg.tar.zst dist/*.json dist/SHA256SUMS dist/*.intoto.jsonl
 
   image:
     name: Container image

@@ -210,6 +210,7 @@ The assets of a release, for version 0.3.5:
 | `quickrest-v0.3.5-linux-x86_64.tar.gz`, `quickrest-v0.3.5-linux-aarch64.tar.gz` | tarballs with `install.sh` |
 | `*.rust.cdx.json`, `*.engine.spdx.json` | SBOMs: the Rust crates (CycloneDX), the engine's Go modules (SPDX) |
 | `SHA256SUMS` | the checksums of all of them |
+| `quickrest-vX.Y.Z.intoto.jsonl` | the signed build provenance of all of them (from the release after 0.3.5) |
 
 The container image is tagged `0.3.5`, `0.3` and `latest` (final releases only).
 
@@ -220,6 +221,9 @@ sha256sum -c --ignore-missing SHA256SUMS
 gh attestation verify quickrest_0.3.5-1_amd64.deb --repo anto294/quickrest
 gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.5 --repo anto294/quickrest
 ```
+
+`gh` asks GitHub for the provenance. With the `.intoto.jsonl` file of the release it needs no
+such answer: add `--bundle quickrest-vX.Y.Z.intoto.jsonl` to the command.
 
 ## What the service is allowed to do
 
