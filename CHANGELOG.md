@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.5] - 2026-12-14
+
+### Security
+
+- **A state or a recovery kit brought in did not have its secrets checked as the page checks each one it is sent.** A storage's secret holds, among others, an SFTP private key; a value of more than one line became more than one line of `rclone.conf`, so an edited export or recovery kit could put a line there that the page never offers — `ssh = …`, which rclone runs as a program — and a storage test then ran it as root. It needed an admin (the import and the recovery need the password, and a second admin with four eyes on), or a gateway taken over, which the design holds should not reach root. Every secret brought in whole is now checked as the page checks one it is sent (printable, within its limit; an rclone storage's within rclone's), the addresses must be ones the page takes, and a value of more than one line is left out of `rclone.conf` even from a vault filled before this, with the file written without it and the fact logged. Found in a review.
+
 ### Fixed
 
 - The documentation site showed a version at its top, and in its list of versions, as soon as its tag was pushed: before the release was built and published, and even when its build failed. The site now asks GitHub which releases are published, as the APT repository does: a tag alone, a draft and a pre-release get no copy of the documentation.
@@ -338,7 +344,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.4...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.5...HEAD
+[0.3.5]: https://github.com/anto294/quickrest/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/anto294/quickrest/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/anto294/quickrest/compare/v0.3.2...v0.3.3
 [0.3.2]: https://github.com/anto294/quickrest/compare/v0.3.1...v0.3.2

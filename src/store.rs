@@ -640,6 +640,23 @@ impl Store {
             return Err(StoreError::Invalid(409, "config_not_empty", Vec::new()));
         }
         let (mut restored, problems) = config::from_json(&bundle["config"]);
+        // Its secrets come in whole: checked as the page checks each one, nothing saved otherwise.
+        let mut refused = brought_secrets_problems(&restored, &bundle["secrets"]);
+        if !check_secret(global_key) {
+            refused.push(Problem::new("key", "secret_invalid", json!({"limit": MAX_SECRET})));
+        }
+        for (id, key) in own_keys {
+            if !check_secret(key) {
+                refused.push(Problem::new(
+                    &format!("keys.{}", crate::text::clip(id, 64)),
+                    "secret_invalid",
+                    json!({"limit": MAX_SECRET}),
+                ));
+            }
+        }
+        if !refused.is_empty() {
+            return Err(StoreError::problems(refused));
+        }
         if paused {
             for plan in &mut restored.plans {
                 plan.enabled = false;
@@ -711,6 +728,11 @@ impl Store {
         let _guard = self.save_lock.lock().await;
         let (restored, secrets, problems) =
             selfbackup::read_document(document).map_err(|code| StoreError::Invalid(400, code, Vec::new()))?;
+        // Its secrets come in whole: checked as the page checks each one, nothing saved otherwise.
+        let refused = brought_secrets_problems(&restored, &secrets);
+        if !refused.is_empty() {
+            return Err(StoreError::problems(refused));
+        }
         let summary = json!({
             "storages": restored.storages.len(),
             "plans": restored.plans.len(),
@@ -1050,6 +1072,76 @@ pub fn fingerprint_of(config: &Config, vault: &Vault, kind: &str, id: &str) -> S
         _ => return String::new(),
     };
     hex::encode(Sha256::digest(data.to_string().as_bytes()))
+}
+
+// ---------------------------
+//   brought_secrets_problems
+// ---------------------------
+/// The problems of the secrets that come in whole, from an imported state or a copy
+/// (secrets.json's own form: Vault::export) or from the configuration's backup in a
+/// repository (the bundle's form: recovery::bundle). They are checked as the page checks
+/// each one it is sent: a value of more than one line would be more than one line of
+/// rclone.conf, where a line the page never offers (an option that runs a program) would
+/// be in force for root. So every text must be printable and within its limit, the
+/// secrets of an rclone storage within rclone's, and the addresses be ones the page takes.
+fn brought_secrets_problems(config: &Config, secrets: &Value) -> Vec<Problem> {
+    let mut problems = Vec::new();
+    // Every text, wherever it is: none may hold a line break or another control character.
+    let mut waiting = vec![(String::from("secrets"), secrets)];
+    while let Some((at, value)) = waiting.pop() {
+        match value {
+            Value::String(text) if !check_rclone_secret(text) => {
+                problems.push(Problem::new(
+                    &crate::text::clip(&at, 200),
+                    "secret_invalid",
+                    json!({"limit": MAX_RCLONE_SECRET}),
+                ));
+            }
+            Value::Object(map) => waiting.extend(map.iter().map(|(key, inner)| (format!("{at}.{key}"), inner))),
+            Value::Array(items) => waiting.extend(items.iter().map(|inner| (format!("{at}[]"), inner))),
+            _ => {}
+        }
+    }
+    // The secrets of a storage that is not rclone's, as the page: MAX_SECRET.
+    for (id, values) in secrets["storages"].as_object().into_iter().flatten() {
+        let rclone = config.storage(id).is_none_or(|s| s.kind == "rclone");
+        for (name, value) in values.as_object().into_iter().flatten() {
+            if value.as_str().is_some_and(|text| !rclone && !check_secret(text)) {
+                problems.push(Problem::new(
+                    &format!(
+                        "secrets.storages.{}.{}",
+                        crate::text::clip(id, 64),
+                        crate::text::clip(name, 64)
+                    ),
+                    "secret_invalid",
+                    json!({"limit": MAX_SECRET}),
+                ));
+            }
+        }
+    }
+    // The addresses: those the page would take (no other scheme, no address of this machine).
+    let mut addresses: Vec<(String, &str)> = Vec::new();
+    addresses.extend(
+        secrets["notify_url"]
+            .as_str()
+            .map(|url| ("secrets.notify_url".to_string(), url)),
+    );
+    for (plan, kept) in secrets["plans"].as_object().into_iter().flatten() {
+        addresses.extend(
+            kept["healthcheck_url"]
+                .as_str()
+                .map(|url| (format!("secrets.plans.{plan}.healthcheck_url"), url)),
+        );
+    }
+    for (plan, url) in secrets["healthchecks"].as_object().into_iter().flatten() {
+        addresses.extend(url.as_str().map(|url| (format!("secrets.healthchecks.{plan}"), url)));
+    }
+    for (at, url) in addresses {
+        if let Some(code) = check_web_url(url) {
+            problems.push(Problem::new(&crate::text::clip(&at, 200), code, Value::Null));
+        }
+    }
+    problems
 }
 
 // ---------------------------
@@ -1582,6 +1674,46 @@ pub mod tests {
         with_password["email_password"] = json!("");
         store.save_settings(&with_password).await.unwrap();
         assert_eq!(store.vault().email_password(), "");
+    }
+
+    /// A state or a copy brought in with a secret of more than one line is refused whole: a
+    /// line break would be a line of rclone.conf the page never offers, in force for root.
+    #[tokio::test]
+    async fn a_brought_in_state_with_a_two_line_secret_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(&dir.path().join("a"));
+        store.set_global_key("global-key-123").await.unwrap();
+        // A copy of a real state, then a secret made two lines in it, as an edited export would.
+        let mut document = store.state_document("h", "manual");
+        document["secrets"]["storages"]["s1"] = json!({"key_pem": "ok\nssh = /bin/sh"});
+        let fresh = store_in(&dir.path().join("b"));
+        let found = codes(fresh.replace_state(&document).await.unwrap_err());
+        assert!(found.contains(&"secret_invalid".to_string()), "{found:?}");
+        assert!(fresh.vault().export()["storages"]["s1"].is_null());
+        // A notification address of another scheme is refused the same way.
+        let mut document = store.state_document("h", "manual");
+        document["secrets"]["notify_url"] = json!("ftp://x/");
+        assert!(
+            codes(store_in(&dir.path().join("c")).replace_state(&document).await.unwrap_err())
+                .iter()
+                .any(|c| c.contains("url"))
+        );
+        // A recovery bundle is checked the same way, keys included.
+        let good = store_in(&dir.path().join("d"));
+        let disk = local_storage(&good, &dir.path().join("d"), "disk").await;
+        plan_on(&good, &dir.path().join("d"), &disk, "one", json!({})).await;
+        let mut bundle = crate::recovery::bundle(&good.config(), &good.vault(), "h");
+        bundle["secrets"]["storages"][&disk] = json!({"pass": "a\nssh = x"});
+        let into = store_in(&dir.path().join("e"));
+        assert!(
+            codes(
+                into.restore_bundle(&bundle, "ok\nnope", &BTreeMap::new(), false)
+                    .await
+                    .unwrap_err()
+            )
+            .iter()
+            .all(|c| c == "secret_invalid")
+        );
     }
 
     #[tokio::test]
