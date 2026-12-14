@@ -106,8 +106,7 @@ impl Engine {
         let retention =
             params.get("retention").and_then(Value::as_bool).unwrap_or(false) && plan.forget && !plan.retention.empty();
         let prune = params.get("prune").and_then(Value::as_bool).unwrap_or(false);
-        let _slot = self.slot(PRUNE, &[&repo.storage], &op.cancel).await?;
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let (_slot, _alone) = self.slot_and_exclusive(PRUNE, &[&repo.storage], &repo.id, &op.cancel).await?;
         self.start(op);
         self.log(
             op,
@@ -180,8 +179,7 @@ impl Engine {
         }
         // A prune or a check typed here keeps to the storage's places, as a queued one does.
         let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
-        let _slot = self.slot(heavy, &[&repo.storage], &op.cancel).await?;
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let (_slot, _alone) = self.slot_and_exclusive(heavy, &[&repo.storage], &repo.id, &op.cancel).await?;
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
         let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
@@ -225,8 +223,7 @@ impl Engine {
             args.push(format!("--read-data-subset={}", repo.check_subset));
         }
         {
-            let _slot = self.slot(CHECK, &[&repo.storage], &op.cancel).await?;
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let (_slot, _alone) = self.slot_and_exclusive(CHECK, &[&repo.storage], &repo.id, &op.cancel).await?;
             self.start(op);
             self.restic(op, &target, &args, None, None).await?;
         }
@@ -618,8 +615,9 @@ impl Engine {
     /// A restore test of the plan's newest snapshot in a repository: see the module's notes.
     pub(super) async fn verify(&self, op: &Operation) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
-        let _slot = self.slot(VERIFY, &[&repo.storage], &op.cancel).await?;
-        let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        let (_slot, _shared) = self
+            .slot_and_shared(VERIFY, &[&repo.storage], &[&repo.id], &op.cancel)
+            .await?;
         self.start(op);
         let tag = format!("--tag={}{}", config::PLAN_TAG_PREFIX, repo.plan);
         let found = self

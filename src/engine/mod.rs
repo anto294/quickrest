@@ -15,7 +15,10 @@
 //!   (of each storage, for a copy between two), then one of settings.max_concurrent, so
 //!   neither a storage nor the host is swamped; a restore or a listing never waits behind
 //!   a long backup. The storage's place is taken first: an operation waiting for a busy
-//!   storage never holds a place another storage's operation could use.
+//!   storage never holds a place another storage's operation could use. Nor is a place held
+//!   while waiting for a repository, or a repository while waiting for a place: an operation
+//!   takes both when both are free (slot_and_shared, slot_and_exclusive), so a backup behind a
+//!   long prune of its own repository leaves the storage's places to the other plans.
 //!
 //! A backup runs: the health check start ping, the "before" hook (its failure stops the
 //! backup), restic backup (retried after retry_delay minutes, up to retries times, unless the
@@ -1145,6 +1148,76 @@ impl Engine {
             }
         }
         Ok(permits)
+    }
+
+    /// The places of a heavy operation if all are free now, without waiting; none for the others.
+    fn try_slot(&self, kind: &str, storages: &[&str]) -> Option<Vec<OwnedSemaphorePermit>> {
+        if !HEAVY.contains(&kind) {
+            return Some(Vec::new());
+        }
+        let mut ids: Vec<&str> = storages.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        let mut semaphores: Vec<Arc<Semaphore>> = ids.iter().map(|id| self.storage_semaphore(id)).collect();
+        semaphores.push(Arc::clone(&lock(&self.slots).1));
+        // All or none: a place taken is given back when another is not free.
+        semaphores
+            .into_iter()
+            .map(|semaphore| semaphore.try_acquire_owned().ok())
+            .collect()
+    }
+
+    /// The locks of these repositories shared if all can be now, without waiting (never ahead of one that waits to hold it alone).
+    fn try_shared(&self, repos: &[&str]) -> Option<Vec<Shared>> {
+        let mut ids: Vec<&str> = repos.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().map(|id| self.repo_lock(id).try_read_owned().ok()).collect()
+    }
+
+    /// The places of a heavy operation and its repositories shared, both or neither: a place is
+    /// never held while a repository is waited for, nor a repository while a place is. What is
+    /// free is taken, what is not is waited for with nothing held, then the other is asked for
+    /// again; whoever holds either always has both, so nothing here can wait in a circle.
+    async fn slot_and_shared(
+        &self,
+        kind: &str,
+        storages: &[&str],
+        repos: &[&str],
+        cancel: &CancellationToken,
+    ) -> OpResult<(Vec<OwnedSemaphorePermit>, Vec<Shared>)> {
+        loop {
+            let permits = self.slot(kind, storages, cancel).await?;
+            if let Some(guards) = self.try_shared(repos) {
+                return Ok((permits, guards));
+            }
+            drop(permits);
+            let guards = self.shared(repos, cancel).await?;
+            if let Some(permits) = self.try_slot(kind, storages) {
+                return Ok((permits, guards));
+            }
+        }
+    }
+
+    /// The places of a heavy operation and its repository held alone, both or neither: see slot_and_shared.
+    async fn slot_and_exclusive(
+        &self,
+        kind: &str,
+        storages: &[&str],
+        repo: &str,
+        cancel: &CancellationToken,
+    ) -> OpResult<(Vec<OwnedSemaphorePermit>, Exclusive)> {
+        loop {
+            let permits = self.slot(kind, storages, cancel).await?;
+            if let Ok(guard) = self.repo_lock(repo).try_write_owned() {
+                return Ok((permits, guard));
+            }
+            drop(permits);
+            let guard = self.exclusive(repo, cancel).await?;
+            if let Some(permits) = self.try_slot(kind, storages) {
+                return Ok((permits, guard));
+            }
+        }
     }
 
     /// The semaphore of a storage, made again when its max_concurrent changed (for the operations from now on).

@@ -412,8 +412,7 @@ impl Engine {
     pub(super) async fn simple(&self, op: &Operation, kind: &str, args: &[&str], record: bool) -> OpResult<()> {
         let (repo, target) = self.repo(&op.repo)?;
         {
-            let _slot = self.slot(kind, &[&repo.storage], &op.cancel).await?;
-            let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let (_slot, _alone) = self.slot_and_exclusive(kind, &[&repo.storage], &repo.id, &op.cancel).await?;
             self.start(op);
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
             self.restic(op, &target, &args, None, None).await?;
