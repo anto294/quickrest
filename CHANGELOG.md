@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.6] - 2026-12-14
+
 ### Added
 
 - Each release carries its signed build provenance as a file too, `quickrest-vX.Y.Z.intoto.jsonl`: `gh attestation verify --bundle` checks a download with it, without asking GitHub for the provenance.
@@ -360,7 +362,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.5...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.6...HEAD
+[0.3.6]: https://github.com/anto294/quickrest/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/anto294/quickrest/compare/v0.3.4...v0.3.5
 [0.3.4]: https://github.com/anto294/quickrest/compare/v0.3.3...v0.3.4
 [0.3.3]: https://github.com/anto294/quickrest/compare/v0.3.2...v0.3.3
