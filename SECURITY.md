@@ -7,7 +7,7 @@
 
 Please do not open a public issue for a vulnerability. Report it privately on GitHub: **Security → Report a vulnerability** in this repository, or directly at <https://github.com/anto294/quickrest/security/advisories/new>.
 
-Say which version, what you did and what happened. A confirmed flaw is fixed in the next release, which names it in the [changelog](CHANGELOG.md), and you are credited there unless you prefer not to be. Please keep it private until that release is out, or for 90 days at most.
+Say which version, what you did and what happened. The maintainer aims to answer a report within 7 days. A confirmed flaw is fixed in the next release, which names it in the [changelog](CHANGELOG.md), and you are credited there unless you prefer not to be. Please keep it private until that release is out, or for 90 days at most.
 
 Only the latest release gets fixes.
 
