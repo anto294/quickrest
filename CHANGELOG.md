@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Each release carries its signed build provenance as a file too, `quickrest-vX.Y.Z.intoto.jsonl`: `gh attestation verify --bundle` checks a download with it, without asking GitHub for the provenance.
+
 ### Fixed
 
 - Listing a path a snapshot does not hold answered with an empty list, as a folder with nothing in it does, and so did listing a file. `GET /api/v1/repos/{repo}/ls` now answers 404 `path_missing` for the first and 400 `path_not_folder` for the second.
