@@ -3,11 +3,15 @@
 
     packaging/docs-site.py OUT [OWNER/REPO]
 
-Each release tag (vX.Y.Z) of the repository gets its own copy of the documentation as it
-was in that release, in OUT/vX.Y.Z/; the working tree (main, in CI) gets OUT/dev/; and the
-newest release is also written at the top of OUT, so the site's address shows the
+Each published release (vX.Y.Z) of the repository gets its own copy of the documentation as
+it was in that release, in OUT/vX.Y.Z/; the working tree (main, in CI) gets OUT/dev/; and
+the newest release is also written at the top of OUT, so the site's address shows the
 documentation of what people install. OUT/versions.html lists them all, and every page
 says which version it describes and links to the others.
+
+Which releases there are is asked of GitHub, not read from the tags: a tag is pushed before
+its release is built and published, and a build that fails leaves a tag with no release. A
+tag alone, a draft and a pre-release get no copy, and are never the top of the site.
 
 What a version holds is read from its own tree (git show TAG:path, never a checkout):
 docs/site.json, when it has one, lists the pages in their sections (Getting started, Guide,
@@ -69,6 +73,13 @@ RELEASE_TAG = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 
 # GitHub's Markdown API.
 MARKDOWN_API = "https://api.github.com/markdown"
+
+# GitHub's list of a repository's releases, a page of RELEASES_PAGE at a time.
+RELEASES_API = "https://api.github.com/repos/{repo}/releases?per_page={size}&page={page}"
+RELEASES_PAGE = 100
+
+# The most pages of releases read: more means an answer that never ends, not a repository.
+RELEASES_PAGES_MAX = 50
 
 # A page's name in the site: lowercase letters, digits and dashes.
 PAGE_NAME = re.compile(r"^[a-z0-9][a-z0-9-]*$")
@@ -203,6 +214,40 @@ def sections_of(tree: Tree) -> list[tuple[str, list[dict]]]:
 
 
 # ---------------------------
+#   github
+# ---------------------------
+def github(url: str, token: str, body: bytes | None, what: str) -> bytes:
+    """GitHub's answer to a request of its API: a POST of body when given, else a GET; with token when not empty.
+
+    Tried three times, since a secondary rate limit says to wait. When the answer cannot be
+    had the run ends, and the message says what GitHub could not do (what).
+    """
+    headers = {
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "quickrest-docs-site",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
+    for attempt in range(3):
+        request = urllib.request.Request(url, data=body, headers=headers, method="GET" if body is None else "POST")
+        try:
+            with urllib.request.urlopen(request, timeout=60) as answer:
+                return answer.read()
+        except urllib.error.HTTPError as err:
+            # A secondary rate limit says to wait; anything else is final.
+            if err.code not in (403, 429, 502, 503) or attempt == 2:
+                sys.exit(f"docs-site: GitHub could not {what}: HTTP {err.code} {err.reason}")
+        except urllib.error.URLError as err:
+            if attempt == 2:
+                sys.exit(f"docs-site: GitHub could not be reached: {err.reason}")
+        time.sleep(20 * (attempt + 1))
+    sys.exit(f"docs-site: GitHub could not {what}")
+
+
+# ---------------------------
 #   Renderer
 # ---------------------------
 class Renderer:
@@ -226,32 +271,11 @@ class Renderer:
             self.done[key] = kept.read_text()
             return self.done[key]
         body = json.dumps({"text": text, "mode": "markdown", "context": self.repo}).encode()
-        headers = {
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "User-Agent": "quickrest-docs-site",
-            "X-GitHub-Api-Version": "2022-11-28",
-        }
-        if self.token:
-            headers["Authorization"] = f"Bearer {self.token}"
-        for attempt in range(3):
-            request = urllib.request.Request(MARKDOWN_API, data=body, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(request, timeout=60) as answer:
-                    self.done[key] = answer.read().decode()
-                self.asked += 1
-                if kept is not None:
-                    kept.write_text(self.done[key])
-                return self.done[key]
-            except urllib.error.HTTPError as err:
-                # A secondary rate limit says to wait; anything else is final.
-                if err.code not in (403, 429, 502, 503) or attempt == 2:
-                    sys.exit(f"docs-site: GitHub could not render the Markdown: HTTP {err.code} {err.reason}")
-            except urllib.error.URLError as err:
-                if attempt == 2:
-                    sys.exit(f"docs-site: GitHub could not be reached: {err.reason}")
-            time.sleep(20 * (attempt + 1))
-        sys.exit("docs-site: GitHub could not render the Markdown")
+        self.done[key] = github(MARKDOWN_API, self.token, body, "render the Markdown").decode()
+        self.asked += 1
+        if kept is not None:
+            kept.write_text(self.done[key])
+        return self.done[key]
 
 
 # ---------------------------
@@ -548,10 +572,40 @@ def write_version(
 # ---------------------------
 #   releases
 # ---------------------------
-def releases(root: Path) -> list[str]:
-    """The release tags of the repository, newest first."""
-    tags = [t for t in git(root, "tag", "--list", "v*").split() if RELEASE_TAG.match(t)]
+def releases(root: Path, days: dict[str, str]) -> list[str]:
+    """The tags of the releases that are out (published's answer) and that the repository here has, newest first."""
+    tags = [t for t in git(root, "tag", "--list", "v*").split() if RELEASE_TAG.match(t) and t in days]
     return sorted(tags, key=lambda t: tuple(int(n) for n in RELEASE_TAG.match(t).groups()), reverse=True)
+
+
+# ---------------------------
+#   published
+# ---------------------------
+def published(repo: str, token: str) -> dict[str, str]:
+    """The final releases of repo that GitHub shows as published: {tag: the day it was published}.
+
+    A draft (the release workflow opens one, for a person to publish) and a pre-release are
+    left out, as the APT repository leaves them out.
+    """
+    days: dict[str, str] = {}
+    for page in range(1, RELEASES_PAGES_MAX + 1):
+        url = RELEASES_API.format(repo=repo, size=RELEASES_PAGE, page=page)
+        try:
+            listed = json.loads(github(url, token, None, "list the releases"))
+        except ValueError:
+            sys.exit("docs-site: GitHub's list of the releases cannot be read")
+        if not isinstance(listed, list):
+            sys.exit("docs-site: GitHub's list of the releases cannot be read")
+        for release in listed:
+            if not isinstance(release, dict):
+                continue
+            tag, day = release.get("tag_name"), release.get("published_at")
+            final = not release.get("draft") and not release.get("prerelease")
+            if final and isinstance(tag, str) and isinstance(day, str) and RELEASE_TAG.match(tag):
+                days[tag] = day[:10]
+        if len(listed) < RELEASES_PAGE:
+            return days
+    sys.exit("docs-site: GitHub's list of the releases does not end")
 
 
 # ---------------------------
@@ -574,9 +628,9 @@ def main() -> None:
     renderer = Renderer(repo, os.environ.get("GH_TOKEN", ""), cache)
     dev_version = re.search(r'^version = "([^"]+)"', (root / "Cargo.toml").read_text(), re.MULTILINE).group(1)
     versions = [Version(Tree(root, None), f"dev ({dev_version}+)", "dev", "")]
-    for tag in releases(root):
-        released = git(root, "log", "-1", "--format=%cs", tag).strip()
-        versions.append(Version(Tree(root, tag), tag.removeprefix("v"), tag, released))
+    days = published(repo, renderer.token)
+    for tag in releases(root, days):
+        versions.append(Version(Tree(root, tag), tag.removeprefix("v"), tag, days[tag]))
     latest = versions[1] if len(versions) > 1 else None
     # The top of the site: the latest release, else the development version.
     top_source = latest or versions[0]
