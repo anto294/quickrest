@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The beating dot of a running operation no longer jumps every few seconds: a row drawn again on each status started its beat from the first frame; every endless animation now keeps to the page's clock.
+
 ## [0.3.6] - 2026-12-14
 
 ### Added
