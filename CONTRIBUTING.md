@@ -81,4 +81,4 @@ the page writes them, and give defaults and limits as the code has them.
 
 ## Review
 
-Every pull request is reviewed before it is merged, and CI must pass. Expect questions about what a change does when something goes wrong: a storage that is gone, a disk that is full, a request from someone without the role.
+Every pull request is reviewed before it is merged, and CI must pass. Who reviews and decides is in [the governance page](docs/project/governance.md). Expect questions about what a change does when something goes wrong: a storage that is gone, a disk that is full, a request from someone without the role.

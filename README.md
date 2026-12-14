@@ -150,7 +150,7 @@ them, and how to verify a download: [Install](docs/getting-started/install.md). 
 | **Administration** | [People, sign-in, tokens](docs/admin/people-and-sign-in.md) · [Safeguards](docs/admin/safeguards.md) · [Keys and recovery](docs/admin/keys-and-recovery.md) · [Network and HTTPS](docs/admin/network-and-https.md) · [Configuration as code](docs/admin/config-as-code.md) · [Updates](docs/admin/updates.md) · [Troubleshooting](docs/admin/troubleshooting.md) |
 | **Reference** | [Environment variables](docs/reference/environment.md) · [Command line](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [Metrics, webhooks, hooks](docs/reference/integrations.md) · [Files and paths](docs/reference/files.md) · [Limits and defaults](docs/reference/limits.md) |
 | **Internals** | [Architecture](docs/internals/architecture.md) · [Security model](SECURITY.md) · [Decisions](docs/internals/decisions.md) |
-| **Project** | [Roadmap](docs/project/roadmap.md) · [Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md) |
+| **Project** | [Roadmap](docs/project/roadmap.md) · [Governance](docs/project/governance.md) · [Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md) |
 
 ## Contributing
 
