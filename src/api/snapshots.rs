@@ -129,7 +129,10 @@ pub(super) fn snapshot_and_path(query: &HashMap<String, String>) -> Result<(Stri
 // ---------------------------
 //   get_ls
 // ---------------------------
-/// The entries of one folder of a snapshot (not deeper), at most LS_LIMIT.
+/// The entries of one folder of a snapshot (not deeper), at most LS_LIMIT. A path the snapshot
+/// does not hold is `path_missing`, and one that is not a folder `path_not_folder`: restic
+/// prints nothing for the first and the entry alone for the second, and an empty list would say
+/// of both "a folder with nothing in it".
 pub(super) async fn get_ls(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -146,6 +149,9 @@ pub(super) async fn get_ls(
     };
     let mut entries: Vec<Value> = Vec::new();
     let mut truncated = false;
+    // The kind of the path itself, which restic prints before what it holds: none when the
+    // snapshot does not hold the path.
+    let mut own: Option<String> = None;
     let mut on_json = |data: &Value| {
         if data.get("struct_type").and_then(Value::as_str) != Some("node") && data.get("type").is_none() {
             return;
@@ -154,6 +160,7 @@ pub(super) async fn get_ls(
             return;
         };
         if node_path == path {
+            own = Some(data.get("type").and_then(Value::as_str).unwrap_or_default().to_string());
             return;
         }
         if entries.len() >= LS_LIMIT {
@@ -193,6 +200,14 @@ pub(super) async fn get_ls(
         Ok(outcome) if outcome.exit_code == EXIT_OK => {}
         Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
         Err(err) => return restic_error(&err.code, &err.text),
+    }
+    // The root has no entry of its own: every snapshot has one.
+    if path != "/" {
+        match own.as_deref() {
+            None => return error(404, "path_missing"),
+            Some("dir") => {}
+            Some(_) => return error(400, "path_not_folder"),
+        }
     }
     entries.sort_by_key(|e| (e["type"] != "dir", e["name"].as_str().unwrap_or_default().to_lowercase()));
     Json(json!({"path": path, "entries": entries, "truncated": truncated})).into_response()

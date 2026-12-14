@@ -533,6 +533,21 @@ async fn repositories_plans_and_operations() {
     .await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
     assert_eq!(parsed(&body)["entries"][0]["name"], "f.txt");
+    // A path the snapshot does not hold, and a file, are not "a folder with nothing in it".
+    for (path, status, code) in [
+        (format!("{data}/nope"), 404, "path_missing"),
+        (format!("{data}/f.txt"), 400, "path_not_folder"),
+    ] {
+        let (got, _, body) = call(
+            socket,
+            "GET",
+            &format!("/api/v1/repos/{id}/ls?snapshot={snapshot}&path={path}"),
+            &[],
+            "",
+        )
+        .await;
+        assert_eq!((got, parsed(&body)["error"].as_str()), (status, Some(code)), "{path}");
+    }
     assert_eq!(
         call(socket, "GET", &format!("/api/v1/repos/{id}/ls?snapshot=-x"), &[], "")
             .await

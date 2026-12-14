@@ -153,7 +153,7 @@ their repositories' snapshots and operations, and nothing else.
 | `POST /api/v1/repos/{repo}/snapshots/adopt` | A, P | make imported snapshots the plan's |
 | `POST /api/v1/repos/{repo}/maintain` | A, P | maintenance of an append-only storage, with a login that may delete |
 | `POST /api/v1/repos/{repo}/key` | A, P | change its key |
-| `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot |
+| `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot (404 `path_missing` when the snapshot does not hold the path, 400 `path_not_folder` when it is a file) |
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
 | `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar` |
