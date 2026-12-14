@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The documentation site showed a version at its top, and in its list of versions, as soon as its tag was pushed: before the release was built and published, and even when its build failed. The site now asks GitHub which releases are published, as the APT repository does: a tag alone, a draft and a pre-release get no copy of the documentation.
+
 ## [0.3.4] - 2026-12-13
 
 ### Added
