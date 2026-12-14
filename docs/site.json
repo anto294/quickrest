@@ -61,6 +61,7 @@
       "title": "Project",
       "pages": [
         {"file": "docs/project/roadmap.md", "page": "roadmap", "title": "Roadmap"},
+        {"file": "docs/project/governance.md", "page": "governance", "title": "Governance"},
         {"file": "CONTRIBUTING.md", "page": "contributing", "title": "Contributing"},
         {"file": "CHANGELOG.md", "page": "changelog", "title": "Changes"}
       ]

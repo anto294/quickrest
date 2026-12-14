@@ -7,6 +7,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - Each release carries its signed build provenance as a file too, `quickrest-vX.Y.Z.intoto.jsonl`: `gh attestation verify --bundle` checks a download with it, without asking GitHub for the provenance.
+- A governance page in the documentation: who decides, the roles, who has access to what, how access would be given to someone else and how the project's one secret is kept.
+
+### Changed
+
+- `SECURITY.md` says how soon the maintainer aims to answer a vulnerability report: within 7 days.
 
 ### Fixed
 

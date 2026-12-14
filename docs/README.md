@@ -54,6 +54,7 @@ Everything about QuickRest, by what you want to do. New here? Read
 | [Security model](../SECURITY.md) | reporting a vulnerability; every protection and its limits |
 | [Decisions](internals/decisions.md) | why things are the way they are |
 | [Roadmap](project/roadmap.md) | what is done and what comes next |
+| [Governance](project/governance.md) | who decides, who has access to what, how the project's secrets are kept |
 | [Contributing](../CONTRIBUTING.md) | how to propose a change and what it must meet |
 | [Changes](../CHANGELOG.md) | every release |
 
