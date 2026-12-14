@@ -81,7 +81,7 @@ Providers are shown with their own logos where an openly licensed copy exists: `
 
 ## Concurrency limits per storage and global
 
-Storages differ: a local disk takes several backups at once, a small S3 bucket or a slow link only one. Each storage has its own maximum of plans at once, and the node has a global one; a plan starts only when both have room. Operations of the same plan never run together, so restic's locks never fight.
+Storages differ: a local disk takes several backups at once, a small S3 bucket or a slow link only one. Each storage has its own maximum of plans at once, and the node has a global one; a plan starts only when both have room. Operations of the same plan never run together, so restic's locks never fight. A place is never held while a repository is waited for, nor a repository while a place is: an operation takes both when both are free, and waits for whichever is not with nothing in hand. Until 0.3.5 a place was taken first and kept: a backup queued behind a long prune of its own repository held one of the storage's places for as long as the prune ran, and with two places and that prune holding the other, every other plan on the storage waited too. It was seen on a real install, where a backup of one plan waited over an hour behind another plan's maintenance.
 
 ## Interrupted backups resume, at most three times
 

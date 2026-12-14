@@ -1501,6 +1501,77 @@ async fn retries_and_cancels() {
     ));
 }
 
+/// An operation waiting for its repository holds no place of the storage: with one place
+/// only, another plan's backup runs while the first waits behind what holds its repository.
+#[tokio::test]
+async fn waiting_for_a_repository_holds_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let disk = store.config().repo(&plan).unwrap().storage.clone();
+    let mut document = serde_json::to_value(store.config().storage(&disk).unwrap()).unwrap();
+    document["max_concurrent"] = json!(1);
+    store.save_storage(Some(&disk), &document).await.unwrap();
+    let other = plan_on(&store, dir.path(), &disk, "other", json!({"name": "Other"})).await;
+    let other_repo = store.config().repo(&other.id).unwrap().clone();
+    let init = engine
+        .restic
+        .run(
+            &store.target(&other_repo, None).unwrap(),
+            &["init".into()],
+            None,
+            None,
+            None,
+            false,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(init.exit_code, 0);
+    // The first plan's repository is held alone, as a long prune holds it.
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let waiting = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(waiting.status(), QUEUED);
+    // The storage's one place is free for the other plan, and for a check of its repository.
+    for kind in [BACKUP, CHECK] {
+        let plan = (kind == BACKUP).then_some(other.id.as_str());
+        let ran = tokio::time::timeout(Duration::from_secs(30), run(&engine, kind, &other_repo.id, plan, Value::Null))
+            .await
+            .expect("the place was held by the backup that waits for its repository");
+        assert_eq!(ran.status(), SUCCESS, "{kind}: {:?}", ran.error_code());
+    }
+    assert_eq!(waiting.status(), QUEUED);
+    // Its repository free again, the one that waited runs.
+    drop(held);
+    tokio::time::timeout(Duration::from_secs(30), waiting.finished())
+        .await
+        .expect("the backup that waited never ran");
+    assert_eq!(waiting.status(), SUCCESS, "{:?}", waiting.error_code());
+    // And the other way: a place waited for holds no repository. The place taken, a backup
+    // waits for it; its repository can still be held alone meanwhile.
+    let place = engine.slot(BACKUP, &[&disk], &CancellationToken::new()).await.unwrap();
+    let waiting = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(waiting.status(), QUEUED);
+    assert!(
+        engine.repo_lock(&repo).try_write_owned().is_ok(),
+        "a repository held while waiting for a place"
+    );
+    drop(place);
+    tokio::time::timeout(Duration::from_secs(30), waiting.finished())
+        .await
+        .expect("the backup that waited for a place never ran");
+    assert_eq!(waiting.status(), SUCCESS, "{:?}", waiting.error_code());
+    engine.stop().await;
+}
+
 /// A plan kept forever refuses its retention run by hand: the counts it keeps for a
 /// change of mind are never applied.
 #[tokio::test]

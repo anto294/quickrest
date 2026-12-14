@@ -306,6 +306,11 @@ def main():
             return
         base = folder / "data" / snap["id"] / pos[1].lstrip("/")
         out({**snap, "struct_type": "snapshot"})
+        # As restic does: the path itself first when the snapshot holds it (the root has no entry
+        # of its own), then what a folder holds; nothing for a path that is not there.
+        if pos[1].strip("/") and (base.is_dir() or base.is_file()):
+            kind = "dir" if base.is_dir() else "file"
+            out({"name": base.name, "type": kind, "path": "/" + pos[1].strip("/"), "size": base.stat().st_size if kind == "file" else None, "struct_type": "node"})
         if base.is_dir():
             for entry in sorted(base.iterdir()):
                 inner = "/" + str(entry.relative_to(folder / "data" / snap["id"]))

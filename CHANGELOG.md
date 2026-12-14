@@ -4,6 +4,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- Listing a path a snapshot does not hold answered with an empty list, as a folder with nothing in it does, and so did listing a file. `GET /api/v1/repos/{repo}/ls` now answers 404 `path_missing` for the first and 400 `path_not_folder` for the second.
+- The dashboard counted its days back 24 hours at a time. Looked at in the first hour of the day after the clocks go forward, the day of the change was missing from the squares and from the sizes, with its backups; in the last hour of the day the clocks go back, the oldest day was. The days are now counted on the calendar.
+- An operation waiting for its repository held one of its storage's places meanwhile. A backup queued behind a long prune or console command on its own repository kept a place for as long as that ran, so on a storage with two places (the default for all but a local folder) the backups of the other plans waited too. A place and a repository are now taken together, when both are free; neither is held while the other is waited for.
+
 ## [0.3.5] - 2026-12-14
 
 ### Security

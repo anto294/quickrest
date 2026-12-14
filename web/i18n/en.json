@@ -594,6 +594,8 @@
   "error.password_mismatch": "The passwords differ.",
   "error.password_too_short": "At least {min} characters.",
   "error.path_invalid": "Not a valid path.",
+  "error.path_missing": "This path is not in the backup.",
+  "error.path_not_folder": "This is a file, not a folder.",
   "error.path_outside_roots": "Outside the allowed folders.",
   "error.path_unreadable": "The folder cannot be read.",
   "error.paths_missing": "None of the folders exists.",

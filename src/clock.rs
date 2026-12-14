@@ -71,6 +71,26 @@ pub fn day_before(date: Date) -> Date {
 }
 
 // ---------------------------
+//   last_days
+// ---------------------------
+/// The dates of the last days in a zone, as "YYYY-MM-DD", oldest first, the day of the
+/// timestamp last. Counted on the calendar: where the hour changes a day lasts 23 or 25
+/// hours, so a day's worth of seconds back from just after midnight, or from just before it,
+/// lands two dates away or on the same one. None outside the dates the library knows.
+pub fn last_days(zone: &TimeZone, at: i64, days: i64) -> Vec<String> {
+    let Some(mut date) = local_in(zone, at).map(|moment| moment.date()) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    for _ in 0..days {
+        found.push(date.to_string());
+        date = day_before(date);
+    }
+    found.reverse();
+    found
+}
+
+// ---------------------------
 //   local_text
 // ---------------------------
 /// A timestamp as a local date and time in a strftime format ("%Y-%m-%d %H:%M"); None
@@ -185,6 +205,27 @@ mod tests {
         assert_eq!(twice - once, 3600, "the earlier 02:30, at +02:00");
         assert_eq!(day_after(Date::new(2032, 2, 28).unwrap()), Date::new(2032, 2, 29).unwrap());
         assert_eq!(day_before(Date::new(2030, 3, 1).unwrap()), Date::new(2030, 2, 28).unwrap());
+    }
+
+    #[test]
+    fn the_last_days_are_counted_on_the_calendar() {
+        let rome = TimeZone::get("Europe/Rome").unwrap();
+        // 2030-03-31 lasts 23 hours in Rome: at 00:30 of the day after, 24 hours back is the 30th.
+        let after = local_stamp(&rome, Date::new(2030, 4, 1).unwrap(), 0, 30).unwrap();
+        assert_eq!(
+            local_in(&rome, after - 86400).unwrap().date(),
+            Date::new(2030, 3, 30).unwrap()
+        );
+        assert_eq!(last_days(&rome, after, 3), ["2030-03-30", "2030-03-31", "2030-04-01"]);
+        // 2030-10-27 lasts 25 hours: at 23:30, 24 hours back is still the 27th.
+        let late = local_stamp(&rome, Date::new(2030, 10, 27).unwrap(), 23, 30).unwrap();
+        assert_eq!(
+            local_in(&rome, late - 86400).unwrap().date(),
+            Date::new(2030, 10, 27).unwrap()
+        );
+        assert_eq!(last_days(&rome, late, 3), ["2030-10-25", "2030-10-26", "2030-10-27"]);
+        assert_eq!(last_days(&rome, late, 400).len(), 400);
+        assert!(last_days(&rome, late, 0).is_empty());
     }
 
     #[test]

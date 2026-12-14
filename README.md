@@ -18,6 +18,7 @@
 [![CI](https://github.com/anto294/quickrest/actions/workflows/ci.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/ci.yml)
 [![CodeQL](https://github.com/anto294/quickrest/actions/workflows/codeql.yml/badge.svg)](https://github.com/anto294/quickrest/actions/workflows/codeql.yml)
 [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/anto294/quickrest?label=openssf%20scorecard)](https://scorecard.dev/viewer/?uri=github.com/anto294/quickrest)
+[![OpenSSF Best Practices](https://img.shields.io/cii/summary/18153?label=openssf%20best%20practices)](https://www.bestpractices.dev/projects/18153)
 [![GitHub stars](https://img.shields.io/github/stars/anto294/quickrest?style=social)](https://github.com/anto294/quickrest/stargazers)
 
 Secure backups with [restic](https://restic.net) and [rclone](https://rclone.org), run from a

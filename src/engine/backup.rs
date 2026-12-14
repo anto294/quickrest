@@ -142,8 +142,9 @@ impl Engine {
                 } else {
                     Some(self.download(op, plan).await?)
                 };
-                let _slot = self.slot(BACKUP, &[&repo.storage], &op.cancel).await?;
-                let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+                let (_slot, _shared) = self
+                    .slot_and_shared(BACKUP, &[&repo.storage], &[&repo.id], &op.cancel)
+                    .await?;
                 self.start(op);
                 op.phase("backup");
                 self.backup_once(op, plan, repo, target, copy).await
@@ -493,8 +494,14 @@ impl Engine {
                 replica_target.low_priority = plan.low_priority;
                 self.wake(op, &replica.storage).await;
                 {
-                    let _slot = self.slot(BACKUP, &[&repo.storage, &replica.storage], &op.cancel).await?;
-                    let _shared = self.shared(&[&repo.id, &replica.id], &op.cancel).await?;
+                    let (_slot, _shared) = self
+                        .slot_and_shared(
+                            BACKUP,
+                            &[&repo.storage, &replica.storage],
+                            &[&repo.id, &replica.id],
+                            &op.cancel,
+                        )
+                        .await?;
                     let conflict: Vec<&String> = replica_target
                         .env
                         .iter()
