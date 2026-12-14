@@ -363,6 +363,10 @@ impl Rclone {
     ) -> Result<(), RcloneError> {
         let kept = self.tokens();
         let mut text = String::new();
+        // A value of more than one line would be more lines of the file, an option the page
+        // never offers among them: never written. Every way in refuses one, so only a vault
+        // filled before it did can hold one; the file is written without it, and then said.
+        let mut left_out: Vec<String> = Vec::new();
         for remote in remotes {
             let mut section: BTreeMap<String, String> = remote.options.clone();
             section.insert("type".into(), remote.kind.clone());
@@ -394,6 +398,10 @@ impl Rclone {
             }
             let _ = writeln!(text, "[{}]", remote.name);
             for (key, value) in section {
+                if !crate::text::printable(&key) || !crate::text::printable(&value) {
+                    left_out.push(format!("{} {key}", remote.name));
+                    continue;
+                }
                 let _ = writeln!(text, "{key} = {value}");
             }
             text.push('\n');
@@ -406,7 +414,18 @@ impl Rclone {
         tokio::task::spawn_blocking(move || storage::write_atomic(&conf, &bytes))
             .await
             .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))?
-            .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))
+            .map_err(|err| RcloneError::new(err.to_string(), "save_failed"))?;
+        if left_out.is_empty() {
+            Ok(())
+        } else {
+            Err(RcloneError::new(
+                format!(
+                    "values of more than one line left out of rclone.conf: {}",
+                    left_out.join(", ")
+                ),
+                "secret_invalid",
+            ))
+        }
     }
 
     /// The OAuth token of each remote in the current file (rclone may have refreshed them).
@@ -854,6 +873,22 @@ pub mod tests {
         rclone.write(&[pinned], &BTreeMap::new(), &BTreeSet::new()).await.unwrap();
         let own = std::fs::read_to_string(&rclone.conf).unwrap();
         assert_eq!(own, "[pinned]\nhost_keys = ssh-ed25519 AAAA\ntype = sftp\n\n");
+        // A value of more than one line (a vault filled before the checks) is left out of the
+        // file, and the write says so: never a line of rclone.conf the page does not offer.
+        let mut sneaky = BTreeMap::new();
+        sneaky.insert(
+            "bbbb2222".to_string(),
+            [("key_pem".to_string(), "ok\nssh = /bin/sh".to_string())]
+                .into_iter()
+                .collect(),
+        );
+        let err = rclone
+            .write(&[remote("bbbb2222", "nas", "sftp")], &sneaky, &BTreeSet::new())
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "secret_invalid");
+        let written = std::fs::read_to_string(&rclone.conf).unwrap();
+        assert!(!written.contains("ssh ="), "{written}");
         // rclone refreshed the token: a write keeps it unless the page set a new one.
         std::fs::write(&rclone.conf, text.replace("{\"a\":1}", "{\"a\":2}")).unwrap();
         rclone.write(&remotes, &secrets, &BTreeSet::new()).await.unwrap();

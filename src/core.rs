@@ -431,7 +431,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     let parts = Arc::clone(&core.parts);
     if parts.store.broken().is_none() {
         if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
-            logs.add(SOURCE_QUICKREST, &format!("ERROR: cannot write rclone.conf: {}", err.code));
+            logs.add(SOURCE_QUICKREST, &format!("ERROR: rclone.conf: {} ({})", err.text, err.code));
         }
         let store = Arc::clone(&parts.store);
         if let Ok(Err(err)) = tokio::task::spawn_blocking(move || store.write_certs()).await {
