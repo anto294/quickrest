@@ -566,6 +566,19 @@ function watchAlerts() {
   });
 }
 
+// Keep every endless animation (the dot of a running badge, a bar that sweeps, a spinner) on
+// the page's clock. A view redraws its rows on each status, and the new dot would start again
+// from its first frame, a jump from the faint middle of a beat to full; on the page's clock
+// it goes on where the one it replaces was. Under less motion nothing is endless: no change.
+function watchSteps() {
+  new MutationObserver(() => {
+    for (const animation of document.getAnimations()) {
+      if (animation.startTime === 0 || !animation.effect || animation.effect.getTiming().iterations !== Infinity) continue;
+      animation.startTime = 0;
+    }
+  }).observe(document.body, { childList: true, subtree: true });
+}
+
 // ---------------------------
 //   Start
 // ---------------------------
@@ -601,6 +614,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     document.getElementById("menu").setAttribute("aria-expanded", String(open));
   });
   watchAlerts();
+  watchSteps();
   watchPaletteKey();
   watchShortcuts();
   document.body.classList.toggle("compact", savedDensity() === "compact");

@@ -1068,7 +1068,6 @@ button.menu {
 }
 
 #banners .banner {
-  flex-wrap: wrap;
   align-items: flex-start;
 }
 
@@ -1171,6 +1170,12 @@ button.menu {
 /* A choice of a few among fields: as wide as its choices, not as the column. */
 .field > .segmented {
   align-self: flex-start;
+}
+
+/* A button with long words takes a second line on a phone, inside its field. */
+.field > .actions > button {
+  max-width: 100%;
+  white-space: normal;
 }
 
 .tiles {
@@ -1284,6 +1289,7 @@ dl.facts dd {
    --------------------------- */
 .banner {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 0.7rem;
   padding: 0.65rem 0.9rem;
@@ -1292,8 +1298,11 @@ dl.facts dd {
   background: var(--info-bg);
 }
 
+/* The text may be narrower than its longest word (a setting with its path), which then
+   breaks inside the box; buttons with no room beside it go under it. */
 .banner > p {
-  flex: 1;
+  flex: 1 1 10rem;
+  min-width: 0;
   white-space: pre-line;
 }
 
@@ -3463,6 +3472,12 @@ button.tag:hover {
   display: flex;
   flex-direction: column;
   gap: 0.6rem;
+}
+
+/* Under a list of files its own line is enough: none under the last row. */
+.table-scroll:has(+ .restore-box) tr:last-child,
+.table-scroll:has(+ .restore-box) tr:last-child td {
+  border-bottom: 0;
 }
 
 .folder-field {

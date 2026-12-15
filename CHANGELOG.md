@@ -4,6 +4,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- The beating dot of a running operation no longer jumps every few seconds: a row drawn again on each status started its beat from the first frame; every endless animation now keeps to the page's clock.
+- On a phone a notice keeps its text inside its box, even with a long setting or path in it (the line that opens a restore over files was cut off); the dry run's button stays inside its field, and a snapshot's files no longer end with two lines.
+
 ## [0.3.6] - 2026-12-14
 
 ### Added
