@@ -6,8 +6,10 @@
 #   sudo sh get.sh             # the latest release
 #   sudo sh get.sh v1.2.3      # a given one
 #
-# The tarball must match SHA256SUMS of the same release. When the GitHub CLI is
-# present, its build provenance is checked too (gh attestation verify).
+# The tarball must match SHA256SUMS of the same release: it arrived whole. Where a recent
+# GitHub CLI (gh; no login needed) is installed, the release's signed build provenance is
+# checked too: the project's own workflow built this file from this tag. Without it the
+# script says that this was not checked.
 set -eu
 
 REPO=anto294/quickrest
@@ -46,10 +48,20 @@ curl -fsSL -o "$work/$name.tar.gz" "$base/$name.tar.gz"
 curl -fsSL -o "$work/SHA256SUMS" "$base/SHA256SUMS"
 (cd "$work" && grep " $name.tar.gz\$" SHA256SUMS | sha256sum -c --quiet -) \
     || die "the checksum does not match: nothing installed"
-if command -v gh >/dev/null 2>&1; then
-    gh attestation verify "$work/$name.tar.gz" --repo "$REPO" >/dev/null \
+if command -v gh >/dev/null 2>&1 && gh attestation verify --help 2>/dev/null | grep -q -- --source-ref; then
+    # The provenance is a file of the release (0.3.1 and later), so gh needs no login. Without
+    # that file gh asks GitHub for it: a release that lost it is never taken as checked.
+    provenance="$work/quickrest-$version.intoto.jsonl"
+    set -- --repo "$REPO" --source-ref "refs/tags/$version" \
+        --signer-workflow "$REPO/.github/workflows/release.yml"
+    if curl -fsSL -o "$provenance" "$base/quickrest-$version.intoto.jsonl" 2>/dev/null; then
+        set -- "$@" --bundle "$provenance"
+    fi
+    gh attestation verify "$work/$name.tar.gz" "$@" >/dev/null \
         || die "the build provenance does not verify: nothing installed"
-    say "Build provenance verified."
+    say "Checksum and signed build provenance verified."
+else
+    say "Checksum verified. The signed build provenance was not checked: that needs a recent GitHub CLI (gh)."
 fi
 tar -xzf "$work/$name.tar.gz" -C "$work"
 "$work/$name/install.sh"

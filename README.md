@@ -37,7 +37,7 @@ copy per release, or in [docs/](docs/README.md).
 ## What it does
 
 - **Install and go:** restic and rclone are built from source and shipped inside QuickRest
-  (APT repository, `.deb`, `.rpm`, Arch, tarball, container).
+  (install script, container, `.deb`, `.rpm`, Arch, APT repository).
 - **Storages**: local folders, USB disks, REST servers and every rclone backend (SFTP, S3, B2,
   Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow.
   A **green dot** marks what was tested successfully. → [Storages](docs/guide/storages.md)
@@ -113,31 +113,23 @@ What the core may read and write is set by the environment, never by the page:
 
 ## Install
 
-On Ubuntu, Debian and their derivatives, from the APT repository:
+On any Linux with systemd (bare metal, VM, LXC; x86_64 or aarch64), with the install script:
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://anto294.github.io/quickrest/quickrest.asc | sudo tee /etc/apt/keyrings/quickrest.asc >/dev/null
-sudo tee /etc/apt/sources.list.d/quickrest.sources >/dev/null <<SOURCES
-Types: deb
-URIs: https://anto294.github.io/quickrest
-Suites: noble
-Components: main
-Signed-By: /etc/apt/keyrings/quickrest.asc
-SOURCES
-sudo apt update && sudo apt install quickrest
+curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
+less get.sh          # read it first
+sudo sh get.sh       # install, or update to the latest release
 ```
 
-The packages hold static binaries, so suite `noble` serves Debian and Ubuntu alike. The
-repository's key, used for nothing else, is
-`2269 7376 3BE7 B048 5CCC  4F7D 93A1 53B8 D27A 46D4` (check it with
-`gpg --show-keys /etc/apt/keyrings/quickrest.asc`).
+It downloads the latest release, checks its checksum and, where a recent GitHub CLI (`gh`) is
+installed, the signed build provenance, then installs it. **Run the same command to update:**
+the settings and the data stay.
 
 The install prints the address (`https://<machine>:28470`) and a one-time setup code. Then
 follow [First steps](docs/getting-started/first-steps.md).
 
-Other ways: `.deb`, `.rpm` and Arch packages, a tarball with `get.sh` for any distribution with
-systemd (bare metal, VM, LXC), the container `ghcr.io/anto294/quickrest`, or from source. All of
+Other ways: the container `ghcr.io/anto294/quickrest`, `.deb`, `.rpm` and Arch packages, an APT
+repository for Ubuntu and Debian as an extra, or from source. All of
 them, and how to verify a download: [Install](docs/getting-started/install.md). Every setting of
 `/etc/quickrest/env`: [Environment variables](docs/reference/environment.md).
 
