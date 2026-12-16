@@ -10,16 +10,33 @@ Thank you for helping. QuickRest runs as root and holds the keys of people's bac
 
 Changes come as pull requests against `main`. By sending one you agree that it is published under the project's license, [GPL-3.0-or-later](LICENSE).
 
+## Every change is validated
+
+QuickRest is released and in use, so this holds for every change, however small (a line of CSS, a text, a dependency), and for everyone: the maintainer, a contributor, and whoever works with an AI assistant, who answers for what it wrote.
+
+1. **Show the problem first.** A check fails before the change and passes after it. Try it on the old code: a test that never failed proves nothing.
+2. **Leave the check behind.** It goes into the repository as a test, so that CI runs it on every later change. When something cannot be tested that way, the pull request says why and how it was looked at.
+3. **Run everything**, not only the tests that look related: formatting, lint, `cargo test`, and the whole end-to-end suite.
+4. **Look at the page where people use it**: a phone and a desktop, the light and the dark theme, Chrome and WebKit (the engine of Safari). `e2e/tests/page.spec.js` does part of it.
+5. **Say what was not checked.** The pull request names it in plain words.
+
+Tests run on a machine or a virtual machine meant for them, never on an install that keeps real backups.
+
+CI repeats all it can on every pull request, and nothing is merged into `main` while a required check fails. That holds for the maintainer too.
+
 ## What a change must meet
 
 - **Security first.** When convenience and safety disagree, safety wins. A change must not weaken a protection listed in [SECURITY.md](SECURITY.md). The core, which runs as root, never trusts what reaches it from the gateway beyond the identity and roles the gateway writes; paths are checked against the roots the environment sets; no shell is ever started.
 - **Both homes and companies.** A feature is not dropped to keep the page simple, and the page is not made harder to keep a feature: basic mode shows what a homelab needs, advanced mode everything.
-- **Tests with the code.** New behavior comes with tests of it, and a fixed bug with a test that failed before the fix. The tests use a fake engine (`tests/fakes/`) and need no network. A change to the page's first steps is covered by the end-to-end test (`e2e/`).
+- **Tests with the code.** New behavior comes with tests of it, and a fixed bug with a test that failed before the fix. The tests use a fake engine (`tests/fakes/`) and need no network. A change to the page is covered by the end-to-end tests (`e2e/`).
 - **Rust:** `cargo fmt --check` (max width 127) and `cargo clippy --all-targets -- -D warnings` (pedantic) clean. No new `unsafe`: the two blocks there are, between fork and exec, are the only ones.
 - **The page:** plain JavaScript with no build step and no framework. DOM nodes only: no `innerHTML`, no inline script, handler or style (the Content Security Policy refuses them). Every text goes through `t()` and is added to `web/i18n/en.json`, kept sorted.
 - **Style:** a banner comment above each section and a doc comment on every function and constant, saying what it is for. Plain words, short sentences.
 - **Commits:** one logical change each, its message in English: a first line that says what changed, then why.
 - **Docs in the same pull request:** `CHANGELOG.md` (under Unreleased) for anything a user would notice, `docs/` where the behavior is described (the guide, and the reference: environment variables, API routes, limits), `docs/internals/decisions.md` for a choice others would question, `SECURITY.md` when a protection changes.
+- **True words.** What a text says about QuickRest is true today. It says how the project is run or what it aims at; it promises nothing, neither support nor dates, and it compares QuickRest with no other product.
+- **The name:** QuickRest in sentences; `quickrest` for the command, paths, the package, addresses and code.
+- **Nothing private:** no names, addresses, host names, certificates, keys or logs of a real install, in the code, the tests, the screenshots or the pull request.
 - **Dependencies:** few, from crates.io, with a license `deny.toml` allows. A new one needs a reason in the pull request. GitHub Actions are pinned to a full commit.
 
 ## Build and test
@@ -48,9 +65,13 @@ taken in basic mode (a local storage, a plan, a backup) and the file restored is
 
 ```bash
 cargo build && engine/build.sh
-cd e2e && npm ci --ignore-scripts && npx playwright install --only-shell chromium
+cd e2e && npm ci --ignore-scripts && npx playwright install --with-deps --only-shell chromium webkit
 npx playwright test
 ```
+
+Then `e2e/tests/page.spec.js` looks at the page the first steps left, on a phone and on a
+desktop, in Chrome and in WebKit: no page runs out of the screen, a notice keeps its words in
+its box, and what beats keeps its beat.
 
 With a Keycloak running the realm of `e2e/keycloak/realm.json` (CI starts one),
 `E2E_KEYCLOAK=http://localhost:8080 npx playwright test` also signs in through it: an admin, a
@@ -81,4 +102,4 @@ the page writes them, and give defaults and limits as the code has them.
 
 ## Review
 
-Every pull request is reviewed before it is merged, and CI must pass. Who reviews and decides is in [the governance page](docs/project/governance.md). Expect questions about what a change does when something goes wrong: a storage that is gone, a disk that is full, a request from someone without the role.
+Every pull request is reviewed before it is merged, and CI must pass. What [every change](#every-change-is-validated) needs is asked of a one-line change too. Who reviews and decides is in [the governance page](docs/project/governance.md). Expect questions about what a change does when something goes wrong: a storage that is gone, a disk that is full, a request from someone without the role.

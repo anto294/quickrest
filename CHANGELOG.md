@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Changed
+
+- `CONTRIBUTING.md` says how every change is validated, a small one too and whoever makes it; `AGENTS.md` says the same to AI assistants. CI also looks at the page on a phone and a desktop, in Chrome and in WebKit (the engine of Safari).
+
 ## [0.3.7] - 2026-12-15
 
 ### Fixed

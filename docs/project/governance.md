@@ -31,7 +31,7 @@ Only the maintainer has access to what follows. Nobody else can write to the rep
 
 ## Giving access to someone else
 
-Nobody else has write access today. Should that change, it is the maintainer who gives it: to a person whose pull requests were merged before, after looking at what they contributed, and with the smallest role that does the job. This page is updated in the same change, and access that is no longer needed is taken away.
+Nobody else has write access today. Should that change, it is the maintainer who gives it: to a person whose pull requests were merged before, after looking at what they contributed, and with the smallest role that does the job. The rules of [CONTRIBUTING.md](../../CONTRIBUTING.md) stay the same for whoever has write access, the maintainer included: a change reaches `main` through a pull request whose required checks pass. This page is updated in the same change, and access that is no longer needed is taken away.
 
 ## Secrets
 
