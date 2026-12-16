@@ -1,7 +1,8 @@
 // @ts-check
 // The end-to-end tests: a quickrest of its own (serve.sh) with the real engine, driven in
-// Chrome. QUICKREST_BIN and ENGINE_BIN name the binaries (by default those of a debug
-// build); on CI the Chrome of the runner is used, elsewhere Playwright's own Chromium.
+// Chrome, and its page also in WebKit, the engine of Safari. QUICKREST_BIN and ENGINE_BIN
+// name the binaries (by default those of a debug build); on CI the Chrome of the runner is
+// used, elsewhere Playwright's own Chromium.
 const path = require("node:path");
 const { defineConfig } = require("@playwright/test");
 
@@ -23,6 +24,12 @@ const sso = keycloak
     }
   : {};
 
+// Chrome: the runner's own on CI, elsewhere Playwright's Chromium.
+const chrome = { browserName: "chromium", channel: process.env.CI ? "chrome" : undefined };
+// The sizes the page is looked at in, each in one of the two themes.
+const phone = { viewport: { width: 390, height: 844 }, hasTouch: true };
+const desktop = { viewport: { width: 1440, height: 900 } };
+
 module.exports = defineConfig({
   testDir: "tests",
   timeout: 120_000,
@@ -32,9 +39,18 @@ module.exports = defineConfig({
   reporter: process.env.CI ? [["list"], ["html", { open: "never" }]] : "list",
   use: {
     baseURL: `http://localhost:${port}`,
-    channel: process.env.CI ? "chrome" : undefined,
     trace: "retain-on-failure",
   },
+  // "flow" uses a new install as a person does; then page.spec.js looks at what it left.
+  projects: [
+    { name: "flow", testIgnore: "page.spec.js", use: chrome },
+    ...[
+      { name: "phone, Chrome", use: { ...chrome, ...phone, colorScheme: "light" } },
+      { name: "phone, WebKit", use: { browserName: "webkit", ...phone, colorScheme: "dark" } },
+      { name: "desktop, Chrome", use: { ...chrome, ...desktop, colorScheme: "dark" } },
+      { name: "desktop, WebKit", use: { browserName: "webkit", ...desktop, colorScheme: "light" } },
+    ].map((project) => ({ ...project, testMatch: "page.spec.js", dependencies: ["flow"] })),
+  ],
   webServer: {
     command: path.join(__dirname, "serve.sh"),
     url: `http://localhost:${port}/healthz`,

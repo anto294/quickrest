@@ -309,9 +309,11 @@ jobs:
           cargo build --locked
           engine/build.sh
       - name: Install the test runner
-        # Exactly the lock file's packages, none of their install scripts: the browser is
-        # the runner's own Chrome.
-        run: npm ci --ignore-scripts
+        # Exactly the lock file's packages, none of their install scripts: the browsers are
+        # the runner's own Chrome, and the WebKit of this Playwright (the engine of Safari).
+        run: |
+          npm ci --ignore-scripts
+          npx --no-install playwright install --with-deps webkit
         working-directory: e2e
       - name: Start Keycloak, the provider of single sign-on
         # Keycloak 26.4.7, pinned to its digest, with the realm of e2e/keycloak/realm.json.
@@ -327,7 +329,7 @@ jobs:
           done
           docker logs keycloak
           exit 1
-      - name: Back up, restore and sign in through Keycloak in the page
+      - name: Back up, restore, sign in through Keycloak, and look at the page on a phone and a desktop
         run: npx --no-install playwright test
         working-directory: e2e
         env:
