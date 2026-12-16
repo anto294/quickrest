@@ -224,6 +224,32 @@ function storageOf(id) {
   return (STATE.config.storages || []).find((s) => s.id === id);
 }
 
+// How many folders restic's own REST server takes in an address: one more, and it answers
+// "404 Not Found" to whoever creates a repository there.
+const REST_FOLDERS = 2;
+
+// What to say of a repository at path in a storage when its address holds more folders than
+// restic's REST server takes; "" when it does not, or the storage is of another kind. Only
+// said, never refused: a proxy before the server may take some of the folders away.
+function restDepthText(storageId, path) {
+  const storage = storageOf(storageId);
+  if (!storage || storage.kind !== "rest") return "";
+  // After the scheme and the host: what is left of the address, without a name and password.
+  const above = (storage.location || "").replace(/^[a-z]+:\/\/[^/]*/i, "");
+  const folders = [...above.split("/"), ...(path || "").split("/")].map((part) => part.trim()).filter(Boolean);
+  if (folders.length <= REST_FOLDERS) return "";
+  return t("storage.rest_depth", { address: folders.map((part) => decodedPart(part)).join("/"), n: number(folders.length), most: number(REST_FOLDERS) });
+}
+
+// A part of an address as a person reads it ("My%20NAS" is "My NAS"), or as it is.
+function decodedPart(part) {
+  try {
+    return decodeURIComponent(part);
+  } catch {
+    return part;
+  }
+}
+
 // A repository's name, or its ID.
 function repoName(id) {
   const repo = (STATE.config.repos || []).find((r) => r.id === id);

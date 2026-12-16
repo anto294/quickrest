@@ -143,6 +143,16 @@ function errorHint(op) {
     closeDialog();
     go(`storages/${storage.id}`);
   }, "secondary small", "storage") : null;
+  // The repository's place: the plan's own, or a replica's.
+  const plan = repo ? (STATE.config.plans || []).find((p) => p.id === repo.plan) : null;
+  const place = plan ? [plan, ...(plan.replicas || [])].find((p) => p.id === repo.id) : null;
+  const deep = place ? restDepthText(place.storage, place.path) : "";
+  if (deep && /repository does not exist|404 not found/i.test(text)) {
+    return el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: deep }), can("admin") && !fromFile("plans", plan.name) ? button(t("action.edit_plan"), () => {
+      closeDialog();
+      editPlanPanel(plan, "where");
+    }, "secondary small", "edit") : null);
+  }
   const hints = [
     [/connection refused|no route to host|i\/o timeout|network is unreachable|no such host|dial tcp/i, "hint.unreachable", openStorage],
     [/x509|certificate/i, "hint.certificate", openStorage],

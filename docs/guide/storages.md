@@ -54,6 +54,21 @@ storage; only admins change it.
 
 **Browse the storage** lists its folders, to pick where a plan's repository goes.
 
+## REST server: two folders at most
+
+restic's own REST server takes at most two folders in the address of a repository. The folder
+of the storage's address and the plan's **Folder in the storage** count together:
+
+| Storage's address | Folder in the storage | Folders | |
+|---|---|---|---|
+| `https://backup.example.com:8000/` | `nas/documents` | 2 | works |
+| `https://backup.example.com:8000/nas` | `documents` | 2 | works |
+| `https://backup.example.com:8000/nas` | `home/documents` | 3 | the server answers 404: the repository cannot be created |
+
+The plan's editor warns while the folder is written, and the plan's page says it when the
+repository could not be created. It is a warning, not a refusal: with a proxy before the
+server that takes some of the folders away, a longer address may work.
+
 ## Concurrency and limits
 
 These are in advanced mode, on the storage's form.
