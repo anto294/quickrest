@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- A plan on a REST server warns when its repository's address would be more than two folders deep, the most restic's own REST server takes: in the editor while the folder is written, on the plan's page, and in the details of a failed backup. Before, the page only said "There is no repository at this address".
+
 ### Changed
 
 - `CONTRIBUTING.md` says how every change is validated, a small one too and whoever makes it; `AGENTS.md` says the same to AI assistants. CI also looks at the page on a phone and a desktop, in Chrome and in WebKit (the engine of Safari).

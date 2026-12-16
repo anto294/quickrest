@@ -561,8 +561,11 @@ async function planPage(view, id, tab) {
   }
   if (!plan.enabled) banners.append(banner("info", t("plan.paused_banner"), declaredPlan || !can("admin") ? null : button(t("action.resume"), () => setEnabled(plan, true), "secondary")));
   for (const problem of plan.problems || []) banners.append(banner("warning", problemText(problem)));
-  for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && r.tested.code === "repo_missing")) {
-    banners.append(banner("error", t("repo.missing", { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url }),
+  for (const repo of STATE.config.repos.filter((r) => r.plan === plan.id && r.tested && ["repo_missing", "repo_init_failed"].includes(r.tested.code))) {
+    const place = repo.id === plan.id ? plan : (plan.replicas || []).find((r) => r.id === repo.id) || {};
+    const words = { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url };
+    const why = restDepthText(place.storage, place.path);
+    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(repo.tested.code === "repo_missing" ? "repo.missing" : "repo.not_created", words),
       can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
   const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));

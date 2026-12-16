@@ -85,6 +85,51 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a REST server's address with too many folders is said where the plan is written and where it failed", async ({ page }) => {
+  // The plan of the flow, as if it were on a REST server that refused three folders.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "restrest", name: "REST", kind: "rest", location: "https://backup.example.com:8000/nas" });
+    config.plans[0].storage = "restrest";
+    config.plans[0].path = "home/docs";
+    config.repos[0] = { ...config.repos[0], storage: "restrest", url: "rest:https://backup.example.com:8000/nas/home/docs", tested: { state: "failed", code: "repo_init_failed", at: 1 } };
+  });
+  await page.route("**/api/v1/operations?*", async (route) => {
+    const response = await route.fetch();
+    const json = (await response.json()).map((op) => ({ ...op, status: "failed", error_code: "repo_missing" }));
+    return route.fulfill({ response, json });
+  });
+  await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { status: "failed", error: "Fatal: repository does not exist", error_code: "repo_missing", log: ["Fatal: repository does not exist: unable to open config file"] }));
+  await logIn(page);
+  const said = /3 folders deep \(nas\/home\/docs\).*at most 2/;
+
+  // On the plan's page, then in the details of a run that failed.
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await expect(page.locator("#banners").getByText(said)).toBeAttached();
+  await page.getByRole("tab", { name: "Runs" }).click();
+  await page.locator("#view tr.clickable").first().click();
+  const details = page.getByRole("dialog");
+  await expect(details.locator(".hint")).toContainText(said);
+  expect(await overflows(page)).toEqual([]);
+
+  // In the editor: the notice follows what is written, and the storage chosen.
+  await details.getByRole("button", { name: "Edit the plan" }).click();
+  const editor = page.locator("#panel");
+  const folder = editor.getByLabel("Folder in the storage").first();
+  const notice = editor.getByText(said);
+  await folder.scrollIntoViewIfNeeded();
+  await expect(notice).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await folder.fill("docs");
+  await expect(notice).toBeHidden();
+  await folder.fill("home/docs");
+  await expect(notice).toBeVisible();
+  // A local folder may be as deep as one likes.
+  const storage = editor.getByLabel("Storage", { exact: true }).first();
+  await storage.selectOption(await storage.locator("option", { hasText: "Local folder" }).getAttribute("value"));
+  await expect(notice).toBeHidden();
+});
+
 test("the dot of a running operation keeps its beat when its row is drawn again", async ({ page }) => {
   // A backup that runs for as long as the test looks: the page draws it again on each status.
   await answerWith(page, "/api/v1/status", (status) => {

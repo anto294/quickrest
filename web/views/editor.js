@@ -328,6 +328,7 @@ function planSections(draft, isNew, picker = null) {
     if (isNew && !draft.imported && (!draft.path || draft.path === was)) {
       draft.path = pathOfName(draft.name);
       pathInput.value = draft.path;
+      depth.draw();
     }
   } });
   // What is backed up is one list, as text; the tree of the folders opens on demand and
@@ -492,9 +493,14 @@ function planSections(draft, isNew, picker = null) {
     dryPart);
 
   // Where.
-  const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => (draft.path = e.target.value) });
+  const depth = restDepthNote(draft);
+  const pathInput = textInput(draft.path, { class: "mono", placeholder: "documents", oninput: (e) => {
+    draft.path = e.target.value;
+    depth.draw();
+  } });
   const storageSelect = select(storages, draft.storage, { onchange: (e) => {
     draft.storage = e.target.value;
+    depth.draw();
     drawKept();
   }, disabled: !isNew && !STATE.config.storages.length });
   const keyBox = el("div");
@@ -528,9 +534,16 @@ function planSections(draft, isNew, picker = null) {
   const drawReplicas = () => {
     clear(replicasBox);
     draft.replicas.forEach((replica, index) => {
-      const replicaPath = textInput(replica.path, { class: "mono", oninput: (e) => (replica.path = e.target.value) });
+      const replicaDepth = restDepthNote(replica);
+      const replicaPath = textInput(replica.path, { class: "mono", oninput: (e) => {
+        replica.path = e.target.value;
+        replicaDepth.draw();
+      } });
       replicasBox.append(el("div", { class: "replica" },
-        named(`replicas.${index}.storage`, field(t("plan.storage"), select(storages, replica.storage, { onchange: (e) => (replica.storage = e.target.value), disabled: Boolean(replica.id) }))),
+        named(`replicas.${index}.storage`, field(t("plan.storage"), select(storages, replica.storage, { onchange: (e) => {
+          replica.storage = e.target.value;
+          replicaDepth.draw();
+        }, disabled: Boolean(replica.id) }))),
         named(`replicas.${index}.path`, field(t("plan.path"), replicaPath)),
         replica.id ? null : named(`replicas.${index}.own_key`, el("div", {}, toggle(t("plan.own_key"), replica.own_key, "", (e) => {
           replica.own_key = e.target.checked;
@@ -541,7 +554,7 @@ function planSections(draft, isNew, picker = null) {
         iconButton("trash", t("action.remove"), () => {
           draft.replicas.splice(index, 1);
           drawReplicas();
-        }, "ghost")));
+        }, "ghost")), replicaDepth.node);
     });
     replicasBox.append(el("div", { class: "actions start" }, button(t("action.add_replica"), () => {
       const other = STATE.config.storages.find((s) => s.id !== draft.storage) || STATE.config.storages[0];
@@ -555,9 +568,11 @@ function planSections(draft, isNew, picker = null) {
     el("div", { class: "grid-fields" },
       named("storage", field(t("plan.storage"), storageSelect)),
       named("path", field(t("plan.path"), pathInput, t("plan.path_help")))),
+    depth.node,
     el("div", { class: "actions start" }, button(t("action.browse_storage"), () => pickStoragePath(draft.storage, "", (path) => {
       draft.path = path;
       pathInput.value = path;
+      depth.draw();
     }), "secondary small", "folder")),
     shownOption(draft.compression === "auto") && named("compression", field(t("plan.compression"), select([["auto", t("plan.compression_auto")], ["max", t("plan.compression_max")], ["off", t("plan.compression_off")]], draft.compression, { onchange: (e) => (draft.compression = e.target.value) }))),
     keyBox,
@@ -741,6 +756,27 @@ function askReauthUnder(errorBox, wrong) {
   });
 }
 
+// The line under a folder in a storage, for the plan or the replica place ({storage, path}),
+// when a REST server may not take an address with that many folders; draw() follows a change.
+function restDepthNote(place) {
+  const node = el("p", { class: "warning small", role: "status" });
+  const draw = () => {
+    node.textContent = restDepthText(place.storage, place.path);
+    node.hidden = !node.textContent;
+  };
+  draw();
+  return { node, draw };
+}
+
+// What to say of the first repository of a plan just saved that could not be created in a
+// REST server, when its address has too many folders; tested is the server's answer.
+function tooDeep(plan, tested) {
+  return [plan, ...(plan.replicas || [])]
+    .filter((place) => ["repo_missing", "repo_init_failed"].includes((tested[place.id] || {}).code))
+    .map((place) => restDepthText(place.storage, place.path))
+    .find(Boolean) || "";
+}
+
 // Save a draft: the answer, with the problems shown next to their fields in root. A
 // change that may remove more snapshots asks for the password, then is sent again.
 async function savePlan(draft, id, root, errorBox) {
@@ -756,7 +792,7 @@ async function savePlan(draft, id, root, errorBox) {
     return answer;
   }
   const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
-  if (failed.length) toast(t("plan.saved_untested", { error: t(`error.${failed[0].code || "unknown"}`) }), "warning");
+  if (failed.length) toast(t("plan.saved_untested", { error: [t(`error.${failed[0].code || "unknown"}`), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
   else toast(t("plan.saved", { name: answer.data.plan.name }), "ok");
   return answer;
 }

@@ -102,7 +102,8 @@ whole folders as root.
 - **Storage**: where the repository goes. A storage must exist first.
 - **Folder in the storage**: the folder that holds the plan's own repository, for example
   `documents`. If a repository is already there, it is used when the key opens it (see
-  [Import](#import-an-existing-repository)).
+  [Import](#import-an-existing-repository)). On a REST server the page warns when the
+  address would be [more than two folders deep](storages.md#rest-server-two-folders-at-most).
 - **Key**: the global key, or **Key of its own** (advanced): generated for you, shown once,
   and added to the recovery kit. It keeps this repository apart from the others.
 
