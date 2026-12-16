@@ -45,6 +45,10 @@ our_command() { [ "$(readlink "$COMMAND" 2>/dev/null)" = "$PREFIX/bin/quickrest"
 version_of() { "$1" --version 2>/dev/null | sed -n 's/^quickrest //p'; }
 
 uninstall() {
+    # For a package installed later, which starts the service again if it was on.
+    if [ -d "$DATA" ] && systemctl is-enabled --quiet quickrest.service 2>/dev/null; then
+        : > "$DATA/.was-enabled"
+    fi
     systemctl disable --now quickrest.service 2>/dev/null || true
     rm -f "$UNIT" "$LOGROTATE"
     if our_command; then rm -f "$COMMAND"; fi
@@ -145,6 +149,7 @@ if ! $start; then
     say "$done. The service is off, as it was: systemctl enable --now quickrest"
     exit 0
 fi
+rm -f "$DATA/.was-enabled"
 systemctl enable --quiet quickrest.service
 if [ "${1:-}" = "--no-start" ]; then
     systemctl stop quickrest.service

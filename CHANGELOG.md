@@ -20,6 +20,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - `get.sh` refused to install where `gh` was too old to check a provenance (Debian 13's is) or had no login, and said that the provenance did not verify.
+- A package removed and installed again (`apt remove`, then `apt install`; the same with `.rpm` and Arch), or installed after the script, left the service off without a word, so no backup ran. Now it starts again if it was on before, and says so when it stays off.
 - An update with the install script that failed halfway, for a full disk or a build that does not run on the machine, left the service stopped: now the old version goes on running.
 - The install script said "Updated and started" of a version that ended at once: now it looks whether the service stays up, and says how to go back.
 - An update with the install script turned on again a service that an admin had turned off.

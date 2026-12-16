@@ -163,8 +163,10 @@ check "--uninstall removes the program" not test -e /opt/quickrest
 check "...and the command" not test -L /usr/local/bin/quickrest
 check "...keeps the settings" test -f /etc/quickrest/env
 check "...and the data" test -f /var/lib/quickrest/config.json
+check "...and notes that the service was on, for a package" test -f /var/lib/quickrest/.was-enabled
 install_it ok 1.1.0
 check "an install after it starts again" active
+check "...and the note is gone" not test -e /var/lib/quickrest/.was-enabled
 rm /var/lib/quickrest/config.json
 release 1.1.1 good
 install_it ok 1.1.1

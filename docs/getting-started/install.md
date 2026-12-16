@@ -217,7 +217,8 @@ sudo apt update && sudo apt install quickrest
 
 **Remove:** `sudo apt remove quickrest` keeps the settings and the data;
 `sudo apt purge quickrest` removes them and the `quickrest` user too. The repositories that
-hold the backups are never touched. How to remove the APT repository is on its page, with how
+hold the backups are never touched. Installed again after `remove`, QuickRest starts if it was
+on before. How to remove the APT repository is on its page, with how
 to add it to Arch Linux.
 
 **From the repository before.** Until 0.3.7 QuickRest had an APT repository of its own, at

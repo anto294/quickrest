@@ -199,6 +199,18 @@ jobs:
           # ("! command" never ends a step: the shell's -e leaves a negated command alone.)
           conffiles=$(dpkg-query -W -f='${Conffiles}' quickrest)
           if grep -q /etc/quickrest/env <<<"$conffiles"; then echo "the settings file is a conffile"; exit 1; fi
+          # Removed and installed again, with its data: it starts again if it was on, and says
+          # so if it stays off. A backup tool that is off in silence makes no backup.
+          echo '{}' | sudo tee /var/lib/quickrest/config.json >/dev/null
+          sudo apt-get remove -y quickrest
+          sudo apt-get install -y "./$deb"
+          systemctl is-enabled quickrest.service
+          systemctl is-active quickrest.service
+          if sudo test -e /var/lib/quickrest/.was-enabled; then echo "the note of the removal is still there"; exit 1; fi
+          sudo systemctl disable --now quickrest.service
+          sudo apt-get install -y --reinstall "./$deb" | tee "$RUNNER_TEMP/told"
+          grep -q 'service of QuickRest is off' "$RUNNER_TEMP/told"
+          if systemctl is-active quickrest.service; then echo "a service turned off was started"; exit 1; fi
           sudo apt-get purge -y quickrest
           if id quickrest; then echo "the purge left the user"; exit 1; fi
           test ! -e /etc/quickrest
