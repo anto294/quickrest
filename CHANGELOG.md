@@ -8,6 +8,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The documentation is read on [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/). `anto294.github.io/quickrest` keeps the copy of each release and of main as an archive, each page naming the new one as canonical; its top leads every page to the same page there, so the addresses given out before keep working. The install script points there too.
 
+### Fixed
+
+- `install.sh --uninstall --purge` removed the program and kept the settings and the data, without saying that `--purge` was not done. Two options together are now refused, and nothing changes: `--purge` alone removes everything.
+
 ## [0.3.8] - 2026-12-16
 
 ### Added

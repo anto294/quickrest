@@ -157,6 +157,17 @@ check "a file of another at /usr/local/bin/quickrest is left alone" grep -qx min
 rm /usr/local/bin/quickrest
 install_it ok 1.1.0
 
+# Two options are a question, not an order: one of them would be left undone without a word.
+before=$(process)
+for options in "--uninstall --purge" "--purge --uninstall" "--no-start --uninstall"; do
+    # shellcheck disable=SC2086  # two words on purpose
+    install_it refused 1.1.0 $options
+    check "$options is refused" says "one option at a time"
+done
+check "...saying which one removes the data" says "--purge"
+check "...the service still runs, the same process" test "$(process)" = "$before"
+check "...with the program and the settings" test -x /opt/quickrest/bin/quickrest -a -f /etc/quickrest/env
+
 if [ -x /opt/quickrest/libexec/install.sh ]; then remove=/opt/quickrest/libexec/install.sh; else remove="$work/1.1.0/install.sh"; fi
 said=$("$remove" --uninstall 2>&1) || true
 check "--uninstall removes the program" not test -e /opt/quickrest
