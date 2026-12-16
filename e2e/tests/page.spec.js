@@ -150,6 +150,49 @@ test("a REST server's address with too many folders is said where the plan is wr
   await expect(notice).toBeHidden();
 });
 
+test("a repository that answers at an address with many folders gets no warning", async ({ page }) => {
+  // A proxy before the REST server takes a folder away: the plan of the flow works there.
+  let paths = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    const place = { storage: "restrest", path: "home/docs" };
+    config.storages = [{ ...config.storages[0], id: "restrest", name: "REST", kind: "rest", location: "https://backup.example.com/nas" }];
+    Object.assign(config.plans[0], place);
+    config.repos[0] = { ...config.repos[0], ...place, url: "rest:https://backup.example.com/nas/home/docs", tested: { state: "ok", code: "", at: 1 } };
+    paths = config.plans[0].paths;
+  });
+  await logIn(page);
+  const notice = page.getByText(/folders deep \(nas\/home\//);
+
+  // The editor: silent on the address that works, not on another one.
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const editor = page.locator("#panel");
+  await editor.getByRole("tab", { name: "Where" }).click();
+  const folder = editor.getByLabel("Folder in the storage").first();
+  await expect(folder).toHaveValue("home/docs");
+  await expect(notice).toHaveCount(0);
+  await folder.fill("home/other");
+  await expect(notice).toBeVisible();
+  await folder.fill("home/docs");
+  await expect(notice).toHaveCount(0);
+
+  // A repository just opened by the import works there too.
+  await page.route("**/api/v1/storages/restrest/repository", (route) => route.fulfill({ json: { snapshots: 1, first: "2026-01-01T00:00:00Z", last: "2026-01-01T00:00:00Z", hosts: ["nas"], paths, excludes: [], config: false } }));
+  await page.reload();
+  await page.goto("/#/plans/import");
+  await page.getByLabel("Folder in the storage").fill("home/old");
+  await page.getByLabel("Its password").fill("the-password-of-it");
+  await page.getByRole("button", { name: "Open the repository" }).click();
+  await page.getByRole("button", { name: "Make a plan of it" }).click();
+  await page.getByRole("button", { name: "Next" }).click();
+  const imported = page.getByLabel("Folder in the storage").first();
+  await expect(imported).toHaveValue("home/old");
+  await expect(notice).toHaveCount(0);
+  await imported.fill("home/new");
+  await expect(notice).toBeVisible();
+});
+
 test("the dot of a running operation keeps its beat when its row is drawn again", async ({ page }) => {
   // A backup that runs for as long as the test looks: the page draws it again on each status.
   await answerWith(page, "/api/v1/status", (status) => {
