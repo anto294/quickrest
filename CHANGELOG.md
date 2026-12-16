@@ -7,11 +7,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - A plan on a REST server warns when its repository's address would be more than two folders deep, the most restic's own REST server takes: in the editor while the folder is written, on the plan's page, and in the details of a failed backup. Before, the page only said "There is no repository at this address".
-- An install from `packages.drsprojects.app`, a repository shared with other applications, is recognised as an APT install: the page shows the right command and can update it. That repository is experimental and not recommended; the APT repository of QuickRest stays as it is.
 
 ### Changed
 
-- The install script, `get.sh`, is the recommended way to install and to update, on any distribution with systemd; the APT repository is an extra. The install page says how to go from a package to the script and keep the settings and the data.
+- The APT repository moved to [packages.drsprojects.app](https://packages.drsprojects.app), shared with other applications of the same author; it is experimental, and the install script is the recommended way. **The one at `anto294.github.io/quickrest` is closed:** an install from it gets no update until [the new one is added](docs/getting-started/install.md#apt-repository-debian-and-ubuntu). It has another key, keeps the latest release only, and looks for new ones once a day.
+- The install script, `get.sh`, is the recommended way to install and to update, on any distribution with systemd. The install page says how to go from a package to the script and keep the settings and the data.
 - `get.sh` checks the signed build provenance with the release's own provenance file, so `gh` needs no login, and for the release's tag and workflow only. Where it cannot check, it says so.
 - `get.sh` does nothing when the latest release is already installed, instead of restarting the service and stopping a running backup; naming a release installs it again. It says before the download what would stop the install (a package, no systemd), shows how far the download is, and takes a version without its `v`.
 - The install script puts the command `quickrest` in `/usr/local/bin`, and leaves `install.sh` in `/opt/quickrest/libexec` to remove QuickRest without the tarball. It says from which version to which it updated, and the machine's address as well as its name.

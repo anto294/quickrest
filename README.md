@@ -128,9 +128,8 @@ the settings and the data stay.
 The install prints the address (`https://<machine>:28470`) and a one-time setup code. Then
 follow [First steps](docs/getting-started/first-steps.md).
 
-Other ways: the container `ghcr.io/anto294/quickrest`, `.deb`, `.rpm` and Arch packages, an APT
-repository for Ubuntu and Debian as an extra, or from source. All of
-them, and how to verify a download: [Install](docs/getting-started/install.md). Every setting of
+Other ways: the container `ghcr.io/anto294/quickrest`, `.deb`, `.rpm` and Arch packages, an
+experimental APT repository, or from source. All of them, and how to verify a download: [Install](docs/getting-started/install.md). Every setting of
 `/etc/quickrest/env`: [Environment variables](docs/reference/environment.md).
 
 ## Documentation

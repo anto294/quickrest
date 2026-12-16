@@ -15,7 +15,7 @@ downloaded. After installing, go on with [First steps](first-steps.md).
 | **[The install script](#the-install-script-recommended)**, recommended | any Linux with systemd: bare metal, VM, LXC | `sudo sh get.sh` again |
 | [Container](#container-docker-podman) | Docker, Podman, Kubernetes | pull the new image |
 | [Package file](#package-files-deb-rpm-arch) | Debian, Fedora/RHEL, Arch | download the new package |
-| [APT repository](#apt-repository-ubuntu-and-debian), an extra | Ubuntu 24.04 and 26.04; Debian and its derivatives | `apt upgrade`, or from the page |
+| [APT repository](#apt-repository-debian-and-ubuntu), experimental | Debian 13, Ubuntu 24.04 and 26.04 | `apt upgrade`, or from the page |
 | [From source](#from-source) | developers, other architectures | build again |
 
 Use one way per machine, and update it the way it was installed.
@@ -110,8 +110,8 @@ sudo pacman -R quickrest && sudo mv /etc/quickrest/env.pacsave /etc/quickrest/en
 ```
 
 Make a [copy of the state](../admin/updates.md#before-a-big-update) first, and wait for running
-backups to end. If the APT repository was set up, `/etc/apt/sources.list.d/quickrest.sources`
-can go too. **Update now** in the page works with the APT repository only: after the change,
+backups to end. If the APT repository was set up only for QuickRest,
+`/etc/apt/sources.list.d/drsprojects.sources` can go too. **Update now** in the page works with the APT repository only: after the change,
 updates are made with the script.
 
 ### In an LXC container (Proxmox and others)
@@ -187,66 +187,46 @@ sudo pacman -U quickrest-0.3.7-1-x86_64.pkg.tar.zst    # Arch (aarch64)
 Updating means installing the next release's
 package the same way.
 
-## APT repository (Ubuntu and Debian)
+## APT repository (Debian and Ubuntu)
 
-An extra, for who wants QuickRest updated with the rest of the system by `apt upgrade`, or
-[from the page](../admin/updates.md#from-the-page). The same release as the script's.
+> **Experimental, not recommended.** It is new and may still change: the
+> [install script](#the-install-script-recommended) is the way to use.
+
+[packages.drsprojects.app](https://packages.drsprojects.app) is one repository for several
+applications of the same author. It is for who wants QuickRest updated with the rest of the
+system by `apt upgrade`, or [from the page](../admin/updates.md#from-the-page), on Debian 13,
+Ubuntu 24.04 and Ubuntu 26.04. The packages are those of the release.
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://anto294.github.io/quickrest/quickrest.asc | sudo tee /etc/apt/keyrings/quickrest.asc >/dev/null
-sudo tee /etc/apt/sources.list.d/quickrest.sources >/dev/null <<SOURCES
-Types: deb
-URIs: https://anto294.github.io/quickrest
-Suites: noble
-Components: main
-Signed-By: /etc/apt/keyrings/quickrest.asc
-SOURCES
+. /etc/os-release
+curl -fsSL https://packages.drsprojects.app/drsprojects.gpg | sudo tee /etc/apt/keyrings/drsprojects.gpg >/dev/null
+curl -fsSL "https://packages.drsprojects.app/apt/${UBUNTU_CODENAME:-$VERSION_CODENAME}.sources" | sudo tee /etc/apt/sources.list.d/drsprojects.sources
 sudo apt update && sudo apt install quickrest
 ```
 
-The repository has two suites, `noble` (Ubuntu 24.04) and `resolute` (Ubuntu 26.04), with
-the same packages: they hold static binaries, so they install on any Debian-based system.
-**On Debian, Raspberry Pi OS and other derivatives use `Suites: noble`** as above; on Ubuntu
-you may write your own codename instead. Debian 13 was tested this way (install, then an
-update from one release to the next).
+- It looks for new releases once a day, so one may take a day to get there.
+- It keeps the latest release only: to go back, install the older release's
+  [package file](#package-files-deb-rpm-arch).
+- Its key signs the other applications too, and nothing else:
 
-**Check the key.** The repository is signed with a key used for nothing else, valid until
-2031-12-10:
+  ```
+  76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7
+  ```
 
-```
-2269 7376 3BE7 B048 5CCC  4F7D 93A1 53B8 D27A 46D4
-```
-
-```bash
-gpg --show-keys /etc/apt/keyrings/quickrest.asc
-```
-
-The same public key is in the source repository as `packaging/quickrest-apt.asc`.
+  `gpg --show-keys /etc/apt/keyrings/drsprojects.gpg` shows the one you have.
 
 **Remove:** `sudo apt remove quickrest` keeps the settings and the data;
 `sudo apt purge quickrest` removes them and the `quickrest` user too. The repositories that
-hold the backups are never touched.
+hold the backups are never touched. How to remove the APT repository is on its page, with how
+to add it to Arch Linux.
 
-The APT repository keeps the three newest releases, so `apt install quickrest=<version>`
-can go back one or two releases.
+**From the repository before.** Until 0.3.7 QuickRest had an APT repository of its own, at
+`anto294.github.io/quickrest`. It is closed. Remove it, then add the one above; QuickRest itself,
+its settings and its data are not touched:
 
-### drsprojects, the shared repository (experimental)
-
-> **Experimental, not recommended.** It is new and may still change. Use the
-> [install script](#the-install-script-recommended), or the APT repository above.
-
-[packages.drsprojects.app](https://packages.drsprojects.app) is one repository for several
-applications of the same author, for `apt` (Debian 13, Ubuntu 24.04 and 26.04) and for
-`pacman` (Arch Linux). It carries the same packages as the release. How to add it and how to
-remove it are on its page. What is different from the repository above:
-
-- It has a key of its own, which signs the other applications too:
-  `76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7`.
-- It looks for new releases once a day, so one may take a day to get there.
-- It keeps the latest release only: `apt` cannot go back to an older one.
-
-[Updating from the page](../admin/updates.md#from-the-page) works with it on Debian and Ubuntu.
+```bash
+sudo rm /etc/apt/sources.list.d/quickrest.sources /etc/apt/keyrings/quickrest.asc
+```
 
 ## From source
 

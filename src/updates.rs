@@ -38,9 +38,8 @@ use crate::procs::LogBuffer;
 // ---------------------------
 /// The latest release of quickrest (drafts and pre-releases are never "latest").
 pub const RELEASES_URL: &str = "https://api.github.com/repos/anto294/quickrest/releases/latest";
-/// The APT repositories that carry quickrest, its own and the experimental one shared with
-/// other applications: a source naming one makes an install updatable from the page.
-pub const APT_REPOSITORIES: [&str; 2] = ["anto294.github.io/quickrest", "packages.drsprojects.app"];
+/// The APT repository: a source naming it makes an install updatable from the page.
+pub const APT_REPOSITORY: &str = "packages.drsprojects.app";
 /// How often the latest release is asked for.
 pub const CHECK_EVERY: f64 = 86_400.0;
 /// How often the core looks whether a check is due.
@@ -92,8 +91,8 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 // ---------------------------
 /// How this copy was installed, under root ("/" but in tests), exe being this program.
 ///
-/// docker (a container: updated by pulling the image), apt (the package, with one of
-/// APT_REPOSITORIES among the sources), package (a .deb, .rpm or Arch package without it),
+/// docker (a container: updated by pulling the image), apt (the package, with the APT
+/// repository among the sources), package (a .deb, .rpm or Arch package without it),
 /// tarball (install.sh, under /opt/quickrest) or other (built from source).
 pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if root.join(".dockerenv").exists() || root.join("run/.containerenv").exists() {
@@ -105,14 +104,13 @@ pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if exe != Path::new("/usr/bin/quickrest") {
         return "other";
     }
-    let names_one =
-        |path: &Path| std::fs::read_to_string(path).is_ok_and(|text| APT_REPOSITORIES.iter().any(|name| text.contains(name)));
+    let names_it = |path: &Path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(APT_REPOSITORY));
     let listed = std::fs::read_dir(root.join("etc/apt/sources.list.d"))
         .into_iter()
         .flatten()
         .flatten()
-        .any(|entry| names_one(&entry.path()))
-        || names_one(&root.join("etc/apt/sources.list"));
+        .any(|entry| names_it(&entry.path()))
+        || names_it(&root.join("etc/apt/sources.list"));
     if listed { "apt" } else { "package" }
 }
 
@@ -490,16 +488,12 @@ mod tests {
         std::fs::create_dir_all(root.join("etc/apt/sources.list.d")).unwrap();
         std::fs::write(root.join("etc/apt/sources.list.d/other.list"), "deb http://deb.debian.org x").unwrap();
         assert_eq!(install_kind(root, usr), "package");
-        for (file, address) in [
-            ("quickrest.sources", "https://anto294.github.io/quickrest"),
-            ("drsprojects.sources", "https://packages.drsprojects.app/apt"),
-        ] {
-            let source = root.join("etc/apt/sources.list.d").join(file);
-            std::fs::write(&source, format!("Types: deb\nURIs: {address}\nSuites: noble\n")).unwrap();
-            assert_eq!(install_kind(root, usr), "apt", "{address}");
-            std::fs::remove_file(&source).unwrap();
-            assert_eq!(install_kind(root, usr), "package");
-        }
+        std::fs::write(
+            root.join("etc/apt/sources.list.d/drsprojects.sources"),
+            "Types: deb\nURIs: https://packages.drsprojects.app/apt\nSuites: trixie\n",
+        )
+        .unwrap();
+        assert_eq!(install_kind(root, usr), "apt");
         std::fs::write(root.join(".dockerenv"), "").unwrap();
         assert_eq!(install_kind(root, usr), "docker");
     }

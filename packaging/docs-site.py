@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the documentation site on GitHub Pages, next to the APT repository: one copy per release.
+"""Write the documentation site on GitHub Pages: one copy per release.
 
     packaging/docs-site.py OUT [OWNER/REPO]
 
@@ -585,7 +585,7 @@ def published(repo: str, token: str) -> dict[str, str]:
     """The final releases of repo that GitHub shows as published: {tag: the day it was published}.
 
     A draft (the release workflow opens one, for a person to publish) and a pre-release are
-    left out, as the APT repository leaves them out.
+    left out.
     """
     days: dict[str, str] = {}
     for page in range(1, RELEASES_PAGES_MAX + 1):
