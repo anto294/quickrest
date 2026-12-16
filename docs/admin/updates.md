@@ -30,10 +30,10 @@ QuickRest never installs anything by itself.
 
 | Installed with | Update |
 |---|---|
-| APT repository | `sudo apt update && sudo apt upgrade`, or [from the page](#from-the-page) |
-| A package file | download the new release's package and install it the same way |
-| Tarball | `sudo sh get.sh` (downloads, checks and installs the latest) |
+| The install script (recommended), or a tarball | `sudo sh get.sh` (downloads, checks and installs the latest) |
 | Container | `docker compose pull && docker compose up -d` |
+| A package file | download the new release's package and install it the same way |
+| APT repository | `sudo apt update && sudo apt upgrade`, or [from the page](#from-the-page) |
 | From source | build the new release and install it again |
 
 The page knows how it was installed and shows the right command under **How to update**.
@@ -44,8 +44,9 @@ logs in again (sessions live in memory).
 
 ## From the page
 
-For an install from the APT repository only, where apt checks the package against the
-repository's key:
+For an install from the APT repository only (or from the
+[experimental one](../getting-started/install.md#drsprojects-the-shared-repository-experimental)),
+where apt checks the package against the repository's key:
 
 1. Add `UPDATE_FROM_UI=true` to `/etc/quickrest/env` and restart once. The page can never turn
    this on.
@@ -58,14 +59,17 @@ when the new release answers.
 
 If nothing happens: `journalctl -u quickrest-update`. If nothing ran there at all, the unit
 that starts updates may be off: `sudo systemctl enable --now quickrest-update.path`. If apt
-found no newer version yet, try again in a few minutes.
+found no newer version yet, try again in a few minutes (the experimental repository may take a
+day).
 
 ## Going back
 
+- **The install script:** name the older release: `sudo sh get.sh v0.3.6`.
+- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.6`).
+- **Package files:** install the older release's file.
 - **APT:** the repository keeps the three newest releases:
-  `sudo apt install quickrest=<version>` (see `apt list -a quickrest`).
-- **Package files, tarball:** install the older release's file (`sudo sh get.sh v0.3.0`).
-- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.0`).
+  `sudo apt install quickrest=<version>` (see `apt list -a quickrest`). The experimental
+  repository keeps the latest only.
 
 A configuration saved by a newer release may hold settings an older one does not know: restore
 the copy of the state made before the update (**Settings → Configuration → Copies**), or an

@@ -2291,6 +2291,24 @@ details > summary {
   color: var(--muted);
   font-size: 0.75rem;
   margin-top: 0.2rem;
+  gap: 0.8rem;
+}
+
+/* A label keeps its words on one line while two of them fit side by side. */
+.axis-labels span {
+  flex: none;
+  max-width: calc(50% - 0.4rem);
+}
+
+.axis-labels span:last-child {
+  text-align: end;
+}
+
+/* The empty room before the first bar gives way to the labels (ui.js, stackedBars()). */
+.axis-room {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin-inline-end: -0.8rem;
 }
 
 /* ---------------------------

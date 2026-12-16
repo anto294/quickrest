@@ -9,7 +9,7 @@ Everything about QuickRest, by what you want to do. New here? Read
 | Page | What it covers |
 |---|---|
 | [Concepts](getting-started/concepts.md) | storages, plans, repositories, snapshots, copies, keys, operations, roles, modes; a glossary |
-| [Install](getting-started/install.md) | APT (Ubuntu, Debian), packages, tarball, container, from source; verifying a download; LXC |
+| [Install](getting-started/install.md) | the install script (recommended), container, packages, APT, from source; verifying a download; LXC |
 | [First steps](getting-started/first-steps.md) | setup code, second factor, global key, a storage, a plan, the recovery kit, a restore test |
 
 ## Guide

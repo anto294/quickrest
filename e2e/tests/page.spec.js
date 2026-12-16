@@ -65,6 +65,26 @@ test("no page runs out of the screen", async ({ page }) => {
   }
 });
 
+test("the dates under a chart do not run into each other", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  const chart = page.locator(".card", { has: page.getByRole("heading", { name: "Added by each backup" }) });
+  await expect(chart.locator(".axis-labels span").last()).not.toBeEmpty();
+  for (const axis of await page.locator(".axis-labels").all()) {
+    // Each label's words, not its box: a word wider than its box shows outside it.
+    const words = await axis.evaluate((node) => [...node.querySelectorAll("span")].filter((label) => label.textContent).map((label) => {
+      const range = document.createRange();
+      range.selectNodeContents(label);
+      const { left, right, height } = range.getBoundingClientRect();
+      return { left, right, lines: Math.round(height / (parseFloat(getComputedStyle(label).fontSize) * 1.45)) };
+    }));
+    for (let i = 1; i < words.length; i++) expect(words[i].left - words[i - 1].right).toBeGreaterThan(4);
+    for (const { lines } of words) expect(lines).toBeLessThanOrEqual(2);
+  }
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("a notice keeps a long setting inside its box", async ({ page }) => {
   // A server where a restore over files is closed, but for a folder with a long name.
   await answerWith(page, "/api/v1/config", (config) => {

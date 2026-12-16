@@ -7,10 +7,18 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - A plan on a REST server warns when its repository's address would be more than two folders deep, the most restic's own REST server takes: in the editor while the folder is written, on the plan's page, and in the details of a failed backup. Before, the page only said "There is no repository at this address".
+- An install from `packages.drsprojects.app`, a repository shared with other applications, is recognised as an APT install: the page shows the right command and can update it. That repository is experimental and not recommended; the APT repository of QuickRest stays as it is.
 
 ### Changed
 
+- The install script, `get.sh`, is the recommended way to install and to update, on any distribution with systemd; the APT repository is an extra. The install page says how to go from a package to the script and keep the settings and the data.
+- `get.sh` checks the signed build provenance with the release's own provenance file, so `gh` needs no login, and for the release's tag and workflow only. Where it cannot check, it says so.
 - `CONTRIBUTING.md` says how every change is validated, a small one too and whoever makes it; `AGENTS.md` says the same to AI assistants. CI also looks at the page on a phone and a desktop, in Chrome and in WebKit (the engine of Safari).
+
+### Fixed
+
+- `get.sh` refused to install where `gh` was too old to check a provenance (Debian 13's is) or had no login, and said that the provenance did not verify.
+- The dates under a plan's chart "Added by each backup" ran into each other with few backups on a phone.
 
 ## [0.3.7] - 2026-12-15
 

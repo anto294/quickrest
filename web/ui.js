@@ -831,9 +831,11 @@ function stackedBars(columns, keys, title, format = number) {
     chart.append(group);
   });
   const legend = el("div", { class: "legend" }, keys.map(([, label, cls]) => el("span", {}, el("i", { class: cls }), label)));
-  const axis = columns.length ? el("div", { class: "axis-labels" }, el("span", { text: columns.length > 1 ? columns[0].label : "" }), el("span", { text: columns[columns.length - 1].label })) : null;
-  // The labels under the bars, not under the empty room on their left.
-  if (axis) axis.style.paddingInlineStart = `${((offset / width) * 100).toFixed(1)}%`;
+  // The labels under the bars, not under the empty room on their left; with few bars that
+  // room gives way first, so that the labels do not run into each other.
+  const room = el("i", { class: "axis-room" });
+  room.style.flexBasis = `${((offset / width) * 100).toFixed(1)}%`;
+  const axis = columns.length ? el("div", { class: "axis-labels" }, room, el("span", { text: columns.length > 1 ? columns[0].label : "" }), el("span", { text: columns[columns.length - 1].label })) : null;
   return el("figure", { class: "figure" }, el("span", { class: "axis-top", text: format(max) }), chart, axis, legend);
 }
 
