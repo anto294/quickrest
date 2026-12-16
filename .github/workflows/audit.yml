@@ -22,9 +22,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: EmbarkStudios/cargo-deny-action@bb119f768ea239e765aeaef5769558d4f21213aa # v2.1.5
+      # The program itself, its checksum verified against the one in this action, and no other
+      # way to get it. cargo-deny's own action builds a container at each run (see ci.yml).
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
-          command: check advisories
+          tool: cargo-deny
+          fallback: none
+      - name: Check the advisories
+        run: cargo deny --log-level warn --all-features check advisories
 
   go:
     name: Engine vulnerabilities
