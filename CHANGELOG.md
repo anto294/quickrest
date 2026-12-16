@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - `install.sh --uninstall --purge` removed the program and kept the settings and the data, without saying that `--purge` was not done. Two options together are now refused, and nothing changes: `--purge` alone removes everything.
 - `get.sh` with a release before 0.3.1, where `gh` is installed with no login, said only that the provenance does not verify. It still installs nothing, and now says why and what to do.
 - The plan's editor warned of too many folders on a REST server also for a repository that already works there, behind a proxy that takes some of them away: now it is silent where a repository answers.
+- The guide says how to stay on an older release with the APT repository (`apt-mark hold`): without it the next `apt upgrade` brings the newer one back.
 
 ## [0.3.8] - 2026-12-16
 
