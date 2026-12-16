@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "quickrest"
-version = "0.3.7"
+version = "0.3.8"
 dependencies = [
  "aws-lc-rs",
  "axum",

@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-16
+
 ### Added
 
 - A plan on a REST server warns when its repository's address would be more than two folders deep, the most restic's own REST server takes: in the editor while the folder is written, on the plan's page, and in the details of a failed backup. Before, the page only said "There is no repository at this address".
@@ -394,7 +396,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/anto294/quickrest/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/anto294/quickrest/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/anto294/quickrest/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/anto294/quickrest/compare/v0.3.4...v0.3.5

@@ -62,8 +62,8 @@ found no newer version yet, try again later: the repository looks for new releas
 
 ## Going back
 
-- **The install script:** name the older release: `sudo sh get.sh v0.3.6`.
-- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.6`).
+- **The install script:** name the older release: `sudo sh get.sh v0.3.7`.
+- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.7`).
 - **Package files, APT:** install the older release's file. The APT repository keeps the latest
   only.
 
