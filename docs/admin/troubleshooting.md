@@ -31,7 +31,7 @@ space, time zone.
 
 | Symptom | Fix |
 |---|---|
-| The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`/usr/libexec/quickrest/first-start` prints it); a new one at every start |
+| The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`sudo journalctl -u quickrest` shows it); a new one at every start |
 | "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address |
 | One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |

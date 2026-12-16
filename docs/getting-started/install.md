@@ -53,6 +53,9 @@ sudo sh get.sh              # install or update to the latest release (x86_64 or
 sudo sh get.sh v0.3.7       # a given release
 ```
 
+With no release named it does nothing when the latest is already there, so no backup is
+stopped for nothing.
+
 `get.sh` downloads the release's tarball and checks it before it installs anything:
 
 - its **checksum**, always: the file arrived whole;
@@ -61,18 +64,29 @@ sudo sh get.sh v0.3.7       # a given release
   script says that this was not checked; [Verify a download](#verify-a-download) says how to do
   it by hand.
 
-Then it runs the tarball's `install.sh`, which puts the program in `/opt/quickrest` and starts
-the service. An update keeps the settings and the data, and stops the service while it changes
-the program: a backup that was running starts again after it.
+Then it runs the tarball's `install.sh`, which puts the program in `/opt/quickrest`, the command
+`quickrest` in `/usr/local/bin`, and starts the service. An update:
 
-With the tarball downloaded and extracted by hand:
+- keeps the settings and the data;
+- changes nothing until every new file is in place and the new program has shown that it runs on
+  this machine: if something fails before, the old version goes on running;
+- restarts the service: a backup that was running starts again after it;
+- leaves off a service you had turned off (`systemctl disable --now quickrest`);
+- looks whether the new version stays up for some seconds, and says how to go back if it does not.
 
-| Command | Does |
-|---|---|
-| `sudo ./install.sh` | install or update, then start the service |
-| `sudo ./install.sh --no-start` | install or update without starting it |
-| `sudo ./install.sh --uninstall` | remove the program; keep settings, data and the user |
-| `sudo ./install.sh --purge` | remove settings, data and the user too |
+**Remove it** with the copy of `install.sh` left on the machine:
+
+```bash
+sudo /opt/quickrest/libexec/install.sh --uninstall   # keeps the settings, the data and the user
+sudo /opt/quickrest/libexec/install.sh --purge       # removes them too
+```
+
+`--purge` deletes the passwords of the repositories with the rest: without a
+[recovery kit](../admin/keys-and-recovery.md#recovery-kit) the backups cannot be opened again.
+The repositories themselves are never touched.
+
+With the tarball downloaded and extracted by hand, `sudo ./install.sh` installs or updates;
+`--no-start` does it without starting the service.
 
 ### From a package to the script
 

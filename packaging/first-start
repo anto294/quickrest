@@ -1,19 +1,28 @@
 #!/bin/sh
 # Print the address of the web UI and, on a first start, the setup code from the log.
-# Called by the installers; safe to run by hand: /usr/libexec/quickrest/first-start
+# Called by the installers; safe to run by hand: /usr/libexec/quickrest/first-start (the
+# packages) or /opt/quickrest/libexec/first-start (the install script).
 set -u
 
-port=$(sed -n 's/^WEBUI_PORT=//p' /etc/quickrest/env 2>/dev/null | tail -n 1)
+port=$(sed -n 's/^WEBUI_PORT=//p' /etc/quickrest/env 2>/dev/null | tail -n 1 | tr -d "\"' ")
+# Not every distribution has the command hostname.
+name=$(hostname -f 2>/dev/null) || name=$(cat /proc/sys/kernel/hostname)
+# The address other machines see, since the name may mean nothing to them: the one this machine
+# would use to leave its network (the kernel is asked, nothing is sent).
+address=$(ip -4 route get 192.0.2.1 2>/dev/null | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+# The log of this start only: one before it gave another code, no longer good.
+start=$(systemctl show -p InvocationID --value quickrest.service 2>/dev/null)
 code=""
 tries=0
 while [ "$tries" -lt 15 ] && [ -z "$code" ]; do
-    code=$(journalctl -u quickrest.service -b --no-pager -o cat 2>/dev/null \
+    code=$(journalctl "_SYSTEMD_INVOCATION_ID=$start" --no-pager -o cat 2>/dev/null \
         | sed -n 's/.*enter this setup code: \([^ ]*\).*/\1/p' | tail -n 1)
     [ -n "$code" ] && break
     tries=$((tries + 1))
     sleep 1
 done
-printf 'quickrest: https://%s:%s\n' "$(hostname -f 2>/dev/null || hostname)" "${port:-28470}"
+printf 'QuickRest: https://%s:%s\n' "$name" "${port:-28470}"
+[ -z "$address" ] || printf '       or: https://%s:%s\n' "$address" "${port:-28470}"
 if [ -n "$code" ]; then
     printf 'Setup code: %s (a new one at every start: journalctl -u quickrest)\n' "$code"
 fi

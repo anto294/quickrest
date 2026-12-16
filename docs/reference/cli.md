@@ -60,14 +60,15 @@ user the core runs as.
 | `systemctl reload quickrest` | sends the core SIGHUP: reads the configuration as code file again; nothing restarts |
 | `journalctl -u quickrest` | the log |
 | `systemctl edit quickrest` | a drop-in (filesystem snapshots, sealed secrets) |
-| `/usr/libexec/quickrest/first-start` | prints the address and, on a first start, the setup code |
+| `/opt/quickrest/libexec/first-start` (the packages: `/usr/libexec/quickrest/first-start`) | prints the address and, on a first start, the setup code |
 
 In a container: `docker restart quickrest`, `docker kill -s HUP quickrest`,
 `docker compose logs quickrest`.
 
 ## The engine
 
-`quickrest-engine` (in `/usr/libexec/quickrest/` for the packages, `ENGINE_BIN`) is restic
+`quickrest-engine` (in `/opt/quickrest/libexec/` with the install script, in
+`/usr/libexec/quickrest/` with the packages, `ENGINE_BIN`) is restic
 with rclone built in, started by the core for each run:
 
 ```

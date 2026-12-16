@@ -120,9 +120,12 @@ jobs:
       - name: shellcheck
         run: |
           shellcheck --shell=sh packaging/install.sh packaging/get.sh packaging/test-get.sh \
+            packaging/test-install.sh \
             packaging/first-start packaging/scripts/*.sh e2e/serve.sh
       - name: The install script checks what it downloads
         run: packaging/test-get.sh
+      - name: The install script installs, updates and removes
+        run: sudo packaging/test-install.sh
       - name: The documentation pages build
         env:
           GH_TOKEN: ${{ github.token }}

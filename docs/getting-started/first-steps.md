@@ -11,9 +11,8 @@ links to the page that covers it in full.
    for the **setup code** written in its log on the line `FIRST SETUP`:
 
    ```bash
-   journalctl -u quickrest | grep 'setup code'      # packages
-   docker compose logs quickrest | grep 'setup code' # container
-   /usr/libexec/quickrest/first-start                # prints the address and the code again
+   sudo journalctl -u quickrest | grep 'setup code'   # the script and the packages
+   docker compose logs quickrest | grep 'setup code'  # container
    ```
 
    A new code is made at every start, so restart the service if the one you have is old.

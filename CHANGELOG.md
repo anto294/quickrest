@@ -13,11 +13,19 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 - The install script, `get.sh`, is the recommended way to install and to update, on any distribution with systemd; the APT repository is an extra. The install page says how to go from a package to the script and keep the settings and the data.
 - `get.sh` checks the signed build provenance with the release's own provenance file, so `gh` needs no login, and for the release's tag and workflow only. Where it cannot check, it says so.
+- `get.sh` does nothing when the latest release is already installed, instead of restarting the service and stopping a running backup; naming a release installs it again. It says before the download what would stop the install (a package, no systemd), shows how far the download is, and takes a version without its `v`.
+- The install script puts the command `quickrest` in `/usr/local/bin`, and leaves `install.sh` in `/opt/quickrest/libexec` to remove QuickRest without the tarball. It says from which version to which it updated, and the machine's address as well as its name.
 - `CONTRIBUTING.md` says how every change is validated, a small one too and whoever makes it; `AGENTS.md` says the same to AI assistants. CI also looks at the page on a phone and a desktop, in Chrome and in WebKit (the engine of Safari).
 
 ### Fixed
 
 - `get.sh` refused to install where `gh` was too old to check a provenance (Debian 13's is) or had no login, and said that the provenance did not verify.
+- An update with the install script that failed halfway, for a full disk or a build that does not run on the machine, left the service stopped: now the old version goes on running.
+- The install script said "Updated and started" of a version that ended at once: now it looks whether the service stays up, and says how to go back.
+- An update with the install script turned on again a service that an admin had turned off.
+- `get.sh` failed where `/tmp` does not let programs run, and when GitHub's API had answered too many questions from the same network.
+- A first start after another one, before the machine was restarted, could print the setup code of the one before.
+- The address printed at the first start had no name on a machine without the command `hostname` (Arch).
 - The dates under a plan's chart "Added by each backup" ran into each other with few backups on a phone.
 
 ## [0.3.7] - 2026-12-15
