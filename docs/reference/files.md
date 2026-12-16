@@ -1,25 +1,32 @@
 # Files and paths
 
-Where QuickRest keeps what, who owns it, and what each file holds. Paths are those of the
-packages; in the container the configuration folder is `/config`.
+Where QuickRest keeps what, who owns it, and what each file holds. In the container the
+configuration folder is `/config`.
 
-## On the machine (packages)
+## On the machine
+
+The program is in other places with the install script and with the packages; everything else is
+the same.
+
+| The install script | The packages | Owner, mode | What |
+|---|---|---|---|
+| `/opt/quickrest/bin/quickrest` (and the link `/usr/local/bin/quickrest`) | `/usr/bin/quickrest` | root, 0755 | the program: core, gateway, command line |
+| `/opt/quickrest/libexec/quickrest-engine` | `/usr/libexec/quickrest/quickrest-engine` | root, 0755 | the engine: restic with rclone built in |
+| `/opt/quickrest/libexec/first-start` | `/usr/libexec/quickrest/first-start` | root, 0755 | prints the address and the setup code |
+| `/opt/quickrest/libexec/install.sh` | | root, 0755 | removes QuickRest (`--uninstall`, `--purge`) |
+| `/etc/systemd/system/quickrest.service` | `/usr/lib/systemd/system/quickrest.service` | root | the service |
+| | `/usr/lib/systemd/system/quickrest-update.path`, `quickrest-update.service` | root | updates from the page |
+| | `/usr/share/quickrest/env.example` | root | the sample of this version's settings, to compare yours with |
+| | `/usr/share/doc/quickrest/` | root | README, SECURITY, CHANGELOG, `env.example` |
+| | `/usr/share/licenses/quickrest/` | root | the license, and the engine's modules' licenses |
 
 | Path | Owner, mode | What |
 |---|---|---|
-| `/usr/bin/quickrest` | root, 0755 | the program: core, gateway, command line |
-| `/usr/libexec/quickrest/quickrest-engine` | root, 0755 | the engine: restic with rclone built in |
-| `/usr/libexec/quickrest/first-start` | root, 0755 | prints the address and the setup code |
-| `/usr/lib/systemd/system/quickrest.service` | root | the service |
-| `/usr/lib/systemd/system/quickrest-update.path`, `quickrest-update.service` | root | updates from the page |
 | `/etc/quickrest/env` | root, 0600 | the settings of the environment: written at the first install, yours from then on (kept on upgrade and remove) |
-| `/usr/share/quickrest/env.example` | root | the sample of this version's settings, to compare yours with |
 | `/etc/logrotate.d/quickrest` | root | daily rotation of the log file |
 | `/var/lib/quickrest/` | root, 0711 | the configuration folder (`CONFIG_DIR`) |
 | `/var/log/quickrest/quickrest.log` | root:adm, 0640 | the log file (`LOG_FILE`); archives in `/var/log/quickrest/archive` |
 | `/srv/quickrest/restore`, `/srv/quickrest/repositories` | root | the default `RESTORE_ROOTS` and `REPO_ROOTS` |
-| `/usr/share/doc/quickrest/` | root | README, SECURITY, CHANGELOG, `env.example` |
-| `/usr/share/licenses/quickrest/` | root | the license, and the engine's modules' licenses |
 
 The user `quickrest` (a system user without a home or shell) runs the gateway.
 

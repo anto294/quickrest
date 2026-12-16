@@ -31,7 +31,7 @@ space, time zone.
 
 | Symptom | Fix |
 |---|---|
-| The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`/usr/libexec/quickrest/first-start` prints it); a new one at every start |
+| The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`sudo journalctl -u quickrest` shows it); a new one at every start |
 | "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address |
 | One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
@@ -113,7 +113,7 @@ A file or secret file that is not root's, or that others may write, is refused. 
 |---|---|
 | "Update now" is not offered | only APT installs with `UPDATE_FROM_UI=true` |
 | The update does not start | `sudo systemctl enable --now quickrest-update.path` |
-| "The APT repository had no newer version yet" | the repository is published a few minutes after the release (the experimental one, within a day): try again |
+| "The APT repository had no newer version yet" | the repository looks for new releases once a day: try again later |
 
 ## Reporting a bug
 

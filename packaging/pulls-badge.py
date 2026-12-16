@@ -9,7 +9,7 @@ the number appears is the package's own page (github.com/OWNER/REPO/pkgs/contain
 endpoint badge reads (https://shields.io/badges/endpoint-badge), served by GitHub Pages next
 to the documentation; the README's badge points shields.io at it, so no other service is
 involved. When the page cannot be read or no longer shows the number, the badge says "n/a"
-and the site is published anyway: a badge is never worth a failed APT repository.
+and the site is published anyway: a badge is never worth a failed site.
 Runs with the Python standard library only.
 """
 

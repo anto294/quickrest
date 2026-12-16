@@ -15,7 +15,7 @@ downloaded. After installing, go on with [First steps](first-steps.md).
 | **[The install script](#the-install-script-recommended)**, recommended | any Linux with systemd: bare metal, VM, LXC | `sudo sh get.sh` again |
 | [Container](#container-docker-podman) | Docker, Podman, Kubernetes | pull the new image |
 | [Package file](#package-files-deb-rpm-arch) | Debian, Fedora/RHEL, Arch | download the new package |
-| [APT repository](#apt-repository-ubuntu-and-debian), an extra | Ubuntu 24.04 and 26.04; Debian and its derivatives | `apt upgrade`, or from the page |
+| [APT repository](#apt-repository-debian-and-ubuntu), experimental | Debian 13, Ubuntu 24.04 and 26.04 | `apt upgrade`, or from the page |
 | [From source](#from-source) | developers, other architectures | build again |
 
 Use one way per machine, and update it the way it was installed.
@@ -50,8 +50,11 @@ One command installs and updates QuickRest on any distribution with systemd:
 curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
 less get.sh                 # read it first
 sudo sh get.sh              # install or update to the latest release (x86_64 or aarch64)
-sudo sh get.sh v0.3.7       # a given release
+sudo sh get.sh v0.3.8       # a given release
 ```
+
+With no release named it does nothing when the latest is already there, so no backup is
+stopped for nothing.
 
 `get.sh` downloads the release's tarball and checks it before it installs anything:
 
@@ -61,18 +64,29 @@ sudo sh get.sh v0.3.7       # a given release
   script says that this was not checked; [Verify a download](#verify-a-download) says how to do
   it by hand.
 
-Then it runs the tarball's `install.sh`, which puts the program in `/opt/quickrest` and starts
-the service. An update keeps the settings and the data, and stops the service while it changes
-the program: a backup that was running starts again after it.
+Then it runs the tarball's `install.sh`, which puts the program in `/opt/quickrest`, the command
+`quickrest` in `/usr/local/bin`, and starts the service. An update:
 
-With the tarball downloaded and extracted by hand:
+- keeps the settings and the data;
+- changes nothing until every new file is in place and the new program has shown that it runs on
+  this machine: if something fails before, the old version goes on running;
+- restarts the service: a backup that was running starts again after it;
+- leaves off a service you had turned off (`systemctl disable --now quickrest`);
+- looks whether the new version stays up for some seconds, and says how to go back if it does not.
 
-| Command | Does |
-|---|---|
-| `sudo ./install.sh` | install or update, then start the service |
-| `sudo ./install.sh --no-start` | install or update without starting it |
-| `sudo ./install.sh --uninstall` | remove the program; keep settings, data and the user |
-| `sudo ./install.sh --purge` | remove settings, data and the user too |
+**Remove it** with the copy of `install.sh` left on the machine:
+
+```bash
+sudo /opt/quickrest/libexec/install.sh --uninstall   # keeps the settings, the data and the user
+sudo /opt/quickrest/libexec/install.sh --purge       # removes them too
+```
+
+`--purge` deletes the passwords of the repositories with the rest: without a
+[recovery kit](../admin/keys-and-recovery.md#recovery-kit) the backups cannot be opened again.
+The repositories themselves are never touched.
+
+With the tarball downloaded and extracted by hand, `sudo ./install.sh` installs or updates;
+`--no-start` does it without starting the service.
 
 ### From a package to the script
 
@@ -96,8 +110,8 @@ sudo pacman -R quickrest && sudo mv /etc/quickrest/env.pacsave /etc/quickrest/en
 ```
 
 Make a [copy of the state](../admin/updates.md#before-a-big-update) first, and wait for running
-backups to end. If the APT repository was set up, `/etc/apt/sources.list.d/quickrest.sources`
-can go too. **Update now** in the page works with the APT repository only: after the change,
+backups to end. If the APT repository was set up only for QuickRest,
+`/etc/apt/sources.list.d/drsprojects.sources` can go too. **Update now** in the page works with the APT repository only: after the change,
 updates are made with the script.
 
 ### In an LXC container (Proxmox and others)
@@ -165,74 +179,55 @@ Download the package for your architecture from the
 [Verify a download](#verify-a-download)), then:
 
 ```bash
-sudo apt install ./quickrest_0.3.7-1_amd64.deb         # Debian, Ubuntu (arm64: _arm64.deb)
-sudo dnf install ./quickrest-0.3.7-1.x86_64.rpm        # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
-sudo pacman -U quickrest-0.3.7-1-x86_64.pkg.tar.zst    # Arch (aarch64)
+sudo apt install ./quickrest_0.3.8-1_amd64.deb         # Debian, Ubuntu (arm64: _arm64.deb)
+sudo dnf install ./quickrest-0.3.8-1.x86_64.rpm        # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
+sudo pacman -U quickrest-0.3.8-1-x86_64.pkg.tar.zst    # Arch (aarch64)
 ```
 
 Updating means installing the next release's
 package the same way.
 
-## APT repository (Ubuntu and Debian)
+## APT repository (Debian and Ubuntu)
 
-An extra, for who wants QuickRest updated with the rest of the system by `apt upgrade`, or
-[from the page](../admin/updates.md#from-the-page). The same release as the script's.
+> **Experimental, not recommended.** It is new and may still change: the
+> [install script](#the-install-script-recommended) is the way to use.
+
+[packages.drsprojects.app](https://packages.drsprojects.app) is one repository for several
+applications of the same author. It is for who wants QuickRest updated with the rest of the
+system by `apt upgrade`, or [from the page](../admin/updates.md#from-the-page), on Debian 13,
+Ubuntu 24.04 and Ubuntu 26.04. The packages are those of the release.
 
 ```bash
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://anto294.github.io/quickrest/quickrest.asc | sudo tee /etc/apt/keyrings/quickrest.asc >/dev/null
-sudo tee /etc/apt/sources.list.d/quickrest.sources >/dev/null <<SOURCES
-Types: deb
-URIs: https://anto294.github.io/quickrest
-Suites: noble
-Components: main
-Signed-By: /etc/apt/keyrings/quickrest.asc
-SOURCES
+. /etc/os-release
+curl -fsSL https://packages.drsprojects.app/drsprojects.gpg | sudo tee /etc/apt/keyrings/drsprojects.gpg >/dev/null
+curl -fsSL "https://packages.drsprojects.app/apt/${UBUNTU_CODENAME:-$VERSION_CODENAME}.sources" | sudo tee /etc/apt/sources.list.d/drsprojects.sources
 sudo apt update && sudo apt install quickrest
 ```
 
-The repository has two suites, `noble` (Ubuntu 24.04) and `resolute` (Ubuntu 26.04), with
-the same packages: they hold static binaries, so they install on any Debian-based system.
-**On Debian, Raspberry Pi OS and other derivatives use `Suites: noble`** as above; on Ubuntu
-you may write your own codename instead. Debian 13 was tested this way (install, then an
-update from one release to the next).
+- It looks for new releases once a day, so one may take a day to get there.
+- It keeps the latest release only: to go back, install the older release's
+  [package file](#package-files-deb-rpm-arch).
+- Its key signs the other applications too, and nothing else:
 
-**Check the key.** The repository is signed with a key used for nothing else, valid until
-2031-12-10:
+  ```
+  76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7
+  ```
 
-```
-2269 7376 3BE7 B048 5CCC  4F7D 93A1 53B8 D27A 46D4
-```
-
-```bash
-gpg --show-keys /etc/apt/keyrings/quickrest.asc
-```
-
-The same public key is in the source repository as `packaging/quickrest-apt.asc`.
+  `gpg --show-keys /etc/apt/keyrings/drsprojects.gpg` shows the one you have.
 
 **Remove:** `sudo apt remove quickrest` keeps the settings and the data;
 `sudo apt purge quickrest` removes them and the `quickrest` user too. The repositories that
-hold the backups are never touched.
+hold the backups are never touched. Installed again after `remove`, QuickRest starts if it was
+on before. How to remove the APT repository is on its page, with how
+to add it to Arch Linux.
 
-The APT repository keeps the three newest releases, so `apt install quickrest=<version>`
-can go back one or two releases.
+**From the repository before.** Until 0.3.7 QuickRest had an APT repository of its own, at
+`anto294.github.io/quickrest`. It is closed. Remove it, then add the one above; QuickRest itself,
+its settings and its data are not touched:
 
-### drsprojects, the shared repository (experimental)
-
-> **Experimental, not recommended.** It is new and may still change. Use the
-> [install script](#the-install-script-recommended), or the APT repository above.
-
-[packages.drsprojects.app](https://packages.drsprojects.app) is one repository for several
-applications of the same author, for `apt` (Debian 13, Ubuntu 24.04 and 26.04) and for
-`pacman` (Arch Linux). It carries the same packages as the release. How to add it and how to
-remove it are on its page. What is different from the repository above:
-
-- It has a key of its own, which signs the other applications too:
-  `76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7`.
-- It looks for new releases once a day, so one may take a day to get there.
-- It keeps the latest release only: `apt` cannot go back to an older one.
-
-[Updating from the page](../admin/updates.md#from-the-page) works with it on Debian and Ubuntu.
+```bash
+sudo rm /etc/apt/sources.list.d/quickrest.sources /etc/apt/keyrings/quickrest.asc
+```
 
 ## From source
 
@@ -256,26 +251,26 @@ and adjust the paths. The engine build is reproducible: the same commit gives th
 
 ## Verify a download
 
-The assets of a release, for version 0.3.7:
+The assets of a release, for version 0.3.8:
 
 | File | What |
 |---|---|
-| `quickrest_0.3.7-1_amd64.deb`, `quickrest_0.3.7-1_arm64.deb` | Debian packages |
-| `quickrest-0.3.7-1.x86_64.rpm`, `quickrest-0.3.7-1.aarch64.rpm` | RPM packages |
-| `quickrest-0.3.7-1-x86_64.pkg.tar.zst`, `quickrest-0.3.7-1-aarch64.pkg.tar.zst` | Arch packages |
-| `quickrest-v0.3.7-linux-x86_64.tar.gz`, `quickrest-v0.3.7-linux-aarch64.tar.gz` | tarballs with `install.sh` |
+| `quickrest_0.3.8-1_amd64.deb`, `quickrest_0.3.8-1_arm64.deb` | Debian packages |
+| `quickrest-0.3.8-1.x86_64.rpm`, `quickrest-0.3.8-1.aarch64.rpm` | RPM packages |
+| `quickrest-0.3.8-1-x86_64.pkg.tar.zst`, `quickrest-0.3.8-1-aarch64.pkg.tar.zst` | Arch packages |
+| `quickrest-v0.3.8-linux-x86_64.tar.gz`, `quickrest-v0.3.8-linux-aarch64.tar.gz` | tarballs with `install.sh` |
 | `*.rust.cdx.json`, `*.engine.spdx.json` | SBOMs: the Rust crates (CycloneDX), the engine's Go modules (SPDX) |
 | `SHA256SUMS` | the checksums of all of them |
 | `quickrest-vX.Y.Z.intoto.jsonl` | the signed build provenance of all of them (0.3.1 and later) |
 
-The container image is tagged `0.3.7`, `0.3` and `latest` (final releases only).
+The container image is tagged `0.3.8`, `0.3` and `latest` (final releases only).
 
 Each release has `SHA256SUMS` and a build provenance signed in GitHub Actions (Sigstore):
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify quickrest_0.3.7-1_amd64.deb --repo anto294/quickrest
-gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.7 --repo anto294/quickrest
+gh attestation verify quickrest_0.3.8-1_amd64.deb --repo anto294/quickrest
+gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.8 --repo anto294/quickrest
 ```
 
 `gh` asks GitHub for the provenance. With the `.intoto.jsonl` file of the release it needs no

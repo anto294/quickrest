@@ -1,7 +1,8 @@
 #!/bin/sh
 # After the package is installed or updated (.deb, .rpm, Arch): the gateway's user, the
-# folders of env.example, then the service. A first install enables and starts it; an
-# update restarts it if it was running; a service the admin disabled stays disabled.
+# folders of env.example, then the service. A first install enables and starts it, and so does
+# one after a removal, if the service was on before it; an update restarts it if it was running;
+# a service the admin disabled stays disabled, and this says so.
 set -e
 
 if ! getent passwd quickrest >/dev/null; then
@@ -26,5 +27,12 @@ if systemctl is-enabled --quiet quickrest.service 2>/dev/null; then
 elif [ ! -e /var/lib/quickrest/config.json ]; then
     systemctl enable --now quickrest.service
     /usr/libexec/quickrest/first-start || true
+elif [ -e /var/lib/quickrest/.was-enabled ]; then
+    systemctl enable --now quickrest.service
+    echo "QuickRest is started again, with the settings and the data it had."
+else
+    echo "The service of QuickRest is off: no backup runs until you start it, with"
+    echo "    systemctl enable --now quickrest"
 fi
+rm -f /var/lib/quickrest/.was-enabled
 exit 0

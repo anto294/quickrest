@@ -1,6 +1,7 @@
 #!/bin/sh
 # Test packaging/get.sh without a network, root or a release: curl, gh and id are fakes, the
-# release is a folder, and its install.sh only leaves a mark.
+# release is a folder, and its install.sh only leaves a mark. The script is run from a copy
+# whose paths of the machine (/opt/quickrest, /usr/bin/quickrest, systemd's) are in a folder.
 #
 #   packaging/test-get.sh
 set -eu
@@ -12,15 +13,30 @@ failed=0
 
 # The commands get.sh may use: the real ones it needs, and no gh of this machine.
 mkdir -p "$work/bin"
-for program in sh tar gzip sha256sum uname mktemp rm sed head grep cat cp; do
+for program in sh tar gzip sha256sum uname mktemp rm sed grep cat cp chmod sleep; do
     ln -s "$(command -v "$program")" "$work/bin/$program"
 done
 printf '#!/bin/sh\necho 0\n' > "$work/bin/id"
-# curl -fsSL -o FILE URL: the file of that name in the release's folder, or a failure.
+# curl ... -o FILE ... URL: the file of that name in the release's folder, or a failure. Asked
+# where the latest release's page leads, it says v9.9.9. It refuses to be run without the
+# options that keep it on HTTPS.
 cat > "$work/bin/curl" <<'FAKE'
 #!/bin/sh
-[ -f "$RELEASE/${4##*/}" ] || exit 22
-cp "$RELEASE/${4##*/}" "$3"
+case "$*" in *"--proto =https --proto-redir =https"*) ;; *) echo "curl: not HTTPS only" >&2; exit 1 ;; esac
+file="" url=""
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        -o) file=$2; shift ;;
+        https://*) url=$1 ;;
+    esac
+    shift
+done
+[ "${OFFLINE:-no}" = no ] || { echo "curl: (6) Could not resolve host" >&2; exit 6; }
+case "$url" in */releases/latest) printf '%s' "${url%latest}tag/v9.9.9"; exit 0 ;; esac
+case "$url" in */releases/download/v9.9.9/*) ;; *) exit 22 ;; esac
+[ -f "$RELEASE/${url##*/}" ] || exit 22
+[ "${SLOW:-no}" = no ] || sleep 5
+cp "$RELEASE/${url##*/}" "$file"
 FAKE
 chmod +x "$work/bin/id" "$work/bin/curl"
 
@@ -34,6 +50,13 @@ echo "$@" > "$ASKED"
 exit "$GH_ENDS"
 FAKE
 chmod +x "$work/gh"
+
+# The machine: systemd runs, QuickRest is not installed.
+host="$work/host"
+there="$host/opt/quickrest/bin/quickrest"
+mkdir -p "$host/run/systemd/system" "$host/usr/bin" "$host/opt/quickrest/bin" "$work/temporary"
+sed -e "s|/opt/quickrest/bin|$host/opt/quickrest/bin|" -e "s|/run/systemd/system|$host/run/systemd/system|" \
+    -e "s|/usr/bin/quickrest|$host/usr/bin/quickrest|" "$here/get.sh" > "$work/get.sh"
 
 # Make a release v9.9.9 for this machine in $RELEASE.
 release() {
@@ -49,13 +72,18 @@ release() {
     echo '{}' > "$RELEASE/quickrest-v9.9.9.intoto.jsonl"
 }
 
-# Run get.sh, then check: whether it installed (yes or no), and words it must have said.
+# Run get.sh, for v9.9.9 or as the words after say ("latest": with no version), then check:
+# whether it installed (yes or no), words it must have said, and that it left no file.
 check() {
     what=$1 installs=$2 words=$3
-    said=$(PATH="$work/bin" sh "$here/get.sh" v9.9.9 2>&1) || true
+    shift 3
+    [ "$#" -gt 0 ] || set -- v9.9.9
+    [ "$1" != latest ] || shift
+    said=$(PATH="$work/bin" TMPDIR="$work/temporary" sh "$work/get.sh" "$@" 2>&1) || true
     installed=no
     [ -f "$MARK" ] && installed=yes
-    if [ "$installed" = "$installs" ] && printf '%s' "$said" | grep -qF -- "$words"; then
+    if [ "$installed" = "$installs" ] && printf '%s' "$said" | grep -qF -- "$words" \
+        && [ -z "$(ls -A "$work/temporary")" ]; then
         echo "ok: $what"
     else
         echo "FAILED: $what (installed: $installed)"
@@ -83,6 +111,82 @@ check "no gh: installs, and says what was not checked" yes "provenance was not c
 release
 echo "changed" >> "$RELEASE/$name.tar.gz"
 check "another file than the checksum's: nothing installed" no "the checksum does not match"
+
+release
+check "no version named: the latest" yes "Downloading quickrest-v9.9.9" latest
+
+release
+check "a version without its v" yes "Downloading quickrest-v9.9.9" 9.9.9
+
+release
+check "a name that is not a version: nothing is asked" no "not a release" "v9/../../x"
+
+release
+check "a release that does not exist: says so" no "does it exist" v9.9.8
+
+release
+OFFLINE=yes
+export OFFLINE
+check "no network: says so" no "is the network up" latest
+OFFLINE=no
+
+release
+printf '#!/bin/sh\necho "quickrest 9.9.9"\n' > "$there"
+chmod +x "$there"
+check "the latest is already there: the service is not restarted for nothing" no "nothing to do" latest
+check "...but it is installed again when named" yes "Checksum verified" v9.9.9
+release
+printf '#!/bin/sh\necho "quickrest 9.9.8"\n' > "$there"
+check "an older one is there: updates" yes "Checksum verified" latest
+rm -f "$there"
+
+# What install.sh would refuse is said before the download, and the machine is put back.
+before_download() {
+    check "$1" no "$2"
+    case "$said" in *Downloading*) echo "FAILED: it downloaded first"; failed=1 ;; esac
+}
+release
+touch "$host/usr/bin/quickrest"
+before_download "a package is there: says so before any download" "installed as a package"
+mv "$host/usr/bin/quickrest" "$work/package"
+mv "$host/run/systemd/system" "$work/systemd"
+before_download "no systemd: says so before any download" "systemd is needed"
+mv "$work/systemd" "$host/run/systemd/system"
+
+# A copy of the script cut short at any line does nothing: what "curl | sh" would run when the
+# connection falls.
+release
+lines=$(wc -l < "$work/get.sh") cut=1 ran=""
+while [ "$cut" -lt "$lines" ]; do
+    mkdir -p "$work/cuts/$cut"
+    sed "${cut}q" "$work/get.sh" > "$work/cut.sh"
+    PATH="$work/bin" TMPDIR="$work/cuts/$cut" sh "$work/cut.sh" v9.9.9 >/dev/null 2>&1 || true
+    if [ -f "$MARK" ] || [ -n "$(ls -A "$work/cuts/$cut")" ]; then
+        ran="$ran $cut"
+        rm -f "$MARK"
+    fi
+    cut=$((cut + 1))
+done
+if [ -z "$ran" ]; then
+    echo "ok: a script cut short does nothing"
+else
+    echo "FAILED: cut at these lines it did something:$ran"
+    failed=1
+fi
+
+# Stopped halfway, it installs nothing and cleans up after itself.
+release
+SLOW=yes PATH="$work/bin" TMPDIR="$work/temporary" "$(command -v sh)" "$work/get.sh" v9.9.9 >/dev/null 2>&1 &
+pid=$!
+sleep 1
+kill -TERM "$pid"
+wait "$pid" || true
+if [ ! -f "$MARK" ] && [ -z "$(ls -A "$work/temporary")" ]; then
+    echo "ok: stopped halfway, it leaves nothing"
+else
+    echo "FAILED: stopped halfway, it went on or left files"
+    failed=1
+fi
 
 ln -s "$work/gh" "$work/bin/gh"
 release

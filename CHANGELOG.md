@@ -4,20 +4,31 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.8] - 2026-12-16
+
 ### Added
 
 - A plan on a REST server warns when its repository's address would be more than two folders deep, the most restic's own REST server takes: in the editor while the folder is written, on the plan's page, and in the details of a failed backup. Before, the page only said "There is no repository at this address".
-- An install from `packages.drsprojects.app`, a repository shared with other applications, is recognised as an APT install: the page shows the right command and can update it. That repository is experimental and not recommended; the APT repository of QuickRest stays as it is.
 
 ### Changed
 
-- The install script, `get.sh`, is the recommended way to install and to update, on any distribution with systemd; the APT repository is an extra. The install page says how to go from a package to the script and keep the settings and the data.
+- The APT repository moved to [packages.drsprojects.app](https://packages.drsprojects.app), shared with other applications of the same author; it is experimental, and the install script is the recommended way. **The one at `anto294.github.io/quickrest` is closed:** an install from it gets no update until [the new one is added](docs/getting-started/install.md#apt-repository-debian-and-ubuntu). It has another key, keeps the latest release only, and looks for new ones once a day.
+- The install script, `get.sh`, is the recommended way to install and to update, on any distribution with systemd. The install page says how to go from a package to the script and keep the settings and the data.
 - `get.sh` checks the signed build provenance with the release's own provenance file, so `gh` needs no login, and for the release's tag and workflow only. Where it cannot check, it says so.
+- `get.sh` does nothing when the latest release is already installed, instead of restarting the service and stopping a running backup; naming a release installs it again. It says before the download what would stop the install (a package, no systemd), shows how far the download is, and takes a version without its `v`.
+- The install script puts the command `quickrest` in `/usr/local/bin`, and leaves `install.sh` in `/opt/quickrest/libexec` to remove QuickRest without the tarball. It says from which version to which it updated, and the machine's address as well as its name.
 - `CONTRIBUTING.md` says how every change is validated, a small one too and whoever makes it; `AGENTS.md` says the same to AI assistants. CI also looks at the page on a phone and a desktop, in Chrome and in WebKit (the engine of Safari).
 
 ### Fixed
 
 - `get.sh` refused to install where `gh` was too old to check a provenance (Debian 13's is) or had no login, and said that the provenance did not verify.
+- A package removed and installed again (`apt remove`, then `apt install`; the same with `.rpm` and Arch), or installed after the script, left the service off without a word, so no backup ran. Now it starts again if it was on before, and says so when it stays off.
+- An update with the install script that failed halfway, for a full disk or a build that does not run on the machine, left the service stopped: now the old version goes on running.
+- The install script said "Updated and started" of a version that ended at once: now it looks whether the service stays up, and says how to go back.
+- An update with the install script turned on again a service that an admin had turned off.
+- `get.sh` failed where `/tmp` does not let programs run, and when GitHub's API had answered too many questions from the same network.
+- A first start after another one, before the machine was restarted, could print the setup code of the one before.
+- The address printed at the first start had no name on a machine without the command `hostname` (Arch).
 - The dates under a plan's chart "Added by each backup" ran into each other with few backups on a phone.
 
 ## [0.3.7] - 2026-12-15
@@ -385,7 +396,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.7...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.8...HEAD
+[0.3.8]: https://github.com/anto294/quickrest/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/anto294/quickrest/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/anto294/quickrest/compare/v0.3.5...v0.3.6
 [0.3.5]: https://github.com/anto294/quickrest/compare/v0.3.4...v0.3.5
