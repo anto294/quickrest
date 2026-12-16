@@ -60,10 +60,12 @@ Everything about QuickRest, by what you want to do. New here? Read
 
 ## Versions of this documentation
 
-The documentation lives in the source repository and is versioned with it. On the site
-([anto294.github.io/quickrest](https://anto294.github.io/quickrest/)):
+The documentation lives in the source repository and is versioned with it. It is read on
+[docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/), which shows the
+latest release. The archive at
+[anto294.github.io/quickrest](https://anto294.github.io/quickrest/versions.html) keeps the others:
 
-- the top of the site shows the **latest release**;
+- its top leads every page to the same page on docs.drsprojects.app;
 - each release keeps its own copy, as it was published, at `/v<version>/`;
 - **dev** follows the main branch, and may describe what is not released yet;
 - every page has a version picker, and **Every version** lists them all.

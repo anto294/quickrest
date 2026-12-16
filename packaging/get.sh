@@ -13,7 +13,7 @@
 set -eu
 
 REPO=anto294/quickrest
-GUIDE=https://anto294.github.io/quickrest/
+GUIDE=https://docs.drsprojects.app/quickrest/
 
 say() { printf '%s\n' "$*"; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
