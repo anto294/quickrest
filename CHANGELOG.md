@@ -9,6 +9,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The documentation is read on [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/). `anto294.github.io/quickrest` keeps the copy of each release and of main as an archive, each page naming the new one as canonical; its top leads every page to the same page there, so the addresses given out before keep working. The install script points there too.
 - The count of pulls of the container image, the README's badge, is kept on the branch `badges` by its own daily workflow and read from there, no longer from GitHub Pages.
 
+### Fixed
+
+- `install.sh --uninstall --purge` removed the program and kept the settings and the data, without saying that `--purge` was not done. Two options together are now refused, and nothing changes: `--purge` alone removes everything.
+- `get.sh` with a release before 0.3.1, where `gh` is installed with no login, said only that the provenance does not verify. It still installs nothing, and now says why and what to do.
+
 ## [0.3.8] - 2026-12-16
 
 ### Added

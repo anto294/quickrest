@@ -91,13 +91,15 @@ main() {
         || die "the checksum does not match: nothing installed"
     if command -v gh >/dev/null 2>&1 && gh attestation verify --help 2>/dev/null | grep -q -- --source-ref; then
         # The provenance is a file of the release (0.3.1 and later), so gh needs no login.
-        # Without that file gh asks GitHub for it: a release that lost it is never taken as
-        # checked.
+        # Without that file gh asks GitHub for it, which needs a login: a release that has none,
+        # or lost it, is never taken as checked.
         provenance="$work/quickrest-$version.intoto.jsonl"
         set -- --repo "$REPO" --source-ref "refs/tags/$version" \
             --signer-workflow "$REPO/.github/workflows/release.yml"
         if fetch -sS -o "$provenance" "$base/quickrest-$version.intoto.jsonl" 2>/dev/null; then
             set -- "$@" --bundle "$provenance"
+        elif ! gh auth token >/dev/null 2>&1; then
+            die "no provenance file came with $version (releases before 0.3.1 have none), and gh can ask GitHub for it only with a login: nothing installed. Log in with \"sudo gh auth login\" and try again, or take a later release"
         fi
         gh attestation verify "$work/$name.tar.gz" "$@" >/dev/null \
             || die "the build provenance does not verify: nothing installed"

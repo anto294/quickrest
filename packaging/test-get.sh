@@ -40,11 +40,12 @@ cp "$RELEASE/${url##*/}" "$file"
 FAKE
 chmod +x "$work/bin/id" "$work/bin/curl"
 
-# A gh that knows "attestation" (GH_KNOWS) or not, with the options of GH_HELP; it writes what
-# it is asked, and ends with GH_ENDS.
+# A gh that knows "attestation" (GH_KNOWS) or not, with the options of GH_HELP, and a login
+# (GH_LOGIN) or none; it writes what it is asked, and ends with GH_ENDS.
 cat > "$work/gh" <<'FAKE'
 #!/bin/sh
 [ "$GH_KNOWS" = yes ] || exit 1
+if [ "$1" = auth ]; then [ "$GH_LOGIN" = yes ]; exit; fi
 [ "$3" = --help ] && echo "$GH_HELP" && exit 0
 echo "$@" > "$ASKED"
 exit "$GH_ENDS"
@@ -102,8 +103,8 @@ asked() {
     fi
 }
 
-RELEASE="$work/release" MARK="$work/installed" ASKED="$work/asked" GH_KNOWS=yes GH_HELP="  --source-ref string" GH_ENDS=0
-export RELEASE ASKED GH_KNOWS GH_HELP GH_ENDS
+RELEASE="$work/release" MARK="$work/installed" ASKED="$work/asked" GH_KNOWS=yes GH_HELP="  --source-ref string" GH_LOGIN=no GH_ENDS=0
+export RELEASE ASKED GH_KNOWS GH_HELP GH_LOGIN GH_ENDS
 
 release
 check "no gh: installs, and says what was not checked" yes "provenance was not checked"
@@ -210,7 +211,24 @@ check "gh refuses: nothing installed" no "provenance does not verify"
 
 release
 rm "$RELEASE/quickrest-v9.9.9.intoto.jsonl"
+check "a release without its provenance file, gh with no login: nothing installed, and says what to do" no "sudo gh auth login"
+if [ ! -f "$ASKED" ]; then
+    echo "ok:   gh is not asked what it cannot answer"
+else
+    echo "FAILED: gh was asked without a login: $(cat "$ASKED")"
+    failed=1
+fi
+
+release
+rm "$RELEASE/quickrest-v9.9.9.intoto.jsonl"
+GH_LOGIN=yes
 check "a release without its provenance file: gh asks GitHub, and its no is a no" no "provenance does not verify"
+asked no "--bundle"
+
+release
+rm "$RELEASE/quickrest-v9.9.9.intoto.jsonl"
+GH_ENDS=0
+check "...and its yes is a yes" yes "signed build provenance verified"
 asked no "--bundle"
 
 exit "$failed"

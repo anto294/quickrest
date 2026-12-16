@@ -57,6 +57,9 @@ uninstall() {
     say "Removed $PREFIX and the service."
 }
 
+# One option, or none: of two, one would be left undone without a word.
+[ "$#" -le 1 ] \
+    || die "one option at a time, nothing changed: --uninstall keeps the settings and the data, --purge removes them too"
 case "${1:-}" in
     --uninstall)
         packaged && die "QuickRest is installed as a package: remove it with the package manager"

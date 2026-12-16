@@ -36,7 +36,7 @@ Nobody else has write access today. Should that change, it is the maintainer who
 ## Secrets
 
 - **What there is.** No long-lived secret. What a workflow does, it does with the token GitHub gives each run, which can only read unless a job asks for more, and each job names what it asks for. The build provenance of a release is signed without a key of the project's: Sigstore issues a short-lived certificate to that run. Until 0.3.7 there was one, the key of the APT repository QuickRest had of its own.
-- **If one is needed.** It goes among the secrets of the repository's GitHub Actions, never in the repository, is named only by the workflow that uses it, and is written here in the same change. Secret scanning and push protection are on, so a push that carries a known kind of secret is refused. A workflow started by a pull request from a fork gets no secret.
+- **If one is needed.** It goes among the secrets of the repository's GitHub Actions, never in the repository, is named only by the workflow that uses it, and is written here in the same change. It is replaced before it expires, and at once on any sign that it, or the account that holds it, was exposed; the changelog says so when users have something to do. Secret scanning and push protection are on, so a push that carries a known kind of secret is refused. A workflow started by a pull request from a fork gets no secret.
 
 ## If the maintainer stops
 
