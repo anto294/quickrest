@@ -21,6 +21,8 @@
 [![OpenSSF Best Practices](https://img.shields.io/cii/summary/18153?label=openssf%20best%20practices)](https://www.bestpractices.dev/projects/18153)
 [![GitHub stars](https://img.shields.io/github/stars/anto294/quickrest?style=social)](https://github.com/anto294/quickrest/stargazers)
 
+**Website:** [drsprojects.app/quickrest](https://drsprojects.app/quickrest/) · **Docs:** [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/)
+
 Secure backups with [restic](https://restic.net) and [rclone](https://rclone.org), run from a
 **web UI**, an **HTTP API** and a **command line**. One static Rust binary with restic and
 rclone built in, built security first: when convenience and safety disagree, safety wins.
