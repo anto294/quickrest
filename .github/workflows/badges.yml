@@ -1,0 +1,58 @@
+# The count of pulls of the container image that the README's badge shows: GitHub has no API
+# for it, so it is read once a day from the package's page (packaging/pulls-badge.py) and kept
+# as pulls.json on the branch "badges", which holds that file only. shields.io reads it from
+# raw.githubusercontent.com: the badge needs neither GitHub Pages nor any other service.
+name: Badges
+
+on:
+  schedule:
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: badges
+  cancel-in-progress: false
+
+jobs:
+  pulls:
+    name: Count the pulls of the image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
+      BRANCH: badges
+      FILE: pulls.json
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read the count of pulls
+        run: python3 -I packaging/pulls-badge.py "$RUNNER_TEMP/$FILE" "$REPO"
+      - name: Write it to the badges branch
+        run: |
+          set -euo pipefail
+          content=$(base64 -w0 < "$RUNNER_TEMP/$FILE")
+          # The branch holds this file only: its first commit has no parent and no code.
+          if ! gh api "repos/$REPO/git/ref/heads/$BRANCH" --silent 2>/dev/null; then
+            blob=$(gh api "repos/$REPO/git/blobs" -f content="$content" -f encoding=base64 --jq .sha)
+            tree=$(gh api "repos/$REPO/git/trees" -f "tree[][path]=$FILE" -f "tree[][mode]=100644" \
+              -f "tree[][type]=blob" -f "tree[][sha]=$blob" --jq .sha)
+            commit=$(gh api "repos/$REPO/git/commits" -f message="Badge data" -f tree="$tree" --jq .sha)
+            gh api "repos/$REPO/git/refs" -f ref="refs/heads/$BRANCH" -f sha="$commit" --silent
+            echo "created the branch $BRANCH"
+            exit 0
+          fi
+          current=$(gh api "repos/$REPO/contents/$FILE?ref=$BRANCH")
+          if [ "$(jq -r .content <<<"$current" | base64 -d)" = "$(cat "$RUNNER_TEMP/$FILE")" ]; then
+            echo "unchanged"
+            exit 0
+          fi
+          gh api -X PUT "repos/$REPO/contents/$FILE" -f message="Pulls of the container image" \
+            -f content="$content" -f sha="$(jq -r .sha <<<"$current")" -f branch="$BRANCH" --silent
+          echo "updated"
