@@ -11,7 +11,7 @@
 
 [![Latest release](https://img.shields.io/github/v/release/anto294/quickrest?label=release&color=2dd4bf)](https://github.com/anto294/quickrest/releases/latest)
 [![Downloads](https://img.shields.io/github/downloads/anto294/quickrest/total?color=2dd4bf)](https://github.com/anto294/quickrest/releases)
-[![Docker pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fanto294.github.io%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
+[![Docker pulls](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2Fanto294%2Fquickrest%2Fbadges%2Fpulls.json)](https://github.com/anto294/quickrest/pkgs/container/quickrest)
 [![License: GPL v3+](https://img.shields.io/github/license/anto294/quickrest?color=blue)](LICENSE)
 [![Platform: Linux](https://img.shields.io/badge/platform-Linux-informational?logo=linux&logoColor=white)](#install)
 [![Status: work in progress](https://img.shields.io/badge/status-work%20in%20progress-yellow)](#quickrest)

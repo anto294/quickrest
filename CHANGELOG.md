@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - The documentation is read on [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/). `anto294.github.io/quickrest` keeps the copy of each release and of main as an archive, each page naming the new one as canonical; its top leads every page to the same page there, so the addresses given out before keep working. The install script points there too.
+- The count of pulls of the container image, the README's badge, is kept on the branch `badges` by its own daily workflow and read from there, no longer from GitHub Pages.
 
 ## [0.3.8] - 2026-12-16
 

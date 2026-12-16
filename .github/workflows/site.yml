@@ -1,9 +1,8 @@
 # The documentation site on GitHub Pages (packaging/docs-site.py): one copy per release plus
 # dev/ for main. A deployment replaces the whole site, so every copy is built here, when a
 # release is published (by hand, from the draft the release workflow opens: a person's action,
-# so it starts this workflow) and when the documentation changes on main. Once a day it is
-# built again, for the count of pulls of the container image that the README's badge shows
-# (badges/pulls.json).
+# so it starts this workflow) and when the documentation changes on main. The README's badge
+# of the container image is not here: badges.yml keeps its data on the branch "badges".
 # Pages serves only what main deploys: a deployment made by the run of a release (its ref is
 # the tag) ends well and is never served. So a release does not build here: it starts this
 # workflow again on main, and each deployment is then read back from the site, so one that
@@ -24,9 +23,6 @@ on:
       - img/**
       - packaging/docs-site.py
       - packaging/docs.css
-      - packaging/pulls-badge.py
-  schedule:
-    - cron: "17 3 * * *"
   workflow_dispatch:
 
 permissions:
@@ -70,10 +66,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
         run: python3 -I packaging/docs-site.py site "$REPO"
-      - name: Write the count of pulls of the container image
-        env:
-          REPO: ${{ github.repository }}
-        run: python3 -I packaging/pulls-badge.py site/badges/pulls.json "$REPO"
       - name: Mark this build, to find it on the site after the deployment
         id: mark
         env:

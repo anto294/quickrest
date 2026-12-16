@@ -126,6 +126,16 @@ jobs:
         run: packaging/test-get.sh
       - name: The install script installs, updates and removes
         run: sudo packaging/test-install.sh
+      - name: The README's badge of pulls reads the badges branch, not a site
+        run: |
+          # Kept on the branch "badges" by badges.yml (docs/internals/decisions.md).
+          grep -qF "raw.githubusercontent.com%2F${GITHUB_REPOSITORY//\//%2F}%2Fbadges%2Fpulls.json" README.md \
+            || { echo "::error::The README's badge of pulls does not read the badges branch"; exit 1; }
+          grep -q 'packaging/pulls-badge.py' .github/workflows/badges.yml \
+            || { echo "::error::badges.yml does not write the count of pulls"; exit 1; }
+          if grep -q 'pulls' .github/workflows/site.yml; then
+            echo "::error::The documentation site writes the count of pulls again"; exit 1
+          fi
       - name: The documentation pages build
         env:
           GH_TOKEN: ${{ github.token }}

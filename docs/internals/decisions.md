@@ -452,9 +452,9 @@ A page describes one release. Someone on 0.3.1 reading what main does now finds 
 The builder calls GitHub's API with Python's own HTTP client instead of `gh`, so it runs wherever Python and git are; the same text is rendered once per run, and a folder named by `DOCS_SITE_CACHE` keeps what was rendered between runs, for a build without a token within GitHub's anonymous limit.
 
 
-## The container's pulls: read from its page, served by our own Pages
+## The container's pulls: read from its page, kept on a branch of the repository
 
-GitHub shows how many times the container image was pulled only on the package's page: no API gives it, and shields.io has no badge for its registry. Services that count it for others exist, but each would be one more party between the README and its readers, able to show anything. So the Pages workflow reads the number from the package's page itself (`packaging/pulls-badge.py`) and serves it as `badges/pulls.json`, in the form shields.io's endpoint badge reads, the same service that draws the other badges. The workflow runs once a day for it. Reading a page is fragile: when GitHub changes it, the badge says "n/a" with a warning in the run, and the APT repository and the documentation are published all the same.
+GitHub shows how many times the container image was pulled only on the package's page: no API gives it, and shields.io has no badge for its registry. Services that count it for others exist, but each would be one more party between the README and its readers, able to show anything. So a workflow (`badges.yml`) reads the number from the package's page itself (`packaging/pulls-badge.py`) once a day and keeps it as `pulls.json` on the branch `badges`, which holds that file only, in the form shields.io's endpoint badge reads, the same service that draws the other badges; shields.io reads it from raw.githubusercontent.com. It was served by GitHub Pages with the documentation until the documentation moved to docs.drsprojects.app: on its own branch the badge depends on no site, and hddfancontrol_webui keeps its own the same way. Reading a page is fragile: when GitHub changes it, the badge says "n/a" with a warning in the run.
 
 ## The documentation site: deployed from main only, and read back
 
