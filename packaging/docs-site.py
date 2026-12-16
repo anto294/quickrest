@@ -3,10 +3,11 @@
 
     packaging/docs-site.py OUT [OWNER/REPO]
 
+The documentation is read on docs.drsprojects.app/quickrest; this site is its archive.
 Each published release (vX.Y.Z) of the repository gets its own copy of the documentation as
-it was in that release, in OUT/vX.Y.Z/; the working tree (main, in CI) gets OUT/dev/; and
-the newest release is also written at the top of OUT, so the site's address shows the
-documentation of what people install. OUT/versions.html lists them all, and every page
+it was in that release, in OUT/vX.Y.Z/; the working tree (main, in CI) gets OUT/dev/; every
+page of them names the same page on docs.drsprojects.app as canonical. The top of OUT holds,
+for each page of the newest release, a page that leads to it there. OUT/versions.html lists them all, and every page
 says which version it describes and links to the others.
 
 Which releases there are is asked of GitHub, not read from the tags: a tag is pushed before
@@ -51,6 +52,11 @@ ASSETS = [("web/logo.svg", "logo.svg"), ("web/favicon.svg", "favicon.svg"), ("pa
 
 # The name the site shows: in its titles, beside its logo and at the foot of each page.
 NAME = "QuickRest"
+
+# Where the documentation is read now: the site of the author's projects, which renders the
+# same files of the repository. This site keeps the copy of each release as an archive, and
+# its top only leads there; every page names that one as the canonical copy.
+HOME = "https://docs.drsprojects.app/quickrest/"
 
 # The pictures of the repository a page may show, by their ending; anything else is not copied.
 PICTURES = (".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg")
@@ -438,11 +444,49 @@ def switcher(version: Version, versions: list[Version], up: str, page_name: str)
 
 
 # ---------------------------
+#   home
+# ---------------------------
+def home(page_name: str) -> str:
+    """The address of a page on docs.drsprojects.app, where the documentation is read now."""
+    return HOME if page_name == "index" else f"{HOME}{page_name}/"
+
+
+# ---------------------------
+#   redirect
+# ---------------------------
+def redirect(page_name: str) -> str:
+    """A page at the top of the site: it leads to the same page on docs.drsprojects.app, with no script."""
+    target = html.escape(home(page_name), quote=True)
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="{CSP}">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="refresh" content="0; url={target}">
+<title>{NAME} documentation</title>
+<link rel="canonical" href="{target}">
+</head>
+<body>
+<p>The documentation of {NAME} is on <a href="{target}">docs.drsprojects.app</a>.
+The copy of each release stays here: <a href="versions.html">every version</a>.</p>
+</body>
+</html>
+"""
+
+
+# ---------------------------
 #   notice
 # ---------------------------
 def notice(version: Version, latest: Version | None, up: str, page_name: str) -> str:
     """What the version is, above the page, for the development and the older releases."""
-    if latest is None or version.tree.ref == latest.tree.ref:
+    if version.tree.ref is not None and (latest is None or version.tree.ref == latest.tree.ref):
+        text = (
+            f"This is the documentation of {NAME} {html.escape(version.label)}, kept here as it was published. "
+            f'It is read now on <a href="{home(page_name)}">docs.drsprojects.app</a>.'
+        )
+        return f'<div class="markdown-alert markdown-alert-note version-note"><p>{text}</p></div>'
+    if latest is None:
         return ""
     has = any(p["page"] == page_name for p in latest.pages.values())
     target = f"{up}{page_name if has else 'index'}.html"
@@ -454,7 +498,8 @@ def notice(version: Version, latest: Version | None, up: str, page_name: str) ->
     else:
         text = (
             f"This is the documentation of {NAME} {html.escape(version.label)}, an older release. "
-            f'The latest is {html.escape(latest.label)}: <a href="{target}">see this page there</a>.'
+            f'The latest is {html.escape(latest.label)}: <a href="{target}">see this page there</a>, '
+            f'or on <a href="{home(page_name)}">docs.drsprojects.app</a>.'
         )
     return f'<div class="markdown-alert markdown-alert-note version-note"><p>{text}</p></div>'
 
@@ -481,6 +526,7 @@ def page(
 <title>{html.escape(title)} · {NAME} {html.escape(version.label)}</title>
 <link rel="icon" href="{up}favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="{up}docs.css">
+<link rel="canonical" href="{home(item["page"])}">
 </head>
 <body>
 <header>
@@ -514,7 +560,7 @@ def versions_page(versions: list[Version], latest: Version | None, repo: str) ->
             continue
         what = "development, the main branch" if version.tree.ref is None else f"released {version.released}"
         if latest is not None and version.tree.ref == latest.tree.ref:
-            what += ", the latest release (also at the top of this site)"
+            what += ", the latest release"
         rows.append(
             f'<tr><td><a href="{version.folder}/index.html">{html.escape(version.label)}</a></td><td>{html.escape(what)}</td></tr>'
         )
@@ -528,6 +574,7 @@ def versions_page(versions: list[Version], latest: Version | None, repo: str) ->
 <title>Every version · {NAME}</title>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="docs.css">
+<link rel="canonical" href="{HOME}">
 </head>
 <body>
 <header>
@@ -538,7 +585,7 @@ def versions_page(versions: list[Version], latest: Version | None, repo: str) ->
 <main class="markdown-body">
 <h1>Every version of the documentation</h1>
 <p>Each release keeps the documentation it was published with; the development version follows the main branch.
-The top of this site always shows the latest release.</p>
+The documentation is read now on <a href="{HOME}">docs.drsprojects.app</a>; this site keeps the copy of each release.</p>
 <table><thead><tr><th>Version</th><th>What it is</th></tr></thead><tbody>{"".join(rows)}</tbody></table>
 </main>
 </div>
@@ -557,6 +604,13 @@ def write_version(
     """Every page of version and the pictures they show, in its folder of out."""
     folder = out / version.folder if version.folder else out
     folder.mkdir(parents=True, exist_ok=True)
+    if not version.folder:
+        # The top of the site: every page leads to docs.drsprojects.app, so an address
+        # given out before keeps working and the documentation is read in one place.
+        for item in version.pages.values():
+            (folder / f"{item['page']}.html").write_text(redirect(item["page"]))
+        print(f"{version.label}: {len(version.pages)} pages lead to {HOME}")
+        return
     for item in version.pages.values():
         text = version.tree.read(item["file"]) or ""
         content = alerts(uncamo(relink(pictures(renderer.render(text), item["file"], version), item["file"], repo, version)))
