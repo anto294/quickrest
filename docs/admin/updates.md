@@ -64,8 +64,11 @@ found no newer version yet, try again later: the repository looks for new releas
 
 - **The install script:** name the older release: `sudo sh get.sh v0.3.7`.
 - **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.7`).
-- **Package files, APT:** install the older release's file. The APT repository keeps the latest
-  only.
+- **Package files:** install the older release's file, for example
+  `sudo apt install ./quickrest_0.3.7-1_amd64.deb`.
+- **APT repository:** it keeps the latest release only, so install the older release's file as
+  above, then hold it, or the next `apt upgrade` brings the newer one back:
+  `sudo apt-mark hold quickrest`. To get updates again: `sudo apt-mark unhold quickrest`.
 
 A configuration saved by a newer release may hold settings an older one does not know: restore
 the copy of the state made before the update (**Settings → Configuration → Copies**), or an

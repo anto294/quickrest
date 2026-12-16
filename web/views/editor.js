@@ -756,12 +756,23 @@ function askReauthUnder(errorBox, wrong) {
   });
 }
 
+// Whether a repository is known to answer at place, a plan or a replica as it is written: the
+// one the import page just opened, or the saved one, whose last test went well.
+function repoAnswers(place) {
+  const there = (other) => Boolean(other) && other.storage === place.storage && other.path === place.path;
+  if (there(place.imported)) return true;
+  const repo = (STATE.config.repos || []).find((r) => r.id === place.id);
+  if (!repo || !repo.tested || repo.tested.state !== "ok") return false;
+  return there((STATE.config.plans || []).flatMap((p) => [p, ...(p.replicas || [])]).find((p) => p.id === place.id));
+}
+
 // The line under a folder in a storage, for the plan or the replica place ({storage, path}),
 // when a REST server may not take an address with that many folders; draw() follows a change.
+// Nothing where a repository answers already: a proxy before the server takes folders away.
 function restDepthNote(place) {
   const node = el("p", { class: "warning small", role: "status" });
   const draw = () => {
-    node.textContent = restDepthText(place.storage, place.path);
+    node.textContent = repoAnswers(place) ? "" : restDepthText(place.storage, place.path);
     node.hidden = !node.textContent;
   };
   draw();

@@ -60,7 +60,8 @@ stopped for nothing.
 
 - its **checksum**, always: the file arrived whole;
 - its signed **build provenance**, where a recent GitHub CLI (`gh`) is installed: the project's
-  own workflow built this file from this release's tag. No login is needed. Without `gh` the
+  own workflow built this file from this release's tag. No login is needed from 0.3.1 on; for an
+  older release, which has no provenance file, `gh` asks GitHub and needs one. Without `gh` the
   script says that this was not checked; [Verify a download](#verify-a-download) says how to do
   it by hand.
 
