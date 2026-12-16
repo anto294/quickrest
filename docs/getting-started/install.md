@@ -217,6 +217,23 @@ hold the backups are never touched.
 The APT repository keeps the three newest releases, so `apt install quickrest=<version>`
 can go back one or two releases.
 
+### drsprojects, the shared repository (experimental)
+
+> **Experimental, not recommended.** It is new and may still change. Use the
+> [install script](#the-install-script-recommended), or the APT repository above.
+
+[packages.drsprojects.app](https://packages.drsprojects.app) is one repository for several
+applications of the same author, for `apt` (Debian 13, Ubuntu 24.04 and 26.04) and for
+`pacman` (Arch Linux). It carries the same packages as the release. How to add it and how to
+remove it are on its page. What is different from the repository above:
+
+- It has a key of its own, which signs the other applications too:
+  `76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7`.
+- It looks for new releases once a day, so one may take a day to get there.
+- It keeps the latest release only: `apt` cannot go back to an older one.
+
+[Updating from the page](../admin/updates.md#from-the-page) works with it on Debian and Ubuntu.
+
 ## From source
 
 You need Rust 1.89 or newer, Go, `curl` and `bash`. restic and rclone are not needed: the

@@ -113,7 +113,7 @@ A file or secret file that is not root's, or that others may write, is refused. 
 |---|---|
 | "Update now" is not offered | only APT installs with `UPDATE_FROM_UI=true` |
 | The update does not start | `sudo systemctl enable --now quickrest-update.path` |
-| "The APT repository had no newer version yet" | the repository is published a few minutes after the release: try again |
+| "The APT repository had no newer version yet" | the repository is published a few minutes after the release (the experimental one, within a day): try again |
 
 ## Reporting a bug
 

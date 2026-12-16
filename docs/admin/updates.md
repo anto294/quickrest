@@ -44,8 +44,9 @@ logs in again (sessions live in memory).
 
 ## From the page
 
-For an install from the APT repository only, where apt checks the package against the
-repository's key:
+For an install from the APT repository only (or from the
+[experimental one](../getting-started/install.md#drsprojects-the-shared-repository-experimental)),
+where apt checks the package against the repository's key:
 
 1. Add `UPDATE_FROM_UI=true` to `/etc/quickrest/env` and restart once. The page can never turn
    this on.
@@ -58,7 +59,8 @@ when the new release answers.
 
 If nothing happens: `journalctl -u quickrest-update`. If nothing ran there at all, the unit
 that starts updates may be off: `sudo systemctl enable --now quickrest-update.path`. If apt
-found no newer version yet, try again in a few minutes.
+found no newer version yet, try again in a few minutes (the experimental repository may take a
+day).
 
 ## Going back
 
@@ -66,7 +68,8 @@ found no newer version yet, try again in a few minutes.
 - **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.6`).
 - **Package files:** install the older release's file.
 - **APT:** the repository keeps the three newest releases:
-  `sudo apt install quickrest=<version>` (see `apt list -a quickrest`).
+  `sudo apt install quickrest=<version>` (see `apt list -a quickrest`). The experimental
+  repository keeps the latest only.
 
 A configuration saved by a newer release may hold settings an older one does not know: restore
 the copy of the state made before the update (**Settings → Configuration → Copies**), or an
