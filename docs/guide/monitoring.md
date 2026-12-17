@@ -30,8 +30,10 @@ The dashboard shows the server's time zone ("Server time · Europe/Rome").
 ## Activity
 
 **Activity → Operations**: every operation, newest first, with its plan or repository, who or
-what started it, when, how long it took, its result, and its log. Filter by operation, plan
-and result; load more as you scroll.
+what started it, when, how long it took, its result, and its log. They show a page at a time,
+of 25, 50 or 100 rows (kept in this browser). Filter by operation, result and plan: the filters
+look at the whole history, not only at the page. The history keeps the operations of the last
+365 days, 50,000 at most.
 
 | Result | Meaning |
 |---|---|
@@ -50,8 +52,8 @@ Each finished backup keeps restic's summary: files new, changed and unchanged, d
 (before and after compression), bytes read, duration, the snapshot's ID, and the copies.
 
 Operators can **Stop** a running operation. Admins can remove operations from the history
-(the snapshots they made stay; the removal is audited). In advanced mode the list exports as
-CSV or JSON.
+(the snapshots they made stay; the removal is audited): those chosen on the page shown. In
+advanced mode **Export CSV** saves every operation the filters let through, on all the pages.
 
 **Activity → Log** (advanced mode): the log of QuickRest, filtered by source:
 
@@ -65,7 +67,8 @@ CSV or JSON.
 | Web server | the gateway: logins, refusals |
 | Audit: changes made | every change: who, what, from where |
 
-**Activity → Calendar**: every scheduled run of the month.
+**Activity → Calendar**: every scheduled run of the month, and the runs already made, as far
+back as the history goes. A day with many shows the failed ones first.
 
 ## Compliance report
 

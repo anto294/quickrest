@@ -6,10 +6,14 @@ use super::{
     SOURCE_AUDIT, State, Value, blocking, error, json, query, read_json,
 };
 
+use crate::history::{Filter, STATES};
+
 // ---------------------------
 //   get_operations
 // ---------------------------
-/// The history of the operations, newest first, by plan or repository, a page at a time (before: an ID).
+/// The history of the operations, newest first, by plan, repository, kind or status, a page at
+/// a time (before: an ID). With meta=1 the page comes with how many there are in all, how many
+/// are newer than the page, and the kinds the history holds.
 pub(super) async fn get_operations(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
     let before = match query.get("before").map(|b| b.parse::<i64>()) {
         None => None,
@@ -20,10 +24,28 @@ pub(super) async fn get_operations(State(app): State<App>, Query(query): Query<H
         return error(400, "invalid_query");
     };
     let history = Arc::clone(&app.parts.history);
-    let plan = Some(self::query(&query, "plan").to_string()).filter(|p| !p.is_empty());
-    let repo = Some(self::query(&query, "repo").to_string()).filter(|r| !r.is_empty());
-    match blocking(move || history.list(plan.as_deref(), repo.as_deref(), before, limit.clamp(1, 500))).await {
-        Ok(Ok(rows)) => Json(rows).into_response(),
+    let given = |name: &str| Some(self::query(&query, name).to_string()).filter(|v| !v.is_empty());
+    let filter = Filter {
+        plan: given("plan"),
+        repo: given("repo"),
+        kind: given("kind"),
+        status: given("status"),
+    };
+    // A status that does not exist would look like "none of them".
+    if filter.status.as_deref().is_some_and(|s| !STATES.contains(&s)) {
+        return error(400, "invalid_query");
+    }
+    let meta = self::query(&query, "meta") == "1";
+    let found = blocking(move || -> rusqlite::Result<Value> {
+        let rows = history.list(&filter, before, limit)?;
+        if !meta {
+            return Ok(json!(rows));
+        }
+        let (total, newer) = history.count(&filter, before)?;
+        Ok(json!({"operations": rows, "total": total, "newer": newer, "kinds": history.kinds()?}))
+    });
+    match found.await {
+        Ok(Ok(found)) => Json(found).into_response(),
         _ => error(500, "internal_error"),
     }
 }

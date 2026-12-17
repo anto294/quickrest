@@ -33,7 +33,9 @@ QuickRest never installs anything by itself.
 | The install script (recommended), or a tarball | `sudo sh get.sh` (downloads, checks and installs the latest) |
 | Container | `docker compose pull && docker compose up -d` |
 | A package file | download the new release's package and install it the same way |
-| APT repository | `sudo apt update && sudo apt upgrade`, or [from the page](#from-the-page) |
+| Package repository, apt | `sudo apt update && sudo apt upgrade`, or [from the page](#from-the-page) |
+| Package repository, dnf | `sudo dnf upgrade --refresh` |
+| Package repository, pacman | `sudo pacman -Syu` |
 | From source | build the new release and install it again |
 
 The page knows how it was installed and shows the right command under **How to update**.
@@ -62,13 +64,17 @@ found no newer version yet, try again later: the repository looks for new releas
 
 ## Going back
 
-- **The install script:** name the older release: `sudo sh get.sh v0.3.7`.
-- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.7`).
+- **The install script:** name the older release: `sudo sh get.sh v0.3.8`.
+- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.8`).
 - **Package files:** install the older release's file, for example
-  `sudo apt install ./quickrest_0.3.7-1_amd64.deb`.
+  `sudo apt install ./quickrest_0.3.8-1_amd64.deb`.
 - **APT repository:** it keeps the latest release only, so install the older release's file as
   above, then hold it, or the next `apt upgrade` brings the newer one back:
   `sudo apt-mark hold quickrest`. To get updates again: `sudo apt-mark unhold quickrest`.
+- **dnf or pacman repository:** the same, with the older release's file. To stay on it, leave the
+  package out of the updates: with dnf `sudo dnf versionlock add quickrest` (and
+  `sudo dnf versionlock delete quickrest` after), with pacman `IgnorePkg = quickrest` in
+  `/etc/pacman.conf`.
 
 A configuration saved by a newer release may hold settings an older one does not know: restore
 the copy of the state made before the update (**Settings → Configuration → Copies**), or an

@@ -6,7 +6,8 @@
 //! - for each plan, its last RECENT backups (status, when) for the page's run strip;
 //! - the state of each plan: ok, late (a scheduled run is overdue), failing (its last backup
 //!   failed), never (never backed up), manual (no schedule) or off (disabled);
-//! - the calendar: every scheduled run in a range of time, for every schedule.
+//! - the calendar: every scheduled run in a range of time, for every schedule, and the runs
+//!   made in one.
 //!
 //! Pure functions of their inputs, so the API only reads the history and the clock.
 
@@ -17,7 +18,7 @@ use serde_json::{Value, json};
 
 use crate::config::Config;
 use crate::cron;
-use crate::engine::BACKUP;
+use crate::engine::{BACKUP, CHECK, PRUNE, VERIFY};
 use crate::history::{CANCELLED, DONE, FAILED, History, Record, SUCCESS, WARNING};
 use crate::scheduler::schedules_of;
 
@@ -274,6 +275,23 @@ pub fn calendar(config: &Config, from: i64, to: i64) -> Value {
     json!({"from": from, "to": to, "runs": runs.into_iter().map(|(_, run)| run).collect::<Vec<_>>(), "truncated": truncated})
 }
 
+// ---------------------------
+//   past
+// ---------------------------
+/// The operations of the kinds a schedule makes that ran from from to to (seconds, at most
+/// CALENDAR_SPAN apart), newest first, at most CALENDAR_LIMIT: {id, at, kind, plan, repo, status}.
+pub fn past(history: &History, from: i64, to: i64) -> rusqlite::Result<Value> {
+    let to = to.min(from + CALENDAR_SPAN);
+    let mut runs = history.ran_between(&[BACKUP, PRUNE, CHECK, VERIFY], from, to, CALENDAR_LIMIT + 1)?;
+    let truncated = runs.len() > CALENDAR_LIMIT;
+    if truncated {
+        // The oldest that did not fail goes.
+        let gone = runs.iter().rposition(|r| r.status != FAILED).unwrap_or(CALENDAR_LIMIT);
+        runs.remove(gone);
+    }
+    Ok(json!({"from": from, "to": to, "runs": runs, "truncated": truncated}))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,5 +410,39 @@ mod tests {
         assert_eq!(crowded["truncated"], true);
         assert_eq!(crowded["runs"].as_array().unwrap().len(), CALENDAR_LIMIT);
         assert!(!every_minute.id.is_empty());
+    }
+
+    #[test]
+    fn the_past_of_the_calendar_goes_beyond_the_last_operations() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        let add = |kind: &str, status: &str, queued: f64| {
+            let row = OpRow {
+                kind: kind.into(),
+                status: status.into(),
+                queued,
+                ..OpRow::default()
+            };
+            history.add(&row).unwrap()
+        };
+        // A failed backup and a restore, then more backups than the calendar lists.
+        let failed = add("backup", FAILED, 1000.0);
+        add("restore", SUCCESS, 1001.0);
+        for _ in 0..CALENDAR_LIMIT {
+            add("backup", SUCCESS, 2000.0);
+        }
+        let found = past(&history, 1000, 2000).unwrap();
+        let runs = found["runs"].as_array().unwrap();
+        assert_eq!((runs.len(), found["truncated"].clone()), (CALENDAR_LIMIT, json!(true)));
+        // The oldest is the failed one: it is there, the good one before it is not.
+        assert_eq!(runs.last().unwrap()["id"], failed);
+        assert_eq!(runs[runs.len() - 2]["id"], failed + 3);
+        let early = past(&history, 1000, 1999).unwrap();
+        assert_eq!(early["truncated"], false);
+        assert_eq!(
+            early["runs"],
+            json!([{"id": failed, "at": 1000.0, "kind": "backup", "plan": null, "repo": null, "status": "failed"}])
+        );
+        assert_eq!(past(&history, 1000, 1000 + 400 * 86400).unwrap()["to"], 1000 + CALENDAR_SPAN);
     }
 }

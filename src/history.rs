@@ -43,6 +43,9 @@ pub const INTERRUPTED: &str = "interrupted";
 /// The states of an ended operation.
 pub const DONE: &[&str] = &[SUCCESS, WARNING, FAILED, CANCELLED, INTERRUPTED];
 
+/// Every state.
+pub const STATES: &[&str] = &[QUEUED, RUNNING, SUCCESS, WARNING, FAILED, CANCELLED, INTERRUPTED];
+
 /// The tables.
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS operations (
@@ -127,6 +130,65 @@ pub struct Record {
     /// The log, only when one operation is read.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub log: Option<Vec<String>>,
+}
+
+// ---------------------------
+//   Filter
+// ---------------------------
+/// Which operations to read: each field given leaves out the others.
+#[derive(Debug, Clone, Default)]
+pub struct Filter {
+    /// The operations of a plan.
+    pub plan: Option<String>,
+    /// The operations on a repository.
+    pub repo: Option<String>,
+    /// backup, forget, prune...
+    pub kind: Option<String>,
+    /// One of the states above.
+    pub status: Option<String>,
+}
+
+// ---------------------------
+//   Filter impl
+// ---------------------------
+impl Filter {
+    /// The WHERE clause of the fields given, and its values.
+    fn clause(&self) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = String::from(" WHERE 1 = 1");
+        let mut values = Vec::new();
+        for (condition, value) in [
+            (" AND plan = ?", &self.plan),
+            (" AND repo = ?", &self.repo),
+            (" AND kind = ?", &self.kind),
+            (" AND status = ?", &self.status),
+        ] {
+            if let Some(value) = value {
+                sql.push_str(condition);
+                values.push(value.clone().into());
+            }
+        }
+        (sql, values)
+    }
+}
+
+// ---------------------------
+//   Ran
+// ---------------------------
+/// An operation as a day of the calendar shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Ran {
+    /// Its ID.
+    pub id: i64,
+    /// When it started, or was queued when it never did.
+    pub at: f64,
+    /// backup, prune, check...
+    pub kind: String,
+    /// The plan, when it was of one.
+    pub plan: Option<String>,
+    /// The repository.
+    pub repo: Option<String>,
+    /// One of the states above.
+    pub status: String,
 }
 
 // ---------------------------
@@ -227,24 +289,10 @@ impl History {
         Ok(())
     }
 
-    /// The newest operations (without their logs), of a plan or a repository, older than the ID before.
-    pub fn list(
-        &self,
-        plan: Option<&str>,
-        repo: Option<&str>,
-        before: Option<i64>,
-        limit: i64,
-    ) -> rusqlite::Result<Vec<Record>> {
-        let mut sql = format!("SELECT {COLUMNS} FROM operations WHERE 1 = 1");
-        let mut values: Vec<rusqlite::types::Value> = Vec::new();
-        if let Some(plan) = plan.filter(|p| !p.is_empty()) {
-            sql.push_str(" AND plan = ?");
-            values.push(plan.to_string().into());
-        }
-        if let Some(repo) = repo.filter(|r| !r.is_empty()) {
-            sql.push_str(" AND repo = ?");
-            values.push(repo.to_string().into());
-        }
+    /// The newest operations (without their logs) that filter lets through, older than the ID before.
+    pub fn list(&self, filter: &Filter, before: Option<i64>, limit: i64) -> rusqlite::Result<Vec<Record>> {
+        let (clause, mut values) = filter.clause();
+        let mut sql = format!("SELECT {COLUMNS} FROM operations{clause}");
         if let Some(before) = before.filter(|b| *b > 0) {
             sql.push_str(" AND id < ?");
             values.push(before.into());
@@ -255,6 +303,58 @@ impl History {
         let mut statement = db.prepare(&sql)?;
         let rows = statement.query_map(params_from_iter(values), record)?;
         rows.collect()
+    }
+
+    /// How many operations filter lets through: (all of them, those not older than the ID
+    /// before), so a page of list() knows which rows it holds.
+    pub fn count(&self, filter: &Filter, before: Option<i64>) -> rusqlite::Result<(i64, i64)> {
+        let (clause, rest) = filter.clause();
+        let mut values: Vec<rusqlite::types::Value> = vec![before.filter(|b| *b > 0).unwrap_or(i64::MAX).into()];
+        values.extend(rest);
+        self.db().query_row(
+            &format!("SELECT COUNT(*), COALESCE(SUM(id >= ?), 0) FROM operations{clause}"),
+            params_from_iter(values),
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// The kinds of operation the history holds, in order of name.
+    pub fn kinds(&self) -> rusqlite::Result<Vec<String>> {
+        let db = self.db();
+        let mut statement = db.prepare("SELECT DISTINCT kind FROM operations ORDER BY kind")?;
+        let rows = statement.query_map([], |row| row.get(0))?;
+        rows.collect()
+    }
+
+    /// The operations of some kinds that started (or were queued, when they never did) from
+    /// from to to, newest first, at most limit: past it the failed ones stay, so that none is
+    /// hidden by the many that went well.
+    pub fn ran_between(&self, kinds: &[&str], from: i64, to: i64, limit: usize) -> rusqlite::Result<Vec<Ran>> {
+        let marks = vec!["?"; kinds.len()].join(", ");
+        let sql = format!(
+            "SELECT id, COALESCE(started, queued) AS at, kind, plan, repo, status FROM operations
+             WHERE kind IN ({marks}) AND at >= ? AND at < ? ORDER BY status = ? DESC, id DESC LIMIT ?"
+        );
+        let mut values: Vec<rusqlite::types::Value> = kinds.iter().map(|k| (*k).to_string().into()).collect();
+        // The whole of the last second too.
+        values.extend([from.into(), to.saturating_add(1).into()]);
+        values.push(FAILED.to_string().into());
+        values.push(i64::try_from(limit).unwrap_or(i64::MAX).into());
+        let db = self.db();
+        let mut statement = db.prepare(&sql)?;
+        let rows = statement.query_map(params_from_iter(values), |row| {
+            Ok(Ran {
+                id: row.get(0)?,
+                at: row.get(1)?,
+                kind: row.get(2)?,
+                plan: row.get(3)?,
+                repo: row.get(4)?,
+                status: row.get(5)?,
+            })
+        })?;
+        let mut found = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        found.sort_by_key(|ran| std::cmp::Reverse(ran.id));
+        Ok(found)
     }
 
     /// The ended operations of a kind queued since a time, oldest first, at most limit.
@@ -517,9 +617,15 @@ mod tests {
         assert_eq!(read.log.as_ref().unwrap().len(), LOG_LINES);
         assert_eq!(read.log.as_ref().unwrap()[0], "line 100");
         assert!(history.get(999).unwrap().is_none());
-        assert_eq!(history.list(None, None, None, 100).unwrap().len(), 2);
-        assert_eq!(history.list(Some("p1"), Some("r1"), None, 100).unwrap().len(), 1);
-        assert_eq!(history.list(None, None, Some(second), 0).unwrap()[0].id, first);
+        let all = Filter::default();
+        assert_eq!(history.list(&all, None, 100).unwrap().len(), 2);
+        let of_plan = Filter {
+            plan: Some("p1".into()),
+            repo: Some("r1".into()),
+            ..Filter::default()
+        };
+        assert_eq!(history.list(&of_plan, None, 100).unwrap().len(), 1);
+        assert_eq!(history.list(&all, Some(second), 0).unwrap()[0].id, first);
         assert_eq!(history.last("backup", Some("p1"), None, DONE).unwrap().unwrap().id, first);
         assert!(history.last("backup", Some("p2"), Some("r1"), DONE).unwrap().is_none());
         let serialized = serde_json::to_value(&read).unwrap();
@@ -529,6 +635,79 @@ mod tests {
         let reopened = History::open(&dir.path().join("h.db")).unwrap();
         assert_eq!(reopened.get(second).unwrap().unwrap().row.status, INTERRUPTED);
         assert!(reopened.get(second).unwrap().unwrap().log.unwrap().is_empty());
+    }
+
+    #[test]
+    fn pages_count_what_the_filter_lets_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        assert_eq!(history.count(&Filter::default(), None).unwrap(), (0, 0));
+        assert!(history.kinds().unwrap().is_empty());
+        // 60 operations: every third a check, every tenth failed.
+        let ids: Vec<i64> = (0..60)
+            .map(|n| {
+                let kind = if n % 3 == 0 { "check" } else { "backup" };
+                let status = if n % 10 == 0 { FAILED } else { SUCCESS };
+                history.add(&row(kind, if n % 2 == 0 { "p1" } else { "p2" }, status)).unwrap()
+            })
+            .collect();
+        assert_eq!(history.kinds().unwrap(), ["backup", "check"]);
+        // Two pages of 25 and one of 10: each starts where the one before ended.
+        let all = Filter::default();
+        let (mut before, mut seen) = (None, Vec::new());
+        for (newer, length) in [(0, 25), (25, 25), (50, 10)] {
+            assert_eq!(history.count(&all, before).unwrap(), (60, newer));
+            let page = history.list(&all, before, 25).unwrap();
+            assert_eq!(page.len(), length);
+            before = page.last().map(|r| r.id);
+            seen.extend(page.into_iter().map(|r| r.id));
+        }
+        assert!(seen.iter().eq(ids.iter().rev()));
+        // The filter looks at the whole history, not at a page of it.
+        let failed_checks = Filter {
+            kind: Some("check".into()),
+            status: Some(FAILED.into()),
+            ..Filter::default()
+        };
+        assert_eq!(history.count(&failed_checks, None).unwrap(), (2, 0));
+        let found: Vec<i64> = history.list(&failed_checks, None, 25).unwrap().iter().map(|r| r.id).collect();
+        assert_eq!(found, [ids[30], ids[0]]);
+        let none = Filter {
+            plan: Some("p2".into()),
+            ..failed_checks
+        };
+        assert_eq!(history.count(&none, None).unwrap(), (0, 0));
+    }
+
+    #[test]
+    fn the_runs_of_a_time_keep_the_failed_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        let add = |kind: &str, status: &str, queued: f64, started: Option<f64>| {
+            let mut made = row(kind, "p1", status);
+            made.queued = queued;
+            let id = history.add(&made).unwrap();
+            made.started = started;
+            history.update(id, &made, None).unwrap();
+            id
+        };
+        // Queued before the range and started in it; never started; on its edges; out of it.
+        let started = add("backup", SUCCESS, 90.0, Some(110.0));
+        let never = add("backup", FAILED, 120.0, None);
+        let last = add("check", SUCCESS, 200.9, Some(200.9));
+        add("backup", SUCCESS, 150.0, Some(201.0));
+        add("backup", SUCCESS, 99.0, Some(99.9));
+        add("restore", SUCCESS, 150.0, Some(150.0));
+        let ids = |limit| -> Vec<i64> {
+            let found = history.ran_between(&["backup", "check"], 100, 200, limit).unwrap();
+            found.iter().map(|r| r.id).collect()
+        };
+        assert_eq!(ids(10), [last, never, started]);
+        // With no room for all of them the failed one stays.
+        assert_eq!(ids(1), [never]);
+        let found = history.ran_between(&["backup"], 100, 115, 10).unwrap();
+        assert!((found[0].at - 110.0).abs() < 1e-9);
+        assert_eq!((found[0].kind.as_str(), found[0].plan.as_deref()), ("backup", Some("p1")));
     }
 
     #[test]

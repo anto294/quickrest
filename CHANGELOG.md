@@ -4,13 +4,23 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-17
+
+### Added
+
+- The operations in Activity, a plan's runs and its snapshots show a page at a time, of 25, 50 or 100 rows (the choice is kept in the browser), with how many there are in all. Before, the operations grew at every "Load more", only the latest 50 runs of a plan could be seen, and the snapshots were all in one table. The page and the snapshots chosen stay when an operation starts or ends meanwhile.
+- The package repository [packages.drsprojects.app](https://packages.drsprojects.app) has QuickRest for `dnf` (Fedora 44 and 45) and `pacman` (Arch Linux) too, besides `apt`, all signed with the same key. It is still experimental. The install page says [how to add it](docs/getting-started/install.md#package-repository-apt-dnf-pacman), and **How to update** in the page gives the command of an install from it.
+- API: `GET /api/v1/operations` filters by `kind` and `status`, and with `meta=1` says how many there are; `GET /api/v1/calendar/past` gives the runs made between two times. Without `meta` the answer is what it was.
+
 ### Changed
 
+- In Activity the filters look at the whole history, not only at the operations loaded, and **Export CSV** saves all those they let through.
 - The documentation is read on [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/). `anto294.github.io/quickrest` keeps the copy of each release and of main as an archive, each page naming the new one as canonical; its top leads every page to the same page there, so the addresses given out before keep working. The install script points there too.
 - The count of pulls of the container image, the README's badge, is kept on the branch `badges` by its own daily workflow and read from there, no longer from GitHub Pages.
 
 ### Fixed
 
+- The calendar left empty the days of the past older than the latest 500 operations, as if nothing had run: with a backup every hour, all but about the last three weeks. It now reads the month it shows, and says so when it cannot.
 - `install.sh --uninstall --purge` removed the program and kept the settings and the data, without saying that `--purge` was not done. Two options together are now refused, and nothing changes: `--purge` alone removes everything.
 - `get.sh` with a release before 0.3.1, where `gh` is installed with no login, said only that the provenance does not verify. It still installs nothing, and now says why and what to do.
 - The plan's editor warned of too many folders on a REST server also for a repository that already works there, behind a proxy that takes some of them away: now it is silent where a repository answers.
@@ -408,7 +418,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/anto294/quickrest/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/anto294/quickrest/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/anto294/quickrest/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/anto294/quickrest/compare/v0.3.5...v0.3.6

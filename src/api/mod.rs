@@ -104,8 +104,8 @@ use self::storages::{
 #[cfg(test)]
 use self::system::storage_space;
 use self::system::{
-    disk_space, get_browse, get_calendar, get_cron, get_dashboard, get_declared_export, get_disks, get_report, get_system,
-    post_update_check, post_update_install,
+    disk_space, get_browse, get_calendar, get_calendar_past, get_cron, get_dashboard, get_declared_export, get_disks,
+    get_report, get_system, post_update_check, post_update_install,
 };
 
 /// The paths that need HEADER_REAUTH.
@@ -545,6 +545,7 @@ pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditL
         .route("/api/v1/declared/export", get(get_declared_export))
         .route("/api/v1/disks", get(get_disks))
         .route("/api/v1/calendar", get(get_calendar))
+        .route("/api/v1/calendar/past", get(get_calendar_past))
         .route("/api/v1/browse", get(get_browse))
         .route("/api/v1/key", post(post_key))
         .route("/api/v1/key/reveal", post(post_key_reveal))

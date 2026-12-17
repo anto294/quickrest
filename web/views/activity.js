@@ -1,6 +1,6 @@
 "use strict";
 
-// Activity: the operations (newest first, more on demand), the calendar of every
+// Activity: the operations (newest first, a page at a time), the calendar of every
 // scheduled run of a month with the runs already made, and the live log.
 
 // ---------------------------
@@ -12,7 +12,7 @@ const LOG_SOURCES = ["audit", "quickrest", "scheduler", "restic", "rclone", "hoo
 // The lines of the log the page keeps.
 const LOG_KEPT = 3000;
 
-// The operations loaded as a CSV file: one row each, for an audit or a spreadsheet.
+// Operations as a CSV file: one row each, for an audit or a spreadsheet.
 function exportOperations(ops) {
   const iso = (seconds) => (seconds ? new Date(seconds * 1000).toISOString() : "");
   const head = ["id", "kind", "plan", "repository", "trigger", "status", "queued", "started", "ended", "duration_s", "attempt", "files", "bytes_added", "snapshot", "error_code", "error"];
@@ -31,29 +31,105 @@ function exportOperations(ops) {
 
 // The states an operation's filter offers.
 const OPERATION_STATES = ["success", "warning", "failed", "cancelled", "interrupted", "running", "queued"];
+// The operations asked at once when all of them are read (the most the API gives).
+const OPERATIONS_READ = 500;
 
-// The operations, a page at a time, filtered by kind, result and plan among those loaded;
-// the finished ones can be chosen and removed (the bar for it shows once one is), the ones
-// loaded exported.
+// The address of the operations filter lets through (plan, kind, status: those not empty),
+// with what else the request asks.
+function operationsAddress(filter, asked) {
+  const query = new URLSearchParams(asked);
+  for (const [key, value] of Object.entries(filter)) if (value) query.set(key, value);
+  return `/api/v1/operations?${query}`;
+}
+
+// Every operation filter lets through, read a part at a time: the API's last answer, with
+// all of them as its data when none failed.
+async function everyOperation(filter) {
+  const all = [];
+  for (let before = 0; ;) {
+    const answer = await api("GET", operationsAddress(filter, { limit: OPERATIONS_READ, before }));
+    if (!answer.ok) return answer;
+    all.push(...answer.data);
+    if (answer.data.length < OPERATIONS_READ) return { ...answer, data: all };
+    before = answer.data[answer.data.length - 1].id;
+  }
+}
+
+// The operations filter() lets through, newest first, a page at a time: a box to put in the
+// page, with load() to read the page again and restart() to go back to the newest (a filter
+// changed). selected (a Set of IDs) is for the rows of the page shown: turning it empties it.
+// onread is told the kinds the history holds; none() is the text of a list with nothing in it.
+function operationsList(filter, { selected = null, onselect = null, onread = null, none = () => t("operation.none") } = {}) {
+  const body = el("div", { class: "page-rows" }, loading());
+  // The IDs the pages shown so far start below, the newest page first: an operation queued
+  // meanwhile moves no row from a page to another.
+  const place = placeOf("operations", () => ({ filter: "", starts: [0] }));
+  let asked = 0;
+  // Read the page that starts at the last of starts; it shows once read, and is kept as
+  // where the list is.
+  const read = async (starts) => {
+    const mine = ++asked;
+    const wanted = filter();
+    const answer = await api("GET", operationsAddress(wanted, { meta: 1, limit: savedPageSize(), before: starts[starts.length - 1] }));
+    // Another page, or another filter, was asked meanwhile.
+    if (mine !== asked) return;
+    if (!answer.ok) {
+      clear(body).append(el("p", { class: "error", text: errorText(answer.data) }));
+      return;
+    }
+    const { operations, newer, total, kinds } = answer.data;
+    // Nothing is left on this page (its rows were removed): the one before it.
+    if (!operations.length && starts.length > 1) {
+      await read(starts.slice(0, -1));
+      return;
+    }
+    Object.assign(place, { filter: JSON.stringify(wanted), starts });
+    if (selected) selected.clear();
+    if (onread) onread(kinds);
+    clear(body).append(operations.length ? operationsTable(operations, selected, onselect) : empty("activity", none()));
+    if (onselect) onselect();
+    foot.show(newer, operations.length, total);
+    place.last = operations.length ? operations[operations.length - 1].id : 0;
+  };
+  const foot = pager(async (by) => {
+    await read(by > 0 ? [...place.starts, place.last] : place.starts.slice(0, -1));
+    backToTop(body);
+  }, () => read([0]));
+  const node = el("div", {}, body, foot);
+  node.load = () => read(place.filter === JSON.stringify(filter()) ? place.starts : [0]);
+  node.restart = () => read([0]);
+  return node;
+}
+
+// The operations: filtered by kind, result and plan, a page at a time; the finished ones of
+// the page can be chosen and removed (the bar for it shows once one is), all those the
+// filters let through exported.
 async function operationsPane(pane) {
-  const body = el("div");
-  const more = button(t("action.load_more"), () => load(), "secondary");
   const selected = new Set();
   const filter = { kind: "", status: "", plan: "" };
   const removeChosen = button(t("action.remove_from_history"), async () => {
-    if (!(await removeOperations([...selected]))) return;
-    all = all.filter((op) => !selected.has(op.id));
-    selected.clear();
-    draw();
+    if (await removeOperations([...selected])) await list.load();
   }, "secondary small danger", "trash");
   const chosen = el("span", { class: "muted small grow" });
-  const exportAll = button(t("action.export_csv"), () => exportOperations(shown()), "secondary small", "download");
+  const exportAll = button(t("action.export_csv"), async () => {
+    const answer = await everyOperation(filter);
+    if (answer.ok) exportOperations(answer.data);
+    else toast(errorText(answer.data), "error");
+  }, "secondary small", "download");
+  exportAll.title = t("activity.export_help");
   const pick = (key, options) => select([["", t(`activity.filter_${key}_all`)], ...options], "", { "aria-label": t(`activity.filter_${key}`), onchange: (e) => {
     filter[key] = e.target.value;
-    draw();
+    list.restart();
   } });
-  const kinds = () => [...new Set(all.map((op) => op.kind))].sort().map((k) => [k, t(`kind.${k}`)]);
-  let kindSelect = pick("kind", []);
+  const kindSelect = pick("kind", []);
+  // The kinds offered are those the history holds (and the one chosen, when its last
+  // operation was just removed).
+  const offerKinds = (kinds) => {
+    const offered = [...new Set([...kinds, filter.kind].filter(Boolean))].sort();
+    if (offered.join() === kindSelect.dataset.kinds) return;
+    kindSelect.dataset.kinds = offered.join();
+    clear(kindSelect).append(...[["", t("activity.filter_kind_all")], ...offered.map((k) => [k, t(`kind.${k}`)])].map(([value, label]) => el("option", { value, selected: value === filter.kind }, label)));
+  };
   const filters = el("div", { class: "list-tools" },
     kindSelect,
     pick("status", OPERATION_STATES.map((st) => [st, t(`status.${st}`)])),
@@ -67,36 +143,14 @@ async function operationsPane(pane) {
     bar.hidden = !selected.size;
     chosen.textContent = selected.size ? t("operation.chosen", { count: selected.size }) : "";
   };
-  const shown = () => all.filter((op) => (!filter.kind || op.kind === filter.kind) && (!filter.status || op.status === filter.status) && (!filter.plan || op.plan === filter.plan));
-  const draw = () => {
-    // The kinds offered are those loaded so far.
-    const fresh = pick("kind", kinds());
-    fresh.value = filter.kind;
-    kindSelect.replaceWith(fresh);
-    kindSelect = fresh;
-    const ops = shown();
-    clear(body).append(all.length && !ops.length
-      ? empty("activity", t("activity.filter_none"))
-      : operationsTable(ops, advancedMode() && can("admin") ? selected : null, counted));
-    counted();
-  };
-  let before = 0;
-  let all = [];
-  const load = async () => {
-    more.disabled = true;
-    const answer = await api("GET", `/api/v1/operations?limit=100${before ? `&before=${before}` : ""}`);
-    more.disabled = false;
-    if (!answer.ok) {
-      clear(body).append(el("p", { class: "error", text: errorText(answer.data) }));
-      return;
-    }
-    all = all.concat(answer.data);
-    if (answer.data.length) before = answer.data[answer.data.length - 1].id;
-    more.hidden = answer.data.length < 100;
-    draw();
-  };
-  pane.append(filters, bar, body, el("div", { class: "actions" }, more));
-  await load();
+  const list = operationsList(() => filter, {
+    selected: advancedMode() && can("admin") ? selected : null,
+    onselect: counted,
+    onread: offerKinds,
+    none: () => t(Object.values(filter).some(Boolean) ? "activity.filter_none" : "operation.none"),
+  });
+  pane.append(filters, bar, list);
+  await list.load();
 }
 
 // ---------------------------
@@ -132,7 +186,10 @@ async function calendarPane(pane) {
     el("span", {}, el("i", { class: "event-key planned" }), t("calendar.key_planned")),
     el("span", {}, el("i", { class: "event-key failed" }), t("status.failed")));
   const truncated = el("p", { class: "warning small", hidden: true, text: t("calendar.truncated") });
-  pane.append(head, legend, weekdays, grid, truncated);
+  // Days that could not be read are not days without runs: said over the month.
+  const problem = el("p", { class: "error", hidden: true });
+  pane.append(head, legend, problem, weekdays, grid, truncated);
+  let drawn = 0;
   const draw = async (way = "") => {
     const first = new Date(month);
     const last = new Date(month.getFullYear(), month.getMonth() + 1, 0, 23, 59, 59);
@@ -154,10 +211,18 @@ async function calendarPane(pane) {
     const now = Math.floor(Date.now() / 1000);
     const from = Math.max(now, Math.floor(first / 1000));
     const to = Math.floor(last / 1000);
+    const none = Promise.resolve({ ok: true, data: { runs: [] } });
+    const start = Math.floor(first / 1000);
+    const mine = ++drawn;
     const [planned, done] = await Promise.all([
-      to > now ? api("GET", `/api/v1/calendar?from=${from}&to=${to}`) : Promise.resolve({ ok: true, data: { runs: [] } }),
-      api("GET", "/api/v1/operations?limit=500"),
+      to > now ? api("GET", `/api/v1/calendar?from=${from}&to=${to}`) : none,
+      start <= now ? api("GET", `/api/v1/calendar/past?from=${start}&to=${to}`) : none,
     ]);
+    // The arrows went on to another month meanwhile.
+    if (mine !== drawn) return;
+    const failed = [planned, done].find((answer) => !answer.ok);
+    problem.hidden = !failed;
+    problem.textContent = failed ? errorText(failed.data) : "";
     const byDay = new Map();
     const add = (stamp, item) => {
       const key = new Date(stamp * 1000).getDate();
@@ -166,10 +231,7 @@ async function calendarPane(pane) {
     };
     if (planned.ok) for (const run of planned.data.runs) add(run.at, { kind: run.kind, plan: run.plan, planned: true });
     if (done.ok) {
-      for (const op of done.data) {
-        const stamp = op.started || op.queued;
-        if (stamp >= first / 1000 && stamp <= to && ["backup", "prune", "check", "verify"].includes(op.kind)) add(stamp, { kind: op.kind, plan: op.plan, status: op.status, id: op.id });
-      }
+      for (const run of done.data.runs) add(run.at, { kind: run.kind, plan: run.plan, status: run.status, id: run.id });
     }
     clear(grid);
     grid.classList.remove("slide-next", "slide-previous");
@@ -206,7 +268,7 @@ async function calendarPane(pane) {
       if (ordered.length > fits) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: ordered.length - fits }) }));
       grid.append(cell);
     }
-    truncated.hidden = !(planned.ok && planned.data.truncated);
+    truncated.hidden = ![planned, done].some((answer) => answer.ok && answer.data.truncated);
   };
   await draw();
 }

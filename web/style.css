@@ -1588,6 +1588,57 @@ dl.facts dd {
   box-shadow: 0 6px 10px -6px rgb(0 0 0 / 35%);
 }
 
+/* The foot of a list shown a page at a time (ui.js, pager()): which rows, how many of them
+   on a page, and the arrows. */
+.pager {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 0.4rem 0.6rem;
+  margin-block: 0.8rem;
+}
+
+.pager:last-child {
+  margin-bottom: 0;
+}
+
+.pager[hidden] {
+  display: none;
+}
+
+.pager label {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-inline-end: auto;
+}
+
+.pager select {
+  width: auto;
+}
+
+/* Which rows and the two arrows: always on one line. */
+.pager-turn {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-inline-start: auto;
+  white-space: nowrap;
+}
+
+/* For a finger. */
+@media (pointer: coarse) {
+  .pager-turn button.icon-only {
+    padding: 0.6rem;
+  }
+}
+
+/* Its page turned, the list comes back under the top bar, not behind it. */
+.page-rows {
+  scroll-margin-top: 6rem;
+}
+
 table.list {
   width: 100%;
   border-collapse: collapse;

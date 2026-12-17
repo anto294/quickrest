@@ -40,7 +40,7 @@ or in [docs/](docs/README.md). The copy of each release is kept at
 ## What it does
 
 - **Install and go:** restic and rclone are built from source and shipped inside QuickRest
-  (install script, container, `.deb`, `.rpm`, Arch, APT repository).
+  (install script, container, `.deb`, `.rpm`, Arch, package repository).
 - **Storages**: local folders, USB disks, REST servers and every rclone backend (SFTP, S3, B2,
   Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow.
   A **green dot** marks what was tested successfully. → [Storages](docs/guide/storages.md)
@@ -132,7 +132,7 @@ The install prints the address (`https://<machine>:28470`) and a one-time setup 
 follow [First steps](docs/getting-started/first-steps.md).
 
 Other ways: the container `ghcr.io/anto294/quickrest`, `.deb`, `.rpm` and Arch packages, an
-experimental APT repository, or from source. All of them, and how to verify a download: [Install](docs/getting-started/install.md). Every setting of
+experimental repository for apt, dnf and pacman, or from source. All of them, and how to verify a download: [Install](docs/getting-started/install.md). Every setting of
 `/etc/quickrest/env`: [Environment variables](docs/reference/environment.md).
 
 ## Documentation
