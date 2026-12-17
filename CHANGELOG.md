@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.9] - 2026-12-17
+
 ### Added
 
 - The operations in Activity, a plan's runs and its snapshots show a page at a time, of 25, 50 or 100 rows (the choice is kept in the browser), with how many there are in all. Before, the operations grew at every "Load more", only the latest 50 runs of a plan could be seen, and the snapshots were all in one table. The page and the snapshots chosen stay when an operation starts or ends meanwhile.
@@ -416,7 +418,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.8...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.9...HEAD
+[0.3.9]: https://github.com/anto294/quickrest/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/anto294/quickrest/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/anto294/quickrest/compare/v0.3.6...v0.3.7
 [0.3.6]: https://github.com/anto294/quickrest/compare/v0.3.5...v0.3.6
