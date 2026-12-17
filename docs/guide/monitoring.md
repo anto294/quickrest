@@ -67,7 +67,8 @@ advanced mode **Export CSV** saves every operation the filters let through, on a
 | Web server | the gateway: logins, refusals |
 | Audit: changes made | every change: who, what, from where |
 
-**Activity → Calendar**: every scheduled run of the month.
+**Activity → Calendar**: every scheduled run of the month, and the runs already made, as far
+back as the history goes. A day with many shows the failed ones first.
 
 ## Compliance report
 

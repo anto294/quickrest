@@ -186,7 +186,10 @@ async function calendarPane(pane) {
     el("span", {}, el("i", { class: "event-key planned" }), t("calendar.key_planned")),
     el("span", {}, el("i", { class: "event-key failed" }), t("status.failed")));
   const truncated = el("p", { class: "warning small", hidden: true, text: t("calendar.truncated") });
-  pane.append(head, legend, weekdays, grid, truncated);
+  // Days that could not be read are not days without runs: said over the month.
+  const problem = el("p", { class: "error", hidden: true });
+  pane.append(head, legend, problem, weekdays, grid, truncated);
+  let drawn = 0;
   const draw = async (way = "") => {
     const first = new Date(month);
     const last = new Date(month.getFullYear(), month.getMonth() + 1, 0, 23, 59, 59);
@@ -208,10 +211,18 @@ async function calendarPane(pane) {
     const now = Math.floor(Date.now() / 1000);
     const from = Math.max(now, Math.floor(first / 1000));
     const to = Math.floor(last / 1000);
+    const none = Promise.resolve({ ok: true, data: { runs: [] } });
+    const start = Math.floor(first / 1000);
+    const mine = ++drawn;
     const [planned, done] = await Promise.all([
-      to > now ? api("GET", `/api/v1/calendar?from=${from}&to=${to}`) : Promise.resolve({ ok: true, data: { runs: [] } }),
-      api("GET", "/api/v1/operations?limit=500"),
+      to > now ? api("GET", `/api/v1/calendar?from=${from}&to=${to}`) : none,
+      start <= now ? api("GET", `/api/v1/calendar/past?from=${start}&to=${to}`) : none,
     ]);
+    // The arrows went on to another month meanwhile.
+    if (mine !== drawn) return;
+    const failed = [planned, done].find((answer) => !answer.ok);
+    problem.hidden = !failed;
+    problem.textContent = failed ? errorText(failed.data) : "";
     const byDay = new Map();
     const add = (stamp, item) => {
       const key = new Date(stamp * 1000).getDate();
@@ -220,10 +231,7 @@ async function calendarPane(pane) {
     };
     if (planned.ok) for (const run of planned.data.runs) add(run.at, { kind: run.kind, plan: run.plan, planned: true });
     if (done.ok) {
-      for (const op of done.data) {
-        const stamp = op.started || op.queued;
-        if (stamp >= first / 1000 && stamp <= to && ["backup", "prune", "check", "verify"].includes(op.kind)) add(stamp, { kind: op.kind, plan: op.plan, status: op.status, id: op.id });
-      }
+      for (const run of done.data.runs) add(run.at, { kind: run.kind, plan: run.plan, status: run.status, id: run.id });
     }
     clear(grid);
     grid.classList.remove("slide-next", "slide-previous");
@@ -260,7 +268,7 @@ async function calendarPane(pane) {
       if (ordered.length > fits) cell.append(el("small", { class: "muted", text: t("calendar.more", { count: ordered.length - fits }) }));
       grid.append(cell);
     }
-    truncated.hidden = !(planned.ok && planned.data.truncated);
+    truncated.hidden = ![planned, done].some((answer) => answer.ok && answer.data.truncated);
   };
   await draw();
 }

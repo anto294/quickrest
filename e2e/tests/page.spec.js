@@ -409,3 +409,28 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
   const query = new URL((await compared).url()).searchParams;
   expect([query.get("from"), query.get("to")]).toEqual([hex(1).repeat(8), hex(60).repeat(8)]);
 });
+
+test("the calendar shows the runs of a month long past, and says when it cannot read them", async ({ page }) => {
+  // A server whose latest operations are all of today, and whose last month had a failed backup.
+  await longHistory(page, 600);
+  const now = new Date();
+  const at = new Date(now.getFullYear(), now.getMonth() - 1, 10, 3, 0).getTime() / 1000;
+  let broken = false;
+  await page.route("**/api/v1/calendar/past?*", async (route) => {
+    if (broken) return route.fulfill({ status: 500, json: { error: "internal_error" } });
+    const query = new URL(route.request().url()).searchParams;
+    const inside = at >= Number(query.get("from")) && at <= Number(query.get("to"));
+    return route.fulfill({ json: { runs: inside ? [{ id: 1, at, kind: "backup", plan: null, repo: null, status: "failed" }] : [], truncated: false } });
+  });
+  await logIn(page);
+  await page.goto("/#/activity/calendar");
+  await page.getByRole("button", { name: "Previous month" }).click();
+  await expect(page.locator(".calendar .event.failed")).toHaveCount(1);
+  await expect(page.locator(".calendar-day", { has: page.locator(".event.failed") }).locator(".calendar-date")).toHaveText("10");
+  const problem = page.locator(".tabpane > p.error");
+  await expect(problem).toBeHidden();
+  broken = true;
+  await page.getByRole("button", { name: "Previous month" }).click();
+  await expect(problem).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+});
