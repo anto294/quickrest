@@ -82,7 +82,8 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /api/v1/status` | V | version, operations running and queued, problems to look at |
 | `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
-| `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds) |
+| `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |
+| `GET /api/v1/calendar/past?from=&to=` | V | the backups, prunes, checks and restore tests that ran between two times: `{"runs": [{"id", "at", "kind", "plan", "repo", "status"}], "truncated"}`, newest first, 5,000 at most (past that, `truncated`, and the failed ones stay) |
 | `GET /api/v1/cron` | V | the next runs of a cron expression (`?expr=`) |
 | `GET /api/v1/report?days=N` | V | the compliance report over N days (1 to 365) |
 | `GET /api/v1/disks` | V | disks plugged in, for USB storages |
@@ -165,7 +166,7 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/operations?plan=&repo=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100) |
+| `GET /api/v1/operations?plan=&repo=&kind=&status=&before=&limit=` | V | the history, newest first (limit 1 to 500, default 100); `before` is an operation's `id`: the next page is the one before the last `id` read. With `meta=1`: `{"operations", "total", "newer", "kinds"}`, where `total` is how many the filters let through, `newer` how many of them come before this page, `kinds` every kind the history holds |
 | `GET /api/v1/operations/{op}` | V | one operation, with its progress and log |
 | `POST /api/v1/operations/{op}/cancel` | O | stop it |
 | `POST /api/v1/operations/remove` | A | remove operations from the history |

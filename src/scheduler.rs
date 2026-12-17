@@ -452,6 +452,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::history::Filter;
     use crate::procs::LogBuffer;
     use crate::restic::tests::fake_restic;
     use crate::store::tests::{local_storage, plan_on, store_in};
@@ -723,9 +724,9 @@ mod tests {
         assert_eq!(ops[0]["plan"], plan);
         engine.stop().await;
         // Recorded: no second run.
-        let before = engine.history.list(None, None, None, 100).unwrap().len();
+        let before = engine.history.list(&Filter::default(), None, 100).unwrap().len();
         scheduler.missed().await;
-        assert_eq!(engine.history.list(None, None, None, 100).unwrap().len(), before);
+        assert_eq!(engine.history.list(&Filter::default(), None, 100).unwrap().len(), before);
         // A broken value is ignored.
         engine.history.set_meta(&format!("ran:plan:{plan}"), "x").unwrap();
         scheduler.missed().await;
@@ -755,9 +756,9 @@ mod tests {
         assert_eq!(ops.len(), 1);
         assert_eq!((&ops[0]["trigger"], &ops[0]["plan"]), (&json!("missed"), &json!(plan)));
         engine.stop().await;
-        let before = engine.history.list(None, None, None, 100).unwrap().len();
+        let before = engine.history.list(&Filter::default(), None, 100).unwrap().len();
         scheduler.missed_until(until).await;
-        assert_eq!(engine.history.list(None, None, None, 100).unwrap().len(), before);
+        assert_eq!(engine.history.list(&Filter::default(), None, 100).unwrap().len(), before);
         // A minute or ten late is no suspension.
         assert_eq!(Scheduler::skipped(600, 660), None);
         assert_eq!(Scheduler::skipped(0, 600), None);

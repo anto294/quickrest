@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- API: `GET /api/v1/operations` filters by `kind` and `status`, and with `meta=1` says how many there are; `GET /api/v1/calendar/past` gives the runs made between two times. Without `meta` the answer is what it was.
+
 ### Changed
 
 - The documentation is read on [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/). `anto294.github.io/quickrest` keeps the copy of each release and of main as an archive, each page naming the new one as canonical; its top leads every page to the same page there, so the addresses given out before keep working. The install script points there too.

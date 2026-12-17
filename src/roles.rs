@@ -117,6 +117,7 @@ pub fn need(method: &Method, template: &str, path: &str) -> Need {
             | "/api/v1/logs"
             | "/api/v1/cron"
             | "/api/v1/calendar"
+            | "/api/v1/calendar/past"
             | "/api/v1/disks"
             | "/api/v1/system"
             | "/api/v1/deletions"
@@ -199,6 +200,7 @@ mod tests {
         assert_eq!(need(&get, "/api/v1/status", "/api/v1/status"), Need::View);
         assert_eq!(need(&post, "/api/v1/status", "/api/v1/status"), Need::Admin);
         assert_eq!(need(&get, "/api/v1/browse", "/api/v1/browse"), Need::Admin);
+        assert_eq!(need(&get, "/api/v1/calendar/past", "/api/v1/calendar/past"), Need::View);
         // A restore and its preview, and the folders it may be sent to, are a restorer's.
         for route in ["/api/v1/repos/{repo}/restore", "/api/v1/repos/{repo}/restore/preview"] {
             assert_eq!(need(&post, route, "/api/v1/repos/abcd1234/restore"), Need::Restore);
@@ -280,5 +282,6 @@ mod tests {
         assert!(in_scope("/api/v1/operations/{op}", "/api/v1/operations/12", &plans, of));
         assert!(!in_scope("/api/v1/status", "/api/v1/status", &plans, of));
         assert!(!in_scope("/api/v1/operations", "/api/v1/operations", &plans, of));
+        assert!(!in_scope("/api/v1/calendar/past", "/api/v1/calendar/past", &plans, of));
     }
 }

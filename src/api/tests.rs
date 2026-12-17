@@ -417,6 +417,52 @@ async fn repositories_plans_and_operations() {
     );
     assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5", &[], "").await.0, 400);
     assert_eq!(call(socket, "GET", "/api/v1/calendar?from=5&to=4", &[], "").await.0, 400);
+    // A page of the history that says where it is, its filters, and the runs made by now.
+    let page = parsed(&call(socket, "GET", "/api/v1/operations?meta=1&limit=1", &[], "").await.2);
+    assert_eq!(
+        (&page["total"], &page["newer"], &page["kinds"]),
+        (&json!(2), &json!(0), &json!(["backup", "recovery"]))
+    );
+    assert_eq!(page["operations"][0]["id"], op);
+    let next = format!("/api/v1/operations?meta=1&limit=1&before={op}");
+    let page = parsed(&call(socket, "GET", &next, &[], "").await.2);
+    assert_eq!((&page["total"], &page["newer"]), (&json!(2), &json!(1)));
+    assert_eq!(page["operations"][0]["kind"], "recovery");
+    for (filter, total) in [
+        ("kind=backup", 1),
+        ("kind=backup&status=failed", 0),
+        ("kind=nothing", 0),
+        ("status=success", 2),
+    ] {
+        let found = parsed(
+            &call(socket, "GET", &format!("/api/v1/operations?meta=1&{filter}"), &[], "")
+                .await
+                .2,
+        );
+        assert_eq!(found["total"], total, "{filter}");
+        let plain = parsed(&call(socket, "GET", &format!("/api/v1/operations?{filter}"), &[], "").await.2);
+        assert_eq!(plain, found["operations"], "{filter}");
+    }
+    assert_eq!(call(socket, "GET", "/api/v1/operations?status=x", &[], "").await.0, 400);
+    let (status, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/calendar/past?from={}&to={}", now - 3600, now + 60),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200);
+    let past = parsed(&body);
+    assert_eq!(
+        (past["runs"].as_array().unwrap().len(), &past["truncated"]),
+        (1, &json!(false))
+    );
+    assert_eq!(
+        (&past["runs"][0]["id"], &past["runs"][0]["status"]),
+        (&json!(op), &json!(SUCCESS))
+    );
+    assert_eq!(call(socket, "GET", "/api/v1/calendar/past?from=5&to=4", &[], "").await.0, 400);
     assert_eq!(call(socket, "GET", "/api/v1/operations?before=x", &[], "").await.0, 400);
     assert_eq!(call(socket, "GET", "/api/v1/operations/x", &[], "").await.0, 400);
     assert_eq!(call(socket, "GET", "/api/v1/operations/999", &[], "").await.0, 404);

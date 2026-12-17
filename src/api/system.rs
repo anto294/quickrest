@@ -293,22 +293,44 @@ pub(super) async fn get_dashboard(State(app): State<App>, Query(query): Query<Ha
 }
 
 // ---------------------------
-//   get_calendar
+//   range
 // ---------------------------
-/// The scheduled runs from from to to (timestamps; at most dashboard::CALENDAR_SPAN apart).
-pub(super) async fn get_calendar(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+/// The two times of a request about the calendar, from and to; None when they are not a range.
+fn range(query: &HashMap<String, String>) -> Option<(i64, i64)> {
     let stamp = |name: &str| {
-        self::query(&query, name)
+        self::query(query, name)
             .parse::<i64>()
             .ok()
             .filter(|t| (0..=MAX_STAMP).contains(t))
     };
-    let (Some(from), Some(to)) = (stamp("from"), stamp("to")) else {
+    let (from, to) = (stamp("from")?, stamp("to")?);
+    (from <= to).then_some((from, to))
+}
+
+// ---------------------------
+//   get_calendar_past
+// ---------------------------
+/// The runs made from from to to (timestamps; at most dashboard::CALENDAR_SPAN apart).
+pub(super) async fn get_calendar_past(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let Some((from, to)) = range(&query) else {
         return error(400, "range_invalid");
     };
-    if to < from {
-        return error(400, "range_invalid");
+    let history = Arc::clone(&app.parts.history);
+    match blocking(move || dashboard::past(&history, from, to)).await {
+        Ok(Ok(found)) => Json(found).into_response(),
+        Ok(Err(_)) => error(500, "internal_error"),
+        Err(response) => response,
     }
+}
+
+// ---------------------------
+//   get_calendar
+// ---------------------------
+/// The scheduled runs from from to to (timestamps; at most dashboard::CALENDAR_SPAN apart).
+pub(super) async fn get_calendar(State(app): State<App>, Query(query): Query<HashMap<String, String>>) -> Response {
+    let Some((from, to)) = range(&query) else {
+        return error(400, "range_invalid");
+    };
     let config = app.parts.store.config();
     match blocking(move || dashboard::calendar(&config, from, to)).await {
         Ok(found) => Json(found).into_response(),
