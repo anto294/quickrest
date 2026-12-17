@@ -15,7 +15,7 @@ downloaded. After installing, go on with [First steps](first-steps.md).
 | **[The install script](#the-install-script-recommended)**, recommended | any Linux with systemd: bare metal, VM, LXC | `sudo sh get.sh` again |
 | [Container](#container-docker-podman) | Docker, Podman, Kubernetes | pull the new image |
 | [Package file](#package-files-deb-rpm-arch) | Debian, Fedora/RHEL, Arch | download the new package |
-| [APT repository](#apt-repository-debian-and-ubuntu), experimental | Debian 13, Ubuntu 24.04 and 26.04 | `apt upgrade`, or from the page |
+| [Package repository](#package-repository-apt-dnf-pacman), experimental | Debian 13, Ubuntu 24.04 and 26.04, Fedora 44 and 45, Arch Linux | with the system: `apt upgrade`, `dnf upgrade`, `pacman -Syu`; with apt, from the page too |
 | [From source](#from-source) | developers, other architectures | build again |
 
 Use one way per machine, and update it the way it was installed.
@@ -188,15 +188,31 @@ sudo pacman -U quickrest-0.3.8-1-x86_64.pkg.tar.zst    # Arch (aarch64)
 Updating means installing the next release's
 package the same way.
 
-## APT repository (Debian and Ubuntu)
+## Package repository (apt, dnf, pacman)
 
 > **Experimental, not recommended.** It is new and may still change: the
 > [install script](#the-install-script-recommended) is the way to use.
 
 [packages.drsprojects.app](https://packages.drsprojects.app) is one repository for several
 applications of the same author. It is for who wants QuickRest updated with the rest of the
-system by `apt upgrade`, or [from the page](../admin/updates.md#from-the-page), on Debian 13,
-Ubuntu 24.04 and Ubuntu 26.04. The packages are those of the release.
+system, on x86_64 and aarch64. The packages are those of the release.
+
+- It looks for new releases once a day, so one may take a day to get there.
+- It keeps the latest release only: to go back, install the older release's
+  [package file](#package-files-deb-rpm-arch).
+- One key signs it, for every system and for the other applications too, and nothing else. This
+  is its fingerprint: check it where your system asks whether to trust the key.
+
+  ```
+  76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7
+  ```
+
+How to remove the repository is on its page.
+
+### APT repository (Debian and Ubuntu)
+
+For Debian 13, Ubuntu 24.04 and Ubuntu 26.04. Updated by `apt upgrade`, or
+[from the page](../admin/updates.md#from-the-page).
 
 ```bash
 . /etc/os-release
@@ -205,22 +221,12 @@ curl -fsSL "https://packages.drsprojects.app/apt/${UBUNTU_CODENAME:-$VERSION_COD
 sudo apt update && sudo apt install quickrest
 ```
 
-- It looks for new releases once a day, so one may take a day to get there.
-- It keeps the latest release only: to go back, install the older release's
-  [package file](#package-files-deb-rpm-arch).
-- Its key signs the other applications too, and nothing else:
-
-  ```
-  76F7 09AC 5E32 1D96 2E50  75F9 5569 4CFC ADC0 D3A7
-  ```
-
-  `gpg --show-keys /etc/apt/keyrings/drsprojects.gpg` shows the one you have.
+`gpg --show-keys /etc/apt/keyrings/drsprojects.gpg` shows the key you have.
 
 **Remove:** `sudo apt remove quickrest` keeps the settings and the data;
 `sudo apt purge quickrest` removes them and the `quickrest` user too. The repositories that
 hold the backups are never touched. Installed again after `remove`, QuickRest starts if it was
-on before. How to remove the APT repository is on its page, with how
-to add it to Arch Linux.
+on before.
 
 **From the repository before.** Until 0.3.7 QuickRest had an APT repository of its own, at
 `anto294.github.io/quickrest`. It is closed. Remove it, then add the one above; QuickRest itself,
@@ -229,6 +235,39 @@ its settings and its data are not touched:
 ```bash
 sudo rm /etc/apt/sources.list.d/quickrest.sources /etc/apt/keyrings/quickrest.asc
 ```
+
+### dnf repository (Fedora)
+
+For Fedora 44 and 45. Updated by `sudo dnf upgrade`.
+
+```bash
+. /etc/os-release
+sudo curl -fsSLo /etc/pki/rpm-gpg/RPM-GPG-KEY-drsprojects https://packages.drsprojects.app/drsprojects.asc
+sudo curl -fsSLo /etc/yum.repos.d/drsprojects.repo "https://packages.drsprojects.app/rpm/fedora/$VERSION_ID.repo"
+sudo dnf install quickrest
+```
+
+The first time dnf shows the key and asks whether to trust it. It also says that it skipped the
+OpenPGP check of the package: what is signed is the list, which holds the checksum of every
+package, and dnf checks that.
+
+**Remove:** `sudo dnf remove quickrest` keeps the data, and the settings you changed, as
+`/etc/quickrest/env.rpmsave`.
+
+### pacman repository (Arch Linux)
+
+Updated by `sudo pacman -Syu`.
+
+```bash
+curl -fsSLo /tmp/drsprojects.asc https://packages.drsprojects.app/drsprojects.asc
+sudo pacman-key --add /tmp/drsprojects.asc
+sudo pacman-key --lsign-key 76F709AC5E321D962E5075F955694CFCADC0D3A7
+printf '\n[drsprojects]\nSigLevel = Required\nServer = https://packages.drsprojects.app/arch/$arch\n' | sudo tee -a /etc/pacman.conf
+sudo pacman -Syu quickrest
+```
+
+**Remove:** `sudo pacman -R quickrest` keeps the data, and the settings you changed, as
+`/etc/quickrest/env.pacsave`.
 
 ## From source
 

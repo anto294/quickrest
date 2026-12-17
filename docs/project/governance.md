@@ -27,7 +27,7 @@ Only the maintainer has access to what follows. Nobody else can write to the rep
 | The releases | A tag pushed by the maintainer starts the release workflow, which builds the files and opens a draft; the maintainer publishes it. |
 | The container image `ghcr.io/anto294/quickrest` | Pushed by the release workflow, with the token GitHub gives that run. |
 | The documentation site | Deployed to GitHub Pages by a workflow, from `main`. |
-| The APT repository `packages.drsprojects.app` | Another repository of the maintainer's, [drsprojects](https://github.com/anto294/drsprojects), which collects the packages of the releases and signs its lists. Its page says how its key is kept. |
+| The package repository `packages.drsprojects.app` (apt, dnf, pacman) | Another repository of the maintainer's, [drsprojects](https://github.com/anto294/drsprojects), which collects the packages of the releases and signs its lists. Its page says how its key is kept. |
 
 ## Giving access to someone else
 

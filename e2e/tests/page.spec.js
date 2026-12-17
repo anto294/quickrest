@@ -434,3 +434,25 @@ test("the calendar shows the runs of a month long past, and says when it cannot 
   await expect(problem).toBeVisible();
   expect(await overflows(page)).toEqual([]);
 });
+
+test("a newer release comes with the command of the program that installed this one", async ({ page }) => {
+  let kind = "";
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.update = { ...status.update, kind, newer: true, can_install: false, from_ui: false, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
+  });
+  for (const [installed, command] of [["apt", "sudo apt update && sudo apt install --only-upgrade quickrest"], ["dnf", "sudo dnf upgrade --refresh quickrest"], ["pacman", "sudo pacman -Syu"]]) {
+    kind = installed;
+    // The alerts open by themselves the first time an alert shows, then from the bell.
+    if (installed === "apt") await logIn(page);
+    else {
+      await page.reload();
+      await page.locator("#alerts-button").click();
+    }
+    await page.getByRole("button", { name: "How to update" }).first().click();
+    const dialog = page.getByRole("dialog");
+    await expect(dialog.locator("pre")).toHaveText(command);
+    await expect(dialog).not.toContainText("update.how_");
+    await expect(dialog).toContainText("repository");
+    expect(await overflows(page)).toEqual([]);
+  }
+});

@@ -14,6 +14,8 @@ const UPDATE_WAIT_MS = 10 * 60 * 1000;
 // The command to update each kind of install by hand.
 const UPDATE_COMMANDS = {
   apt: "sudo apt update && sudo apt install --only-upgrade quickrest",
+  dnf: "sudo dnf upgrade --refresh quickrest",
+  pacman: "sudo pacman -Syu",
   package: "sudo apt install ./quickrest_*.deb   # or: dnf install ./quickrest-*.rpm, pacman -U quickrest-*.pkg.tar.zst",
   tarball: "curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh\nsudo sh get.sh",
   docker: "docker compose pull && docker compose up -d",

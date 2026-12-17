@@ -38,8 +38,9 @@ use crate::procs::LogBuffer;
 // ---------------------------
 /// The latest release of quickrest (drafts and pre-releases are never "latest").
 pub const RELEASES_URL: &str = "https://api.github.com/repos/anto294/quickrest/releases/latest";
-/// The APT repository: a source naming it makes an install updatable from the page.
-pub const APT_REPOSITORY: &str = "packages.drsprojects.app";
+/// The package repository, of apt, dnf and pacman: where it is among the system's, the package
+/// is updated with the rest of the system; with apt from the page too.
+pub const REPOSITORY: &str = "packages.drsprojects.app";
 /// How often the latest release is asked for.
 pub const CHECK_EVERY: f64 = 86_400.0;
 /// How often the core looks whether a check is due.
@@ -91,8 +92,8 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 // ---------------------------
 /// How this copy was installed, under root ("/" but in tests), exe being this program.
 ///
-/// docker (a container: updated by pulling the image), apt (the package, with the APT
-/// repository among the sources), package (a .deb, .rpm or Arch package without it),
+/// docker (a container: updated by pulling the image), apt, dnf or pacman (the package, with
+/// the repository among that program's), package (a .deb, .rpm or Arch package without it),
 /// tarball (install.sh, under /opt/quickrest) or other (built from source).
 pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if root.join(".dockerenv").exists() || root.join("run/.containerenv").exists() {
@@ -104,14 +105,29 @@ pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if exe != Path::new("/usr/bin/quickrest") {
         return "other";
     }
-    let names_it = |path: &Path| std::fs::read_to_string(path).is_ok_and(|text| text.contains(APT_REPOSITORY));
-    let listed = std::fs::read_dir(root.join("etc/apt/sources.list.d"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|entry| names_it(&entry.path()))
-        || names_it(&root.join("etc/apt/sources.list"));
-    if listed { "apt" } else { "package" }
+    // A line that names it, not a comment left by who took it away.
+    let names_it = |path: &Path| {
+        std::fs::read_to_string(path).is_ok_and(|text| {
+            text.lines()
+                .any(|line| !line.trim_start().starts_with('#') && line.contains(REPOSITORY))
+        })
+    };
+    let one_names_it = |folder: &str| {
+        std::fs::read_dir(root.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|entry| names_it(&entry.path()))
+    };
+    if one_names_it("etc/apt/sources.list.d") || names_it(&root.join("etc/apt/sources.list")) {
+        "apt"
+    } else if one_names_it("etc/yum.repos.d") {
+        "dnf"
+    } else if names_it(&root.join("etc/pacman.conf")) {
+        "pacman"
+    } else {
+        "package"
+    }
 }
 
 // ---------------------------
@@ -488,6 +504,33 @@ mod tests {
         std::fs::create_dir_all(root.join("etc/apt/sources.list.d")).unwrap();
         std::fs::write(root.join("etc/apt/sources.list.d/other.list"), "deb http://deb.debian.org x").unwrap();
         assert_eq!(install_kind(root, usr), "package");
+        // Arch: a section of pacman.conf, not one commented out.
+        let conf = root.join("etc/pacman.conf");
+        std::fs::write(
+            &conf,
+            "#[drsprojects]\n#Server = https://packages.drsprojects.app/arch/$arch\n",
+        )
+        .unwrap();
+        assert_eq!(install_kind(root, usr), "package");
+        std::fs::write(&conf, "[drsprojects]\nServer = https://packages.drsprojects.app/arch/$arch\n").unwrap();
+        assert_eq!(install_kind(root, usr), "pacman");
+        std::fs::remove_file(&conf).unwrap();
+        // Fedora.
+        std::fs::create_dir_all(root.join("etc/yum.repos.d")).unwrap();
+        std::fs::write(
+            root.join("etc/yum.repos.d/fedora.repo"),
+            "[fedora]\nmetalink=https://mirrors.fedoraproject.org/x\n",
+        )
+        .unwrap();
+        assert_eq!(install_kind(root, usr), "package");
+        let repo = root.join("etc/yum.repos.d/drsprojects.repo");
+        std::fs::write(
+            &repo,
+            "[drsprojects]\nbaseurl=https://packages.drsprojects.app/rpm/fedora/45\n",
+        )
+        .unwrap();
+        assert_eq!(install_kind(root, usr), "dnf");
+        std::fs::remove_file(&repo).unwrap();
         std::fs::write(
             root.join("etc/apt/sources.list.d/drsprojects.sources"),
             "Types: deb\nURIs: https://packages.drsprojects.app/apt\nSuites: trixie\n",

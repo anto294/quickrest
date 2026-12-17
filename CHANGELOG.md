@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - The operations in Activity, a plan's runs and its snapshots show a page at a time, of 25, 50 or 100 rows (the choice is kept in the browser), with how many there are in all. Before, the operations grew at every "Load more", only the latest 50 runs of a plan could be seen, and the snapshots were all in one table. The page and the snapshots chosen stay when an operation starts or ends meanwhile.
+- The package repository [packages.drsprojects.app](https://packages.drsprojects.app) has QuickRest for `dnf` (Fedora 44 and 45) and `pacman` (Arch Linux) too, besides `apt`, all signed with the same key. It is still experimental. The install page says [how to add it](docs/getting-started/install.md#package-repository-apt-dnf-pacman), and **How to update** in the page gives the command of an install from it.
 - API: `GET /api/v1/operations` filters by `kind` and `status`, and with `meta=1` says how many there are; `GET /api/v1/calendar/past` gives the runs made between two times. Without `meta` the answer is what it was.
 
 ### Changed
@@ -17,7 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
-- The calendar left empty the days of the past older than the latest 500 operations, as if nothing had run: with a backup every hour, all but the last three weeks. It now reads the month it shows, and says so when it cannot.
+- The calendar left empty the days of the past older than the latest 500 operations, as if nothing had run: with a backup every hour, all but about the last three weeks. It now reads the month it shows, and says so when it cannot.
 - `install.sh --uninstall --purge` removed the program and kept the settings and the data, without saying that `--purge` was not done. Two options together are now refused, and nothing changes: `--purge` alone removes everything.
 - `get.sh` with a release before 0.3.1, where `gh` is installed with no login, said only that the provenance does not verify. It still installs nothing, and now says why and what to do.
 - The plan's editor warned of too many folders on a REST server also for a repository that already works there, behind a proxy that takes some of them away: now it is silent where a repository answers.
