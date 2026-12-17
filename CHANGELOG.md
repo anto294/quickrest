@@ -6,10 +6,12 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- The operations in Activity, a plan's runs and its snapshots show a page at a time, of 25, 50 or 100 rows (the choice is kept in the browser), with how many there are in all. Before, the operations grew at every "Load more", only the latest 50 runs of a plan could be seen, and the snapshots were all in one table. The page and the snapshots chosen stay when an operation starts or ends meanwhile.
 - API: `GET /api/v1/operations` filters by `kind` and `status`, and with `meta=1` says how many there are; `GET /api/v1/calendar/past` gives the runs made between two times. Without `meta` the answer is what it was.
 
 ### Changed
 
+- In Activity the filters look at the whole history, not only at the operations loaded, and **Export CSV** saves all those they let through.
 - The documentation is read on [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/). `anto294.github.io/quickrest` keeps the copy of each release and of main as an archive, each page naming the new one as canonical; its top leads every page to the same page there, so the addresses given out before keep working. The install script points there too.
 - The count of pulls of the container image, the README's badge, is kept on the branch `badges` by its own daily workflow and read from there, no longer from GitHub Pages.
 

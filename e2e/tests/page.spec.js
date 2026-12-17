@@ -3,6 +3,7 @@
 // Safari (the projects of playwright.config.js): nothing runs out of its box, and what beats
 // goes on beating when its row is drawn again. They come after the tests of "flow", whose
 // plan and snapshot they look at, and change nothing.
+const fs = require("node:fs");
 const path = require("node:path");
 const { test, expect } = require("@playwright/test");
 
@@ -52,6 +53,31 @@ function overflows(page) {
     }
     return found;
   });
+}
+
+/** Serve a history of count operations, the newest first, as the core does: the filters look at
+ * all of it. The oldest is the only restore; every fifth failed. What was asked, in asked. */
+async function longHistory(page, count, asked = []) {
+  const state = { operations: [] };
+  await page.route("**/api/v1/operations?*", async (route) => {
+    const response = await route.fetch();
+    const query = new URL(route.request().url()).searchParams;
+    asked.push(query);
+    if (!state.operations.length) {
+      const config = await (await page.request.get("/api/v1/config")).json();
+      const plan = config.plans[0].id;
+      const now = Math.floor(Date.now() / 1000);
+      state.operations = Array.from({ length: count }, (_, n) => ({ id: count - n, kind: n === count - 1 ? "restore" : "backup", plan, repo: plan, trigger: "schedule", status: n % 5 === 4 ? "failed" : "success", queued: now - n * 3600, started: now - n * 3600, ended: now - n * 3600 + 60, attempt: 1, summary: null, error: null, error_code: null }));
+    }
+    const all = state.operations.filter((op) => ["plan", "repo", "kind", "status"].every((key) => !query.get(key) || op[key] === query.get(key)));
+    const before = Number(query.get("before")) || Infinity;
+    const operations = all.filter((op) => op.id < before).slice(0, Math.min(500, Number(query.get("limit") || 100)));
+    const json = query.get("meta") === "1"
+      ? { operations, total: all.length, newer: all.filter((op) => op.id >= before).length, kinds: [...new Set(state.operations.map((op) => op.kind))].sort() }
+      : operations;
+    return route.fulfill({ response, json });
+  });
+  return state;
 }
 
 test("no page runs out of the screen", async ({ page }) => {
@@ -115,7 +141,9 @@ test("a REST server's address with too many folders is said where the plan is wr
   });
   await page.route("**/api/v1/operations?*", async (route) => {
     const response = await route.fetch();
-    const json = (await response.json()).map((op) => ({ ...op, status: "failed", error_code: "repo_missing" }));
+    const json = await response.json();
+    // The list alone, or a page of it with how many there are (meta=1).
+    for (const op of Array.isArray(json) ? json : json.operations) Object.assign(op, { status: "failed", error_code: "repo_missing" });
     return route.fulfill({ response, json });
   });
   await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { status: "failed", error: "Fatal: repository does not exist", error_code: "repo_missing", log: ["Fatal: repository does not exist: unable to open config file"] }));
@@ -220,4 +248,164 @@ test("the dot of a running operation keeps its beat when its row is drawn again"
     const apart = Math.abs(began - beats[0].began);
     expect(Math.min(apart, duration - apart)).toBeLessThan(50);
   }
+});
+
+test("the operations show a page at a time, and the filters look at all of them", async ({ page }) => {
+  const asked = [];
+  const state = await longHistory(page, 130, asked);
+  await page.route("**/api/v1/operations/remove", (route) => {
+    const { ids } = route.request().postDataJSON();
+    state.operations = state.operations.filter((op) => !ids.includes(op.id));
+    return route.fulfill({ json: { removed: ids } });
+  });
+  // Choosing rows and the CSV are of advanced mode.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  await page.goto("/#/activity");
+  const rows = page.locator("table.ops tbody tr");
+  const foot = page.locator(".pager");
+  const newer = foot.getByRole("button", { name: "Newer" });
+  const older = foot.getByRole("button", { name: "Older" });
+  await expect(rows).toHaveCount(25);
+  await expect(foot).toContainText("1–25 of 130");
+  await expect(newer).toBeDisabled();
+  expect(await overflows(page)).toEqual([]);
+
+  // The arrows are on one line, next to the rows they turn, and apart from each other.
+  const [left, right] = [await newer.boundingBox(), await older.boundingBox()];
+  expect(left && right && left.y === right.y && left.x + left.width <= right.x).toBe(true);
+
+  // The next page takes the place of the first, its top in sight, and the way back is there.
+  await older.click();
+  await expect(foot).toContainText("26–50 of 130");
+  await expect(rows).toHaveCount(25);
+  await expect(page.getByRole("checkbox", { name: "Choose operation #105" })).toBeVisible();
+  await expect(rows.first()).toBeInViewport();
+  await newer.click();
+  await expect(foot).toContainText("1–25 of 130");
+
+  // The size of a page is kept in the browser.
+  await foot.getByLabel("Rows per page").selectOption("100");
+  await expect(rows).toHaveCount(100);
+  await page.reload();
+  await expect(foot).toContainText("1–100 of 130");
+  await older.click();
+  await expect(rows).toHaveCount(30);
+  await expect(older).toBeDisabled();
+  await foot.getByLabel("Rows per page").selectOption("25");
+  await expect(foot).toContainText("1–25 of 130");
+
+  // The only restore is the oldest operation: offered as a filter and found from the first page.
+  await page.getByLabel("Operation", { exact: true }).selectOption({ label: "Restore" });
+  await expect(rows).toHaveCount(1);
+  await expect(foot).toBeHidden();
+  await page.getByLabel("Result", { exact: true }).selectOption({ label: "Queued" });
+  await expect(page.getByText("No operation matches these filters.")).toBeVisible();
+  await page.getByLabel("Operation", { exact: true }).selectOption({ label: "Every operation" });
+  await page.getByLabel("Result", { exact: true }).selectOption({ label: "Failed" });
+  await expect(foot).toContainText("1–25 of 26");
+
+  // The CSV holds every failed one, not the page: a line for each, and the names of the columns.
+  const saved = page.waitForEvent("download");
+  await page.getByRole("button", { name: "Export CSV" }).click();
+  const csv = fs.readFileSync(await (await saved).path(), "utf8");
+  expect(csv.trim().split(/\r?\n/)).toHaveLength(27);
+
+  // What is chosen is of the page in sight: turning it chooses nothing unseen.
+  await older.click();
+  await expect(rows).toHaveCount(1);
+  await newer.click();
+  await page.getByRole("checkbox", { name: "Choose operation #126" }).check();
+  await expect(page.getByText("1 chosen")).toBeVisible();
+  await older.click();
+  await expect(rows).toHaveCount(1);
+  await expect(page.getByText("1 chosen")).toBeHidden();
+  // The last row of the last page removed: the page before it shows.
+  await rows.getByRole("checkbox").check();
+  await page.getByRole("button", { name: "Remove from the history" }).click();
+  await page.getByRole("dialog").getByRole("button", { name: "Delete" }).click();
+  await expect(rows).toHaveCount(25);
+  await expect(foot).toBeHidden();
+  expect(state.operations).toHaveLength(129);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("a plan's runs go past the latest ones, and stay on their page when the plan is drawn again", async ({ page }) => {
+  await longHistory(page, 70);
+  let running = false;
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
+  });
+  await logIn(page);
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await page.getByRole("tab", { name: "Runs" }).click();
+  const rows = page.locator("table.ops tbody tr");
+  const foot = page.locator(".pager");
+  const older = foot.getByRole("button", { name: "Older" });
+  await older.click();
+  await expect(foot).toContainText("26–50 of 70");
+  await older.click();
+  await expect(foot).toContainText("51–70 of 70");
+  await expect(rows).toHaveCount(20);
+  // An operation starts elsewhere: the plan's page is drawn again, on the page it was.
+  await rows.first().evaluate((node) => node.setAttribute("data-old", "1"));
+  running = true;
+  await expect(page.locator("[data-old]")).toHaveCount(0);
+  await expect(foot).toContainText("51–70 of 70");
+  // Another page and back: from the newest.
+  await page.goto("/#/plans");
+  await expect(page.getByRole("heading", { name: "Plans", level: 1 })).toBeVisible();
+  await page.getByText("Documents", { exact: true }).first().click();
+  await page.getByRole("tab", { name: "Runs" }).click();
+  await expect(foot).toContainText("1–25 of 70");
+});
+
+test("the snapshots show a page at a time, and those chosen stay chosen", async ({ page }) => {
+  const hex = (n) => n.toString(16).padStart(8, "0");
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const one = answer.snapshots[0];
+    answer.snapshots = Array.from({ length: 60 }, (_, n) => ({ ...one, id: hex(n + 1).repeat(8), short_id: hex(n + 1), time: new Date(Date.UTC(2026, 0, 1 + n)).toISOString() }));
+  });
+  let running = false;
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
+  });
+  await logIn(page);
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  const rows = page.locator(".tabpane table.list tbody tr");
+  const foot = page.locator(".pager");
+  await expect(rows).toHaveCount(25);
+  await expect(foot).toContainText("1–25 of 60");
+  // The newest first; the oldest, on the last page, has none before it to compare with.
+  await page.getByRole("checkbox", { name: hex(60) }).check();
+  await foot.getByRole("button", { name: "Older" }).click();
+  await foot.getByRole("button", { name: "Older" }).click();
+  await expect(rows).toHaveCount(10);
+  await expect(foot).toContainText("51–60 of 60");
+  await expect(rows.first()).toBeInViewport();
+  await page.getByRole("checkbox", { name: hex(1) }).check();
+  const bar = page.locator(".chosen-actions");
+  await expect(bar).toContainText("2 chosen · 1 on other pages");
+  await expect(bar.getByRole("button", { name: "Compare" })).toBeEnabled();
+  const [arrows, under] = [await foot.boundingBox(), await bar.boundingBox()];
+  expect(arrows && under && under.y - (arrows.y + arrows.height)).toBeGreaterThan(4);
+  const [left, right] = [await foot.getByRole("button", { name: "Newer" }).boundingBox(), await foot.getByRole("button", { name: "Older" }).boundingBox()];
+  expect(left && right && left.y).toBe(right && right.y);
+  expect(await overflows(page)).toEqual([]);
+  // An operation starts elsewhere: the plan's page is drawn again, the same rows and choice.
+  await rows.first().evaluate((node) => node.setAttribute("data-old", "1"));
+  running = true;
+  await expect(page.locator("[data-old]")).toHaveCount(0);
+  await expect(foot).toContainText("51–60 of 60");
+  await expect(page.getByRole("checkbox", { name: hex(1) })).toBeChecked();
+  await expect(bar).toContainText("2 chosen · 1 on other pages");
+  // The two compared are those chosen, the older first.
+  const compared = page.waitForRequest("**/diff?*");
+  await bar.getByRole("button", { name: "Compare" }).click();
+  const query = new URL((await compared).url()).searchParams;
+  expect([query.get("from"), query.get("to")]).toEqual([hex(1).repeat(8), hex(60).repeat(8)]);
 });

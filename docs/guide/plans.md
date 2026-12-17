@@ -228,7 +228,8 @@ compression), whether it is restorable and when that was tested, and the actions
 
 Tabs:
 
-- **Runs**: the latest backups, with what each added, its duration and its log.
+- **Runs**: the plan's operations, newest first, a page at a time: the result, the duration and, in
+  the details, what each added and its log.
 - **Snapshots**: browse, compare, find, restore, pin, delete: see
   [Snapshots and restore](restore.md).
 - **Repositories**: the main repository and each copy: storage, format, key, size, packs,

@@ -194,10 +194,16 @@ const ADDED_SHOWN = 30;
 // The snapshots of one of a plan's repositories, with browse, restore and forget.
 async function snapshotsPane(pane, plan) {
   const repos = STATE.config.repos.filter((r) => r.plan === plan.id);
-  let repo = repos[0] ? repos[0].id : plan.id;
+  // The repository shown, the page of its list and the snapshots chosen stay when the page
+  // draws itself again.
+  const place = placeOf("snapshots", () => ({ repo: repos[0] ? repos[0].id : plan.id, first: 0, chosen: new Set() }));
+  if (!repos.some((r) => r.id === place.repo)) Object.assign(place, { repo: repos[0] ? repos[0].id : plan.id, first: 0 });
+  let repo = place.repo;
   const body = el("div");
   const picker = repos.length > 1 ? field(t("snapshot.repository"), select(repos.map((r) => [r.id, r.name]), repo, { onchange: (e) => {
     repo = e.target.value;
+    Object.assign(place, { repo, first: 0 });
+    place.chosen.clear();
     load();
   } })) : null;
   pane.append(...[picker, body].filter(Boolean));
@@ -245,7 +251,9 @@ async function snapshotsPane(pane, plan) {
     const delay = waiting.ok ? waiting.data.delay : 0;
     const deletions = waiting.ok ? waiting.data.deletions.filter((d) => d.repo === repo) : [];
     const deletionOf = (snap) => deletions.find((d) => snap.id.startsWith(d.snapshot) || d.snapshot.startsWith(snap.id));
-    const chosen = new Set();
+    // Those chosen before that are still there.
+    const chosen = place.chosen;
+    for (const id of chosen) if (!snaps.some((snap) => snap.id === id)) chosen.delete(id);
     const protect = STATE.status && STATE.status.protect;
     // Deleting snapshots asks for the password (and the code) again, each time.
     const forget = button(t("action.forget_chosen"), () => {
@@ -257,8 +265,11 @@ async function snapshotsPane(pane, plan) {
         const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
         if (!answer.ok) return errorText(answer.data);
         closeDialog();
+        const sent = chosen.size;
+        chosen.clear();
+        drawRows();
         if (answer.data.due) {
-          toast(t("snapshot.forget_delayed", { count: chosen.size, time: when(answer.data.due) }), "ok");
+          toast(t("snapshot.forget_delayed", { count: sent, time: when(answer.data.due) }), "ok");
           await loadStatus();
           await load();
           return "";
@@ -297,16 +308,20 @@ async function snapshotsPane(pane, plan) {
       if (!snap.pinned) return button(t("action.pin"), () => queue(`/api/v1/repos/${repo}/snapshots/pin`, { snapshot: snap.id }), "secondary small", "pin");
       return can("admin") ? button(t("action.unpin"), () => unpin(snap), "secondary small", "pin") : null;
     };
-    const table = el("table", { class: "list" },
+    // Newest first.
+    const newest = [...ordered].reverse();
+    // The snapshots of the page shown.
+    const onPage = () => newest.slice(place.first, place.first + savedPageSize());
+    const table = () => el("table", { class: "list" },
       el("thead", {}, el("tr", {}, choosing ? el("th") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
-      // Newest first.
-      el("tbody", {}, [...ordered].reverse().map((snap) => {
+      el("tbody", {}, onPage().map((snap) => {
         const s = snap.summary || {};
         const box = el("input", { type: "checkbox", "aria-label": snap.short_id, onchange: (e) => {
           if (e.target.checked) chosen.add(snap.id);
           else chosen.delete(snap.id);
           showChosen();
         } });
+        box.checked = chosen.has(snap.id);
         const changes = s.files_new !== undefined
           ? el("span", { class: "changes" }, el("b", { class: "ok", title: t("snapshot.new"), text: `+${number(s.files_new)}` }), el("b", { class: "warn", title: t("snapshot.changed"), text: `~${number(s.files_changed)}` }))
           : "—";
@@ -326,7 +341,16 @@ async function snapshotsPane(pane, plan) {
             previous(snap) && can("restore") ? button(t("action.changes"), () => showDiff(repo, previous(snap), snap), "secondary small", "file") : null,
             can("restore") ? button(t("action.browse"), () => browseSnapshot(repo, plan, snap, "/"), "secondary small", "folder") : null));
       })));
-    body.append(el("div", { class: "table-scroll" }, table));
+    const rows = el("div", { class: "table-scroll page-rows" });
+    const foot = pager((by) => {
+      place.first += by * savedPageSize();
+      drawRows();
+      backToTop(rows);
+    }, () => {
+      place.first = 0;
+      drawRows();
+    });
+    body.append(rows, foot);
     // What to do with the snapshots chosen shows once one is: before, a line says how.
     const hint = el("p", { class: "muted small", text: t(canCompare && canForget ? "snapshot.choose_hint" : canForget ? "snapshot.choose_hint_delete" : "snapshot.choose_hint_compare") });
     const count = el("span", { class: "muted small grow" });
@@ -339,9 +363,20 @@ async function snapshotsPane(pane, plan) {
       compare.disabled = chosen.size !== 2;
       bar.hidden = !chosen.size;
       hint.hidden = Boolean(chosen.size);
-      count.textContent = t("snapshot.chosen_count", { count: chosen.size, n: number(chosen.size) });
+      // Those of other pages are counted apart: they go too, and are not in sight.
+      const away = chosen.size - onPage().filter((snap) => chosen.has(snap.id)).length;
+      count.textContent = [t("snapshot.chosen_count", { count: chosen.size, n: number(chosen.size) }), away ? t("snapshot.chosen_away", { n: number(away) }) : ""].filter(Boolean).join(" · ");
+    };
+    // Draw the page of the list at place.first (the last one, when the list got shorter).
+    const drawRows = () => {
+      const size = savedPageSize();
+      place.first = Math.max(0, Math.min(place.first, Math.floor((newest.length - 1) / size) * size));
+      clear(rows).append(table());
+      foot.show(place.first, onPage().length, newest.length);
+      showChosen();
     };
     if (choosing) body.append(hint, bar);
+    drawRows();
   };
   await load();
 }
@@ -580,7 +615,11 @@ async function planPage(view, id, tab) {
   if (ops.ok) facts.files.textContent = lastFiles(ops.data);
   panes.append(tabs([
     ["snapshots", t("plan.tab_snapshots"), (pane) => snapshotsPane(pane, plan)],
-    ["runs", t("plan.tab_runs"), (pane) => pane.append(ops.ok ? operationsTable(ops.data.slice(0, 50)) : el("p", { class: "error", text: errorText(ops.data) }))],
+    ["runs", t("plan.tab_runs"), (pane) => {
+      const list = operationsList(() => ({ plan: plan.id }));
+      pane.append(list);
+      list.load();
+    }],
     ["repositories", t("plan.tab_repositories"), (pane) => repositoriesPane(pane, plan)],
   ], tab || "snapshots", (key) => history.replaceState(null, "", `#/plans/${plan.id}/${key}`)));
 }

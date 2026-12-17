@@ -21,6 +21,9 @@ changed from outside (another machine, restic by hand) shows within 6 hours, or 
 **Read again**, which also measures the repository's size again. A line says when the list
 was read.
 
+The list shows a page at a time, newest first, of 25, 50 or 100 rows. The snapshots chosen stay
+chosen from a page to another, and the bar under the list says how many are not in sight.
+
 Snapshots in the repository that are not the plan's (an imported repository, another
 program) are listed with a note: the plan's retention leaves them alone.
 

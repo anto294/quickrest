@@ -8,7 +8,7 @@
 // ---------------------------
 
 // What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), messages: [] };
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, places: new Map(), timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), messages: [] };
 // The views: route name -> render(view).
 const VIEWS = {};
 
@@ -729,6 +729,73 @@ function stickyHead(table) {
   const box = el("div", { class: "table-scroll long" }, table);
   box.addEventListener("scroll", () => box.classList.toggle("scrolled", box.scrollTop > 0), { passive: true });
   return box;
+}
+
+// ---------------------------
+//   Pages of a long list
+// ---------------------------
+
+// The rows a page of a list may have. A list no longer than the first has no pages.
+const PAGE_SIZES = [25, 50, 100];
+// Where this browser keeps the rows of a page.
+const PAGE_SIZE_KEY = "page_size";
+
+// The rows of a page in this browser.
+function savedPageSize() {
+  try {
+    const size = Number(localStorage.getItem(PAGE_SIZE_KEY));
+    return PAGE_SIZES.includes(size) ? size : PAGE_SIZES[0];
+  } catch {
+    return PAGE_SIZES[0];
+  }
+}
+
+// Keep the rows of a page in this browser.
+function setPageSize(size) {
+  try {
+    localStorage.setItem(PAGE_SIZE_KEY, size);
+  } catch {
+    // Nothing to keep it in: the list that asked uses it all the same.
+  }
+}
+
+// The foot of a list shown a page at a time, newest first: which rows these are and of how
+// many, the rows of a page, and the way to the newer and the older ones. turn(by) goes to
+// the page before (-1) or after (1); resize(size) follows a new size. The list calls
+// show(first, count, total) on each page drawn: the rows before it, its own, all of them.
+function pager(turn, resize) {
+  const at = el("span", { class: "num", role: "status" });
+  const newer = iconButton("arrow_left", t("pager.newer"), () => turn(-1), "ghost");
+  const older = iconButton("arrow_right", t("pager.older"), () => turn(1), "ghost");
+  const size = select(PAGE_SIZES.map((n) => [n, number(n)]), savedPageSize(), { onchange: (e) => {
+    const wanted = Number(e.target.value);
+    setPageSize(wanted);
+    resize(wanted);
+  } });
+  const node = el("div", { class: "pager muted small", hidden: true }, el("label", {}, t("pager.rows"), size), el("div", { class: "pager-turn" }, at, newer, older));
+  node.show = (first, count, total) => {
+    node.hidden = total <= PAGE_SIZES[0];
+    at.textContent = t("pager.range", { from: number(count ? first + 1 : 0), to: number(first + count), total: number(total) });
+    const held = [newer, older].find((node) => node === document.activeElement);
+    newer.disabled = first <= 0;
+    older.disabled = first + count >= total;
+    // At an end the button just pressed has nowhere to go: the keyboard moves to the other.
+    if (held && held.disabled) (held === newer ? older : newer).focus();
+  };
+  return node;
+}
+
+// Bring the top of a list back in sight once its page is turned, when it was scrolled past.
+function backToTop(node) {
+  if (node.getBoundingClientRect().top < 0) node.scrollIntoView({ block: "start" });
+}
+
+// What a list remembers (the page it is on, the rows chosen) while the address stays on the
+// same page, which draws itself again whenever an operation starts or ends. key names the
+// list; fresh() makes what it starts from. draw() in app.js forgets them on another page.
+function placeOf(key, fresh) {
+  if (!STATE.places.has(key)) STATE.places.set(key, fresh());
+  return STATE.places.get(key);
 }
 
 // A row of key and value pairs.

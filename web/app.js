@@ -392,6 +392,11 @@ async function render() {
 // from the API when the next page is drawn then writes into a box no longer in the page.
 async function draw() {
   STATE.route = parseRoute();
+  // Another page: the lists start again from their first rows.
+  if (STATE.placesOf !== pageOf(location.hash)) {
+    STATE.placesOf = pageOf(location.hash);
+    STATE.places.clear();
+  }
   drawNav();
   closeNav();
   const view = el("div", { class: "view-page" });
