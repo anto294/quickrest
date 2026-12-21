@@ -31,8 +31,9 @@ form or the API sends.
      username and password if it asks for them.
    - **A provider**: its fields. Secret fields (passwords, keys, tokens) are **write only**:
      once saved they are never sent back, and leaving one empty when editing keeps it. A
-     secret goes on one line; an SFTP server's private key is pasted as it is, on its lines
-     ([below](#sftp-signing-in-with-a-key)).
+     secret goes on one line, but two kinds are pasted as they are, on their lines: an SFTP
+     server's private key ([below](#sftp-signing-in-with-a-key)), and JSON, such as a Google
+     service account's key or a Box app's `config.json`, which QuickRest puts on one line.
 4. **Save and test.**
 
 Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Box…) need a token:

@@ -519,8 +519,8 @@ test("a secret of more than one line is told to go on one line, not to be shorte
   const panel = page.getByRole("dialog", { name: "New storage" });
   await panel.getByRole("button", { name: /^Google Drive/ }).click();
   await panel.getByText(/^Advanced options/).click();
-  // A service account's file as Google gives it: on several lines.
-  await panel.getByLabel("service account credentials").fill('{\n  "type": "service_account",\n  "project_id": "e2e"\n}\n');
+  // Text on several lines that is not the JSON this option holds (JSON is put on one line).
+  await panel.getByLabel("service account credentials").fill("not a service account\non two lines\n");
   await panel.getByRole("button", { name: "Save and test" }).click();
   const said = panel.locator('[data-field="secrets.service_account_credentials"] .field-error');
   await expect(said).toHaveText("Put it on one line: a secret cannot hold a line break.");
@@ -556,6 +556,45 @@ test("an SFTP private key is pasted as it is, on its lines", async ({ page }) =>
     await expect(panel.locator(".field-error:not(:empty)")).toHaveCount(0);
     // Sent as pasted, with its lines; the core puts it on one.
     expect(sent[0].secrets.key_pem.split("\n").length).toBeGreaterThan(3);
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});
+
+test("a JSON credential is pasted as it is, on its lines", async ({ page }) => {
+  // As the key above: the storage saved is taken away again at the end. The service account
+  // is made up, only its form counts: the storage's test fails, its save does not.
+  const sent = [];
+  const made = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sent.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^Google Drive/ }).click();
+  await panel.getByText(/^Advanced options/).click();
+  // A service account's file as Google gives it: on several lines.
+  await panel.getByLabel("service account credentials").fill('{\n  "type": "service_account",\n  "project_id": "e2e"\n}\n');
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  try {
+    await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+    await expect(panel.locator(".field-error:not(:empty)")).toHaveCount(0);
+    // Sent as pasted, with its lines; the core puts it on one.
+    expect(sent[0].secrets.service_account_credentials.split("\n").length).toBeGreaterThan(3);
     expect(made).toHaveLength(1);
     expect(await overflows(page)).toEqual([]);
   } finally {
