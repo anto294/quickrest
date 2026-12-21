@@ -93,8 +93,9 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 /// How this copy was installed, under root ("/" but in tests), exe being this program.
 ///
 /// docker (a container: updated by pulling the image), apt, dnf or pacman (the package, with
-/// the repository among that program's), package (a .deb, .rpm or Arch package without it),
-/// tarball (install.sh, under /opt/quickrest) or other (built from source).
+/// the repository among that program's, in a file it reads: *.list or *.sources for apt,
+/// *.repo for dnf), package (a .deb, .rpm or Arch package without it), tarball (install.sh,
+/// under /opt/quickrest) or other (built from source).
 pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if root.join(".dockerenv").exists() || root.join("run/.containerenv").exists() {
         return "docker";
@@ -112,16 +113,22 @@ pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
                 .any(|line| !line.trim_start().starts_with('#') && line.contains(REPOSITORY))
         })
     };
-    let one_names_it = |folder: &str| {
+    // A file of the folder that the program reads (one of its extensions) names it.
+    let one_names_it = |folder: &str, extensions: &[&str]| {
         std::fs::read_dir(root.join(folder))
             .into_iter()
             .flatten()
             .flatten()
-            .any(|entry| names_it(&entry.path()))
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|ext| extensions.iter().any(|known| ext == *known))
+            })
+            .any(|path| names_it(&path))
     };
-    if one_names_it("etc/apt/sources.list.d") || names_it(&root.join("etc/apt/sources.list")) {
+    if one_names_it("etc/apt/sources.list.d", &["list", "sources"]) || names_it(&root.join("etc/apt/sources.list")) {
         "apt"
-    } else if one_names_it("etc/yum.repos.d") {
+    } else if one_names_it("etc/yum.repos.d", &["repo"]) {
         "dnf"
     } else if names_it(&root.join("etc/pacman.conf")) {
         "pacman"
@@ -515,11 +522,24 @@ mod tests {
         std::fs::write(&conf, "[drsprojects]\nServer = https://packages.drsprojects.app/arch/$arch\n").unwrap();
         assert_eq!(install_kind(root, usr), "pacman");
         std::fs::remove_file(&conf).unwrap();
+        // A copy left beside, in a file apt or dnf does not read, is not the repository.
+        std::fs::write(
+            root.join("etc/apt/sources.list.d/drsprojects.sources.bak"),
+            "Types: deb\nURIs: https://packages.drsprojects.app/apt\nSuites: trixie\n",
+        )
+        .unwrap();
+        assert_eq!(install_kind(root, usr), "package");
         // Fedora.
         std::fs::create_dir_all(root.join("etc/yum.repos.d")).unwrap();
         std::fs::write(
             root.join("etc/yum.repos.d/fedora.repo"),
             "[fedora]\nmetalink=https://mirrors.fedoraproject.org/x\n",
+        )
+        .unwrap();
+        assert_eq!(install_kind(root, usr), "package");
+        std::fs::write(
+            root.join("etc/yum.repos.d/drsprojects.repo.rpmsave"),
+            "[drsprojects]\nbaseurl=https://packages.drsprojects.app/rpm/fedora/45\n",
         )
         .unwrap();
         assert_eq!(install_kind(root, usr), "package");
