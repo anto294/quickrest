@@ -605,7 +605,7 @@ test("a JSON credential is pasted as it is, on its lines", async ({ page }) => {
   }
 });
 
-test("a server that refuses the connection is said so, with its address", async ({ page }) => {
+test("a server that refuses the connection is said so, with its address, and its panel saved closes without asking", async ({ page }) => {
   // The storage saved is taken away again at the end: these tests change nothing. Nothing
   // listens at port 1, so the server refuses the connection at once.
   const made = [];
@@ -627,10 +627,23 @@ test("a server that refuses the connection is said so, with its address", async 
     await expect(panel.getByText(`Cannot connect: ${words}`)).toBeVisible();
     expect(made).toHaveLength(1);
     expect(await overflows(page)).toEqual([]);
+    // Saved: Escape closes the panel and asks nothing, there being nothing to lose.
+    const discard = page.getByRole("dialog", { name: "Discard the changes?" });
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+    await expect(discard).toHaveCount(0);
     // In the list too, on the storage's dot.
-    await panel.getByRole("button", { name: "Done" }).click();
-    const dot = page.locator(`article.storage[data-id="${made[0]}"]`).getByRole("img");
-    await expect(dot).toHaveAttribute("aria-label", /· The server refuses the connection at 127\.0\.0\.1:1: nothing listens on that port/);
+    const card = page.locator(`article.storage[data-id="${made[0]}"]`);
+    await expect(card.getByRole("img")).toHaveAttribute("aria-label", /· The server refuses the connection at 127\.0\.0\.1:1: nothing listens on that port/);
+    // The same in the panel that changes it, closed by its own button.
+    await card.getByRole("button", { name: "Edit" }).click();
+    const edit = page.getByRole("dialog", { name: /^Edit / });
+    await edit.getByLabel("url *").fill("http://127.0.0.1:1/");
+    await edit.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(edit.getByText(`Cannot connect: ${words}`)).toBeVisible();
+    await page.locator("#panel-close").click();
+    await expect(edit).toBeHidden();
+    await expect(discard).toHaveCount(0);
   } finally {
     for (const id of made) {
       const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });

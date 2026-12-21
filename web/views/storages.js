@@ -685,6 +685,7 @@ async function newStoragePanel() {
     clear(body).append(button(t("action.back"), () => clear(body).append(kindGrid(toForm)), "link", "arrow_left"), storageForm(kind, null, async (answer) => {
       await refresh();
       clear(body).append(savedStep(answer));
+      panelSaved();
     }));
   };
   body.append(kindGrid(toForm));
@@ -702,6 +703,7 @@ async function editStoragePanel(storage) {
   body.append(storageForm(kind, storage, async (answer) => {
     await refresh();
     clear(body).append(savedStep(answer));
+    panelSaved();
   }));
   openPanel(t("storage.edit_title", { name: storage.name }), body);
 }

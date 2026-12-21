@@ -436,6 +436,12 @@ function closePanel() {
   redrawIfStale();
 }
 
+// The side panel's changes are saved, and it stays open with what follows: closing it asks
+// no more, until something is typed or chosen in it again.
+function panelSaved() {
+  delete document.getElementById("panel").dataset.dirty;
+}
+
 // Whether the side panel holds changes not saved: something was typed or chosen in it.
 function panelDirty() {
   const panel = document.getElementById("panel");
