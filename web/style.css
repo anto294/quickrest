@@ -4973,18 +4973,39 @@ body.login-page {
     display: none !important;
   }
 
+  /* At the top of the paper, not in the middle where a dialog opens on screen. */
   dialog.dialog.printable {
     position: static;
     box-shadow: none;
     border: 0;
     width: 100%;
     max-height: none;
+    margin: 0;
+    inset-block-end: auto;
   }
 
   dialog.dialog.printable .actions,
   dialog.dialog.printable .banner,
   dialog.dialog.printable .dialog-head button {
     display: none;
+  }
+
+  /* Black on white whatever the page's theme: paper takes no background, and the dark
+     theme's light text would hardly show on it. Every line printed, none scrolled away. */
+  dialog.dialog.printable {
+    color-scheme: light;
+    --text: #000;
+    --muted: #444;
+    --surface: #fff;
+    --surface-2: #fff;
+    --border: #bbb;
+    background: #fff;
+    color: #000;
+  }
+
+  dialog.dialog.printable .log {
+    max-height: none;
+    overflow: visible;
   }
 
   #dialog-body {

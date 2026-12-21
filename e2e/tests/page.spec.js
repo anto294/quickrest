@@ -547,3 +547,23 @@ test("a server that refuses the connection is said so, with its address", async 
     }
   }
 });
+
+test("a sheet printed is black on white whatever the theme, every line of it", async ({ page }) => {
+  // The recovery kit, shown and printed: nothing is marked as saved.
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the recovery kit" }).click();
+  const kit = page.getByRole("dialog", { name: "Recovery kit" });
+  await kit.getByLabel("Current password").fill("e2e-password-123");
+  await kit.getByRole("button", { name: "Show the recovery kit" }).click();
+  await expect(kit.locator(".kit-sheet")).toBeVisible();
+  await page.emulateMedia({ media: "print" });
+  const printed = await kit.evaluate((node) => {
+    const storages = getComputedStyle(/** @type {Element} */ (node.querySelector(".kit-sheet pre.log")));
+    const top = Math.round(node.getBoundingClientRect().top);
+    return { text: storages.color, paper: getComputedStyle(node).backgroundColor, height: storages.maxHeight, overflow: storages.overflowY, top };
+  });
+  // At the top of the paper, not in its middle.
+  expect(printed).toEqual({ text: "rgb(0, 0, 0)", paper: "rgb(255, 255, 255)", height: "none", overflow: "visible", top: 0 });
+  await page.emulateMedia({ media: null });
+});
