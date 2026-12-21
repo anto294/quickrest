@@ -30,7 +30,9 @@ form or the API sends.
    - **REST server**: its address, for example `https://backup.example.com:8000/`, and its
      username and password if it asks for them.
    - **A provider**: its fields. Secret fields (passwords, keys, tokens) are **write only**:
-     once saved they are never sent back, and leaving one empty when editing keeps it.
+     once saved they are never sent back, and leaving one empty when editing keeps it. A
+     secret goes on one line; an SFTP server's private key is pasted as it is, on its lines
+     ([below](#sftp-signing-in-with-a-key)).
 4. **Save and test.**
 
 Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Box…) need a token:
@@ -168,6 +170,38 @@ QuickRest's `known_hosts` file: `home/.ssh/known_hosts` in the configuration fol
 (`/var/lib/quickrest/home/.ssh/known_hosts` for a package). That file is not part of the
 state: open such a storage and get the key from the server, so it travels with the rest. A
 host certificate (`@cert-authority`) can only be trusted through that file.
+
+## SFTP: signing in with a key
+
+To sign in with a key rather than a password, paste the private key in **key pem** as it is,
+from `-----BEGIN` to `-----END`, with its lines. rclone reads it on one line, each line break
+written `\n`: QuickRest puts it that way when it saves it, so nothing has to be changed by
+hand. A key already written on one line that way is kept as it is. If the key has a
+passphrase, give it in **key file pass** too.
+
+A key made for QuickRest alone, used for nothing else, is best. On any computer:
+
+```sh
+ssh-keygen -t ed25519 -C quickrest -f quickrest-sftp
+```
+
+`quickrest-sftp` is the private key to paste; the line of `quickrest-sftp.pub` goes in the
+`~/.ssh/authorized_keys` of the user QuickRest signs in as, on the server.
+
+In a [configuration file](../admin/config-as-code.md), the key can be the file itself, as
+`ssh-keygen` writes it (owned by root, `chmod 600`):
+
+```yaml
+storages:
+  - name: NAS
+    kind: rclone
+    rclone_type: sftp
+    options:
+      host: nas.lan
+      user: backup
+    secrets:
+      key_pem: {file: /etc/quickrest/secrets/sftp-key}
+```
 
 ## Append-only storages (ransomware protection)
 

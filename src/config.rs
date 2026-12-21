@@ -1627,6 +1627,32 @@ pub fn check_rclone_secret(value: &str) -> bool {
 }
 
 // ---------------------------
+//   rclone_secret_value
+// ---------------------------
+/// The secret rclone options that rclone reads on one line, each line break written \n
+/// (backend, option): an SFTP server's private key, which rclone unquotes as Go does.
+const ONE_LINE_SECRETS: &[(&str, &str)] = &[("sftp", "key_pem")];
+
+/// A secret option of an rclone backend as it is kept. A private key pasted as it is spans
+/// lines, which rclone.conf cannot hold and rclone reads on one line, each line break written
+/// \n: it is put that way, each line without the spaces around it, the empty lines before and
+/// after it dropped (one inside, as after the headers of an encrypted key, stays). A value
+/// already on one line (rclone's own form), one of only empty lines, and any other option are
+/// kept as given.
+pub fn rclone_secret_value(rclone_type: &str, name: &str, value: &str) -> String {
+    if !ONE_LINE_SECRETS.contains(&(rclone_type, name)) || !text::multiline(value) {
+        return value.to_string();
+    }
+    let unix = value.replace("\r\n", "\n");
+    let lines: Vec<&str> = unix.split(text::line_break).map(str::trim).collect();
+    let Some(first) = lines.iter().position(|line| !line.is_empty()) else {
+        return value.to_string();
+    };
+    let last = lines.iter().rposition(|line| !line.is_empty()).unwrap_or(first);
+    lines[first..=last].join("\\n")
+}
+
+// ---------------------------
 //   Sources
 // ---------------------------
 /// The folders of this machine a plan reads and what it leaves out of them: what a backup
@@ -2598,6 +2624,43 @@ mod tests {
             codes(json!({"name": "N", "kind": "rest", "location": "https://nas.lan/", "ca_cert": 3})),
             pair("not_text")
         );
+    }
+
+    /// An SFTP key pasted as it is, on its lines, is kept on one, as rclone reads it; any
+    /// other secret is kept as given. The keys are made up: only their form counts here.
+    #[test]
+    fn an_sftp_key_on_several_lines_is_put_on_one_line() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQUJDRA==\n-----END OPENSSH PRIVATE KEY-----";
+        let one =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\\nb3BlbnNzaC1rZXktdjEAAAAA\\nQUJDRA==\\n-----END OPENSSH PRIVATE KEY-----";
+        for pasted in [
+            format!("{key}\n"),
+            key.replace('\n', "\r\n") + "\r\n",
+            key.replace('\n', "\r"),
+            format!("\n\n  {}\t \n\n", key.replace('\n', " \n\t")),
+        ] {
+            assert_eq!(rclone_secret_value("sftp", "key_pem", &pasted), one, "{pasted:?}");
+        }
+        assert!(check_rclone_secret(one));
+        // rclone's own form, already on one line, stays as it is.
+        assert_eq!(rclone_secret_value("sftp", "key_pem", one), one);
+        // The empty line after the headers of a key encrypted the old way stays.
+        let encrypted = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\nQUJDRA==\n-----END RSA PRIVATE KEY-----\n";
+        assert_eq!(
+            rclone_secret_value("sftp", "key_pem", encrypted),
+            "-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,00FF\\n\\nQUJDRA==\\n-----END RSA PRIVATE KEY-----"
+        );
+        // A large key still fits: 100 lines of 68 characters.
+        let body = format!("{}\n", "QUJD".repeat(17)).repeat(100);
+        let large = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\n");
+        let kept = rclone_secret_value("sftp", "key_pem", &large);
+        assert!(check_rclone_secret(&kept) && kept.matches("\\n").count() == 101);
+        // Only empty lines: kept, to be refused, never taken for no key at all.
+        assert_eq!(rclone_secret_value("sftp", "key_pem", "\n \r\n"), "\n \r\n");
+        // Another option, or the same name in another backend, is kept as given.
+        for (kind, name) in [("drive", "service_account_credentials"), ("sftp", "pass"), ("s3", "key_pem")] {
+            assert_eq!(rclone_secret_value(kind, name, "{\n}\n"), "{\n}\n");
+        }
     }
 
     #[test]

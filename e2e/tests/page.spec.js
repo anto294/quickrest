@@ -475,3 +475,41 @@ test("a secret of more than one line is told to go on one line, not to be shorte
   await expect(panel.getByRole("button", { name: "Save and test" })).toBeVisible();
   expect(await overflows(page)).toEqual([]);
 });
+
+test("an SFTP private key is pasted as it is, on its lines", async ({ page }) => {
+  // The storage saved is taken away again at the end: these tests change nothing. The key is
+  // made up, only its form counts; nothing listens at port 1, so the test fails at once.
+  const sent = [];
+  const made = [];
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sent.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^SSH\/SFTP/ }).click();
+  await panel.getByLabel("host *").fill("127.0.0.1");
+  await panel.getByLabel("port").fill("1");
+  const key = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAA\r\nQUJDRA==\r\n-----END OPENSSH PRIVATE KEY-----\r\n";
+  await panel.getByLabel("key pem").focus();
+  await page.keyboard.insertText(key);
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  try {
+    await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+    await expect(panel.locator(".field-error:not(:empty)")).toHaveCount(0);
+    // Sent as pasted, with its lines; the core puts it on one.
+    expect(sent[0].secrets.key_pem.split("\n").length).toBeGreaterThan(3);
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});

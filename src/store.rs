@@ -498,8 +498,9 @@ impl Store {
             None => None,
         };
         let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
-        let rclone = data.get("kind").and_then(Value::as_str) == Some("rclone");
-        let (values, mut problems) = secret_values(data, rclone);
+        let rclone_type = (data.get("kind").and_then(Value::as_str) == Some("rclone"))
+            .then(|| data.get("rclone_type").and_then(Value::as_str).unwrap_or_default());
+        let (values, mut problems) = secret_values(data, rclone_type);
         let names: Vec<String> = values.keys().cloned().collect();
         let saved = id.map(|id| vault.storage_secrets(id, &names)).unwrap_or_default();
         // The secret options set: those sent with a value, and those saved and not cleared.
@@ -1147,29 +1148,36 @@ fn brought_secrets_problems(config: &Config, secrets: &Value) -> Vec<Problem> {
 // ---------------------------
 //   secret_values
 // ---------------------------
-/// The secret values of a storage's document ("secrets": name -> value, null keeps the saved one), and their problems.
-fn secret_values(data: &Value, rclone: bool) -> (BTreeMap<String, Option<String>>, Vec<Problem>) {
+/// The secret values of a storage's document ("secrets": name -> value, null keeps the saved
+/// one), as they are kept, and their problems. Those of an rclone backend (rclone_type) are
+/// kept as rclone reads them: an SFTP key pasted on its lines goes on one.
+fn secret_values(data: &Value, rclone_type: Option<&str>) -> (BTreeMap<String, Option<String>>, Vec<Problem>) {
     let mut values = BTreeMap::new();
     let mut problems = Vec::new();
     match data.get("secrets") {
         None | Some(Value::Null) => {}
         Some(Value::Object(sent)) => {
             for (name, value) in sent {
-                let (ok, limit) = match value {
-                    Value::String(text) if rclone => (check_rclone_secret(text), MAX_RCLONE_SECRET),
-                    Value::String(text) => (check_secret(text), MAX_SECRET),
-                    Value::Null => {
+                let text = match (value, rclone_type) {
+                    (Value::Null, _) => {
                         values.insert(name.clone(), None);
                         continue;
                     }
-                    _ => (false, MAX_SECRET),
+                    (Value::String(text), Some(kind)) => Some(config::rclone_secret_value(kind, name, text)),
+                    (Value::String(text), None) => Some(text.clone()),
+                    _ => None,
+                };
+                let (ok, limit) = match (&text, rclone_type) {
+                    (Some(text), Some(_)) => (check_rclone_secret(text), MAX_RCLONE_SECRET),
+                    (Some(text), None) => (check_secret(text), MAX_SECRET),
+                    (None, _) => (false, MAX_SECRET),
                 };
                 if ok {
-                    values.insert(name.clone(), value.as_str().map(str::to_string));
+                    values.insert(name.clone(), text);
                 } else {
                     problems.push(secret_problem(
                         &format!("secrets.{}", crate::text::clip(name, 64)),
-                        value.as_str(),
+                        text.as_deref(),
                         limit,
                     ));
                 }
@@ -1781,6 +1789,37 @@ pub mod tests {
             refused(store.save_settings(&email).await.unwrap_err()),
             vec![("email_password".into(), "secret_invalid".into(), Some(json!(MAX_SECRET)))]
         );
+    }
+
+    /// An SFTP private key pasted as it is, on its lines (from Windows here), is kept and
+    /// written to rclone.conf on one line, as rclone reads it; kept again when not sent.
+    #[tokio::test]
+    async fn an_sftp_key_pasted_on_its_lines_is_kept_on_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let pasted = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAA\r\nQUJDRA==\r\n-----END OPENSSH PRIVATE KEY-----\r\n";
+        let one =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\\nb3BlbnNzaC1rZXktdjEAAAAA\\nQUJDRA==\\n-----END OPENSSH PRIVATE KEY-----";
+        let mut data = json!({"name": "Server", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "nas.lan", "user": "backup"}, "secrets": {"key_pem": pasted}});
+        let storage = store.save_storage(None, &data).await.unwrap();
+        assert_eq!(storage.secret_names, ["key_pem"]);
+        let kept = || store.vault().storage_secrets(&storage.id, &storage.secret_names)["key_pem"].clone();
+        assert_eq!(kept(), one);
+        let conf = || std::fs::read_to_string(dir.path().join("rclone/rclone.conf")).unwrap();
+        assert!(conf().lines().any(|line| line == format!("key_pem = {one}")), "{}", conf());
+        assert!(!conf().contains("-----BEGIN OPENSSH PRIVATE KEY-----\n"));
+        // Changed without it, the key stays.
+        data["secrets"]["key_pem"] = Value::Null;
+        data["options"]["user"] = json!("other");
+        store.save_storage(Some(&storage.id), &data).await.unwrap();
+        assert_eq!(kept(), one);
+        // Another secret of the storage on more lines is still refused, and nothing changes.
+        data["secrets"] = json!({"pass": "a\nb"});
+        assert_eq!(
+            refused(store.save_storage(Some(&storage.id), &data).await.unwrap_err()),
+            vec![("secrets.pass".into(), "secret_multiline".into(), None)]
+        );
+        assert_eq!(kept(), one);
     }
 
     #[tokio::test]
