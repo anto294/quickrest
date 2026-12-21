@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
+
 ### Fixed
 
 - The recovery kit printed from the dark theme came out in light text, hardly seen on paper, in the middle of the page, and its list of storages was cut after a screen's height. A sheet printed from the page is now black on white whatever the theme, starts at the top of the paper, and has every line.

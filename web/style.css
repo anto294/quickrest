@@ -4766,6 +4766,18 @@ dialog.dialog[open]::backdrop {
   letter-spacing: 0.03em;
 }
 
+/* A QR code to scan: dark on its own white whatever the theme, as large as a phone's camera
+   takes it at arm's length, never wider than the dialog. */
+.qr {
+  display: block;
+  width: 12rem;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1;
+  margin: 0 auto;
+  border-radius: var(--radius-small);
+}
+
 .kit-sheet {
   border: 1px dashed var(--border);
   border-radius: var(--radius);

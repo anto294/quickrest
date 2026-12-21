@@ -289,14 +289,19 @@ pub(super) async fn session_object(
 // ---------------------------
 //   post_totp
 // ---------------------------
-/// Make a secret for the second factor and show it (with a session); it is in force only once confirmed.
+/// Make a secret for the second factor and show it (with a session): as it is, as the address
+/// an authenticator app takes, and as that address's QR code to scan (null when the name
+/// makes it too long for one). It is in force only once confirmed.
 pub(super) async fn post_totp(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let who = match session_object(&gateway, request).await {
         Ok((_, who, ..)) => who,
         Err(response) => return response,
     };
     match gateway.auth.begin_totp(&who.name) {
-        Ok(secret) => axum::Json(json!({"uri": totp::uri(&secret, &who.name, TOTP_ISSUER), "secret": secret})).into_response(),
+        Ok(secret) => {
+            let uri = totp::uri(&secret, &who.name, TOTP_ISSUER);
+            axum::Json(json!({"qr": crate::qr::data_url(&uri), "uri": uri, "secret": secret})).into_response()
+        }
         Err(AuthError::Code(code)) => error(409, code),
         Err(AuthError::Io(err)) => save_failed(&gateway, &err),
     }

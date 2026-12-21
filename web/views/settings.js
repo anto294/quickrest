@@ -584,9 +584,11 @@ function securityPane(pane) {
         toast(errorText(answer.data), "error");
         return;
       }
+      // The QR code of the address, to scan with a phone; the secret, to type when it cannot.
       openDialog(t("security.totp"), el("div", { class: "stack" },
         el("p", { text: t("security.totp_scan") }),
-        el("input", { type: "text", readonly: true, value: answer.data.secret, class: "key-shown mono" }),
+        answer.data.qr ? el("img", { class: "qr", src: answer.data.qr, alt: t("security.totp_qr") }) : null,
+        el("input", { type: "text", readonly: true, value: answer.data.secret, class: "key-shown mono", "aria-label": t("security.totp_secret") }),
         el("p", { class: "small muted mono", text: answer.data.uri }),
         confirmBox(true)));
     }, "small", "shield");

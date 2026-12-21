@@ -548,6 +548,29 @@ test("a server that refuses the connection is said so, with its address", async 
   }
 });
 
+test("turning on the second factor shows a QR code to scan", async ({ page }) => {
+  // Nothing is turned on: the dialog is left before a code is confirmed, and the secret
+  // shown is never in force.
+  await logIn(page);
+  await page.goto("/#/settings/security");
+  const shown = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/totp") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "Turn on", exact: true }).click();
+  const answer = await (await shown).json();
+  const dialog = page.getByRole("dialog", { name: "Second factor" });
+  const code = dialog.getByRole("img", { name: "QR code of the secret, for an authenticator app" });
+  await expect(code).toBeVisible();
+  expect(answer.qr).toMatch(/^data:image\/svg\+xml;base64,/);
+  expect(await code.getAttribute("src")).toBe(answer.qr);
+  // Drawn, square, and large enough for a phone's camera, on a phone too.
+  const size = await code.evaluate((node) => ({ natural: node.naturalWidth, ...node.getBoundingClientRect().toJSON() }));
+  expect(size.natural).toBeGreaterThan(0);
+  expect(size.width).toBeGreaterThanOrEqual(160);
+  expect(Math.abs(size.width - size.height)).toBeLessThan(1);
+  // The secret, to type by hand.
+  await expect(dialog.getByRole("textbox", { name: "The secret, to type in the app" })).toHaveValue(answer.secret);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("a sheet printed is black on white whatever the theme, every line of it", async ({ page }) => {
   // The recovery kit, shown and printed: nothing is marked as saved.
   await logIn(page);

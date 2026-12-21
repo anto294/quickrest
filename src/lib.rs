@@ -40,6 +40,7 @@ pub mod paths;
 pub mod privsep;
 pub mod procs;
 pub mod providers;
+pub mod qr;
 pub mod random;
 pub mod rclone;
 pub mod recovery;
