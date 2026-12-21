@@ -112,9 +112,9 @@ A file or secret file that is not root's, or that others may write, is refused. 
 
 | Symptom | Fix |
 |---|---|
-| "Update now" is not offered | only APT installs with `UPDATE_FROM_UI=true` |
+| "Update now" is not offered | only installs from the package repository (apt, dnf, pacman), with `UPDATE_FROM_UI=true` |
 | The update does not start | `sudo systemctl enable --now quickrest-update.path` |
-| "The APT repository had no newer version yet" | the repository looks for new releases once a day: try again later |
+| "The package repository had no newer version yet" | the repository looks for new releases once a day: try again later |
 
 ## Reporting a bug
 

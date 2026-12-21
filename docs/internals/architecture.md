@@ -50,7 +50,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
-| `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
+| `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update` with apt, dnf or pacman; installs from the package repository, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
 

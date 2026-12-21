@@ -35,6 +35,14 @@ async function answerWith(page, address, change) {
   });
 }
 
+/** The alerts under the bell, open. They open by themselves for an alert not seen yet in this
+ * session (one whose words changed is such an alert), so the bell is pressed only when they
+ * are closed, once it says how many there are. */
+async function showAlerts(page) {
+  await expect(page.locator("#alerts-button")).toHaveAttribute("aria-label", /attention/);
+  if (!(await page.locator("#alerts").evaluate((node) => node.matches(":popover-open")))) await page.locator("#alerts-button").click();
+}
+
 /** The one-time code of a base32 secret now, as an authenticator app makes it (RFC 6238: SHA-1, six digits, 30 seconds). */
 function oneTimeCode(secret) {
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
@@ -467,6 +475,37 @@ test("a newer release comes with the command of the program that installed this 
     await expect(dialog).not.toContainText("update.how_");
     await expect(dialog).toContainText("repository");
     expect(await overflows(page)).toEqual([]);
+  }
+});
+
+test("an install from the package repository, with apt, dnf or pacman, can be updated from the page", async ({ page }) => {
+  let kind = "";
+  let allowed = false;
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.update = { ...status.update, kind, from_repository: true, newer: true, can_install: allowed, from_ui: allowed, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
+  });
+  for (const installed of ["apt", "dnf", "pacman"]) {
+    kind = installed;
+    allowed = false;
+    if (installed === "apt") await logIn(page);
+    else await page.reload();
+    // Not allowed yet: the command, and how to allow the update from the page.
+    await showAlerts(page);
+    await page.getByRole("button", { name: "How to update" }).first().click();
+    const help = page.getByRole("dialog");
+    await expect(help).toContainText("add UPDATE_FROM_UI=true to /etc/quickrest/env");
+    // The dialog's own Close, below what it says (the cross at its top is named Close too).
+    await help.getByRole("button", { name: "Close" }).last().click();
+    // Allowed: Update now, which says what the server does, for every package manager.
+    allowed = true;
+    await page.reload();
+    await showAlerts(page);
+    await page.getByRole("button", { name: "Update now" }).first().click();
+    const confirm = page.getByRole("dialog", { name: "Update to QuickRest 9.9.9" });
+    await expect(confirm).toContainText("installs the new release from the package repository, checked against the repository's key");
+    await expect(confirm).not.toContainText("APT");
+    expect(await overflows(page)).toEqual([]);
+    await confirm.getByRole("button", { name: "Cancel" }).click();
   }
 });
 

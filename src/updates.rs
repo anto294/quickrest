@@ -8,16 +8,17 @@
 //!
 //! Installing from the page is off unless UPDATE_FROM_UI=true in the service's environment
 //! (/etc/quickrest/env, root's alone: the page can never turn it on), and works for an
-//! install from the APT repository only, where apt checks the package against the
-//! repository's key. The core writes REQUEST_FILE in CONFIG_DIR (root's alone); the
-//! package's quickrest-update.path sees it and starts quickrest-update.service, a unit of
-//! its own, outside the service's sandbox, that lives on when the package restarts the
-//! service, and needs no D-Bus nor polkit from the core. `quickrest update` removes the
-//! request, checks UPDATE_FROM_UI again, runs apt-get update, then apt-get install
-//! --only-upgrade quickrest (no shell), and writes how it went to update-result.json in
-//! CONFIG_DIR, for the page. Every other install gets the command to type.
+//! install from the package repository only (apt, dnf or pacman), where the package
+//! manager checks the package against the repository's key. The core writes REQUEST_FILE
+//! in CONFIG_DIR (root's alone); the package's quickrest-update.path sees it and starts
+//! quickrest-update.service, a unit of its own, outside the service's sandbox, that lives
+//! on when the package restarts the service, and needs no D-Bus nor polkit from the core.
+//! `quickrest update` removes the request, checks UPDATE_FROM_UI again, updates quickrest
+//! alone with the system's package manager (run_update; no shell), and writes how it went
+//! to update-result.json in CONFIG_DIR, for the page. Every other install gets the command
+//! to type.
 
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -39,7 +40,7 @@ use crate::procs::LogBuffer;
 /// The latest release of quickrest (drafts and pre-releases are never "latest").
 pub const RELEASES_URL: &str = "https://api.github.com/repos/anto294/quickrest/releases/latest";
 /// The package repository, of apt, dnf and pacman: where it is among the system's, the package
-/// is updated with the rest of the system; with apt from the page too.
+/// is updated with the rest of the system, and from the page too.
 pub const REPOSITORY: &str = "packages.drsprojects.app";
 /// How often the latest release is asked for.
 pub const CHECK_EVERY: f64 = 86_400.0;
@@ -66,6 +67,25 @@ const PAGE_PREFIX: &str = "https://github.com/anto294/quickrest/releases/";
 /// A release's tag.
 static TAG: std::sync::LazyLock<Regex> =
     std::sync::LazyLock::new(|| Regex::new(r"^v(\d{1,6})\.(\d{1,6})\.(\d{1,6})$").expect("valid"));
+/// The kinds of install (install_kind) the page can update: from the package repository.
+pub const UPDATABLE: &[&str] = &["apt", "dnf", "pacman"];
+/// The package, as the package managers name it.
+const PACKAGE: &str = "quickrest";
+/// Where an update with pacman makes its folder (its own list, the package downloaded): a
+/// place pacman's DownloadUser can reach.
+const PACMAN_SCRATCH: &str = "/var/tmp";
+/// The signatures pacman requires of the repository's list and of its packages: there, and
+/// made by a key the system trusts.
+const PACMAN_STRICT: &str = "PackageRequired PackageTrustedOnly DatabaseRequired DatabaseTrustedOnly";
+/// The signature pacman requires of the package file it installs.
+const PACMAN_STRICT_FILE: &str = "PackageRequired PackageTrustedOnly";
+/// A repository's name as dnf and pacman take it, never read as an option.
+static REPO_NAME: std::sync::LazyLock<Regex> =
+    std::sync::LazyLock::new(|| Regex::new(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,99}$").expect("valid"));
+/// What `pacman -Sp --print-format '%v %f'` says of the package: its version and its file.
+static PACMAN_FOUND: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+    Regex::new(r"^([0-9A-Za-z.:+~_]+-[0-9.]+) (quickrest-[0-9A-Za-z.:+~_-]+\.pkg\.tar(?:\.[a-z0-9]+)?)$").expect("valid")
+});
 
 // ---------------------------
 //   version_numbers
@@ -248,10 +268,11 @@ impl Updates {
             "check": self.check,
             "from_ui": self.from_ui,
             "kind": self.kind,
+            "from_repository": UPDATABLE.contains(&self.kind),
             "current": *VERSION,
             "latest": found,
             "newer": newer,
-            "can_install": self.from_ui && self.kind == "apt" && newer,
+            "can_install": self.from_ui && UPDATABLE.contains(&self.kind) && newer,
             "failure": *self.failure.lock().expect("not poisoned"),
             "last_run": self.last_run(),
         })
@@ -324,7 +345,7 @@ impl Updates {
         if !self.from_ui {
             return Err(("update_not_allowed", String::new()));
         }
-        if self.kind != "apt" {
+        if !UPDATABLE.contains(&self.kind) {
             return Err(("update_not_here", String::new()));
         }
         if !Self::newer(self.found().as_ref()) {
@@ -379,13 +400,47 @@ fn request_update(dir: &Path, path_unit: &Path) -> Result<(), (&'static str, Str
 // ---------------------------
 //   run_update
 // ---------------------------
+/// The programs `quickrest update` runs, and where it reads and writes: the system's, or
+/// stand-ins in tests.
+pub struct Programs {
+    /// apt-get.
+    pub apt: String,
+    /// dnf.
+    pub dnf: String,
+    /// pacman.
+    pub pacman: String,
+    /// pacman-conf: pacman's settings as pacman reads them, included files and all.
+    pub pacman_conf: String,
+    /// vercmp: which of two versions pacman takes for the later.
+    pub vercmp: String,
+    /// The root of the system's files ("/" but in tests).
+    pub root: PathBuf,
+    /// Where an update with pacman makes its folder (PACMAN_SCRATCH but in tests).
+    pub scratch: PathBuf,
+}
+
+impl Programs {
+    /// The system's own.
+    pub fn system() -> Self {
+        Self {
+            apt: "apt-get".into(),
+            dnf: "dnf".into(),
+            pacman: "pacman".into(),
+            pacman_conf: "pacman-conf".into(),
+            vercmp: "vercmp".into(),
+            root: PathBuf::from("/"),
+            scratch: PathBuf::from(PACMAN_SCRATCH),
+        }
+    }
+}
+
 /// `quickrest update` (quickrest-update.service): take the request away, then, if
-/// UPDATE_FROM_UI allows it, apt-get update and upgrade quickrest; how it went goes to
-/// RESULT_FILE in CONFIG_DIR ({"running": true} meanwhile).
-///
-/// apt is the program run (apt-get, or a fake in tests). Its output goes to this
-/// process's own (the journal of the unit).
-pub async fn run_update(env: &Env, apt: &str) -> Result<(), String> {
+/// UPDATE_FROM_UI allows it and this install is from the package repository (kind, as
+/// install_kind says), update quickrest alone with the system's package manager; how it
+/// went goes to RESULT_FILE in CONFIG_DIR ({"running": true} meanwhile). The programs'
+/// output goes to this process's own (the journal of the unit). Ok too when the repository
+/// had nothing newer: the page sees the same version answer.
+pub async fn run_update(env: &Env, kind: &str, programs: &Programs) -> Result<(), String> {
     let config_dir = PathBuf::from(match env_text(env, "CONFIG_DIR") {
         "" => crate::consts::DEFAULT_CONFIG_DIR,
         dir => dir,
@@ -395,46 +450,30 @@ pub async fn run_update(env: &Env, apt: &str) -> Result<(), String> {
     let write = |record: &Value| {
         let _ = crate::storage::write_atomic(&config_dir.join(RESULT_FILE), record.to_string().as_bytes());
     };
-    if !env_flag(env, "UPDATE_FROM_UI", false) {
-        let text = "UPDATE_FROM_UI is not true in the environment of the update".to_string();
+    let refused = if !env_flag(env, "UPDATE_FROM_UI", false) {
+        Some("UPDATE_FROM_UI is not true in the environment of the update".to_string())
+    } else if !UPDATABLE.contains(&kind) {
+        Some(format!(
+            "this install ({kind}) is not from the package repository: update it by hand"
+        ))
+    } else {
+        None
+    };
+    if let Some(text) = refused {
         write(&json!({"time": history::now(), "ok": false, "error": text}));
         return Err(text);
     }
     write(&json!({"time": history::now(), "running": true}));
-    let steps: [&[&str]; 2] = [
-        &["update", "-q"],
-        &[
-            "install",
-            "-y",
-            "-q",
-            "--only-upgrade",
-            "-o",
-            "Dpkg::Options::=--force-confdef",
-            "-o",
-            "Dpkg::Options::=--force-confold",
-            "quickrest",
-        ],
-    ];
-    let mut result = Ok(());
-    for step in steps {
-        let status = Command::new(apt)
-            .args(step)
-            .env("DEBIAN_FRONTEND", "noninteractive")
-            .stdin(Stdio::null())
-            .status()
-            .await;
-        match status {
-            Ok(status) if status.success() => {}
-            Ok(status) => {
-                result = Err(format!("{apt} {} ended with {status}", step[0]));
-                break;
-            }
-            Err(err) => {
-                result = Err(format!("cannot run {apt}: {err}"));
-                break;
-            }
-        }
-    }
+    // The package manager runs as from a root shell, with its umask (022) and not quickrest's
+    // own (077): what it makes is for others too, such as the folders where pacman's user
+    // alpm writes what it downloads, or the database of the packages that every user reads.
+    // This process is the update's alone; its one file, the record, is 0600 whatever the umask.
+    nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o022));
+    let result = match kind {
+        "dnf" => with_dnf(programs).await,
+        "pacman" => with_pacman(programs).await,
+        _ => with_apt(&programs.apt).await,
+    };
     let record = json!({
         "time": history::now(),
         "ok": result.is_ok(),
@@ -442,6 +481,324 @@ pub async fn run_update(env: &Env, apt: &str) -> Result<(), String> {
     });
     write(&record);
     result
+}
+
+/// Run program with args, its output going to this process's own; Err says that it could
+/// not run, or which step (what) ended badly.
+async fn run(program: &str, what: &str, args: &[&str], env: &[(&str, &str)]) -> Result<(), String> {
+    let status = Command::new(program)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdin(Stdio::null())
+        .status()
+        .await;
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(status) => Err(format!("{program} {what} ended with {status}")),
+        Err(err) => Err(format!("cannot run {program}: {err}")),
+    }
+}
+
+/// Run program with args and give what it printed; what it says of errors goes to this
+/// process's own output. Err as run.
+async fn output(program: &str, what: &str, args: &[&str]) -> Result<String, String> {
+    let done = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stderr(Stdio::inherit())
+        .output()
+        .await
+        .map_err(|err| format!("cannot run {program}: {err}"))?;
+    if !done.status.success() {
+        return Err(format!("{program} {what} ended with {}", done.status));
+    }
+    String::from_utf8(done.stdout).map_err(|_| format!("{program} {what} printed something that is not text"))
+}
+
+/// apt: read the lists again, then upgrade quickrest alone, keeping the configuration files.
+async fn with_apt(apt: &str) -> Result<(), String> {
+    let quiet = [("DEBIAN_FRONTEND", "noninteractive")];
+    run(apt, "update", &["update", "-q"], &quiet).await?;
+    let install = [
+        "install",
+        "-y",
+        "-q",
+        "--only-upgrade",
+        "-o",
+        "Dpkg::Options::=--force-confdef",
+        "-o",
+        "Dpkg::Options::=--force-confold",
+        PACKAGE,
+    ];
+    run(apt, "install", &install, &quiet).await
+}
+
+/// dnf: upgrade quickrest alone, from QuickRest's repository alone (dnf_repositories), its
+/// list read again and its signature checked against the repository's key first, whatever
+/// the repository's file says (the packages are not signed one by one: the signed list
+/// holds their checksums). That repository out of reach is a failure, not "nothing newer",
+/// and nothing quickrest only recommends comes with it.
+async fn with_dnf(programs: &Programs) -> Result<(), String> {
+    let names = dnf_repositories(&programs.root);
+    if names.is_empty() {
+        return Err(format!("no repository turned on in /etc/yum.repos.d names {REPOSITORY}"));
+    }
+    let mut args = vec![
+        "-y".to_string(),
+        "upgrade".into(),
+        "--refresh".into(),
+        "--setopt=install_weak_deps=0".into(),
+    ];
+    for name in &names {
+        args.push(format!("--repo={name}"));
+        args.push(format!("--setopt={name}.skip_if_unavailable=0"));
+        args.push(format!("--setopt={name}.repo_gpgcheck=1"));
+    }
+    args.push(PACKAGE.into());
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    run(&programs.dnf, "upgrade", &args, &[]).await
+}
+
+/// dnf's repositories that are QuickRest's: the sections of /etc/yum.repos.d/*.repo under
+/// root with a line that names REPOSITORY (not one commented out), and not turned off.
+fn dnf_repositories(root: &Path) -> Vec<String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(root.join("etc/yum.repos.d"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "repo"))
+        .collect();
+    files.sort();
+    let mut names: Vec<String> = Vec::new();
+    for file in files {
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        // Each section: its name, whether a line names the repository, whether it is off.
+        let mut sections: Vec<(String, bool, bool)> = Vec::new();
+        for line in text.lines().map(str::trim) {
+            if let Some(name) = line.strip_prefix('[').and_then(|rest| rest.strip_suffix(']')) {
+                sections.push((name.trim().to_string(), false, false));
+            } else if let Some(section) = sections.last_mut()
+                && !line.starts_with(['#', ';'])
+            {
+                section.1 |= line.contains(REPOSITORY);
+                if let Some((key, value)) = line.split_once('=')
+                    && key.trim() == "enabled"
+                {
+                    section.2 = matches!(value.trim().to_ascii_lowercase().as_str(), "0" | "no" | "false" | "off");
+                }
+            }
+        }
+        for (name, names_it, off) in sections {
+            if names_it && !off && REPO_NAME.is_match(&name) && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names
+}
+
+/// pacman: quickrest alone, from its repository, never a partial upgrade.
+///
+/// `pacman -Sy` reads every list of the system again, and installing one package after it
+/// leaves the rest of the system older than its lists: a partial upgrade, which Arch does
+/// not support. So the system's lists are left as they are. QuickRest's repository is read
+/// into a list of this update's own, in a folder of its own under scratch (where pacman's
+/// DownloadUser can write), the signatures of the list and of the package required. When
+/// the repository has a later version (vercmp), the package is downloaded there and
+/// checked, then installed alone with `pacman -U`, its signature required again and no
+/// repository at hand, so that nothing else can come with it. A quickrest in IgnorePkg is
+/// left as it is. Everything else is the system's settings, as pacman-conf reads them.
+async fn with_pacman(programs: &Programs) -> Result<(), String> {
+    let conf = programs.pacman_conf.as_str();
+    let (name, servers) = pacman_repository(conf).await?;
+    if ignored_by(&output(conf, "IgnorePkg", &["IgnorePkg"]).await?, PACKAGE) {
+        return Err(format!(
+            "{PACKAGE} is in IgnorePkg of pacman's settings: it stays at its version"
+        ));
+    }
+    let options = pacman_options(&output(conf, "settings", &[]).await?);
+    let folder = tempfile::Builder::new()
+        .prefix("quickrest-update.")
+        .tempdir_in(&programs.scratch)
+        .map_err(|err| format!("cannot make a folder in {}: {err}", programs.scratch.display()))?;
+    let here = folder.path();
+    std::fs::set_permissions(here, std::fs::Permissions::from_mode(0o755))
+        .and_then(|()| std::fs::DirBuilder::new().mode(0o755).create(here.join("db")))
+        .and_then(|()| std::fs::DirBuilder::new().mode(0o755).create(here.join("cache")))
+        .map_err(|err| format!("cannot make a folder in {}: {err}", here.display()))?;
+    // The list of its own: this repository alone, its list and packages signed.
+    let servers: Vec<String> = servers.iter().map(|server| format!("Server = {server}\n")).collect();
+    let list = format!(
+        "{}DBPath = {here}/db/\nCacheDir = {here}/cache/\n\n[{name}]\nSigLevel = {PACMAN_STRICT}\n{}",
+        options_without(&options, &["DBPath", "CacheDir"]),
+        servers.concat(),
+        here = here.display(),
+    );
+    // The install: the system's settings, the file's signature required, no repository.
+    let install = format!(
+        "{}LocalFileSigLevel = {PACMAN_STRICT_FILE}\n",
+        options_without(&options, &["LocalFileSigLevel"])
+    );
+    let (list_conf, install_conf) = (here.join("list.conf"), here.join("install.conf"));
+    std::fs::write(&list_conf, list)
+        .and_then(|()| std::fs::write(&install_conf, install))
+        .map_err(|err| format!("cannot write pacman's settings in {}: {err}", here.display()))?;
+    let (list_conf, install_conf) = (list_conf.to_string_lossy(), install_conf.to_string_lossy());
+    let pacman = programs.pacman.as_str();
+    run(pacman, "-Sy", &["--config", &list_conf, "-Sy", "--noconfirm"], &[]).await?;
+    let found = output(
+        pacman,
+        "-Sp",
+        &[
+            "--config",
+            &list_conf,
+            "-Sp",
+            "--nodeps",
+            "--nodeps",
+            "--print-format",
+            "%v %f",
+            PACKAGE,
+        ],
+    )
+    .await?;
+    let Some((version, file)) = found.lines().find_map(|line| {
+        PACMAN_FOUND
+            .captures(line.trim())
+            .map(|c| (c[1].to_string(), c[2].to_string()))
+    }) else {
+        return Err(format!(
+            "pacman did not say which {PACKAGE} the repository has: {}",
+            found.trim()
+        ));
+    };
+    let installed = output(pacman, "-Q", &["--config", &install_conf, "-Q", PACKAGE]).await?;
+    let installed = installed.split_whitespace().nth(1).unwrap_or_default();
+    if output(&programs.vercmp, "of the versions", &[&version, installed])
+        .await?
+        .trim()
+        != "1"
+    {
+        return Ok(());
+    }
+    let download = ["--config", &list_conf, "-Sw", "--noconfirm", "--nodeps", "--nodeps", PACKAGE];
+    run(pacman, "-Sw", &download, &[]).await?;
+    let package = here.join("cache").join(&file);
+    run(
+        pacman,
+        "-U",
+        &["--config", &install_conf, "-U", "--noconfirm", &package.to_string_lossy()],
+        &[],
+    )
+    .await
+}
+
+/// QuickRest's repository among pacman's (conf: pacman-conf): its name and its servers, the
+/// first whose servers name REPOSITORY.
+async fn pacman_repository(conf: &str) -> Result<(String, Vec<String>), String> {
+    let names = output(conf, "--repo-list", &["--repo-list"]).await?;
+    for name in names.split_whitespace().filter(|name| REPO_NAME.is_match(name)) {
+        let said = output(conf, "Server", &[&format!("--repo={name}"), "Server"]).await?;
+        let servers: Vec<String> = said
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(String::from)
+            .collect();
+        if servers.iter().any(|server| server.contains(REPOSITORY)) {
+            return Ok((name.to_string(), servers));
+        }
+    }
+    Err(format!("no repository in pacman's settings names {REPOSITORY}"))
+}
+
+/// The lines of the [options] section of pacman-conf's whole account of the settings.
+fn pacman_options(said: &str) -> Vec<String> {
+    said.lines()
+        .skip_while(|line| line.trim() != "[options]")
+        .skip(1)
+        .take_while(|line| !line.trim_start().starts_with('['))
+        .filter(|line| !line.trim().is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// An [options] section of lines, without the directives named in left_out.
+fn options_without(lines: &[String], left_out: &[&str]) -> String {
+    let mut text = String::from("[options]\n");
+    for line in lines {
+        let directive = line.split('=').next().unwrap_or_default().trim();
+        if !left_out.contains(&directive) {
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// Whether pacman leaves name out of its updates (patterns: IgnorePkg, one a word): the last
+/// pattern that matches decides, one starting with ! keeps it in, as libalpm reads them.
+fn ignored_by(patterns: &str, name: &str) -> bool {
+    let patterns: Vec<&str> = patterns.split_whitespace().collect();
+    for pattern in patterns.iter().rev() {
+        let inverted = pattern.starts_with('!');
+        let bare = if inverted || pattern.starts_with('\\') {
+            &pattern[1..]
+        } else {
+            pattern
+        };
+        if fnmatch(bare.as_bytes(), name.as_bytes()) {
+            return !inverted;
+        }
+    }
+    false
+}
+
+/// Whether text matches pattern as fnmatch(3) without flags reads it: * any run of
+/// characters, ? any one, [...] one of a set (ranges a-z; ! or ^ first for the others), \
+/// the next one as it is; a [ that no ] closes is itself.
+fn fnmatch(pattern: &[u8], text: &[u8]) -> bool {
+    match pattern.split_first() {
+        None => text.is_empty(),
+        Some((b'*', rest)) => (0..=text.len()).any(|skip| fnmatch(rest, &text[skip..])),
+        Some((b'?', rest)) => text.split_first().is_some_and(|(_, tail)| fnmatch(rest, tail)),
+        Some((b'[', rest)) => match bracket(rest) {
+            Some((negated, inside, after)) => text
+                .split_first()
+                .is_some_and(|(&c, tail)| in_set(inside, c) != negated && fnmatch(after, tail)),
+            None => text.first() == Some(&b'[') && fnmatch(rest, &text[1..]),
+        },
+        Some((b'\\', rest)) if !rest.is_empty() => text.first() == Some(&rest[0]) && fnmatch(&rest[1..], &text[1..]),
+        Some((&c, rest)) => text.first() == Some(&c) && fnmatch(rest, &text[1..]),
+    }
+}
+
+/// The set of a [...] (rest: what follows the [): whether it is negated, its inside, and what
+/// follows its ]; None when no ] closes it. A ] first in the set is itself.
+fn bracket(rest: &[u8]) -> Option<(bool, &[u8], &[u8])> {
+    let negated = matches!(rest.first(), Some(b'!' | b'^'));
+    let start = usize::from(negated);
+    let close = rest.get(start + 1..)?.iter().position(|&c| c == b']')? + start + 1;
+    Some((negated, &rest[start..close], &rest[close + 1..]))
+}
+
+/// Whether c is in the inside of a set: characters, and ranges such as a-z.
+fn in_set(inside: &[u8], c: u8) -> bool {
+    let mut at = 0;
+    while at < inside.len() {
+        if at + 2 < inside.len() && inside[at + 1] == b'-' {
+            if (inside[at]..=inside[at + 2]).contains(&c) {
+                return true;
+            }
+            at += 3;
+        } else {
+            if inside[at] == c {
+                return true;
+            }
+            at += 1;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -602,6 +959,18 @@ mod tests {
         assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_not_here"));
         // Without the path unit, the update cannot start.
         let unit = dir.path().join("quickrest-update.path");
+        let up = up.with("package", unit.clone());
+        assert_eq!(up.status()["from_repository"], false);
+        assert_eq!(up.status()["can_install"], false);
+        assert_eq!(up.install().await.map_err(|(c, _)| c), Err("update_not_here"));
+        for kind in ["dnf", "pacman", "apt"] {
+            let status = updates(dir.path(), &url, true).with(kind, unit.clone()).status();
+            assert_eq!(
+                (status["from_repository"].clone(), status["can_install"].clone()),
+                (json!(true), json!(true)),
+                "{kind}"
+            );
+        }
         let up = up.with("apt", unit.clone());
         assert_eq!(up.status()["can_install"], true);
         let (code, said) = up.install().await.unwrap_err();
@@ -714,31 +1083,337 @@ mod tests {
         );
     }
 
+    /// The programs of the update, all stand-ins in dir (written by the test), dir the root.
+    fn stand_ins(dir: &Path) -> Programs {
+        let at = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(dir.join("scratch")).unwrap();
+        Programs {
+            apt: at("apt-get"),
+            dnf: at("dnf"),
+            pacman: at("pacman"),
+            pacman_conf: at("pacman-conf"),
+            vercmp: at("vercmp"),
+            root: dir.to_path_buf(),
+            scratch: dir.join("scratch"),
+        }
+    }
+
+    /// The environment of the update: CONFIG_DIR dir, UPDATE_FROM_UI as said.
+    fn update_env(dir: &Path, from_ui: bool) -> Env {
+        [
+            ("CONFIG_DIR".to_string(), dir.to_string_lossy().into_owned()),
+            ("UPDATE_FROM_UI".to_string(), from_ui.to_string()),
+        ]
+        .into_iter()
+        .collect()
+    }
+
     #[tokio::test]
     async fn the_update_itself() {
         let dir = tempfile::tempdir().unwrap();
-        let mut env: Env = [("CONFIG_DIR".to_string(), dir.path().to_string_lossy().into_owned())]
-            .into_iter()
-            .collect();
-        let apt = dir.path().join("apt-get");
+        let programs = stand_ins(dir.path());
+        let apt = Path::new(&programs.apt);
         // Not allowed in its own environment: nothing runs, and the request is gone.
         std::fs::write(dir.path().join(REQUEST_FILE), "").unwrap();
-        let err = run_update(&env, &apt.to_string_lossy()).await.unwrap_err();
+        let err = run_update(&update_env(dir.path(), false), "apt", &programs)
+            .await
+            .unwrap_err();
         assert!(err.contains("UPDATE_FROM_UI"), "{err}");
         assert!(!dir.path().join(REQUEST_FILE).exists());
-        env.insert("UPDATE_FROM_UI".into(), "true".into());
-        script(&apt, &format!("echo \"$@\" >> {}/calls", dir.path().display()));
-        run_update(&env, &apt.to_string_lossy()).await.unwrap();
+        let env = update_env(dir.path(), true);
+        script(apt, &format!("echo \"$@\" >> {}/calls", dir.path().display()));
+        // Not from the package repository: refused, and nothing runs.
+        let err = run_update(&env, "tarball", &programs).await.unwrap_err();
+        assert!(err.contains("not from the package repository"), "{err}");
+        assert!(!dir.path().join("calls").exists());
+        let up = updates(dir.path(), "http://x", true);
+        assert_eq!(up.status()["last_run"]["ok"], false);
+        run_update(&env, "apt", &programs).await.unwrap();
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.starts_with("update -q\ninstall -y -q --only-upgrade"), "{calls}");
-        let up = updates(dir.path(), "http://x", true);
         assert_eq!(up.status()["last_run"]["ok"], true);
 
-        script(&apt, "[ \"$1\" = update ] && exit 0; exit 3");
-        let err = run_update(&env, &apt.to_string_lossy()).await.unwrap_err();
+        script(apt, "[ \"$1\" = update ] && exit 0; exit 3");
+        let err = run_update(&env, "apt", &programs).await.unwrap_err();
         assert!(err.contains("install ended"), "{err}");
         assert_eq!(up.status()["last_run"]["ok"], false);
-        let err = run_update(&env, "/nonexistent/apt-get").await.unwrap_err();
+        let gone = Programs {
+            apt: "/nonexistent/apt-get".into(),
+            ..stand_ins(dir.path())
+        };
+        let err = run_update(&env, "apt", &gone).await.unwrap_err();
         assert!(err.contains("cannot run"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn the_update_with_dnf() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let env = update_env(root, true);
+        let programs = stand_ins(root);
+        script(Path::new(&programs.dnf), &format!("echo \"$@\" >> {}/calls", root.display()));
+        // No repository of QuickRest's: nothing runs.
+        let err = run_update(&env, "dnf", &programs).await.unwrap_err();
+        assert!(err.contains("no repository"), "{err}");
+        assert!(!root.join("calls").exists());
+        // Another repository, a copy left beside, a line commented out, a repository turned
+        // off: none is QuickRest's.
+        let repos = root.join("etc/yum.repos.d");
+        std::fs::create_dir_all(&repos).unwrap();
+        std::fs::write(
+            repos.join("fedora.repo"),
+            "[fedora]\nmetalink=https://mirrors.fedoraproject.org/x\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repos.join("old.repo.rpmsave"),
+            "[old]\nbaseurl=https://packages.drsprojects.app/rpm/fedora/44\n",
+        )
+        .unwrap();
+        let repo = repos.join("drsprojects.repo");
+        std::fs::write(
+            &repo,
+            "[drsprojects]\n# baseurl=https://packages.drsprojects.app/rpm/fedora/45\n",
+        )
+        .unwrap();
+        assert!(dnf_repositories(root).is_empty());
+        std::fs::write(
+            &repo,
+            "[drsprojects]\nbaseurl=https://packages.drsprojects.app/rpm/fedora/45\nenabled = 0\n",
+        )
+        .unwrap();
+        assert!(dnf_repositories(root).is_empty());
+        // The file the install guide gives: that repository alone, out of reach a failure.
+        std::fs::write(
+            &repo,
+            "[drsprojects]\nname=drsprojects\nbaseurl=https://packages.drsprojects.app/rpm/fedora/$releasever/$basearch\n\
+             enabled=1\nrepo_gpgcheck=1\ngpgcheck=0\ngpgkey=file:///etc/pki/rpm-gpg/RPM-GPG-KEY-drsprojects\n\
+             skip_if_unavailable=1\n\n[other]\nbaseurl=https://example.org/x\n",
+        )
+        .unwrap();
+        assert_eq!(dnf_repositories(root), ["drsprojects"]);
+        run_update(&env, "dnf", &programs).await.unwrap();
+        // The signature of its list is required, even where the repository's file has it off.
+        let calls = std::fs::read_to_string(root.join("calls")).unwrap();
+        assert_eq!(
+            calls.trim(),
+            "-y upgrade --refresh --setopt=install_weak_deps=0 --repo=drsprojects \
+             --setopt=drsprojects.skip_if_unavailable=0 --setopt=drsprojects.repo_gpgcheck=1 quickrest"
+        );
+        script(Path::new(&programs.dnf), "exit 1");
+        let err = run_update(&env, "dnf", &programs).await.unwrap_err();
+        assert!(err.contains("upgrade ended"), "{err}");
+        assert_eq!(updates(root, "http://x", true).status()["last_run"]["ok"], false);
+    }
+
+    /// Stand-ins of pacman, pacman-conf and vercmp in dir: pacman notes its arguments in
+    /// calls and the settings it was given; a file fail<operation> in dir makes that
+    /// operation fail, ignore holds IgnorePkg, vercmp-says what vercmp says (1 without it).
+    fn pacman_stand_ins(dir: &Path, programs: &Programs) {
+        let d = dir.display();
+        script(
+            Path::new(&programs.pacman_conf),
+            &format!(
+                "case \"$1\" in\n\
+                 --repo-list) printf 'core\\nextra\\ndrsprojects\\n' ;;\n\
+                 --repo=core) echo https://mirror.example/core/os/x86_64 ;;\n\
+                 --repo=extra) echo https://mirror.example/extra/os/x86_64 ;;\n\
+                 --repo=drsprojects) [ -e {d}/no-repository ] || echo https://packages.drsprojects.app/arch/x86_64 ;;\n\
+                 IgnorePkg) cat {d}/ignore 2>/dev/null; exit 0 ;;\n\
+                 '') printf '[options]\\nRootDir = /\\nDBPath = /var/lib/pacman/\\nCacheDir = /var/cache/pacman/pkg/\\n\
+                 DownloadUser = alpm\\nDisableSandboxFilesystem\\nSigLevel = PackageRequired\\nLocalFileSigLevel = PackageOptional\\n\
+                 [core]\\nServer = https://mirror.example/core/os/x86_64\\n' ;;\n\
+                 esac"
+            ),
+        );
+        script(
+            Path::new(&programs.pacman),
+            &format!(
+                "echo \"$@\" >> {d}/calls\n\
+                 [ -e {d}/fail$3 ] && exit 1\n\
+                 case \"$3\" in\n\
+                 -Sy) cp \"$2\" {d}/list.conf; umask > {d}/umask\n\
+                 stat -c %a \"$(sed -n 's/^DBPath = //p' \"$2\")\" \"$(sed -n 's/^CacheDir = //p' \"$2\")\" > {d}/folders ;;\n\
+                 -Sp) echo 'quickrest-0.4.0-1-x86_64.pkg.tar.zst is not this line'; echo '0.4.0-1 quickrest-0.4.0-1-x86_64.pkg.tar.zst' ;;\n\
+                 -Q) echo 'quickrest 0.3.9-1' ;;\n\
+                 -Sw) cache=$(sed -n 's/^CacheDir = //p' \"$2\"); : > \"${{cache}}quickrest-0.4.0-1-x86_64.pkg.tar.zst\" ;;\n\
+                 -U) cp \"$2\" {d}/install.conf; [ -f \"$5\" ] || exit 9; stat -c %a \"$(dirname \"$(dirname \"$5\")\")\" > {d}/mode ;;\n\
+                 esac"
+            ),
+        );
+        script(
+            Path::new(&programs.vercmp),
+            &format!("cat {d}/vercmp-says 2>/dev/null || echo 1"),
+        );
+    }
+
+    #[tokio::test]
+    async fn the_update_with_pacman() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let env = update_env(root, true);
+        let programs = stand_ins(root);
+        pacman_stand_ins(root, &programs);
+        let calls = || std::fs::read_to_string(root.join("calls")).unwrap_or_default();
+        run_update(&env, "pacman", &programs).await.unwrap();
+        // The list of its own, read, then what it has, then what is installed; then the
+        // package downloaded into the folder of its own and installed alone from there.
+        let said: Vec<String> = calls().lines().map(String::from).collect();
+        let folder = said[0]
+            .strip_prefix("--config ")
+            .and_then(|rest| rest.strip_suffix("/list.conf -Sy --noconfirm"))
+            .unwrap_or_else(|| panic!("{said:?}"))
+            .to_string();
+        assert!(
+            folder.starts_with(&programs.scratch.join("quickrest-update.").to_string_lossy().into_owned()),
+            "{folder}"
+        );
+        assert_eq!(
+            said[1..],
+            [
+                format!("--config {folder}/list.conf -Sp --nodeps --nodeps --print-format %v %f quickrest"),
+                format!("--config {folder}/install.conf -Q quickrest"),
+                format!("--config {folder}/list.conf -Sw --noconfirm --nodeps --nodeps quickrest"),
+                format!("--config {folder}/install.conf -U --noconfirm {folder}/cache/quickrest-0.4.0-1-x86_64.pkg.tar.zst"),
+            ]
+        );
+        // The list's settings: the system's, its own folders, this repository alone, signed.
+        let list = std::fs::read_to_string(root.join("list.conf")).unwrap();
+        for line in [
+            "DownloadUser = alpm",
+            "DisableSandboxFilesystem",
+            &format!("DBPath = {folder}/db/"),
+            &format!("CacheDir = {folder}/cache/"),
+            "[drsprojects]",
+            "SigLevel = PackageRequired PackageTrustedOnly DatabaseRequired DatabaseTrustedOnly",
+            "Server = https://packages.drsprojects.app/arch/x86_64",
+        ] {
+            assert!(list.lines().any(|l| l == line), "{line} not in\n{list}");
+        }
+        assert!(
+            !list.contains("/var/lib/pacman") && !list.contains("[core]") && !list.contains("mirror.example"),
+            "{list}"
+        );
+        // The install's settings: the system's, the file's signature required, no repository.
+        let install = std::fs::read_to_string(root.join("install.conf")).unwrap();
+        assert!(install.lines().any(|l| l == "DBPath = /var/lib/pacman/"), "{install}");
+        assert!(
+            install
+                .lines()
+                .any(|l| l == "LocalFileSigLevel = PackageRequired PackageTrustedOnly"),
+            "{install}"
+        );
+        assert!(
+            !install.contains("PackageOptional") && install.matches('[').count() == 1,
+            "{install}"
+        );
+        // The folder, and its folders of the list and of the download: ones pacman's download
+        // user can reach, gone after.
+        assert_eq!(std::fs::read_to_string(root.join("mode")).unwrap().trim(), "755");
+        let folders = std::fs::read_to_string(root.join("folders")).unwrap();
+        assert_eq!(folders.split_whitespace().collect::<Vec<_>>(), ["755", "755"]);
+        assert!(!Path::new(&folder).exists());
+        assert_eq!(updates(root, "http://x", true).status()["last_run"]["ok"], true);
+
+        // Nothing later in the repository: nothing downloaded, nothing installed.
+        std::fs::remove_file(root.join("calls")).unwrap();
+        std::fs::write(root.join("vercmp-says"), "0\n").unwrap();
+        run_update(&env, "pacman", &programs).await.unwrap();
+        assert!(!calls().contains("-Sw") && !calls().contains("-U"), "{}", calls());
+        std::fs::remove_file(root.join("vercmp-says")).unwrap();
+
+        // In IgnorePkg (the last pattern that matches decides): left as it is, nothing read.
+        std::fs::remove_file(root.join("calls")).unwrap();
+        std::fs::write(root.join("ignore"), "linux\nquick*\n").unwrap();
+        let err = run_update(&env, "pacman", &programs).await.unwrap_err();
+        assert!(err.contains("IgnorePkg"), "{err}");
+        assert_eq!(calls(), "");
+        std::fs::write(root.join("ignore"), "quick*\n!quickrest\n").unwrap();
+        run_update(&env, "pacman", &programs).await.unwrap();
+        assert!(calls().contains(" -U "), "{}", calls());
+        std::fs::remove_file(root.join("ignore")).unwrap();
+
+        // The download fails: nothing installed, and the folder is gone.
+        std::fs::remove_file(root.join("calls")).unwrap();
+        std::fs::write(root.join("fail-Sw"), "").unwrap();
+        let err = run_update(&env, "pacman", &programs).await.unwrap_err();
+        assert!(err.contains("-Sw ended"), "{err}");
+        assert!(!calls().contains(" -U "), "{}", calls());
+        assert_eq!(std::fs::read_dir(&programs.scratch).unwrap().count(), 0);
+        std::fs::remove_file(root.join("fail-Sw")).unwrap();
+
+        // No repository of QuickRest's among pacman's: nothing runs.
+        std::fs::remove_file(root.join("calls")).unwrap();
+        std::fs::write(root.join("no-repository"), "").unwrap();
+        let err = run_update(&env, "pacman", &programs).await.unwrap_err();
+        assert!(err.contains("no repository"), "{err}");
+        assert_eq!(calls(), "");
+    }
+
+    /// The package manager runs with a root shell's umask (022), not quickrest's (077, which
+    /// main sets): with 077 the folders made for pacman's download user were 0700, and the
+    /// download was refused. A umask is the whole process's: the test runs again, alone, in
+    /// a process of its own that takes quickrest's.
+    #[test]
+    fn the_package_manager_runs_with_a_root_shells_umask() {
+        const ALONE: &str = "QUICKREST_TEST_UMASK_077";
+        if std::env::var_os(ALONE).is_none() {
+            let name = format!(
+                "{}::the_package_manager_runs_with_a_root_shells_umask",
+                module_path!().split_once("::").unwrap().1
+            );
+            let done = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &name, "--nocapture", "--test-threads=1"])
+                .env(ALONE, "1")
+                .output()
+                .unwrap();
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&done.stdout),
+                String::from_utf8_lossy(&done.stderr)
+            );
+            assert!(done.status.success() && said.contains("1 passed"), "{said}");
+            return;
+        }
+        nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let programs = stand_ins(root);
+        pacman_stand_ins(root, &programs);
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        runtime
+            .block_on(run_update(&update_env(root, true), "pacman", &programs))
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(root.join("umask")).unwrap().trim(), "0022");
+        let folders = std::fs::read_to_string(root.join("folders")).unwrap();
+        assert_eq!(folders.split_whitespace().collect::<Vec<_>>(), ["755", "755"]);
+    }
+
+    #[test]
+    fn patterns_as_pacman_reads_them() {
+        for (pattern, matches) in [
+            ("quickrest", true),
+            ("quick*", true),
+            ("*", true),
+            ("*rest", true),
+            ("q?ickrest", true),
+            ("[pq]uickrest", true),
+            ("[a-r]uickrest", true),
+            ("[!q]uickrest", false),
+            ("[^a-p]uickrest", true),
+            ("\\quickrest", true),
+            ("quickrest?", false),
+            ("quick", false),
+            ("[quickrest", false),
+            ("quickrest-*", false),
+        ] {
+            assert_eq!(fnmatch(pattern.as_bytes(), b"quickrest"), matches, "{pattern}");
+        }
+        assert!(fnmatch(b"[quickrest", b"[quickrest"));
+        assert!(ignored_by("linux quick*", "quickrest"));
+        assert!(!ignored_by("quick* !quickrest", "quickrest"));
+        assert!(ignored_by("!quickrest quick*", "quickrest"));
+        assert!(!ignored_by("", "quickrest"));
+        assert!(!ignored_by("quickrest-extra\nlinux", "quickrest"));
     }
 }

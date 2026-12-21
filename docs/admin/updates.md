@@ -34,8 +34,8 @@ QuickRest never installs anything by itself.
 | Container | `docker compose pull && docker compose up -d` |
 | A package file | download the new release's package and install it the same way |
 | Package repository, apt | `sudo apt update && sudo apt upgrade`, or [from the page](#from-the-page) |
-| Package repository, dnf | `sudo dnf upgrade --refresh` |
-| Package repository, pacman | `sudo pacman -Syu` |
+| Package repository, dnf | `sudo dnf upgrade --refresh`, or [from the page](#from-the-page) |
+| Package repository, pacman | `sudo pacman -Syu`, or [from the page](#from-the-page) |
 | From source | build the new release and install it again |
 
 The page knows how it was installed and shows the right command under **How to update**.
@@ -46,21 +46,35 @@ logs in again (sessions live in memory).
 
 ## From the page
 
-For an install from the [APT repository](../getting-started/install.md#apt-repository-debian-and-ubuntu)
-only, where apt checks the package against the repository's key:
+For an install from the [package repository](../getting-started/install.md#package-repository-apt-dnf-pacman)
+only, with apt, dnf or pacman, where the package manager checks the package against the
+repository's key:
 
 1. Add `UPDATE_FROM_UI=true` to `/etc/quickrest/env` and restart once. The page can never turn
    this on.
 2. **Update now** (admins; password again, and a second admin with four eyes on).
 
 The core writes a request file; the package's `quickrest-update.path` sees it and starts
-`quickrest-update.service`, a unit outside the service's sandbox that runs `quickrest update`:
-`apt-get update`, then `apt-get install --only-upgrade quickrest`. The page reloads by itself
-when the new release answers.
+`quickrest-update.service`, a unit outside the service's sandbox that runs `quickrest update`.
+That updates QuickRest alone, and nothing else on the machine:
+
+| Package manager | What runs |
+|---|---|
+| apt | `apt-get update`, then `apt-get install --only-upgrade quickrest`, the configuration files kept |
+| dnf | `dnf upgrade --refresh quickrest`, from QuickRest's repository only, the signature of its list required even where the repository's file has it off: that repository out of reach is an error, and nothing that QuickRest only recommends comes with it |
+| pacman | QuickRest's repository read into a list of the update's own, the package downloaded and checked there, then installed alone with `pacman -U`, its signature required |
+
+With pacman the system's own lists are not read again: installing one package after
+`pacman -Sy` would leave the rest of the system older than its lists, a partial upgrade, which
+Arch does not support. A QuickRest in `IgnorePkg` is left as it is, and the update says so.
+On a Fedora desktop, an update of the system that GNOME Software has prepared for the next
+restart is cancelled by this one, as by any dnf command, and prepared again later.
+The page reloads by itself when the new release answers.
 
 If nothing happens: `journalctl -u quickrest-update`. If nothing ran there at all, the unit
-that starts updates may be off: `sudo systemctl enable --now quickrest-update.path`. If apt
-found no newer version yet, try again later: the repository looks for new releases once a day.
+that starts updates may be off: `sudo systemctl enable --now quickrest-update.path`. If the
+package manager found no newer version yet, try again later: the repository looks for new
+releases once a day.
 
 ## Going back
 

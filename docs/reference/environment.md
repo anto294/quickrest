@@ -110,7 +110,7 @@ A file named without a leading `/` is a systemd credential (from `$CREDENTIALS_D
 | `LOG_FILE` | unset (packages: `/var/log/quickrest/quickrest.log`) | a file the log also goes to, mode 0640, group `adm`; reopened when logrotate moves it. An absolute path |
 | `AUDIT_SYSLOG` | unset | a syslog server every audit line also goes to (RFC 5424): `udp://host:514`, `tcp://host:601` or `tls://host:6514` |
 | `UPDATE_CHECK` | `true` | ask GitHub once a day for the latest release |
-| `UPDATE_FROM_UI` | `false` | allow updating from the page (APT installs only) |
+| `UPDATE_FROM_UI` | `false` | allow updating from the page (installs from the package repository only: apt, dnf, pacman) |
 | `TZ` | the host's | the time zone of schedules, logs and the page's server time (set it in a container) |
 
 ## Passed on, never read from the page

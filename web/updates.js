@@ -1,7 +1,8 @@
 "use strict";
 
 // New releases: the alert when one is out, how to update each kind of install, and the
-// update from the page (UPDATE_FROM_UI, APT installs only: the server says can_install).
+// update from the page (UPDATE_FROM_UI, installs from the package repository only: apt, dnf
+// or pacman; the server says can_install).
 
 // ---------------------------
 //   Settings
@@ -63,7 +64,7 @@ function howToUpdate(u) {
   openDialog(t("update.how_title"), el("div", { class: "stack" },
     el("p", { class: "muted", text: t(`update.how_${u.kind}`) }),
     el("pre", { class: "log", text: command }),
-    u.kind === "apt" && !u.from_ui ? el("p", { class: "muted small", text: t("update.allow_help") }) : null,
+    u.from_repository && !u.from_ui ? el("p", { class: "muted small", text: t("update.allow_help") }) : null,
     el("div", { class: "actions" },
       button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
       button(t("action.close"), closeDialog))));
@@ -100,7 +101,8 @@ function waitForUpdate(from) {
       text.textContent = t("update.failed", { error: run.error || "" });
       return;
     }
-    // apt ended well and this is still the same version: the repository had nothing newer yet.
+    // The package manager ended well and this is still the same version: the repository had
+    // nothing newer yet.
     if (run && run.ok === true) {
       text.textContent = t("update.nothing_installed");
       return;

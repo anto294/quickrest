@@ -103,7 +103,8 @@ pub(super) async fn post_update_check(State(app): State<App>) -> Response {
 // ---------------------------
 //   post_update_install
 // ---------------------------
-/// Start installing the latest release (UPDATE_FROM_UI, APT installs only); the service restarts when it is in.
+/// Start installing the latest release (UPDATE_FROM_UI, installs from the package repository only);
+/// the service restarts when it is in.
 pub(super) async fn post_update_install(State(app): State<App>) -> Response {
     match app.parts.updates.install().await {
         Ok(()) => Json(json!({"ok": true})).into_response(),
