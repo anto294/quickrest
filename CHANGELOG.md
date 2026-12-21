@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- Every update of the Arch package said "directory permissions differ on /usr/share/licenses/quickrest/engine/", and `pacman -Qkk quickrest` found the folder changed: the package gave that folder a mode with a bit too many. It now gives it 755, as every other folder.
 - A copy of the repository's file left beside it, under a name that apt or dnf does not read (such as `.bak` or `.rpmsave`), made the page take the install for one from the package repository.
 - The recovery kit printed from the dark theme came out in light text, hardly seen on paper, in the middle of the page, and its list of storages was cut after a screen's height. A sheet printed from the page is now black on white whatever the theme, starts at the top of the paper, and has every line.
 - The test of a storage reached through rclone, at a server whose packets were dropped on the way, waited a minute and then said only "Rclone took too long". It now gives up after 20 seconds, and the error says why it could not connect, with the address tried: the server does not answer, refuses the connection, or its name is not known. The red dot's message says it too. The guide has [the three cases](docs/guide/storages.md#test-it-the-green-dot).
