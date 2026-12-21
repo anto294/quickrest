@@ -66,6 +66,9 @@ const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// rclone's minute, which RUN_TIMEOUT would cut first. The limit of QuickRest's own
 /// connections (reach::CONNECT_TIMEOUT).
 pub(crate) const TEST_CONNECT_TIMEOUT: &str = "--contimeout=20s";
+/// The password of an anonymous FTP login left without one: what FTP programs send there
+/// (an address, by tradition), since some servers refuse an empty one.
+const ANONYMOUS_PASSWORD: &str = "anonymous@";
 /// The name of the OAuth token option.
 pub const TOKEN: &str = "token";
 /// The output of rclone kept at most.
@@ -422,6 +425,16 @@ impl Rclone {
                 && let Some(token) = kept.get(&remote.name)
             {
                 section.insert(TOKEN.into(), token.clone());
+            }
+            if remote.kind == "ftp" && !section.contains_key("pass") {
+                // rclone's FTP reveals its password even when there is none, and an empty one
+                // cannot be revealed ("input too short"). An account without a password gets
+                // the empty one, obscured; the anonymous login gets ANONYMOUS_PASSWORD.
+                let anonymous = section
+                    .get("user")
+                    .is_some_and(|user| user.trim().eq_ignore_ascii_case("anonymous"));
+                let pass = if anonymous { ANONYMOUS_PASSWORD } else { "" };
+                section.insert("pass".into(), self.obscure(pass).await?);
             }
             if remote.kind == "sftp" {
                 // Never trust on first use, whatever an older configuration says.
@@ -1003,6 +1016,41 @@ pub mod tests {
         );
         assert!(text.contains("pass = obscured-2retnuh"), "{text}");
         assert!(text.contains("known_hosts_file = "), "{text}");
+        // An FTP account without a password: the empty one, obscured, which rclone can read;
+        // the anonymous login, what FTP programs send there; with a password, that one.
+        let mut ftp = remote("eeee5555", "ftp", "ftp");
+        for (user, written) in [
+            (None, "[ftp]\npass = obscured-\ntype = ftp\n\n"),
+            (Some("backup"), "[ftp]\npass = obscured-\ntype = ftp\nuser = backup\n\n"),
+            (
+                Some("Anonymous"),
+                "[ftp]\npass = obscured-@suomynona\ntype = ftp\nuser = Anonymous\n\n",
+            ),
+            (
+                Some("anonymous"),
+                "[ftp]\npass = obscured-@suomynona\ntype = ftp\nuser = anonymous\n\n",
+            ),
+        ] {
+            if let Some(user) = user {
+                ftp.options.insert("user".into(), user.into());
+            }
+            rclone
+                .write(&[ftp.clone()], &BTreeMap::new(), &BTreeSet::new())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&rclone.conf).unwrap(), written);
+        }
+        let mut its_own = BTreeMap::new();
+        its_own.insert(
+            "eeee5555".to_string(),
+            [("pass".to_string(), "hunter2".to_string())].into_iter().collect(),
+        );
+        rclone.write(&[ftp], &its_own, &BTreeSet::new()).await.unwrap();
+        let closed = std::fs::read_to_string(&rclone.conf).unwrap();
+        assert!(
+            closed.contains("pass = obscured-2retnuh\n") && closed.matches("pass").count() == 1,
+            "{closed}"
+        );
         // An SFTP storage with keys of its own is checked against them, not against the file;
         // and trust on first use is never written, whatever its options say.
         let mut pinned = remote("dddd4444", "pinned", "sftp");

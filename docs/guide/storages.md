@@ -34,6 +34,8 @@ form or the API sends.
      secret goes on one line, but two kinds are pasted as they are, on their lines: an SFTP
      server's private key ([below](#sftp-signing-in-with-a-key)), and JSON, such as a Google
      service account's key or a Box app's `config.json`, which QuickRest puts on one line.
+     An FTP account without a password is reached with the password left empty; for the
+     user `anonymous`, QuickRest then sends `anonymous@`, as FTP programs do.
 4. **Save and test.**
 
 Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Box…) need a token:
