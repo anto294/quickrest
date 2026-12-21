@@ -644,6 +644,13 @@ test("a server that refuses the connection is said so, with its address, and its
     await page.locator("#panel-close").click();
     await expect(edit).toBeHidden();
     await expect(discard).toHaveCount(0);
+    // Something typed and not saved is still asked about.
+    await card.getByRole("button", { name: "Edit" }).click();
+    await edit.getByLabel("url *").fill("http://127.0.0.1:2/");
+    await page.keyboard.press("Escape");
+    await expect(discard).toBeVisible();
+    await discard.getByRole("button", { name: "Discard" }).click();
+    await expect(edit).toBeHidden();
   } finally {
     for (const id of made) {
       const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
