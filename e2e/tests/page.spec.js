@@ -513,3 +513,37 @@ test("an SFTP private key is pasted as it is, on its lines", async ({ page }) =>
     }
   }
 });
+
+test("a server that refuses the connection is said so, with its address", async ({ page }) => {
+  // The storage saved is taken away again at the end: these tests change nothing. Nothing
+  // listens at port 1, so the server refuses the connection at once.
+  const made = [];
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^WebDAV/ }).click();
+  await panel.getByLabel("url *").fill("http://127.0.0.1:1/");
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  const words = "The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.";
+  try {
+    await expect(panel.getByText(`Cannot connect: ${words}`)).toBeVisible();
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+    // In the list too, on the storage's dot.
+    await panel.getByRole("button", { name: "Done" }).click();
+    const dot = page.locator(`article.storage[data-id="${made[0]}"]`).getByRole("img");
+    await expect(dot).toHaveAttribute("aria-label", /· The server refuses the connection at 127\.0\.0\.1:1: nothing listens on that port/);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});

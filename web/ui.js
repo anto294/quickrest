@@ -679,7 +679,7 @@ function dot(tested) {
   const state = (tested && tested.state) || "untested";
   let title = t(`tested.${state}`);
   if (tested && tested.at) title += ` · ${when(tested.at)}`;
-  if (tested && tested.code) title += ` · ${t(`error.${tested.code}`)}`;
+  if (tested && tested.code) title += ` · ${t(`error.${tested.code}`, tested.params || {})}`;
   return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 

@@ -2354,6 +2354,55 @@ async fn storage_append_only() {
     core.stop.cancel();
 }
 
+/// The test of a storage whose server cannot be reached says why, and where, when it is
+/// saved, tested again, and in the configuration the page reads.
+#[tokio::test]
+async fn a_storage_out_of_reach_says_why_and_where() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "noanswer.lan", "port": "2222", "user": "u"}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let body = parsed(&body);
+    let id = body["storage"]["id"].as_str().unwrap().to_string();
+    let expected = (
+        json!("failed"),
+        json!("storage_no_answer"),
+        json!({"address": "noanswer.lan:2222"}),
+    );
+    let said = |tested: &Value| (tested["state"].clone(), tested["code"].clone(), tested["params"].clone());
+    assert_eq!(said(&body["tested"]), expected, "{body}");
+    let (_, _, again) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+    assert_eq!(said(&parsed(&again)), expected);
+    let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
+    assert_eq!(said(&parsed(&config)["storages"][0]["tested"]), expected);
+    // Refused, or a name not found: the same, with their own words.
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "refused.lan", "user": "u"}});
+    let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+    assert_eq!(
+        said(&parsed(&body)["tested"]),
+        (
+            json!("failed"),
+            json!("storage_refused"),
+            json!({"address": "refused.lan:22"})
+        )
+    );
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "nohost.lan", "user": "u"}});
+    let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+    assert_eq!(
+        said(&parsed(&body)["tested"]),
+        (
+            json!("failed"),
+            json!("storage_host_unknown"),
+            json!({"address": "nohost.lan"})
+        )
+    );
+}
+
 #[tokio::test]
 async fn keys_remotes_and_helpers() {
     let dir = tempfile::tempdir().unwrap();

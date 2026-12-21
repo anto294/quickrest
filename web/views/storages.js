@@ -665,7 +665,7 @@ function savedStep(answer) {
   const fstab = storage.disk_uuid && STATE.status && STATE.status.disks && STATE.status.disks[storage.id] && STATE.status.disks[storage.id].fstab;
   return el("div", { class: "stack" },
     el("div", { class: "kind-head" }, kindTile(kind, storage), el("div", {}, el("strong", { text: storage.name }), el("p", { class: "muted small mono", text: storageWhere(storage) }))),
-    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`) })),
+    away ? banner("info", t("disk.saved_away")) : ok ? banner("info", t("storage.test_ok")) : banner("error", t("storage.test_failed", { error: t(`error.${tested.code || "unknown"}`, tested.params || {}) })),
     storage.disk_uuid && fstab !== true ? diskSetup(storage) : null,
     el("div", { class: "actions" },
       ok || away ? null : button(t("action.edit"), () => editStoragePanel({ ...storage, secret_set: storage.secret_names }), "secondary", "edit"),

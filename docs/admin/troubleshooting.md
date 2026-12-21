@@ -76,6 +76,7 @@ Other common cases:
 | Message | Fix |
 |---|---|
 | The repository is not where it should be | a disk not mounted? mount it and test again; an emptied folder? **Create the repository again** (the old snapshots are not brought back) |
+| Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | Already queued or running | the same run is waiting or running: see Activity |

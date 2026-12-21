@@ -30,6 +30,8 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
         return state;
     }
     let fingerprint = parts.store.fingerprint("storage", storage_id);
+    // The values of the failure's code (the address that did not answer), when it has some.
+    let mut params = Value::Null;
     let result: Result<(), (String, String)> = match storage.kind.as_str() {
         // Plugged in but not mounted: the folder is not the disk.
         _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
@@ -68,6 +70,7 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
         }
         _ => match config.remote(&storage.id) {
             Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
+                params = err.params.clone();
                 let secrets: Vec<String> = parts
                     .store
                     .vault()
@@ -90,7 +93,7 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
     };
     let (store, id) = (Arc::clone(&parts.store), storage_id.to_string());
     blocking(move || {
-        store.record_test("storage", &id, code.is_empty(), &code, Some(fingerprint));
+        store.record_test("storage", &id, code.is_empty(), &code, &params, Some(fingerprint));
         store.tested("storage", &id)
     })
     .await

@@ -51,6 +51,14 @@ The result stays next to the storage:
 | Red, "Fails" | The last test failed: the error says why, with a hint |
 | Grey, "Not checked" | Never tested with the settings saved now |
 
+For a storage reached through rclone (SFTP, FTP, WebDAV, the clouds), a server that cannot be
+reached is said so, with the address tried:
+
+- **does not answer**: nothing came back in 20 seconds. The server is off, or something on the
+  way, such as a firewall, drops the connection;
+- **refuses the connection**: nothing listens on that port, or a firewall refuses it;
+- **is not known**: the name is not found. Check how it is written, and the DNS.
+
 Changing the settings makes the dot grey again until the next test. Operators may test a
 storage; only admins change it.
 

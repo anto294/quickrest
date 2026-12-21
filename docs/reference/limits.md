@@ -116,6 +116,7 @@ Two kinds of default appear below:
 | Lists of files, changes of a comparison | the first 5,000 entries |
 | Snapshots read again from outside | within 6 hours, or at once with Read again |
 | A notification | 10 seconds; a health check ping's body up to 10,000 characters |
+| Test of a storage reached through rclone | the connection given up after 20 seconds; the whole test after a minute |
 | Missed runs made up | within a day |
 | The error passed to a failure hook | 2,000 characters |
 | Operations listed per request (API) | 1–500, default 100 |

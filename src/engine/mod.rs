@@ -1377,7 +1377,7 @@ impl Engine {
     async fn tested(&self, repo: &Repo, ok: bool, code: &str) {
         let store = Arc::clone(&self.store);
         let (id, code) = (repo.id.clone(), code.to_string());
-        let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, None)).await;
+        let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, &Value::Null, None)).await;
     }
 }
 

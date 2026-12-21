@@ -349,16 +349,21 @@ impl Store {
         fingerprint_of(&state.config, &state.vault, kind, id)
     }
 
-    /// Record the outcome of a test of a repository or storage, with the fingerprint it was made with (blocking).
-    pub fn record_test(&self, kind: &str, id: &str, ok: bool, code: &str, fingerprint: Option<String>) {
+    /// Record the outcome of a test of a repository or storage, with the values of its code's
+    /// placeholders (params, null for none) and the fingerprint it was made with (blocking).
+    pub fn record_test(&self, kind: &str, id: &str, ok: bool, code: &str, params: &Value, fingerprint: Option<String>) {
         let print = fingerprint.unwrap_or_else(|| self.fingerprint(kind, id));
         if !print.is_empty() {
-            let value = json!({"fingerprint": print, "ok": ok, "at": history::now(), "code": code});
+            let mut value = json!({"fingerprint": print, "ok": ok, "at": history::now(), "code": code});
+            if params.is_object() {
+                value["params"] = params.clone();
+            }
             let _ = self.history.set_meta(&format!("tested:{kind}:{id}"), &value.to_string());
         }
     }
 
-    /// The test state of a repository or storage: ok, failed or untested, with when and why (blocking).
+    /// The test state of a repository or storage: ok, failed or untested, with when and why
+    /// (its code, and the values of the code's placeholders when it has some) (blocking).
     pub fn tested(&self, kind: &str, id: &str) -> Value {
         let raw = self.history.get_meta(&format!("tested:{kind}:{id}")).ok().flatten();
         let value: Value = raw.and_then(|r| serde_json::from_str(&r).ok()).unwrap_or(Value::Null);
@@ -366,7 +371,11 @@ impl Store {
             return json!({"state": UNTESTED});
         }
         let ok = value.get("ok").and_then(Value::as_bool).unwrap_or(false);
-        json!({"state": if ok { TESTED_OK } else { TESTED_FAILED }, "at": value.get("at"), "code": value.get("code").and_then(Value::as_str).unwrap_or_default()})
+        let mut state = json!({"state": if ok { TESTED_OK } else { TESTED_FAILED }, "at": value.get("at"), "code": value.get("code").and_then(Value::as_str).unwrap_or_default()});
+        if let Some(params) = value.get("params").filter(|p| p.is_object()) {
+            state["params"] = params.clone();
+        }
+        state
     }
 
     /// The configuration for the page: no secret, only whether each is set; problems and test state of each item (blocking).
@@ -1440,8 +1449,8 @@ pub mod tests {
         let disk = local_storage(&store, dir.path(), "disk").await;
         let plan = plan_on(&store, dir.path(), &disk, "one", json!({})).await;
         assert_eq!(store.tested("repo", &plan.id)["state"], UNTESTED);
-        store.record_test("repo", &plan.id, true, "", None);
-        store.record_test("storage", &disk, true, "", None);
+        store.record_test("repo", &plan.id, true, "", &Value::Null, None);
+        store.record_test("storage", &disk, true, "", &Value::Null, None);
         assert_eq!(store.tested("repo", &plan.id)["state"], TESTED_OK);
         store.set_global_key("another-key-456").await.unwrap();
         assert_eq!(
@@ -1454,8 +1463,20 @@ pub mod tests {
             TESTED_OK,
             "the storage does not depend on keys"
         );
-        store.record_test("repo", &plan.id, false, "repo_missing", None);
+        store.record_test("repo", &plan.id, false, "repo_missing", &Value::Null, None);
         assert_eq!(store.tested("repo", &plan.id)["code"], "repo_missing");
+        assert!(store.tested("repo", &plan.id).get("params").is_none());
+        // The values of a failure's words are kept with it, and only with it.
+        let address = json!({"address": "192.0.2.1:22"});
+        store.record_test("storage", &disk, false, "storage_no_answer", &address, None);
+        let tested = store.tested("storage", &disk);
+        assert_eq!(
+            (tested["state"].clone(), tested["code"].clone(), tested["params"].clone()),
+            (json!(TESTED_FAILED), json!("storage_no_answer"), address)
+        );
+        assert_eq!(store.public()["storages"][0]["tested"]["params"]["address"], "192.0.2.1:22");
+        store.record_test("storage", &disk, true, "", &Value::Null, None);
+        assert!(store.tested("storage", &disk).get("params").is_none());
         let public = store.public();
         assert_eq!(public["repos"][0]["tested"]["state"], TESTED_FAILED);
         assert_eq!(public["storages"][0]["tested"]["state"], TESTED_OK);
