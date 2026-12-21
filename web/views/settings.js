@@ -524,6 +524,39 @@ function generalPane(pane) {
   pane.append(root);
 }
 
+// The recovery codes of the second factor, shown once when it is turned on: a sheet that
+// says whose they are and where they log in, to print, and the same as a text file.
+function showRecoveryCodes(codes) {
+  const account = (STATE.auth && STATE.auth.username) || "";
+  const address = location.host;
+  const made = new Date();
+  const title = t("security.recovery_sheet_title", { account, address });
+  const lines = [title, t("security.recovery_sheet_made", { time: when(made.getTime() / 1000) }), t("security.recovery_sheet_use")];
+  const url = URL.createObjectURL(new Blob([`${[...lines, "", ...codes].join("\n")}\n`], { type: "text/plain" }));
+  // A file name of letters, digits and dashes: quickrest-recovery-codes-<account>-<address>-<day>.txt.
+  const words = [account, address].map((part) => part.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")).filter(Boolean);
+  const name = `quickrest-recovery-codes-${[...words, made.toISOString().slice(0, 10)].join("-")}.txt`;
+  openDialog(t("security.recovery"), el("div", { class: "stack" },
+    banner("warning", t("security.recovery_help")),
+    el("div", { class: "kit-sheet" },
+      el("h3", { text: lines[0] }),
+      el("p", { class: "small muted", text: lines[1] }),
+      el("p", { class: "small", text: lines[2] }),
+      el("pre", { class: "log", text: codes.join("\n") })),
+    el("div", { class: "actions" },
+      el("a", { href: url, download: name, class: "button secondary" }, icon("download"), t("action.download")),
+      button(t("action.print"), () => window.print(), "secondary", "print"),
+      el("span", { class: "spacer" }),
+      button(t("action.done"), closeDialog, "", "check"))));
+  // Printed alone; the file's address is let go with the dialog.
+  const dialog = document.getElementById("dialog");
+  dialog.classList.add("printable");
+  dialog.addEventListener("close", () => {
+    dialog.classList.remove("printable");
+    URL.revokeObjectURL(url);
+  }, { once: true });
+}
+
 // The login: user name and password, and the second factor.
 function securityPane(pane) {
   const auth = STATE.auth || {};
@@ -566,7 +599,7 @@ function securityPane(pane) {
           return;
         }
         if (answer.data.recovery) {
-          openDialog(t("security.recovery"), el("div", { class: "stack" }, banner("warning", t("security.recovery_help")), el("pre", { class: "log", text: answer.data.recovery.join("\n") })));
+          showRecoveryCodes(answer.data.recovery);
         } else {
           closeDialog();
         }

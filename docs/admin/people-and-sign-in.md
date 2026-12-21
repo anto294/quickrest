@@ -59,7 +59,8 @@ factor.
 1. **Turn on**, then scan the QR code with an authenticator app (any TOTP app), or type the
    secret shown under it in the app.
 2. Type a code it shows, **Confirm and turn on**.
-3. Keep the **recovery codes**: each replaces a one-time code once. They are shown only now.
+3. Keep the **recovery codes**: each replaces a one-time code once. They are shown only now:
+   **Download** them as a text file or **Print** them, and keep them apart from the password.
 
 Turning it off needs your password and a code (or a recovery code).
 

@@ -3,6 +3,7 @@
 // Safari (the projects of playwright.config.js): nothing runs out of its box, and what beats
 // goes on beating when its row is drawn again. They come after the tests of "flow", whose
 // plan and snapshot they look at, and change nothing.
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test, expect } = require("@playwright/test");
@@ -32,6 +33,18 @@ async function answerWith(page, address, change) {
     change(data);
     return route.fulfill({ response, json: data });
   });
+}
+
+/** The one-time code of a base32 secret now, as an authenticator app makes it (RFC 6238: SHA-1, six digits, 30 seconds). */
+function oneTimeCode(secret) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bits = [...secret].map((letter) => alphabet.indexOf(letter).toString(2).padStart(5, "0")).join("");
+  const key = Buffer.from((bits.match(/.{8}/g) || []).map((byte) => parseInt(byte, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = crypto.createHmac("sha1", key).update(counter).digest();
+  const offset = mac[mac.length - 1] & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
 /** What runs out of its box, or of the screen, in words; what scrolls in its own box is fine. */
@@ -569,6 +582,62 @@ test("turning on the second factor shows a QR code to scan", async ({ page }) =>
   // The secret, to type by hand.
   await expect(dialog.getByRole("textbox", { name: "The secret, to type in the app" })).toHaveValue(answer.secret);
   expect(await overflows(page)).toEqual([]);
+});
+
+test("the recovery codes of the second factor are downloaded and printed", async ({ page }) => {
+  // The second factor is turned on, then off again with one of its recovery codes: these
+  // tests change nothing.
+  await logIn(page);
+  await page.goto("/#/settings/security");
+  const begun = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/totp") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "Turn on", exact: true }).click();
+  const { secret } = await (await begun).json();
+  const setup = page.getByRole("dialog", { name: "Second factor" });
+  await setup.getByLabel("Current password").fill("e2e-password-123");
+  await setup.getByLabel("One-time code").fill(oneTimeCode(secret));
+  const confirmed = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/totp/confirm"));
+  await setup.getByRole("button", { name: "Confirm and turn on" }).click();
+  const answer = await confirmed;
+  const codes = answer.ok() ? (await answer.json()).recovery : [];
+  try {
+    expect(codes).toHaveLength(8);
+    const sheet = page.getByRole("dialog", { name: "Recovery codes" });
+    await expect(sheet.getByRole("heading", { name: /^QuickRest recovery codes · e2e at localhost:\d+$/ })).toBeVisible();
+    await expect(sheet.locator("pre.log")).toHaveText(codes.join("\n"));
+    expect(await overflows(page)).toEqual([]);
+    // Downloaded: the sheet as a text file, named for whose codes they are.
+    const [file] = await Promise.all([page.waitForEvent("download"), sheet.getByRole("link", { name: "Download" }).click()]);
+    expect(file.suggestedFilename()).toMatch(/^quickrest-recovery-codes-e2e-localhost-\d+-\d{4}-\d{2}-\d{2}\.txt$/);
+    const text = fs.readFileSync(/** @type {string} */ (await file.path()), "utf8");
+    expect(text).toMatch(/^QuickRest recovery codes · e2e at localhost:\d+\nMade .+\nEach code works once, /);
+    expect(text.endsWith(`\n\n${codes.join("\n")}\n`)).toBe(true);
+    // Printed: the browser is asked to, and only the sheet goes on paper, black on white
+    // whatever the theme.
+    await page.evaluate(() => {
+      window.print = () => document.body.setAttribute("data-printed", "yes");
+    });
+    await sheet.getByRole("button", { name: "Print" }).click();
+    await expect(page.locator("body")).toHaveAttribute("data-printed", "yes");
+    await page.emulateMedia({ media: "print" });
+    await expect(sheet.locator("pre.log")).toBeVisible();
+    await expect(sheet.getByRole("button", { name: "Print" })).toBeHidden();
+    await expect(sheet.locator(".banner")).toBeHidden();
+    await expect(page.locator("#view")).toBeHidden();
+    const ink = await sheet.evaluate((node) => {
+      const codesStyle = getComputedStyle(/** @type {Element} */ (node.querySelector("pre.log")));
+      return { text: codesStyle.color, paper: getComputedStyle(node).backgroundColor };
+    });
+    expect(ink).toEqual({ text: "rgb(0, 0, 0)", paper: "rgb(255, 255, 255)" });
+    await page.emulateMedia({ media: null });
+  } finally {
+    if (codes.length) {
+      const off = await page.request.post("/api/v1/auth/totp/disable", {
+        data: { current: "e2e-password-123", code: codes[0] },
+        headers: { "X-Requested-With": "fetch" },
+      });
+      expect.soft(off.ok(), "the second factor is turned off again").toBe(true);
+    }
+  }
 });
 
 test("a sheet printed is black on white whatever the theme, every line of it", async ({ page }) => {

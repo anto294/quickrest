@@ -37,9 +37,9 @@ never changes them.
 ## 3. Turn on your second factor
 
 **Settings → My account → Second factor → Turn on**: scan the QR code with an authenticator app
-(or type the secret in it), type a code it shows, and keep the **recovery codes** somewhere
-safe (each replaces a code once; they are shown only then). A stolen password alone then does
-not log in.
+(or type the secret in it), type a code it shows, then download or print the **recovery codes**
+and keep them somewhere safe (each replaces a code once; they are shown only then). A stolen
+password alone then does not log in.
 
 ## 4. Set the global encryption key
 
