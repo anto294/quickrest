@@ -2289,6 +2289,20 @@ pub fn check_secret(value: &str) -> bool {
 }
 
 // ---------------------------
+//   secret_problem
+// ---------------------------
+/// The problem of a secret that cannot be kept (value: its text, None for another JSON
+/// value; limit: its longest length). One of more than one line has a code of its own: the
+/// way out is to put it on one line, not to make it shorter.
+pub fn secret_problem(field: &str, value: Option<&str>, limit: usize) -> Problem {
+    if value.is_some_and(text::multiline) {
+        Problem::new(field, "secret_multiline", Value::Null)
+    } else {
+        Problem::new(field, "secret_invalid", json!({"limit": limit}))
+    }
+}
+
+// ---------------------------
 //   from_json
 // ---------------------------
 /// Read config.json, checking the form of every value but not the roots or the hooks (see plan_from_json).

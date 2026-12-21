@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Fixed
+
+- A secret with a line break in it was refused as if it were too long ("Not a valid secret (at most 16384 characters)"). It is now told to go on one line (`secret_multiline` in the API), wherever it is given: a storage, a plan's own key, the email password, a copy or a recovery bundle brought in. The message of an email password not taken showed `{limit}` instead of its limit.
+
 ## [0.3.9] - 2026-12-17
 
 ### Added

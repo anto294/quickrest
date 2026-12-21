@@ -390,11 +390,12 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
     };
     let password = data.get("password").and_then(Value::as_str).unwrap_or_default();
     if password.is_empty() || !crate::config::check_secret(password) {
-        return error_with(
-            400,
-            "invalid_config",
-            &json!([{"field": "password", "code": if password.is_empty() { "required" } else { "secret_invalid" }, "params": {"limit": crate::config::MAX_SECRET}}]),
-        );
+        let problem = if password.is_empty() {
+            crate::config::Problem::new("password", "required", Value::Null)
+        } else {
+            crate::config::secret_problem("password", Some(password), crate::config::MAX_SECRET)
+        };
+        return error_with(400, "invalid_config", &json!([problem]));
     }
     let url = storage.repo_url(&path);
     // A folder that is a plan's repository already is not imported twice.

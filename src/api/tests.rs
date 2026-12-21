@@ -1711,6 +1711,20 @@ async fn imports_a_repository() {
         (status, parsed(&body)["problems"][0]["code"].clone()),
         (400, json!("required"))
     );
+    // A password of more than one line is said as such, one too long with its limit.
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "old-secret\n")).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (400, json!("secret_multiline"))
+    );
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", &"x".repeat(5000))).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0].clone()),
+        (
+            400,
+            json!({"field": "password", "code": "secret_invalid", "params": {"limit": crate::config::MAX_SECRET}})
+        )
+    );
     let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "wrong")).await;
     assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("repo_wrong_password")));
     let (status, _, body) = call(socket, "POST", &probe, &[], &ask("nothing", "old-secret")).await;

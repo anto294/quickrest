@@ -22,7 +22,7 @@ use sha2::{Digest, Sha256};
 
 use crate::config::{
     self, Config, MAX_RCLONE_SECRET, MAX_SECRET, Plan, Problem, Repo, Roots, STORAGE_KINDS, Settings, Storage,
-    check_rclone_secret, check_secret, check_web_url,
+    check_rclone_secret, check_secret, check_web_url, secret_problem,
 };
 use crate::history::{self, History};
 use crate::paths;
@@ -643,14 +643,14 @@ impl Store {
         // Its secrets come in whole: checked as the page checks each one, nothing saved otherwise.
         let mut refused = brought_secrets_problems(&restored, &bundle["secrets"]);
         if !check_secret(global_key) {
-            refused.push(Problem::new("key", "secret_invalid", json!({"limit": MAX_SECRET})));
+            refused.push(secret_problem("key", Some(global_key), MAX_SECRET));
         }
         for (id, key) in own_keys {
             if !check_secret(key) {
-                refused.push(Problem::new(
+                refused.push(secret_problem(
                     &format!("keys.{}", crate::text::clip(id, 64)),
-                    "secret_invalid",
-                    json!({"limit": MAX_SECRET}),
+                    Some(key),
+                    MAX_SECRET,
                 ));
             }
         }
@@ -1014,8 +1014,8 @@ impl Store {
         let email_password = match data.get("email_password") {
             None | Some(Value::Null) => None,
             Some(Value::String(password)) if check_secret(password) => Some(password.clone()),
-            Some(_) => {
-                problems.push(Problem::new("email_password", "secret_invalid", Value::Null));
+            Some(other) => {
+                problems.push(secret_problem("email_password", other.as_str(), MAX_SECRET));
                 None
             }
         };
@@ -1091,22 +1091,22 @@ fn brought_secrets_problems(config: &Config, secrets: &Value) -> Vec<Problem> {
     while let Some((at, value)) = waiting.pop() {
         match value {
             Value::String(text) if !check_rclone_secret(text) => {
-                problems.push(Problem::new(
-                    &crate::text::clip(&at, 200),
-                    "secret_invalid",
-                    json!({"limit": MAX_RCLONE_SECRET}),
-                ));
+                problems.push(secret_problem(&crate::text::clip(&at, 200), Some(text), MAX_RCLONE_SECRET));
             }
             Value::Object(map) => waiting.extend(map.iter().map(|(key, inner)| (format!("{at}.{key}"), inner))),
             Value::Array(items) => waiting.extend(items.iter().map(|inner| (format!("{at}[]"), inner))),
             _ => {}
         }
     }
-    // The secrets of a storage that is not rclone's, as the page: MAX_SECRET.
+    // The secrets of a storage that is not rclone's, as the page: MAX_SECRET (those refused
+    // above are not said twice).
     for (id, values) in secrets["storages"].as_object().into_iter().flatten() {
         let rclone = config.storage(id).is_none_or(|s| s.kind == "rclone");
         for (name, value) in values.as_object().into_iter().flatten() {
-            if value.as_str().is_some_and(|text| !rclone && !check_secret(text)) {
+            if value
+                .as_str()
+                .is_some_and(|text| !rclone && check_rclone_secret(text) && !check_secret(text))
+            {
                 problems.push(Problem::new(
                     &format!(
                         "secrets.storages.{}.{}",
@@ -1167,10 +1167,10 @@ fn secret_values(data: &Value, rclone: bool) -> (BTreeMap<String, Option<String>
                 if ok {
                     values.insert(name.clone(), value.as_str().map(str::to_string));
                 } else {
-                    problems.push(Problem::new(
+                    problems.push(secret_problem(
                         &format!("secrets.{}", crate::text::clip(name, 64)),
-                        "secret_invalid",
-                        json!({"limit": limit}),
+                        value.as_str(),
+                        limit,
                     ));
                 }
             }
@@ -1208,11 +1208,7 @@ fn plan_keys(plan: &Plan, old: Option<&Plan>, data: &Value, vault: &Vault) -> (B
                     keys.insert(repo_id.to_string(), text.clone());
                 }
                 None | Some(Value::Null) => problems.push(Problem::new(&format!("{prefix}password"), "required", Value::Null)),
-                Some(_) => problems.push(Problem::new(
-                    &format!("{prefix}password"),
-                    "secret_invalid",
-                    json!({"limit": MAX_SECRET}),
-                )),
+                Some(other) => problems.push(secret_problem(&format!("{prefix}password"), other.as_str(), MAX_SECRET)),
             },
             Some(_) | None => {}
         }
@@ -1517,7 +1513,7 @@ pub mod tests {
                     .await
                     .unwrap_err()
             ),
-            vec!["secret_invalid"]
+            vec!["secret_multiline"]
         );
         assert_eq!(
             codes(
@@ -1688,7 +1684,7 @@ pub mod tests {
         document["secrets"]["storages"]["s1"] = json!({"key_pem": "ok\nssh = /bin/sh"});
         let fresh = store_in(&dir.path().join("b"));
         let found = codes(fresh.replace_state(&document).await.unwrap_err());
-        assert!(found.contains(&"secret_invalid".to_string()), "{found:?}");
+        assert!(found.contains(&"secret_multiline".to_string()), "{found:?}");
         assert!(fresh.vault().export()["storages"]["s1"].is_null());
         // A notification address of another scheme is refused the same way.
         let mut document = store.state_document("h", "manual");
@@ -1705,14 +1701,85 @@ pub mod tests {
         let mut bundle = crate::recovery::bundle(&good.config(), &good.vault(), "h");
         bundle["secrets"]["storages"][&disk] = json!({"pass": "a\nssh = x"});
         let into = store_in(&dir.path().join("e"));
-        assert!(
-            codes(
-                into.restore_bundle(&bundle, "ok\nnope", &BTreeMap::new(), false)
-                    .await
-                    .unwrap_err()
-            )
-            .iter()
-            .all(|c| c == "secret_invalid")
+        let own = BTreeMap::from([("r1".to_string(), "a\nb".to_string())]);
+        // Each said once: the storage's secret, the global key, the own key.
+        assert_eq!(
+            codes(into.restore_bundle(&bundle, "ok\nnope", &own, false).await.unwrap_err()),
+            vec!["secret_multiline"; 3]
+        );
+        // A storage's secret that is only too long is said as too long, with its limit.
+        let mut document = good.state_document("h", "manual");
+        document["secrets"]["storages"][&disk] = json!({"pass": "x".repeat(MAX_SECRET + 1)});
+        assert_eq!(
+            refused(store_in(&dir.path().join("f")).replace_state(&document).await.unwrap_err()),
+            vec![(
+                format!("secrets.storages.{disk}.pass"),
+                "secret_invalid".into(),
+                Some(json!(MAX_SECRET))
+            )]
+        );
+    }
+
+    /// The problems of an error: field, code and the limit said, if any.
+    fn refused(err: StoreError) -> Vec<(String, String, Option<Value>)> {
+        match err {
+            StoreError::Invalid(_, _, problems) => problems
+                .into_iter()
+                .map(|p| (p.field, p.code, p.params.get("limit").cloned()))
+                .collect(),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// A secret of more than one line is refused with a code of its own wherever it is given,
+    /// since the way out is one line and not a shorter text; one too long keeps its limit.
+    #[tokio::test]
+    async fn a_secret_of_more_than_one_line_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let multiline = |field: &str| vec![(field.to_string(), "secret_multiline".to_string(), None)];
+        // A storage's secret, rclone's or a REST server's, as the page and the API give it.
+        for (data, field) in [
+            (
+                json!({"name": "x", "kind": "rclone", "rclone_type": "drive", "secrets": {"token": "a\r\nb"}}),
+                "secrets.token",
+            ),
+            (
+                json!({"name": "x", "kind": "rest", "location": "https://b.lan:8000", "secrets": {"RESTIC_REST_PASSWORD": "pw\n"}}),
+                "secrets.RESTIC_REST_PASSWORD",
+            ),
+        ] {
+            assert_eq!(refused(store.save_storage(None, &data).await.unwrap_err()), multiline(field));
+        }
+        let long = json!({"name": "x", "kind": "rclone", "rclone_type": "drive", "secrets": {"token": "x".repeat(MAX_RCLONE_SECRET + 1)}});
+        assert_eq!(
+            refused(store.save_storage(None, &long).await.unwrap_err()),
+            vec![(
+                "secrets.token".into(),
+                "secret_invalid".into(),
+                Some(json!(MAX_RCLONE_SECRET))
+            )]
+        );
+        // A plan's own key.
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        store.set_global_key("global-key-123").await.unwrap();
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        let plan =
+            json!({"name": "One", "storage": disk, "path": "one", "paths": [data], "own_key": true, "password": "own\nkey"});
+        assert_eq!(
+            refused(store.save_plan(None, &plan).await.unwrap_err()),
+            multiline("password")
+        );
+        // The email password, whose limit the page is told as well.
+        let mut email = json!({"notify_format": "email", "email_host": "mail.example.com", "email_from": "q@example.com", "email_to": ["me@example.com"], "email_password": "a\u{2028}b"});
+        assert_eq!(
+            refused(store.save_settings(&email).await.unwrap_err()),
+            multiline("email_password")
+        );
+        email["email_password"] = json!(5);
+        assert_eq!(
+            refused(store.save_settings(&email).await.unwrap_err()),
+            vec![("email_password".into(), "secret_invalid".into(), Some(json!(MAX_SECRET)))]
         );
     }
 

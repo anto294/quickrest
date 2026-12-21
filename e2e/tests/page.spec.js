@@ -456,3 +456,22 @@ test("a newer release comes with the command of the program that installed this 
     expect(await overflows(page)).toEqual([]);
   }
 });
+
+test("a secret of more than one line is told to go on one line, not to be shorter", async ({ page }) => {
+  // The advanced options shown, as to an admin who chose them; the server saves nothing.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^Google Drive/ }).click();
+  await panel.getByText(/^Advanced options/).click();
+  // A service account's file as Google gives it: on several lines.
+  await panel.getByLabel("service account credentials").fill('{\n  "type": "service_account",\n  "project_id": "e2e"\n}\n');
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  const said = panel.locator('[data-field="secrets.service_account_credentials"] .field-error');
+  await expect(said).toHaveText("Put it on one line: a secret cannot hold a line break.");
+  await expect(panel.getByRole("button", { name: "Save and test" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+});
