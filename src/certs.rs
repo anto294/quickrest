@@ -28,7 +28,8 @@ pub const MAX_PEM: usize = 64 * 1024;
 pub const MAX_CERTS: usize = 10;
 /// The folder of the files, in the configuration folder.
 const CERTS_DIR: &str = "certs";
-/// How long taking or checking a server's certificate may take.
+/// How long the TLS handshake that takes or checks a server's certificate may take, once
+/// connected (the connection has the limit of reach::connect).
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Where the system's bundle of certificate authorities is, the first found (as Go looks).
 const SYSTEM_BUNDLES: &[&str] = &[
@@ -426,31 +427,26 @@ fn host_and_port(address: &str) -> Result<(String, u16), &'static str> {
 // ---------------------------
 //   handshake
 // ---------------------------
-/// Make a TLS handshake with the server of address under config: the code and text of its failure.
+/// Make a TLS handshake with the server of address under config: the code and text of its
+/// failure (reach::connect's when there is no connection).
 async fn handshake(address: &str, config: Arc<rustls::ClientConfig>) -> Result<(), (String, String)> {
     let (host, port) = host_and_port(address).map_err(|code| (code.to_string(), String::new()))?;
     let name = ServerName::try_from(host.clone()).map_err(|_| ("location_invalid".to_string(), String::new()))?;
-    let work = async {
-        let stream = tokio::net::TcpStream::connect((host.as_str(), port))
-            .await
-            .map_err(|err| ("storage_unreachable".to_string(), err.to_string()))?;
-        tokio_rustls::TlsConnector::from(config)
-            .connect(name, stream)
-            .await
-            .map(drop)
-            .map_err(|err| {
-                let text = err.to_string();
-                let code = if text.contains("certificate") {
-                    "cert_untrusted"
-                } else {
-                    "tls_failed"
-                };
-                (code.to_string(), text)
-            })
-    };
-    tokio::time::timeout(TIMEOUT, work)
-        .await
-        .unwrap_or_else(|_| Err(("test_timeout".into(), String::new())))
+    let stream = crate::reach::connect(&host, port).await?;
+    let work = tokio_rustls::TlsConnector::from(config).connect(name, stream);
+    match tokio::time::timeout(TIMEOUT, work).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(err)) => {
+            let text = err.to_string();
+            let code = if text.contains("certificate") {
+                "cert_untrusted"
+            } else {
+                "tls_failed"
+            };
+            Err((code.to_string(), text))
+        }
+        Err(_) => Err(("test_timeout".into(), String::new())),
+    }
 }
 
 // ---------------------------
@@ -683,6 +679,6 @@ pub(crate) mod tests {
 
         assert_eq!(fetch("http://localhost:1/").await.unwrap_err().0, "cert_needs_https");
         assert_eq!(fetch("nothing").await.unwrap_err().0, "location_invalid");
-        assert_eq!(check("https://127.0.0.1:1/", "").await.unwrap_err().0, "storage_unreachable");
+        assert_eq!(check("https://127.0.0.1:1/", "").await.unwrap_err().0, crate::reach::REFUSED);
     }
 }

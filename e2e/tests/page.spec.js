@@ -600,6 +600,34 @@ test("a server that refuses the connection is said so, with its address", async 
   }
 });
 
+test("a REST server that refuses the connection is said so too, with its address", async ({ page }) => {
+  // As above, without rclone: QuickRest connects to a REST server itself.
+  const made = [];
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^REST server/ }).click();
+  await panel.getByLabel("Address", { exact: true }).fill("http://127.0.0.1:1/");
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  try {
+    await expect(panel.getByText("Cannot connect: The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.")).toBeVisible();
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});
+
 test("turning on the second factor shows a QR code to scan", async ({ page }) => {
   // Nothing is turned on: the dialog is left before a code is confirmed, and the secret
   // shown is never in force.

@@ -51,8 +51,8 @@ The result stays next to the storage:
 | Red, "Fails" | The last test failed: the error says why, with a hint |
 | Grey, "Not checked" | Never tested with the settings saved now |
 
-For a storage reached through rclone (SFTP, FTP, WebDAV, the clouds), a server that cannot be
-reached is said so, with the address tried:
+For a storage on a server (a REST server, or SFTP, FTP, WebDAV and the clouds through
+rclone), a server that cannot be reached is said so, with the address tried:
 
 - **does not answer**: nothing came back in 20 seconds. The server is off, or something on the
   way, such as a firewall, drops the connection;

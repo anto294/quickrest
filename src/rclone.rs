@@ -63,8 +63,9 @@ const XSALSA_NONCE: usize = 24;
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
 /// How long the test of a storage waits for its server to take the connection: one that
 /// never answers (its packets dropped on the way) is said so in this long, not after
-/// rclone's minute, which RUN_TIMEOUT would cut first.
-const TEST_CONNECT_TIMEOUT: &str = "--contimeout=20s";
+/// rclone's minute, which RUN_TIMEOUT would cut first. The limit of QuickRest's own
+/// connections (reach::CONNECT_TIMEOUT).
+pub(crate) const TEST_CONNECT_TIMEOUT: &str = "--contimeout=20s";
 /// The name of the OAuth token option.
 pub const TOKEN: &str = "token";
 /// The output of rclone kept at most.

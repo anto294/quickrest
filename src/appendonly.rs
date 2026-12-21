@@ -14,7 +14,8 @@ use hyper_util::rt::TokioIo;
 use rustls::pki_types::ServerName;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-/// The longest the question takes, connection and TLS included.
+/// The longest the question takes once connected, TLS included (the connection has the limit
+/// of reach::connect).
 const TIMEOUT: Duration = Duration::from_secs(15);
 
 // ---------------------------
@@ -67,10 +68,8 @@ pub async fn probe(location: &str, pem: &str, login: &Login) -> Result<bool, (St
         request = request.header(header::AUTHORIZATION, format!("Basic {pair}"));
     }
     let request = request.body(Empty::<bytes::Bytes>::new()).map_err(|_| invalid())?;
+    let stream = crate::reach::connect(&bare_host, port).await?;
     let work = async {
-        let stream = tokio::net::TcpStream::connect((bare_host.as_str(), port))
-            .await
-            .map_err(|err| ("storage_unreachable".to_string(), err.to_string()))?;
         if https {
             let server = ServerName::try_from(bare_host.clone()).map_err(|_| invalid())?;
             let config: Arc<rustls::ClientConfig> = crate::certs::client_config(pem)?;
@@ -184,7 +183,7 @@ pub(crate) mod tests {
         assert_eq!(probe("ftp://x/", "", &login).await.unwrap_err().0, "location_invalid");
         assert_eq!(
             probe("http://127.0.0.1:1/", "", &login).await.unwrap_err().0,
-            "storage_unreachable"
+            crate::reach::REFUSED
         );
     }
 

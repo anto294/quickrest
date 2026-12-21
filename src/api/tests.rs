@@ -2401,6 +2401,31 @@ async fn a_storage_out_of_reach_says_why_and_where() {
             json!({"address": "nohost.lan"})
         )
     );
+    // A REST server, over http or https: the same, without rclone.
+    for (name, location, code, address) in [
+        ("Rest", "http://127.0.0.1:1/", "storage_refused", "127.0.0.1:1"),
+        ("Rest tls", "https://127.0.0.1:1/", "storage_refused", "127.0.0.1:1"),
+        (
+            "Rest named",
+            "http://nothing-here.invalid:8000/",
+            "storage_host_unknown",
+            "nothing-here.invalid",
+        ),
+    ] {
+        let document = json!({"name": name, "kind": "rest", "location": location});
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let expected = (json!("failed"), json!(code), json!({"address": address}));
+        assert_eq!(said(&parsed(&body)["tested"]), expected, "{location}");
+    }
+    // So does the fetch of a server's certificate, with what the system said.
+    let asked = json!({"address": "https://127.0.0.1:1/"}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/certificates", &[], &asked).await;
+    let body = parsed(&body);
+    assert_eq!((status, body["error"].as_str()), (502, Some("storage_refused")), "{body}");
+    assert_eq!(body["params"]["address"], "127.0.0.1:1");
+    assert!(body["params"]["text"].as_str().unwrap().contains("refused"), "{body}");
+    assert_eq!(body["problems"][0]["params"], body["params"]);
 }
 
 #[tokio::test]
