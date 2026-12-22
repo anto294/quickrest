@@ -60,11 +60,14 @@ function canPutBack(repo, path) {
 // list that follows what is typed in input once shown.
 function restoreFolderPicker(input) {
   const list = el("div", { class: "folder-picker", hidden: true });
+  // Which folder was asked for last: the answer for one before it, come late, is not shown.
+  let latest = 0;
   const show = async (path) => {
+    const mine = latest += 1;
     const answer = path ? await api("GET", `/api/v1/restore/folders?path=${encodeURIComponent(path)}`) : { ok: false };
     // Nothing typed, or a folder that is not there yet (it will be made): the roots instead.
     const data = answer.ok ? answer.data : (await api("GET", "/api/v1/restore/folders")).data;
-    if (!data || !data.folders) return;
+    if (mine !== latest || !data || !data.folders) return;
     const at = data.path || "";
     const open = (folder) => {
       input.value = folder;

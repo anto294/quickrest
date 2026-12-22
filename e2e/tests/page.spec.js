@@ -972,6 +972,61 @@ test("a menu shows over the page's messages, and stays until it is closed", asyn
   await expect(page.getByRole("dialog", { name: "Key of Documents" })).toBeVisible();
 });
 
+test("a part of the settings that is read late does not show under the next one", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  /** @type {() => void} */
+  let go = () => {};
+  const held = new Promise((resolve) => (go = () => resolve(undefined)));
+  await page.route("**/api/v1/system", async (route) => {
+    await held;
+    return route.continue();
+  });
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  const parts = page.locator(".settings-menu");
+  const body = page.locator(".settings-body");
+  await expect(body.getByRole("button", { name: "Show the recovery kit" })).toBeVisible();
+  await parts.getByRole("button", { name: "System", exact: true }).click();
+  await parts.getByRole("button", { name: "Keys and recovery", exact: true }).click();
+  await expect(body.getByRole("button", { name: "Show the recovery kit" })).toBeVisible();
+  const before = await body.innerText();
+  const answered = page.waitForResponse("**/api/v1/system");
+  go();
+  await (await answered).finished();
+  await twoStatuses(page);
+  expect(await body.innerText()).toBe(before);
+});
+
+test("the snapshots read late are not shown as another repository's", async ({ page }) => {
+  // The plan with a copy, whose list comes at once; the main repository's comes late.
+  await answerWith(page, "/api/v1/config", (config) => {
+    const main = config.repos[0];
+    config.repos.push({ ...main, id: "copy0001", name: "The copy", url: "/a/copy" });
+  });
+  /** @type {() => void} */
+  let go = () => {};
+  const held = new Promise((resolve) => (go = () => resolve(undefined)));
+  const one = (id) => ({ at: 1, snapshots: [{ id: id.repeat(64), short_id: id.repeat(8), time: "2026-01-02T03:04:05Z", plan: null, summary: null }] });
+  await page.route("**/api/v1/repos/*/snapshots?*", async (route) => {
+    if (route.request().url().includes("copy0001")) return route.fulfill({ json: one("c") });
+    await held;
+    return route.fulfill({ json: one("a") });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByLabel("Repository", { exact: true }).selectOption("The copy");
+  const list = page.locator(".tabpane");
+  await expect(list).toContainText("cccccccc");
+  const answered = page.waitForResponse((r) => r.url().includes("/snapshots?") && !r.url().includes("copy0001"));
+  go();
+  await (await answered).finished();
+  await twoStatuses(page);
+  await expect(list).toContainText("cccccccc");
+  await expect(list).not.toContainText("aaaaaaaa");
+});
+
 test("a new key is shown even when the page cannot be read again after it", async ({ page }) => {
   await logIn(page);
   await openPlan(page);

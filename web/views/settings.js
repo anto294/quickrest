@@ -1605,7 +1605,7 @@ const SETTINGS_FORMS = ["notifications"];
 function settingsPage(list, chosen, find = "") {
   const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
   const head = el("div", { class: "settings-head" });
-  const body = el("div", { class: "settings-body" });
+  let body = el("div", { class: "settings-body" });
   const page = el("section", { class: "card settings-page" });
   const show = async (key, words = "") => {
     const [, iconName, pane] = list.find(([k]) => k === key);
@@ -1623,8 +1623,13 @@ function settingsPage(list, chosen, find = "") {
     page.classList.toggle("form-part", SETTINGS_FORMS.includes(key));
     clear(head).append(el("h2", {}, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })), el("p", { class: "muted", text: t(`settings.about_${key}`) }));
     STATE.pageLabel = `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`;
-    await pane(clear(body));
-    if (words) findSetting(body, words);
+    // Each part in a box of its own: one still reading from the API when another is chosen
+    // then writes into a box no longer in the page, not under the other.
+    const part = el("div", { class: "settings-body" });
+    body.replaceWith(part);
+    body = part;
+    await pane(part);
+    if (words) findSetting(part, words);
   };
   const sections = [...new Set(list.map(([, , , section]) => section))];
   for (const section of sections) {

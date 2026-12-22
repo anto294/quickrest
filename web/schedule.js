@@ -317,11 +317,14 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
   return box;
 }
 
-// Fill list with the next runs of an expression, or its error.
+// Fill list with the next runs of an expression, or its error. The answer for an expression
+// changed meanwhile is not shown.
 async function nextRuns(cron, list) {
   clear(list);
+  list.dataset.cron = cron;
   if (!cron) return;
   const answer = await api("GET", `/api/v1/cron?expr=${encodeURIComponent(cron)}`);
+  if (list.dataset.cron !== cron) return;
   clear(list);
   if (!answer.ok) {
     list.append(el("li", { class: "error", text: t(`error.${answer.data.error}`, answer.data.params || {}) }));
