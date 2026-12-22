@@ -106,7 +106,7 @@ function warnPlainHttp() {
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
   if (location.protocol !== "http:" || loopback) return;
   const link = document.getElementById("plain-http-link");
-  link.href = `https://${location.host}${location.pathname}${location.search}`;
+  link.href = `https://${location.host}${location.pathname}${location.search}${askedPage()}`;
   document.getElementById("plain-http").hidden = false;
 }
 

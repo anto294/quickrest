@@ -37,6 +37,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Answers that came late were shown in the wrong place: the snapshots of one repository under the name of another chosen meanwhile, a part of the settings under the next one, the next runs of a schedule already changed.
 - The menus of the page close with Escape, move with the arrow keys, and are no longer covered by a message.
 - The notice that snapshots wait to be deleted showed over their own list, in **Settings → Safeguards**, and not in **General**.
+- The login page's link to HTTPS led to the dashboard, not to the page asked for.
 - When the retention of a plan's own repository failed, the copies to the other storages were not made. They are now made all the same, and the operation still ends as failed.
 - A hook that wrote a line of more than 64 KiB to its error output had that output closed, and could fail for it. The line is now skipped, and said in the log. What a hook writes to its error output is logged as it comes, not all at the end.
 - When restic wrote on its two outputs at the same moment, a line could be read cut, and what it said was lost: a backup's figures, an entry of a folder.

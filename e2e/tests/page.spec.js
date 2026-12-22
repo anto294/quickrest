@@ -1201,6 +1201,16 @@ test("the first setup says how long a password may be", async ({ page }) => {
   await expect(page.locator("#login-error")).toHaveText("A password has between 8 and 256 characters.");
 });
 
+test("the link to HTTPS of the login leads to the page asked for", async ({ page, baseURL }) => {
+  // Plain HTTP on a name that is not this machine's: the pages are those of the server under test.
+  await page.route("http://quickrest.test/**", async (route) => {
+    const url = route.request().url().replace("http://quickrest.test", /** @type {string} */ (baseURL));
+    return route.fulfill({ response: await route.fetch({ url }) });
+  });
+  await page.goto("http://quickrest.test/login#/plans/abcd1234/runs");
+  await expect(page.getByRole("link", { name: "Use HTTPS" })).toHaveAttribute("href", "https://quickrest.test/login#/plans/abcd1234/runs");
+});
+
 test("the notice that snapshots wait to be deleted does not show over their list", async ({ page }) => {
   await answerWith(page, "/api/v1/status", (status) => {
     status.deletions = { waiting: 2, next: Math.floor(Date.now() / 1000) + 3600 };
