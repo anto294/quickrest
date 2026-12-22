@@ -20,8 +20,8 @@ trap 'rm -rf "$work"' EXIT
 failed=0
 said=""
 
-# Make an extracted release in $work/VERSION, whose program runs (good), ends at once (bad) or
-# is not even a program of this machine (alien).
+# Make an extracted release in $work/VERSION, whose program runs (good), ends at once (bad), is
+# not even a program of this machine (alien) or takes a while to say its version (slow).
 release() {
     tree="$work/$1"
     rm -rf "$tree"
@@ -33,9 +33,11 @@ release() {
         good) run="sleep 1; echo 'FIRST SETUP: enter this setup code: code-of-$1'; exec sleep infinity" ;;
         bad) run='exit 1' ;;
         alien) run='' ;;
+        slow) run='' ;;
     esac
     cat > "$tree/quickrest" <<PROGRAM
 #!/bin/sh
+[ $2 != slow ] || sleep 3
 [ "\${1:-}" != --version ] || { echo "quickrest $1"; exit 0; }
 $run
 PROGRAM
@@ -134,6 +136,18 @@ check "...and no half file" test -z "$(find /opt/quickrest -name '*.new')"
 install_it refused 1.3.0
 check "a program that does not run here is refused" says "does not run on this machine"
 check "...and the old version still runs" active
+check "......the same" version_is 1.1.0
+
+# Stopped halfway, while the new program says its version: as with Ctrl+C.
+release 1.4.0 slow
+"$work/1.4.0/install.sh" >/dev/null 2>&1 &
+installing=$!
+sleep 1
+check "a new program is put beside the old one" test -e /opt/quickrest/bin/quickrest.new
+kill -TERM "$installing"
+wait "$installing" || true
+check "an install stopped halfway leaves nothing beside the old version" test -z "$(find /opt/quickrest -name '*.new')"
+check "...which still runs" active
 check "......the same" version_is 1.1.0
 
 install_it refused 1.2.0

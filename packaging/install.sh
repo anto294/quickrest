@@ -100,6 +100,8 @@ old=""
 # New files beside the old ones, renamed only when all are there and the program runs: until
 # then the old version is whole, and its service is not touched.
 trap 'rm -f "$PREFIX"/bin/*.new "$PREFIX"/libexec/*.new "$LOGROTATE.new" "$UNIT.new"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 install -d -m 0755 "$PREFIX" "$PREFIX/bin" "$PREFIX/libexec"
 install -m 0755 "$HERE/quickrest" "$PREFIX/bin/quickrest.new"
 new=$(version_of "$PREFIX/bin/quickrest.new") || new=""
