@@ -115,12 +115,21 @@ async function twoStatuses(page) {
   for (let turn = 0; turn < 2; turn += 1) await page.waitForResponse("**/api/v1/status");
 }
 
+/** The names of values left in the texts of the page ("{address}"): their value was not given. */
+function placeholders(page) {
+  return page.evaluate(() => document.body.innerText.match(/\{[a-z_]+\}/g) || []);
+}
+
 /** Open the page of the plan the "flow" tests made. */
 async function openPlan(page) {
   await page.goto("/#/plans");
   await page.getByText("Documents", { exact: true }).first().click();
   await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
 }
+
+test.afterEach(async ({ page }) => {
+  expect(await placeholders(page), "texts whose values were not given").toEqual([]);
+});
 
 test("no page runs out of the screen", async ({ page }) => {
   await logIn(page);
@@ -130,6 +139,7 @@ test("no page runs out of the screen", async ({ page }) => {
     await expect(page.locator("#view > *").first()).toBeVisible();
     await expect(page.locator("#view .skeleton")).toHaveCount(0);
     expect(await overflows(page), `#/${name}`).toEqual([]);
+    expect(await placeholders(page), `#/${name}`).toEqual([]);
   }
 });
 
@@ -674,6 +684,32 @@ test("a server that refuses the connection is said so, with its address, and its
   }
 });
 
+test("an error with the system's words is said once, with them", async ({ page }) => {
+  // Nothing is saved. The host key of a server that is not there: the core's own answer.
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^SSH\/SFTP/ }).click();
+  await panel.getByLabel("host *").fill("127.0.0.1");
+  await panel.getByLabel("port").fill("1");
+  await panel.getByRole("button", { name: "Get it from the server" }).click();
+  const refused = "The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.";
+  const part = panel.locator('[data-field="options.host_keys"]');
+  await expect(part.getByText(refused)).toHaveText(`${refused} (Connection refused (os error 111))`);
+  // Below the form too; a problem that says something else keeps its own line.
+  const problems = [
+    { field: "", code: "host_key_none", params: { text: "words of the server" } },
+    { field: "nowhere", code: "password_too_short", params: { min: 8, max: 256 } },
+  ];
+  await page.route("**/api/v1/storages", (route) => (route.request().method() === "POST" ? route.fulfill({ status: 502, json: { error: "host_key_none", problems } }) : route.continue()));
+  const texts = await (await page.request.get("/static/i18n/en.json")).json();
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  const lengths = texts["error.password_too_short"].replace("{min}", "8").replace("{max}", "256");
+  const said = panel.locator("p.error").filter({ hasText: "words of the server" });
+  await expect(said).toHaveText(`${texts["error.host_key_none"]} (words of the server)\nnowhere: ${lengths}`, { useInnerText: true });
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("a REST server that refuses the connection is said so too, with its address", async ({ page }) => {
   // As above, without rclone: QuickRest connects to a REST server itself.
   const made = [];
@@ -1047,6 +1083,14 @@ test("a new key is shown even when the page cannot be read again after it", asyn
   await dialog.getByRole("button", { name: "Change the key" }).click();
   await expect(page.locator("dialog[open] input.key-shown")).toHaveValue(key);
   await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a storage tested by hand says which address does not answer", async ({ page }) => {
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.locator("article.storage").first().getByRole("button", { name: "Test", exact: true }).click();
+  await expect(page.locator("#toasts")).toContainText("The server refuses the connection at nas.example:22:");
 });
 
 test("a recovery code can be typed on a phone, at the login and where the password is asked again", async ({ page }) => {

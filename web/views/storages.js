@@ -716,7 +716,7 @@ async function testStorage(storage) {
     return;
   }
   const ok = answer.ok && answer.data.state === "ok";
-  toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`) }), ok ? "ok" : "error");
+  toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${answer.data.code || answer.data.error || "unknown"}`, answer.data.params || {}) }), ok ? "ok" : "error");
   await refresh();
 }
 

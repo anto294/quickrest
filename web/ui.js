@@ -260,12 +260,15 @@ async function apiOnce(method, path, body, headers = {}) {
   return { ok: response.ok, status: response.status, data };
 }
 
-// The text of an error answer: its code, then each problem of a field.
-function errorText(data) {
-  const lines = [t(`error.${data.error || "unknown"}`, data.params || {})];
-  for (const problem of data.problems || []) {
-    lines.push(problemText(problem));
-  }
+// The text of an error answer: its code, then the problems given (all of them, or those with
+// no field of the form to stand next to). A problem of no field with the code of the answer is
+// the same error, with what the server or the system said of it: it is said once.
+function errorText(data, problems = data.problems || []) {
+  const code = data.error || "unknown";
+  const params = data.params || {};
+  const again = (problem) => !problem.field && problem.code === code;
+  const lines = problems.map((problem) => problemText(again(problem) ? { ...problem, params: { ...params, ...problem.params } } : problem));
+  if (!problems.some(again)) lines.unshift(t(`error.${code}`, params));
   return lines.join("\n");
 }
 
@@ -691,10 +694,10 @@ function showProblems(root, data, box) {
       const task = target.closest(".task-body");
       if (task) task.hidden = false;
     } else {
-      rest.push(problemText(problem));
+      rest.push(problem);
     }
   }
-  if (box) box.textContent = [t(`error.${data.error || "unknown"}`, data.params || {}), ...rest].join("\n");
+  if (box) box.textContent = errorText(data, rest);
 }
 
 // A folded part: its title and what it is for, then its fields when opened.

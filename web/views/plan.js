@@ -491,7 +491,7 @@ function repositoriesPane(pane, plan) {
       el("div", { class: "repo-actions" },
         !can("run") ? null : button(t("action.test"), async () => {
           const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
-          toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`), answer.ok && answer.data.state === "ok" ? "ok" : "error");
+          toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${answer.data.code || answer.data.error || "unknown"}`, answer.data.params || {}), answer.ok && answer.data.state === "ok" ? "ok" : "error");
           await refresh();
         }, "secondary small", "check"),
         menu(t("action.more"), [
