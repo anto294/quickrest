@@ -1388,3 +1388,11 @@ test("the saved password of the email, and a plan's health check, can be removed
   await expect.poll(() => sent.length).toBe(1);
   expect(sent[0].healthcheck_url).toBe("");
 });
+
+test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {
+  await logIn(page);
+  // The plan's name is cut where a space was.
+  for (const name of ["abcdefghijklmnopqrstuvw xyz", "Città & perché", "—", ""]) {
+    expect(await page.evaluate((plan) => restoreFolderName(plan), name)).toMatch(/^restore-([a-z0-9]+-)*\d{8}-\d{4}$/);
+  }
+});

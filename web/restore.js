@@ -16,7 +16,7 @@
 // The name proposed for a new folder: "restore-<plan>-<date>-<time>", from the plan's
 // name in letters, digits and dashes.
 function restoreFolderName(planName) {
-  const slug = (planName || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 24);
+  const slug = (planName || "").toLowerCase().normalize("NFKD").replace(/[^a-z0-9]+/g, "-").slice(0, 25).replace(/^-+|-+$/g, "");
   const now = new Date();
   const two = (n) => String(n).padStart(2, "0");
   const stamp = `${now.getFullYear()}${two(now.getMonth() + 1)}${two(now.getDate())}-${two(now.getHours())}${two(now.getMinutes())}`;
