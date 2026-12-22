@@ -576,12 +576,14 @@ impl Store {
         {
             problems.push(Problem::new("kind", "storage_in_use", Value::Null));
         }
-        // A secret is kept for the server it was given for: with another one it is typed again.
+        // A secret is kept for the server it was given for: with another one it is typed again,
+        // in its field or in the new address.
         if let (Some(storage), Some(old)) = (&storage, &old)
             && !config::same_storage_server(old, storage)
         {
+            let typed = config::take_logins(&mut storage.clone()).unwrap_or_default();
             for name in values.iter().filter(|(_, value)| value.is_none()).map(|(name, _)| name) {
-                if saved.contains_key(name) && storage.secret_names.contains(name) {
+                if saved.contains_key(name) && storage.secret_names.contains(name) && !typed.contains_key(name) {
                     problems.push(Problem::new(
                         &format!("secrets.{name}"),
                         config::SECRET_SERVER_CHANGED,
@@ -2071,6 +2073,18 @@ pub mod tests {
             );
             assert_eq!(store.config().storage(&made.id).unwrap().location, "https://b.lan:8001/me/");
         }
+        // Typed again in the new address, as restic takes it: a login whole, not the user alone.
+        let err = store
+            .save_storage(Some(&made.id), &rest("https://you@new.lan/", Value::Null, Value::Null))
+            .await
+            .unwrap_err();
+        assert_eq!(changed(err), asked(&["secrets.RESTIC_REST_PASSWORD"]));
+        store
+            .save_storage(Some(&made.id), &rest("https://you:new-pw@new.lan/", Value::Null, Value::Null))
+            .await
+            .unwrap();
+        assert_eq!(saved()["RESTIC_REST_PASSWORD"], "new-pw");
+        assert_eq!(store.config().storage(&made.id).unwrap().location, "https://new.lan/");
         // Typed again for one, taken away for the other.
         store
             .save_storage(Some(&made.id), &rest("https://other.lan/", json!("me"), json!("")))

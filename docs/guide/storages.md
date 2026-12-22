@@ -55,7 +55,8 @@ A saved password, key or token never shows again; its field says that there is o
   one saved** under it to have none.
 - **With another server it is asked again.** When the host of the address changes, or an
   address goes from `https://` to `http://`, the storage is saved only once each saved secret
-  is typed again or removed: what was given for one server is never sent to another by mistake.
+  is typed again (in its field, or in the new address of a REST server) or removed: what was
+  given for one server is never sent to another by mistake.
   Another port or folder of the same server keeps them.
 - A **proxy** with a login (`socks_proxy` or `http_proxy` of SFTP and FTP, as
   `user:password@proxy:1080`) is kept among the secrets, whole.
