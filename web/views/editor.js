@@ -245,7 +245,7 @@ function pruneBudgetField(draft) {
 }
 
 // The database a plan dumps: which, where it runs, and how the dump logs in. Each field
-// edits draft.database; the password goes as draft.db_password only when typed.
+// edits draft.database; the password goes as draft.db_password when typed, "" when removed.
 function databaseSourcePart(draft) {
   const db = draft.database;
   const text = (key, attrs = {}) => textInput(db[key] || "", { class: "mono", spellcheck: "false", ...attrs, oninput: (e) => {
@@ -291,7 +291,7 @@ function databaseSourcePart(draft) {
     drawWhere();
     drawFile();
   });
-  const password = secretInput(Boolean(draft.db_password_set), { oninput: (e) => (draft.db_password = e.target.value) });
+  const password = secretField(t("db.password"), draft.db_password_set, { help: t("db.password_help"), removed: draft.db_password === "", onchange: (value) => (draft.db_password = value) });
   const port = numberInput(db.port || "", 0, 65535, { placeholder: db.kind === "postgresql" ? "5432" : "3306", oninput: (e) => (db.port = Number(e.target.value) || 0) });
   const node = el("div", { class: "stack" },
     named("database.kind", field(t("db.kind"), kind)),
@@ -304,7 +304,7 @@ function databaseSourcePart(draft) {
     more(t("db.login"), t("db.login_help"),
       el("div", { class: "grid-fields" },
         named("database.user", field(t("db.user"), text("user"), t("db.user_help"))),
-        named("db_password", field(t("db.password"), password, t("db.password_help"))),
+        named("db_password", password),
         named("database.host", field(t("db.host"), text("host", { placeholder: "127.0.0.1" }), t("db.host_help"))),
         named("database.port", field(t("db.port"), port)),
         osUserField)));
@@ -629,7 +629,7 @@ function planSections(draft, isNew, picker = null) {
   // Advanced: what most plans keep as it is, each part with what it does; the rarer
   // ones folded.
   const tags = textInput(draft.tags.join(", "), { oninput: (e) => (draft.tags = e.target.value.split(",").map((s) => s.trim()).filter(Boolean)) });
-  const health = secretInput(draft.healthcheck_set, { oninput: (e) => (draft.healthcheck_url = e.target.value) });
+  const health = secretField(t("plan.healthcheck_url"), draft.healthcheck_set, { help: t("plan.healthcheck_help"), wide: true, removed: draft.healthcheck_url === "", onchange: (value) => (draft.healthcheck_url = value) });
   const hook = (key) => named(`hooks.${key}`, field(t(`plan.hook_${key}`), select(hooks, draft.hooks[key] || "", { onchange: (e) => (draft.hooks[key] = e.target.value) })));
   const retryCounts = [...new Set([0, 1, 2, 3, 5, 10, draft.retries])].sort((a, b) => a - b).map((n) => [n, n ? t("plan.retry_times", { n }) : t("plan.retry_never")]);
   const delays = [...new Set([1, 5, 10, 15, 30, 60, 120, 240, draft.retry_delay])].sort((a, b) => a - b).map((n) => [n, minutes(n)]);
@@ -653,7 +653,7 @@ function planSections(draft, isNew, picker = null) {
     Object.assign(more(t("plan.section_repository"), t("plan.repository_help"),
       named("pack_size", field(t("plan.pack_size"), packSize, t("plan.pack_size_help")))), { open: Boolean(draft.pack_size) }),
     more(t("plan.section_monitor"), t("plan.monitor_help"),
-      named("healthcheck_url", field(t("plan.healthcheck_url"), health, t("plan.healthcheck_help"), true))),
+      named("healthcheck_url", health)),
     more(t("plan.section_hooks"), t("plan.hooks_help"),
       STATE.config.hooks.length
         ? el("div", { class: "grid-fields" }, hook("before"), hook("after"), hook("failure"), hook("restore_before"), hook("restore_after"))
@@ -709,14 +709,14 @@ function stepProblems(key, draft) {
   return problems;
 }
 
-// The document sent for a draft: a secret left empty keeps the saved one.
+// The document sent for a draft: a secret not typed nor removed keeps the saved one.
 function planDocument(draft) {
   const documentToSend = { ...draft, retention: { ...draft.retention } };
   delete documentToSend.problems;
   delete documentToSend.healthcheck_set;
-  if (!documentToSend.healthcheck_url) delete documentToSend.healthcheck_url;
+  if ((documentToSend.healthcheck_url ?? null) === null) delete documentToSend.healthcheck_url;
   delete documentToSend.db_password_set;
-  if (!documentToSend.db_password) delete documentToSend.db_password;
+  if ((documentToSend.db_password ?? null) === null) delete documentToSend.db_password;
   if (documentToSend.database) documentToSend.database = { ...documentToSend.database };
   return documentToSend;
 }

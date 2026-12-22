@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- A saved password or address can be removed in the page, and not only replaced: **Remove the one saved**, under the field, for a storage's secrets, a database's password, the email password, the notification address and a plan's health check.
 - Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
 - The recovery codes of the second factor can be downloaded as a text file or printed when they are shown, as a sheet that says whose codes they are and where they log in.
 - **Update now** in the page works for an install from the dnf or pacman repository too, not only apt, still only with `UPDATE_FROM_UI=true`. It updates QuickRest alone. dnf takes it from QuickRest's repository only, the signature of its list required. pacman never reads the system's lists again, which would leave the rest of the system older than them: QuickRest's repository is read into a list of the update's own, and the package, checked there, is installed alone, its signature required. A QuickRest in `IgnorePkg` is left as it is.

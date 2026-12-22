@@ -613,6 +613,41 @@ function secretInput(saved, attrs = {}) {
   return el("input", { type: "password", autocomplete: "new-password", spellcheck: "false", placeholder: saved ? t("secret.saved") : "", ...attrs });
 }
 
+// The field of a secret, its input in node.input (a secretInput, or a text area that shows
+// nothing either). Under one that is saved, a button takes it away at the next save, or keeps
+// it after all; removed: already chosen so. node.value_() is what to send: the text typed, null
+// to keep the one saved, "" for none; onchange gets it whenever it changes.
+function secretField(label, saved, { help = "", wide = false, input = secretInput(saved), removed = false, onchange = null } = {}) {
+  const node = field(label, input, help, wide);
+  let gone = Boolean(saved && removed);
+  node.input = input;
+  node.value_ = () => (input.value !== "" ? input.value : saved && !gone ? null : "");
+  const words = document.createTextNode("");
+  const swap = button(words, () => {
+    gone = !gone;
+    input.value = "";
+    // Said as typing is: the form holds a change now.
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+  }, "link small");
+  const draw = () => {
+    words.data = t(gone ? "action.keep_saved" : "action.remove_saved");
+    swap.setAttribute("aria-label", `${words.data}: ${label}`);
+    if (saved) input.placeholder = t(gone ? "secret.removed" : "secret.saved");
+  };
+  input.addEventListener("input", () => {
+    // One typed takes the place of the one saved: nothing is removed.
+    if (input.value !== "") gone = false;
+    // What was wrong with it was answered.
+    node.querySelector(".field-error").textContent = "";
+    draw();
+    if (onchange) onchange(node.value_());
+  });
+  draw();
+  if (saved) node.querySelector(".field-error").before(swap);
+  return node;
+}
+
 // A select of [value, label] pairs.
 function select(options, value, attrs = {}) {
   return el("select", attrs, options.map(([v, label]) => el("option", { value: v, selected: String(v) === String(value) }, label)));

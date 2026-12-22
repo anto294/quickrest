@@ -1275,3 +1275,44 @@ test("a schedule is said in words only when they are true", async ({ page }) => 
   });
   expect(runs).toEqual([true]);
 });
+
+test("the saved password of the email, and a plan's health check, can be removed", async ({ page }) => {
+  // The answers are made up and nothing is saved: what the page sends is looked at.
+  await answerWith(page, "/api/v1/config", (config) => {
+    Object.assign(config.settings, { ui_mode: "advanced", notify_format: "email", email_host: "mail.example.com", email_from: "q@example.com", email_to: ["me@example.com"], email_password_set: true });
+    config.plans[0].healthcheck_set = true;
+  });
+  const sent = [];
+  for (const address of ["**/api/v1/settings", "**/api/v1/plans/*"]) {
+    await page.route(address, (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+    });
+  }
+  await logIn(page);
+  await page.goto("/#/settings/notifications");
+  const settings = page.locator(".settings-body");
+  const save = settings.getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await expect.poll(() => sent.length).toBe(1);
+  await settings.getByRole("button", { name: "Remove the one saved" }).click();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent.map((body) => body.email_password)).toEqual([null, ""]);
+  expect(await overflows(page)).toEqual([]);
+  // Left unsaved, it is asked about.
+  await page.evaluate(() => formSaved(document.querySelector("#view [data-dirty]")));
+  sent.length = 0;
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const editor = page.getByRole("dialog", { name: "Edit Documents" });
+  await editor.getByRole("tab", { name: "Advanced", exact: true }).click();
+  await editor.locator("summary", { hasText: "Outside monitoring" }).click();
+  const health = editor.locator('[data-field="healthcheck_url"]');
+  await health.getByRole("button", { name: "Remove the one saved" }).click();
+  await expect(health.locator("input")).toHaveAttribute("placeholder", "Removed when you save");
+  await editor.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].healthcheck_url).toBe("");
+});

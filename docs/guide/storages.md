@@ -32,7 +32,7 @@ form or the API sends.
      takes it (`https://user:password@backup.example.com:8000/`), is moved to those two fields
      when the storage is saved: everyone who logs in can read an address.
    - **A provider**: its fields. Secret fields (passwords, keys, tokens) are **write only**:
-     once saved they are never sent back, and leaving one empty when editing keeps it. A
+     once saved they are never sent back ([how to change one](#changing-a-saved-password)). A
      secret goes on one line, but two kinds are pasted as they are, on their lines: an SFTP
      server's private key ([below](#sftp-signing-in-with-a-key)), and JSON, such as a Google
      service account's key or a Box app's `config.json`, which QuickRest puts on one line.
@@ -44,6 +44,13 @@ Services that sign in through a browser (Google Drive, OneDrive, Dropbox, Box…
 on any computer with a browser run `rclone authorize "<type>"` and paste the token it prints
 into the token field. Jottacloud signs in with a personal login token from its security
 settings: QuickRest uses it once and keeps only the access it gets.
+
+### Changing a saved password
+
+A saved password, key or token never shows again; its field says that there is one.
+
+- **Leave the field empty** to keep it, **type** a new one to replace it, or press **Remove the
+  one saved** under it to have none.
 
 ## Test it: the green dot
 

@@ -82,7 +82,8 @@ function optionsFor(backend, provider) {
   return found;
 }
 
-// The control of one option: its value() gives the text to send ("" for unset), or null to keep a saved secret.
+// The control of one option: its value_() gives the text to send ("" for unset), or null to keep a
+// saved secret (that of a secret comes with its field: optionField).
 function optionControl(option, value, savedSecret) {
   let control;
   if (option.secret) {
@@ -90,7 +91,7 @@ function optionControl(option, value, savedSecret) {
     control = /pem|credentials/.test(option.name)
       ? el("textarea", { rows: 4, spellcheck: "false", class: "mono", placeholder: savedSecret ? t("secret.saved") : "" })
       : secretInput(savedSecret);
-    control.value_ = () => (control.value === "" ? (savedSecret ? null : "") : control.value);
+    control.saved_ = savedSecret;
   } else if (option.type === "bool") {
     const on = (value || option.default || "false") === "true";
     const node = toggle(option.name, on, "");
@@ -120,9 +121,15 @@ function optionField(option, control) {
     if (help) control.querySelector(".toggle-text").append(el("small", { class: "muted", text: help }));
     return named(`options.${option.name}`, el("div", {}, control, el("small", { class: "field-error", role: "alert" })));
   }
-  const node = field(`${label}${option.required ? " *" : ""}`, control, help, option.secret && control.tagName === "TEXTAREA");
+  const title = `${label}${option.required ? " *" : ""}`;
+  if (option.secret) {
+    const node = secretField(title, control.saved_, { help, wide: control.tagName === "TEXTAREA", input: control });
+    control.value_ = node.value_;
+    return named(`secrets.${option.name}`, node);
+  }
+  const node = field(title, control, help);
   if (control.list_) node.append(control.list_);
-  return named(option.secret ? `secrets.${option.name}` : `options.${option.name}`, node);
+  return named(`options.${option.name}`, node);
 }
 
 // ---------------------------
@@ -158,9 +165,8 @@ function storageForm(kind, existing, onsaved) {
     location = textInput(storage.location, { class: "mono", placeholder: "https://backup.example.com:8000/" });
     root.append(named("location", field(t("storage.rest_url"), location, t("storage.rest_url_help"), true)));
     for (const secret of STATE.config.rest_secrets) {
-      secretControls[secret] = secretInput((storage.secret_set || []).includes(secret));
-      secretControls[secret].value_ = () => (secretControls[secret].value === "" ? ((storage.secret_set || []).includes(secret) ? null : "") : secretControls[secret].value);
-      root.append(named(`secrets.${secret}`, field(t(`storage.${secret.toLowerCase()}`), secretControls[secret])));
+      secretControls[secret] = secretField(t(`storage.${secret.toLowerCase()}`), (storage.secret_set || []).includes(secret));
+      root.append(named(`secrets.${secret}`, secretControls[secret]));
     }
   } else {
     const backend = kind;

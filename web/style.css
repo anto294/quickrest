@@ -2075,6 +2075,11 @@ input[type="radio"] {
   min-width: 0;
 }
 
+/* What a button under a field's input does is about that field: it begins where the input does. */
+.field > button.link {
+  align-self: flex-start;
+}
+
 .field > label,
 .field > span {
   font-weight: 600;

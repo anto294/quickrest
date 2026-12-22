@@ -374,15 +374,16 @@ function notificationsPane(pane) {
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
   const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
-  const url = secretInput(s.notify_set);
+  let url = null;
   // Telegram: the bot's token and the chat, put together into the address at save.
-  const token = secretInput(s.notify_set && s.notify_format === "telegram");
+  const tokenSaved = s.notify_set && s.notify_format === "telegram";
+  const token = secretField(t("settings.telegram_token"), tokenSaved, { help: t("settings.telegram_token_help") });
   const chat = textInput("", { class: "mono", placeholder: "-1001234567890", autocomplete: "off", spellcheck: "false" });
   const host = textInput(s.email_host || "", { placeholder: "smtp.example.com", spellcheck: "false" });
   const port = numberInput(s.email_port || 465, 1, 65535);
   let security = s.email_security || "tls";
   const user = textInput(s.email_user || "", { autocomplete: "off", spellcheck: "false" });
-  const password = secretInput(s.email_password_set);
+  const password = secretField(t("security.password"), s.email_password_set, { help: t("help.secret_keep") });
   const from = textInput(s.email_from || "", { type: "email", placeholder: "backup@example.com", spellcheck: "false" });
   const to = listInput(s.email_to || [], { placeholder: "me@example.com", rows: 2 });
   const details = el("div", { class: "stack" });
@@ -404,16 +405,20 @@ function notificationsPane(pane) {
         }), t(`settings.email_security_${security}_help`))),
         el("div", { class: "grid-fields" },
           named("email_user", field(t("settings.email_user"), user, t("settings.email_user_help"))),
-          named("email_password", field(t("security.password"), password, t("help.secret_keep")))),
+          named("email_password", password)),
         named("email_from", field(t("settings.email_from"), from)),
         named("email_to", field(t("settings.email_to"), to, t("settings.email_to_help"), true)));
     } else if (format === "telegram") {
       details.append(named("notify_url", el("div", { class: "stack" },
         el("div", { class: "grid-fields" },
-          field(t("settings.telegram_token"), token, t("settings.telegram_token_help")),
+          token,
           field(t("settings.telegram_chat"), chat, t("settings.telegram_chat_help"))))));
     } else {
-      details.append(named("notify_url", field(t("settings.notify_url"), url, t(`settings.notify_url_help_${format}`), true)));
+      // Its help is the service's; what was typed stays when another one is chosen.
+      const typed = url ? url.input.value : "";
+      url = secretField(t("settings.notify_url"), s.notify_set, { help: t(`settings.notify_url_help_${format}`), wide: true });
+      url.input.value = typed;
+      details.append(named("notify_url", url));
     }
   };
   draw();
@@ -421,13 +426,14 @@ function notificationsPane(pane) {
     const changes = { notify_format: format, notify_on: on.value, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
-      if (password.value) changes.email_password = password.value;
+      changes.email_password = password.value_();
     } else if (format === "telegram") {
       // Both typed make the address; neither keeps the one saved (the core says if it names no chat).
-      const typed = [token.value.trim(), chat.value.trim()];
+      const typed = [token.input.value.trim(), chat.value.trim()];
       if (typed[0] || typed[1]) changes.notify_url = typed[0] && typed[1] ? `${TELEGRAM_API[0]}${typed[0]}${TELEGRAM_API[1]}${encodeURIComponent(typed[1])}` : TELEGRAM_API[0];
-    } else if (url.value) {
-      changes.notify_url = url.value;
+      else if (tokenSaved && token.value_() === "") changes.notify_url = "";
+    } else {
+      changes.notify_url = url.value_();
     }
     return saveSettings(changes, root, error);
   };
