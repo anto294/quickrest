@@ -29,9 +29,10 @@ const MAX_LINE: usize = 1024;
 const MAX_LINES: usize = 64;
 /// The most characters of a subject.
 const SUBJECT_LENGTH: usize = 130;
-/// The most bytes of text in one encoded word of a header, which may have 75 characters: 12 are
-/// "=?UTF-8?B?" and "?=", the others four for every three bytes.
-const ENCODED_WORD: usize = 45;
+/// The most bytes of text in one encoded word of a header. A line that holds one may have 76
+/// characters: 9 are "Subject: " on the first, 12 "=?UTF-8?B?" and "?=", the others four for
+/// every three bytes.
+const ENCODED_WORD: usize = 39;
 /// The name the client gives in EHLO.
 const CLIENT_NAME: &str = "quickrest.localdomain";
 
@@ -125,8 +126,8 @@ async fn send_with(email: &Email, text: &str, urgent: bool, forbidden: fn(IpAddr
 // ---------------------------
 //   encoded_words
 // ---------------------------
-/// A header's text as RFC 2047 writes one that is not plain ASCII: words of at most 75
-/// characters, each of whole characters, on a line of its own.
+/// A header's text as RFC 2047 writes one that is not plain ASCII: words short enough for the
+/// line of each (ENCODED_WORD), of whole characters, on a line of their own.
 fn encoded_words(text: &str) -> String {
     let mut parts = vec![String::new()];
     for c in text.chars() {
@@ -445,9 +446,11 @@ mod tests {
             let message = compose(&mail, text, false);
             let (_, rest) = message.split_once("\r\nSubject: ").unwrap();
             let (header, _) = rest.split_once("\r\nDate: ").unwrap();
-            // Each word is within its limit, and whole characters by itself.
+            for line in format!("Subject: {header}").split("\r\n") {
+                assert!(line.len() <= 76, "{} characters: {line}", line.len());
+            }
+            // Each word is whole characters by itself.
             let words = header.split("\r\n ").map(|word| {
-                assert!(word.len() <= 75, "{word}");
                 let coded = word.strip_prefix("=?UTF-8?B?").and_then(|word| word.strip_suffix("?="));
                 let text = base64::engine::general_purpose::STANDARD.decode(coded.unwrap()).unwrap();
                 String::from_utf8(text).unwrap()
