@@ -25,7 +25,7 @@ use nix::sys::signal::{Signal, kill, killpg};
 use nix::unistd::Pid;
 use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt as _, BufReader};
+use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
 use tokio::process::{Child, Command};
 use tokio_util::sync::CancellationToken;
 
@@ -448,45 +448,77 @@ pub async fn read_end<R: AsyncRead + Unpin>(mut pipe: R, limit: usize) -> Vec<u8
 }
 
 // ---------------------------
-//   next_line
+//   Lines
 // ---------------------------
-/// The next line of reader, keeping at most limit bytes of it; None at the end.
-pub async fn next_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) -> std::io::Result<Option<Line>> {
-    let mut line = Vec::new();
-    let mut too_long = false;
-    loop {
-        let available = reader.fill_buf().await?;
-        if available.is_empty() {
-            if line.is_empty() && !too_long {
-                return Ok(None);
+/// The lines of a stream, one at a time. What came of a line is kept here until its end
+/// comes: a wait for the next one can be given up (a select!) and nothing of it is lost.
+pub struct Lines<R> {
+    /// The stream.
+    reader: BufReader<R>,
+    /// The bytes of a line kept at most: a longer one is skipped whole.
+    limit: usize,
+    /// What came of the line so far.
+    line: Vec<u8>,
+    /// Whether the line passed the limit.
+    too_long: bool,
+}
+
+// ---------------------------
+//   Lines impl
+// ---------------------------
+impl<R: AsyncRead + Unpin> Lines<R> {
+    /// The lines of stream, of at most limit bytes each.
+    pub fn new(stream: R, limit: usize) -> Self {
+        Self {
+            reader: BufReader::new(stream),
+            limit,
+            line: Vec::new(),
+            too_long: false,
+        }
+    }
+
+    /// The stream itself, for a reader that wants no lines.
+    pub fn stream(&mut self) -> &mut BufReader<R> {
+        &mut self.reader
+    }
+
+    /// The next line; None at the end.
+    pub async fn next(&mut self) -> std::io::Result<Option<Line>> {
+        loop {
+            let available = self.reader.fill_buf().await?;
+            if available.is_empty() {
+                if self.line.is_empty() && !self.too_long {
+                    return Ok(None);
+                }
+                break;
             }
-            break;
-        }
-        let (used, done) = match available.iter().position(|b| *b == b'\n') {
-            Some(end) => (end + 1, true),
-            None => (available.len(), false),
-        };
-        if !too_long {
-            let take = if done { used - 1 } else { used };
-            if line.len() + take > limit {
-                too_long = true;
-                line.clear();
-            } else {
-                line.extend_from_slice(&available[..take]);
+            let (used, done) = match available.iter().position(|b| *b == b'\n') {
+                Some(end) => (end + 1, true),
+                None => (available.len(), false),
+            };
+            if !self.too_long {
+                let take = if done { used - 1 } else { used };
+                if self.line.len() + take > self.limit {
+                    self.too_long = true;
+                    self.line.clear();
+                } else {
+                    self.line.extend_from_slice(&available[..take]);
+                }
+            }
+            self.reader.consume(used);
+            if done {
+                break;
             }
         }
-        reader.consume(used);
-        if done {
-            break;
+        let mut line = std::mem::take(&mut self.line);
+        if std::mem::take(&mut self.too_long) {
+            return Ok(Some(Line::TooLong));
         }
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        Ok(Some(Line::Text(String::from_utf8_lossy(&line).into_owned())))
     }
-    if too_long {
-        return Ok(Some(Line::TooLong));
-    }
-    if line.last() == Some(&b'\r') {
-        line.pop();
-    }
-    Ok(Some(Line::Text(String::from_utf8_lossy(&line).into_owned())))
 }
 
 // ---------------------------
@@ -494,9 +526,9 @@ pub async fn next_line<R: AsyncBufRead + Unpin>(reader: &mut R, limit: usize) ->
 // ---------------------------
 /// Pass every line of a stream to the log under source, until it closes.
 async fn pump<R: AsyncRead + Unpin>(stream: R, logs: &LogBuffer, source: &str) {
-    let mut reader = BufReader::new(stream);
+    let mut lines = Lines::new(stream, 64 * 1024);
     loop {
-        match next_line(&mut reader, 64 * 1024).await {
+        match lines.next().await {
             Ok(Some(Line::Text(text))) => match text.strip_prefix(crate::consts::AUDIT_PREFIX) {
                 // The gateway's audit lines (people, tokens, logins) join the core's audit.
                 Some(rest) if source == crate::consts::SOURCE_GATEWAY => logs.add(crate::consts::SOURCE_AUDIT, rest),
@@ -797,12 +829,39 @@ mod tests {
     #[tokio::test]
     async fn lines_are_capped() {
         let data: &[u8] = b"short\r\nwaaaaaaaaaaaaaaay too long\nnext\nlast";
-        let mut reader = BufReader::with_capacity(4, data);
-        assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("short".into())));
-        assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::TooLong));
-        assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("next".into())));
-        assert_eq!(next_line(&mut reader, 10).await.unwrap(), Some(Line::Text("last".into())));
-        assert_eq!(next_line(&mut reader, 10).await.unwrap(), None);
+        let mut lines = Lines::new(data, 10);
+        lines.reader = BufReader::with_capacity(4, data);
+        assert_eq!(lines.next().await.unwrap(), Some(Line::Text("short".into())));
+        assert_eq!(lines.next().await.unwrap(), Some(Line::TooLong));
+        assert_eq!(lines.next().await.unwrap(), Some(Line::Text("next".into())));
+        assert_eq!(lines.next().await.unwrap(), Some(Line::Text("last".into())));
+        assert_eq!(lines.next().await.unwrap(), None);
+    }
+
+    /// A line that comes in two halves, its reader called away between them: whole.
+    #[tokio::test]
+    async fn a_line_half_read_is_not_lost() {
+        let (mut from, to) = tokio::io::duplex(1024);
+        let mut lines = Lines::new(to, 10);
+        for (first, second, whole) in [
+            ("one ", "line\n", Line::Text("one line".into())),
+            ("far too long ", "a line\n", Line::TooLong),
+            ("last", "", Line::Text("last".into())),
+        ] {
+            tokio::io::AsyncWriteExt::write_all(&mut from, first.as_bytes())
+                .await
+                .unwrap();
+            let waited = tokio::time::timeout(Duration::from_millis(20), lines.next()).await;
+            assert!(waited.is_err(), "{waited:?}");
+            tokio::io::AsyncWriteExt::write_all(&mut from, second.as_bytes())
+                .await
+                .unwrap();
+            if second.is_empty() {
+                tokio::io::AsyncWriteExt::shutdown(&mut from).await.unwrap();
+            }
+            assert_eq!(lines.next().await.unwrap(), Some(whole));
+        }
+        assert_eq!(lines.next().await.unwrap(), None);
     }
 
     #[tokio::test]

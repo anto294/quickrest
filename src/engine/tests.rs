@@ -1367,6 +1367,23 @@ async fn failures_hooks_and_replicas() {
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert_eq!(op.row().summary.unwrap()["replicas"][0]["ok"], true);
+    // A hook that writes a line too long to keep, then goes on: read to its end, on both its
+    // streams, and none of them closed under it.
+    let noisy = hooks.join("noisy.sh");
+    let long = "head -c 70000 /dev/zero | tr '\\0' x";
+    let script =
+        format!("#!/bin/sh\nfor to in 1 2; do\n({long}; echo; sleep 0.2; echo after $to) >&$to\ndone\necho done >&2\n");
+    std::fs::write(&noisy, script).unwrap();
+    std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    document["hooks"] = json!({"before": "noisy.sh"});
+    document["replicas"] = json!([]);
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let said = op.with_log().to_string();
+    for line in ["(line too long, skipped)", "after 1", "after 2", "done"] {
+        assert!(said.contains(&format!("[noisy.sh] {line}")), "{line}: {said}");
+    }
     // A failing before hook stops the backup, and the failure hook runs.
     document["hooks"] = json!({"before": "fail.sh", "failure": "note.sh"});
     document["replicas"] = json!([]);

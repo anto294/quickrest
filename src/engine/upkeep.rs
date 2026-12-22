@@ -3,14 +3,15 @@
 //! hooks and health check pings.
 
 use super::{
-    Arc, BTreeMap, BufReader, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, Engine,
-    HOOK_TIMEOUT, Line, Map, OpError, OpResult, Operation, PRUNE, Plan, Redactor, Repo, Running, SOURCE_HOOK, SOURCE_RESTIC,
-    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING,
-    code_of, config, history, json, keys, lock, maintenance_target, new_session, next_line, notify, paths, pick, progress_of,
-    prune_args, random, stop_child, unchanged_source_hash,
+    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, Engine,
+    HOOK_TIMEOUT, Line, Lines, Map, OpError, OpResult, Operation, PRUNE, Plan, Redactor, Repo, Running, SOURCE_HOOK,
+    SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value,
+    WAKE_FRESH, WARNING, code_of, config, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
+    progress_of, prune_args, random, stop_child, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use std::io::Write as _;
+use tokio::io::AsyncRead;
 
 impl Engine {
     /// Wake the machine of a repository's storage before the operation uses it (wake).
@@ -840,30 +841,7 @@ impl Engine {
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let mut running = Running::new(child);
         let read = async {
-            let lines = |stream| async move {
-                let mut found = Vec::new();
-                if let Some(stream) = stream {
-                    let mut reader = BufReader::new(stream);
-                    while let Ok(Some(Line::Text(text))) = next_line(&mut reader, 64 * 1024).await {
-                        found.push(text);
-                    }
-                }
-                found
-            };
-            let out = async {
-                if let Some(stream) = stdout {
-                    let mut reader = BufReader::new(stream);
-                    while let Ok(Some(line)) = next_line(&mut reader, 64 * 1024).await {
-                        if let Line::Text(text) = line {
-                            self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
-                        }
-                    }
-                }
-            };
-            let ((), errors) = tokio::join!(out, lines(stderr));
-            for text in errors {
-                self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
-            }
+            tokio::join!(self.hook_lines(op, name, stdout), self.hook_lines(op, name, stderr));
             running.wait().await
         };
         let status = tokio::select! {
@@ -884,6 +862,19 @@ impl Engine {
                 stop_child(running.child(), Signal::SIGKILL, Duration::from_secs(5)).await;
                 Err(OpError::failed("hook_timeout", name))
             }
+        }
+    }
+
+    /// Log what a hook writes on one of its streams, line by line as it comes, to its end.
+    async fn hook_lines<R: AsyncRead + Unpin>(&self, op: &Operation, name: &str, stream: Option<R>) {
+        let Some(stream) = stream else { return };
+        let mut lines = Lines::new(stream, 64 * 1024);
+        while let Ok(Some(line)) = lines.next().await {
+            let text = match &line {
+                Line::Text(text) => text,
+                Line::TooLong => "(line too long, skipped)",
+            };
+            self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
         }
     }
 

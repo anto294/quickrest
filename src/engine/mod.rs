@@ -72,7 +72,6 @@ use std::time::Duration;
 
 use nix::sys::signal::Signal;
 use serde_json::{Map, Value, json};
-use tokio::io::BufReader;
 use tokio::process::Command;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch};
 use tokio_util::sync::CancellationToken;
@@ -84,7 +83,7 @@ use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, S
 use crate::keys;
 use crate::notify;
 use crate::paths;
-use crate::procs::{Line, LogBuffer, Running, lock, new_session, next_line, stop_child};
+use crate::procs::{Line, Lines, LogBuffer, Running, lock, new_session, stop_child};
 use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;

@@ -43,12 +43,12 @@ use nix::sys::signal::Signal;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::Digest as _;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Remote;
-use crate::procs::{Line, Running, new_session, next_line};
+use crate::procs::{Line, Lines, Running, new_session};
 use crate::providers;
 use crate::restic::Redactor;
 use crate::storage;
@@ -653,11 +653,11 @@ impl Rclone {
                 .spawn()
                 .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
         );
-        let mut reader = BufReader::new(running.child().stderr.take().expect("piped"));
+        let mut lines = Lines::new(running.child().stderr.take().expect("piped"), SYNC_LINE_LIMIT);
         let mut errors: Vec<String> = Vec::new();
         loop {
             let line = tokio::select! {
-                line = next_line(&mut reader, SYNC_LINE_LIMIT) => line,
+                line = lines.next() => line,
                 () = cancel.cancelled() => {
                     running.stop(Signal::SIGINT).await;
                     return Err(RcloneError::new("cancelled", "cancelled"));

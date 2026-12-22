@@ -24,12 +24,12 @@ use std::time::Duration;
 use nix::sys::signal::Signal;
 use regex::Regex;
 use serde_json::Value;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-use crate::procs::{Line, Running, new_session, new_session_at, next_line};
+use crate::procs::{Line, Lines, Running, new_session, new_session_at};
 
 /// Done.
 pub const EXIT_OK: i32 = 0;
@@ -681,8 +681,8 @@ impl Restic {
         let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
         let errors_redact = redact.clone();
         let errors = tokio::spawn(async move {
-            let mut reader = BufReader::new(stderr);
-            while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
+            let mut lines = Lines::new(stderr, LINE_LIMIT);
+            while let Ok(Some(line)) = lines.next().await {
                 if let Line::Text(text) = line
                     && lines_tx.send(errors_redact.apply(&text)).is_err()
                 {
@@ -701,7 +701,7 @@ impl Restic {
             kept.push_back(text);
         };
         let mut output = Vec::new();
-        let mut reader = BufReader::new(stdout);
+        let mut lines = Lines::new(stdout, LINE_LIMIT);
         let mut stdout_open = true;
         let mut stderr_open = true;
         let mut too_large = false;
@@ -716,7 +716,7 @@ impl Restic {
                     Some(text) => keep(text, &mut on_text),
                     None => stderr_open = false,
                 },
-                read = read_part(&mut reader, keep_stdout, &mut output), if stdout_open => match read {
+                read = read_part(&mut lines, keep_stdout, &mut output), if stdout_open => match read {
                     Ok(Some(Line::Text(text))) if !keep_stdout => dispatch(&redact.apply(&text), on_json.as_mut(), on_text.as_mut()),
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => stdout_open = false,
@@ -825,13 +825,13 @@ impl Restic {
                 .spawn()
                 .map_err(|err| ResticError::new(&format!("cannot run the engine: {err}"), "restic_missing"))?,
         );
-        let mut reader = BufReader::new(running.child().stdout.take().expect("piped"));
+        let mut lines = Lines::new(running.child().stdout.take().expect("piped"), LINE_LIMIT);
         let mut scan = Scan::default();
         // The folder being counted, as far as the last line told.
         let mut partial: Option<Counted> = None;
         let mut ended = false;
         let reading = async {
-            while let Ok(Some(line)) = next_line(&mut reader, LINE_LIMIT).await {
+            while let Ok(Some(line)) = lines.next().await {
                 let Line::Text(line) = line else { continue };
                 let Ok(data) = serde_json::from_str::<Value>(&line) else {
                     continue;
@@ -884,16 +884,16 @@ impl Restic {
 //   read_part
 // ---------------------------
 /// The next line of stdout, or (keeping it whole) the next chunk appended to output.
-async fn read_part<R: tokio::io::AsyncBufRead + Unpin>(
-    reader: &mut R,
+async fn read_part<R: AsyncRead + Unpin>(
+    lines: &mut Lines<R>,
     whole: bool,
     output: &mut Vec<u8>,
 ) -> std::io::Result<Option<Line>> {
     if !whole {
-        return next_line(reader, LINE_LIMIT).await;
+        return lines.next().await;
     }
     let mut chunk = vec![0u8; 64 * 1024];
-    let n = reader.read(&mut chunk).await?;
+    let n = lines.stream().read(&mut chunk).await?;
     if n == 0 {
         return Ok(None);
     }
