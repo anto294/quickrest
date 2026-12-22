@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- Logins given up while their password was being checked no longer count for nothing. A check takes 128 MiB of memory and they go one at a time, but a client that closed the connection gave its turn to the next while its check went on: 24 of them at once took 1.2 GiB in a test, and no wrong password was counted nor written in the log. A check now keeps its turn until it ends, and is counted and logged, whatever becomes of who asked.
+
 ### Added
 
 - Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.

@@ -671,11 +671,11 @@ pub struct Gateway {
     /// The API tokens.
     pub tokens: Tokens,
     /// The counts of wrong passwords.
-    pub logins: LoginLimiter,
+    pub logins: Arc<LoginLimiter>,
     /// The first setup's code.
     pub setup: SetupCode,
     /// One password check at a time.
-    password_checks: Semaphore,
+    password_checks: Arc<Semaphore>,
     /// The slowed checks wait one after the other.
     slow_checks: tokio::sync::Mutex<()>,
     /// FORCE_HTTPS (off when HTTPS failed).
@@ -710,9 +710,9 @@ struct TooManyAttempts;
 //   Busy
 // ---------------------------
 /// The mark of a password check under way: removed when dropped.
-struct Busy<'a> {
+struct Busy {
     /// The limiter.
-    logins: &'a LoginLimiter,
+    logins: Arc<LoginLimiter>,
     /// The client.
     address: String,
 }
@@ -720,7 +720,7 @@ struct Busy<'a> {
 // ---------------------------
 //   Busy Drop
 // ---------------------------
-impl Drop for Busy<'_> {
+impl Drop for Busy {
     /// The check is over.
     fn drop(&mut self) {
         self.logins.end(&self.address);
@@ -765,9 +765,9 @@ impl Gateway {
         Arc::new(Self {
             auth: Arc::new(auth),
             tokens,
-            logins: LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW, LOGIN_MAX_GLOBAL),
+            logins: Arc::new(LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW, LOGIN_MAX_GLOBAL)),
             setup: SetupCode::new(),
-            password_checks: Semaphore::new(1),
+            password_checks: Arc::new(Semaphore::new(1)),
             slow_checks: tokio::sync::Mutex::new(()),
             force_https,
             allow,
@@ -858,6 +858,10 @@ impl Gateway {
     /// most one check waiting or running: a burst of parallel guesses would otherwise all
     /// pass the limit before the first failure is counted. The limit is checked again once
     /// it is this check's turn.
+    ///
+    /// A check that began holds its turn to its end, even when who asked has gone and nobody
+    /// waits for it any more: the hash is computed all the same, and a client that leaves at
+    /// once and asks again would have as many computed together as it likes.
     async fn password_work<T: Send + 'static>(
         &self,
         address: &str,
@@ -866,8 +870,8 @@ impl Gateway {
         if !self.logins.begin(address) {
             return Err(TooManyAttempts);
         }
-        let _busy = Busy {
-            logins: &self.logins,
+        let busy = Busy {
+            logins: Arc::clone(&self.logins),
             address: address.to_string(),
         };
         let wait = self.logins.delay(address);
@@ -877,11 +881,18 @@ impl Gateway {
             let _slow = self.slow_checks.lock().await;
             tokio::time::sleep(wait).await;
         }
-        let _turn = self.password_checks.acquire().await.map_err(|_| TooManyAttempts)?;
+        let turn = Arc::clone(&self.password_checks)
+            .acquire_owned()
+            .await
+            .map_err(|_| TooManyAttempts)?;
         if self.logins.blocked(address) {
             return Err(TooManyAttempts);
         }
-        tokio::task::spawn_blocking(work).await.map_err(|_| TooManyAttempts)
+        let held = move || {
+            let _until_the_end = (busy, turn);
+            work()
+        };
+        tokio::task::spawn_blocking(held).await.map_err(|_| TooManyAttempts)
     }
 
     /// Whether a password logs in (off with single sign-on only, unless WEBUI_LOCAL_LOGIN).

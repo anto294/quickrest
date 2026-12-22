@@ -889,6 +889,36 @@ async fn people_and_roles() {
     drop((gateway, core));
 }
 
+/// Who asked for a password check goes away while it is made: the check holds its turn to its
+/// end. The same client has no other meanwhile, and another client's waits.
+#[tokio::test]
+async fn a_password_check_holds_its_turn_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, _router, _lines, core) = setup(dir.path(), &[]).await;
+    let (began, begun) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let check = gateway.password_work(LAN, move || {
+        began.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    tokio::select! {
+        _ = check => panic!("it waits for go"),
+        _ = begun => {}
+    }
+    assert!(
+        gateway.password_work(LAN, || ()).await.is_err(),
+        "a second check of the same client"
+    );
+    let other = gateway.password_work("192.168.1.6", || ());
+    tokio::pin!(other);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut other).await;
+    assert!(early.is_err(), "two checks at the same time");
+    go.send(()).unwrap();
+    assert!(other.await.is_ok());
+    assert!(gateway.password_work(LAN, || ()).await.is_ok());
+    core.stop.cancel();
+}
+
 /// API tokens: made by an admin with the password again and shown once; a token kept to a
 /// plan runs that plan without the page's header, nothing else; it never passes a
 /// protected operation; revoked, it no longer logs in.
