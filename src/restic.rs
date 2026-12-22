@@ -717,7 +717,7 @@ impl Restic {
                     None => stderr_open = false,
                 },
                 read = read_part(&mut lines, keep_stdout, &mut output), if stdout_open => match read {
-                    Ok(Some(Line::Text(text))) if !keep_stdout => dispatch(&redact.apply(&text), on_json.as_mut(), on_text.as_mut()),
+                    Ok(Some(Line::Text(text))) if !keep_stdout => dispatch(&text, &redact, on_json.as_mut(), on_text.as_mut()),
                     Ok(Some(_)) => {}
                     Ok(None) | Err(_) => stdout_open = false,
                 },
@@ -902,21 +902,42 @@ async fn read_part<R: AsyncRead + Unpin>(
 }
 
 // ---------------------------
+//   hide_secrets
+// ---------------------------
+/// Replace the secrets in every text of a JSON value.
+fn hide_secrets(value: &mut Value, redact: &Redactor) {
+    match value {
+        Value::String(text) => *text = redact.apply(text),
+        Value::Array(list) => list.iter_mut().for_each(|value| hide_secrets(value, redact)),
+        Value::Object(fields) => fields.values_mut().for_each(|value| hide_secrets(value, redact)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+// ---------------------------
 //   dispatch
 // ---------------------------
-/// Hand one line of stdout to on_json when it is a JSON object, else to on_text.
-fn dispatch(line: &str, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
+/// Hand one line of stdout to on_json when it is a JSON object, else, redacted, to on_text.
+///
+/// The objects hold the names of files, handed over as they are: the user of a REST server is
+/// often called as a folder is, and a file whose name had "***" in it could not be opened,
+/// restored or tested. Only those of an error, which are words for the log, are redacted.
+fn dispatch(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
     if let Some(callback) = on_json
         && line.starts_with('{')
-        && let Ok(value @ Value::Object(_)) = serde_json::from_str::<Value>(line)
+        && let Ok(mut value @ Value::Object(_)) = serde_json::from_str::<Value>(line)
     {
+        let kind = value.get("message_type").and_then(Value::as_str).unwrap_or_default();
+        if kind.ends_with("error") {
+            hide_secrets(&mut value, redact);
+        }
         callback(&value);
         return;
     }
     if let Some(callback) = on_text
         && !line.is_empty()
     {
-        callback(line);
+        callback(&redact.apply(line));
     }
 }
 
@@ -1151,6 +1172,76 @@ pub mod tests {
             "restic_missing"
         );
         assert_eq!(absent.version().await.unwrap_err().code, "restic_missing");
+    }
+
+    /// The user of a REST server is called as a folder is: the folder and its files keep
+    /// their names, or they could not be opened, restored and tested; the log hides it.
+    #[tokio::test]
+    async fn names_of_files_keep_what_a_secret_says() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, log) = fake_restic(dir.path());
+        let mut repo = target(&dir.path().join("repo").to_string_lossy());
+        repo.env.insert("RESTIC_REST_USERNAME".into(), "photos".into());
+        let never = CancellationToken::new();
+        let source = dir.path().join("photos");
+        std::fs::create_dir(&source).unwrap();
+        std::fs::write(source.join("old photos.txt"), "hello").unwrap();
+        let folder = source.to_string_lossy().into_owned();
+        let words = |list: &[&str]| list.iter().map(|word| (*word).to_string()).collect::<Vec<String>>();
+        for args in [words(&["init"]), words(&["backup", "--json", "--", &folder])] {
+            let outcome = restic.run(&repo, &args, None, None, None, false, &never).await.unwrap();
+            assert_eq!(outcome.exit_code, EXIT_OK, "{:?}", outcome.stderr);
+        }
+        let mut seen = Vec::new();
+        let mut on_json = |node: &Value| seen.push(node["path"].as_str().unwrap_or_default().to_string());
+        let args = words(&["ls", "--json", "--", "latest", &folder]);
+        let listed = restic.run(&repo, &args, Some(&mut on_json), None, None, false, &never).await;
+        assert_eq!(listed.unwrap().exit_code, EXIT_OK);
+        assert!(seen.contains(&folder), "{seen:?}");
+        assert!(seen.contains(&format!("{folder}/old photos.txt")), "{seen:?}");
+        let log = log.lock().unwrap();
+        assert!(!log.is_empty() && log.iter().all(|line| !line.contains("photos")), "{log:?}");
+    }
+
+    /// What restic writes on its two streams comes whole, however it is cut on the way: half an
+    /// object on stdout, a line on stderr, the other half. The words of an error are redacted.
+    #[tokio::test]
+    async fn a_line_cut_by_one_of_the_other_stream_is_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("restic");
+        let said = r#"#!/bin/sh
+printf '{"message_type":"summary","files_'
+sleep 0.3
+echo "a warning" >&2
+sleep 0.3
+echo 'new":3}'
+echo '{"message_type":"error","error":{"message":"no way to secret-password"},"item":"/a"}'
+echo 'words with secret-password'
+"#;
+        std::fs::write(&script, said).unwrap();
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let restic = Restic::new(&script.to_string_lossy(), BTreeMap::new(), Arc::new(|_: &str| {}));
+        let mut objects = Vec::new();
+        let mut texts = Vec::new();
+        let mut on_json = |value: &Value| objects.push(value.clone());
+        let mut on_text = |text: &str| texts.push(text.to_string());
+        let never = CancellationToken::new();
+        let ran = restic
+            .run(
+                &target("/r"),
+                &[],
+                Some(&mut on_json),
+                Some(&mut on_text),
+                None,
+                false,
+                &never,
+            )
+            .await;
+        assert_eq!(ran.unwrap().stderr, vec!["a warning"]);
+        assert_eq!(objects.len(), 2, "{objects:?} {texts:?}");
+        assert_eq!(objects[0], serde_json::json!({"message_type": "summary", "files_new": 3}));
+        assert_eq!(objects[1]["error"]["message"], "no way to ***");
+        assert_eq!(texts, vec!["a warning", "words with ***"]);
     }
 
     /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
