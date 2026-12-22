@@ -2,7 +2,7 @@
 //! and the API tokens.
 
 use super::four_eyes::{is_admin_user, last_admin};
-use super::login::{reauthenticate, save_failed};
+use super::login::{reauthenticate, refused, save_failed};
 use super::{
     APPROVAL_REASON, Arc, AuthError, Body, CLIENT_MAX_SIZE, Gate, Gateway, HeaderMap, Identity, IntoResponse, Kind, Method,
     Request, Response, State, StatusCode, TokenError, Value, client_of, error, field, header_text, json, read_body,
@@ -127,7 +127,7 @@ pub(super) fn change_failed(gateway: &Gateway, err: AuthError) -> Response {
     match err {
         AuthError::Code(code @ "not_found") => error(404, code),
         AuthError::Code(code @ ("user_exists" | "users_file_broken")) => error(409, code),
-        AuthError::Code(code) => error(400, code),
+        AuthError::Code(code) => refused(code),
         AuthError::Io(err) => save_failed(gateway, &err),
     }
 }

@@ -134,7 +134,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         askCode(form);
         return;
       }
-      error.textContent = t(`error.${data.error || "unknown"}`);
+      error.textContent = t(`error.${data.error || "unknown"}`, data.params || {});
     } catch {
       error.textContent = t("error.network");
     } finally {

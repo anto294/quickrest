@@ -38,7 +38,9 @@ Use `--cacert` with QuickRest's certificate (or your own) rather than `-k`.
 - **Errors** answer with a status of 400 or more and a body
   `{"error": "<code>", "problems": [...]}`: the code names the error (`not_found`,
   `storage_in_use`, `repo_locked`…); `problems` lists the fields that did not pass the checks,
-  for a save.
+  for a save. `params`, there for some codes, has what the message needs: the limits of a
+  password (`min`, `max`), the `address` of a server that does not answer, or in `text` what
+  the system said.
 - **Operations** (backups, checks, restores…) are queued: the request answers `202 Accepted`
   with the operation (its `id`, kind, status). Follow it with `GET /api/v1/operations/{id}`. A
   run already queued answers `409` with `already_queued` and that operation.
@@ -96,7 +98,7 @@ their repositories' snapshots and operations, and nothing else.
 |---|---|---|
 | `POST /api/v1/setup` | none | the first setup, with the code from the log |
 | `POST /api/v1/login`, `POST /api/v1/logout` | none / any | log in (username, password, code), log out |
-| `GET /api/v1/auth`, `PUT /api/v1/auth` | any | who am I (name, roles, kind); change my credentials |
+| `GET /api/v1/auth`, `PUT /api/v1/auth` | any | who am I (name, roles, kind); change my credentials: `current`, and `password`, the new one; the main account also gives its `username`, and an empty `password` keeps the current one |
 | `POST /api/v1/auth/totp`, `…/totp/confirm`, `…/totp/disable` | any | my second factor |
 | `GET /api/v1/users`, `POST /api/v1/users` | A (P to add) | the people; add one |
 | `PUT /api/v1/users/{name}`, `DELETE /api/v1/users/{name}` | A, P | change, remove a person |

@@ -83,7 +83,7 @@ Two kinds of default appear below:
 
 | What | Limit |
 |---|---|
-| Password | at least 8 characters |
+| Password | 8 to 256 characters |
 | Name of a person | letters, digits, `.`, `-`, `_`, `@`; up to 64; not `.` or `..` alone |
 | Session | ends after 12 hours without a request, 7 days after the login (12 hours for single sign-on); 1,000 sessions at most |
 | Wrong passwords | 10 within 15 minutes from one address refuse it for a while; slowed down globally too |

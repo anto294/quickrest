@@ -249,6 +249,14 @@ async fn first_setup_login_and_forward() {
         send(&router, "POST", "/api/v1/setup", &[FETCH], "{\"code\": 1}", LAN).await.0,
         400
     );
+    // A password too short: the answer says how long one may be, for the page's text.
+    let short = json!({"code": code, "username": "ann", "password": "short"}).to_string();
+    let (status, _, body) = send(&router, "POST", "/api/v1/setup", &[FETCH], &short, LAN).await;
+    let lengths = json!({"error": "password_too_short", "params": {"min": 8, "max": 256}, "problems": []});
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()),
+        (400, lengths.clone())
+    );
     let (status, headers, _) = send(
         &router,
         "POST",
@@ -489,6 +497,12 @@ async fn first_setup_login_and_forward() {
     assert_eq!(
         send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await.0,
         400
+    );
+    let change = json!({"username": "bob", "password": "short", "current": "a-long-password"}).to_string();
+    let (status, _, body) = send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()),
+        (400, lengths.clone())
     );
     let change = json!({"username": "bob", "password": "another-password", "current": "a-long-password"}).to_string();
     let (status, headers, _) = send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await;

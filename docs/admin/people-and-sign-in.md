@@ -40,7 +40,7 @@ cannot be changed from the page.
 a second factor of their own.
 
 - **Add a person**: a name (letters, digits, dots, dashes, underscores and `@`, up to 64), a
-  first password (at least 8 characters; give it to them, they change it in My account), roles.
+  first password (8 to 256 characters; give it to them, they change it in My account), roles.
 - **Change**: their roles, a new password (for someone who forgot theirs), or **Remove the
   second factor** (for someone who lost their phone and their recovery codes).
 - **Remove**: they can no longer log in.
@@ -52,7 +52,7 @@ who is signed in now.
 ## Your account
 
 **Settings → My account**: change your username (main account) or password, and your second
-factor.
+factor. To change the username alone, leave the new password empty: the current one stays.
 
 ### Second factor (TOTP)
 

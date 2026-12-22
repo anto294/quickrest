@@ -993,3 +993,15 @@ test("a new key is shown even when the page cannot be read again after it", asyn
   await expect(page.locator("dialog[open] input.key-shown")).toHaveValue(key);
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
+
+test("the first setup says how long a password may be", async ({ page }) => {
+  // The answers of an install without an account, whose setup refuses a short password.
+  await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
+  await page.route("**/api/v1/setup", (route) => route.fulfill({ status: 400, json: { error: "password_too_short", params: { min: 8, max: 256 }, problems: [] } }));
+  await page.goto("/login");
+  await page.getByLabel("Setup code").fill("1234");
+  await page.getByLabel("Password", { exact: true }).fill("short");
+  await page.getByLabel("Password again").fill("short");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page.locator("#login-error")).toHaveText("A password has between 8 and 256 characters.");
+});

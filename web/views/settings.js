@@ -592,7 +592,7 @@ function securityPane(pane) {
     const error = el("p", { class: "error", role: "alert" });
     openDialog(t("security.credentials"), el("div", { class: "stack" },
       field(t("security.username"), username),
-      field(t("security.new_password"), password, t("security.new_password_help")),
+      field(t("security.new_password"), password, t(owner ? "security.new_password_help_owner" : "security.new_password_help")),
       field(t("security.current_password"), current),
       error,
       el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
