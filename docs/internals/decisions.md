@@ -127,6 +127,10 @@ Now the operation itself does the three steps while it holds the repository alon
 
 Two things came with it. An operation reads the key of its repository again once it holds it, not when it is queued: a backup that waited for a key change used to go on with the key that was gone. And a change waits 20 seconds for a repository in use, then fails and says so, rather than keep the person, and the other repositories of a global change, behind a long backup.
 
+## A change goes on without the browser that asked for it
+
+A request that changes something runs in a task of its own in the core, up to its audit line. The gateway gives up on an answer after two minutes, and drops the request when the browser goes away; if that dropped the work too, it would stop wherever it was, between the write of a file and the state in memory, or before the audit said what had been done. Only the two requests that look for long and change nothing (the dry run of a plan, the preview of a restore) stop with the browser, and leave their place to the next.
+
 ## Interactive schedules
 
 Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.

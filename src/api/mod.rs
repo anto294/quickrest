@@ -134,6 +134,9 @@ const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 })
 /// How long the answer to a key change waits for its end, under CORE_TIMEOUT: past it the
 /// change goes on, and the answer says so.
 const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 100 });
+/// The requests that only look, for long and one at a time: they stop when who asked goes
+/// away, and leave their place to the next. Every other one is finished (guard).
+const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{repo}/restore/preview"];
 /// How long the preview of a restore may take in all, like a search (FIND_TIME).
 const PREVIEW_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
 /// One preview of a restore at a time: it reads the files in place to compare them.
@@ -416,13 +419,22 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
         .and_then(|v| v.to_str().ok())
         .map(crate::text::name_of_header)
         .map_or_else(String::new, |approver| format!(", approved by {approver:?}"));
-    let response = next.run(request).await;
-    // The path keeps %0A encoded, and the user is quoted: a client cannot add lines of its own to the log.
-    app.audit.write(&format!(
-        "{method} {path} by {user:?}{approved} from {client:?}: {}",
-        response.status().as_u16()
-    ));
-    response
+    let work = async move {
+        let response = next.run(request).await;
+        // The path keeps %0A encoded, and the user is quoted: a client cannot add lines of its own to the log.
+        app.audit.write(&format!(
+            "{method} {path} by {user:?}{approved} from {client:?}: {}",
+            response.status().as_u16()
+        ));
+        response
+    };
+    if STOP_WITH_CLIENT.contains(&template.as_str()) {
+        return work.await;
+    }
+    // In a task of its own: when who asked goes away (a page closed, the gateway's time over),
+    // this future is dropped wherever it waits. A change stopped there would be made by half,
+    // and one already made would have no line in the audit log.
+    tokio::spawn(work).await.unwrap_or_else(|_| error(500, "internal_error"))
 }
 
 // ---------------------------

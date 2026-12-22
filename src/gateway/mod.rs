@@ -1535,9 +1535,29 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
 }
 
 // ---------------------------
+//   finished
+// ---------------------------
+/// Run a change of the gateway's own (people, credentials, tokens, single sign-on, approvals)
+/// to its end, in a task of its own.
+///
+/// When the browser goes away the server drops the answer's future wherever it waits. A
+/// password already changed would leave the sessions it ends open, and have no line in the
+/// audit log. What goes to the core is not run so: the core finishes its changes itself, and
+/// must see who asked go away for what only looks.
+async fn finished(request: Request, next: Next) -> Response {
+    if [Method::GET, Method::HEAD].contains(request.method()) {
+        return next.run(request).await;
+    }
+    tokio::spawn(next.run(request))
+        .await
+        .unwrap_or_else(|_| error(500, "internal_error"))
+}
+
+// ---------------------------
 //   router
 // ---------------------------
-/// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS, login, CSRF).
+/// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS,
+/// login, CSRF; innermost, for its own endpoints alone, finished).
 pub fn router(gateway: &Arc<Gateway>) -> Router {
     Router::new()
         .route("/", get(index))
@@ -1564,6 +1584,7 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route("/api/v1/approvals/{id}/approve", post(post_approve))
         .route("/api/v1/approvals/{id}/deny", post(post_deny))
         .route("/static/{*path}", get(static_file))
+        .route_layer(middleware::from_fn(finished))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
         .layer(middleware::from_fn_with_state(Arc::clone(gateway), authentication))

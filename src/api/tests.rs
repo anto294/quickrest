@@ -2428,6 +2428,92 @@ async fn a_storage_out_of_reach_says_why_and_where() {
     assert_eq!(body["problems"][0]["params"], body["params"]);
 }
 
+/// Send a POST over the Unix socket and go away after a while, without its answer.
+async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, after: Duration) {
+    use tokio::io::AsyncWriteExt;
+    let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
+    let length = body.len().to_string();
+    let lines: Vec<String> = [("host", "core"), ("content-length", length.as_str())]
+        .iter()
+        .chain(headers)
+        .map(|(name, value)| format!("{name}: {value}\r\n"))
+        .collect();
+    let request = format!("POST {uri} HTTP/1.1\r\n{}\r\n{body}", lines.concat());
+    stream.write_all(request.as_bytes()).await.unwrap();
+    tokio::time::sleep(after).await;
+}
+
+/// A change is finished, and has its line in the audit log, though who asked went away; what
+/// only looks stops instead, and leaves its place to the next.
+#[tokio::test]
+async fn changes_do_not_need_who_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let mut plans = Vec::new();
+    for path in ["a", "b"] {
+        let document = json!({"name": path, "storage": storage, "path": path, "paths": [data]}).to_string();
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        plans.push(parsed(&body)["plan"]["id"].as_str().unwrap().to_string());
+    }
+    idle(&core).await;
+    // The global key of two repositories, with who asked gone at the first one.
+    std::fs::write(dir.path().join("key-slow"), "0.6").unwrap();
+    let headers = [(HEADER_REAUTH, "1"), (HEADER_USER, "anna"), (HEADER_CLIENT, "198.51.100.7")];
+    let change = json!({"new": "second-global-1", "confirm": keys::CHANGE_PHRASE}).to_string();
+    ask_and_leave(socket, "/api/v1/key", &headers, &change, Duration::from_millis(400)).await;
+    assert_eq!(core.parts.engine.active_count(), 1, "still at the first repository");
+    let line = "POST /api/v1/key by \"anna\" from \"198.51.100.7\": 200";
+    let audited = || {
+        core.parts
+            .logs
+            .since(0)
+            .iter()
+            .any(|l| l.source == SOURCE_AUDIT && l.text == line)
+    };
+    let started = Instant::now();
+    while !audited() && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        audited(),
+        "{:?}",
+        core.parts.logs.since(0).iter().map(|l| l.text.clone()).collect::<Vec<_>>()
+    );
+    assert_eq!(core.parts.store.vault().global_password(), "second-global-1");
+    for plan in &plans {
+        let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{plan}/test"), &[], "").await;
+        assert_eq!(parsed(&body)["state"], "ok", "{}", String::from_utf8_lossy(&body));
+    }
+    // A change that takes longer than an answer may: it is said to go on, and it does.
+    std::fs::write(dir.path().join("key-slow"), "6").unwrap();
+    let own = format!("/api/v1/repos/{}/key", plans[0]);
+    let (status, _, body) = call(socket, "POST", &own, &headers, "{}").await;
+    assert_eq!((status, parsed(&body)), (202, json!({"running": true})));
+    idle(&core).await;
+    std::fs::remove_file(dir.path().join("key-slow")).unwrap();
+    assert_eq!(
+        core.parts.store.vault().repo_password(&plans[0]).len(),
+        keys::GENERATED_LENGTH
+    );
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{}/test", plans[0]), &[], "").await;
+    assert_eq!(parsed(&body)["state"], "ok");
+    // A dry run left halfway: the next one finds the place free.
+    std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+    let draft = json!({"paths": [data]}).to_string();
+    let dry = "/api/v1/plans/dry-run";
+    ask_and_leave(socket, dry, &[], &draft, Duration::from_millis(400)).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(call(socket, "POST", dry, &[], &draft).await.0, 200);
+}
+
 #[tokio::test]
 async fn keys_remotes_and_helpers() {
     let dir = tempfile::tempdir().unwrap();

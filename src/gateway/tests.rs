@@ -889,6 +889,76 @@ async fn people_and_roles() {
     drop((gateway, core));
 }
 
+/// The browser of an admin goes away the moment a person's password and roles are changed: the
+/// rest of the change is made too. The sessions of the person end, and the audit tells it.
+#[tokio::test]
+async fn a_change_does_not_need_who_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("WEBUI_USERNAME", "admin"), ("WEBUI_PASSWORD", "a-long-password")];
+    let (gateway, router, lines, core) = setup(dir.path(), &env).await;
+    let login = |user: &str, password: &str| json!({"username": user, "password": password}).to_string();
+    let (status, headers, _) = send(
+        &router,
+        "POST",
+        "/api/v1/login",
+        &[FETCH],
+        &login("admin", "a-long-password"),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let admin = session_of(&headers);
+    let again = [FETCH, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "a-long-password")];
+    let anna = json!({"name": "anna", "password": "her-long-password", "roles": ["operator"]}).to_string();
+    assert_eq!(send(&router, "POST", "/api/v1/users", &again, &anna, LAN).await.0, 200);
+    let hers = "192.168.1.6";
+    let answer = send(
+        &router,
+        "POST",
+        "/api/v1/login",
+        &[FETCH],
+        &login("anna", "her-long-password"),
+        hers,
+    )
+    .await;
+    let session = session_of(&answer.1);
+    let token = session.split_once('=').unwrap().1.to_string();
+    assert!(gateway.auth.session(Some(&token)).is_some());
+    let body = json!({"password": "another-long-password", "roles": ["viewer"]}).to_string();
+    let change = send(&router, "PUT", "/api/v1/users/anna", &again, &body, LAN);
+    // Looked at each time the request moves, before it goes on: it is dropped with the change
+    // made and the rest to do, as when the browser closes the connection.
+    let changed = std::future::poll_fn(|_| {
+        let done = gateway.auth.users().iter().any(|u| u["roles"] == json!(["viewer"]));
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    tokio::select! {
+        biased;
+        () = changed => {}
+        _ = change => {}
+    }
+    let told = || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("Person \"anna\" changed: roles now viewer, password set; their sessions ended"))
+    };
+    for _ in 0..500 {
+        if told() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(told(), "{:?}", lines.lock().unwrap());
+    assert!(gateway.auth.session(Some(&token)).is_none());
+    core.stop.cancel();
+}
+
 /// Who asked for a password check goes away while it is made: the check holds its turn to its
 /// end. The same client has no other meanwhile, and another client's waits.
 #[tokio::test]
