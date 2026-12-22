@@ -25,6 +25,7 @@ function askedPage() {
 //   Login
 // ---------------------------
 
+// Whether credentials exist, and the ways to log in; {} when the server does not say.
 async function authStatus() {
   try {
     const response = await fetch("/api/v1/auth", { headers: { "X-Requested-With": "fetch" } });
@@ -63,6 +64,7 @@ function showSsoError(error) {
   if (code && /^[a-z_]{1,40}$/.test(code)) error.textContent = t(`error.${code}`);
 }
 
+// The first setup instead of the login: the code of the log, and the password twice.
 function showSetup(form) {
   document.getElementById("setup-intro").hidden = false;
   document.getElementById("setup-code-field").hidden = false;

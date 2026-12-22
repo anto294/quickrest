@@ -52,10 +52,8 @@ A future dashboard will drive many QuickRest nodes. To keep that possible withou
 
 - **API first.** The page does nothing the JSON API does not offer; there is no state that lives only in the page.
 - **Stable, versioned API.** The API is under a version prefix (`/api/v1/…`); from the first release on, changes inside a version will be additive only.
-- **Node identity.** Each installation will get a stable id and a name, reported by the status endpoint.
-- **Machine access.** A dashboard will not use browser sessions: it will get its own revocable tokens (or client certificates), still behind the network and host filters and still through the gateway, never to the core directly.
-
-None of this machine access is implemented yet.
+- **Node identity.** Each installation has a name (Settings, General), told in its notifications and its report. A stable ID of its own, reported by the status endpoint, is still to come.
+- **Machine access.** A dashboard will not use browser sessions. The [API tokens](#api-tokens) are there for it: revocable, each with roles of its own, behind the network and host filters and through the gateway, never to the core directly.
 
 ## restic and rclone built from source, in a separate engine process
 
@@ -137,7 +135,7 @@ Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is 
 
 ## Recovery first
 
-Losing the key means losing every backup. The first start has you save a recovery kit, QuickRest keeps an encrypted copy of its configuration on every storage, and each repository can carry a separate recovery key.
+Losing the key means losing every backup. The first start has you save a recovery kit, QuickRest keeps an encrypted copy of its configuration in every repository on the global key, and each repository has a separate recovery key.
 
 ## A recovery key in every repository, and a kit that knows when it is stale
 
@@ -294,7 +292,7 @@ The mark is checked, not trusted: the test of a REST server sends the DELETE of 
 
 The retention still has to be applied somewhere, and a homelab has no other machine to do it. So the plan's page offers a maintenance of the repository with a login that may delete, typed for it and never kept: the plan's retention and a prune, as chosen. A REST server is reached at a second address (the same repositories behind a server without `--append-only`, reachable only by those who maintain them; the address is kept with the storage, its login never), an rclone storage with its credentials typed again over its own (rclone reads `RCLONE_CONFIG_<REMOTE>_<OPTION>` before its configuration file, and only the provider's own options are taken; a password rclone keeps obscured, such as SFTP's or WebDAV's, is obscured first, since rclone reveals it wherever it reads it). The login lives in the operation's memory, as a new key does: not in history.db, not in the log (restic's output is redacted with it), not in the audit, which says only that a maintenance ran. It asks for QuickRest's password too, as every deletion does. Whoever takes the machine afterwards finds no login that deletes.
 
-An approval of what deletes by a second person comes with the roles (one administrator today).
+An approval of what deletes by a second person is [four eyes](#four-eyes-approval); a wait before anything is deleted is [delayed deletions](#delayed-deletions).
 
 ## Recovery point objectives and the compliance report
 
@@ -469,7 +467,7 @@ The author's other projects are documented on `docs.drsprojects.app`, which rend
 
 The documentation grew from a README and a few documents into some thirty pages, and a reader comes with one question: how to install, how to restore, what a variable does. So the pages are sorted by what one wants to do, in folders the repository shows the same way: `getting-started`, `guide` (using it), `admin` (running it for others), `reference` (every variable, route, limit and default, as the code has them), `internals` and `project`. `docs/site.json` lists the pages and their sections for the site; the README stays the first page, short, and leads to the rest.
 
-A page describes one release. Someone on 0.3.1 reading what main does now finds options that are not there, and an option that changed reads as a bug. So the site keeps one copy per release: each release's documentation is written from its tag's own files (`git show`, no checkout), at `/v<version>/`, and the working tree at `dev/`; the top of the site is the latest release, what the APT repository installs. Which releases there are is asked of GitHub (the final ones it shows as published, as the APT repository takes them), not read from the tags: a tag is pushed before its release is built and published, and a build that fails leaves a tag with no release. With 0.3.4 the site showed that version at its top for half an hour, while nothing of it could be installed and its first build had failed. A release older than the categories gets its files of the time in one list. Each page says which version it is, links to the same page in the others (a picker made of links, opened without script), and says when the page last changed. Pages pass in one deployment, so the whole set is written each time from the tags, which also means a fix to the builder reaches the old copies.
+A page describes one release. Someone on 0.3.1 reading what main does now finds options that are not there, and an option that changed reads as a bug. So the site keeps one copy per release: each release's documentation is written from its tag's own files (`git show`, no checkout), at `/v<version>/`, and the working tree at `dev/`; the top of the site was the latest release, until it led to docs.drsprojects.app. Which releases there are is asked of GitHub (the final ones it shows as published), not read from the tags: a tag is pushed before its release is built and published, and a build that fails leaves a tag with no release. With 0.3.4 the site showed that version at its top for half an hour, while nothing of it could be installed and its first build had failed. A release older than the categories gets its files of the time in one list. Each page says which version it is, links to the same page in the others (a picker made of links, opened without script), and says when the page last changed. Pages pass in one deployment, so the whole set is written each time from the tags, which also means a fix to the builder reaches the old copies.
 
 The builder calls GitHub's API with Python's own HTTP client instead of `gh`, so it runs wherever Python and git are; the same text is rendered once per run, and a folder named by `DOCS_SITE_CACHE` keeps what was rendered between runs, for a build without a token within GitHub's anonymous limit.
 

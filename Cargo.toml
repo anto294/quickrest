@@ -1,6 +1,6 @@
 [package]
 name = "quickrest"
-# The release workflow sets the real version from the tag.
+# The release workflow refuses a tag that is not this version.
 version = "0.3.9"
 edition = "2024"
 rust-version = "1.89"

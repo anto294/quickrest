@@ -14,9 +14,8 @@ const RTL_LANGUAGES = ["ar"];
 const LOCALES = { pt: "pt-BR", zh: "zh-CN", hi: "hi-IN-u-nu-latn", ar: "ar-u-nu-latn" };
 const LANGUAGE_KEY = "lang";
 
-// The language chosen in this browser, or "" to follow the browser. Storage
-// can be missing (private windows); then the choice lasts for the page only.
-// The language chosen in this browser, "" for automatic (or one no longer offered).
+// The language chosen in this browser, "" to follow the browser (or for one no longer
+// offered). Storage can be missing (private windows): the choice then lasts for the page only.
 function savedLanguage() {
   try {
     const code = localStorage.getItem(LANGUAGE_KEY) || "";
@@ -26,6 +25,7 @@ function savedLanguage() {
   }
 }
 
+// Keep the language chosen in this browser; "" follows the browser.
 function saveLanguage(code) {
   try {
     if (code) localStorage.setItem(LANGUAGE_KEY, code);
@@ -130,6 +130,7 @@ const FLAGS = {
   },
 };
 
+// The flag of a language, as an SVG node.
 function flag(code) {
   const NS = "http://www.w3.org/2000/svg";
   const spec = FLAGS[code];
@@ -237,6 +238,7 @@ const THEME_ICONS = {
   dark: ["M20 14.5A8 8 0 1 1 9.5 4a6.5 6.5 0 0 0 10.5 10.5z"],
 };
 
+// The theme chosen in this browser.
 function savedTheme() {
   try {
     const theme = localStorage.getItem(THEME_KEY);
@@ -246,6 +248,7 @@ function savedTheme() {
   }
 }
 
+// Show the page in a theme; "auto" follows the system.
 function applyTheme(theme) {
   if (theme === "auto") delete document.documentElement.dataset.theme;
   else document.documentElement.dataset.theme = theme;
@@ -313,6 +316,7 @@ function withHourCycle(locale) {
   return locale.includes("-u-") ? `${locale}-hc-${cycle}` : `${locale}-u-hc-${cycle}`;
 }
 
+// Read the texts of the language in use, then put them in the page.
 async function loadI18n() {
   const wanted = (savedLanguage() || navigator.language || "en").slice(0, 2).toLowerCase();
   const lang = LANGUAGES.includes(wanted) ? wanted : "en";
@@ -339,6 +343,7 @@ function t(key, params = {}) {
   return text;
 }
 
+// Fill every node of root marked with the key of its text.
 function applyI18n(root) {
   for (const node of root.querySelectorAll("[data-i18n]")) {
     node.textContent = t(node.dataset.i18n);

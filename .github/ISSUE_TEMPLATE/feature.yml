@@ -1,5 +1,5 @@
 name: Feature
-description: Something quickrest should do.
+description: Something QuickRest should do.
 labels: [enhancement]
 body:
   - type: textarea

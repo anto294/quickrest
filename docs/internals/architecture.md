@@ -9,7 +9,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 ```
 
 - **`quickrest`** starts the **core** as root. The core loads the configuration and the secrets, starts the scheduler, opens a Unix socket that only `WEBUI_USER` can open, and starts the gateway as that user. If the gateway dies it is started again after a growing delay.
-- **`quickrest gateway`** runs the **gateway**. Its middleware, in order: network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session and their roles in headers the core trusts only from its socket; the core checks the roles against the route the request matched (`roles.rs`), and a route not listed there is for admins only.
+- **`quickrest gateway`** runs the **gateway**. Its middleware, in order: the client's real address (`WEBUI_TRUSTED_PROXIES`) → network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session and their roles in headers the core trusts only from its socket; the core checks the roles against the route the request matched (`roles.rs`), and a route not listed there is for admins only.
 - **`quickrest --version`** prints the version.
 
 ## Modules (`src/`)
@@ -33,6 +33,8 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `store.rs`, `storage.rs` | Atomic, private files |
 | `engine/` | Operations: locks per repository, concurrency limits (global and per storage), cancellation, progress saved and interrupted backups resumed (`mod.rs`); backups (`backup.rs`), removing and pinning snapshots (`snapshots.rs`), the other operations (`upkeep.rs`) |
 | `restic.rs`, `rclone.rs`, `procs.rs` | Programs started without a shell, their output and their stop |
+| `console.rs` | The restic console of a plan: the commands and flags that may run, a closed list |
+| `restoring.rs` | Where a restore writes, and what it does with the files already there |
 | `deletions.rs` | Delayed deletions: the snapshots that wait to be deleted (deletions.json), who asked, when they are due, who kept them |
 | `scheduler.rs`, `cron.rs` | Schedules of the plans, and of the copies of the state |
 | `clock.rs` | Dates and times through one door: the host's time zone, local dates, the formats of the log, the mails and the certificates (jiff) |
@@ -50,10 +52,12 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
+| `hostkeys.rs` | The host keys an SFTP storage's server proves itself with: read from the server, checked, kept in the storage |
 | `reach.rs` | A connection to a storage's server within 20 seconds, as rclone is given, and why there is none (name not found, refused, no answer) with the address tried |
 | `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update` with apt, dnf or pacman; installs from the package repository, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
+| `text.rs`, `random.rs`, `consts.rs` | Checks of texts that reach a file, a command line or a log; random values for secrets; shared constants |
 
 ## Data model
 
@@ -78,21 +82,15 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `schedule.js` | The schedule picker and schedules in words |
 | `retention.js` | Retention presets, the simulation of what is kept, the timeline |
 | `sources.js` | The tree of folders and files a plan backs up, with its excludes |
-| `views/*.js` | One file per page: dashboard, plans, plan, editor, storages, activity, settings |
+| `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
+| `console.js` | The restic console of a plan |
+| `palette.js` | The search (Ctrl+K): every page, plan and storage, and the common actions |
+| `views/*.js` | One file per page: dashboard, plans, plan, editor, storages, activity, report, settings; and the lists of what waits: approvals, deletions |
 | `app.js` | Routes (`#/plans/<id>`), the sidebar, polling |
-| `login.js` | The login page and the first setup |
+| `login.js`, `https.js`, `sso-done.js` | Pages of their own: the login and the first setup, the move to HTTPS (`FORCE_HTTPS`), the end of a sign-in again at the provider |
 
 ## Files in `CONFIG_DIR`
 
-| Path | Owner | Content |
-|---|---|---|
-| `config.json` | root | Settings, storages, plans: no secret (version 2) |
-| `secrets.json` | root | Repository keys, storage credentials, notification addresses |
-| `history.db` | root | Operations |
-| `backups/` | root | Copies of the state (`state-<UTC time>.json`, configuration and secrets), with a copy of `history.db` next to those made by hand or before a change |
-| `update-request`, `update-result.json` | root | An update asked from the page (seen by `quickrest-update.path`), and how it went |
-| `rclone/rclone.conf` | root | Written from the rclone storages: one remote per storage, named by its id |
-| `cache/`, `home/`, `hooks/`, `tmp/` | root | restic cache, home of restic/rclone/ssh, hook programs, temporary files |
-| `web/` | gateway | Credentials (scrypt), sessions secret, TLS certificate |
-
-Everything is written with mode 0600 (umask 077).
+What each file and folder holds, and whose it is:
+[Files and folders](../reference/files.md#in-the-configuration-folder). Everything is written
+with mode 0600 (umask 077), by the core; the gateway writes in `web/` only.

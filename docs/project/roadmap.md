@@ -1,12 +1,12 @@
 # Roadmap
 
-> QuickRest is a work in progress. This is the plan towards the first release (v1); it will change as the work goes on. Why each choice was made is in [decisions.md](../internals/decisions.md).
+> QuickRest is a work in progress. This is the plan towards version 1; it will change as the work goes on. Why each choice was made is in [decisions.md](../internals/decisions.md).
 
 ## 1. Foundations (done)
 
 - **restic and rclone built from source into one engine.** A single Go program, built by our CI from pinned sources (`go mod verify`, source hashes, reproducible build), runs restic, and rclone as a second process of the same binary. It ships inside QuickRest and runs as a separate child process of the core, never inside it.
 - **New data model:**
-  - A **storage** is where backups go: a native restic backend (local, SFTP, REST server, S3, B2, Azure, Google Cloud Storage, Swift) or any rclone backend. Storages replace separate repositories and rclone remotes.
+  - A **storage** is where backups go: a folder of this machine, a REST server or any rclone backend (SFTP, S3, B2, Azure, Google Cloud Storage, Swift…). Storages replace separate repositories and rclone remotes.
   - Each **plan has its own restic repository**: a storage plus a path inside it (for example `nas/Documents`).
   - **Replicas** copy a plan's snapshots to a second storage (3-2-1).
 - **Concurrency limits:** a maximum of plans at once for each storage (for example 2 on one S3 bucket, 1 on another, 5 on a local disk), plus a global maximum. A plan waits in a queue until both have room. Operations on the same plan never overlap.
