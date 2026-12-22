@@ -9,6 +9,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
 - The recovery codes of the second factor can be downloaded as a text file or printed when they are shown, as a sheet that says whose codes they are and where they log in.
 - **Update now** in the page works for an install from the dnf or pacman repository too, not only apt, still only with `UPDATE_FROM_UI=true`. It updates QuickRest alone. dnf takes it from QuickRest's repository only, the signature of its list required. pacman never reads the system's lists again, which would leave the rest of the system older than them: QuickRest's repository is read into a list of the update's own, and the package, checked there, is installed alone, its signature required. A QuickRest in `IgnorePkg` is left as it is.
+- QuickRest installed as an app, or added to a phone's home screen, has icons drawn for it: PNG icons of 192 and 512 pixels, another of 512 for the shapes Android cuts icons to (maskable), and one of 180 for the iPhone and iPad (`apple-touch-icon`). Until now the page offered only its SVG logo. The [first steps](docs/getting-started/first-steps.md#1-open-the-page-and-create-the-main-account) say how to install it.
 
 ### Fixed
 

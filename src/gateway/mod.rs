@@ -82,7 +82,8 @@ use self::sso::{delete_oidc, get_oidc, post_oidc_test, put_oidc, sso_callback, s
 pub const CSRF_HEADER: &str = "x-requested-with";
 /// A wrong password waits this long before its answer.
 pub const AUTH_FAILURE_DELAY: Duration = Duration::from_secs(1);
-/// Reachable without a login: the login page and what it loads, and /healthz.
+/// Reachable without a login: the login page and what it loads, and /healthz. The icons too: a
+/// browser or a phone asks for those of the manifest, and the iPhone's, without the login's cookie.
 pub const PUBLIC_PATHS: &[&str] = &[
     "/healthz",
     "/login",
@@ -99,7 +100,10 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/static/https.js",
     "/static/logo.svg",
     "/static/favicon.svg",
+    "/static/icon-192.png",
     "/static/icon-512.png",
+    "/static/icon-maskable-512.png",
+    "/static/apple-touch-icon.png",
     "/static/manifest.webmanifest",
 ];
 /// Reachable without a login: the translations.

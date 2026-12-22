@@ -179,6 +179,47 @@ fn setup_codes_and_refusals() {
     );
 }
 
+/// Every file of /static/ reachable without a login is one of the page's: a name with no file
+/// behind it answered 404 (the icon of 512 pixels was one). And what a browser or a phone asks
+/// for without the login's cookie, the manifest and every icon it or a page names, is reachable.
+#[test]
+fn the_files_reachable_without_a_login_are_there_with_every_icon() {
+    for name in PUBLIC_PATHS.iter().filter_map(|path| path.strip_prefix("/static/")) {
+        assert!(
+            assets::get(name).is_some(),
+            "/static/{name} is reachable without a login, but no file of web/"
+        );
+    }
+    let mut asked = Vec::new();
+    // A link's attributes, in any order.
+    let link = regex::Regex::new(r"<link\s[^>]*>").unwrap();
+    let rel = regex::Regex::new(r#"\srel="([^"]*)""#).unwrap();
+    let href = regex::Regex::new(r#"\shref="([^"]*)""#).unwrap();
+    for page in ["index.html", "login.html"] {
+        let html = String::from_utf8_lossy(assets::get(page).unwrap().0).into_owned();
+        let mut iphone = false;
+        for tag in link.find_iter(&html).map(|found| found.as_str()) {
+            let kind = rel.captures(tag).map(|found| found[1].to_string()).unwrap_or_default();
+            if ["icon", "apple-touch-icon", "manifest"].contains(&kind.as_str()) {
+                iphone |= kind == "apple-touch-icon";
+                asked.push(href.captures(tag).unwrap_or_else(|| panic!("{page}: {tag} names no file"))[1].to_string());
+            }
+        }
+        assert!(iphone, "{page} names no icon for the iPhone");
+    }
+    let manifest: Value = serde_json::from_slice(assets::get("manifest.webmanifest").unwrap().0).unwrap();
+    asked.extend(
+        manifest["icons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|icon| icon["src"].as_str().unwrap().to_string()),
+    );
+    for path in &asked {
+        assert!(PUBLIC_PATHS.contains(&path.as_str()), "{path} needs a login");
+    }
+}
+
 #[tokio::test]
 async fn first_setup_login_and_forward() {
     let dir = tempfile::tempdir().unwrap();

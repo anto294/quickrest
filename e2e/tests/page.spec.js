@@ -785,3 +785,80 @@ test("a sheet printed is black on white whatever the theme, every line of it", a
   expect(printed).toEqual({ text: "rgb(0, 0, 0)", paper: "rgb(255, 255, 255)", height: "none", overflow: "visible", top: 0 });
   await page.emulateMedia({ media: null });
 });
+
+test("the page has the icons a phone or a browser asks for to install it as an app", async ({ page, playwright, baseURL, browserName }) => {
+  // What a browser or a phone reads without the login's cookie: the manifest and every icon.
+  const anonymous = await playwright.request.newContext({ baseURL });
+  /** The width and height of a PNG, read in its header, as a manifest writes them. */
+  const size = (/** @type {Buffer} */ png) => `${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`;
+  try {
+    const manifest = await (await anonymous.get("/static/manifest.webmanifest")).json();
+    /** What an icon is for: "any" when it says nothing. */
+    const purposes = (icon) => (icon.purpose || "any").split(" ");
+    const pngs = manifest.icons.filter((icon) => icon.type === "image/png");
+    // Chrome asks for 192 and 512 pixels; Android cuts a maskable icon to a shape of its own.
+    expect(pngs.filter((icon) => purposes(icon).includes("any")).map((icon) => icon.sizes).sort()).toEqual(["192x192", "512x512"]);
+    expect(pngs.filter((icon) => purposes(icon).includes("maskable")).map((icon) => icon.sizes)).toEqual(["512x512"]);
+    for (const icon of manifest.icons) {
+      const answer = await anonymous.get(icon.src);
+      expect(answer.status(), icon.src).toBe(200);
+      expect(answer.headers()["content-type"], icon.src).toBe(icon.type);
+      if (icon.type === "image/png") expect(size(await answer.body()), icon.src).toBe(icon.sizes);
+    }
+    // The iPhone's icon, named by the login page and by the page.
+    await page.goto("/login");
+    const named = [await page.locator('link[rel="apple-touch-icon"]').getAttribute("href")];
+    await logIn(page);
+    named.push(await page.locator('link[rel="apple-touch-icon"]').getAttribute("href"));
+    expect(named).toEqual(["/static/apple-touch-icon.png", "/static/apple-touch-icon.png"]);
+    const apple = await anonymous.get("/static/apple-touch-icon.png");
+    expect([apple.status(), apple.headers()["content-type"], size(await apple.body())]).toEqual([200, "image/png", "180x180"]);
+  } finally {
+    await anonymous.dispose();
+  }
+  // Their pixels, as the browser draws them. The maskable icon and the iPhone's fill their
+  // square, since an iPhone makes black what is transparent; out of the circle that Android
+  // always keeps (80% of the side) the maskable one has only its background, and out of the
+  // circle in the square the iPhone's too, so its rounded corners cut nothing.
+  const looked = await page.evaluate(async () => {
+    /** An icon drawn: its pixels not opaque, how far from its corner's color those out of the
+     * circle of radius share × side go, and whether something is drawn in that circle. */
+    async function look(src, share) {
+      const image = new Image();
+      image.src = src;
+      await image.decode();
+      const side = image.naturalWidth;
+      const canvas = document.createElement("canvas");
+      canvas.width = side;
+      canvas.height = side;
+      const context = /** @type {CanvasRenderingContext2D} */ (canvas.getContext("2d"));
+      context.drawImage(image, 0, 0);
+      const { data } = context.getImageData(0, 0, side, side);
+      const corner = [data[0], data[1], data[2]];
+      let notOpaque = 0;
+      let outside = 0;
+      let drawn = 0;
+      for (let at = 0; at < data.length; at += 4) {
+        const x = (at / 4) % side;
+        const y = Math.floor(at / 4 / side);
+        if (data[at + 3] < 255) notOpaque++;
+        const away = Math.max(...corner.map((value, i) => Math.abs(data[at + i] - value)));
+        if (Math.hypot(x + 0.5 - side / 2, y + 0.5 - side / 2) > share * side) outside = Math.max(outside, away);
+        else if (away > 64) drawn++;
+      }
+      return { notOpaque, outside, drawn: drawn > (side * side) / 100 };
+    }
+    return { maskable: await look("/static/icon-maskable-512.png", 0.4), apple: await look("/static/apple-touch-icon.png", 0.5) };
+  });
+  // A browser may move a color by a step or two when it draws it.
+  for (const icon of [looked.maskable, looked.apple]) {
+    expect(icon.notOpaque).toBe(0);
+    expect(icon.outside).toBeLessThanOrEqual(2);
+    expect(icon.drawn).toBe(true);
+  }
+  if (browserName === "chromium") {
+    // Chromium reads the manifest without an error, a member or a value it does not take being one.
+    const cdp = await page.context().newCDPSession(page);
+    expect((await cdp.send("Page.getAppManifest")).errors).toEqual([]);
+  }
+});

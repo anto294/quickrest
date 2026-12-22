@@ -395,6 +395,12 @@ A state is never told by color alone: a failed square is striped and a warning d
 
 Guidance shows only while it helps: the first steps go once done, and a part of the settings says in one line what it holds. What an action will do is said before it is done: a plan in one sentence at the end of the steps of a new one (before, it would say mostly defaults not chosen yet) and above the editor of a saved one, the snapshots a retention would remove while it is changed.
 
+## The page installs as an app, with no service worker
+
+The page has a manifest and icons, so a browser can install it as an app and a phone can add it to its home screen. The PNG icons are drawn from `web/logo.svg` by `e2e/icons.js`. An icon "any" is the logo as it is; the maskable one keeps the drawing inside the circle that Android always shows, whatever shape it cuts; the iPhone's fills its square, since an iPhone makes black what is transparent. They are reachable without a login, as the manifest is: a browser or a phone asks for them without the login's cookie.
+
+There is no service worker. Nothing of QuickRest works without its server, so a copy of the page kept for when the server cannot be reached would show only what is out of date; and a copy kept on the device could outlive an update, or keep what was shown after a login. Chrome installs the page without one. It does not install a page whose certificate it warned about.
+
 ## Telegram: the chat in the address, the text plain
 
 A Telegram bot is reached like the other services, with one secret address: the bot's `sendMessage` with the chat in its query (`https://api.telegram.org/bot<token>/sendMessage?chat_id=…`), so the vault, the configuration as code and the recovery kit need nothing new. The page asks for the token and the chat in two fields and puts the address together. QuickRest moves the chat into the JSON body and drops the query, sends the text without `parse_mode` (an error of restic full of `*` and `_` is never read as markup), cuts it at the 4096 characters the Bot API takes, and sends what is not urgent without a sound. The log names the host only, never the path, where the token is. An address without a chat is refused at the save: every message would otherwise fail later, when a backup already did.
