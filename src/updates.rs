@@ -108,14 +108,43 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
 }
 
 // ---------------------------
+//   uses_repository
+// ---------------------------
+/// Whether a file of apt, dnf or pacman uses the repository: names it, not in a comment left
+/// by who took it away, nor in a part that is turned off (enabled=0, Enabled: no). A part is a
+/// "[section]" of dnf's and pacman's files; of apt's *.sources, what is between empty lines.
+fn uses_repository(text: &str, stanzas: bool) -> bool {
+    let turned_off = |line: &str| {
+        line.split_once(['=', ':']).is_some_and(|(key, value)| {
+            let value = value.trim().to_ascii_lowercase();
+            key.trim().eq_ignore_ascii_case("enabled") && matches!(value.as_str(), "0" | "no" | "false" | "off")
+        })
+    };
+    let (mut named, mut off) = (false, false);
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') || (stanzas && line.is_empty()) {
+            if named && !off {
+                return true;
+            }
+            (named, off) = (false, false);
+        }
+        if !line.starts_with('#') {
+            named |= line.contains(REPOSITORY);
+            off |= turned_off(line);
+        }
+    }
+    named && !off
+}
+
+// ---------------------------
 //   install_kind
 // ---------------------------
 /// How this copy was installed, under root ("/" but in tests), exe being this program.
 ///
 /// docker (a container: updated by pulling the image), apt, dnf or pacman (the package, with
 /// the repository among that program's, in a file it reads: *.list or *.sources for apt,
-/// *.repo for dnf), package (a .deb, .rpm or Arch package without it), tarball (install.sh,
-/// under /opt/quickrest) or other (built from source).
+/// *.repo for dnf, and not turned off there), package (a .deb, .rpm or Arch package without
+/// it), tarball (install.sh, under /opt/quickrest) or other (built from source).
 pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if root.join(".dockerenv").exists() || root.join("run/.containerenv").exists() {
         return "docker";
@@ -126,12 +155,9 @@ pub fn install_kind(root: &Path, exe: &Path) -> &'static str {
     if exe != Path::new("/usr/bin/quickrest") {
         return "other";
     }
-    // A line that names it, not a comment left by who took it away.
     let names_it = |path: &Path| {
-        std::fs::read_to_string(path).is_ok_and(|text| {
-            text.lines()
-                .any(|line| !line.trim_start().starts_with('#') && line.contains(REPOSITORY))
-        })
+        let stanzas = path.extension().is_some_and(|ext| ext == "sources");
+        std::fs::read_to_string(path).is_ok_and(|text| uses_repository(&text, stanzas))
     };
     // A file of the folder that the program reads (one of its extensions) names it.
     let one_names_it = |folder: &str, extensions: &[&str]| {
@@ -855,6 +881,40 @@ mod tests {
         assert!(!is_newer("0.1.1", "0.1.1"));
         assert!(!is_newer("0.1.0", "0.1.1"));
         assert!(!is_newer("0.1.2", "dev"));
+    }
+
+    /// A repository that is there and turned off is not one to update from.
+    #[test]
+    fn repositories_turned_off() {
+        let address = format!("https://{REPOSITORY}/quickrest");
+        let dnf = |more: &str| format!("[other]\nenabled=0\n\n[quickrest]\nname=QuickRest\nbaseurl={address}/rpm\n\n{more}\n");
+        for on in [
+            "",
+            "enabled=1",
+            "enabled = true",
+            "# enabled=0",
+            "gpgcheck=0",
+            "[last]\nenabled=0",
+        ] {
+            assert!(uses_repository(&dnf(on), false), "{on}");
+        }
+        for off in ["enabled=0", " Enabled = No", "enabled=false"] {
+            assert!(!uses_repository(&dnf(off), false), "{off}");
+        }
+        let apt = |more: &str| {
+            format!("Enabled: no\nURIs: https://other/\n\nTypes: deb\nURIs: {address}/deb\n{more}\nSuites: stable\n")
+        };
+        assert!(uses_repository(&apt("Enabled: yes"), true) && uses_repository(&apt("Components: main"), true));
+        assert!(!uses_repository(&apt("Enabled: no"), true));
+        assert!(uses_repository(
+            &format!("deb [signed-by=/k] {address}/deb stable main\n"),
+            false
+        ));
+        assert!(!uses_repository(&format!("# deb {address}/deb stable main\n"), false));
+        assert!(uses_repository(
+            &format!("[core]\n\n[quickrest]\nServer = {address}/arch\n"),
+            false
+        ));
     }
 
     #[test]
