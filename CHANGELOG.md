@@ -51,6 +51,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An update with a package or with the script gave `/srv/quickrest`, `/srv/quickrest/restore` and `/srv/quickrest/repositories` mode 0700 again, whatever the admin had set: a group that could read what is restored no longer could. Their modes are now set only when they are made.
 - An update of the package turned on again a service that an admin had turned off, when `CONFIG_DIR` is not the default folder.
 - Where QuickRest's repository is turned off (`enabled=0`, `Enabled: no`), the page no longer offers to update from it.
+- An email with a long subject, or to many addresses, had header lines longer than the standard allows, which some servers refuse or cut; and a server that answers that it forwards the mail (251) was taken as refusing it.
 - A person named `.` or `..` could be added and then neither changed nor removed. Such names are refused.
 - Settings sent through the API or the configuration file without `max_concurrent` allowed one heavy operation at a time, where the reference says 4.
 - Every update of the Arch package said "directory permissions differ on /usr/share/licenses/quickrest/engine/", and `pacman -Qkk quickrest` found the folder changed: the package gave that folder a mode with a bit too many. It now gives it 755, as every other folder.
