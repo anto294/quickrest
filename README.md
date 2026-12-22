@@ -129,7 +129,8 @@ installed, the signed build provenance, then installs it. **Run the same command
 the settings and the data stay.
 
 The install prints the address (`https://<machine>:28470`) and a one-time setup code. Then
-follow [First steps](docs/getting-started/first-steps.md).
+follow [First steps](docs/getting-started/first-steps.md), or, if you have never used a backup
+program like this one, the [Quick start](docs/getting-started/quick-start.md): the least you need.
 
 Other ways: the container `ghcr.io/anto294/quickrest`, `.deb`, `.rpm` and Arch packages, an
 experimental repository for apt, dnf and pacman, or from source. All of them, and how to verify a download: [Install](docs/getting-started/install.md). Every setting of
@@ -139,7 +140,7 @@ experimental repository for apt, dnf and pacman, or from source. All of them, an
 
 | | |
 |---|---|
-| **Getting started** | [Concepts](docs/getting-started/concepts.md) · [Install](docs/getting-started/install.md) · [First steps](docs/getting-started/first-steps.md) |
+| **Getting started** | [Quick start](docs/getting-started/quick-start.md) · [Concepts](docs/getting-started/concepts.md) · [Install](docs/getting-started/install.md) · [First steps](docs/getting-started/first-steps.md) |
 | **Guide** | [Storages](docs/guide/storages.md) · [Plans](docs/guide/plans.md) · [Schedules and retention](docs/guide/schedules-and-retention.md) · [Databases, snapshots, hooks](docs/guide/databases-snapshots-hooks.md) · [Snapshots and restore](docs/guide/restore.md) · [Monitoring](docs/guide/monitoring.md) |
 | **Administration** | [People, sign-in, tokens](docs/admin/people-and-sign-in.md) · [Safeguards](docs/admin/safeguards.md) · [Keys and recovery](docs/admin/keys-and-recovery.md) · [Network and HTTPS](docs/admin/network-and-https.md) · [Configuration as code](docs/admin/config-as-code.md) · [Updates](docs/admin/updates.md) · [Troubleshooting](docs/admin/troubleshooting.md) |
 | **Reference** | [Environment variables](docs/reference/environment.md) · [Command line](docs/reference/cli.md) · [HTTP API](docs/reference/api.md) · [Metrics, webhooks, hooks](docs/reference/integrations.md) · [Files and paths](docs/reference/files.md) · [Limits and defaults](docs/reference/limits.md) |

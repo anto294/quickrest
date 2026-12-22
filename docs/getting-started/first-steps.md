@@ -1,7 +1,8 @@
 # First steps
 
 From a fresh install to a first backup you have restored, in about ten minutes. Each step
-links to the page that covers it in full.
+links to the page that covers it in full. Only the least you need, in plain words:
+[Quick start](quick-start.md).
 
 ## 1. Open the page and create the main account
 
@@ -88,7 +89,7 @@ Everything else (maintenance, retries, hooks, filters, copies to a second storag
 
 ## 7. Save the recovery kit
 
-**Settings → Keys and recovery → Recovery kit → Save the recovery kit.** It asks for your
+**Settings → Keys and recovery → Recovery kit → Show the recovery kit.** It asks for your
 password again, then shows every key, repository and storage on one sheet. Download or print
 it, keep it offline (or in a password manager), then click **I saved it**. The page warns
 when the saved kit gets out of date (a key, repository or storage changed).

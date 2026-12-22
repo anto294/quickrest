@@ -11,9 +11,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - With four eyes on, the admin who decides about another's request saw in clear the address of the notifications and a plan's health check address, which often hold a token and which the page shows to nobody. They are now masked, as passwords are.
 - **A saved password was sent to whatever server its storage was changed to.** Changing the address of a storage kept the password saved for the old one, and the test that follows sent it to the new address: a typing mistake was enough. With another server, or an address that goes from `https://` to `http://`, each saved secret is now typed again or removed before anything is saved. So it is for the email server's password, a plan's database and the client secret of single sign-on ([how it works](docs/guide/storages.md#changing-a-saved-password)).
 - The login of a proxy (`socks_proxy` and `http_proxy` of SFTP and FTP storages) was kept in `config.json` and shown to everyone who logs in. A proxy with a login is now kept among the secrets; those already there are moved at the first start.
+- So was a login written in the address of a WebDAV storage (`https://user:password@cloud.example.com/`), which rclone takes too. Its user now goes to **user** and its password among the secrets, for the storages already there at the first start, as for a REST server; the login of an address is dropped when the storage has a password or a token of its own, since rclone then does not use it. If others can log in to this QuickRest, change that password on the server.
 
 ### Added
 
+- A [quick start](docs/getting-started/quick-start.md) for who has never used a backup program like this one: the least needed, from the install to a file got back from a backup, on one page.
 - The licenses of everything in the programs come with every copy of them: the crates and Rust's own library in `quickrest`, restic, rclone and the other Go modules in the engine. They are in `/usr/share/licenses/quickrest/` (packages and image), in `/opt/quickrest/licenses/` (script) and in the archive's `licenses/`. Before, only those of QuickRest, restic and rclone were there.
 - A saved password or address can be removed in the page, and not only replaced: **Remove the one saved**, under the field, for a storage's secrets, a database's password, the email password, the notification address and a plan's health check.
 - Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
@@ -55,7 +57,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An update of the package turned on again the watch for updates asked from the page (`quickrest-update.path`), when an admin had turned it off. It now stays as it was left.
 - Where QuickRest's repository is turned off (`enabled=0`, `Enabled: no`), the page no longer offers to update from it.
 - An email with a long subject, or to many addresses, had header lines longer than the standard allows, which some servers refuse or cut; and a server that answers that it forwards the mail (251) was taken as refusing it.
-- A file downloaded from a backup lost the accents and the spaces of its name: it now keeps them, where the browser can.
+- A file downloaded from a backup lost the accents and the spaces of its name: it now keeps them, where the browser can. One with a name of more than 100 characters lost its end too, and with it what kind of file it is (`.pdf`): the name now stays whole.
 - `install.sh` interrupted halfway (Ctrl+C) could leave the new files it had put beside the old ones. It now takes them away.
 - A person named `.` or `..` could be added and then neither changed nor removed. Such names are refused.
 - Settings sent through the API or the configuration file without `max_concurrent` allowed one heavy operation at a time, where the reference says 4.

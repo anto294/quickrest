@@ -1,13 +1,15 @@
 # Documentation
 
-Everything about QuickRest, by what you want to do. New here? Read
-[Concepts](getting-started/concepts.md), then [Install](getting-started/install.md) and
-[First steps](getting-started/first-steps.md).
+Everything about QuickRest, by what you want to do. Never used a backup program like this one?
+[Quick start](getting-started/quick-start.md) has the least you need. To know what you are doing
+and why, read [Concepts](getting-started/concepts.md), then
+[Install](getting-started/install.md) and [First steps](getting-started/first-steps.md).
 
 ## Getting started
 
 | Page | What it covers |
 |---|---|
+| [Quick start](getting-started/quick-start.md) | the least you need, for who starts from nothing: a first backup, and a file got back from it |
 | [Concepts](getting-started/concepts.md) | storages, plans, repositories, snapshots, copies, keys, operations, roles, modes; a glossary |
 | [Install](getting-started/install.md) | the install script (recommended), container, packages, package repository, from source; verifying a download; LXC |
 | [First steps](getting-started/first-steps.md) | setup code, second factor, global key, a storage, a plan, the recovery kit, a restore test |

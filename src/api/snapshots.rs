@@ -281,15 +281,23 @@ pub(super) async fn get_diff(
     Json(json!({"changes": changes, "truncated": truncated, "stats": stats})).into_response()
 }
 
+/// The characters of a file's name kept in the one of a download, at most.
+const MAX_FILE_NAME: usize = 255;
+
 // ---------------------------
 //   download_name
 // ---------------------------
 /// The file name of a download, the last part of path: in plain ASCII, for what reads no other,
-/// and as it is but for what no name of a file may hold on some system.
+/// and as it is but for what no name of a file may hold on some system. Whole, as long as a
+/// name may be on Linux: its end says what the file is.
 pub(super) fn download_name(path: &str, archive: &str) -> (String, String) {
     let last = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("snapshot");
     let of = |keep: &dyn Fn(char) -> bool| {
-        let base: String = last.chars().map(|c| if keep(c) { c } else { '_' }).take(100).collect();
+        let base: String = last
+            .chars()
+            .map(|c| if keep(c) { c } else { '_' })
+            .take(MAX_FILE_NAME)
+            .collect();
         if archive.is_empty() {
             base
         } else {
