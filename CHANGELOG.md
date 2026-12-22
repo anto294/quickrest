@@ -51,6 +51,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The USB disks offered for a storage held the system's own disk, when it is encrypted or on LVM, and a disk of that kind was shown without the folder it is mounted at.
 - An update with a package or with the script gave `/srv/quickrest`, `/srv/quickrest/restore` and `/srv/quickrest/repositories` mode 0700 again, whatever the admin had set: a group that could read what is restored no longer could. Their modes are now set only when they are made.
 - An update of the package turned on again a service that an admin had turned off, when `CONFIG_DIR` is not the default folder.
+- The `.rpm` left some empty folders of QuickRest's behind when it was removed.
 - Where QuickRest's repository is turned off (`enabled=0`, `Enabled: no`), the page no longer offers to update from it.
 - An email with a long subject, or to many addresses, had header lines longer than the standard allows, which some servers refuse or cut; and a server that answers that it forwards the mail (251) was taken as refusing it.
 - A file downloaded from a backup lost the accents and the spaces of its name: it now keeps them, where the browser can.

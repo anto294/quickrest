@@ -76,6 +76,20 @@ contents:
     type: dir
     file_info: {mode: 0755}
     packager: deb
+  # The folders that are QuickRest's alone go with it: rpm leaves behind, empty, those that no
+  # package says are its own.
+  - dst: /usr/libexec/quickrest
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/quickrest
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/doc/quickrest
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/licenses/quickrest
+    type: dir
+    file_info: {mode: 0755}
   - src: packaging/env.example
     dst: /usr/share/quickrest/env.example
     file_info: {mode: 0644}

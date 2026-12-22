@@ -198,6 +198,11 @@ jobs:
           for file in LICENSE crates.txt engine.txt rust-library.html; do
             grep -q "^-rw-r--r-- .* \./usr/share/licenses/quickrest/$file$" <<<"$list" || { echo "::error::no $file in the .deb"; exit 1; }
           done
+          # rpm leaves behind, at a removal, the folders that no package says are its own.
+          files=$(rpm -qp --list target/quickrest-*.x86_64.rpm)
+          for folder in /usr/libexec/quickrest /usr/share/quickrest /usr/share/doc/quickrest /usr/share/licenses/quickrest; do
+            grep -qx "$folder" <<<"$files" || { echo "::error::$folder is not the .rpm's own"; exit 1; }
+          done
       - name: Install, update and remove the .deb
         run: |
           deb=$(ls target/quickrest_*_amd64.deb)
