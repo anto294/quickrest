@@ -69,7 +69,8 @@ jobs:
           cp LICENSE README.md SECURITY.md CHANGELOG.md "dist/$name/"
           cp packaging/install.sh packaging/quickrest.service packaging/env.example \
             packaging/first-start packaging/logrotate "dist/$name/"
-          cp -r target/engine/licenses "dist/$name/engine-licenses"
+          # The license of everything in the two programs: none missing, or there is no release.
+          packaging/licenses.py --target "$TARGET" --engine target/engine "dist/$name/licenses"
           # Same bytes for the same sources: fixed owner, order and times.
           tar --sort=name --owner=0 --group=0 --numeric-owner \
             --mtime="@$(git log -1 --format=%ct)" -C dist -czf "dist/$name.tar.gz" "$name"
@@ -97,9 +98,10 @@ jobs:
             VERSION="$version" ARCH="$pkgarch" \
               "$(go env GOPATH)/bin/nfpm" package -f packaging/nfpm.yaml -p "$format" -t dist/
           done
-          # The image takes the same binaries.
+          # The image takes the same binaries and licenses.
           mkdir -p "image/$pkgarch"
-          cp "dist/$name/quickrest" "dist/$name/quickrest-engine" "image/$pkgarch/"
+          cp -r "dist/$name/quickrest" "dist/$name/quickrest-engine" "dist/$name/licenses" "image/$pkgarch/"
+          cp LICENSE "image/$pkgarch/licenses/"
           rm -r "dist/$name"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

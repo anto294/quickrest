@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- The licenses of everything in the programs come with every copy of them: the crates and Rust's own library in `quickrest`, restic, rclone and the other Go modules in the engine. They are in `/usr/share/licenses/quickrest/` (packages and image), in `/opt/quickrest/licenses/` (script) and in the archive's `licenses/`. Before, only those of QuickRest, restic and rclone were there.
 - A saved password or address can be removed in the page, and not only replaced: **Remove the one saved**, under the field, for a storage's secrets, a database's password, the email password, the notification address and a plan's health check.
 - Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
 - The recovery codes of the second factor can be downloaded as a text file or printed when they are shown, as a sheet that says whose codes they are and where they log in.

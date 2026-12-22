@@ -162,4 +162,4 @@ See [SECURITY.md](SECURITY.md). Please do not open a public issue for a vulnerab
 
 ## License
 
-[GPL-3.0-or-later](LICENSE). QuickRest is not affiliated with the restic or rclone projects.
+[GPL-3.0-or-later](LICENSE). The licenses of what is in its programs come with every copy of them ([where](docs/reference/files.md)). QuickRest is not affiliated with the restic or rclone projects.

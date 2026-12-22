@@ -170,12 +170,14 @@ jobs:
         run: |
           go install github.com/goreleaser/nfpm/v2/cmd/nfpm@v2.49.0
           dist=target/package
-          mkdir -p "$dist/engine-licenses"
+          mkdir -p "$dist"
           printf '#!/bin/sh\necho "quickrest 0.0.0"\nexec sleep infinity\n' > "$dist/quickrest"
           printf '#!/bin/sh\n' > "$dist/quickrest-engine"
           chmod 0755 "$dist/quickrest" "$dist/quickrest-engine"
           cp LICENSE README.md SECURITY.md CHANGELOG.md "$dist/"
-          touch "$dist/engine-licenses/LICENSE"
+          # The licenses are the real ones, but for the engine's: a crate without one fails here.
+          packaging/licenses.py --target x86_64-unknown-linux-gnu "$dist/licenses"
+          touch "$dist/licenses/engine.txt"
           for format in deb rpm archlinux; do
             VERSION=0.0.0 ARCH=amd64 "$(go env GOPATH)/bin/nfpm" package \
               -f packaging/nfpm.yaml -p "$format" -t target/
@@ -192,6 +194,10 @@ jobs:
           }
           zstd -dc target/quickrest-*-x86_64.pkg.tar.zst | plain
           dpkg-deb --fsys-tarfile target/quickrest_*_amd64.deb | plain
+          list=$(dpkg-deb -c "$(ls target/quickrest_*_amd64.deb)")
+          for file in LICENSE crates.txt engine.txt rust-library.html; do
+            grep -q "^-rw-r--r-- .* \./usr/share/licenses/quickrest/$file$" <<<"$list" || { echo "::error::no $file in the .deb"; exit 1; }
+          done
       - name: Install, update and remove the .deb
         run: |
           deb=$(ls target/quickrest_*_amd64.deb)
@@ -336,6 +342,15 @@ jobs:
         run: |
           python3 -I engine/brands.py > target/brands.json
           diff -u web/brands.json target/brands.json
+      - name: Collect the licenses of everything in the two programs
+        run: |
+          packaging/licenses.py --target x86_64-unknown-linux-gnu --engine target/engine target/licenses
+          for name in "github.com/restic/restic" "github.com/rclone/rclone v" "Go's standard library"; do
+            grep -q "^$name" target/licenses/engine.txt || { echo "::error::$name is not in engine.txt"; exit 1; }
+          done
+          for name in "aws-lc-sys " "libsqlite3-sys " "musl "; do
+            grep -q "^$name" target/licenses/crates.txt || { echo "::error::$name is not in crates.txt"; exit 1; }
+          done
       - name: Test against the real engine
         run: QUICKREST_TEST_ENGINE="$PWD/target/engine/quickrest-engine" cargo test --locked real_engine
 
