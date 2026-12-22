@@ -126,8 +126,22 @@ their repositories' snapshots and operations, and nothing else.
 | `POST /api/v1/storages/{storage}/test` | O | test the connection |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |
-| `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it |
-| `POST /api/v1/host-keys` | A | fetch an SSH server's host key (`host`, `port`) or read pasted ones (`text`), to trust them in an SFTP storage |
+| `POST /api/v1/certificates` | A | fetch or read a certificate, to trust it ([when it cannot be fetched](#what-a-server-shows)) |
+| `POST /api/v1/host-keys` | A | fetch an SSH server's host key (`host`, `port`) or read pasted ones (`text`), to trust them in an SFTP storage ([when it cannot be fetched](#what-a-server-shows)) |
+
+#### What a server shows
+
+A certificate or a host key asked of a server that does not give it answers `502`. `params` has
+what the system said (`text`) and, for the first three codes, the `address` tried:
+
+| Code | Means |
+|---|---|
+| `storage_no_answer` | nothing came back in 20 seconds, there is no way to the server, or it opened the connection and said nothing |
+| `storage_refused` | nothing listens on that port, or a firewall refuses the connection |
+| `storage_host_unknown` | the name is not known, or the DNS does not answer |
+| `tls_failed`, `cert_untrusted`, `test_timeout` | certificate: what answers there does not speak TLS, or does not finish the handshake in 10 seconds |
+| `host_key_not_ssh` | host key: something answers there, but not an SSH server |
+| `host_key_none` | host key: the SSH server has no key of a type QuickRest can keep |
 
 ### Plans
 

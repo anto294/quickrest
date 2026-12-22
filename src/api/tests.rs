@@ -2170,6 +2170,15 @@ async fn storage_host_keys() {
     let empty = crate::hostkeys::tests::server(Vec::new()).await;
     let (status, _, body) = ask(json!({"host": "127.0.0.1", "port": empty})).await;
     assert_eq!((status, parsed(&body)["error"].as_str()), (502, Some("host_key_none")));
+    // No connection: why, and the address it was for, as the page's text names it.
+    let taken = tokio::net::TcpSocket::new_v4().unwrap();
+    taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = taken.local_addr().unwrap().port();
+    let (status, _, body) = ask(json!({"host": "127.0.0.1", "port": closed})).await;
+    let said = parsed(&body);
+    assert_eq!((status, said["error"].as_str()), (502, Some("storage_refused")), "{said}");
+    assert_eq!(said["params"]["address"], format!("127.0.0.1:{closed}"));
+    assert_eq!(said["problems"][0]["params"], said["params"]);
 
     // Saved with the storage: in its options, shown with its fingerprint, written for rclone
     // in place of the known_hosts file.

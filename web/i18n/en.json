@@ -548,6 +548,7 @@
   "error.host_key_changed": "The server shows another host key than the one kept. If the server was reinstalled or its keys were changed, open the storage, remove the key and get it from the server again, comparing the fingerprint. If not, someone may be standing in its place.",
   "error.host_key_invalid": "This is not a host key: a line holds the type (ssh-ed25519, ecdsa-sha2-nistp256, ssh-rsa) and the key in base64. Certificates and @cert-authority lines are not taken.",
   "error.host_key_none": "The server showed no key QuickRest can keep (ed25519, ECDSA or RSA, over curve25519). Paste its key instead.",
+  "error.host_key_not_ssh": "What answers there is not an SSH server: check the address and the port.",
   "error.host_key_too_many": "Too many host keys: 16 at most.",
   "error.host_key_unknown": "The server's host key is not trusted yet. Open the storage and, under Server's host key, get it from the server.",
   "error.https_required": "HTTPS is required.",
