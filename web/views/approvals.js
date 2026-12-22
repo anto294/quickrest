@@ -72,8 +72,26 @@ function approvalReasonField() {
   return node;
 }
 
-// The box of a request waiting: what, and a button to withdraw it. In the dialog when one
-// is open (the rest of the page is out of reach then), else at the bottom of the page.
+// Put the box of a request waiting where it is seen: in the dialog when one is open (the rest
+// of the page is out of reach then), else at the bottom of the page. It goes there too when
+// that dialog closes and the wait is not over: the request runs all the same once approved,
+// and a new one-time code may have to be typed in the box.
+function placeApprovalBox(box) {
+  const dialog = document.getElementById("dialog");
+  if (dialog.open) {
+    document.getElementById("dialog-body").append(box);
+    dialog.addEventListener("close", () => box.over || placeApprovalBox(box), { once: true });
+    return;
+  }
+  let shelf = document.getElementById("approval-shelf");
+  if (!shelf) {
+    shelf = el("div", { id: "approval-shelf" });
+    document.body.append(shelf);
+  }
+  shelf.append(box);
+}
+
+// The box of a request waiting: what, and a button to withdraw it.
 function approvalBox(approval, withdraw) {
   const state = el("span", { class: "muted small", role: "status", text: t("approval.waiting_for") });
   const title = el("strong", { text: t("approval.asked_title") });
@@ -86,16 +104,12 @@ function approvalBox(approval, withdraw) {
     button(t("action.withdraw"), withdraw, "secondary small"));
   box.state = state;
   box.title_ = title;
-  const dialog = document.getElementById("dialog");
-  if (dialog.open) document.getElementById("dialog-body").append(box);
-  else {
-    let shelf = document.getElementById("approval-shelf");
-    if (!shelf) {
-      shelf = el("div", { id: "approval-shelf" });
-      document.body.append(shelf);
-    }
-    shelf.append(box);
-  }
+  // The wait is over: the box goes, and stays away.
+  box.end = () => {
+    box.over = true;
+    box.remove();
+  };
+  placeApprovalBox(box);
   return box;
 }
 
@@ -151,7 +165,9 @@ function proveAgain(box, by, sent, again) {
       code.addEventListener("keydown", (event) => event.key === "Enter" && run.click());
       row.append(typed, run);
       ask(t("approval.code_again", { by }));
-      code.focus();
+      // Not from under who is writing something else in the page meanwhile.
+      const writing = document.activeElement && document.activeElement.matches("input, textarea, select");
+      if (box.closest("dialog") || !writing) code.focus();
     });
   }
   if (sent["X-Reauth-Sso"]) {
@@ -190,7 +206,7 @@ function waitOnce(approval, again, sent) {
       if (over) return;
       over = true;
       clearInterval(timer);
-      box.remove();
+      box.end();
       resolve(answer);
     };
     const failed = (code, params = {}) => end({ ok: false, status: 403, data: { error: code, params, problems: [] } });
@@ -209,7 +225,7 @@ function waitOnce(approval, again, sent) {
         clearInterval(timer);
         box.state.textContent = t("approval.approved_running", { by: now.decided_by });
         const result = await proveAgain(box, now.decided_by, sent, again);
-        box.remove();
+        box.end();
         resolve(result);
         return;
       }

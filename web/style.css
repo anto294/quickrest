@@ -5568,7 +5568,8 @@ body.login-page {
 }
 
 .approval-wait {
-  display: flex;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 0.8rem;
   padding: 0.8rem 1rem;
@@ -5578,9 +5579,36 @@ body.login-page {
   box-shadow: var(--shadow);
 }
 
-.approval-wait .stack-tight {
-  flex: 1;
-  min-width: 0;
+#dialog-body > .approval-wait {
+  margin-block-start: 1rem;
+}
+
+/* A new one-time code, once approved: its field, and the button that runs it under it. */
+.approval-wait .inline-fields {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.approval-wait .inline-fields > button {
+  align-self: flex-start;
+}
+
+/* On a phone the words keep the whole width, with the button to withdraw it under them; and
+   while a request waits at the foot of the screen the messages come at its top, not over it. */
+@media (max-width: 640px) {
+  .approval-wait {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .approval-wait > button {
+    grid-column: 2;
+    justify-self: start;
+  }
+
+  body:has(#approval-shelf > *) .toasts {
+    top: 1rem;
+    bottom: auto;
+  }
 }
 
 .approval-card {

@@ -1039,6 +1039,57 @@ test("a recovery code can be typed on a phone, at the login and where the passwo
   expect((await asked).headers()["x-reauth-code"]).toBe("ABCDE-23456");
 });
 
+test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {
+  // The answers of an install with four eyes and the second factor on.
+  const texts = await (await page.request.get("/static/i18n/en.json")).json();
+  await answerWith(page, "/api/v1/auth", (auth) => {
+    if (auth.username) Object.assign(auth, { totp: true, four_eyes: true });
+  });
+  const approval = { id: "a1b2c3d4", method: "POST", path: "/api/v1/key/reveal", body: {}, asked_by: "e2e", status: "pending" };
+  await page.route("**/api/v1/key/reveal", (route) => (route.request().headers()["x-reauth-code"] === "222222"
+    ? route.fulfill({ json: { key: "the-key-shown-once" } })
+    : route.fulfill({ status: 403, json: { error: "approval_pending", approval, problems: [] } })));
+  await page.route("**/api/v1/approvals/a1b2c3d4", (route) => route.fulfill({ json: approval }));
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the key", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Global encryption key" });
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByLabel("One-time code").fill("111111");
+  await dialog.getByRole("button", { name: "Show the key", exact: true }).click();
+  await expect(dialog.locator(".approval-wait")).toContainText(texts["approval.asked_title"]);
+  const above = await dialog.locator(".approval-wait").evaluate((box) => box.getBoundingClientRect().top - /** @type {Element} */ (box.previousElementSibling).getBoundingClientRect().bottom);
+  expect(above).toBeGreaterThan(8);
+  // Its dialog closed, to go on working: the request waits on, in the page.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  const waiting = page.locator(".approval-wait");
+  await expect(waiting).toBeVisible();
+  await expect(waiting.getByRole("button", { name: "Withdraw" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  // Approved: the code used to ask is over, a new one is typed there, and it runs.
+  Object.assign(approval, { status: "approved", decided_by: "ann" });
+  await expect(waiting).toContainText(texts["approval.approved_title"]);
+  // A message that stays covers nothing of it, and the button is under the field.
+  await page.evaluate(() => toast("A message that stays until it is closed.", "error"));
+  await expect(page.locator(".toast.error")).toBeVisible();
+  const places = await waiting.evaluate((box) => [...box.querySelectorAll("input, button")].map((node) => {
+    const place = node.getBoundingClientRect();
+    const seen = node.contains(document.elementFromPoint(place.x + place.width / 2, place.y + place.height / 2));
+    return { name: node.textContent || node.tagName, seen, top: Math.round(place.top), bottom: Math.round(place.bottom) };
+  }));
+  expect(places.filter((place) => !place.seen)).toEqual([]);
+  const [code, run] = ["INPUT", "Run it"].map((name) => /** @type {{ top: number, bottom: number }} */ (places.find((place) => place.name === name)));
+  expect(run.top).toBeGreaterThanOrEqual(code.bottom);
+  expect(await overflows(page)).toEqual([]);
+  await waiting.getByLabel("One-time code").fill("222222");
+  await waiting.getByRole("button", { name: "Run it" }).click();
+  await expect(page.getByRole("dialog").locator(".key-shown")).toHaveValue("the-key-shown-once");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(waiting).toHaveCount(0);
+});
+
 test("the first setup says how long a password may be", async ({ page }) => {
   // The answers of an install without an account, whose setup refuses a short password.
   await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
