@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.10] - 2026-12-22
+
 ### Security
 
 - **The login of a REST server written in the storage's address was shown to everyone who logs in.** restic takes an address such as `https://user:password@host:8000/`, and QuickRest kept it as it was given: in `config.json`, which is meant to hold no secret, and in what the page and the API show to every person who logs in, viewers included, and to API tokens. The login is now taken out of the address and kept among the secrets, as one typed in its own two fields, however the storage comes in: the page, the API, the configuration file, a configuration brought back. For the storages already there it happens at the first start after the update, and the log says so. If a login was written that way and others can log in to this QuickRest, change it on the server.
@@ -487,7 +489,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.9...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.10...HEAD
+[0.3.10]: https://github.com/anto294/quickrest/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/anto294/quickrest/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/anto294/quickrest/compare/v0.3.7...v0.3.8
 [0.3.7]: https://github.com/anto294/quickrest/compare/v0.3.6...v0.3.7
