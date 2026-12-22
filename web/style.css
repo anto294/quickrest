@@ -903,10 +903,6 @@ body.app.nav-collapsed {
   }
 }
 
-.menu {
-  position: relative;
-}
-
 button.menu {
   display: none;
 }
@@ -3475,17 +3471,23 @@ button.tag:hover {
   gap: 0.3rem;
 }
 
+/* A menu is a popover, over everything else: placeMenu() (views/plans.js) puts it by its button. */
 .menu-list {
-  position: absolute;
-  inset-inline-end: 0;
-  top: calc(100% + 4px);
-  z-index: 30;
+  position: fixed;
+  inset: auto;
+  margin: 0;
   min-width: 200px;
+  max-height: calc(100% - 8px);
+  overflow: auto;
   background: var(--surface);
+  color: var(--text);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   box-shadow: 0 10px 30px rgb(0 0 0 / 20%);
   padding: 0.3rem;
+}
+
+.menu-list:popover-open {
   display: flex;
   flex-direction: column;
 }

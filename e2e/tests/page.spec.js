@@ -115,6 +115,13 @@ async function twoStatuses(page) {
   for (let turn = 0; turn < 2; turn += 1) await page.waitForResponse("**/api/v1/status");
 }
 
+/** Open the page of the plan the "flow" tests made. */
+async function openPlan(page) {
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
+}
+
 test("no page runs out of the screen", async ({ page }) => {
   await logIn(page);
   for (const [turn, name] of PAGES.entries()) {
@@ -907,4 +914,60 @@ test("what changes under a dialog is drawn once the dialog is closed", async ({ 
   await page.locator("#dialog-close").click();
   await expect(dialog).toBeHidden();
   await expect(rows).toHaveCount(1);
+});
+
+test("a menu shows over the page's messages, and stays until it is closed", async ({ page }) => {
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  const actions = page.locator(".repo-actions");
+  await actions.scrollIntoViewIfNeeded();
+  // A message at the foot of the screen, that stays: over the buttons there.
+  await page.evaluate(() => toast("A message of more than one line.\n".repeat(8), "error"));
+  const more = actions.getByRole("button", { name: "More" });
+  await more.focus();
+  await page.keyboard.press("Enter");
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  // Each of its items is on the screen, with nothing over it (from the first frame it shows
+  // in: that is when it is put by its button).
+  const covered = () => menu.evaluate((list) => [...list.children].filter((item) => {
+    const place = item.getBoundingClientRect();
+    return !item.contains(document.elementFromPoint(place.x + place.width / 2, place.y + place.height / 2));
+  }).map((item) => item.textContent));
+  await expect.poll(covered).toEqual([]);
+  // The arrows go from the button to its items, and around them.
+  const items = menu.getByRole("menuitem");
+  await page.keyboard.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  // It stays by its button when the page scrolls.
+  const gap = () => menu.evaluate((list) => {
+    const [mine, button] = [list, list.previousElementSibling].map((node) => /** @type {Element} */ (node).getBoundingClientRect());
+    return Math.round(Math.min(Math.abs(mine.top - button.bottom), Math.abs(button.top - mine.bottom)));
+  });
+  await expect.poll(gap).toBe(4);
+  await page.evaluate(() => window.scrollBy(0, -30));
+  await expect(menu).toBeVisible();
+  await expect.poll(gap).toBe(4);
+  // The page is not drawn again under it, only after.
+  await actions.evaluate((node) => node.setAttribute("data-old", "1"));
+  elsewhere.running = true;
+  await twoStatuses(page);
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(page.locator("[data-old]")).toHaveCount(0);
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  // An item of it does what it says, and closes it.
+  await page.locator("#toasts .toast").getByRole("button", { name: "Close" }).click();
+  await more.click();
+  await page.getByRole("menuitem", { name: "Change the key" }).click();
+  await expect(menu).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Key of Documents" })).toBeVisible();
 });
