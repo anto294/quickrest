@@ -374,15 +374,22 @@ function banner(kind, text, ...actions) {
 //   Dialog and side panel
 // ---------------------------
 
-// Open the dialog with a title and a body; onclose runs once when it closes.
+// Open the dialog with a title and a body; onclose runs once when it closes, or when another
+// takes its place.
 function openDialog(title, body, onclose) {
   const dialog = document.getElementById("dialog");
+  // The browser tells that a dialog closed a moment after: what waits for it runs now, not
+  // when this one closes.
+  if (dialog.onclose) dialog.onclose(null);
   document.getElementById("dialog-title").textContent = title;
   clear(document.getElementById("dialog-body")).append(body);
-  dialog.onclose = () => {
+  dialog.onclose = (event) => {
+    // The word that the one before closed, come late: this one is open.
+    if (event && dialog.open) return;
     dialog.onclose = null;
     if (onclose) onclose();
-    redrawIfStale();
+    // Not when another takes its place: the view is drawn when that one closes.
+    if (event) redrawIfStale();
   };
   if (!dialog.open) dialog.showModal();
 }
@@ -530,12 +537,15 @@ async function leaveView() {
   return true;
 }
 
-// Whether a dialog or the side panel is open (the views do not redraw under them).
+// Whether drawing the view again would take something away: a dialog, the side panel or a
+// menu is open over it, or something is being written in it (a form with changes not saved,
+// or a page that is all one draft: data-editing). The view is then drawn once that is over.
 function busy() {
-  return document.getElementById("dialog").open || !document.getElementById("panel").hidden;
+  return document.getElementById("dialog").open || !document.getElementById("panel").hidden
+    || Boolean(document.querySelector(".menu-list:popover-open, #view [data-dirty], #view [data-editing]"));
 }
 
-// Redraw the view once nothing covers it, when a refresh was held back meanwhile.
+// Draw the view again once nothing is in the way, when that was held back meanwhile.
 function redrawIfStale() {
   if (!STATE.stale || busy()) return;
   STATE.stale = false;

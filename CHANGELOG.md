@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - On a REST server, the storage's user name of four characters or more was hidden as if it were a secret wherever restic wrote it, in the names of files too: with the user `photos`, a folder `photos` was shown as `***`, could not be opened or restored from the page, and made the restore test fail. The backups themselves are whole.
+- A plan being written, or a repository being imported, was lost when any operation started or ended meanwhile: the page drew itself again from the start. What is being written now stays, and so does an open menu; what changed under a dialog or a side panel is drawn when it closes.
 - A hook that wrote a line of more than 64 KiB to its error output had that output closed, and could fail for it. The line is now skipped, and said in the log. What a hook writes to its error output is logged as it comes, not all at the end.
 - When restic wrote on its two outputs at the same moment, a line could be read cut, and what it said was lost: a backup's figures, an entry of a folder.
 - Every update of the Arch package said "directory permissions differ on /usr/share/licenses/quickrest/engine/", and `pacman -Qkk quickrest` found the folder changed: the package gave that folder a mode with a bit too many. It now gives it 755, as every other folder.

@@ -101,6 +101,20 @@ async function longHistory(page, count, asked = []) {
   return state;
 }
 
+/** The page sees an operation that goes on elsewhere while .running is true. */
+async function operationElsewhere(page) {
+  const state = { running: false };
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = state.running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
+  });
+  return state;
+}
+
+/** Wait until the page has read the status twice more: what one of them changes is drawn. */
+async function twoStatuses(page) {
+  for (let turn = 0; turn < 2; turn += 1) await page.waitForResponse("**/api/v1/status");
+}
+
 test("no page runs out of the screen", async ({ page }) => {
   await logIn(page);
   for (const [turn, name] of PAGES.entries()) {
@@ -355,10 +369,7 @@ test("the operations show a page at a time, and the filters look at all of them"
 
 test("a plan's runs go past the latest ones, and stay on their page when the plan is drawn again", async ({ page }) => {
   await longHistory(page, 70);
-  let running = false;
-  await answerWith(page, "/api/v1/status", (status) => {
-    status.operations = running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
-  });
+  const elsewhere = await operationElsewhere(page);
   await logIn(page);
   await page.goto("/#/plans");
   await page.getByText("Documents", { exact: true }).first().click();
@@ -373,7 +384,7 @@ test("a plan's runs go past the latest ones, and stay on their page when the pla
   await expect(rows).toHaveCount(20);
   // An operation starts elsewhere: the plan's page is drawn again, on the page it was.
   await rows.first().evaluate((node) => node.setAttribute("data-old", "1"));
-  running = true;
+  elsewhere.running = true;
   await expect(page.locator("[data-old]")).toHaveCount(0);
   await expect(foot).toContainText("51–70 of 70");
   // Another page and back: from the newest.
@@ -390,10 +401,7 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
     const one = answer.snapshots[0];
     answer.snapshots = Array.from({ length: 60 }, (_, n) => ({ ...one, id: hex(n + 1).repeat(8), short_id: hex(n + 1), time: new Date(Date.UTC(2026, 0, 1 + n)).toISOString() }));
   });
-  let running = false;
-  await answerWith(page, "/api/v1/status", (status) => {
-    status.operations = running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
-  });
+  const elsewhere = await operationElsewhere(page);
   await logIn(page);
   await page.goto("/#/plans");
   await page.getByText("Documents", { exact: true }).first().click();
@@ -419,7 +427,7 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
   expect(await overflows(page)).toEqual([]);
   // An operation starts elsewhere: the plan's page is drawn again, the same rows and choice.
   await rows.first().evaluate((node) => node.setAttribute("data-old", "1"));
-  running = true;
+  elsewhere.running = true;
   await expect(page.locator("[data-old]")).toHaveCount(0);
   await expect(foot).toContainText("51–60 of 60");
   await expect(page.getByRole("checkbox", { name: hex(1) })).toBeChecked();
@@ -861,4 +869,42 @@ test("the page has the icons a phone or a browser asks for to install it as an a
     const cdp = await page.context().newCDPSession(page);
     expect((await cdp.send("Page.getAppManifest")).errors).toEqual([]);
   }
+});
+
+test("a plan being written, or a repository being imported, stays when an operation starts or ends", async ({ page }) => {
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  for (const [name, field] of [["plans/new", "paths"], ["plans/import", "path"]]) {
+    await page.goto(`/#/${name}`);
+    const typed = page.locator(`[data-field="${field}"]`).locator("input, textarea");
+    await typed.fill("some/folder");
+    for (const running of [true, false]) {
+      elsewhere.running = running;
+      await twoStatuses(page);
+      await expect(typed, `${name}, running: ${running}`).toHaveValue("some/folder");
+    }
+    // Left unsaved, it is asked about: a new plan's page.
+    if (name === "plans/new") {
+      page.once("dialog", (dialog) => dialog.accept());
+      await page.reload();
+    }
+  }
+});
+
+test("what changes under a dialog is drawn once the dialog is closed", async ({ page }) => {
+  const history = await longHistory(page, 3);
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  const rows = page.locator("table.list tbody tr", { hasText: "Restore test" });
+  await expect(page.locator("table.list tbody tr").first()).toBeVisible();
+  await expect(rows).toHaveCount(0);
+  await page.locator("#search-button").click();
+  const dialog = page.locator("#dialog");
+  await expect(dialog).toBeVisible();
+  history.operations.unshift({ ...history.operations[0], id: 4, kind: "verify", queued: Date.now() / 1000 });
+  elsewhere.running = true;
+  await twoStatuses(page);
+  await page.locator("#dialog-close").click();
+  await expect(dialog).toBeHidden();
+  await expect(rows).toHaveCount(1);
 });

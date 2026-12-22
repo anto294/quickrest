@@ -391,6 +391,8 @@ async function render() {
 // Draw the view of the route, in a box of its own inside the view: a view still reading
 // from the API when the next page is drawn then writes into a box no longer in the page.
 async function draw() {
+  // What was held back shows now.
+  STATE.stale = false;
   STATE.route = parseRoute();
   // Another page: the lists start again from their first rows.
   if (STATE.placesOf !== pageOf(location.hash)) {
@@ -462,9 +464,24 @@ function tellEnded(before) {
   }
 }
 
+// Whether the status is being read now: a server slower than POLL_MS is not asked again
+// before it answered.
+let polling = false;
+
 // Every POLL_MS: the status; the views that follow operations live redraw.
 async function tick() {
-  if (document.hidden) return;
+  if (document.hidden || polling) return;
+  polling = true;
+  try {
+    await follow();
+  } finally {
+    polling = false;
+  }
+}
+
+// Read the status and show what changed since the one before. A view with something open over
+// it, or being written, is drawn again once that is over (busy(), redrawIfStale()).
+async function follow() {
   const before = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   const readBefore = declared() && declared().at;
   const waitingBefore = STATE.auth && STATE.auth.approvals_waiting;
@@ -479,13 +496,11 @@ async function tick() {
   // The file of configuration as code read again (a reload) may have changed anything.
   const reread = (declared() && declared().at) !== readBefore;
   if (before !== after || reread) await Promise.all([loadBoard(), loadConfig()]);
-  if (busy()) return;
-  if (reread) {
-    await render();
-    return;
-  }
   // The plan list redraws its own rows (data-live), so a search being typed keeps its focus.
-  if (before !== after && (STATE.route.name === "dashboard" || (STATE.route.name === "plans" && STATE.route.id))) {
+  const follows = STATE.route.name === "dashboard" || (STATE.route.name === "plans" && STATE.route.id);
+  if (reread || (before !== after && follows)) STATE.stale = true;
+  if (busy()) return;
+  if (STATE.stale) {
     await render();
     return;
   }

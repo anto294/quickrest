@@ -319,6 +319,8 @@ async function saveSettings(changes, root, error) {
   }
   error.textContent = "";
   for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
+  // Saved: nothing of the form is lost by drawing the page again.
+  formSaved(root);
   await refresh();
   return true;
 }
@@ -406,9 +408,7 @@ function notificationsPane(pane) {
     } else if (url.value) {
       changes.notify_url = url.value;
     }
-    const saved = await saveSettings(changes, root, error);
-    if (saved) formSaved(root);
-    return saved;
+    return saveSettings(changes, root, error);
   };
   root.append(
     settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack" },
