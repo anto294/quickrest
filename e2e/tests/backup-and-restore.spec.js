@@ -119,6 +119,74 @@ test("a file changed since its backup is put back where it was", async ({ page }
   expect(fs.readFileSync(path.join(docs, kept[0]), "utf8")).toBe("changed after the backup\n");
 });
 
+test("the key of a repository is changed, and the plan goes on with it", async ({ page }) => {
+  await logIn(page);
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  const dialog = page.getByRole("dialog", { name: "Key of Documents" });
+  const open = async () => {
+    await page.locator(".repo-actions").getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Change the key" }).click();
+    await expect(dialog).toBeVisible();
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+  };
+  const change = () => dialog.getByRole("button", { name: "Change the key" }).click();
+
+  // The answers that a small local repository does not give: a repository in use, a change
+  // that goes on longer than its answer, an old key that stays.
+  const address = /\/api\/v1\/repos\/[a-z0-9]{8}\/key$/;
+  /** @type {{status: number, json: any}} */
+  let answer = { status: 200, json: { repos: [{ repo: "x", ok: false, code: "repo_not_free" }], generated: true } };
+  await page.route(address, (route) => route.fulfill(answer));
+  await open();
+  await change();
+  await expect(dialog.getByRole("alert")).toContainText("Another operation is using the repository");
+  answer = { status: 202, json: { running: true } };
+  await change();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#toasts")).toContainText("it goes on, and Activity shows when it ends");
+  answer = { status: 200, json: { repos: [{ repo: "x", ok: true, code: "key_old_kept" }], generated: false } };
+  await open();
+  await change();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#toasts")).toContainText("the old one could not be removed");
+  await page.unroute(address);
+
+  // A key of its own, generated: shown once, and the same when asked again.
+  await open();
+  await dialog.getByText("Use the global key", { exact: true }).click();
+  await change();
+  const shown = page.locator("dialog[open] input.key-shown");
+  await expect(shown).toHaveValue(/^[\w-]{32}$/);
+  const key = await shown.inputValue();
+  await page.getByRole("dialog").getByRole("button", { name: "Close" }).last().click();
+  await open();
+  await dialog.getByRole("button", { name: "Show the key" }).click();
+  await expect(shown).toHaveValue(key);
+  await page.getByRole("dialog").getByRole("button", { name: "Close" }).last().click();
+
+  // The next backup opens the repository with it.
+  const last = async () => (await (await page.request.get("/api/v1/operations?limit=1")).json())[0];
+  const before = (await last()).id;
+  await page.getByRole("button", { name: "Run it" }).click();
+  await expect
+    .poll(async () => {
+      const op = await last();
+      return op.id > before ? `${op.kind} ${op.status}` : "";
+    }, { timeout: 60_000 })
+    .toBe("backup success");
+
+  // And back to the global key, as the other tests expect it.
+  await expect(page.locator(".repo-row").getByText("Key of its own")).toBeVisible();
+  await open();
+  await dialog.getByText("Use the global key", { exact: true }).click();
+  await change();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator(".repo-row").getByText("Key of its own")).toHaveCount(0);
+});
+
 /** The text of a file, or "" while it is not there (set aside, the one of the backup not written yet). */
 function textOf(file) {
   try {

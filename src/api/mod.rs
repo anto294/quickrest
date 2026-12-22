@@ -131,6 +131,9 @@ const MAX_LOGIN_VALUE: usize = 1024;
 /// How long a read of the page waits for a repository held alone (a prune, a check, a
 /// console command that writes) before answering repo_busy, well under CORE_TIMEOUT.
 const READ_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 20 });
+/// How long the answer to a key change waits for its end, under CORE_TIMEOUT: past it the
+/// change goes on, and the answer says so.
+const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 100 });
 /// How long the preview of a restore may take in all, like a search (FIND_TIME).
 const PREVIEW_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
 /// One preview of a restore at a time: it reads the files in place to compare them.
@@ -772,7 +775,12 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
         Ok(Err(err)) => return err.code.to_string(),
         Err(_) => return "internal_error".into(),
     }
-    let Ok(target) = parts.store.target(&repo, None) else {
+    // The repository and its key of the same moment: it may be made with that key just below.
+    let (config, vault) = parts.store.config_and_vault();
+    let Some(repo) = config.repo(repo_id) else {
+        return "not_found".into();
+    };
+    let Ok(target) = parts.store.target(repo, Some(&vault)) else {
         return "global_key_unset".into();
     };
     let cancel = CancellationToken::new();
@@ -942,11 +950,16 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 //   read_repo
 // ---------------------------
 /// Share a repository with the other reads, waiting at most READ_WAIT for an operation
-/// that holds it alone; else repo_busy, rather than the gateway's timeout.
-async fn read_repo(parts: &Parts, id: &str) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
-    tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
+/// that holds it alone; else repo_busy, rather than the gateway's timeout. target then has
+/// the key of now: the operation waited for may have changed it.
+async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
+    let shared = tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
         .await
-        .map_err(|_| error(409, "repo_busy"))
+        .map_err(|_| error(409, "repo_busy"))?;
+    if let Some(key) = parts.store.key_now(id) {
+        target.password = key;
+    }
+    Ok(shared)
 }
 
 // ---------------------------

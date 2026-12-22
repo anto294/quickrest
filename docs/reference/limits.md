@@ -98,6 +98,7 @@ Two kinds of default appear below:
 | What | Limit |
 |---|---|
 | Global or own key typed | at least 12 characters (empty generates 32 random ones) |
+| Change of a key | one at a time; it waits up to 20 seconds for a repository in use, which then keeps its key; after 100 seconds the page is answered and the change goes on, in Activity |
 | Passphrase of an exported state | at least 12 characters |
 | Secret value (a password, an address) | up to 4,096 characters |
 | Sealed state brought in | up to 8 MiB |

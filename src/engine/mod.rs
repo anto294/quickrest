@@ -43,10 +43,15 @@
 //! A cancel (the page, or the core stopping) stops restic with SIGINT, so it removes its lock;
 //! the failure hook and the fail ping still run.
 //!
+//! The key a repository opens with changes only while the key operation holds it alone, and
+//! is in the vault before the repository is let go. So whoever holds a repository reads its
+//! key again then (Engine::repo, or with_key_now): the one read before a wait may be gone.
+//!
 //! After a backup, and after each copy to a replica, the configuration bundle (recovery.rs) is
 //! saved in the repository, when it is opened with the global key and the bundle changed since
-//! the last one saved there (history.db's meta "config_saved:<repo>"); the last CONFIG_KEEP are
-//! kept. A failure is a warning: the backup itself is there.
+//! the last one saved there (history.db's meta, config_mark), or the key did: the bundle is
+//! sealed with it. The last CONFIG_KEEP are kept. A failure is a warning: the backup itself is
+//! there.
 //!
 //! A restore test (verify) reads back VERIFY_FILES files chosen at random in the plan's newest
 //! snapshot of a repository (restic dump, hashed as it comes, nothing written): restic checks
@@ -73,7 +78,9 @@ use std::time::Duration;
 use nix::sys::signal::Signal;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
-use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch};
+use tokio::sync::{
+    OwnedMutexGuard, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, OwnedSemaphorePermit, RwLock, Semaphore, watch,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
@@ -155,6 +162,12 @@ const PROGRESS_SAVE: Duration = Duration::from_secs(5);
 const PROGRESS_SAVE: Duration = Duration::from_millis(100);
 /// The configuration snapshots kept in each repository.
 const CONFIG_KEEP: u32 = 10;
+/// How long a key change waits for a repository another operation holds, before it fails with
+/// repo_not_free and nothing changed: whoever asked waits for the answer, and a long backup does not end soon.
+const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
+/// The keys with the same password a key change removes, at most: an earlier change that
+/// stopped halfway may have left one more.
+const SAME_KEYS: usize = 5;
 /// A backup interrupted this many times in a row is not queued again.
 const MAX_RESUMES: u64 = 3;
 /// The trigger of a backup queued again after a stop.
@@ -495,6 +508,9 @@ pub struct Engine {
     /// Taken by every submit until its operation is in `active`, and by hold to see none is
     /// on its way: a hold never misses an operation queued at the same moment.
     gate: RwLock<()>,
+    /// Held by a change of keys from its first repository to the vault's last save (keys.rs),
+    /// and by a hold: one at a time, and never while the state is replaced.
+    key_changes: Arc<tokio::sync::Mutex<()>>,
     /// What brings a storage's folder into a plan's local copy: rclone, and STAGING_DIR.
     sources: OnceLock<(Arc<Rclone>, PathBuf)>,
     /// Counts the times cached snapshot lists were dropped: a list read before a drop is
@@ -509,10 +525,12 @@ pub struct Engine {
 // ---------------------------
 //   Hold
 // ---------------------------
-/// While it lives, no operation is queued (Engine::hold).
+/// While it lives, no operation is queued and no key is changed (Engine::hold).
 pub struct Hold {
     /// The engine held.
     engine: Arc<Engine>,
+    /// No change of keys meanwhile.
+    _keys: OwnedMutexGuard<()>,
 }
 
 impl Drop for Hold {
@@ -564,6 +582,7 @@ impl Engine {
             closing: AtomicBool::new(false),
             held: AtomicBool::new(false),
             gate: RwLock::new(()),
+            key_changes: Arc::new(tokio::sync::Mutex::new(())),
             sources: OnceLock::new(),
             lists: Arc::new(Mutex::new(0)),
             woken: Mutex::new(HashMap::new()),
@@ -854,15 +873,23 @@ impl Engine {
     }
 
     /// Stop new operations while the state is replaced, if none is queued or running (and
-    /// none is being queued); None when one is, or another hold is in force.
+    /// none is being queued); None when one is, keys are being changed, or another hold is in force.
     pub async fn hold(self: &Arc<Self>) -> Option<Hold> {
         let _gate = self.gate.write().await;
+        let keys = self.change_keys()?;
         if !lock(&self.active).is_empty() || self.held.swap(true, Ordering::SeqCst) {
             return None;
         }
         Some(Hold {
             engine: Arc::clone(self),
+            _keys: keys,
         })
+    }
+
+    /// Start a change of keys, which lasts as long as what this gives lives; None while
+    /// another one is under way, or the state is being replaced.
+    pub fn change_keys(&self) -> Option<OwnedMutexGuard<()>> {
+        Arc::clone(&self.key_changes).try_lock_owned().ok()
     }
 
     /// Whether a hold is in force: the state is being replaced.
@@ -1289,17 +1316,25 @@ impl Engine {
             .then_some("storage_append_only")
     }
 
-    /// A repository and how to reach it; a failure when it is gone or local outside REPO_ROOTS.
+    /// A repository and how to reach it now; a failure when it is gone or local outside
+    /// REPO_ROOTS. Its key may change until the repository is held: see with_key_now.
     fn repo(&self, id: &str) -> OpResult<(Repo, Target)> {
-        let repo = self
-            .store
-            .config()
-            .repo(id)
-            .cloned()
-            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
+        let (config, vault) = self.store.config_and_vault();
+        let repo = config.repo(id).cloned().ok_or_else(|| OpError::failed("repo_unknown", ""))?;
         paths::check_local_repo(&repo.url, &self.store.roots.repo)?;
-        let target = self.store.target(&repo, None)?;
+        let target = self.store.target(&repo, Some(&vault))?;
         Ok((repo, target))
+    }
+
+    /// The target of a repository just taken (shared or alone) with the key it has now: a key
+    /// change may have come while it was waited for, and none can until it is let go. One no
+    /// longer in the configuration keeps the key it had: none changes it there.
+    fn with_key_now(&self, target: &Target, repo: &str) -> Target {
+        let mut target = target.clone();
+        if let Some(key) = self.store.key_now(repo) {
+            target.password = key;
+        }
+        target
     }
 
     /// Run restic for an operation, its text into the log; the exit code (0 or 3).
@@ -1487,6 +1522,17 @@ fn first_id(snapshot: &Value) -> &str {
         .filter(|id| !id.is_empty())
         .or_else(|| snapshot.get("id").and_then(Value::as_str))
         .unwrap_or_default()
+}
+
+// ---------------------------
+//   config_mark
+// ---------------------------
+/// The history.db meta key of the configuration saved in a repository: the fingerprint of the
+/// bundle there. A change of the repository's key removes it, since the bundle is sealed with
+/// the key: up to 0.3.9 it stayed (as "config_saved:"), and a bundle no key of the recovery kit
+/// opened was taken for good. With another name, each repository is given its bundle again.
+fn config_mark(repo: &str) -> String {
+    format!("config_sealed:{repo}")
 }
 
 // ---------------------------

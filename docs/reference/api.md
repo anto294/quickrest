@@ -153,7 +153,7 @@ their repositories' snapshots and operations, and nothing else.
 | `POST /api/v1/repos/{repo}/snapshots/forget` | A, P | delete snapshots (or start their wait) |
 | `POST /api/v1/repos/{repo}/snapshots/adopt` | A, P | make imported snapshots the plan's |
 | `POST /api/v1/repos/{repo}/maintain` | A, P | maintenance of an append-only storage, with a login that may delete |
-| `POST /api/v1/repos/{repo}/key` | A, P | change its key |
+| `POST /api/v1/repos/{repo}/key` | A, P | change its key: `{"use_global": true}`, or `false` with `new` (empty: generated). The answer is [the report of a key change](#key-changes) |
 | `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot (404 `path_missing` when the snapshot does not hold the path, 400 `path_not_folder` when it is a file) |
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
@@ -178,8 +178,8 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `POST /api/v1/key` | A, P | set or change the global key |
-| `POST /api/v1/key/reveal` | A, P | show the global key |
+| `POST /api/v1/key` | A, P | set or change the global key: `new` (empty: generated), and `confirm` with the phrase `CHANGE THE GLOBAL KEY` when one is set. The answer is [the report of a key change](#key-changes) |
+| `POST /api/v1/key/reveal` | A, P | show the global key, or that of `repo` |
 | `POST /api/v1/recovery-kit` | A, P | the recovery kit |
 | `POST /api/v1/recovery-kit/saved` | A | mark it saved |
 | `POST /api/v1/recovery/restore` | A, P | bring a configuration back from a repository |
@@ -188,6 +188,25 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /api/v1/state/copies`, `POST` | A | the copies on this machine; make one |
 | `DELETE /api/v1/state/copies/{name}` | A, P | remove a copy |
 | `POST /api/v1/state/copies/{name}/restore` | A, P | go back to a copy |
+
+#### Key changes
+
+Both key routes answer when the change is over, with what became of each repository:
+
+```json
+{"repos": [{"repo": "k3x9q2ab", "ok": true, "code": ""}], "generated": true, "key": "..."}
+```
+
+- `ok`: the repository opens with the new key, and QuickRest uses it. With the code
+  `key_old_kept` the old key opens it too, since it could not be removed.
+- not `ok`: the repository keeps the key it had, and `code` says why, for example
+  `repo_not_free` (another operation held it for 20 seconds) or `repo_wrong_password`. In a
+  change of the global key, the old one is then the repository's own key.
+- `key` is there only when it was generated: it is shown once.
+
+A change longer than 100 seconds answers `202` with `{"running": true}` and goes on: follow its
+operations, of kind `key`. One change goes on at a time: another one answers `409`
+`key_changing`.
 
 ## Examples
 

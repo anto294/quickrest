@@ -41,7 +41,7 @@ pub(super) async fn get_snapshots(
     {
         return answer(kept, true);
     }
-    let target = match repo_target(parts, &id).await {
+    let mut target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -56,7 +56,7 @@ pub(super) async fn get_snapshots(
     let generation = parts.engine.snapshot_list_generation();
     let at = history::now();
     let data = {
-        let _shared = match read_repo(parts, &id).await {
+        let _shared = match read_repo(parts, &id, &mut target).await {
             Ok(shared) => shared,
             Err(busy) => return busy,
         };
@@ -139,7 +139,7 @@ pub(super) async fn get_ls(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let parts = &app.parts;
-    let target = match repo_target(parts, &id).await {
+    let mut target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -179,7 +179,7 @@ pub(super) async fn get_ls(
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".into(), snapshot, path.clone()]);
     let result = {
-        let _shared = match read_repo(parts, &id).await {
+        let _shared = match read_repo(parts, &id, &mut target).await {
             Ok(shared) => shared,
             Err(busy) => return busy,
         };
@@ -224,7 +224,7 @@ pub(super) async fn get_diff(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let parts = &app.parts;
-    let target = match repo_target(parts, &id).await {
+    let mut target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -256,7 +256,7 @@ pub(super) async fn get_diff(
     };
     let args = ["diff".to_string(), "--json".into(), "--".into(), from, to];
     let result = {
-        let _shared = match read_repo(parts, &id).await {
+        let _shared = match read_repo(parts, &id, &mut target).await {
             Ok(shared) => shared,
             Err(busy) => return busy,
         };
@@ -318,7 +318,7 @@ pub(super) async fn get_download(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let parts = &app.parts;
-    let target = match repo_target(parts, &id).await {
+    let mut target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -336,7 +336,7 @@ pub(super) async fn get_download(
     }
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
     args.extend(["--".to_string(), snapshot, path.clone()]);
-    let shared = match read_repo(parts, &id).await {
+    let shared = match read_repo(parts, &id, &mut target).await {
         Ok(shared) => shared,
         Err(busy) => return busy,
     };
@@ -493,7 +493,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         Ok(request) => request,
         Err(response) => return response,
     };
-    let target = match repo_target(parts, &id).await {
+    let mut target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -508,7 +508,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         Ok(Err(err)) => return error(400, err.code),
         Err(response) => return response,
     };
-    let _shared = match read_repo(parts, &id).await {
+    let _shared = match read_repo(parts, &id, &mut target).await {
         Ok(shared) => shared,
         Err(busy) => return busy,
     };
@@ -1082,7 +1082,7 @@ pub(super) async fn get_find(
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
     let parts = &app.parts;
-    let target = match repo_target(parts, &id).await {
+    let mut target = match repo_target(parts, &id).await {
         Ok(target) => target,
         Err(response) => return response,
     };
@@ -1091,7 +1091,7 @@ pub(super) async fn get_find(
     };
     // The whole search keeps to FIND_TIME, the wait for the repository and its list included.
     let deadline = tokio::time::Instant::now() + FIND_TIME;
-    let _shared = match read_repo(parts, &id).await {
+    let _shared = match read_repo(parts, &id, &mut target).await {
         Ok(shared) => shared,
         Err(busy) => return busy,
     };

@@ -61,7 +61,7 @@ Each failed operation shows its error, and a hint when QuickRest knows the cause
 | Hint | Fix |
 |---|---|
 | The repository is locked by a run that did not end | **Unlock** on the plan's page (Repositories), once nothing else runs on it |
-| The key does not open the repository | check the plan's key, or the global key (a repository changed elsewhere?) |
+| The key does not open the repository | **Change the key** on the plan's page (Repositories): when the repository has a recovery key, it is opened with that one and gets a new key ([how](keys-and-recovery.md#while-a-key-changes-and-after)). Otherwise the key was changed outside QuickRest |
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
 | The storage is full | free some room, prune, keep fewer snapshots, or move the plan |

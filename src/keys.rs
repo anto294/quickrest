@@ -2,24 +2,27 @@
 //!
 //! The key a repository is opened with is kept in the vault: the global key, or the
 //! repository's own (Repo.own_key). Changing a key in the vault alone would lock quickrest
-//! out of every repository made with the old one, so a change here changes the key inside
-//! each repository first (restic key passwd, an operation of the engine), and the vault
-//! after, repository by repository:
+//! out of every repository made with the old one, so a change here goes repository by
+//! repository, each in an operation of the engine (Engine::key) that adds the new key inside
+//! it, saves it in the vault, and only then removes the old one:
 //!
-//! - the global key: every repository that uses it gets the new key. One that cannot be
-//!   changed now (unreachable, never initialized) keeps the old key as its own key, and the
-//!   report names it: it still opens, and its key can be moved to the global one later.
+//! - the global key: every repository that uses it gets the new key, as its own until all are
+//!   done, then the new key is the global one and they use it. One that cannot be changed now
+//!   (unreachable, busy, never initialized) keeps the old key as its own, and the report names
+//!   it: it still opens, and its key can be moved to the global one later.
 //! - a repository's key: its own new key, or the global one.
 //!
-//! Without a global key yet, setting one changes no repository.
+//! Without a global key yet, setting one changes no repository. One change of keys goes on at
+//! a time, and none while the state is replaced (Engine::change_keys).
 
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 
 use crate::config::{MAX_SECRET, check_secret};
+use crate::consts::SOURCE_QUICKREST;
 use crate::engine::{Engine, KEY, SubmitError};
-use crate::history::SUCCESS;
+use crate::history::{SUCCESS, WARNING};
 use crate::random;
 use crate::store::StoreError;
 
@@ -65,16 +68,34 @@ pub fn new_key(given: Option<&str>) -> Result<String, KeyChangeError> {
 }
 
 // ---------------------------
+//   begin
+// ---------------------------
+/// Start a change of keys: refused while another one is under way, or while the state is replaced.
+fn begin(engine: &Engine) -> Result<tokio::sync::OwnedMutexGuard<()>, KeyChangeError> {
+    engine
+        .change_keys()
+        .ok_or_else(|| KeyChangeError::Code(if engine.is_held() { "state_changing" } else { "key_changing" }))
+}
+
+// ---------------------------
 //   rotate
 // ---------------------------
-/// Run the key change of one repository and wait for it: whether it worked, and the error code.
-async fn rotate(engine: &Arc<Engine>, repo_id: &str, new: &str) -> (bool, String) {
-    match engine.submit(KEY, repo_id, None, "manual", json!({"new": new})).await {
+/// Run the key change of one repository and wait for it: whether the new key is in force there
+/// (and in the vault, as its own with own, else as the global one), and the code of what went wrong.
+async fn rotate(engine: &Arc<Engine>, repo_id: &str, new: &str, own: bool) -> (bool, String) {
+    match engine
+        .submit(KEY, repo_id, None, "manual", json!({"new": new, "own": own}))
+        .await
+    {
         Ok(op) => {
             op.finished().await;
-            (op.status() == SUCCESS, op.error_code().unwrap_or_default())
+            // A warning: the new key is in force, the old one could not be removed.
+            (
+                [SUCCESS, WARNING].contains(&op.status().as_str()),
+                op.error_code().unwrap_or_default(),
+            )
         }
-        Err(SubmitError::Duplicate(_)) => (false, "busy".to_string()),
+        Err(SubmitError::Duplicate(_)) => (false, "already_queued".to_string()),
         Err(SubmitError::ShuttingDown) => (false, "shutting_down".to_string()),
         Err(SubmitError::Held) => (false, "state_changing".to_string()),
         Err(SubmitError::Storage(_)) => (false, "internal_error".to_string()),
@@ -84,17 +105,20 @@ async fn rotate(engine: &Arc<Engine>, repo_id: &str, new: &str) -> (bool, String
 // ---------------------------
 //   change_global
 // ---------------------------
-/// Set a new global key and move every repository that uses it; the report of what happened.
+/// Set a new global key and move every repository that uses it; the report of what happened:
+/// repos (each with whether it has the new key), generated, and then key, to show it once.
 pub async fn change_global(engine: &Arc<Engine>, given: Option<&str>) -> Result<Value, KeyChangeError> {
     let store = &engine.store;
     if store.broken().is_some() {
         return Err(KeyChangeError::Code("config_broken"));
     }
     let new = new_key(given)?;
+    let _changing = begin(engine)?;
     let old = store.vault().global_password().to_string();
     let mut report = Vec::new();
-    let mut moved = Vec::new();
-    if !old.is_empty() {
+    if old.is_empty() {
+        store.set_global_key(&new).await?;
+    } else {
         let repos: Vec<String> = store
             .config()
             .repos
@@ -102,29 +126,43 @@ pub async fn change_global(engine: &Arc<Engine>, given: Option<&str>) -> Result<
             .filter(|r| !r.own_key)
             .map(|r| r.id.clone())
             .collect();
+        let mut moved = Vec::new();
         for repo_id in repos {
-            let (ok, code) = rotate(engine, &repo_id, &new).await;
-            // Meanwhile each repository opens with the key it has now: the new one as its own
-            // once changed, the old one as its own when it could not be. At every moment the
-            // vault holds the key of every repository, even if quickrest stops halfway.
-            store.set_repo_key(&repo_id, true, Some(if ok { &new } else { &old })).await?;
+            // At every moment the vault holds the key of every repository, even if quickrest
+            // stops halfway: the new one as its own once changed, else still the global one.
+            let (ok, code) = rotate(engine, &repo_id, &new, true).await;
             if ok {
                 moved.push(repo_id.clone());
             }
             report.push(json!({"repo": repo_id, "ok": ok, "code": code}));
         }
+        // Those that keep the old key, some perhaps of a plan saved while the others were changed.
+        for repo_id in store.finish_global_key(&new, &old, &moved).await? {
+            if !report.iter().any(|r| r["repo"] == repo_id.as_str()) {
+                report.push(json!({"repo": repo_id, "ok": false, "code": "key_changing"}));
+            }
+        }
     }
-    store.set_global_key(&new).await?;
-    for repo_id in moved {
-        store.set_repo_key(&repo_id, false, None).await?;
+    let kept = report.iter().filter(|r| r["ok"] == false).count();
+    engine.logs.add(
+        SOURCE_QUICKREST,
+        &format!(
+            "The global key was set: {} repositories moved to it, {kept} keep the old one as their own",
+            report.len() - kept
+        ),
+    );
+    let generated = given.is_none_or(str::is_empty);
+    let mut report = json!({"repos": report, "generated": generated});
+    if generated {
+        report["key"] = json!(new);
     }
-    Ok(json!({"repos": report, "generated": given.is_none_or(str::is_empty)}))
+    Ok(report)
 }
 
 // ---------------------------
 //   change_repo
 // ---------------------------
-/// Give a repository a new key of its own, or the global key; the vault changes only once the repository did.
+/// Give a repository a new key of its own, or the global key; the report, as change_global's.
 pub async fn change_repo(
     engine: &Arc<Engine>,
     repo_id: &str,
@@ -135,32 +173,27 @@ pub async fn change_repo(
     if store.broken().is_some() {
         return Err(KeyChangeError::Code("config_broken"));
     }
-    let repo = store
-        .config()
-        .repo(repo_id)
-        .cloned()
-        .ok_or(KeyChangeError::Code("not_found"))?;
-    let new = if use_global {
-        let global = store.vault().global_password().to_string();
-        if global.is_empty() {
-            return Err(KeyChangeError::Code("global_key_unset"));
-        }
-        if !repo.own_key {
-            return Ok(json!({"repos": [{"repo": repo_id, "ok": true, "code": ""}], "generated": false}));
-        }
-        global
-    } else {
-        new_key(given)?
-    };
-    let (ok, code) = rotate(engine, repo_id, &new).await;
-    if ok {
-        store
-            .set_repo_key(repo_id, !use_global, (!use_global).then_some(new.as_str()))
-            .await?;
+    if store.config().repo(repo_id).is_none() {
+        return Err(KeyChangeError::Code("not_found"));
     }
-    Ok(
-        json!({"repos": [{"repo": repo_id, "ok": ok, "code": code}], "generated": !use_global && given.is_none_or(str::is_empty)}),
-    )
+    let own = if use_global { None } else { Some(new_key(given)?) };
+    let _changing = begin(engine)?;
+    let new = match &own {
+        Some(new) => new.clone(),
+        None => store.vault().global_password().to_string(),
+    };
+    if new.is_empty() {
+        return Err(KeyChangeError::Code("global_key_unset"));
+    }
+    // The key it has already is tried too: one that opens it no longer is put back in it.
+    let (ok, code) = rotate(engine, repo_id, &new, own.is_some()).await;
+    let generated = own.is_some() && given.is_none_or(str::is_empty);
+    let mut report = json!({"repos": [{"repo": repo_id, "ok": ok, "code": code}], "generated": generated});
+    // A key that was not set opens nothing: it is not shown as if it did.
+    if generated && ok {
+        report["key"] = json!(new);
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -276,6 +309,103 @@ mod tests {
             change_repo(&engine, "zzzz9999", false, None).await,
             Err(KeyChangeError::Code("not_found"))
         ));
+    }
+
+    /// While the global key changes: no other change of keys nor a replacement of the state
+    /// starts, and a plan saved meanwhile, made with the old key, keeps it as its own.
+    #[tokio::test]
+    async fn a_plan_saved_during_a_global_change_opens_too() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, a, b) = setup(dir.path()).await;
+        let store = Arc::clone(&engine.store);
+        std::fs::write(dir.path().join("key-slow"), "0.5").unwrap();
+        let changing = Arc::clone(&engine);
+        let change = tokio::spawn(async move { change_global(&changing, Some("second-global-1")).await });
+        while engine.active_count() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for refused in [
+            change_global(&engine, Some("third-global-12")).await,
+            change_repo(&engine, &b, false, None).await,
+        ] {
+            assert!(matches!(refused, Err(KeyChangeError::Code("key_changing"))), "{refused:?}");
+        }
+        assert!(engine.hold().await.is_none(), "keys are being changed");
+        let disk = store.config().storages[0].id.clone();
+        let late = plan_on(&store, dir.path(), &disk, "late", json!({"name": "Late"})).await;
+        let target = store.target(store.config().repo(&late.id).unwrap(), None).unwrap();
+        let made = engine
+            .restic
+            .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(made.exit_code, 0);
+        let report = change.await.unwrap().unwrap();
+        let told = |id: &str| {
+            report["repos"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["repo"] == id)
+                .cloned()
+                .unwrap()
+        };
+        assert_eq!((told(&a)["ok"].clone(), told(&b)["ok"].clone()), (json!(true), json!(true)));
+        assert_eq!(told(&late.id), json!({"repo": late.id, "ok": false, "code": "key_changing"}));
+        assert_eq!(store.vault().global_password(), "second-global-1");
+        assert_eq!(store.vault().repo_password(&late.id), "global-key-123");
+        for id in [&a, &b, &late.id] {
+            assert!(opens(&engine, id).await, "{id}");
+        }
+        // Moved: on the global key, with none of their own left in the vault.
+        assert!(!store.config().repo(&a).unwrap().own_key);
+        assert_eq!(store.vault().repo_password(&a), "");
+        // While the state is replaced no key changes.
+        let hold = engine.hold().await.unwrap();
+        let refused = change_global(&engine, Some("third-global-12")).await;
+        assert!(matches!(refused, Err(KeyChangeError::Code("state_changing"))), "{refused:?}");
+        drop(hold);
+        assert_eq!(store.vault().global_password(), "second-global-1");
+    }
+
+    /// The configuration saved in a repository is sealed with the key that opens it: after a
+    /// change of the global key the next backup saves it again, though it did not change.
+    #[tokio::test]
+    async fn the_saved_configuration_follows_the_key() {
+        use crate::config::CONFIG_TAG;
+        use crate::engine::BACKUP;
+        use crate::recovery;
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, a, _) = setup(dir.path()).await;
+        let saved = async |key: &str| {
+            let target = engine.store.target(engine.store.config().repo(&a).unwrap(), None).unwrap();
+            let tag = format!("--tag={CONFIG_TAG}");
+            let cancel = CancellationToken::new();
+            let found = engine.restic.json(&target, &["snapshots", &tag], &cancel).await.unwrap();
+            let found = found.as_array().unwrap();
+            let id = found.last().unwrap()["id"].as_str().unwrap();
+            let args = ["dump".to_string(), id.into(), format!("/{}", recovery::BUNDLE_FILE)];
+            let dumped = engine
+                .restic
+                .run(&target, &args, None, None, None, true, &cancel)
+                .await
+                .unwrap();
+            (found.len(), recovery::unseal(&dumped.stdout, key).is_ok())
+        };
+        let backup = async || {
+            let op = engine.submit(BACKUP, &a, Some(&a), "manual", json!({})).await.unwrap();
+            op.finished().await;
+            assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        };
+        backup().await;
+        backup().await;
+        assert_eq!(saved("global-key-123").await, (1, true), "saved once");
+        change_global(&engine, Some("second-global-1")).await.unwrap();
+        assert_eq!(saved("second-global-1").await, (1, false), "sealed with the old key");
+        backup().await;
+        assert_eq!(saved("second-global-1").await, (2, true));
+        backup().await;
+        assert_eq!(saved("second-global-1").await.0, 2, "and saved once more only");
     }
 
     #[tokio::test]

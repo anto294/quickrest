@@ -971,3 +971,25 @@ test("a menu shows over the page's messages, and stays until it is closed", asyn
   await expect(menu).toBeHidden();
   await expect(page.getByRole("dialog", { name: "Key of Documents" })).toBeVisible();
 });
+
+test("a new key is shown even when the page cannot be read again after it", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  // The answers are made up: no key changes. From the change on, the configuration is not answered.
+  const key = "a-key-made-up-for-this-test-1234";
+  let changed = false;
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/key$/, (route) => {
+    changed = true;
+    return route.fulfill({ json: { repos: [{ repo: "x", ok: true, code: "" }], generated: true, key } });
+  });
+  await page.route("**/api/v1/config", (route) => (changed ? new Promise(() => {}) : route.continue()));
+  await page.locator(".repo-actions").getByRole("button", { name: "More" }).click();
+  await page.getByRole("menuitem", { name: "Change the key" }).click();
+  const dialog = page.getByRole("dialog", { name: "Key of Documents" });
+  await dialog.getByText("Use the global key", { exact: true }).click();
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByRole("button", { name: "Change the key" }).click();
+  await expect(page.locator("dialog[open] input.key-shown")).toHaveValue(key);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});

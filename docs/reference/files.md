@@ -76,8 +76,8 @@ Each plan's repository is a plain restic repository. QuickRest adds:
 |---|---|---|
 | tag `qr-plan-<plan id>` | every snapshot a plan makes | the plan it belongs to: retention and copies touch only these |
 | tag `qr-pin` | pinned snapshots | kept by every retention (`--keep-tag qr-pin`) |
-| tag `qr-config` | one snapshot per repository opened with the global key | QuickRest's configuration, sealed with a key derived from the global key, for [bringing it back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
-| a second restic key | each repository | the recovery key, in the recovery kit only |
+| tag `qr-config` | the last 10 snapshots of it in each repository opened with the global key | QuickRest's configuration, saved again when it or the key changed, sealed with a key derived from the global key, for [bringing it back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
+| a second restic key | each repository | the recovery key, shown in the recovery kit only |
 
 Tags starting with `qr-` are QuickRest's: a plan cannot add one of its own. The host name in
 the snapshots is the machine's (`BACKUP_HOST`).

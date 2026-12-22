@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """A fake restic for the tests: the commands and JSON quickrest uses, on a folder (RESTIC_REPOSITORY, a local path).
 
-The repository is a folder with repo.json ({password, keys, snapshots}: keys are
-the passwords added with key add) and the
-backed up files under data/<snapshot>/<path>. Environment knobs for the
+The repository is a folder with repo.json ({keys, snapshots}: keys are {id, password,
+userName, hostName}, tried in their order as restic does) and the backed up files under
+data/<snapshot>/<path>. Environment knobs for the
 tests: FAKE_RESTIC_FAIL (a command name: exit 1 on it), FAKE_RESTIC_LOG
 (a file each command line and its environment names are appended to). With a
 file priorities in FAKE_RESTIC_STATE, each command and the niceness it runs
@@ -30,10 +30,50 @@ def load(url, password):
         print(f"Fatal: repository does not exist: unable to open config file: stat {folder}/config: no such file or directory", file=sys.stderr)
         sys.exit(10)
     data = json.loads(meta.read_text())
-    if data["password"] != password and password not in data.get("keys", []):
+    if not any(key["password"] == password for key in data["keys"]):
         print("Fatal: wrong password or no key found", file=sys.stderr)
         sys.exit(12)
     return folder, data
+
+
+def new_key(password, opts):
+    """A key of a repository, with the names key list shows."""
+    return {
+        "id": secrets.token_hex(32),
+        "password": password,
+        "userName": opts.get("user", ["root"])[0],
+        "hostName": opts.get("host", ["box"])[0],
+    }
+
+
+def key_command(folder, data, password, what, opts, pos):
+    """key list, add and remove. With a file rest-keys-stay in FAKE_RESTIC_STATE no key can be
+    removed (a storage that refuses deletions); with one key-slow, key add takes its seconds."""
+    state = Path(os.environ.get("FAKE_RESTIC_STATE", "."))
+    used = next(key["id"] for key in data["keys"] if key["password"] == password)
+    if what == "list":
+        out([{**{n: v for n, v in key.items() if n != "password"}, "current": key["id"] == used} for key in data["keys"]])
+    elif what == "add":
+        if (state / "key-slow").exists():
+            time.sleep(float((state / "key-slow").read_text()))
+        added = new_key(Path(opts["new-password-file"][0]).read_text(), opts)
+        data["keys"].append(added)
+        save(folder, data)
+        print(f"saved new key with ID {added['id']}")
+    elif what == "remove":
+        if (state / "rest-keys-stay").exists():
+            print("Remove(<key>) failed: unexpected HTTP response (403): 403 Forbidden", file=sys.stderr)
+            sys.exit(1)
+        if pos[0] == used:
+            print("Fatal: refusing to remove key currently used to access repository", file=sys.stderr)
+            sys.exit(1)
+        left = [key for key in data["keys"] if key["id"] != pos[0]]
+        if len(left) == len(data["keys"]):
+            print(f'no matching ID found for prefix "{pos[0]}"', file=sys.stderr)
+            sys.exit(1)
+        data["keys"] = left
+        save(folder, data)
+        print(f"removed key {pos[0]}")
 
 
 def save(folder, data):
@@ -202,20 +242,12 @@ def main():
             sys.exit(1)
         (folder / "keys").mkdir(parents=True, exist_ok=True)
         (folder / "config").write_text("fake")
-        save(folder, {"password": password, "snapshots": []})
+        save(folder, {"keys": [new_key(password, {})], "snapshots": []})
         print(f"created restic repository 1234abcd at {url}")
         return
-    if command == "key" and rest and rest[0] == "add":
+    if command == "key":
         folder, data = load(url, password)
-        data.setdefault("keys", []).append(Path(opts["new-password-file"][0]).read_text())
-        save(folder, data)
-        print("saved new key")
-        return
-    if command == "key" and rest and rest[0] == "passwd":
-        folder, data = load(url, password)
-        data["password"] = Path(opts["new-password-file"][0]).read_text()
-        save(folder, data)
-        print("saved new password")
+        key_command(folder, data, password, pos[0], opts, pos[1:])
         return
     folder, data = load(url, password)
     if command == "cat":

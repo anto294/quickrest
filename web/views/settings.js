@@ -147,6 +147,18 @@ function showKey(key) {
   out.select();
 }
 
+// What a key change leaves to say besides its key: that it goes on (true: there is no report
+// yet), or which repositories the old key still opens.
+function keyChangeTold(report) {
+  if (report.running) {
+    toast(t("key.running"), "warning", [t("nav.activity"), () => go("activity")]);
+    return true;
+  }
+  const still = report.repos.filter((r) => r.ok && r.code === "key_old_kept");
+  if (still.length) toast(t("key.old_kept", { names: still.map((r) => repoName(r.repo)).join(", ") }), "warning");
+  return false;
+}
+
 // Change the key of a repository: back to the global key, or a key of its own.
 function repoKeyDialog(repo) {
   const useGlobal = toggle(t("key.use_global"), !repo.own_key, t("key.use_global_help"));
@@ -166,14 +178,19 @@ function repoKeyDialog(repo) {
       error.textContent = errorText(answer.data);
       return;
     }
+    if (keyChangeTold(answer.data)) {
+      closeDialog();
+      return;
+    }
     const result = answer.data.repos[0];
     if (!result.ok) {
       error.textContent = t("key.repo_failed", { error: t(`error.${result.code}`) });
       return;
     }
-    await refresh();
+    // The key shows first: it is given once, and reading the page again takes a while.
     if (answer.data.key) showKey(answer.data.key);
     else closeDialog();
+    await refresh();
   }, "", "key");
   const reveal = button(t("action.reveal_key"), async () => {
     const answer = await api("POST", "/api/v1/key/reveal", { repo: repo.id }, box.headers());
@@ -213,16 +230,21 @@ function globalKeyDialog(after) {
       error.textContent = errorText(answer.data);
       return;
     }
-    const failed = (answer.data.repos || []).filter((r) => !r.ok);
+    if (keyChangeTold(answer.data)) {
+      closeDialog();
+      return;
+    }
+    const failed = answer.data.repos.filter((r) => !r.ok);
     if (failed.length) toast(t("key.some_kept", { names: failed.map((r) => repoName(r.repo)).join(", ") }), "warning");
+    // The key shows first: it is given once, and reading the page again takes a while.
+    if (answer.data.key) showKey(answer.data.key);
+    else closeDialog();
     if (after) {
       await loadConfig();
       after();
     } else {
       await refresh();
     }
-    if (answer.data.key) showKey(answer.data.key);
-    else closeDialog();
   });
   phrase.addEventListener("input", ready);
   const timer = setInterval(() => {

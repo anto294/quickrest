@@ -256,6 +256,21 @@ impl Store {
         self.read().vault.clone()
     }
 
+    /// The configuration and a copy of the vault of the same moment. Read one after the other,
+    /// a key change between the two would pair a repository with the key of another moment.
+    pub fn config_and_vault(&self) -> (Arc<Config>, Vault) {
+        let state = self.read();
+        (Arc::clone(&state.config), state.vault.clone())
+    }
+
+    /// The key a repository is opened with now; None when it is gone, or has none.
+    pub fn key_now(&self, id: &str) -> Option<String> {
+        let state = self.read();
+        let repo = state.config.repo(id)?;
+        let key = state.vault.key_of(&repo.id, repo.own_key);
+        (!key.is_empty()).then(|| key.to_string())
+    }
+
     /// What was dropped from config.json when it was read.
     pub fn load_problems(&self) -> Vec<Problem> {
         self.read().load_problems.clone()
@@ -596,28 +611,76 @@ impl Store {
         .await
     }
 
-    /// After the key inside a repository was changed (keys.rs): its key source, and its own key (None drops it).
-    pub async fn set_repo_key(&self, id: &str, own_key: bool, password: Option<&str>) -> Result<(), StoreError> {
+    /// Give a repository its own key (Some), or the global one (None), which must be inside it
+    /// already: the key operation of the engine puts it there first.
+    ///
+    /// Two files are written, one after the other, and a stop between them leaves the vault
+    /// with a key that opens the repository: save writes a new key before the configuration
+    /// says to use it, and one no longer used is dropped only once the configuration says so.
+    pub async fn set_repo_key(&self, id: &str, own: Option<&str>) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let mut config = (*self.config()).clone();
-        let mut found = false;
-        for plan in &mut config.plans {
-            if plan.id == id {
-                plan.own_key = own_key;
-                found = true;
-            }
-            for replica in plan.replicas.iter_mut().filter(|r| r.id == id) {
-                replica.own_key = own_key;
-                found = true;
-            }
-        }
-        if !found {
+        if !set_key_source(&mut config, id, own.is_some()) {
             return Err(StoreError::not_found());
         }
         config.derive();
         let mut change = Change::default();
-        change.repos.insert(id.to_string(), password.unwrap_or_default().to_string());
-        self.save(config, change, None).await
+        if let Some(key) = own {
+            change.repos.insert(id.to_string(), key.to_string());
+        }
+        self.save(config, change, None).await?;
+        if own.is_none() {
+            self.drop_own_keys(&[id.to_string()]).await;
+        }
+        Ok(())
+    }
+
+    /// Drop from the vault the own keys of repositories that now use the global key. One that
+    /// stays because the vault cannot be written opens nothing the global key does not, and
+    /// is not used: no reason to fail a change that is in force.
+    async fn drop_own_keys(&self, repos: &[String]) {
+        let mut change = Change::default();
+        for id in repos {
+            change.repos.insert(id.clone(), String::new());
+        }
+        let config = (*self.config()).clone();
+        let _ = self.save(config, change, None).await;
+    }
+
+    /// The end of a change of the global key (keys.rs): new is the global key from now on, and
+    /// the repositories of moved, which hold it already as their own key, use it. Any other
+    /// still on the global key (it could not be changed, or its plan was saved meanwhile with
+    /// the old one in force) keeps old as a key of its own; the IDs of those.
+    ///
+    /// In three saves, each of which leaves every repository with a key that opens it: a stop
+    /// between two of them loses nothing.
+    pub async fn finish_global_key(&self, new: &str, old: &str, moved: &[String]) -> Result<Vec<String>, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let mut config = (*self.config()).clone();
+        let kept: Vec<String> = config.repos.iter().filter(|r| !r.own_key).map(|r| r.id.clone()).collect();
+        if !kept.is_empty() {
+            let mut change = Change::default();
+            for id in &kept {
+                set_key_source(&mut config, id, true);
+                change.repos.insert(id.clone(), old.to_string());
+            }
+            config.derive();
+            self.save(config.clone(), change, None).await?;
+        }
+        // One whose plan was deleted meanwhile is not there any more: nothing to move.
+        let moved: Vec<String> = moved
+            .iter()
+            .filter(|id| set_key_source(&mut config, id, false))
+            .cloned()
+            .collect();
+        config.derive();
+        let change = Change {
+            global_password: Some(new.to_string()),
+            ..Change::default()
+        };
+        self.save(config, change, None).await?;
+        self.drop_own_keys(&moved).await;
+        Ok(kept)
     }
 
     /// After restic added a recovery key to a repository: save it.
@@ -843,7 +906,7 @@ impl Store {
         .await
     }
 
-    /// Set the global key (keys.rs rotated the repositories that use it first).
+    /// Set the first global key: no repository uses it yet (finish_global_key ends a change of one).
     pub async fn set_global_key(&self, password: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = (*self.config()).clone();
@@ -1237,6 +1300,26 @@ fn plan_keys(plan: &Plan, old: Option<&Plan>, data: &Value, vault: &Vault) -> (B
 }
 
 // ---------------------------
+//   set_key_source
+// ---------------------------
+/// Say in a configuration whether a repository (a plan's, or a copy's) has its own key or uses
+/// the global one; false when there is no such repository. The caller derives the rest again.
+fn set_key_source(config: &mut Config, id: &str, own_key: bool) -> bool {
+    let mut found = false;
+    for plan in &mut config.plans {
+        if plan.id == id {
+            plan.own_key = own_key;
+            found = true;
+        }
+        for replica in plan.replicas.iter_mut().filter(|r| r.id == id) {
+            replica.own_key = own_key;
+            found = true;
+        }
+    }
+    found
+}
+
+// ---------------------------
 //   keep_aside
 // ---------------------------
 /// Copy each regular file that exists to <name>.broken (blocking), so a restore over a broken
@@ -1420,18 +1503,18 @@ pub mod tests {
         let reread = store_in(dir.path());
         assert_eq!(reread.config().plans[0].name, "Renamed");
         assert_eq!(reread.config().repos.len(), 2);
-        store.set_repo_key(&replica, true, Some("replica-key")).await.unwrap();
+        store.set_repo_key(&replica, Some("replica-key")).await.unwrap();
         assert_eq!(
             store.target(store.config().repo(&replica).unwrap(), None).unwrap().password,
             "replica-key"
         );
-        store.set_repo_key(&plan.id, false, None).await.unwrap();
+        store.set_repo_key(&plan.id, None).await.unwrap();
         assert_eq!(
             store.target(store.config().repo(&plan.id).unwrap(), None).unwrap().password,
             "global-key-123"
         );
         assert_eq!(
-            codes(store.set_repo_key("zzzz9999", true, None).await.unwrap_err()),
+            codes(store.set_repo_key("zzzz9999", None).await.unwrap_err()),
             vec!["not_found"]
         );
         assert_eq!(store.fingerprint("repo", &plan.id).len(), 64);

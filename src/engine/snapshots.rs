@@ -183,6 +183,7 @@ impl Engine {
                 return Err(OpError::failed(code, ""));
             }
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let ids = if delayed {
                 self.chosen_due(op, &repo, &target, &ids).await?
@@ -230,6 +231,7 @@ impl Engine {
             return Err(OpError::failed(code, ""));
         }
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let removed = self.forget(op, &plan, &repo, &target).await?;
         op.summary(|s| {
@@ -263,6 +265,7 @@ impl Engine {
         }
         let first = {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
             let found = listed
@@ -304,6 +307,7 @@ impl Engine {
                 let (other, other_target) = self.repo(&other.id)?;
                 self.wake(op, &other.storage).await;
                 let _alone = self.exclusive(&other.id, &op.cancel).await?;
+                let other_target = self.with_key_now(&other_target, &other.id);
                 let listed = self.restic.json(&other_target, &["snapshots"], &op.cancel).await?;
                 let same: Vec<Value> = listed
                     .as_array()
@@ -353,6 +357,7 @@ impl Engine {
         }
         let tag = format!("{}{}", config::PLAN_TAG_PREFIX, repo.plan);
         let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let listed = self.restic.json(&target, &["snapshots"], &op.cancel).await?;
         let others: Vec<&Value> = listed
@@ -413,6 +418,7 @@ impl Engine {
         let (repo, target) = self.repo(&op.repo)?;
         {
             let (_slot, _alone) = self.slot_and_exclusive(kind, &[&repo.storage], &repo.id, &op.cancel).await?;
+            let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
             self.restic(op, &target, &args, None, None).await?;

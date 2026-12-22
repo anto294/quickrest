@@ -1301,19 +1301,304 @@ async fn a_restore_in_place_runs_its_hooks_and_holds_the_backups() {
     assert_eq!(std::fs::read_to_string(&log).unwrap(), "");
 }
 
+/// A repository as opened with a password, whatever the vault says.
+fn opened_with(engine: &Engine, repo: &str, password: &str) -> Target {
+    let repo = engine.store.config().repo(repo).cloned().unwrap();
+    Target {
+        password: password.into(),
+        ..engine.store.target(&repo, None).unwrap()
+    }
+}
+
+/// Whether a password opens a repository.
+async fn key_opens(engine: &Engine, repo: &str, password: &str) -> bool {
+    engine
+        .restic
+        .json(
+            &opened_with(engine, repo, password),
+            &["snapshots"],
+            &CancellationToken::new(),
+        )
+        .await
+        .is_ok()
+}
+
+/// Take a key out of a repository from outside QuickRest, opening it with another.
+async fn take_key_out(engine: &Engine, repo: &str, password: &str, with: &str) {
+    let never = CancellationToken::new();
+    let keys = engine
+        .restic
+        .json(&opened_with(engine, repo, password), &["key", "list"], &never)
+        .await
+        .unwrap();
+    let used = keys.as_array().unwrap().iter().find(|key| key["current"] == true).unwrap();
+    let args = ["key", "remove", used["id"].as_str().unwrap()].map(str::to_string);
+    let removed = engine
+        .restic
+        .run(&opened_with(engine, repo, with), &args, None, None, None, false, &never)
+        .await
+        .unwrap();
+    assert_eq!(removed.exit_code, 0);
+}
+
+/// The operation changes the key inside the repository and in the vault, whoever waits for it.
 #[tokio::test]
-async fn keys_change_inside_the_repository() {
+async fn keys_change_inside_the_repository_and_in_the_vault() {
     let dir = tempfile::tempdir().unwrap();
     let (engine, repo, _) = setup(dir.path()).await;
-    let op = run(&engine, KEY, &repo, None, json!({"new": "brand-new-key-1"})).await;
+    let store = Arc::clone(&engine.store);
+    let own = json!({"new": "brand-new-key-1", "own": true});
+    let op = run(&engine, KEY, &repo, None, own).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert_eq!(*lock(&op.params), Value::Null);
     assert!(
         std::fs::read_dir(dir.path().join("tmp")).unwrap().next().is_none(),
         "the key file is removed"
     );
-    let wrong = run(&engine, STATS, &repo, None, Value::Null).await;
-    assert_eq!(wrong.error_code().as_deref(), Some("repo_wrong_password"));
+    assert_eq!(store.vault().repo_password(&repo), "brand-new-key-1");
+    assert!(store.config().repo(&repo).unwrap().own_key);
+    assert!(key_opens(&engine, &repo, "brand-new-key-1").await);
+    assert!(!key_opens(&engine, &repo, "global-key-123").await, "the old key is removed");
+    assert_eq!(run(&engine, STATS, &repo, None, Value::Null).await.status(), SUCCESS);
+    // Read again from the disk, it is there.
+    assert_eq!(store_in(dir.path()).vault().repo_password(&repo), "brand-new-key-1");
+    // Back to the global key: the vault keeps no key of its own.
+    let global = json!({"new": "global-key-123", "own": false});
+    let op = run(&engine, KEY, &repo, None, global).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(store.vault().repo_password(&repo), "");
+    assert!(!store.config().repo(&repo).unwrap().own_key);
+    assert!(key_opens(&engine, &repo, "global-key-123").await);
+    assert!(!key_opens(&engine, &repo, "brand-new-key-1").await);
+    // The key it has already, as its own: only the vault changes.
+    let same = json!({"new": "global-key-123", "own": true});
+    let op = run(&engine, KEY, &repo, None, same).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(store.config().repo(&repo).unwrap().own_key);
+    assert!(key_opens(&engine, &repo, "global-key-123").await);
+    let none = run(&engine, KEY, &repo, None, Value::Null).await;
+    assert_eq!(none.error_code().as_deref(), Some("internal_error"));
+}
+
+/// A key change that comes while other operations wait for the repository, or between two
+/// phases of a backup: each opens it with the key it has when its turn comes.
+#[tokio::test]
+async fn operations_use_the_key_of_their_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let first = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(first.status(), SUCCESS, "{:?}", first.with_log());
+    let snapshot = first.row().summary.unwrap()["snapshot_id"].clone();
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let docs = dir.path().join("data/docs").to_string_lossy().into_owned();
+    // The change waits for the repository, and the others behind it, with what they read before.
+    let held = engine.repo_lock(&repo).write_owned().await;
+    let (changing, id) = (Arc::clone(&engine), repo.clone());
+    let change = tokio::spawn(async move { keys::change_repo(&changing, &id, false, Some("second-key-123")).await });
+    while engine.active_count() == 0 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut waiting = Vec::new();
+    for (kind, params) in [
+        (STATS, Value::Null),
+        (CHECK, Value::Null),
+        (PRUNE, Value::Null),
+        (UNLOCK, Value::Null),
+        (VERIFY, Value::Null),
+        (RECOVERY, Value::Null),
+        (ADOPT, Value::Null),
+        (COMMAND, json!({"args": ["snapshots"]})),
+        (PIN, json!({"snapshot": snapshot, "pinned": true})),
+        (
+            RESTORE,
+            json!({"snapshot": "latest", "paths": [docs], "root": root, "name": "r1"}),
+        ),
+    ] {
+        waiting.push(engine.submit(kind, &repo, None, "manual", params).await.unwrap());
+    }
+    waiting.push(
+        engine
+            .submit(FORGET, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap(),
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+    let report = change.await.unwrap().unwrap();
+    assert_eq!(report["repos"][0], json!({"repo": repo, "ok": true, "code": ""}));
+    for op in waiting {
+        op.finished().await;
+        assert_eq!(op.status(), SUCCESS, "{} {:?}", op.kind, op.with_log());
+    }
+    // A backup in its first hook, with a copy: both keys change before it goes on.
+    let hook = dir.path().join("hooks/wait.sh");
+    std::fs::set_permissions(dir.path().join("hooks"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let go = dir.path().join("go");
+    std::fs::write(
+        &hook,
+        format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display()),
+    )
+    .unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"]["before"] = json!("wait.sh");
+    document["replicas"] = json!([{"storage": document["storage"], "path": "copy"}]);
+    let copy = store.save_plan(Some(&plan), &document).await.unwrap().replicas[0].id.clone();
+    let target = store.target(store.config().repo(&copy).unwrap(), None).unwrap();
+    let made = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(made.exit_code, 0);
+    let backup = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    while backup.public()["progress"]["phase"] != "before_hook" {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    for id in [&repo, &copy] {
+        let report = keys::change_repo(&engine, id, false, Some("third-key-1234")).await.unwrap();
+        assert_eq!(report["repos"][0]["ok"], true, "{report}");
+    }
+    std::fs::write(&go, "").unwrap();
+    backup.finished().await;
+    assert_eq!(backup.status(), SUCCESS, "{:?}", backup.with_log());
+    assert_eq!(backup.row().summary.unwrap()["replicas"][0]["ok"], true);
+}
+
+/// A key change does not wait behind a long operation: it fails, and nothing changes later.
+#[tokio::test]
+async fn a_busy_repository_keeps_its_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, _) = setup(dir.path()).await;
+    let held = engine.repo_lock(&repo).read_owned().await;
+    let report = keys::change_repo(&engine, &repo, false, None).await.unwrap();
+    assert_eq!(
+        report,
+        json!({"repos": [{"repo": repo, "ok": false, "code": "repo_not_free"}], "generated": true})
+    );
+    drop(held);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(engine.active_count(), 0);
+    assert!(key_opens(&engine, &repo, "global-key-123").await);
+    assert_eq!(engine.store.vault().repo_password(&repo), "");
+}
+
+/// A key that cannot be saved, in secrets.json or in config.json, does not stay in the
+/// repository: the old one is in force, inside it and in the vault.
+#[tokio::test]
+async fn a_key_that_cannot_be_saved_is_taken_back() {
+    for file in ["secrets.json", "config.json"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, _) = setup(dir.path()).await;
+        // A folder in the place of the file: no file can be renamed over it, not even by root.
+        std::fs::remove_file(dir.path().join(file)).unwrap();
+        std::fs::create_dir(dir.path().join(file)).unwrap();
+        let new = json!({"new": "brand-new-key-1", "own": true});
+        let op = run(&engine, KEY, &repo, None, new).await;
+        assert_eq!(op.error_code().as_deref(), Some("save_failed"), "{file} {:?}", op.with_log());
+        assert!(key_opens(&engine, &repo, "global-key-123").await, "{file}");
+        assert!(!key_opens(&engine, &repo, "brand-new-key-1").await, "{file}");
+        assert_eq!(engine.store.key_now(&repo).as_deref(), Some("global-key-123"), "{file}");
+    }
+}
+
+/// The old key is taken away until it opens nothing, even when it is there twice; one that
+/// cannot be removed is a warning: the new key is in force, and the old one opens it still.
+#[tokio::test]
+async fn an_old_key_goes_or_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, _) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let target = store.target(store.config().repo(&repo).unwrap(), None).unwrap();
+    let again = dir.path().join("again");
+    std::fs::write(&again, "global-key-123").unwrap();
+    let args = [
+        "key".to_string(),
+        "add".into(),
+        format!("--new-password-file={}", again.display()),
+    ];
+    let added = engine
+        .restic
+        .run(&target, &args, None, None, None, false, &CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(added.exit_code, 0);
+    let op = run(&engine, KEY, &repo, None, json!({"new": "second-key-123", "own": true})).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!key_opens(&engine, &repo, "global-key-123").await);
+    // The storage refuses the removal: known before it is asked, or by its answer.
+    std::fs::write(dir.path().join("rest-keys-stay"), "").unwrap();
+    let report = keys::change_repo(&engine, &repo, false, Some("third-key-1234"))
+        .await
+        .unwrap();
+    assert_eq!(report["repos"][0], json!({"repo": repo, "ok": true, "code": "key_old_kept"}));
+    std::fs::remove_file(dir.path().join("rest-keys-stay")).unwrap();
+    store.edit_config(|config| {
+        for storage in &mut config.storages {
+            storage.append_only = true;
+        }
+    });
+    let op = run(&engine, KEY, &repo, None, json!({"new": "fourth-key-123", "own": true})).await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (WARNING, Some("key_old_kept"))
+    );
+    assert!(
+        op.with_log()["log"].to_string().contains("refuses deletions"),
+        "{:?}",
+        op.with_log()
+    );
+    for key in ["second-key-123", "third-key-1234", "fourth-key-123"] {
+        assert!(key_opens(&engine, &repo, key).await, "{key}");
+    }
+    assert_eq!(store.vault().repo_password(&repo), "fourth-key-123");
+}
+
+/// A repository whose key the vault lost is opened with its recovery key, and gets the new
+/// one; without a recovery key nothing changes. The recovery key itself is never taken away.
+#[tokio::test]
+async fn a_lost_key_is_replaced_through_the_recovery_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, _) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let lose = "not-the-key-000";
+    store.set_repo_key(&repo, Some(lose)).await.unwrap();
+    let new = json!({"new": "brand-new-key-1", "own": true});
+    let op = run(&engine, KEY, &repo, None, new.clone()).await;
+    assert_eq!(op.error_code().as_deref(), Some("repo_wrong_password"));
+    assert_eq!(store.vault().repo_password(&repo), lose);
+    // With a recovery key, made while the key was right.
+    store.set_repo_key(&repo, Some("global-key-123")).await.unwrap();
+    assert_eq!(run(&engine, RECOVERY, &repo, None, Value::Null).await.status(), SUCCESS);
+    let recovery = store.vault().recovery_key(&repo).to_string();
+    assert!(key_opens(&engine, &repo, &recovery).await);
+    store.set_repo_key(&repo, Some(lose)).await.unwrap();
+    let op = run(&engine, KEY, &repo, None, new).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(store.vault().repo_password(&repo), "brand-new-key-1");
+    assert!(key_opens(&engine, &repo, "brand-new-key-1").await);
+    assert!(key_opens(&engine, &repo, &recovery).await, "the recovery key stays");
+    // In force as the key too, it stays when that changes: the recovery kit says it opens it.
+    let same = json!({"new": recovery, "own": true});
+    assert_eq!(run(&engine, KEY, &repo, None, same).await.status(), SUCCESS);
+    let op = run(&engine, KEY, &repo, None, json!({"new": "last-key-12345", "own": true})).await;
+    assert_eq!(op.error_code().as_deref(), Some("key_old_kept"));
+    assert!(key_opens(&engine, &repo, &recovery).await);
+    assert!(key_opens(&engine, &repo, "last-key-12345").await);
+    // On the global key, which opens it no longer: asked for again, it is not taken for good
+    // unseen, and is put back in the repository.
+    store.set_repo_key(&repo, None).await.unwrap();
+    take_key_out(&engine, &repo, "global-key-123", "last-key-12345").await;
+    assert!(!key_opens(&engine, &repo, "global-key-123").await);
+    let report = keys::change_repo(&engine, &repo, true, None).await.unwrap();
+    assert_eq!(report["repos"][0], json!({"repo": repo, "ok": true, "code": ""}));
+    assert!(key_opens(&engine, &repo, "global-key-123").await);
+    assert!(!store.config().repo(&repo).unwrap().own_key);
 }
 
 #[tokio::test]

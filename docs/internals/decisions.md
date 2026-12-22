@@ -119,6 +119,14 @@ Email is sent by a small SMTP client of QuickRest's own over tokio and rustls, w
 
 Changing a global key that is set changes the key of every repository on it: a mistake there is the most expensive one QuickRest can make. Besides the password (and the code), the core wants the phrase `CHANGE THE GLOBAL KEY` in the request, and the page lets you press the button only after a few seconds of reading what it does.
 
+## A key change adds, saves, then removes
+
+`restic key passwd` changes the key of a repository in one go, and the vault has to follow: if anything stops in between, nobody knows the key the repository has. Up to 0.3.9 that is how it was done, and the vault was written by the request that asked for the change, once the engine had finished. A browser closed at that moment, or a change longer than the two minutes a request may take (it waits for a backup at work in the repository), ended the request and not the operation: the repository had the new key, the vault the old one. With a generated key, that repository could be opened by its recovery key alone.
+
+Now the operation itself does the three steps while it holds the repository alone: `restic key add` puts the new key beside the old one, the vault is saved, and `restic key remove` takes the old one away. Whatever fails or stops, and wherever, the key in the vault opens the repository; the worst that stays behind is one key too many, and an old key that could not be removed is told (`key_old_kept`), since whoever knows it still reads the backups. The global key is changed repository by repository in the same way, each on the new key as its own until all are done.
+
+Two things came with it. An operation reads the key of its repository again once it holds it, not when it is queued: a backup that waited for a key change used to go on with the key that was gone. And a change waits 20 seconds for a repository in use, then fails and says so, rather than keep the person, and the other repositories of a global change, behind a long backup.
+
 ## Interactive schedules
 
 Cron is precise but easy to get wrong. Every schedule (backup, prune, check) is chosen with a picker (off, daily, weekly, monthly with first or last day, custom), with cron still available, and always shown in plain words with its next runs.
@@ -129,7 +137,7 @@ Losing the key means losing every backup. The first start has you save a recover
 
 ## A recovery key in every repository, and a kit that knows when it is stale
 
-When QuickRest creates a repository, it adds a second, random key to it (`restic key add`, user "recovery"). A change of the global or own key replaces only the key QuickRest opens the repository with, so the recovery key still opens it after a mistaken or lost key change. The vault keeps the recovery keys so the kit can be shown again, but nothing else uses them, and the API shows them only in the kit.
+When QuickRest creates a repository, it adds a second, random key to it (`restic key add`, user "recovery"). A change of the global or own key replaces only the key QuickRest opens the repository with, so the recovery key still opens it after a mistaken or lost key change. The vault keeps the recovery keys so the kit can be shown again, and so that a change of the key can open a repository whose key was lost; nothing else uses them, and the API shows them only in the kit.
 
 The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date.
 
