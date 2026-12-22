@@ -14,7 +14,6 @@
   /* The spark of the logo: for a few moments of welcome, never for a state. */
   --spark: #e0a10e;
   --ok: #13865a;
-  --ok-bg: #e3f6ec;
   --warn: #a86200;
   --warn-bg: #fdf0d5;
   --danger: #d33a2c;
@@ -67,7 +66,6 @@
     --accent-text: #06101f;
     --spark: #ffc94d;
     --ok: #3ddc97;
-    --ok-bg: #0f2a24;
     --warn: #f5b544;
     --warn-bg: #2b2410;
     --danger: #ff6b6b;
@@ -99,7 +97,6 @@
   --accent-text: #06101f;
   --spark: #ffc94d;
   --ok: #3ddc97;
-  --ok-bg: #0f2a24;
   --warn: #f5b544;
   --warn-bg: #2b2410;
   --danger: #ff6b6b;
@@ -272,7 +269,6 @@ h2 {
 /* Figures line up in tables, tiles and progress. */
 .num,
 .list td,
-.tile-value,
 .facts dd {
   font-variant-numeric: tabular-nums;
 }
@@ -1172,43 +1168,6 @@ button.menu {
 .field > .actions > button {
   max-width: 100%;
   white-space: normal;
-}
-
-.tiles {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
-  gap: 1rem;
-}
-
-.tile {
-  background: var(--surface);
-  border: 1px solid var(--border);
-  border-radius: var(--radius);
-  box-shadow: var(--shadow);
-  padding: 1.1rem 1.3rem;
-  display: flex;
-  flex-direction: column;
-  justify-content: center;
-  gap: 0.2rem;
-  color: var(--text);
-  text-decoration: none;
-}
-
-.tile.alert {
-  border-color: var(--warn);
-  background: color-mix(in srgb, var(--warn) 8%, var(--surface));
-}
-
-.tile-label {
-  color: var(--muted);
-  font-size: 0.85rem;
-  font-weight: 600;
-}
-
-.tile-value {
-  font-size: 1.9rem;
-  font-weight: 700;
-  letter-spacing: -0.03em;
 }
 
 .empty {
@@ -2966,7 +2925,6 @@ details > summary {
 .fact-row {
   display: contents;
 }
-
 
 .diff-tiles {
   display: grid;
