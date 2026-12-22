@@ -849,7 +849,7 @@ pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> V
     };
     let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
     blocking(move || {
-        store.record_test("repo", &id, code.is_empty(), &code, Some(fingerprint));
+        store.record_test("repo", &id, code.is_empty(), &code, &Value::Null, Some(fingerprint));
         store.tested("repo", &id)
     })
     .await

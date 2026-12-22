@@ -625,8 +625,12 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
   document.getElementById("dialog-close").addEventListener("click", closeDialog);
   document.getElementById("panel-close").addEventListener("click", leavePanel);
+  // Escape closes the side panel when no dialog is over it. The key is taken here: the browser
+  // would else take the same press to close at once the question it opens (lose the changes?).
   document.addEventListener("keydown", (event) => {
-    if (event.key === "Escape" && !document.getElementById("dialog").open) leavePanel();
+    if (event.key !== "Escape" || document.getElementById("dialog").open || document.getElementById("panel").hidden) return;
+    event.preventDefault();
+    leavePanel();
   });
   // Typing or choosing in the side panel makes it hold changes not saved (ui.js, leavePanel()).
   for (const kind of ["input", "change"]) {

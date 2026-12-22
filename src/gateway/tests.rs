@@ -458,10 +458,17 @@ async fn first_setup_login_and_forward() {
     // The second factor.
     let (status, _, body) = send(&router, "POST", "/api/v1/auth/totp", &[cookie, FETCH], "{}", LAN).await;
     assert_eq!(status, 200);
-    let secret = serde_json::from_str::<Value>(&body).unwrap()["secret"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let shown = serde_json::from_str::<Value>(&body).unwrap();
+    let secret = shown["secret"].as_str().unwrap().to_string();
+    // Its QR code, read back by another reader, is the address an authenticator app takes.
+    assert_eq!(
+        shown["uri"].as_str().unwrap(),
+        format!("otpauth://totp/QuickRest%3Abob?secret={secret}&issuer=QuickRest&algorithm=SHA1&digits=6&period=30")
+    );
+    assert_eq!(
+        crate::qr::tests::read_data_url(shown["qr"].as_str().unwrap()).as_deref(),
+        shown["uri"].as_str()
+    );
     let now_code = totp::code_at(&secret, totp::now() / totp::STEP).unwrap();
     let confirm = json!({"current": "another-password", "code": now_code}).to_string();
     let (status, headers, body) = send(&router, "POST", "/api/v1/auth/totp/confirm", &[cookie, FETCH], &confirm, LAN).await;

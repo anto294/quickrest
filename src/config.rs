@@ -1627,6 +1627,71 @@ pub fn check_rclone_secret(value: &str) -> bool {
 }
 
 // ---------------------------
+//   rclone_secret_value
+// ---------------------------
+/// The secret rclone options that rclone reads on one line, each line break written \n
+/// (backend, option): an SFTP server's private key, which rclone unquotes as Go does.
+const ONE_LINE_SECRETS: &[(&str, &str)] = &[("sftp", "key_pem")];
+
+/// The secret rclone options that hold JSON, in whichever backend has them: an OAuth token,
+/// a Google service account's key, a Box app's config.json. Pasted from a file, the JSON
+/// spans lines.
+const JSON_SECRETS: &[&str] = &["token", "service_account_credentials", "config_credentials"];
+
+/// A secret option of an rclone backend as it is kept; rclone.conf cannot hold a value of
+/// more than one line. A private key pasted as it is spans lines, which rclone reads on one
+/// line, each line break written \n: it is put that way, each line without the spaces around
+/// it, the empty lines before and after it dropped (one inside, as after the headers of an
+/// encrypted key, stays). JSON of an object that spans lines is put on one line, as
+/// json_on_one_line says. A value already on one line (rclone's own form), one of only
+/// empty lines, one that is not what its option holds, and any other option are kept as
+/// given (and a value of more lines is refused).
+pub fn rclone_secret_value(rclone_type: &str, name: &str, value: &str) -> String {
+    if !text::multiline(value) {
+        return value.to_string();
+    }
+    if JSON_SECRETS.contains(&name) {
+        return json_on_one_line(value).unwrap_or_else(|| value.to_string());
+    }
+    if !ONE_LINE_SECRETS.contains(&(rclone_type, name)) {
+        return value.to_string();
+    }
+    let unix = value.replace("\r\n", "\n");
+    let lines: Vec<&str> = unix.split(text::line_break).map(str::trim).collect();
+    let Some(first) = lines.iter().position(|line| !line.is_empty()) else {
+        return value.to_string();
+    };
+    let last = lines.iter().rposition(|line| !line.is_empty()).unwrap_or(first);
+    lines[first..=last].join("\\n")
+}
+
+/// JSON of an object on one line: the spaces and line breaks between its parts dropped,
+/// nothing else changed (the order of the keys, the numbers, the strings and their escapes
+/// stay as written). None when the text is not JSON of an object.
+fn json_on_one_line(text: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Map<String, Value>>(text).ok()?;
+    let mut line = String::with_capacity(text.len());
+    let (mut inside, mut escaped) = (false, false);
+    for c in text.chars() {
+        if inside {
+            line.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                inside = false;
+            }
+        } else if !matches!(c, ' ' | '\t' | '\n' | '\r') {
+            // Outside strings, JSON's own spaces are these four, and only these.
+            inside = c == '"';
+            line.push(c);
+        }
+    }
+    Some(line)
+}
+
+// ---------------------------
 //   Sources
 // ---------------------------
 /// The folders of this machine a plan reads and what it leaves out of them: what a backup
@@ -2289,6 +2354,20 @@ pub fn check_secret(value: &str) -> bool {
 }
 
 // ---------------------------
+//   secret_problem
+// ---------------------------
+/// The problem of a secret that cannot be kept (value: its text, None for another JSON
+/// value; limit: its longest length). One of more than one line has a code of its own: the
+/// way out is to put it on one line, not to make it shorter.
+pub fn secret_problem(field: &str, value: Option<&str>, limit: usize) -> Problem {
+    if value.is_some_and(text::multiline) {
+        Problem::new(field, "secret_multiline", Value::Null)
+    } else {
+        Problem::new(field, "secret_invalid", json!({"limit": limit}))
+    }
+}
+
+// ---------------------------
 //   from_json
 // ---------------------------
 /// Read config.json, checking the form of every value but not the roots or the hooks (see plan_from_json).
@@ -2584,6 +2663,85 @@ mod tests {
             codes(json!({"name": "N", "kind": "rest", "location": "https://nas.lan/", "ca_cert": 3})),
             pair("not_text")
         );
+    }
+
+    /// An SFTP key pasted as it is, on its lines, is kept on one, as rclone reads it; any
+    /// other secret is kept as given. The keys are made up: only their form counts here.
+    #[test]
+    fn an_sftp_key_on_several_lines_is_put_on_one_line() {
+        let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQUJDRA==\n-----END OPENSSH PRIVATE KEY-----";
+        let one =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\\nb3BlbnNzaC1rZXktdjEAAAAA\\nQUJDRA==\\n-----END OPENSSH PRIVATE KEY-----";
+        for pasted in [
+            format!("{key}\n"),
+            key.replace('\n', "\r\n") + "\r\n",
+            key.replace('\n', "\r"),
+            format!("\n\n  {}\t \n\n", key.replace('\n', " \n\t")),
+        ] {
+            assert_eq!(rclone_secret_value("sftp", "key_pem", &pasted), one, "{pasted:?}");
+        }
+        assert!(check_rclone_secret(one));
+        // rclone's own form, already on one line, stays as it is.
+        assert_eq!(rclone_secret_value("sftp", "key_pem", one), one);
+        // The empty line after the headers of a key encrypted the old way stays.
+        let encrypted = "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,00FF\n\nQUJDRA==\n-----END RSA PRIVATE KEY-----\n";
+        assert_eq!(
+            rclone_secret_value("sftp", "key_pem", encrypted),
+            "-----BEGIN RSA PRIVATE KEY-----\\nProc-Type: 4,ENCRYPTED\\nDEK-Info: AES-128-CBC,00FF\\n\\nQUJDRA==\\n-----END RSA PRIVATE KEY-----"
+        );
+        // A large key still fits: 100 lines of 68 characters.
+        let body = format!("{}\n", "QUJD".repeat(17)).repeat(100);
+        let large = format!("-----BEGIN RSA PRIVATE KEY-----\n{body}-----END RSA PRIVATE KEY-----\n");
+        let kept = rclone_secret_value("sftp", "key_pem", &large);
+        assert!(check_rclone_secret(&kept) && kept.matches("\\n").count() == 101);
+        // Only empty lines: kept, to be refused, never taken for no key at all.
+        assert_eq!(rclone_secret_value("sftp", "key_pem", "\n \r\n"), "\n \r\n");
+        // Another option, or the same name in another backend, is kept as given.
+        for (kind, name) in [("sftp", "pass"), ("s3", "key_pem")] {
+            assert_eq!(rclone_secret_value(kind, name, "{\n}\n"), "{\n}\n");
+        }
+    }
+
+    #[test]
+    fn json_credentials_on_several_lines_are_put_on_one_line() {
+        // A service account's key as Google gives it (its private key's line breaks escaped),
+        // with a number, an escape and a quoted brace that stay as written.
+        let pasted = r#"{
+            "type": "service_account",
+            "project_id": "p-1",
+            "private_key": "-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n",
+            "client_email": "a b@p-1.iam.gserviceaccount.com",
+            "n": 1.50,
+            "u": "\u003d \" }\\"
+        }
+        "#;
+        let one = concat!(
+            r#"{"type":"service_account","project_id":"p-1","#,
+            r#""private_key":"-----BEGIN PRIVATE KEY-----\nQUJD\n-----END PRIVATE KEY-----\n","#,
+            r#""client_email":"a b@p-1.iam.gserviceaccount.com","n":1.50,"u":"\u003d \" }\\"}"#
+        );
+        for (kind, name) in [
+            ("drive", "service_account_credentials"),
+            ("gcs", "service_account_credentials"),
+            ("box", "config_credentials"),
+            ("onedrive", "token"),
+        ] {
+            assert_eq!(rclone_secret_value(kind, name, pasted), one);
+            assert_eq!(rclone_secret_value(kind, name, &pasted.replace('\n', "\r\n")), one);
+        }
+        assert!(check_rclone_secret(one));
+        assert_eq!(
+            serde_json::from_str::<Value>(pasted).unwrap(),
+            serde_json::from_str::<Value>(one).unwrap()
+        );
+        // Already on one line: as given.
+        assert_eq!(rclone_secret_value("drive", "token", r#"{"a": 1}"#), r#"{"a": 1}"#);
+        // Not JSON of an object: kept, to be refused.
+        for value in ["{\n\"a\": \n", "[\n1\n]", "\"a\"\n", "line one\nline two"] {
+            assert_eq!(rclone_secret_value("drive", "service_account_credentials", value), value);
+        }
+        // Another option holding the same text: kept as given.
+        assert_eq!(rclone_secret_value("sftp", "pass", pasted), pasted);
     }
 
     #[test]

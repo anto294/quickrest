@@ -18,7 +18,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 |---|---|
 | `main.rs` | Entry point: core, gateway or version |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
-| `gateway/`, `auth.rs`, `totp.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
+| `gateway/`, `auth.rs`, `totp.rs`, `qr.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP and the QR code of its setup, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
 | `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |
 | `oidc.rs` | Single sign-on: the provider's discovery and keys, the login with PKCE, the ID token checked, roles from rules |
 | `tokens.rs` | API tokens: roles, plans they are kept to, end; only their hashes kept |
@@ -50,7 +50,8 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
-| `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update`; APT installs, `UPDATE_FROM_UI`) |
+| `reach.rs` | A connection to a storage's server within 20 seconds, as rclone is given, and why there is none (name not found, refused, no answer) with the address tried |
+| `updates.rs` | The latest release: the daily check, and the update from the page (a request for `quickrest-update.path`, then `quickrest update` with apt, dnf or pacman; installs from the package repository, `UPDATE_FROM_UI`) |
 | `paths.rs` | Paths checked against the roots, as real paths |
 | `assets.rs` | The web UI, embedded at build time by `build.rs` |
 

@@ -34,12 +34,14 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use base64::Engine as _;
 use crypto_secretbox::aead::{Aead as _, KeyInit as _};
 use nix::sys::signal::Signal;
-use serde_json::Value;
+use regex::Regex;
+use serde_json::{Value, json};
 use sha2::Digest as _;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::process::Command;
@@ -59,6 +61,14 @@ const ENCRYPTED_MARK: &str = "RCLONE_ENCRYPT_V0:";
 const XSALSA_NONCE: usize = 24;
 /// A run of rclone takes at most this long.
 const RUN_TIMEOUT: Duration = Duration::from_secs(60);
+/// How long the test of a storage waits for its server to take the connection: one that
+/// never answers (its packets dropped on the way) is said so in this long, not after
+/// rclone's minute, which RUN_TIMEOUT would cut first. The limit of QuickRest's own
+/// connections (reach::CONNECT_TIMEOUT).
+pub(crate) const TEST_CONNECT_TIMEOUT: &str = "--contimeout=20s";
+/// The password of an anonymous FTP login left without one: what FTP programs send there
+/// (an address, by tradition), since some servers refuse an empty one.
+const ANONYMOUS_PASSWORD: &str = "anonymous@";
 /// The name of the OAuth token option.
 pub const TOKEN: &str = "token";
 /// The output of rclone kept at most.
@@ -93,6 +103,8 @@ pub struct RcloneError {
     pub text: String,
     /// The page's code.
     pub code: &'static str,
+    /// The values of the code's placeholders (the address a connection was for), or null.
+    pub params: Value,
 }
 
 // ---------------------------
@@ -101,7 +113,11 @@ pub struct RcloneError {
 impl RcloneError {
     /// An error with a code.
     fn new(text: impl Into<String>, code: &'static str) -> Self {
-        Self { text: text.into(), code }
+        Self {
+            text: text.into(),
+            code,
+            params: Value::Null,
+        }
     }
 }
 
@@ -185,6 +201,32 @@ pub fn decrypt_conf(data: &[u8], password: &str) -> Option<Vec<u8>> {
 /// Whether the text of rclone.conf is encrypted.
 fn is_encrypted_conf(data: &[u8]) -> bool {
     String::from_utf8_lossy(data).lines().any(|l| l.trim() == ENCRYPTED_MARK)
+}
+
+// ---------------------------
+//   connection_code
+// ---------------------------
+/// The page's code for a connection that failed, as Go (so rclone) words it, with the
+/// address or the name it was for: storage_no_answer (nothing came back: the server is off,
+/// or its packets are dropped on the way), storage_refused (nothing takes connections on
+/// that port), storage_host_unknown (the name is not found). None when it says something else.
+fn connection_code(text: &str) -> Option<(&'static str, String)> {
+    static DIAL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"dial tcp (\S+): (?:connect: )?(i/o timeout|connection timed out|no route to host|connection refused)")
+            .expect("valid")
+    });
+    static LOOKUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"lookup (\S+?)(?: on \S+)?: no such host").expect("valid"));
+    if let Some(found) = DIAL.captures(text) {
+        let code = if &found[2] == "connection refused" {
+            "storage_refused"
+        } else {
+            "storage_no_answer"
+        };
+        return Some((code, found[1].to_string()));
+    }
+    LOOKUP
+        .captures(text)
+        .map(|found| ("storage_host_unknown", found[1].to_string()))
 }
 
 // ---------------------------
@@ -384,6 +426,16 @@ impl Rclone {
             {
                 section.insert(TOKEN.into(), token.clone());
             }
+            if remote.kind == "ftp" && !section.contains_key("pass") {
+                // rclone's FTP reveals its password even when there is none, and an empty one
+                // cannot be revealed ("input too short"). An account without a password gets
+                // the empty one, obscured; the anonymous login gets ANONYMOUS_PASSWORD.
+                let anonymous = section
+                    .get("user")
+                    .is_some_and(|user| user.trim().eq_ignore_ascii_case("anonymous"));
+                let pass = if anonymous { ANONYMOUS_PASSWORD } else { "" };
+                section.insert("pass".into(), self.obscure(pass).await?);
+            }
             if remote.kind == "sftp" {
                 // Never trust on first use, whatever an older configuration says.
                 section.remove("pin_host_key");
@@ -460,7 +512,9 @@ impl Rclone {
         tokens
     }
 
-    /// List the top of a remote: an error when rclone cannot reach it.
+    /// List the top of a remote: an error when rclone cannot reach it. A server that does not
+    /// take the connection is given up after TEST_CONNECT_TIMEOUT; the error says why the
+    /// connection failed, and to which address (connection_code).
     pub async fn test(&self, remote: &Remote) -> Result<(), RcloneError> {
         let target = format!("{}:", remote.name);
         let (code, _, err) = self
@@ -472,6 +526,7 @@ impl Rclone {
                     "--dirs-only",
                     "--low-level-retries=1",
                     "--retries=1",
+                    TEST_CONNECT_TIMEOUT,
                     &target,
                 ],
             )
@@ -482,12 +537,17 @@ impl Rclone {
                 .lines()
                 .last()
                 .map_or_else(|| format!("rclone exited with code {code}"), str::to_string);
-            let code = if remote.kind == "sftp" {
-                sftp_code(&last).unwrap_or("rclone_failed")
-            } else {
-                "rclone_failed"
+            let sftp = if remote.kind == "sftp" { sftp_code(&last) } else { None };
+            let (code, params) = match (sftp, connection_code(&last)) {
+                (Some(code), _) => (code, Value::Null),
+                (None, Some((code, address))) => (code, json!({"address": address})),
+                (None, None) => ("rclone_failed", Value::Null),
             };
-            return Err(RcloneError::new(last, code));
+            return Err(RcloneError {
+                text: last,
+                code,
+                params,
+            });
         }
         Ok(())
     }
@@ -771,6 +831,97 @@ pub mod tests {
         assert_eq!(sftp_code("dial tcp 192.168.1.5:22: connect: connection refused"), None);
     }
 
+    /// A connection that failed says why, and the address it was for, from rclone's words.
+    #[test]
+    fn connection_failures_say_why_and_where() {
+        let said = connection_code;
+        // As rclone 1.76 printed them in the test machine.
+        let ssh = "CRITICAL: Failed to create file system for \"x:\": NewFs: couldn't connect SSH:";
+        assert_eq!(
+            said(&format!("{ssh} dial tcp 192.0.2.1:22: i/o timeout")),
+            Some(("storage_no_answer", "192.0.2.1:22".to_string()))
+        );
+        assert_eq!(
+            said(&format!("{ssh} dial tcp 127.0.0.1:1: connect: connection refused")),
+            Some(("storage_refused", "127.0.0.1:1".to_string()))
+        );
+        assert_eq!(
+            said(&format!("{ssh} dial tcp 10.0.0.9:2222: connect: no route to host")),
+            Some(("storage_no_answer", "10.0.0.9:2222".to_string()))
+        );
+        assert_eq!(
+            said(&format!("{ssh} dial tcp 10.0.0.9:22: connect: connection timed out")),
+            Some(("storage_no_answer", "10.0.0.9:22".to_string()))
+        );
+        assert_eq!(
+            said("Propfind \"https://[2001:db8::1]:8443/dav/\": dial tcp [2001:db8::1]:8443: i/o timeout"),
+            Some(("storage_no_answer", "[2001:db8::1]:8443".to_string()))
+        );
+        assert_eq!(
+            said(&format!("{ssh} dial tcp: lookup nas.lan on 127.0.0.53:53: no such host")),
+            Some(("storage_host_unknown", "nas.lan".to_string()))
+        );
+        assert_eq!(
+            said("dial tcp: lookup nas.lan: no such host"),
+            Some(("storage_host_unknown", "nas.lan".to_string()))
+        );
+        // Anything else is not a connection that failed.
+        for text in [
+            "ssh: handshake failed: ssh: unable to authenticate, attempted methods [none password]",
+            "couldn't list files: 403 Forbidden",
+            "net/http: TLS handshake timeout",
+            "",
+        ] {
+            assert_eq!(said(text), None, "{text}");
+        }
+    }
+
+    /// The test of a remote gives up a server that does not answer in TEST_CONNECT_TIMEOUT,
+    /// and says why it could not connect, and where.
+    #[tokio::test]
+    async fn a_remote_that_cannot_be_reached_says_why_and_where() {
+        let dir = tempfile::tempdir().unwrap();
+        let rclone = fake_rclone(dir.path());
+        let at = |id: &str, host: &str| {
+            let mut sftp = remote(id, id, "sftp");
+            sftp.options = [
+                ("host".to_string(), host.to_string()),
+                ("port".to_string(), "2222".to_string()),
+            ]
+            .into_iter()
+            .collect();
+            sftp
+        };
+        let remotes = [
+            at("aaaa0001", "noanswer.lan"),
+            at("aaaa0002", "refused.lan"),
+            at("aaaa0003", "nohost.lan"),
+        ];
+        rclone.write(&remotes, &BTreeMap::new(), &BTreeSet::new()).await.unwrap();
+        let mut said = Vec::new();
+        for remote in &remotes {
+            let err = rclone.test(remote).await.unwrap_err();
+            said.push((err.code, err.params));
+        }
+        assert_eq!(
+            said,
+            vec![
+                ("storage_no_answer", json!({"address": "noanswer.lan:2222"})),
+                ("storage_refused", json!({"address": "refused.lan:2222"})),
+                ("storage_host_unknown", json!({"address": "nohost.lan"})),
+            ]
+        );
+        // Another failure has no values.
+        let bad = at("aaaa0004", "bad.lan");
+        rclone
+            .write(std::slice::from_ref(&bad), &BTreeMap::new(), &BTreeSet::new())
+            .await
+            .unwrap();
+        let err = rclone.test(&bad).await.unwrap_err();
+        assert_eq!((err.code, err.params), ("rclone_failed", Value::Null));
+        assert_eq!(TEST_CONNECT_TIMEOUT, "--contimeout=20s");
+    }
+
     #[test]
     fn certificates_of_a_remote() {
         let dir = tempfile::tempdir().unwrap();
@@ -865,6 +1016,41 @@ pub mod tests {
         );
         assert!(text.contains("pass = obscured-2retnuh"), "{text}");
         assert!(text.contains("known_hosts_file = "), "{text}");
+        // An FTP account without a password: the empty one, obscured, which rclone can read;
+        // the anonymous login, what FTP programs send there; with a password, that one.
+        let mut ftp = remote("eeee5555", "ftp", "ftp");
+        for (user, written) in [
+            (None, "[ftp]\npass = obscured-\ntype = ftp\n\n"),
+            (Some("backup"), "[ftp]\npass = obscured-\ntype = ftp\nuser = backup\n\n"),
+            (
+                Some("Anonymous"),
+                "[ftp]\npass = obscured-@suomynona\ntype = ftp\nuser = Anonymous\n\n",
+            ),
+            (
+                Some("anonymous"),
+                "[ftp]\npass = obscured-@suomynona\ntype = ftp\nuser = anonymous\n\n",
+            ),
+        ] {
+            if let Some(user) = user {
+                ftp.options.insert("user".into(), user.into());
+            }
+            rclone
+                .write(&[ftp.clone()], &BTreeMap::new(), &BTreeSet::new())
+                .await
+                .unwrap();
+            assert_eq!(std::fs::read_to_string(&rclone.conf).unwrap(), written);
+        }
+        let mut its_own = BTreeMap::new();
+        its_own.insert(
+            "eeee5555".to_string(),
+            [("pass".to_string(), "hunter2".to_string())].into_iter().collect(),
+        );
+        rclone.write(&[ftp], &its_own, &BTreeSet::new()).await.unwrap();
+        let closed = std::fs::read_to_string(&rclone.conf).unwrap();
+        assert!(
+            closed.contains("pass = obscured-2retnuh\n") && closed.matches("pass").count() == 1,
+            "{closed}"
+        );
         // An SFTP storage with keys of its own is checked against them, not against the file;
         // and trust on first use is never written, whatever its options say.
         let mut pinned = remote("dddd4444", "pinned", "sftp");

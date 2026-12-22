@@ -14,7 +14,7 @@ quickrest [gateway | update | config check FILE | config export | --version]
 | `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 | `quickrest config check FILE` | you, as root | checks a file of [configuration as code](../admin/config-as-code.md) and prints what it would change |
 | `quickrest config export` | you, as root | prints the configuration in force as such a file, without any secret |
-| `quickrest update` | `quickrest-update.service` | installs the newest release from the APT repository, when the page asked for it ([details](../admin/updates.md#from-the-page)) |
+| `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)) |
 | `quickrest --version` | anyone | prints `quickrest <version>` |
 
 Every command exits with 0 when it succeeded and 1 otherwise, with the reason on standard

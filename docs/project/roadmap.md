@@ -63,7 +63,7 @@
 
 - **All in one:** install and it runs. `.deb`, `.rpm`, Arch package, tarball with `install.sh`, a Docker image, and a package repository for apt, dnf and pacman. Each package ships the engine, creates the `quickrest` user, starts the systemd service, and prints the address and the setup code.
 - **Signed releases:** checksums, SBOMs and build provenance (Sigstore) for every file and for the image.
-- **Update notice** in the web UI, never an automatic install. An install from the APT repository can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
+- **Update notice** in the web UI, never an automatic install. An install from the package repository (apt, dnf or pacman) can be updated from the page, when `UPDATE_FROM_UI=true` is in the service's environment and the password is entered again.
 
 What was added beyond this plan (people and roles, single sign-on, API tokens, four-eyes approval, delayed deletions, backups of databases and from filesystem snapshots, removable disks, Wake-on-LAN, a configuration declared in a file, secrets sealed at rest) is in the [changelog](../../CHANGELOG.md).
 

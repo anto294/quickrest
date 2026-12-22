@@ -3,6 +3,7 @@
 // Safari (the projects of playwright.config.js): nothing runs out of its box, and what beats
 // goes on beating when its row is drawn again. They come after the tests of "flow", whose
 // plan and snapshot they look at, and change nothing.
+const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 const { test, expect } = require("@playwright/test");
@@ -32,6 +33,26 @@ async function answerWith(page, address, change) {
     change(data);
     return route.fulfill({ response, json: data });
   });
+}
+
+/** The alerts under the bell, open. They open by themselves for an alert not seen yet in this
+ * session (one whose words changed is such an alert), so the bell is pressed only when they
+ * are closed, once it says how many there are. */
+async function showAlerts(page) {
+  await expect(page.locator("#alerts-button")).toHaveAttribute("aria-label", /attention/);
+  if (!(await page.locator("#alerts").evaluate((node) => node.matches(":popover-open")))) await page.locator("#alerts-button").click();
+}
+
+/** The one-time code of a base32 secret now, as an authenticator app makes it (RFC 6238: SHA-1, six digits, 30 seconds). */
+function oneTimeCode(secret) {
+  const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+  const bits = [...secret].map((letter) => alphabet.indexOf(letter).toString(2).padStart(5, "0")).join("");
+  const key = Buffer.from((bits.match(/.{8}/g) || []).map((byte) => parseInt(byte, 2)));
+  const counter = Buffer.alloc(8);
+  counter.writeBigUInt64BE(BigInt(Math.floor(Date.now() / 30_000)));
+  const mac = crypto.createHmac("sha1", key).update(counter).digest();
+  const offset = mac[mac.length - 1] & 15;
+  return String((mac.readUInt32BE(offset) & 0x7fffffff) % 1_000_000).padStart(6, "0");
 }
 
 /** What runs out of its box, or of the screen, in words; what scrolls in its own box is fine. */
@@ -455,4 +476,312 @@ test("a newer release comes with the command of the program that installed this 
     await expect(dialog).toContainText("repository");
     expect(await overflows(page)).toEqual([]);
   }
+});
+
+test("an install from the package repository, with apt, dnf or pacman, can be updated from the page", async ({ page }) => {
+  let kind = "";
+  let allowed = false;
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.update = { ...status.update, kind, from_repository: true, newer: true, can_install: allowed, from_ui: allowed, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
+  });
+  for (const installed of ["apt", "dnf", "pacman"]) {
+    kind = installed;
+    allowed = false;
+    if (installed === "apt") await logIn(page);
+    else await page.reload();
+    // Not allowed yet: the command, and how to allow the update from the page.
+    await showAlerts(page);
+    await page.getByRole("button", { name: "How to update" }).first().click();
+    const help = page.getByRole("dialog");
+    await expect(help).toContainText("add UPDATE_FROM_UI=true to /etc/quickrest/env");
+    // The dialog's own Close, below what it says (the cross at its top is named Close too).
+    await help.getByRole("button", { name: "Close" }).last().click();
+    // Allowed: Update now, which says what the server does, for every package manager.
+    allowed = true;
+    await page.reload();
+    await showAlerts(page);
+    await page.getByRole("button", { name: "Update now" }).first().click();
+    const confirm = page.getByRole("dialog", { name: "Update to QuickRest 9.9.9" });
+    await expect(confirm).toContainText("installs the new release from the package repository, checked against the repository's key");
+    await expect(confirm).not.toContainText("APT");
+    expect(await overflows(page)).toEqual([]);
+    await confirm.getByRole("button", { name: "Cancel" }).click();
+  }
+});
+
+test("a secret of more than one line is told to go on one line, not to be shorter", async ({ page }) => {
+  // The advanced options shown, as to an admin who chose them; the server saves nothing.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^Google Drive/ }).click();
+  await panel.getByText(/^Advanced options/).click();
+  // Text on several lines that is not the JSON this option holds (JSON is put on one line).
+  await panel.getByLabel("service account credentials").fill("not a service account\non two lines\n");
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  const said = panel.locator('[data-field="secrets.service_account_credentials"] .field-error');
+  await expect(said).toHaveText("Put it on one line: a secret cannot hold a line break.");
+  await expect(panel.getByRole("button", { name: "Save and test" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("an SFTP private key is pasted as it is, on its lines", async ({ page }) => {
+  // The storage saved is taken away again at the end: these tests change nothing. The key is
+  // made up, only its form counts; nothing listens at port 1, so the test fails at once.
+  const sent = [];
+  const made = [];
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sent.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^SSH\/SFTP/ }).click();
+  await panel.getByLabel("host *").fill("127.0.0.1");
+  await panel.getByLabel("port").fill("1");
+  const key = "-----BEGIN OPENSSH PRIVATE KEY-----\r\nb3BlbnNzaC1rZXktdjEAAAAA\r\nQUJDRA==\r\n-----END OPENSSH PRIVATE KEY-----\r\n";
+  await panel.getByLabel("key pem").focus();
+  await page.keyboard.insertText(key);
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  try {
+    await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+    await expect(panel.locator(".field-error:not(:empty)")).toHaveCount(0);
+    // Sent as pasted, with its lines; the core puts it on one.
+    expect(sent[0].secrets.key_pem.split("\n").length).toBeGreaterThan(3);
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});
+
+test("a JSON credential is pasted as it is, on its lines", async ({ page }) => {
+  // As the key above: the storage saved is taken away again at the end. The service account
+  // is made up, only its form counts: the storage's test fails, its save does not.
+  const sent = [];
+  const made = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    sent.push(route.request().postDataJSON());
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^Google Drive/ }).click();
+  await panel.getByText(/^Advanced options/).click();
+  // A service account's file as Google gives it: on several lines.
+  await panel.getByLabel("service account credentials").fill('{\n  "type": "service_account",\n  "project_id": "e2e"\n}\n');
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  try {
+    await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+    await expect(panel.locator(".field-error:not(:empty)")).toHaveCount(0);
+    // Sent as pasted, with its lines; the core puts it on one.
+    expect(sent[0].secrets.service_account_credentials.split("\n").length).toBeGreaterThan(3);
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});
+
+test("a server that refuses the connection is said so, with its address, and its panel saved closes without asking", async ({ page }) => {
+  // The storage saved is taken away again at the end: these tests change nothing. Nothing
+  // listens at port 1, so the server refuses the connection at once.
+  const made = [];
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^WebDAV/ }).click();
+  await panel.getByLabel("url *").fill("http://127.0.0.1:1/");
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  const words = "The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.";
+  try {
+    await expect(panel.getByText(`Cannot connect: ${words}`)).toBeVisible();
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+    // Saved: Escape closes the panel and asks nothing, there being nothing to lose.
+    const discard = page.getByRole("dialog", { name: "Discard the changes?" });
+    await page.keyboard.press("Escape");
+    await expect(panel).toBeHidden();
+    await expect(discard).toHaveCount(0);
+    // In the list too, on the storage's dot.
+    const card = page.locator(`article.storage[data-id="${made[0]}"]`);
+    await expect(card.getByRole("img")).toHaveAttribute("aria-label", /· The server refuses the connection at 127\.0\.0\.1:1: nothing listens on that port/);
+    // The same in the panel that changes it, closed by its own button.
+    await card.getByRole("button", { name: "Edit" }).click();
+    const edit = page.getByRole("dialog", { name: /^Edit / });
+    await edit.getByLabel("url *").fill("http://127.0.0.1:1/");
+    await edit.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(edit.getByText(`Cannot connect: ${words}`)).toBeVisible();
+    await page.locator("#panel-close").click();
+    await expect(edit).toBeHidden();
+    await expect(discard).toHaveCount(0);
+    // Something typed and not saved is still asked about.
+    await card.getByRole("button", { name: "Edit" }).click();
+    await edit.getByLabel("url *").fill("http://127.0.0.1:2/");
+    await page.keyboard.press("Escape");
+    await expect(discard).toBeVisible();
+    await discard.getByRole("button", { name: "Discard" }).click();
+    await expect(edit).toBeHidden();
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});
+
+test("a REST server that refuses the connection is said so too, with its address", async ({ page }) => {
+  // As above, without rclone: QuickRest connects to a REST server itself.
+  const made = [];
+  await page.route("**/api/v1/storages", async (route) => {
+    if (route.request().method() !== "POST") return route.continue();
+    const response = await route.fetch();
+    const data = await response.json();
+    if (data.storage) made.push(data.storage.id);
+    return route.fulfill({ response, json: data });
+  });
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^REST server/ }).click();
+  await panel.getByLabel("Address", { exact: true }).fill("http://127.0.0.1:1/");
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  try {
+    await expect(panel.getByText("Cannot connect: The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.")).toBeVisible();
+    expect(made).toHaveLength(1);
+    expect(await overflows(page)).toEqual([]);
+  } finally {
+    for (const id of made) {
+      const gone = await page.request.delete(`/api/v1/storages/${id}`, { headers: { "X-Requested-With": "fetch" } });
+      expect.soft(gone.ok(), `the storage ${id} is taken away`).toBe(true);
+    }
+  }
+});
+
+test("turning on the second factor shows a QR code to scan", async ({ page }) => {
+  // Nothing is turned on: the dialog is left before a code is confirmed, and the secret
+  // shown is never in force.
+  await logIn(page);
+  await page.goto("/#/settings/security");
+  const shown = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/totp") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "Turn on", exact: true }).click();
+  const answer = await (await shown).json();
+  const dialog = page.getByRole("dialog", { name: "Second factor" });
+  const code = dialog.getByRole("img", { name: "QR code of the secret, for an authenticator app" });
+  await expect(code).toBeVisible();
+  expect(answer.qr).toMatch(/^data:image\/svg\+xml;base64,/);
+  expect(await code.getAttribute("src")).toBe(answer.qr);
+  // Drawn, square, and large enough for a phone's camera, on a phone too.
+  const size = await code.evaluate((node) => ({ natural: node.naturalWidth, ...node.getBoundingClientRect().toJSON() }));
+  expect(size.natural).toBeGreaterThan(0);
+  expect(size.width).toBeGreaterThanOrEqual(160);
+  expect(Math.abs(size.width - size.height)).toBeLessThan(1);
+  // The secret, to type by hand.
+  await expect(dialog.getByRole("textbox", { name: "The secret, to type in the app" })).toHaveValue(answer.secret);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("the recovery codes of the second factor are downloaded and printed", async ({ page }) => {
+  // The second factor is turned on, then off again with one of its recovery codes: these
+  // tests change nothing.
+  await logIn(page);
+  await page.goto("/#/settings/security");
+  const begun = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/totp") && r.request().method() === "POST");
+  await page.getByRole("button", { name: "Turn on", exact: true }).click();
+  const { secret } = await (await begun).json();
+  const setup = page.getByRole("dialog", { name: "Second factor" });
+  await setup.getByLabel("Current password").fill("e2e-password-123");
+  await setup.getByLabel("One-time code").fill(oneTimeCode(secret));
+  const confirmed = page.waitForResponse((r) => r.url().endsWith("/api/v1/auth/totp/confirm"));
+  await setup.getByRole("button", { name: "Confirm and turn on" }).click();
+  const answer = await confirmed;
+  const codes = answer.ok() ? (await answer.json()).recovery : [];
+  try {
+    expect(codes).toHaveLength(8);
+    const sheet = page.getByRole("dialog", { name: "Recovery codes" });
+    await expect(sheet.getByRole("heading", { name: /^QuickRest recovery codes · e2e at localhost:\d+$/ })).toBeVisible();
+    await expect(sheet.locator("pre.log")).toHaveText(codes.join("\n"));
+    expect(await overflows(page)).toEqual([]);
+    // Downloaded: the sheet as a text file, named for whose codes they are.
+    const [file] = await Promise.all([page.waitForEvent("download"), sheet.getByRole("link", { name: "Download" }).click()]);
+    expect(file.suggestedFilename()).toMatch(/^quickrest-recovery-codes-e2e-localhost-\d+-\d{4}-\d{2}-\d{2}\.txt$/);
+    const text = fs.readFileSync(/** @type {string} */ (await file.path()), "utf8");
+    expect(text).toMatch(/^QuickRest recovery codes · e2e at localhost:\d+\nMade .+\nEach code works once, /);
+    expect(text.endsWith(`\n\n${codes.join("\n")}\n`)).toBe(true);
+    // Printed: the browser is asked to, and only the sheet goes on paper, black on white
+    // whatever the theme.
+    await page.evaluate(() => {
+      window.print = () => document.body.setAttribute("data-printed", "yes");
+    });
+    await sheet.getByRole("button", { name: "Print" }).click();
+    await expect(page.locator("body")).toHaveAttribute("data-printed", "yes");
+    await page.emulateMedia({ media: "print" });
+    await expect(sheet.locator("pre.log")).toBeVisible();
+    await expect(sheet.getByRole("button", { name: "Print" })).toBeHidden();
+    await expect(sheet.locator(".banner")).toBeHidden();
+    await expect(page.locator("#view")).toBeHidden();
+    const ink = await sheet.evaluate((node) => {
+      const codesStyle = getComputedStyle(/** @type {Element} */ (node.querySelector("pre.log")));
+      return { text: codesStyle.color, paper: getComputedStyle(node).backgroundColor };
+    });
+    expect(ink).toEqual({ text: "rgb(0, 0, 0)", paper: "rgb(255, 255, 255)" });
+    await page.emulateMedia({ media: null });
+  } finally {
+    if (codes.length) {
+      const off = await page.request.post("/api/v1/auth/totp/disable", {
+        data: { current: "e2e-password-123", code: codes[0] },
+        headers: { "X-Requested-With": "fetch" },
+      });
+      expect.soft(off.ok(), "the second factor is turned off again").toBe(true);
+    }
+  }
+});
+
+test("a sheet printed is black on white whatever the theme, every line of it", async ({ page }) => {
+  // The recovery kit, shown and printed: nothing is marked as saved.
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the recovery kit" }).click();
+  const kit = page.getByRole("dialog", { name: "Recovery kit" });
+  await kit.getByLabel("Current password").fill("e2e-password-123");
+  await kit.getByRole("button", { name: "Show the recovery kit" }).click();
+  await expect(kit.locator(".kit-sheet")).toBeVisible();
+  await page.emulateMedia({ media: "print" });
+  const printed = await kit.evaluate((node) => {
+    const storages = getComputedStyle(/** @type {Element} */ (node.querySelector(".kit-sheet pre.log")));
+    const top = Math.round(node.getBoundingClientRect().top);
+    return { text: storages.color, paper: getComputedStyle(node).backgroundColor, height: storages.maxHeight, overflow: storages.overflowY, top };
+  });
+  // At the top of the paper, not in its middle.
+  expect(printed).toEqual({ text: "rgb(0, 0, 0)", paper: "rgb(255, 255, 255)", height: "none", overflow: "visible", top: 0 });
+  await page.emulateMedia({ media: null });
 });

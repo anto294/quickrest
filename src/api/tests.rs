@@ -1711,6 +1711,20 @@ async fn imports_a_repository() {
         (status, parsed(&body)["problems"][0]["code"].clone()),
         (400, json!("required"))
     );
+    // A password of more than one line is said as such, one too long with its limit.
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "old-secret\n")).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0]["code"].clone()),
+        (400, json!("secret_multiline"))
+    );
+    let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", &"x".repeat(5000))).await;
+    assert_eq!(
+        (status, parsed(&body)["problems"][0].clone()),
+        (
+            400,
+            json!({"field": "password", "code": "secret_invalid", "params": {"limit": crate::config::MAX_SECRET}})
+        )
+    );
     let (status, _, body) = call(socket, "POST", &probe, &[], &ask("old", "wrong")).await;
     assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("repo_wrong_password")));
     let (status, _, body) = call(socket, "POST", &probe, &[], &ask("nothing", "old-secret")).await;
@@ -2338,6 +2352,80 @@ async fn storage_append_only() {
     assert_eq!(test(locked.clone(), false).await.1, "storage_auth");
     assert_eq!(test(locked, true).await.1, "storage_auth");
     core.stop.cancel();
+}
+
+/// The test of a storage whose server cannot be reached says why, and where, when it is
+/// saved, tested again, and in the configuration the page reads.
+#[tokio::test]
+async fn a_storage_out_of_reach_says_why_and_where() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "noanswer.lan", "port": "2222", "user": "u"}});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+    assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+    let body = parsed(&body);
+    let id = body["storage"]["id"].as_str().unwrap().to_string();
+    let expected = (
+        json!("failed"),
+        json!("storage_no_answer"),
+        json!({"address": "noanswer.lan:2222"}),
+    );
+    let said = |tested: &Value| (tested["state"].clone(), tested["code"].clone(), tested["params"].clone());
+    assert_eq!(said(&body["tested"]), expected, "{body}");
+    let (_, _, again) = call(socket, "POST", &format!("/api/v1/storages/{id}/test"), &[], "").await;
+    assert_eq!(said(&parsed(&again)), expected);
+    let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
+    assert_eq!(said(&parsed(&config)["storages"][0]["tested"]), expected);
+    // Refused, or a name not found: the same, with their own words.
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "refused.lan", "user": "u"}});
+    let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+    assert_eq!(
+        said(&parsed(&body)["tested"]),
+        (
+            json!("failed"),
+            json!("storage_refused"),
+            json!({"address": "refused.lan:22"})
+        )
+    );
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "nohost.lan", "user": "u"}});
+    let (_, _, body) = call(socket, "PUT", &format!("/api/v1/storages/{id}"), &[], &document.to_string()).await;
+    assert_eq!(
+        said(&parsed(&body)["tested"]),
+        (
+            json!("failed"),
+            json!("storage_host_unknown"),
+            json!({"address": "nohost.lan"})
+        )
+    );
+    // A REST server, over http or https: the same, without rclone.
+    for (name, location, code, address) in [
+        ("Rest", "http://127.0.0.1:1/", "storage_refused", "127.0.0.1:1"),
+        ("Rest tls", "https://127.0.0.1:1/", "storage_refused", "127.0.0.1:1"),
+        (
+            "Rest named",
+            "http://nothing-here.invalid:8000/",
+            "storage_host_unknown",
+            "nothing-here.invalid",
+        ),
+    ] {
+        let document = json!({"name": name, "kind": "rest", "location": location});
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        let expected = (json!("failed"), json!(code), json!({"address": address}));
+        assert_eq!(said(&parsed(&body)["tested"]), expected, "{location}");
+    }
+    // So does the fetch of a server's certificate, with what the system said.
+    let asked = json!({"address": "https://127.0.0.1:1/"}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/certificates", &[], &asked).await;
+    let body = parsed(&body);
+    assert_eq!((status, body["error"].as_str()), (502, Some("storage_refused")), "{body}");
+    assert_eq!(body["params"]["address"], "127.0.0.1:1");
+    assert!(body["params"]["text"].as_str().unwrap().contains("refused"), "{body}");
+    assert_eq!(body["problems"][0]["params"], body["params"]);
 }
 
 #[tokio::test]

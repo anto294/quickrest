@@ -29,6 +29,7 @@ ipnet = "2.12.3"
 jiff = "1.1.1"
 nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "hostname", "mount", "sched"] }
 percent-encoding = "2.3.2"
+qrcodegen = "1.8.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }
 regex = "1.13.2"
 # Already in the tree (tempfile's): here for setpriority, a system call with no libc, and for a
@@ -51,6 +52,11 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 tokio-util = { version = "0.7.20", features = ["rt"] }
 url = "2.5.9"
 yaml-rust2 = { version = "0.13.2", default-features = false }
+
+[dev-dependencies]
+# A reader of QR codes, not the library that makes them: the tests read the codes the page
+# shows back, as a phone's camera would.
+rqrr = { version = "0.11.0", default-features = false }
 
 # The password hash at its real speed in a debug build too: unoptimized, every login of a
 # development run would take seconds.

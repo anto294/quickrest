@@ -436,6 +436,12 @@ function closePanel() {
   redrawIfStale();
 }
 
+// The side panel's changes are saved, and it stays open with what follows: closing it asks
+// no more, until something is typed or chosen in it again.
+function panelSaved() {
+  delete document.getElementById("panel").dataset.dirty;
+}
+
 // Whether the side panel holds changes not saved: something was typed or chosen in it.
 function panelDirty() {
   const panel = document.getElementById("panel");
@@ -679,7 +685,7 @@ function dot(tested) {
   const state = (tested && tested.state) || "untested";
   let title = t(`tested.${state}`);
   if (tested && tested.at) title += ` · ${when(tested.at)}`;
-  if (tested && tested.code) title += ` · ${t(`error.${tested.code}`)}`;
+  if (tested && tested.code) title += ` · ${t(`error.${tested.code}`, tested.params || {})}`;
   return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 

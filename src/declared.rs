@@ -620,10 +620,18 @@ fn review_storages(
                 review.problems.push(format!("{at}.secrets: a mapping"));
                 continue;
             };
+            let rclone_type = (item.get("kind").and_then(Value::as_str) == Some("rclone"))
+                .then(|| item.get("rclone_type").and_then(Value::as_str).unwrap_or_default());
             let mut read = Map::new();
             for (key, value) in given {
                 match secrets.value(value, &format!("{at}.secrets.{key}"), &mut review.literal) {
                     Ok(Some(text)) => {
+                        // As the store keeps it (an SFTP key on one line): the same file
+                        // again changes nothing.
+                        let text = match rclone_type {
+                            Some(kind) => config::rclone_secret_value(kind, key, &text),
+                            None => text,
+                        };
                         let saved = vault.and_then(|v| v.storage_secrets(&id, std::slice::from_ref(key)).remove(key));
                         if saved.as_deref().unwrap_or_default() != text {
                             secret_changes.push(format!("secrets.{key}: changed"));
@@ -1435,5 +1443,44 @@ mod tests {
         assert!(secret.literal);
         let exclusive = look("version: 1\nmode: exclusive\n".into());
         assert_eq!(exclusive.changes, ["- plan Docs (its backups stay)", "- storage Disk"]);
+    }
+
+    /// An SFTP key given as a file, on its lines as ssh-keygen writes it, is taken on one
+    /// line, as the page takes it; the same file again changes nothing.
+    #[tokio::test]
+    async fn an_sftp_key_from_a_file_is_taken_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let file = dir.path().join("sftp-key");
+        std::fs::write(
+            &file,
+            "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAA\nQUJDRA==\n-----END OPENSSH PRIVATE KEY-----\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let text = format!(
+            "version: 1\nstorages:\n  - name: Server\n    kind: rclone\n    rclone_type: sftp\n    options: {{host: nas.lan, user: backup}}\n    secrets:\n      key_pem: {{file: {}}}\n",
+            file.display()
+        );
+        let look = || {
+            review(
+                &parse(&text).unwrap(),
+                &Secrets::default(),
+                &store.config(),
+                Some(&store.vault()),
+                Some(&store.roots),
+            )
+        };
+        let first = look();
+        assert!(first.problems.is_empty(), "{}", problems(&first));
+        let Some(Step::Storage { id: None, data }) = first.steps.first() else {
+            panic!("{:?}", first.steps);
+        };
+        let one =
+            "-----BEGIN OPENSSH PRIVATE KEY-----\\nb3BlbnNzaC1rZXktdjEAAAAA\\nQUJDRA==\\n-----END OPENSSH PRIVATE KEY-----";
+        assert_eq!(data["secrets"]["key_pem"], one);
+        store.save_storage(None, data).await.unwrap();
+        let again = look();
+        assert!(again.problems.is_empty() && again.steps.is_empty(), "{:?}", again.changes);
     }
 }

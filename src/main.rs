@@ -54,7 +54,12 @@ async fn main() -> ExitCode {
             });
             gateway::run(&env, &log, stop).await
         }
-        ["update"] => quickrest::updates::run_update(&env, "apt-get").await,
+        ["update"] => {
+            // The kind of install: how quickrest is updated, if at all.
+            let program = std::env::current_exe().unwrap_or_default();
+            let kind = quickrest::updates::install_kind(std::path::Path::new("/"), &program);
+            quickrest::updates::run_update(&env, kind, &quickrest::updates::Programs::system()).await
+        }
         ["config", "check", file] => config_check(&env, file),
         ["config", "export"] => config_export(&env),
         ["--version"] => {

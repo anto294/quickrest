@@ -88,7 +88,7 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /api/v1/report?days=N` | V | the compliance report over N days (1 to 365) |
 | `GET /api/v1/disks` | V | disks plugged in, for USB storages |
 | `POST /api/v1/update/check` | A | ask GitHub for the latest release now |
-| `POST /api/v1/update/install` | A, P | install it (APT, `UPDATE_FROM_UI=true`) |
+| `POST /api/v1/update/install` | A, P | install it (package repository: apt, dnf, pacman; `UPDATE_FROM_UI=true`) |
 
 ### Login and people (the gateway's)
 

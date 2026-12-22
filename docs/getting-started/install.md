@@ -15,7 +15,7 @@ downloaded. After installing, go on with [First steps](first-steps.md).
 | **[The install script](#the-install-script-recommended)**, recommended | any Linux with systemd: bare metal, VM, LXC | `sudo sh get.sh` again |
 | [Container](#container-docker-podman) | Docker, Podman, Kubernetes | pull the new image |
 | [Package file](#package-files-deb-rpm-arch) | Debian, Fedora/RHEL, Arch | download the new package |
-| [Package repository](#package-repository-apt-dnf-pacman), experimental | Debian 13, Ubuntu 24.04 and 26.04, Fedora 44 and 45, Arch Linux | with the system: `apt upgrade`, `dnf upgrade`, `pacman -Syu`; with apt, from the page too |
+| [Package repository](#package-repository-apt-dnf-pacman), experimental | Debian 13, Ubuntu 24.04 and 26.04, Fedora 44 and 45, Arch Linux | with the system: `apt upgrade`, `dnf upgrade`, `pacman -Syu`; from the page too |
 | [From source](#from-source) | developers, other architectures | build again |
 
 Use one way per machine, and update it the way it was installed.
@@ -112,7 +112,7 @@ sudo pacman -R quickrest && sudo mv /etc/quickrest/env.pacsave /etc/quickrest/en
 
 Make a [copy of the state](../admin/updates.md#before-a-big-update) first, and wait for running
 backups to end. If the APT repository was set up only for QuickRest,
-`/etc/apt/sources.list.d/drsprojects.sources` can go too. **Update now** in the page works with the APT repository only: after the change,
+`/etc/apt/sources.list.d/drsprojects.sources` can go too. **Update now** in the page works with the package repository only: after the change,
 updates are made with the script.
 
 ### In an LXC container (Proxmox and others)
@@ -238,7 +238,8 @@ sudo rm /etc/apt/sources.list.d/quickrest.sources /etc/apt/keyrings/quickrest.as
 
 ### dnf repository (Fedora)
 
-For Fedora 44 and 45. Updated by `sudo dnf upgrade`.
+For Fedora 44 and 45. Updated by `sudo dnf upgrade`, or
+[from the page](../admin/updates.md#from-the-page).
 
 ```bash
 . /etc/os-release
@@ -256,7 +257,7 @@ package, and dnf checks that.
 
 ### pacman repository (Arch Linux)
 
-Updated by `sudo pacman -Syu`.
+Updated by `sudo pacman -Syu`, or [from the page](../admin/updates.md#from-the-page).
 
 ```bash
 curl -fsSLo /tmp/drsprojects.asc https://packages.drsprojects.app/drsprojects.asc

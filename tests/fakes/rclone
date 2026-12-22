@@ -7,6 +7,9 @@ the section a Jottacloud sign-in leaves; a token starting with "bad" is refused,
 command line must not hold the token.
 
 FAKE_RCLONE_FAIL=1 makes lsjson fail; so does a remote that is missing, or whose name or host starts with "bad".
+A host starting with "noanswer", "refused" or "nohost" fails to connect as Go words it: no answer
+(only with a --contimeout of less than a minute, as the test of a storage gives; without one the
+fake says it waited too long), the connection refused, the name not found.
 With FAKE_RCLONE_ROOT, lsjson lists that folder joined with the path of the target; otherwise it lists nothing.
 
 "sync ... -- REMOTE:PATH DEST" makes DEST the same as FAKE_RCLONE_ROOT/PATH (copies what is
@@ -25,6 +28,21 @@ import sys
 def log(level, msg, **extra):
     """A line of rclone's JSON log."""
     print(json.dumps({"level": level, "msg": msg, **extra}), file=sys.stderr, flush=True)
+
+
+def connect_failure(host, port, args):
+    """The error of a connection to host:port that fails, as rclone prints it, or None."""
+    reached = 'Failed to create file system for "x:": NewFs: couldn\'t connect SSH: dial tcp'
+    if host.startswith("noanswer"):
+        limit = [a.removeprefix("--contimeout=") for a in args if a.startswith("--contimeout=")]
+        if limit and limit[-1].endswith("s") and limit[-1][:-1].isdigit() and int(limit[-1][:-1]) < 60:
+            return f"{reached} {host}:{port}: i/o timeout"
+        return "the fake waited for the connection longer than a minute"
+    if host.startswith("refused"):
+        return f"{reached} {host}:{port}: connect: connection refused"
+    if host.startswith("nohost"):
+        return f"{reached}: lookup {host} on 127.0.0.53:53: no such host"
+    return None
 
 
 def sync(args):
@@ -116,6 +134,11 @@ def main():
         if os.environ.get("FAKE_RCLONE_FAIL") or remote not in parser or bad:
             print(f"ERROR : {remote}: failed to list: access denied for secret-token", file=sys.stderr)
             sys.exit(3)
+        host = parser.get(remote, "host", fallback="")
+        failure = connect_failure(host, parser.get(remote, "port", fallback="22"), args)
+        if failure:
+            print(f"2026/01/01 00:00:00 CRITICAL: {failure}", file=sys.stderr)
+            sys.exit(1)
         root = os.environ.get("FAKE_RCLONE_ROOT")
         entries = []
         if root:

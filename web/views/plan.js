@@ -55,7 +55,7 @@ function factCard(plan, section, label, value, note) {
 function testedText(tested) {
   const state = (tested && tested.state) || "untested";
   if (state === "ok") return tested.at ? t("where.checked_at", { relative: relative(tested.at) }) : t("tested.ok");
-  if (state === "failed") return tested.code ? t(`error.${tested.code}`) : t("tested.failed");
+  if (state === "failed") return tested.code ? t(`error.${tested.code}`, tested.params || {}) : t("tested.failed");
   return t("tested.untested");
 }
 

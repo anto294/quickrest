@@ -4,6 +4,26 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
+- The recovery codes of the second factor can be downloaded as a text file or printed when they are shown, as a sheet that says whose codes they are and where they log in.
+- **Update now** in the page works for an install from the dnf or pacman repository too, not only apt, still only with `UPDATE_FROM_UI=true`. It updates QuickRest alone. dnf takes it from QuickRest's repository only, the signature of its list required. pacman never reads the system's lists again, which would leave the rest of the system older than them: QuickRest's repository is read into a list of the update's own, and the package, checked there, is installed alone, its signature required. A QuickRest in `IgnorePkg` is left as it is.
+
+### Fixed
+
+- Every update of the Arch package said "directory permissions differ on /usr/share/licenses/quickrest/engine/", and `pacman -Qkk quickrest` found the folder changed: the package gave that folder a mode with a bit too many. It now gives it 755, as every other folder.
+- A copy of the repository's file left beside it, under a name that apt or dnf does not read (such as `.bak` or `.rpmsave`), made the page take the install for one from the package repository.
+- The recovery kit printed from the dark theme came out in light text, hardly seen on paper, in the middle of the page, and its list of storages was cut after a screen's height. A sheet printed from the page is now black on white whatever the theme, starts at the top of the paper, and has every line.
+- The test of a storage reached through rclone, at a server whose packets were dropped on the way, waited a minute and then said only "Rclone took too long". It now gives up after 20 seconds, and the error says why it could not connect, with the address tried: the server does not answer, refuses the connection, or its name is not known. The red dot's message says it too. The guide has [the three cases](docs/guide/storages.md#test-it-the-green-dot).
+- The test of a REST storage at an `http://` address, at a server whose packets were dropped on the way, waited 90 seconds, then said only that the test took too long; over `https://` it gave up after 10 seconds with the same words. It now gives up after 20 seconds, as for the storages reached through rclone, and says the same three things with the address tried. So does **Get it from the server**, for a storage's certificate.
+- An SFTP storage refused a private key pasted in **key pem** as it is, on its lines. rclone reads the key on one line, each line break written `\n`, and nothing put it that way. QuickRest now does it when it saves the key, from the page, the API or the configuration file (where it can be the file `ssh-keygen` wrote); a key already on one line is kept as it is. The guide says [how to give the key](docs/guide/storages.md#sftp-signing-in-with-a-key).
+- A JSON credential pasted as it is, on its lines, was refused, a secret having to go on one line: a Google service account's key (**service account credentials** of Google Drive and Google Cloud Storage), a Box app's `config.json` (**config credentials**), an OAuth **token**. QuickRest now puts the JSON on one line when it saves it, from the page, the API or the configuration file, dropping only the spaces and line breaks between its parts.
+- After a storage was saved, its side panel still counted as holding changes: Escape, its close button or another page asked whether to discard what was already saved. It now asks only about what is typed after the save.
+- Escape on a side panel holding changes showed the question whether to discard them, and the same key press closed it at once: the panel stayed, and the changes could not be discarded with Escape. The question now stays until it is answered.
+- An FTP storage without a password, such as an anonymous server, failed its test with "Rclone failed.": rclone reads the password of FTP as obscured even when there is none, and an empty one cannot be read. QuickRest now gives rclone the empty password, obscured, and for the user `anonymous` the one FTP programs send there, `anonymous@`, since some servers refuse an empty one.
+- A secret with a line break in it was refused as if it were too long ("Not a valid secret (at most 16384 characters)"). It is now told to go on one line (`secret_multiline` in the API), wherever it is given: a storage, a plan's own key, the email password, a copy or a recovery bundle brought in. The message of an email password not taken showed `{limit}` instead of its limit.
+
 ## [0.3.9] - 2026-12-17
 
 ### Added

@@ -22,6 +22,20 @@ pub fn printable(text: &str) -> bool {
 }
 
 // ---------------------------
+//   multiline
+// ---------------------------
+/// Whether a character ends a line: a line feed, a carriage return, a vertical tab, a form
+/// feed, a next line, or a line or paragraph separator (the line breaks of Unicode).
+pub fn line_break(c: char) -> bool {
+    matches!(c, '\n' | '\r' | '\u{0B}' | '\u{0C}' | '\u{85}' | '\u{2028}' | '\u{2029}')
+}
+
+/// Whether a text holds a line break: in a file of one value per line, it would be more lines.
+pub fn multiline(text: &str) -> bool {
+    text.contains(line_break)
+}
+
+// ---------------------------
 //   one_line
 // ---------------------------
 /// Text as one line of a log: every control character and line separator written as its
@@ -88,6 +102,26 @@ mod tests {
         assert_eq!(one_line("Backup di casa – ok ✓"), "Backup di casa – ok ✓");
         assert_eq!(one_line("a\nAUDIT: b\r\u{1b}[0m"), "a\\nAUDIT: b\\r\\u{1b}[0m");
         assert_eq!(one_line("a\u{2028}b\u{85}c"), "a\\u{2028}b\\u{85}c");
+    }
+
+    #[test]
+    fn texts_of_more_than_one_line() {
+        for text in [
+            "a\nb",
+            "a\r\nb",
+            "a\rb",
+            "a\n",
+            "a\u{0B}b",
+            "a\u{0C}b",
+            "a\u{85}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            assert!(multiline(text), "{text:?}");
+        }
+        for text in ["", "one line", "a\tb", "a\\nb", "é ✓ 名前"] {
+            assert!(!multiline(text), "{text:?}");
+        }
     }
 
     #[test]

@@ -180,6 +180,18 @@ jobs:
             VERSION=0.0.0 ARCH=amd64 "$(go env GOPATH)/bin/nfpm" package \
               -f packaging/nfpm.yaml -p "$format" -t target/
           done
+      - name: Every file of the packages has a plain mode
+        run: |
+          # A mode beyond 07777 is a mistake of the packaging (nfpm's type tree wrote Go's own
+          # folder bit), which pacman reads as permissions that differ, at every update.
+          plain() {
+            python3 -c '
+          import sys, tarfile
+          odd = [f"{m.name} {m.mode:o}" for m in tarfile.open(fileobj=sys.stdin.buffer, mode="r|") if m.mode & ~0o7777]
+          sys.exit("\n".join(odd) or None)'
+          }
+          zstd -dc target/quickrest-*-x86_64.pkg.tar.zst | plain
+          dpkg-deb --fsys-tarfile target/quickrest_*_amd64.deb | plain
       - name: Install, update and remove the .deb
         run: |
           deb=$(ls target/quickrest_*_amd64.deb)

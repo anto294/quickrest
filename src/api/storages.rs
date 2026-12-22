@@ -30,6 +30,8 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
         return state;
     }
     let fingerprint = parts.store.fingerprint("storage", storage_id);
+    // The values of the failure's code (the address that did not answer), when it has some.
+    let mut params = Value::Null;
     let result: Result<(), (String, String)> = match storage.kind.as_str() {
         // Plugged in but not mounted: the folder is not the disk.
         _ if parts.disks.not_mounted(&storage).await => Err(("disk_not_mounted".into(), storage.location.clone())),
@@ -61,13 +63,18 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
             } else {
                 reach(&storage.location).await
             };
-            match reached {
+            let result = match reached {
                 Ok(()) => append_only_agrees(parts, &storage).await,
                 failed => failed,
+            };
+            if let (Err((code, _)), Some((host, port))) = (&result, crate::reach::host_and_port(&storage.location)) {
+                params = crate::reach::params(code, &host, port);
             }
+            result
         }
         _ => match config.remote(&storage.id) {
             Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
+                params = err.params.clone();
                 let secrets: Vec<String> = parts
                     .store
                     .vault()
@@ -90,7 +97,7 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
     };
     let (store, id) = (Arc::clone(&parts.store), storage_id.to_string());
     blocking(move || {
-        store.record_test("storage", &id, code.is_empty(), &code, Some(fingerprint));
+        store.record_test("storage", &id, code.is_empty(), &code, &params, Some(fingerprint));
         store.tested("storage", &id)
     })
     .await
@@ -122,16 +129,10 @@ pub(super) async fn append_only_agrees(parts: &Arc<Parts>, storage: &crate::conf
 // ---------------------------
 //   reach
 // ---------------------------
-/// Open a TCP connection to the host and port of an http(s) address, within TEST_TIMEOUT.
+/// Open a TCP connection to the host and port of an http(s) address (reach::connect).
 pub(super) async fn reach(address: &str) -> Result<(), (String, String)> {
-    let parsed = url::Url::parse(address).map_err(|_| ("location_invalid".to_string(), String::new()))?;
-    let host = parsed.host_str().unwrap_or_default().trim_matches(['[', ']']).to_string();
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    match tokio::time::timeout(TEST_TIMEOUT, tokio::net::TcpStream::connect((host.as_str(), port))).await {
-        Ok(Ok(_)) => Ok(()),
-        Ok(Err(err)) => Err(("storage_unreachable".into(), err.to_string())),
-        Err(_) => Err(("test_timeout".into(), String::new())),
-    }
+    let (host, port) = crate::reach::host_and_port(address).ok_or_else(|| ("location_invalid".to_string(), String::new()))?;
+    crate::reach::connect(&host, port).await.map(drop)
 }
 
 // ---------------------------
@@ -295,7 +296,15 @@ pub(super) async fn post_certificates(body: Bytes) -> Response {
         (None, Some(address)) => match crate::certs::fetch(address.trim()).await {
             Ok(pem) => pem,
             Err((code, text)) => {
-                return error_with(502, &code, &json!([{"field": "", "code": code, "params": {"text": text}}]));
+                // What the system said, and the address that did not answer for the page's text.
+                let mut params = crate::reach::host_and_port(address.trim())
+                    .map(|(host, port)| crate::reach::params(&code, &host, port))
+                    .filter(Value::is_object)
+                    .unwrap_or_else(|| json!({}));
+                params["text"] = json!(text);
+                let problems = json!([{"field": "", "code": code, "params": params}]);
+                let answer = json!({"error": code, "params": params, "problems": problems});
+                return (StatusCode::BAD_GATEWAY, Json(answer)).into_response();
             }
         },
         _ => return error(400, "invalid_json"),
@@ -390,11 +399,12 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
     };
     let password = data.get("password").and_then(Value::as_str).unwrap_or_default();
     if password.is_empty() || !crate::config::check_secret(password) {
-        return error_with(
-            400,
-            "invalid_config",
-            &json!([{"field": "password", "code": if password.is_empty() { "required" } else { "secret_invalid" }, "params": {"limit": crate::config::MAX_SECRET}}]),
-        );
+        let problem = if password.is_empty() {
+            crate::config::Problem::new("password", "required", Value::Null)
+        } else {
+            crate::config::secret_problem("password", Some(password), crate::config::MAX_SECRET)
+        };
+        return error_with(400, "invalid_config", &json!([problem]));
     }
     let url = storage.repo_url(&path);
     // A folder that is a plan's repository already is not imported twice.
