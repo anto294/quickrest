@@ -648,27 +648,7 @@ fn review_storages(
             data.insert("secret_names".into(), json!(read.keys().collect::<Vec<_>>()));
             data.insert("secrets".into(), Value::Object(read));
         }
-        // A login in the address of a REST server is kept among the secrets (store.rs): it is
-        // compared as it is kept, so that the same file again changes nothing.
-        let rest = item.get("kind").and_then(Value::as_str) == Some("rest");
-        let address = item.get("location").and_then(Value::as_str).filter(|_| rest).map(str::trim);
-        if let Some((location, login)) = address.and_then(config::login_in_address) {
-            data.insert("location".into(), json!(location));
-            let mut given = data.get("secrets").and_then(Value::as_object).cloned().unwrap_or_default();
-            for (key, text) in login {
-                if given.get(&key).and_then(Value::as_str).is_some_and(|typed| !typed.is_empty()) {
-                    continue;
-                }
-                let saved = vault.and_then(|v| v.storage_secrets(&id, std::slice::from_ref(&key)).remove(&key));
-                if saved.as_ref() != Some(&text) {
-                    secret_changes.push(format!("secrets.{key}: changed"));
-                }
-                given.insert(key, Value::String(text));
-            }
-            data.insert("secret_names".into(), json!(given.keys().collect::<Vec<_>>()));
-            data.insert("secrets".into(), Value::Object(given));
-        }
-        let data = Value::Object(data);
+        let mut data = Value::Object(data);
         let mut storage = match config::storage_from_json(&data, &id, roots) {
             Ok(storage) => storage,
             Err(problems) => {
@@ -685,6 +665,29 @@ fn review_storages(
             &mut found,
         );
         review.problems.extend(found);
+        // A login in an address is kept among the secrets (store.rs): it is compared as it is
+        // kept, so that the same file again changes nothing.
+        let login = config::take_logins(&mut storage);
+        if !login.is_empty() {
+            let mut given = data["secrets"].as_object().cloned().unwrap_or_default();
+            for (key, text) in login {
+                if given.get(&key).and_then(Value::as_str).is_some_and(|typed| !typed.is_empty()) {
+                    continue;
+                }
+                let saved = vault.and_then(|v| v.storage_secrets(&id, std::slice::from_ref(&key)).remove(&key));
+                if saved.as_ref() != Some(&text) {
+                    secret_changes.push(format!("secrets.{key}: changed"));
+                }
+                given.insert(key, Value::String(text));
+            }
+            if storage.kind == "rest" {
+                data["location"] = json!(storage.location);
+            } else {
+                data["options"] = json!(storage.options);
+            }
+            data["secret_names"] = json!(given.keys().collect::<Vec<_>>());
+            data["secrets"] = Value::Object(given);
+        }
         if let Some(current) = &current {
             // The names of the secrets set are the store's to work out; their values are compared above.
             storage.secret_names.clone_from(&current.secret_names);

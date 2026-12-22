@@ -1276,6 +1276,44 @@ test("a schedule is said in words only when they are true", async ({ page }) => 
   expect(runs).toEqual([true]);
 });
 
+/** The side panel that changes a storage, one the page has not read yet too. */
+async function editStorage(page, id, name) {
+  await page.goto("/#/storages");
+  await page.reload();
+  await page.locator(`article.storage[data-id="${id}"]`).getByRole("button", { name: "Edit" }).click();
+  return page.getByRole("dialog", { name: `Edit ${name}` });
+}
+
+/** Save a storage through the API, use it, then take it away: these tests change nothing. */
+async function withStorage(page, document, use) {
+  const headers = { "X-Requested-With": "fetch" };
+  const answer = await page.request.post("/api/v1/storages", { headers, data: document });
+  expect(answer.status(), await answer.text()).toBe(201);
+  const { id } = (await answer.json()).storage;
+  try {
+    await use(id, async () => (await (await page.request.get("/api/v1/config")).json()).storages.find((s) => s.id === id));
+  } finally {
+    expect.soft((await page.request.delete(`/api/v1/storages/${id}`, { headers })).ok(), `the storage ${id} is taken away`).toBe(true);
+  }
+}
+
+test("a proxy with a login is shown to nobody, and stays when its storage is saved again", async ({ page }) => {
+  await logIn(page);
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  const document = { name: "Sftp", kind: "rclone", rclone_type: "sftp", options: { host: "127.0.0.1", port: "1", user: "me", socks_proxy: "me:a-proxy-password@127.0.0.1:1" }, secrets: {} };
+  await withStorage(page, document, async (id, saved) => {
+    expect(await (await page.request.get("/api/v1/config")).text()).not.toContain("a-proxy-password");
+    const panel = await editStorage(page, id, "Sftp");
+    const proxy = panel.locator('[data-field="secrets.socks_proxy"] input');
+    await expect(proxy).toHaveAttribute("placeholder", "Saved (empty keeps it)");
+    await panel.getByLabel("user", { exact: true }).fill("you");
+    await panel.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(panel.getByText(/^Cannot connect: /)).toBeVisible();
+    const now = await saved();
+    expect([now.options.user, now.options.socks_proxy, now.secret_set]).toEqual(["you", undefined, ["socks_proxy"]]);
+  });
+});
+
 test("the saved password of the email, and a plan's health check, can be removed", async ({ page }) => {
   // The answers are made up and nothing is saved: what the page sends is looked at.
   await answerWith(page, "/api/v1/config", (config) => {

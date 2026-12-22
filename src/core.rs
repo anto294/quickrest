@@ -435,7 +435,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
                 for name in names {
                     logs.add(
                         SOURCE_QUICKREST,
-                        &format!("Storage \"{name}\": the login in its address is kept among its secrets now"),
+                        &format!("Storage \"{name}\": the login written in an address is kept among its secrets now"),
                     );
                 }
             }
@@ -575,7 +575,7 @@ mod tests {
         assert!(!socket.exists());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
-        let moved = "Storage \"Rest\": the login in its address is kept among its secrets now";
+        let moved = "Storage \"Rest\": the login written in an address is kept among its secrets now";
         assert!(lines.iter().any(|l| l == moved), "{lines:?}");
         assert!(!std::fs::read_to_string(config.join(CONFIG_FILE)).unwrap().contains("its-pw"));
         // An engine another user could change, or a path restic would split, refuses the start.

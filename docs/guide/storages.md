@@ -51,6 +51,8 @@ A saved password, key or token never shows again; its field says that there is o
 
 - **Leave the field empty** to keep it, **type** a new one to replace it, or press **Remove the
   one saved** under it to have none.
+- A **proxy** with a login (`socks_proxy` or `http_proxy` of SFTP and FTP, as
+  `user:password@proxy:1080`) is kept among the secrets, whole.
 
 ## Test it: the green dot
 

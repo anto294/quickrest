@@ -373,6 +373,31 @@ pub fn login_in_address(location: &str) -> Option<(String, BTreeMap<String, Stri
 }
 
 // ---------------------------
+//   take_logins
+// ---------------------------
+/// Take out of a storage the logins written where everyone who logs in reads: in the address of
+/// a REST server, in that of a proxy (which goes whole). What is taken, as secrets to keep.
+pub fn take_logins(storage: &mut Storage) -> BTreeMap<String, String> {
+    if storage.kind == "rest" {
+        return login_in_address(&storage.location).map_or_else(BTreeMap::new, |(location, login)| {
+            storage.location = location;
+            login
+        });
+    }
+    let mut taken = BTreeMap::new();
+    for name in providers::PROXIES {
+        let login = storage
+            .options
+            .get(*name)
+            .is_some_and(|proxy| proxy.contains('@') && check_rclone_secret(proxy));
+        if login && let Some(proxy) = storage.options.remove(*name) {
+            taken.insert((*name).to_string(), proxy);
+        }
+    }
+    taken
+}
+
+// ---------------------------
 //   check_location
 // ---------------------------
 /// The code of what is wrong with where a local or REST storage is, or None.
@@ -1320,7 +1345,10 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         if rclone_type == "sftp" {
             host_keys_of(&mut options, &mut check);
         }
-        secret_names_of(&mut check, &provider.secrets())
+        let mut names = secret_names_of(&mut check, &provider.secrets());
+        // A proxy given in clear takes the place of the one saved with its login.
+        names.retain(|name| !options.contains_key(name));
+        names
     } else {
         if let Some(code) = check_location(&kind, &location, roots.map(|r| r.repo.as_slice())) {
             check.problem("location", code, Value::Null);

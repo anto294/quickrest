@@ -504,15 +504,15 @@ impl Store {
         Ok(())
     }
 
-    /// Take the logins out of the addresses of the storages saved by a QuickRest that left them
-    /// there (up to 0.3.9), at start: the names of those storages.
+    /// Take the logins out of the addresses, of servers and proxies, of the storages saved by a
+    /// QuickRest that left them there (up to 0.3.9), at start: the names of those storages.
     pub async fn move_logins(&self) -> Result<Vec<String>, StoreError> {
         let _guard = self.save_lock.lock().await;
         let config = self.config();
         let found: Vec<String> = config
             .storages
             .iter()
-            .filter(|s| s.kind == "rest" && config::login_in_address(&s.location).is_some())
+            .filter(|s| !config::take_logins(&mut (*s).clone()).is_empty())
             .map(|s| s.name.clone())
             .collect();
         if !found.is_empty() {
@@ -1244,17 +1244,17 @@ fn brought_secrets_problems(config: &Config, secrets: &Value) -> Vec<Problem> {
 // ---------------------------
 //   keep_logins_apart
 // ---------------------------
-/// The login written in the address of a REST server goes where logins are kept: in the vault,
-/// out of config.json and of what everyone who logs in reads. It wins over the one saved, as it
-/// does for restic, not over one typed apart in the same change.
+/// The login written in the address of a REST server, or of a proxy, goes where logins are kept:
+/// in the vault, out of config.json and of what everyone who logs in reads. It wins over the one
+/// saved, as it does for restic, not over one typed apart in the same change.
 fn keep_logins_apart(config: &mut Config, change: &mut Change) {
     let mut moved = false;
-    for storage in config.storages.iter_mut().filter(|s| s.kind == "rest") {
-        let Some((location, login)) = config::login_in_address(&storage.location) else {
+    for storage in &mut config.storages {
+        let login = config::take_logins(storage);
+        if login.is_empty() {
             continue;
-        };
+        }
         moved = true;
-        storage.location = location;
         let secrets = change.storages.entry(storage.id.clone()).or_default();
         for (name, value) in login {
             if !storage.secret_names.contains(&name) {
@@ -1896,6 +1896,51 @@ pub mod tests {
         assert!(state["config"].to_string().contains("first-pw"));
         store.replace_state(&state).await.unwrap();
         given("first-pw");
+    }
+
+    /// A proxy with a login is kept whole among the secrets, one without where it can be read.
+    #[tokio::test]
+    async fn the_login_of_a_proxy_goes_among_the_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let sftp = |proxy: Value, secrets: Value| {
+            let mut options = json!({"host": "nas.lan", "user": "me"});
+            if !proxy.is_null() {
+                options["socks_proxy"] = proxy;
+            }
+            json!({"name": "Sftp", "kind": "rclone", "rclone_type": "sftp", "options": options, "secrets": secrets})
+        };
+        let with_login = "me:proxy-pw@proxy.lan:1080";
+        let made = store.save_storage(None, &sftp(json!(with_login), json!({}))).await.unwrap();
+        assert_eq!(made.secret_names, ["socks_proxy"]);
+        assert!(!made.options.contains_key("socks_proxy"));
+        let written = || std::fs::read_to_string(&store.rclone.conf).unwrap();
+        let clear = || store.public().to_string() + &std::fs::read_to_string(&store.path).unwrap();
+        assert!(!clear().contains("proxy-pw"));
+        assert!(written().contains(&format!("socks_proxy = {with_login}")), "{}", written());
+        // Kept as it is, then given without a login: shown, and the one saved is gone.
+        store
+            .save_storage(Some(&made.id), &sftp(Value::Null, json!({"socks_proxy": null})))
+            .await
+            .unwrap();
+        assert!(written().contains(with_login));
+        let bare = store
+            .save_storage(Some(&made.id), &sftp(json!("proxy.lan:1080"), json!({"socks_proxy": null})))
+            .await
+            .unwrap();
+        assert_eq!(bare.options["socks_proxy"], "proxy.lan:1080");
+        assert!(bare.secret_names.is_empty() && !written().contains("proxy-pw"));
+        // Left there by an older QuickRest.
+        store.edit_config(|config| {
+            config.storages[0]
+                .options
+                .insert("socks_proxy".into(), with_login.to_string());
+            config.derive();
+        });
+        assert_eq!(store.move_logins().await.unwrap(), ["Sftp"]);
+        store.write_rclone(&BTreeSet::new()).await.unwrap();
+        assert!(!clear().contains("proxy-pw") && written().contains(with_login));
+        assert!(store.move_logins().await.unwrap().is_empty());
     }
 
     /// A state or a copy brought in with a secret of more than one line is refused whole: a

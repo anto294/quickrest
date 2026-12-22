@@ -188,8 +188,10 @@ function storageForm(kind, existing, onsaved) {
       else if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
       const basic = all.filter((o) => !o.advanced);
       const advanced = all.filter((o) => o.advanced);
-      const add = (option, box) => {
-        const saved = (storage.secret_set || []).includes(option.name);
+      const add = (offered, box) => {
+        const saved = (storage.secret_set || []).includes(offered.name);
+        // A proxy with a login is kept among the secrets, whole.
+        const option = saved ? { ...offered, secret: true } : offered;
         // A new storage starts from the option's preset, when it has one.
         const control = optionControl(option, existing ? (storage.options || {})[option.name] : option.preset, saved);
         if (option.secret) secretControls[option.name] = control;
