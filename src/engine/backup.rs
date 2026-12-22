@@ -452,8 +452,12 @@ impl Engine {
     }
 
     /// Retention on the repository, then copy to each replica and retention there; a replica's failure is a warning.
+    ///
+    /// A retention that fails is the end's failure, not the end: the snapshot of this backup is
+    /// there, and its copies are made first.
     pub(super) async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         let forget = plan.forget && !self.protect_snapshots;
+        let mut end = Ok(());
         if forget && self.keeps_all(repo).is_some() {
             self.log(
                 op,
@@ -464,10 +468,16 @@ impl Engine {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
             let target = self.with_key_now(target, &repo.id);
             op.phase("retention");
-            let removed = self.forget(op, plan, repo, &target).await?;
-            op.summary(|s| {
-                s.insert("forgot".into(), json!(removed));
-            });
+            match self.forget(op, plan, repo, &target).await {
+                Ok(removed) => op.summary(|s| {
+                    s.insert("forgot".into(), json!(removed));
+                }),
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    self.log(op, &format!("Retention failed: {}", err.text()), SOURCE_RESTIC);
+                    end = Err(err);
+                }
+            }
         }
         self.save_config(op, repo, target).await?;
         self.measure(op, repo, target).await?;
@@ -549,7 +559,7 @@ impl Engine {
                 s.insert("replicas".into(), Value::Array(replicas));
             });
         }
-        Ok(())
+        end
     }
 
     /// The size of the repository after a backup (restic stats --mode raw-data, which reads the

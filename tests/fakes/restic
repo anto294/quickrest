@@ -500,6 +500,11 @@ def main():
         out({"message_type": "summary", "files_restored": restored, "total_files": restored, "files_skipped": skipped,
              "files_deleted": deleted, "bytes_restored": written})
     elif command == "forget":
+        # With a file forget-fails in FAKE_RESTIC_STATE, the repository it names lets nothing go.
+        fails = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "forget-fails"
+        if fails.exists() and fails.read_text() == url:
+            print("Fatal: cannot remove the snapshot", file=sys.stderr)
+            sys.exit(1)
         if pos:
             data["snapshots"] = [s for s in data["snapshots"] if not any(s["id"].startswith(p) for p in pos)]
             save(folder, data)

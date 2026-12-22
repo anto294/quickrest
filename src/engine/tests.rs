@@ -1709,6 +1709,43 @@ async fn failures_hooks_and_replicas() {
     );
 }
 
+/// The retention of a backup fails (a repository that lets nothing be removed): the backup is
+/// told as failed, and its snapshot still gets its copy and the configuration.
+#[tokio::test]
+async fn a_retention_that_fails_does_not_stop_the_copies() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let own = store.config().repo(&repo).unwrap().clone();
+    let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": own.storage, "path": "copy"}]);
+    let saved = store.save_plan(Some(&plan), &document).await.unwrap();
+    let copy = store.config().repo(&saved.replicas[0].id).unwrap().clone();
+    let target = store.target(&copy, None).unwrap();
+    let never = CancellationToken::new();
+    let init = engine
+        .restic
+        .run(&target, &["init".into()], None, None, None, false, &never)
+        .await;
+    assert_eq!(init.unwrap().exit_code, 0);
+    std::fs::write(dir.path().join("forget-fails"), &own.url).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), FAILED, "{:?}", op.with_log());
+    let row = op.row();
+    assert!(row.error.unwrap().contains("cannot remove the snapshot"));
+    let summary = row.summary.unwrap();
+    assert_eq!(summary["replicas"][0]["ok"], true, "{summary}");
+    assert!(summary.get("forgot").is_none(), "{summary}");
+    // The backup and, in each, the configuration.
+    let copied = engine.restic.json(&target, &["snapshots"], &never).await.unwrap();
+    assert_eq!(copied.as_array().unwrap().len(), 2, "{copied}");
+    // One that works again: the backup too.
+    std::fs::remove_file(dir.path().join("forget-fails")).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(op.row().summary.unwrap().get("forgot").is_some());
+}
+
 /// The events a backup's health check was told, in order: none can reach the address the
 /// test gives it, and each that cannot is a line of the log.
 fn pings(log: &[String]) -> Vec<String> {

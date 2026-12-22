@@ -195,7 +195,9 @@ notified, and the [report](monitoring.md#compliance-report) counts it.
 
 **Add a copy**: after each backup, the new snapshot is copied to another storage (up to five
 copies). Each copy is a repository of its own, with the global key or a key of its own. The
-plan's retention applies to each copy too, and pinned snapshots stay pinned in them.
+plan's retention applies to each copy too, and pinned snapshots stay pinned in them. When the
+retention of the plan's own repository fails, the copies are made all the same; the operation
+then ends as failed, with the retention's error.
 
 A copy to a USB disk that is away waits for the next time the disk is plugged in.
 

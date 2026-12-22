@@ -29,6 +29,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A health check is now told of a backup that failed before it began, one cancelled, and one that ended with warnings, each with its reason among the lines of the log.
 - A plan being written, or a repository being imported, was lost when any operation started or ended meanwhile: the page drew itself again from the start. What is being written now stays, and so does an open menu; what changed under a dialog or a side panel is drawn when it closes.
 - The menus of the page close with Escape, move with the arrow keys, and are no longer covered by a message.
+- When the retention of a plan's own repository failed, the copies to the other storages were not made. They are now made all the same, and the operation still ends as failed.
 - A hook that wrote a line of more than 64 KiB to its error output had that output closed, and could fail for it. The line is now skipped, and said in the log. What a hook writes to its error output is logged as it comes, not all at the end.
 - When restic wrote on its two outputs at the same moment, a line could be read cut, and what it said was lost: a backup's figures, an entry of a folder.
 - Every update of the Arch package said "directory permissions differ on /usr/share/licenses/quickrest/engine/", and `pacman -Qkk quickrest` found the folder changed: the package gave that folder a mode with a bit too many. It now gives it 755, as every other folder.
