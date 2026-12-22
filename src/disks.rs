@@ -129,6 +129,8 @@ pub struct Disk {
 /// One line of mountinfo: where, what filesystem, from what.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Mount {
+    /// The device's number ("8:17"), one of no device ("0:36") for btrfs and the like.
+    pub number: String,
     /// The mount point.
     pub point: String,
     /// The filesystem type.
@@ -209,11 +211,14 @@ pub fn mounts(text: &str) -> Vec<Mount> {
     text.lines()
         .filter_map(|line| {
             let (before, after) = line.split_once(" - ")?;
-            let point = before.split(' ').nth(4)?;
+            let mut before = before.split(' ');
+            let number = before.nth(2)?;
+            let point = before.nth(1)?;
             let mut after = after.split(' ');
             let fs_type = after.next()?;
             let source = after.next().unwrap_or_default();
             Some(Mount {
+                number: number.to_string(),
                 point: unescape(point),
                 fs_type: fs_type.to_string(),
                 source: unescape(source),
@@ -235,17 +240,40 @@ fn read(path: &Path) -> String {
 }
 
 // ---------------------------
+//   mount_points
+// ---------------------------
+/// Where the block device called name, of that number, is mounted; udev is its record in
+/// udev's database. A mount names its device in more than one way: by number (not btrfs), as
+/// /dev/<name>, or by a link of udev's: a disk that is encrypted or of LVM is mounted from
+/// /dev/mapper/<its name> and is called dm-0.
+fn mount_points(mounted: &[Mount], name: &str, number: &str, udev: &str) -> Vec<String> {
+    let is_it = |source: &str| {
+        let Some(source) = source.strip_prefix("/dev/") else {
+            return false;
+        };
+        source == name || udev.lines().any(|line| line.strip_prefix("S:") == Some(source))
+    };
+    mounted
+        .iter()
+        .filter(|mount| mount.number == number || is_it(&mount.source))
+        .map(|mount| mount.point.clone())
+        .collect()
+}
+
+// ---------------------------
 //   list
 // ---------------------------
 /// The filesystems of the block devices that could hold a storage, USB first; None when
 /// udev's database cannot be read (a container). The disks of the system are left out:
-/// those mounted at SYSTEM_POINTS or under SYSTEM_TREES. A disk mounted elsewhere under /var
-/// (/var/mnt/backup, where image-based systems keep /mnt) is not the system's.
+/// those mounted at SYSTEM_POINTS or under SYSTEM_TREES, and the others of the same
+/// filesystem (btrfs over two disks). A disk mounted elsewhere under /var (/var/mnt/backup,
+/// where image-based systems keep /mnt) is not the system's.
 pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
     let udev = std::fs::read_dir(&paths.udev).ok()?;
     udev.flatten().next()?;
     let mounted = mounts(&read(&paths.mountinfo));
     let mut disks = Vec::new();
+    let mut of_the_system = Vec::new();
     let Ok(entries) = std::fs::read_dir(&paths.block) else {
         return Some(disks);
     };
@@ -259,7 +287,8 @@ pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
         if number.is_empty() {
             continue;
         }
-        let found = properties(&read(&paths.udev.join(format!("b{number}"))));
+        let record = read(&paths.udev.join(format!("b{number}")));
+        let found = properties(&record);
         let Some(uuid) = found.get("ID_FS_UUID").filter(|u| uuid_valid(u)) else {
             continue;
         };
@@ -267,15 +296,12 @@ pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
         if fs_type.is_empty() || NOT_FOLDERS.contains(&fs_type.as_str()) {
             continue;
         }
-        let points: Vec<String> = mounted
-            .iter()
-            .filter(|m| m.source == format!("/dev/{name}"))
-            .map(|m| m.point.clone())
-            .collect();
+        let points = mount_points(&mounted, &name, &number, &record);
         let system = points.iter().any(|p| {
             SYSTEM_POINTS.contains(&p.as_str()) || SYSTEM_TREES.iter().any(|s| p == s || p.starts_with(&format!("{s}/")))
         });
         if system {
+            of_the_system.push(uuid.clone());
             continue;
         }
         let label = found
@@ -307,6 +333,7 @@ pub fn list(paths: &Paths) -> Option<Vec<Disk>> {
             mounts: points,
         });
     }
+    disks.retain(|disk| !of_the_system.contains(&disk.uuid));
     disks.sort_by(|a, b| b.usb.cmp(&a.usb).then_with(|| a.name.cmp(&b.name)));
     Some(disks)
 }
@@ -758,6 +785,7 @@ pub mod tests {
         assert_eq!(
             found[3],
             Mount {
+                number: "8:33".into(),
                 point: "/media/My disk".into(),
                 fs_type: "vfat".into(),
                 source: "/dev/sdc1".into()
@@ -791,6 +819,40 @@ pub mod tests {
             "/srv/x"
         ));
         assert!(!fstab_has("UUID=u-1\n", "u-1", "/srv/x"));
+    }
+
+    /// The system on an encrypted disk, on LVM, on a btrfs of two disks, or mounted under a name
+    /// that is no device: its disks are not offered. One that is encrypted and not the
+    /// system's is, with the folder it is mounted at.
+    #[test]
+    fn the_disks_of_the_system_have_many_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let ext4 = |uuid: &'static str| [("ID_FS_UUID", uuid), ("ID_FS_TYPE", "ext4")];
+        let btrfs = |uuid: &'static str| [("ID_FS_UUID", uuid), ("ID_FS_TYPE", "btrfs")];
+        let link = |minor: u32, to: &str| {
+            let record = paths.udev.join(format!("b8:{minor}"));
+            let text = std::fs::read_to_string(&record).unwrap();
+            std::fs::write(&record, format!("S:mapper/{to}\n{text}")).unwrap();
+        };
+        plug_in(&paths, "dm-0", 100, &btrfs("aaaa-0001"));
+        link(100, "luks-aaaa");
+        plug_in(&paths, "sdb2", 101, &btrfs("aaaa-0001"));
+        plug_in(&paths, "dm-1", 102, &ext4("aaaa-0002"));
+        link(102, "vg-var");
+        plug_in(&paths, "sda1", 103, &ext4("aaaa-0003"));
+        plug_in(&paths, "dm-2", 104, &ext4("aaaa-0004"));
+        link(104, "luks-usb");
+        std::fs::write(
+            &paths.mountinfo,
+            "1 0 0:30 /root / rw - btrfs /dev/mapper/luks-aaaa rw\n2 1 8:102 / /var rw - ext4 /dev/mapper/vg-var rw\n\
+             3 1 8:103 / /usr rw - ext4 /dev/root rw\n4 1 0:99 / /srv/usb rw - ext4 /dev/mapper/luks-usb rw\n",
+        )
+        .unwrap();
+        let found = list(&paths).unwrap();
+        let names: Vec<&str> = found.iter().map(|d| d.name.as_str()).collect();
+        assert_eq!(names, ["dm-2"]);
+        assert_eq!(found[0].mounts, ["/srv/usb"]);
     }
 
     /// The disks that could hold a storage: USB first, named, sized; not swap, members of a
