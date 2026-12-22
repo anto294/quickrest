@@ -128,7 +128,7 @@ fn uses_repository(text: &str, stanzas: bool) -> bool {
             }
             (named, off) = (false, false);
         }
-        if !line.starts_with('#') {
+        if !line.starts_with(['#', ';']) {
             named |= line.contains(REPOSITORY);
             off |= turned_off(line);
         }
@@ -893,6 +893,7 @@ mod tests {
             "enabled=1",
             "enabled = true",
             "# enabled=0",
+            "; enabled=0",
             "gpgcheck=0",
             "[last]\nenabled=0",
         ] {
@@ -910,7 +911,12 @@ mod tests {
             &format!("deb [signed-by=/k] {address}/deb stable main\n"),
             false
         ));
-        assert!(!uses_repository(&format!("# deb {address}/deb stable main\n"), false));
+        for left in [
+            format!("# deb {address}/deb stable main\n"),
+            format!("[quickrest]\n;baseurl={address}/rpm\n"),
+        ] {
+            assert!(!uses_repository(&left, false), "{left}");
+        }
         assert!(uses_repository(
             &format!("[core]\n\n[quickrest]\nServer = {address}/arch\n"),
             false
