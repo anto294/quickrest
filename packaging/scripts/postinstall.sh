@@ -23,8 +23,10 @@ getent group adm >/dev/null && chgrp adm /var/log/quickrest
 
 [ -d /run/systemd/system ] || exit 0
 systemctl daemon-reload
-# The watch for an update asked from the page: it does nothing unless UPDATE_FROM_UI=true.
-systemctl enable --now quickrest-update.path >/dev/null 2>&1 || true
+# The watch for an update asked from the page: it does nothing unless UPDATE_FROM_UI=true. One
+# the admin turned off stays off (preinstall.sh).
+[ -e /run/quickrest-update.off ] || systemctl enable --now quickrest-update.path >/dev/null 2>&1 || true
+rm -f /run/quickrest-update.off
 # The folder of the configuration, which the settings may put elsewhere.
 data=$(sed -n 's/^[[:space:]]*CONFIG_DIR=//p' /etc/quickrest/env | tail -n 1 | tr -d "\"'" | sed 's/[[:space:]]*$//')
 if systemctl is-enabled --quiet quickrest.service 2>/dev/null; then

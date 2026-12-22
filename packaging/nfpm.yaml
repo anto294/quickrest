@@ -112,6 +112,7 @@ contents:
     file_info: {mode: 0644}
 
 scripts:
+  preinstall: packaging/scripts/preinstall.sh
   postinstall: packaging/scripts/postinstall.sh
   preremove: packaging/scripts/preremove.sh
   postremove: packaging/scripts/postremove.sh
@@ -125,5 +126,6 @@ rpm:
 archlinux:
   packager: anto294
   scripts:
-    # Arch calls post_upgrade, not post_install, on an update.
+    # Arch calls pre_upgrade and post_upgrade, not pre_install and post_install, on an update.
+    preupgrade: packaging/scripts/preinstall.sh
     postupgrade: packaging/scripts/postinstall.sh
