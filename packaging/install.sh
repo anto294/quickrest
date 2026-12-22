@@ -82,7 +82,7 @@ case "${1:-}" in
 esac
 
 packaged && die "QuickRest is installed as a package: update it with the package manager"
-for file in quickrest quickrest-engine quickrest.service env.example first-start logrotate install.sh; do
+for file in quickrest quickrest-engine quickrest.service env.example first-start logrotate install.sh LICENSE licenses/crates.txt; do
     [ -f "$HERE/$file" ] || die "no $file next to install.sh: run it from the extracted release"
 done
 
@@ -139,6 +139,11 @@ for file in "$PREFIX/libexec/quickrest-engine" "$PREFIX/libexec/first-start" \
     mv -f "$file.new" "$file"
 done
 systemctl daemon-reload
+
+# The licenses of QuickRest and of what is in its programs, with every copy of them.
+rm -rf "$PREFIX/licenses"
+install -d -m 0755 "$PREFIX/licenses"
+install -m 0644 "$HERE/LICENSE" "$HERE"/licenses/* "$PREFIX/licenses/"
 
 # The command, for who types it: the programs of the service stay where they are.
 if our_command || { [ ! -e "$COMMAND" ] && [ ! -L "$COMMAND" ]; }; then

@@ -18,7 +18,7 @@ the same.
 | | `/usr/lib/systemd/system/quickrest-update.path`, `quickrest-update.service` | root | updates from the page |
 | | `/usr/share/quickrest/env.example` | root | the sample of this version's settings, to compare yours with |
 | | `/usr/share/doc/quickrest/` | root | README, SECURITY, CHANGELOG, `env.example` |
-| | `/usr/share/licenses/quickrest/` | root | the license, and the engine's modules' licenses |
+| `/opt/quickrest/licenses/` | `/usr/share/licenses/quickrest/` | root | the license, and those of what is in the programs: `crates.txt` and `rust-library.html` (`quickrest`), `engine.txt` (restic, rclone and the engine's other modules) |
 
 | Path | Owner, mode | What |
 |---|---|---|

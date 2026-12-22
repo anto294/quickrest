@@ -14,6 +14,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- The licenses of everything in the programs come with every copy of them: the crates and Rust's own library in `quickrest`, restic, rclone and the other Go modules in the engine. They are in `/usr/share/licenses/quickrest/` (packages and image), in `/opt/quickrest/licenses/` (script) and in the archive's `licenses/`. Before, only those of QuickRest, restic and rclone were there.
 - A saved password or address can be removed in the page, and not only replaced: **Remove the one saved**, under the field, for a storage's secrets, a database's password, the email password, the notification address and a plan's health check.
 - Turning on the second factor shows a QR code to scan with an authenticator app, beside the secret, which can still be typed by hand. QuickRest draws the code itself: the secret it holds goes to no outside service.
 - The recovery codes of the second factor can be downloaded as a text file or printed when they are shown, as a sheet that says whose codes they are and where they log in.
@@ -50,6 +51,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The USB disks offered for a storage held the system's own disk, when it is encrypted or on LVM, and a disk of that kind was shown without the folder it is mounted at.
 - An update with a package or with the script gave `/srv/quickrest`, `/srv/quickrest/restore` and `/srv/quickrest/repositories` mode 0700 again, whatever the admin had set: a group that could read what is restored no longer could. Their modes are now set only when they are made.
 - An update of the package turned on again a service that an admin had turned off, when `CONFIG_DIR` is not the default folder.
+- The `.rpm` left some empty folders of QuickRest's behind when it was removed.
+- An update of the package turned on again the watch for updates asked from the page (`quickrest-update.path`), when an admin had turned it off. It now stays as it was left.
 - Where QuickRest's repository is turned off (`enabled=0`, `Enabled: no`), the page no longer offers to update from it.
 - An email with a long subject, or to many addresses, had header lines longer than the standard allows, which some servers refuse or cut; and a server that answers that it forwards the mail (251) was taken as refusing it.
 - A file downloaded from a backup lost the accents and the spaces of its name: it now keeps them, where the browser can.

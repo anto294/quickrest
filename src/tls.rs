@@ -135,8 +135,11 @@ pub fn server_config(web_dir: &Path, cert: &str, key: &str) -> Result<Arc<Server
     }
     let private = PrivateKeyDer::from_pem_slice(&read_pem(&key_path)?)
         .map_err(|err| format!("cannot read {}: {err}", key_path.display()))?;
-    // TLS 1.2 and 1.3 only, the provider of rustls (aws-lc-rs, with post-quantum key exchange first).
-    let mut config = ServerConfig::builder()
+    // TLS 1.2 and 1.3 only, with aws-lc-rs (post-quantum key exchange first).
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let mut config = ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| format!("TLS: {err}"))?
         .with_no_client_auth()
         .with_single_cert(chain, private)
         .map_err(|err| format!("cannot load {} and {}: {err}", cert_path.display(), key_path.display()))?;
@@ -433,7 +436,10 @@ mod tests {
                         .supported_schemes()
                 }
             }
-            let config = rustls::ClientConfig::builder()
+            let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+            let config = rustls::ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AnyCert))
                 .with_no_client_auth();

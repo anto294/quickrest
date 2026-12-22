@@ -43,6 +43,9 @@ $run
 PROGRAM
     [ "$2" != alien ] || printf '\177ELFnot for this machine' > "$tree/quickrest"
     printf '#!/bin/sh\n' > "$tree/quickrest-engine"
+    mkdir "$tree/licenses"
+    echo "the license of QuickRest $1" > "$tree/LICENSE"
+    echo "those of its parts" > "$tree/licenses/crates.txt"
     chmod 0755 "$tree/quickrest" "$tree/quickrest-engine" "$tree/install.sh" "$tree/first-start"
 }
 
@@ -95,6 +98,7 @@ check "...its folder too" mode_is 755 /opt/quickrest/bin
 check "the settings are root's alone" mode_is 600 /etc/quickrest/env
 check "the command is in the PATH" test "$(/usr/local/bin/quickrest --version 2>/dev/null)" = "quickrest 1.0.0"
 check "what removes it stays on the machine" test -x /opt/quickrest/libexec/install.sh
+check "the licenses are there, for everyone to read" mode_is 644 /opt/quickrest/licenses/crates.txt
 
 # The address is said on a machine without the command hostname too (Arch, Fedora).
 mkdir "$work/bare"

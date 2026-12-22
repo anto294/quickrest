@@ -57,7 +57,7 @@ A future dashboard will drive many QuickRest nodes. To keep that possible withou
 
 ## restic and rclone built from source, in a separate engine process
 
-Users should install QuickRest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside QuickRest; their notices go into the third-party licenses file. They are written in Go and QuickRest in Rust: both go into one Go program, the engine (only one Go runtime fits in a process). The engine is restic's own command with rclone's packages added: restic's internal packages cannot be imported from outside its module, so the build adds one file to restic's source tree instead of patching it. The first argument picks the program (`restic` or `rclone`).
+Users should install QuickRest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside QuickRest; their notices go with every copy of the programs ([below](#the-licenses-of-what-is-in-the-programs)). They are written in Go and QuickRest in Rust: both go into one Go program, the engine (only one Go runtime fits in a process). The engine is restic's own command with rclone's packages added: restic's internal packages cannot be imported from outside its module, so the build adds one file to restic's source tree instead of patching it. The first argument picks the program (`restic` or `rclone`).
 
 restic reaches rclone backends the way it always does, by starting `rclone serve restic --stdio` and talking to it over a pipe; its `rclone.program` option points it at the engine itself (`<engine> rclone`). That is a second process of the same binary, not an rclone found on the `PATH`, and it keeps restic's code untouched. Only the rclone commands QuickRest uses are built in: no `selfupdate` (it would replace the engine with a downloaded binary), no mount, no other server.
 
@@ -128,6 +128,12 @@ Two things came with it. An operation reads the key of its repository again once
 ## A change goes on without the browser that asked for it
 
 A request that changes something runs in a task of its own in the core, up to its audit line. The gateway gives up on an answer after two minutes, and drops the request when the browser goes away; if that dropped the work too, it would stop wherever it was, between the write of a file and the state in memory, or before the audit said what had been done. Only the two requests that look for long and change nothing (the dry run of a plan, the preview of a restore) stop with the browser, and leave their place to the next.
+
+## The licenses of what is in the programs
+
+QuickRest's two programs are static: some 180 crates in one, some 240 Go modules in the other, and nearly every license asks that its text go with each copy. Up to 0.3.9 only restic's and rclone's did. `packaging/licenses.py` collects them all from the sources the programs are built from, at each release, so nobody keeps a list by hand: the crates from what cargo compiles for that target, the Go modules from what the build compiles, checked against the list Go writes in the engine itself. Rust's own library comes with a document of its own, copied as it is; musl's license is kept in the repository, since the toolchain has the library and not its text.
+
+What has no license text stops the release, and every change that adds it, since CI collects them too. The tools that do this exist (`cargo-about` for one half, others for the other); a script of a few functions, with nothing to install in the build that makes the releases, was the smaller risk.
 
 ## Interactive schedules
 

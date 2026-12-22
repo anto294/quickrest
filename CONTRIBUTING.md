@@ -37,7 +37,7 @@ CI repeats all it can on every pull request, and nothing is merged into `main` w
 - **True words.** What a text says about QuickRest is true today. It says how the project is run or what it aims at; it promises nothing, neither support nor dates, and it compares QuickRest with no other product.
 - **The name:** QuickRest in sentences; `quickrest` for the command, paths, the package, addresses and code.
 - **Nothing private:** no names, addresses, host names, certificates, keys or logs of a real install, in the code, the tests, the screenshots or the pull request.
-- **Dependencies:** few, from crates.io, with a license `deny.toml` allows. A new one needs a reason in the pull request. GitHub Actions are pinned to a full commit.
+- **Dependencies:** few, from crates.io, with a license `deny.toml` allows and its text (`packaging/licenses.py` fails without one). A new one needs a reason in the pull request. GitHub Actions are pinned to a full commit.
 
 ## Build and test
 

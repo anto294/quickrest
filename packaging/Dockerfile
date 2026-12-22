@@ -2,7 +2,7 @@
 # The quickrest image, from the static binaries of the release (the same bytes the
 # tarballs and packages carry, with their build provenance), built by release.yml:
 #
-#   image/amd64/{quickrest,quickrest-engine}, image/arm64/{...}
+#   image/amd64/{quickrest,quickrest-engine,licenses/}, image/arm64/{...}
 #   docker buildx build -f packaging/Dockerfile --platform linux/amd64,linux/arm64 image/
 #
 # The core runs as root in the container (a backup reads every file mounted for it);
@@ -26,6 +26,8 @@ RUN apk add --no-cache ca-certificates tzdata \
 
 COPY --chmod=0755 ${TARGETARCH}/quickrest /usr/bin/quickrest
 COPY --chmod=0755 ${TARGETARCH}/quickrest-engine /usr/libexec/quickrest/quickrest-engine
+# The licenses of QuickRest and of what is in its programs.
+COPY ${TARGETARCH}/licenses/ /usr/share/licenses/quickrest/
 
 ENV CONFIG_DIR=/config \
     ENGINE_BIN=/usr/libexec/quickrest/quickrest-engine \

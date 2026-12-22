@@ -76,6 +76,20 @@ contents:
     type: dir
     file_info: {mode: 0755}
     packager: deb
+  # The folders that are QuickRest's alone go with it: rpm leaves behind, empty, those that no
+  # package says are its own.
+  - dst: /usr/libexec/quickrest
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/quickrest
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/doc/quickrest
+    type: dir
+    file_info: {mode: 0755}
+  - dst: /usr/share/licenses/quickrest
+    type: dir
+    file_info: {mode: 0755}
   - src: packaging/env.example
     dst: /usr/share/quickrest/env.example
     file_info: {mode: 0644}
@@ -90,17 +104,15 @@ contents:
     dst: /usr/share/doc/quickrest/CHANGELOG.md
   - src: target/package/LICENSE
     dst: /usr/share/licenses/quickrest/LICENSE
-  # The folder of the engine's licenses, then the files in it. Not nfpm's type tree: it wrote
-  # the folder with Go's own folder bit in its mode (20000000755), which pacman read as
-  # permissions different from the folder's, and said so at every update.
-  - dst: /usr/share/licenses/quickrest/engine
-    type: dir
-    file_info: {mode: 0755}
-  - src: target/package/engine-licenses/*
-    dst: /usr/share/licenses/quickrest/engine/
+  # Those of what is in the programs (licenses.py). Not nfpm's type tree: it wrote a folder with
+  # Go's own folder bit in its mode (20000000755), which pacman read as permissions different
+  # from the folder's, and said so at every update.
+  - src: target/package/licenses/*
+    dst: /usr/share/licenses/quickrest/
     file_info: {mode: 0644}
 
 scripts:
+  preinstall: packaging/scripts/preinstall.sh
   postinstall: packaging/scripts/postinstall.sh
   preremove: packaging/scripts/preremove.sh
   postremove: packaging/scripts/postremove.sh
@@ -114,5 +126,6 @@ rpm:
 archlinux:
   packager: anto294
   scripts:
-    # Arch calls post_upgrade, not post_install, on an update.
+    # Arch calls pre_upgrade and post_upgrade, not pre_install and post_install, on an update.
+    preupgrade: packaging/scripts/preinstall.sh
     postupgrade: packaging/scripts/postinstall.sh

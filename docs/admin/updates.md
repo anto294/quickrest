@@ -72,7 +72,8 @@ restart is cancelled by this one, as by any dnf command, and prepared again late
 The page reloads by itself when the new release answers.
 
 If nothing happens: `journalctl -u quickrest-update`. If nothing ran there at all, the unit
-that starts updates may be off: `sudo systemctl enable --now quickrest-update.path`. If the
+that starts updates may be off, and an update of the package leaves it so:
+`sudo systemctl enable --now quickrest-update.path`. If the
 package manager found no newer version yet, try again later: the repository looks for new
 releases once a day.
 

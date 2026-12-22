@@ -57,7 +57,7 @@ update() {
 # ---------------------------
 #   build
 # ---------------------------
-# Build the engine with the pinned modules only, and collect the licenses next to it.
+# Build the engine with the pinned modules only.
 build() {
     fetch_restic
     cp "$here/go.mod" "$here/go.sum" "$out/src/"
@@ -69,9 +69,6 @@ build() {
     # Its mode and its folder's are set, not left to the umask: the core refuses an engine
     # that others may write, or that sits in a folder others may write.
     chmod 0755 "$out" "$out/quickrest-engine"
-    mkdir -p "$out/licenses"
-    install -m 0644 "$out/src/LICENSE" "$out/licenses/restic.txt"
-    install -m 0644 "$(cd "$out/src" && go list -m -f '{{.Dir}}' github.com/rclone/rclone)/COPYING" "$out/licenses/rclone.txt"
     (cd "$out" && sha256sum quickrest-engine)
 }
 
