@@ -83,17 +83,33 @@ service on the same machine by its LAN address.
 
 ## Health check pings
 
-A plan's **Address to call** gets, with a `text/plain` body of the last lines of the
-operation's log (up to 10,000 characters):
+A plan's **Address to call** gets a request when a backup starts and when it ends. In the
+healthchecks.io convention (hosted or self-hosted, and services that copy it), with a
+`text/plain` body of the last lines of the operation's log (up to 10,000 characters):
 
 | When | Request |
 |---|---|
 | a backup starts | `POST <address>/start` |
 | it succeeds | `POST <address>` |
-| it fails, or ends with warnings | `POST <address>/fail` |
+| it fails, is cancelled, or ends with warnings | `POST <address>/fail` |
 
-This is the healthchecks.io convention (hosted or self-hosted), also understood by services
-that copy it.
+`/start` and `/fail` go at the end of the address's path, before its query if it has one
+(`…/start?create=1`).
+
+An address whose path ends with `/api/push/<token>` is an Uptime Kuma push monitor's, which has
+one address for every event and is asked nothing else:
+
+| When | Request |
+|---|---|
+| a backup starts | none |
+| it succeeds | `GET <address>?status=up&msg=OK` |
+| it fails, is cancelled, or ends with warnings | `GET <address>?status=down&msg=<the reason>` (up to 250 characters) |
+
+`status` and `msg` replace those the address has; the rest of its query stays.
+
+An answer of 300 or more, or none in 10 seconds, is written in the operation's log and changes
+nothing of the backup. A backup stopped with QuickRest sends nothing at its end: it goes on at
+the next start.
 
 ## Hooks
 

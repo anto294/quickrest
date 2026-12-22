@@ -129,18 +129,26 @@ backup failed, late, never backed up). Sent unless notifications are set to Neve
 
 ## Health check pings
 
-A plan's **Address to call** (advanced → Outside monitoring) follows the healthchecks.io
-convention:
+A plan's **Address to call** (advanced → Outside monitoring) tells a service of each backup, so
+that it warns you when one fails, and also when none comes any more (this machine is off, or
+QuickRest is). Two kinds of service are known, from the address alone:
 
-| When | Request |
-|---|---|
-| A backup starts | `POST <address>/start` |
-| It succeeds | `POST <address>` |
-| It fails, or ends with warnings | `POST <address>/fail` |
+- **healthchecks.io**, hosted or self-hosted, and services that copy its format: paste the
+  check's ping address. One with `?create=1` at its end works too. The service gets the last
+  lines of the operation's log.
+- **Uptime Kuma**: paste the address of a monitor of type *Push*, as its page gives it. Set the
+  monitor's heartbeat interval longer than the time between two backups: at the default, a
+  minute, it would call the plan down between one backup and the next.
 
-The body carries the last lines of the operation's log (up to 10,000 characters). Works with
-healthchecks.io (hosted or self-hosted) and services that copy its format, such as Uptime
-Kuma's push monitors.
+| When | healthchecks.io | Uptime Kuma |
+|---|---|---|
+| A backup starts | "started" | nothing |
+| It succeeds | up | up |
+| It fails, is cancelled, or ends with warnings | down, with the log | down, with the reason |
+
+A backup stopped with QuickRest (an update, a restart of the machine) is not told as a
+failure: it goes on at the next start. The requests themselves are in
+[Integrations](../reference/integrations.md#health-check-pings).
 
 ## Metrics (Prometheus)
 

@@ -1011,7 +1011,13 @@ impl Engine {
                 _ = save.tick() => self.save_progress(&op).await,
             }
         };
-        if result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst) {
+        let stopped = result == Err(OpError::Cancelled) && self.closing.load(Ordering::SeqCst);
+        // One stopped with the core is not told as a failure: it goes on at the next start.
+        // If it does not, its health check warns by itself that nothing came.
+        if op.kind == BACKUP && !stopped {
+            self.ping_end(&op, &result).await;
+        }
+        if stopped {
             // Stopped with the core: left queued or running in history.db, with its progress,
             // so the next start sees it interrupted (and resume() may queue it again).
             self.log(&op, "Interrupted by a stop of quickrest", SOURCE_RESTIC);

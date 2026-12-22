@@ -987,13 +987,37 @@ impl Engine {
         }
     }
 
-    /// Ping a plan's health check address; a failure is logged, never raised.
-    pub(super) async fn ping(&self, op: &Operation, url: &str, event: &str, body: &str) {
+    /// Tell the health check of a backup's plan that it starts; a failure to reach it is
+    /// logged, never raised.
+    pub(super) async fn ping_start(&self, op: &Operation) {
+        self.ping(op, "start", "").await;
+    }
+
+    /// Tell the health check of a backup's plan how it ended: a warning, a cancel and a
+    /// backup that could not start are failures too.
+    pub(super) async fn ping_end(&self, op: &Operation, result: &OpResult<()>) {
+        let (event, reason) = match result {
+            Err(err) => ("fail", err.text().to_string()),
+            Ok(()) if op.status() == WARNING => ("fail", lock(&op.state).row.error.clone().unwrap_or_default()),
+            Ok(()) => ("success", String::new()),
+        };
+        self.ping(op, event, &reason).await;
+    }
+
+    /// Ping the health check address of a backup's plan, when it has one, with its log so far.
+    async fn ping(&self, op: &Operation, event: &str, reason: &str) {
+        let plan = op.plan.as_deref().unwrap_or_default();
+        let url = self.store.vault().healthcheck_url(plan).to_string();
         if url.is_empty() {
             return;
         }
-        if let Err(err) = notify::ping(url, event, body).await {
-            self.log(op, &format!("Health check ping failed: {err}"), SOURCE_RESTIC);
+        let mut log: Vec<String> = lock(&op.state).log.iter().cloned().collect();
+        // The line that says why it failed is logged only after this ping.
+        if !log.iter().any(|line| line.contains(reason)) {
+            log.push(reason.to_string());
+        }
+        if let Err(err) = notify::ping(&url, event, reason, &log.join("\n")).await {
+            self.log(op, &format!("Health check ping failed ({event}): {err}"), SOURCE_RESTIC);
         }
     }
 }

@@ -174,9 +174,9 @@ again). See [Hooks](databases-snapshots-hooks.md#hooks).
 
 ### Outside monitoring
 
-**Address to call**: a health check service (healthchecks.io, Uptime Kuma, …) called when a
-backup starts, ends and fails; if the calls stop, the service warns you. See
-[Integrations](../reference/integrations.md#health-check-pings).
+**Address to call**: the ping address of a healthchecks.io check or the push address of an
+Uptime Kuma monitor, called when a backup starts, ends and fails; if the calls stop, the
+service warns you. See [Monitoring](monitoring.md#health-check-pings).
 
 **Recovery point objective**: the most data you accept to lose (hours, days, weeks; up to a
 year). When the last good backup is older than this, the plan is out of its objective, you are

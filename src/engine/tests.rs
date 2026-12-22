@@ -1709,6 +1709,98 @@ async fn failures_hooks_and_replicas() {
     );
 }
 
+/// The events a backup's health check was told, in order: none can reach the address the
+/// test gives it, and each that cannot is a line of the log.
+fn pings(log: &[String]) -> Vec<String> {
+    log.iter()
+        .filter_map(|line| line.strip_prefix("Health check ping failed (")?.split_once(')'))
+        .map(|(event, _)| event.to_string())
+        .collect()
+}
+
+/// A plan's health check is told how each backup ends, however it ends: a hook that fails
+/// after it and a backup that cannot start too. Only one stopped with the core is told
+/// nothing: it goes on at the next start.
+#[tokio::test]
+async fn a_health_check_is_told_how_each_backup_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let hold = dir.path().join("hold");
+    for (name, text) in [
+        ("fail.sh", "exit 4".to_string()),
+        ("wait.sh", format!("while [ -e {} ]; do sleep 0.05; done", hold.display())),
+    ] {
+        std::fs::write(hooks.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
+        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let base = {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        // Nothing listens there: a connection to it is refused at once by the system.
+        document["healthcheck_url"] = json!("http://255.255.255.255/ping");
+        document
+    };
+    let with = |changes: Value| {
+        let mut document = base.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            document[key] = value.clone();
+        }
+        document
+    };
+    let copy = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
+    for (changes, code, told) in [
+        (json!({}), None, vec!["start", "success"]),
+        // A copy whose repository is not there: a warning.
+        (json!({"replicas": copy}), Some("replica_failed"), vec!["start", "fail"]),
+        (
+            json!({"hooks": {"before": "fail.sh"}}),
+            Some("hook_failed"),
+            vec!["start", "fail"],
+        ),
+        (
+            json!({"hooks": {"after": "fail.sh"}}),
+            Some("hook_failed"),
+            vec!["start", "fail"],
+        ),
+    ] {
+        store.save_plan(Some(&plan), &with(changes)).await.unwrap();
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(op.error_code().as_deref(), code, "{:?}", op.with_log());
+        let log: Vec<String> = lock(&op.state).log.iter().cloned().collect();
+        assert_eq!(pings(&log), told, "{code:?}: {log:?}");
+    }
+    // A hook that anyone may change now: the plan is refused before anything runs.
+    std::fs::set_permissions(hooks.join("fail.sh"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("plan_invalid"));
+    let log: Vec<String> = lock(&op.state).log.iter().cloned().collect();
+    assert_eq!(pings(&log), ["fail"], "{log:?}");
+    // Cancelled while it runs, then stopped with the core.
+    std::fs::write(&hold, "").unwrap();
+    store
+        .save_plan(Some(&plan), &with(json!({"hooks": {"before": "wait.sh"}})))
+        .await
+        .unwrap();
+    for (stop, told) in [(false, vec!["start", "fail"]), (true, vec!["start"])] {
+        let op = engine
+            .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+            .await
+            .unwrap();
+        while op.public()["progress"]["phase"] != "before_hook" {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        if stop {
+            engine.stop().await;
+        } else {
+            assert!(engine.cancel(op.id).await);
+        }
+        let log = engine.history.get(op.id).unwrap().unwrap().log.unwrap();
+        assert_eq!(pings(&log), told, "{log:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_hold_stops_new_operations() {
     let dir = tempfile::tempdir().unwrap();

@@ -39,8 +39,7 @@ impl Engine {
         // Waits while a restore puts the plan's files back in place.
         let _files = self.files_shared(&plan.id, &op.cancel).await?;
         self.prepare_backup(op, &plan).await;
-        let health = self.store.vault().healthcheck_url(&plan.id).to_string();
-        self.ping(op, &health, "start", "").await;
+        self.ping_start(op).await;
         let result = async {
             if !plan.hooks.before.is_empty() {
                 self.start(op);
@@ -56,7 +55,6 @@ impl Engine {
             self.after_backup(op, &plan, &repo, &target).await
         }
         .await;
-        let log = || lock(&op.state).log.iter().cloned().collect::<Vec<_>>().join("\n");
         if let Err(err) = result {
             if !plan.hooks.failure.is_empty() {
                 op.phase("failure_hook");
@@ -79,7 +77,6 @@ impl Engine {
                     )
                     .await;
             }
-            self.ping(op, &health, "fail", &log()).await;
             return Err(err);
         }
         if !plan.hooks.after.is_empty() {
@@ -87,8 +84,6 @@ impl Engine {
             self.hook(op, &plan, &repo, &plan.hooks.after, "after", "", &op.cancel, HOOK_TIMEOUT)
                 .await?;
         }
-        let event = if op.status() == WARNING { "fail" } else { "success" };
-        self.ping(op, &health, event, &log()).await;
         Ok(())
     }
 
