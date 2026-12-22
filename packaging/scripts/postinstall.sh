@@ -25,9 +25,11 @@ getent group adm >/dev/null && chgrp adm /var/log/quickrest
 systemctl daemon-reload
 # The watch for an update asked from the page: it does nothing unless UPDATE_FROM_UI=true.
 systemctl enable --now quickrest-update.path >/dev/null 2>&1 || true
+# The folder of the configuration, which the settings may put elsewhere.
+data=$(sed -n 's/^[[:space:]]*CONFIG_DIR=//p' /etc/quickrest/env | tail -n 1 | tr -d "\"'" | sed 's/[[:space:]]*$//')
 if systemctl is-enabled --quiet quickrest.service 2>/dev/null; then
     systemctl try-restart quickrest.service
-elif [ ! -e /var/lib/quickrest/config.json ]; then
+elif [ ! -e "${data:-/var/lib/quickrest}/config.json" ]; then
     systemctl enable --now quickrest.service
     /usr/libexec/quickrest/first-start || true
 elif [ -e /var/lib/quickrest/.was-enabled ]; then

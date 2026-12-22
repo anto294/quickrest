@@ -237,6 +237,13 @@ jobs:
           sudo apt-get install -y --reinstall "./$deb" | tee "$RUNNER_TEMP/told"
           grep -q 'service of QuickRest is off' "$RUNNER_TEMP/told"
           if systemctl is-active quickrest.service; then echo "a service turned off was started"; exit 1; fi
+          # Also with the configuration in a folder of the admin's own.
+          sudo install -d -m 0700 "/srv/its own"
+          sudo mv /var/lib/quickrest/config.json "/srv/its own/config.json"
+          echo 'CONFIG_DIR="/srv/its own"' | sudo tee -a /etc/quickrest/env >/dev/null
+          sudo apt-get install -y --reinstall "./$deb" | tee "$RUNNER_TEMP/told"
+          grep -q 'service of QuickRest is off' "$RUNNER_TEMP/told"
+          if systemctl is-active quickrest.service; then echo "a service turned off was started"; exit 1; fi
           sudo apt-get purge -y quickrest
           if id quickrest; then echo "the purge left the user"; exit 1; fi
           test ! -e /etc/quickrest
