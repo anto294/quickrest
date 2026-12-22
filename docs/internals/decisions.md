@@ -85,7 +85,7 @@ Storages differ: a local disk takes several backups at once, a small S3 bucket o
 
 ## Interrupted backups resume, at most three times
 
-A long first backup can take days, and a host restarts in the meantime. The progress of every running operation is saved in history.db every 5 seconds; a stop of QuickRest leaves its operations there as they were, and the next start queues each interrupted backup again before the scheduler runs (plans with `resume`, on by default). restic itself does not upload again what the interrupted run had already indexed, so a resume costs a new scan, not a new upload. A backup interrupted three times in a row is not queued again: one that brings the host down (memory, a crash) must not do it at every start.
+A long first backup can take days, and a host restarts in the meantime. The progress of every running operation is saved in history.db every 5 seconds; a stop of QuickRest leaves its operations there as they were, and the next start queues each interrupted backup again before the scheduler runs (plans with `resume`, on by default). restic itself does not upload again what the interrupted run had already indexed, so a resume costs a new scan, not a new upload. A backup is queued again three times in a row at most: one that brings the host down (memory, a crash) must not do it at every start.
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 

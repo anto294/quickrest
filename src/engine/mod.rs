@@ -63,8 +63,9 @@
 //! totals from the scan before) is saved in history.db every PROGRESS_SAVE. At the next start,
 //! resume() queues again, before anything else, each backup a stop interrupted, when its plan
 //! has resume on (trigger "resume"). restic does not upload again what the interrupted run
-//! already indexed in the repository. A backup interrupted MAX_RESUMES times in a row is not
-//! queued again: a backup that brings the host down must not do it at every start.
+//! already indexed in the repository. One queued again MAX_RESUMES times in a row, and
+//! interrupted each time, is left: a backup that brings the host down must not do it at every
+//! start.
 //!
 //! This file holds the queue, the slots and locks, and what every operation shares; the
 //! operations themselves are in backup.rs, snapshots.rs and upkeep.rs, each an `impl Engine`.
@@ -168,7 +169,7 @@ const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });
 /// The keys with the same password a key change removes, at most: an earlier change that
 /// stopped halfway may have left one more.
 const SAME_KEYS: usize = 5;
-/// A backup interrupted this many times in a row is not queued again.
+/// How many times in a row a backup that a stop interrupted is queued again.
 const MAX_RESUMES: u64 = 3;
 /// The trigger of a backup queued again after a stop.
 pub const RESUME: &str = "resume";
@@ -955,7 +956,7 @@ impl Engine {
             if resumes > MAX_RESUMES {
                 self.logs.add(
                     SOURCE_RESTIC,
-                    &format!("#{} interrupted {MAX_RESUMES} times in a row: not queued again", old.id),
+                    &format!("#{} interrupted {resumes} times in a row: not queued again", old.id),
                 );
                 continue;
             }
