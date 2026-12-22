@@ -40,6 +40,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An update of the package turned on again a service that an admin had turned off, when `CONFIG_DIR` is not the default folder.
 - Where QuickRest's repository is turned off (`enabled=0`, `Enabled: no`), the page no longer offers to update from it.
 - A person named `.` or `..` could be added and then neither changed nor removed. Such names are refused.
+- Settings sent through the API or the configuration file without `max_concurrent` allowed one heavy operation at a time, where the reference says 4.
 - Every update of the Arch package said "directory permissions differ on /usr/share/licenses/quickrest/engine/", and `pacman -Qkk quickrest` found the folder changed: the package gave that folder a mode with a bit too many. It now gives it 755, as every other folder.
 - A copy of the repository's file left beside it, under a name that apt or dnf does not read (such as `.bak` or `.rpmsave`), made the page take the install for one from the package repository.
 - The recovery kit printed from the dark theme came out in light text, hardly seen on paper, in the middle of the page, and its list of storages was cut after a screen's height. A sheet printed from the page is now black on white whatever the theme, starts at the top of the paper, and has every line.

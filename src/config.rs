@@ -83,6 +83,8 @@ const UI_MODES: &[&str] = &["", "basic", "advanced"];
 /// The languages of the notifications (those of the page).
 // English only for now: the other translations come later.
 pub const LANGUAGES: &[&str] = &["en"];
+/// Heavy operations (backup, prune, check) at once on the whole node, by default.
+const CONCURRENT: i64 = 4;
 /// Heavy operations (backup, prune, check) at once on the whole node, at most.
 const MAX_CONCURRENT: i64 = 64;
 /// Heavy operations at once on one storage, at most.
@@ -983,7 +985,7 @@ impl Default for Settings {
             notify_format: "ntfy".into(),
             notify_on: "failure".into(),
             notify_language: "en".into(),
-            max_concurrent: 4,
+            max_concurrent: CONCURRENT,
             email_host: String::new(),
             email_port: 465,
             email_security: "tls".into(),
@@ -2295,7 +2297,7 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
         notify_format,
         notify_on: check.choice("notify_on", "failure", NOTIFY_ON),
         notify_language: check.choice("notify_language", "en", LANGUAGES),
-        max_concurrent: check.number("max_concurrent", 1, 1, MAX_CONCURRENT),
+        max_concurrent: check.number("max_concurrent", CONCURRENT, 1, MAX_CONCURRENT),
         email_host: check.text("email_host", "", email, 253),
         email_port: check.number("email_port", 465, 1, 65535),
         email_security: check.choice("email_security", "tls", EMAIL_SECURITY),
@@ -3462,6 +3464,8 @@ mod tests {
     fn settings_and_urls() {
         let settings =
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
+        // A document that leaves something out gets its default, the one of a new install.
+        assert_eq!(settings_from_json(&json!({})).unwrap(), Settings::default());
         assert_eq!(settings.notify_language, "en");
         assert_eq!(settings.instance_name, "");
         assert_eq!(
