@@ -50,7 +50,7 @@ One command installs and updates QuickRest on any distribution with systemd:
 curl -fsSLO https://raw.githubusercontent.com/anto294/quickrest/main/packaging/get.sh
 less get.sh                 # read it first
 sudo sh get.sh              # install or update to the latest release (x86_64 or aarch64)
-sudo sh get.sh v0.3.9       # a given release
+sudo sh get.sh v0.3.10      # a given release
 ```
 
 With no release named it does nothing when the latest is already there, so no backup is
@@ -180,9 +180,9 @@ Download the package for your architecture from the
 [Verify a download](#verify-a-download)), then:
 
 ```bash
-sudo apt install ./quickrest_0.3.9-1_amd64.deb         # Debian, Ubuntu (arm64: _arm64.deb)
-sudo dnf install ./quickrest-0.3.9-1.x86_64.rpm        # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
-sudo pacman -U quickrest-0.3.9-1-x86_64.pkg.tar.zst    # Arch (aarch64)
+sudo apt install ./quickrest_0.3.10-1_amd64.deb        # Debian, Ubuntu (arm64: _arm64.deb)
+sudo dnf install ./quickrest-0.3.10-1.x86_64.rpm       # Fedora, RHEL, Rocky, Alma (aarch64.rpm)
+sudo pacman -U quickrest-0.3.10-1-x86_64.pkg.tar.zst   # Arch (aarch64)
 ```
 
 Updating means installing the next release's
@@ -292,26 +292,26 @@ and adjust the paths. The engine build is reproducible: the same commit gives th
 
 ## Verify a download
 
-The assets of a release, for version 0.3.9:
+The assets of a release, for version 0.3.10:
 
 | File | What |
 |---|---|
-| `quickrest_0.3.9-1_amd64.deb`, `quickrest_0.3.9-1_arm64.deb` | Debian packages |
-| `quickrest-0.3.9-1.x86_64.rpm`, `quickrest-0.3.9-1.aarch64.rpm` | RPM packages |
-| `quickrest-0.3.9-1-x86_64.pkg.tar.zst`, `quickrest-0.3.9-1-aarch64.pkg.tar.zst` | Arch packages |
-| `quickrest-v0.3.9-linux-x86_64.tar.gz`, `quickrest-v0.3.9-linux-aarch64.tar.gz` | tarballs with `install.sh` |
+| `quickrest_0.3.10-1_amd64.deb`, `quickrest_0.3.10-1_arm64.deb` | Debian packages |
+| `quickrest-0.3.10-1.x86_64.rpm`, `quickrest-0.3.10-1.aarch64.rpm` | RPM packages |
+| `quickrest-0.3.10-1-x86_64.pkg.tar.zst`, `quickrest-0.3.10-1-aarch64.pkg.tar.zst` | Arch packages |
+| `quickrest-v0.3.10-linux-x86_64.tar.gz`, `quickrest-v0.3.10-linux-aarch64.tar.gz` | tarballs with `install.sh` |
 | `*.rust.cdx.json`, `*.engine.spdx.json` | SBOMs: the Rust crates (CycloneDX), the engine's Go modules (SPDX) |
 | `SHA256SUMS` | the checksums of all of them |
 | `quickrest-vX.Y.Z.intoto.jsonl` | the signed build provenance of all of them (0.3.1 and later) |
 
-The container image is tagged `0.3.9`, `0.3` and `latest` (final releases only).
+The container image is tagged `0.3.10`, `0.3` and `latest` (final releases only).
 
 Each release has `SHA256SUMS` and a build provenance signed in GitHub Actions (Sigstore):
 
 ```bash
 sha256sum -c --ignore-missing SHA256SUMS
-gh attestation verify quickrest_0.3.9-1_amd64.deb --repo anto294/quickrest
-gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.9 --repo anto294/quickrest
+gh attestation verify quickrest_0.3.10-1_amd64.deb --repo anto294/quickrest
+gh attestation verify oci://ghcr.io/anto294/quickrest:0.3.10 --repo anto294/quickrest
 ```
 
 `gh` asks GitHub for the provenance. With the `.intoto.jsonl` file of the release it needs no
