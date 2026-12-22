@@ -33,16 +33,20 @@ function isoWeek(date) {
   return `${d.getUTCFullYear()}-${Math.ceil(((d - yearStart) / 86400000 + 1) / 7)}`;
 }
 
-// The seconds of a keep_within text ("1y2m3d4h"), or 0.
-function withinSeconds(text) {
-  const units = { y: 365 * 86400, m: 30 * 86400, d: 86400, h: 3600 };
-  let total = 0;
-  for (const [, n, unit] of (text || "").matchAll(/(\d+)([ymdh])/g)) total += Number(n) * units[unit];
-  return total;
+// Where a keep_within text ("1y2m3d4h") goes back to from date, on the calendar as restic
+// counts it (a month is as long as it is); null when the text says nothing.
+function withinStart(text, date) {
+  const back = { y: 0, m: 0, d: 0, h: 0 };
+  for (const [, n, unit] of (text || "").matchAll(/(\d+)([ymdh])/g)) back[unit] += Number(n);
+  if (!Object.values(back).some(Boolean)) return null;
+  const from = new Date(date);
+  from.setFullYear(from.getFullYear() - back.y, from.getMonth() - back.m, from.getDate() - back.d);
+  return new Date(from.getTime() - back.h * 3600000);
 }
 
-// Which of the snapshots (Dates, newest first) a policy keeps: a Set of their indexes.
-function keptBy(policy, snapshots) {
+// Which of the snapshots (Dates, newest first) a policy keeps: a Set of their indexes. With
+// all, they are all there are: restic keeps the oldest one too while a count is not used up.
+function keptBy(policy, snapshots, all = false) {
   const kept = new Set();
   const buckets = {
     keep_last: (d, i) => String(i),
@@ -58,17 +62,17 @@ function keptBy(policy, snapshots) {
     snapshots.forEach((date, i) => {
       if (left <= 0) return;
       const bucket = buckets[name](date, i);
-      if (bucket !== last) {
+      if (bucket !== last || (all && i === snapshots.length - 1)) {
         kept.add(i);
         last = bucket;
         left -= 1;
       }
     });
   }
-  const within = withinSeconds(policy.keep_within);
-  if (within && snapshots.length) {
+  const from = snapshots.length ? withinStart(policy.keep_within, snapshots[0]) : null;
+  if (from) {
     snapshots.forEach((date, i) => {
-      if ((snapshots[0] - date) / 1000 <= within) kept.add(i);
+      if (date > from) kept.add(i);
     });
   }
   return kept;
@@ -145,7 +149,7 @@ async function snapshotTimes(planId) {
 // oldest on the start, those it removes struck out, and how many stay and go.
 function actualPreview(policy, forever, times) {
   if (!times.length) return el("p", { class: "muted small", text: t("retention.actual_none") });
-  const kept = forever || keepsAll(policy) ? new Set(times.map((_, i) => i)) : keptBy(policy, times);
+  const kept = forever || keepsAll(policy) ? new Set(times.map((_, i) => i)) : keptBy(policy, times, true);
   // The pinned ones stay besides: restic counts them as any other, and keeps them anyway.
   times.forEach((time, i) => time.pinned && kept.add(i));
   const gone = times.length - kept.size;

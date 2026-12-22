@@ -1156,3 +1156,32 @@ test("the first setup says how long a password may be", async ({ page }) => {
   await page.getByRole("button", { name: "Create", exact: true }).click();
   await expect(page.locator("#login-error")).toHaveText("A password has between 8 and 256 characters.");
 });
+
+test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
+  // 40 daily snapshots; how many stay is what the engine itself answers for these policies
+  // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
+  // a month is as long as it is.
+  const newest = Date.UTC(2026, 11, 20, 12);
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/snapshots$/, (route) => route.fulfill({
+    json: Array.from({ length: 40 }, (_, n) => ({ id: String(n).padStart(64, "0"), time: new Date(newest - n * 86_400_000).toISOString() })),
+  }));
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await panel.getByRole("tab", { name: "Retention" }).click();
+  const field = (name) => panel.locator(`[data-field="retention.${name}"] input`);
+  const policies = [
+    [{ keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, 12],
+    [{ keep_monthly: 12 }, 3],
+    [{ keep_weekly: 52 }, 7],
+    [{ keep_daily: 14 }, 14],
+    [{ keep_within: "1m" }, 30],
+    [{ keep_within: "1m12h" }, 31],
+  ];
+  for (const [policy, kept] of policies) {
+    for (const name of ["keep_last", "keep_hourly", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"]) await field(name).fill(String(policy[name] || 0));
+    await field("keep_within").fill(policy.keep_within || "");
+    await expect(panel.locator(".actual"), JSON.stringify(policy)).toContainText(`${kept} of 40 stay, ${40 - Number(kept)} removed.`);
+  }
+});
