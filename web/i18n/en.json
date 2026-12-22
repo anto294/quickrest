@@ -666,6 +666,7 @@
   "error.save_failed": "The change could not be saved.",
   "error.secret_invalid": "Not a valid secret (at most {limit} characters).",
   "error.secret_multiline": "Put it on one line: a secret cannot hold a line break.",
+  "error.secret_server_changed": "The server changed: type this again, or remove it. What was saved for the other server is not sent to this one.",
   "error.setup_required": "The setup is not done.",
   "error.shutting_down": "QuickRest is stopping.",
   "error.snapshot_failed": "The snapshot of the filesystem could not be taken or used.",

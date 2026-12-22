@@ -104,7 +104,11 @@ replica's `password`, the settings `notify_url` and `email_password`, `global_ke
 | `{credential: name}` | a systemd credential (`LoadCredential=` or `LoadCredentialEncrypted=` in a drop-in), from `$CREDENTIALS_DIRECTORY` |
 | `{file: /path}` | a file of its own: owned by root, written by nobody else (and best read by nobody else); a Docker or Kubernetes secret is one |
 | `"text"` | the YAML file itself, which must then be read by nobody else (`chmod 600`) |
-| `null` | nothing: QuickRest keeps the one it has |
+| `null` | nothing: QuickRest keeps the one it has, as long as the server it is for stays the same |
+
+When the file gives a storage, a plan's database or the email another server, `null` is refused
+for its secrets (`secret_server_changed`; `quickrest config check` says so too): write the new
+one, or `""` for none.
 
 `quickrest config export` writes every secret as `null`, so an export never holds one.
 

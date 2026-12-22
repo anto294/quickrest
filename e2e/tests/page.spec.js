@@ -1297,6 +1297,40 @@ async function withStorage(page, document, use) {
   }
 }
 
+test("a storage's saved password is asked again for another server, and can be removed", async ({ page }) => {
+  await logIn(page);
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  const document = { name: "Rest", kind: "rest", location: "http://127.0.0.1:1/", secrets: { RESTIC_REST_USERNAME: "me", RESTIC_REST_PASSWORD: "a-rest-password" } };
+  await withStorage(page, document, async (id, saved) => {
+    const panel = await editStorage(page, id, "Rest");
+    const field = (name) => panel.locator(`[data-field="secrets.RESTIC_REST_${name}"]`);
+    await expect(field("PASSWORD").locator("input")).toHaveAttribute("placeholder", "Saved (empty keeps it)");
+    // Another server: nothing is saved until each is typed again, or removed.
+    await panel.getByLabel("Address", { exact: true }).fill("http://localhost:1/");
+    const save = panel.getByRole("button", { name: "Save", exact: true });
+    await save.click();
+    for (const name of ["USERNAME", "PASSWORD"]) await expect(field(name).locator(".field-error")).toContainText("The server changed: type this again, or remove it.");
+    expect((await saved()).location).toBe("http://127.0.0.1:1/");
+    expect(await overflows(page)).toEqual([]);
+    await field("USERNAME").locator("input").fill("you");
+    // The button begins where its field does.
+    const left = (node) => node.evaluate((at) => Math.round(at.getBoundingClientRect().left));
+    expect(await left(field("PASSWORD").getByRole("button"))).toBe(await left(field("PASSWORD").locator("input")));
+    // Removed, kept after all, removed: said in the field.
+    const password = field("PASSWORD").locator("input");
+    for (const [button, words] of [["Remove", "Removed when you save"], ["Keep", "Saved (empty keeps it)"], ["Remove", "Removed when you save"]]) {
+      await field("PASSWORD").getByRole("button", { name: `${button} the one saved` }).click();
+      await expect(password).toHaveAttribute("placeholder", words);
+      await expect(password).toBeFocused();
+      await expect(field("PASSWORD").locator(".field-error")).toBeEmpty();
+    }
+    await save.click();
+    await expect(panel.getByText(/^Cannot connect: /)).toBeVisible();
+    const now = await saved();
+    expect([now.location, now.secret_set]).toEqual(["http://localhost:1/", ["RESTIC_REST_USERNAME"]]);
+  });
+});
+
 test("a proxy with a login is shown to nobody, and stays when its storage is saved again", async ({ page }) => {
   await logIn(page);
   await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();

@@ -19,6 +19,27 @@ pub const FILE: &str = "providers.json";
 /// The options naming a proxy, which may hold a login (user:password@host:port): one that does
 /// is kept among the secrets (config::take_logins), one without is shown as any other option.
 pub const PROXIES: &[&str] = &["http_proxy", "socks_proxy"];
+/// The options naming the server a storage's secrets are sent to, whatever the backend. An S3
+/// provider has an address of its own, used when no endpoint is given.
+pub const SERVERS: &[&str] = &[
+    "api_url",
+    "auth",
+    "auth_url",
+    "download_url",
+    "endpoint",
+    "host",
+    "hostname",
+    "ibm_iam_endpoint",
+    "namenode",
+    "provider",
+    "satellite_address",
+    "site",
+    "storage_url",
+    "sts_endpoint",
+    "tenant_url",
+    "token_url",
+    "url",
+];
 
 // ---------------------------
 //   Setting
@@ -172,6 +193,10 @@ mod tests {
                     "{kind} {name}"
                 );
             }
+        }
+        // Each of the names that say where a storage is belongs to a backend at least.
+        for name in SERVERS {
+            assert!(PROVIDERS.values().any(|p| p.plain().contains(name)), "{name}");
         }
     }
 

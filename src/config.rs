@@ -397,6 +397,56 @@ pub fn take_logins(storage: &mut Storage) -> BTreeMap<String, String> {
     taken
 }
 
+/// The problem of a saved secret whose server changed, when it is not typed again.
+pub const SECRET_SERVER_CHANGED: &str = "secret_server_changed";
+
+// ---------------------------
+//   server_of
+// ---------------------------
+/// The server an address names (an http(s) address, or host:port): its name, and whether it is
+/// spoken to in clear (http).
+fn server_of(address: &str) -> (String, bool) {
+    if let Some(url) = http_url(address.trim()) {
+        return (url.host_str().unwrap_or_default().to_lowercase(), url.scheme() == "http");
+    }
+    let rest = address.trim().rsplit("://").next().unwrap_or_default();
+    let place = rest.split('/').next().unwrap_or_default();
+    let place = place.rsplit('@').next().unwrap_or_default();
+    let name = match place.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() && (!name.contains(':') || name.ends_with(']')) => name,
+        _ => place,
+    };
+    (name.trim_matches(['[', ']']).to_lowercase(), false)
+}
+
+// ---------------------------
+//   same_server
+// ---------------------------
+/// Whether two addresses name the same server, on whatever port and path, and the second one
+/// does not speak in clear where the first did not.
+pub fn same_server(old: &str, new: &str) -> bool {
+    let ((old, was_clear), (new, clear)) = (server_of(old), server_of(new));
+    old == new && (was_clear || !clear)
+}
+
+// ---------------------------
+//   same_storage_server
+// ---------------------------
+/// Whether the secrets saved for a storage would still go to the server they were given for,
+/// once it is changed: else they are asked again (secret_server_changed), so that a password is
+/// not sent where nobody meant to.
+pub fn same_storage_server(old: &Storage, new: &Storage) -> bool {
+    let option = |storage: &Storage, name: &str| storage.options.get(name).cloned().unwrap_or_default();
+    let encrypted = |storage: &Storage| ["tls", "explicit_tls"].iter().any(|name| option(storage, name) == "true");
+    old.kind == new.kind
+        && old.rclone_type == new.rclone_type
+        && same_server(&old.location, &new.location)
+        && providers::SERVERS
+            .iter()
+            .all(|name| same_server(&option(old, name), &option(new, name)))
+        && (encrypted(new) || !encrypted(old))
+}
+
 // ---------------------------
 //   check_location
 // ---------------------------
@@ -791,6 +841,19 @@ pub struct Database {
 //   Database impl
 // ---------------------------
 impl Database {
+    /// Whether the password saved for this database would still go to the same server, once it is
+    /// changed to other (see same_storage_server).
+    pub fn same_server(&self, other: &Self) -> bool {
+        // This machine has several names, and the folder of a socket is one of them.
+        let host = |db: &Self| {
+            let host = db.host.trim().to_lowercase();
+            let here = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") || host.starts_with('/');
+            if here { String::new() } else { host }
+        };
+        (&self.kind, &self.runtime, &self.container) == (&other.kind, &other.runtime, &other.container)
+            && host(self) == host(other)
+    }
+
     /// Whether the plan dumps a database.
     pub fn is_set(&self) -> bool {
         !self.kind.is_empty()
@@ -996,6 +1059,17 @@ pub struct Settings {
     /// How much the page shows: "basic" (the essentials, safe defaults for the rest),
     /// "advanced" (every option), or "" until chosen at the first login.
     pub ui_mode: String,
+}
+
+// ---------------------------
+//   Settings impl
+// ---------------------------
+impl Settings {
+    /// Whether the email password saved would still go to the same server, once these are changed
+    /// to other (see same_storage_server). Without a server it goes nowhere.
+    pub fn same_mail_server(&self, other: &Self) -> bool {
+        other.email_host.is_empty() || self.email_host.eq_ignore_ascii_case(&other.email_host)
+    }
 }
 
 // ---------------------------
@@ -2543,6 +2617,62 @@ mod tests {
         assert!(within("/etc", &["/"]));
         let env: Env = [("BACKUP_ROOTS".to_string(), "/a".to_string())].into_iter().collect();
         assert_eq!(Roots::from_env(&env), roots(&["/a"], &[], &[]));
+    }
+
+    #[test]
+    fn servers_that_are_the_same() {
+        for (old, new, same) in [
+            ("https://nas.lan:8000/me/", "https://NAS.lan/other/", true),
+            ("http://nas.lan:8000/", "https://nas.lan:8443/", true),
+            // The password would go in clear.
+            ("https://nas.lan/", "http://nas.lan/", false),
+            ("https://nas.lan/", "https://nas.lan.example.com/", false),
+            ("https://nas.lan/", "https://nas.lan@evil.example/", false),
+            ("https://[fd00::1]:8000/", "https://[fd00::1]/", true),
+            ("nas.lan", "nas.lan:22", true),
+            ("fd00::1", "fd00::2", false),
+            ("s3.example.com", "https://s3.example.com/", true),
+            ("12abc@us1.storj.io:7777", "12abc@eu1.storj.io:7777", false),
+            ("", "", true),
+            ("", "s3.example.com", false),
+        ] {
+            assert_eq!(same_server(old, new), same, "{old} -> {new}");
+        }
+        let storage = |kind: &str, options: Value| {
+            let data = json!({"name": "S", "kind": "rclone", "rclone_type": kind, "options": options});
+            storage_from_json(&data, "abcd1234", None).unwrap()
+        };
+        let sftp = storage("sftp", json!({"host": "nas.lan", "user": "me"}));
+        for (new, same) in [
+            (
+                storage("sftp", json!({"host": "nas.lan", "user": "you", "port": "2222"})),
+                true,
+            ),
+            (storage("sftp", json!({"host": "other.lan", "user": "me"})), false),
+            (storage("ftp", json!({"host": "nas.lan", "user": "me"})), false),
+        ] {
+            assert_eq!(same_storage_server(&sftp, &new), same, "{:?}", new.options);
+        }
+        let clear = storage("ftp", json!({"host": "nas.lan"}));
+        let tls = storage("ftp", json!({"host": "nas.lan", "explicit_tls": "true"}));
+        assert!(same_storage_server(&clear, &tls) && !same_storage_server(&tls, &clear));
+        // A provider of S3 has an address of its own.
+        let s3 = |provider: &str| storage("s3", json!({"provider": provider}));
+        assert!(same_storage_server(&s3("AWS"), &s3("AWS")) && !same_storage_server(&s3("AWS"), &s3("Wasabi")));
+        let db = |host: &str, container: &str| Database {
+            kind: "postgresql".into(),
+            host: host.into(),
+            container: container.into(),
+            ..Database::default()
+        };
+        for (old, new, same) in [
+            (db("", ""), db("127.0.0.1", ""), true),
+            (db("localhost", ""), db("/run/postgresql", ""), true),
+            (db("", ""), db("db.lan", ""), false),
+            (db("", "one"), db("", "two"), false),
+        ] {
+            assert_eq!(old.same_server(&new), same, "{old:?} {new:?}");
+        }
     }
 
     #[test]

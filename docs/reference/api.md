@@ -124,7 +124,7 @@ their repositories' snapshots and operations, and nothing else.
 | Method and path | Role | Does |
 |---|---|---|
 | `POST /api/v1/storages` | A | add a storage |
-| `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it) |
+| `PUT /api/v1/storages/{storage}`, `DELETE` | A | change, delete it (not while plans use it); in `secrets`, `null` keeps the one saved and `""` removes it; with another server, `null` answers `secret_server_changed` |
 | `POST /api/v1/storages/{storage}/test` | O | test the connection |
 | `GET /api/v1/storages/{storage}/folders?path=` | A | list its folders |
 | `POST /api/v1/storages/{storage}/repository` | A | look at a repository in it (for an import) |

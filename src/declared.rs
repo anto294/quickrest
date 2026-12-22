@@ -288,6 +288,17 @@ fn problem_text(at: &str, problem: &Problem) -> String {
 }
 
 // ---------------------------
+//   server_changed
+// ---------------------------
+/// The problem of a secret kept (null, or not in the file) for a server the file changes.
+fn server_changed(at: &str) -> String {
+    format!(
+        "{at}: {}: write it for the new server, or \"\" for none",
+        config::SECRET_SERVER_CHANGED
+    )
+}
+
+// ---------------------------
 //   short
 // ---------------------------
 /// A value in a few characters, for a change in words.
@@ -581,6 +592,12 @@ fn review_settings(top: &Map<String, Value>, secrets: &Secrets, config: &Config,
     }
     match config::settings_from_json(&merged) {
         Ok(settings) => {
+            if merged.get("email_password").is_none()
+                && vault.is_some_and(|v| !v.email_password().is_empty())
+                && !config.settings.same_mail_server(&settings)
+            {
+                review.problems.push(server_changed("settings.email_password"));
+            }
             let after = serde_json::to_value(&settings).unwrap_or_default();
             let mut changed = differences(&before, &after, &[]);
             changed.extend(secret_changes);
@@ -687,6 +704,17 @@ fn review_storages(
             }
             data["secret_names"] = json!(given.keys().collect::<Vec<_>>());
             data["secrets"] = Value::Object(given);
+        }
+        // A secret kept (null) for a server that is another one now is refused at the save: said here.
+        if current
+            .as_ref()
+            .is_some_and(|current| !config::same_storage_server(current, &storage))
+        {
+            for (key, _) in data["secrets"].as_object().into_iter().flatten().filter(|(_, v)| v.is_null()) {
+                if vault.is_some_and(|v| !v.storage_secrets(&id, std::slice::from_ref(key)).is_empty()) {
+                    review.problems.push(server_changed(&format!("{at}.secrets.{key}")));
+                }
+            }
         }
         if let Some(current) = &current {
             // The names of the secrets set are the store's to work out; their values are compared above.
@@ -797,6 +825,13 @@ fn review_plans(
         unknown_keys(&Value::Object(item.clone()), &known, &PLAN_SECRETS, &at, &mut found);
         review.problems.extend(found);
         if let Some(current) = &current {
+            if plan.database.is_set()
+                && !data.contains_key("db_password")
+                && vault.is_some_and(|v| !v.db_password(&id).is_empty())
+                && !current.database.same_server(&plan.database)
+            {
+                review.problems.push(server_changed(&format!("{at}.db_password")));
+            }
             let mut changed = differences(
                 &serde_json::to_value(current).unwrap_or_default(),
                 &serde_json::to_value(&plan).unwrap_or_default(),
@@ -1539,5 +1574,56 @@ mod tests {
         };
         store.save_storage(Some(id), data).await.unwrap();
         assert!(look("pw-two").steps.is_empty());
+    }
+
+    /// A proxy with a login is taken once too; and a secret that the file keeps (null) for a
+    /// server it changes is told by the check, before anything is applied.
+    #[tokio::test]
+    async fn a_secret_kept_for_another_server_is_told() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let look = |text: &str| {
+            review(
+                &parse(text).unwrap(),
+                &Secrets::default(),
+                &store.config(),
+                Some(&store.vault()),
+                Some(&store.roots),
+            )
+        };
+        let file = |host: &str, password: &str, mail: &str, mail_password: &str| {
+            format!(
+                "version: 1\nsettings:\n  notify_format: email\n  email_host: {mail}\n  email_from: q@example.com\n  \
+                 email_to: [me@example.com]\n  email_password: {mail_password}\nstorages:\n  - name: Sftp\n    kind: rclone\n    \
+                 rclone_type: sftp\n    options: {{host: {host}, socks_proxy: \"me:proxy-pw@proxy.lan:1080\"}}\n    \
+                 secrets: {{pass: {password}}}\n"
+            )
+        };
+        let first = look(&file("nas.lan", "\"sftp-pw\"", "mail.lan", "\"mail-pw\""));
+        assert!(first.problems.is_empty(), "{:?}", first.problems);
+        for step in &first.steps {
+            match step {
+                Step::Settings(data) => drop(store.save_settings(data).await.unwrap()),
+                Step::Storage { id, data } => drop(store.save_storage(id.as_deref(), data).await.unwrap()),
+                other => panic!("{other:?}"),
+            }
+        }
+        let again = look(&file("nas.lan", "null", "mail.lan", "null"));
+        assert!(
+            again.problems.is_empty() && again.steps.is_empty(),
+            "{:?} {:?}",
+            again.problems,
+            again.changes
+        );
+        let moved = look(&file("other.lan", "null", "mail.example.com", "null"));
+        assert_eq!(
+            moved.problems,
+            [
+                "settings.email_password: secret_server_changed: write it for the new server, or \"\" for none",
+                "storages[Sftp].secrets.pass: secret_server_changed: write it for the new server, or \"\" for none",
+            ]
+        );
+        let written = look(&file("other.lan", "\"new-pw\"", "mail.example.com", "\"\""));
+        assert!(written.problems.is_empty(), "{:?}", written.problems);
     }
 }

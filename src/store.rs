@@ -576,6 +576,20 @@ impl Store {
         {
             problems.push(Problem::new("kind", "storage_in_use", Value::Null));
         }
+        // A secret is kept for the server it was given for: with another one it is typed again.
+        if let (Some(storage), Some(old)) = (&storage, &old)
+            && !config::same_storage_server(old, storage)
+        {
+            for name in values.iter().filter(|(_, value)| value.is_none()).map(|(name, _)| name) {
+                if saved.contains_key(name) && storage.secret_names.contains(name) {
+                    problems.push(Problem::new(
+                        &format!("secrets.{name}"),
+                        config::SECRET_SERVER_CHANGED,
+                        Value::Null,
+                    ));
+                }
+            }
+        }
         let storage = match storage {
             Some(storage) if problems.is_empty() => storage,
             _ => return Err(StoreError::problems(problems)),
@@ -1029,6 +1043,13 @@ impl Store {
                 None
             }
         };
+        if let (Some(plan), Some(old)) = (&plan, &old)
+            && db_password.is_none()
+            && !vault.db_password(&old.id).is_empty()
+            && !old.database.same_server(&plan.database)
+        {
+            problems.push(Problem::new("db_password", config::SECRET_SERVER_CHANGED, Value::Null));
+        }
         let mut change = Change::default();
         if let Some(plan) = &plan {
             let (keys, found) = plan_keys(plan, old.as_ref(), data, &vault);
@@ -1116,6 +1137,13 @@ impl Store {
                 None
             }
         };
+        if let Some(settings) = &settings
+            && data.get("email_password").is_none_or(Value::is_null)
+            && !self.vault().email_password().is_empty()
+            && !self.config().settings.same_mail_server(settings)
+        {
+            problems.push(Problem::new("email_password", config::SECRET_SERVER_CHANGED, Value::Null));
+        }
         let settings = match settings {
             Some(settings) if problems.is_empty() => settings,
             _ => return Err(StoreError::problems(problems)),
@@ -1941,6 +1969,90 @@ pub mod tests {
         store.write_rclone(&BTreeSet::new()).await.unwrap();
         assert!(!clear().contains("proxy-pw") && written().contains(with_login));
         assert!(store.move_logins().await.unwrap().is_empty());
+    }
+
+    /// A password saved is sent only to the server it was given for: with another one it is
+    /// typed again, or taken away.
+    #[tokio::test]
+    async fn a_secret_is_asked_again_for_another_server() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let changed = |err: StoreError| match err {
+            StoreError::Invalid(_, _, problems) => problems.into_iter().map(|p| (p.field, p.code)).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let asked = |fields: &[&str]| {
+            fields
+                .iter()
+                .map(|field| ((*field).to_string(), "secret_server_changed".to_string()))
+                .collect::<Vec<_>>()
+        };
+        let rest = |location: &str, user: Value, password: Value| {
+            json!({"name": "Rest", "kind": "rest", "location": location,
+                "secrets": {"RESTIC_REST_USERNAME": user, "RESTIC_REST_PASSWORD": password}})
+        };
+        let made = store
+            .save_storage(None, &rest("https://b.lan:8000/", json!("me"), json!("rest-pw")))
+            .await
+            .unwrap();
+        let saved = || store.vault().storage_secrets(&made.id, &["RESTIC_REST_PASSWORD".into()]);
+        // Another path or port of the same server: kept.
+        store
+            .save_storage(Some(&made.id), &rest("https://b.lan:8001/me/", Value::Null, Value::Null))
+            .await
+            .unwrap();
+        for elsewhere in ["https://other.lan:8001/me/", "http://b.lan:8001/me/"] {
+            let err = store
+                .save_storage(Some(&made.id), &rest(elsewhere, Value::Null, Value::Null))
+                .await
+                .unwrap_err();
+            assert_eq!(
+                changed(err),
+                asked(&["secrets.RESTIC_REST_PASSWORD", "secrets.RESTIC_REST_USERNAME"])
+            );
+            assert_eq!(store.config().storage(&made.id).unwrap().location, "https://b.lan:8001/me/");
+        }
+        // Typed again for one, taken away for the other.
+        store
+            .save_storage(Some(&made.id), &rest("https://other.lan/", json!("me"), json!("")))
+            .await
+            .unwrap();
+        assert!(saved().is_empty());
+
+        // The password of a plan's database, and of the email server.
+        store.set_global_key("global-key-123").await.unwrap();
+        let database = |host: &str, password: Value| json!({"name": "Db", "storage": made.id, "path": "db", "database": {"kind": "postgresql", "host": host}, "db_password": password});
+        let plan = store.save_plan(None, &database("", json!("db-pw"))).await.unwrap();
+        store
+            .save_plan(Some(&plan.id), &database("127.0.0.1", Value::Null))
+            .await
+            .unwrap();
+        let err = store
+            .save_plan(Some(&plan.id), &database("db.lan", Value::Null))
+            .await
+            .unwrap_err();
+        assert_eq!(changed(err), asked(&["db_password"]));
+        store
+            .save_plan(Some(&plan.id), &database("db.lan", json!("new-pw")))
+            .await
+            .unwrap();
+        assert_eq!(store.vault().db_password(&plan.id), "new-pw");
+        let email = |host: &str, password: Value| {
+            json!({"notify_format": "email", "email_host": host, "email_from": "q@example.com",
+                "email_to": ["me@example.com"], "email_password": password})
+        };
+        store
+            .save_settings(&email("mail.example.com", json!("mail-pw")))
+            .await
+            .unwrap();
+        store.save_settings(&email("Mail.example.com", Value::Null)).await.unwrap();
+        let err = store
+            .save_settings(&email("mail.example.net", Value::Null))
+            .await
+            .unwrap_err();
+        assert_eq!(changed(err), asked(&["email_password"]));
+        store.save_settings(&email("mail.example.net", json!(""))).await.unwrap();
+        assert_eq!(store.vault().email_password(), "");
     }
 
     /// A state or a copy brought in with a secret of more than one line is refused whole: a

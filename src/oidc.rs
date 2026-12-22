@@ -485,11 +485,12 @@ impl Sso {
         if self.from_env {
             return Err(SsoError::Code("sso_from_env"));
         }
-        if keep_secret {
-            settings.client_secret = lock(&self.settings)
-                .as_ref()
-                .map(|s| s.client_secret.clone())
-                .unwrap_or_default();
+        if keep_secret && let Some(saved) = lock(&self.settings).as_ref() {
+            // It is kept for the provider it was given for: another one gets one typed again.
+            if !saved.client_secret.is_empty() && !crate::config::same_server(&saved.issuer, &settings.issuer) {
+                return Err(SsoError::Code(crate::config::SECRET_SERVER_CHANGED));
+            }
+            settings.client_secret.clone_from(&saved.client_secret);
         }
         settings.check().map_err(SsoError::Code)?;
         storage::write_atomic(&self.path, &serde_json::to_vec(&settings).unwrap_or_default()).map_err(SsoError::Io)?;
@@ -1488,6 +1489,13 @@ pub(crate) mod tests {
             "client-secret",
             "a secret sent as null is kept"
         );
+        let mut elsewhere = settings("https://id.example.net/realms/other");
+        elsewhere.client_secret = String::new();
+        assert!(
+            matches!(sso.save(elsewhere, true), Err(SsoError::Code("secret_server_changed"))),
+            "not for another provider"
+        );
+        assert_eq!(sso.settings().unwrap().issuer, issuer);
 
         let (url, state) = sso.start(None, "10.0.0.1").await.unwrap();
         let url = url::Url::parse(&url).unwrap();

@@ -317,8 +317,11 @@ function storageForm(kind, existing, onsaved) {
       const value = control.value_();
       if (value === null || value !== "") documentToSend.secrets[key] = value;
     }
-    // Saved secrets not shown with this provider are kept.
-    for (const key of storage.secret_set || []) if (!(key in documentToSend.secrets) && !(key in secretControls)) documentToSend.secrets[key] = null;
+    // Saved secrets with no field here are kept, but for those of another provider.
+    const sameProvider = !providerSelect || providerSelect.value === ((storage.options || {}).provider || "");
+    if (sameProvider) {
+      for (const key of storage.secret_set || []) if (!(key in documentToSend.secrets) && !(key in secretControls)) documentToSend.secrets[key] = null;
+    }
     save.disabled = true;
     errorBox.textContent = "";
     const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
