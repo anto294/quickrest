@@ -166,6 +166,25 @@ mod tests {
         }
     }
 
+    /// The quick start is for who starts from nothing: what it writes in bold is what the page
+    /// shows, word for word. A text changed in the page alone would leave them looking for it.
+    #[test]
+    fn quick_start_says_what_the_page_shows() {
+        let texts: std::collections::BTreeMap<String, String> =
+            serde_json::from_str(include_str!("../web/i18n/en.json")).unwrap();
+        let guide = include_str!("../docs/getting-started/quick-start.md");
+        let bold = regex::Regex::new(r"\*\*([^*]+)\*\*").unwrap();
+        let mut names = 0;
+        for found in bold.captures_iter(guide) {
+            for name in found[1].trim_end_matches('.').split(" → ") {
+                let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+                assert!(texts.values().any(|text| *text == name), "the page shows no {name:?}");
+                names += 1;
+            }
+        }
+        assert!(names > 20, "only {names}");
+    }
+
     /// A new install takes no login over plain HTTP: the env file of the packages and the
     /// compose file turn FORCE_HTTPS on, since the program's default stays off for the
     /// installs that are already behind a proxy speaking plain HTTP.

@@ -1,7 +1,8 @@
 # First steps
 
 From a fresh install to a first backup you have restored, in about ten minutes. Each step
-links to the page that covers it in full.
+links to the page that covers it in full. Only the least you need, in plain words:
+[Quick start](quick-start.md).
 
 ## 1. Open the page and create the main account
 

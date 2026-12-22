@@ -10,6 +10,7 @@
     {
       "title": "Getting started",
       "pages": [
+        {"file": "docs/getting-started/quick-start.md", "page": "quick-start", "title": "Quick start"},
         {"file": "docs/getting-started/concepts.md", "page": "concepts", "title": "Concepts"},
         {"file": "docs/getting-started/install.md", "page": "install", "title": "Install"},
         {"file": "docs/getting-started/first-steps.md", "page": "first-steps", "title": "First steps"}
