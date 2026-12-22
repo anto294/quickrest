@@ -393,7 +393,7 @@ function planSections(draft, isNew, picker = null) {
     ? named("fs_snapshot", toggle(t("plan.fs_snapshot"), draft.fs_snapshot, snapshotProblem || t("plan.fs_snapshot_help"), (e) => (draft.fs_snapshot = e.target.checked)))
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
-  // The list labelled as a field, the button and the line of what is left out under it.
+  // The list labeled as a field, the button and the line of what is left out under it.
   const pathsField = named("paths", field(t("plan.paths"), sources,
     STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true));
   sources.after(el("div", { class: "actions start" }, browse), leftOut);

@@ -751,7 +751,7 @@ pub mod tests {
         std::fs::remove_file(paths.udev.join(format!("b8:{minor}"))).unwrap();
     }
 
-    /// A USB disk with an ext4 filesystem of uuid, labelled "My backup".
+    /// A USB disk with an ext4 filesystem of uuid, labeled "My backup".
     pub fn usb(paths: &Paths, name: &str, minor: u32, uuid: &str) {
         plug_in(
             paths,

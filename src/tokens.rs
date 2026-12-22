@@ -28,7 +28,7 @@ use crate::{random, storage, text};
 
 /// The tokens.
 pub const TOKENS_FILE: &str = "tokens.json";
-/// What every token starts with, so that a leaked one is recognised (secret scanners).
+/// What every token starts with, so that a leaked one is recognized (secret scanners).
 pub const PREFIX: &str = "qrt_";
 /// Tokens kept at most.
 pub const MAX_TOKENS: usize = 100;

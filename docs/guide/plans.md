@@ -22,7 +22,7 @@ blank plan:
 | Blank | what you choose | nothing | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
 
 A template keeps only the folders that `BACKUP_ROOTS` allows; one whose folders are all
-outside it is greyed out and says which root it needs.
+outside it is grayed out and says which root it needs.
 
 The editor goes in steps; **Step N of M** shows where you are, and each step can be left and
 come back to. Editing an existing plan opens the same sections in a side panel.

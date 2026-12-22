@@ -19,7 +19,7 @@ The first page. From top to bottom:
 - Figures: plans protected, success rate over 90 days, the next run.
 - **Running now** and **Next 24 hours**.
 - **Plans**: each plan's state, last backup, size, when a restore was last tested, and its last
-  days as a row of squares (one a day, coloured by its worst backup).
+  days as a row of squares (one a day, colored by its worst backup).
 - **Space used**: what the repositories take at the end of each day, per storage, with the
   pace ("grows about 3 GiB a month") and a forecast ("full in about 40 days at this pace")
   once a week has been measured.

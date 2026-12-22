@@ -1595,7 +1595,7 @@ function findSetting(body, words) {
 
 // Addresses that lead to another part: bringing a configuration back is in its configuration.
 const SETTINGS_MOVED = { "bring-back": "backup" };
-// The parts that are one form: their title and fields in a column of reading width, centred.
+// The parts that are one form: their title and fields in a column of reading width, centered.
 const SETTINGS_FORMS = ["notifications"];
 
 // The settings in one card: on top the menu of its parts, grouped by section (named for a

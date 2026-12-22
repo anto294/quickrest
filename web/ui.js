@@ -559,7 +559,7 @@ function redrawIfStale() {
 //   Fields
 // ---------------------------
 
-// A labelled field around a control, with help and a place for its error.
+// A labeled field around a control, with help and a place for its error.
 function field(label, control, help = "", wide = false) {
   const id = control.id || `f${Math.random().toString(36).slice(2, 9)}`;
   control.id = id;
@@ -717,7 +717,7 @@ function named(name, node) {
 //   Pieces
 // ---------------------------
 
-// The dot of something tested: green tested with this configuration, red failed, grey not tested.
+// The dot of something tested: green tested with this configuration, red failed, gray not tested.
 function dot(tested) {
   const state = (tested && tested.state) || "untested";
   let title = t(`tested.${state}`);
@@ -846,7 +846,7 @@ function facts(pairs) {
   return el("dl", { class: "facts" }, pairs.filter(Boolean).map(([key, value]) => [el("dt", { text: key }), el("dd", {}, value ?? "—")]));
 }
 
-// What shows while something is read: grey bars where its lines will be, a light sweeping
+// What shows while something is read: gray bars where its lines will be, a light sweeping
 // over them; the text is for screen readers. lines: how many bars; tall: a block (a chart).
 function loading(lines = 3, text = t("message.loading"), tall = false) {
   const bars = Array.from({ length: lines }, () => el("i", { class: tall ? "tall" : "" }));

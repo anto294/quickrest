@@ -54,7 +54,7 @@ The result stays next to the storage:
 |---|---|
 | Green, "Works" | Connected with these settings |
 | Red, "Fails" | The last test failed: the error says why, with a hint |
-| Grey, "Not checked" | Never tested with the settings saved now |
+| Gray, "Not checked" | Never tested with the settings saved now |
 
 For a storage on a server (a REST server, or SFTP, FTP, WebDAV and the clouds through
 rclone), a server that cannot be reached is said so, with the address tried:
@@ -64,7 +64,7 @@ rclone), a server that cannot be reached is said so, with the address tried:
 - **refuses the connection**: nothing listens on that port, or a firewall refuses it;
 - **is not known**: the name is not found. Check how it is written, and the DNS.
 
-Changing the settings makes the dot grey again until the next test. Operators may test a
+Changing the settings makes the dot gray again until the next test. Operators may test a
 storage; only admins change it.
 
 **Browse the storage** lists its folders, to pick where a plan's repository goes.
@@ -308,7 +308,7 @@ Every other kind has not been tried with QuickRest yet. A report of a kind that 
 | Oracle Cloud Infrastructure Object Storage (`oos`) | A |  |
 | restic REST server (`rest`) | A | restic's own REST server: the reference backend, append-only mode possible. |
 | SSH/SFTP (`sftp`) | A | A server you control over SSH: simple and dependable. |
-| Storj Decentralized Cloud Storage (`storj`) | A | Decentralised object storage; S3 gateway or native, both work. |
+| Storj Decentralized Cloud Storage (`storj`) | A | Decentralized object storage; S3 gateway or native, both work. |
 | Akamai NetStorage (`netstorage`) | B |  |
 | Box (`box`) | B | Upload size limit per file depends on the plan. |
 | Citrix Sharefile (`sharefile`) | B |  |

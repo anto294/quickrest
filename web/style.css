@@ -4262,7 +4262,7 @@ details.more > summary .more-title {
   margin: 0 0 0.4rem;
 }
 
-/* A part that is one form: its title and fields in a column of reading width, centred. */
+/* A part that is one form: its title and fields in a column of reading width, centered. */
 .settings-page.form-part .settings-head,
 .settings-page.form-part .settings-body {
   inline-size: 100%;
