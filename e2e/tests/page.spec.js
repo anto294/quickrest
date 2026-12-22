@@ -994,6 +994,51 @@ test("a new key is shown even when the page cannot be read again after it", asyn
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
+test("a recovery code can be typed on a phone, at the login and where the password is asked again", async ({ page }) => {
+  // A phone shows only digits for a one-time code; a recovery code has letters.
+  const sent = [];
+  await page.route("**/api/v1/login", (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 401, json: { error: sent.length > 1 ? "wrong_code" : "code_required", problems: [] } });
+  });
+  await page.goto("/");
+  await page.getByLabel("Username").fill("e2e");
+  await page.getByLabel("Password", { exact: true }).fill("e2e-password-123");
+  await expect(page.getByRole("button", { name: "Use a recovery code" })).toBeHidden();
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByLabel("One-time code")).toHaveAttribute("inputmode", "numeric");
+  await page.getByRole("button", { name: "Use a recovery code" }).click();
+  const recovery = page.getByLabel("Recovery code");
+  await expect(recovery).toHaveAttribute("inputmode", "text");
+  await expect(recovery).toBeFocused();
+  expect(await overflows(page)).toEqual([]);
+  await recovery.fill("ABCDE-23456");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect.poll(() => sent.at(-1).code).toBe("ABCDE-23456");
+  await page.getByRole("button", { name: "Use a code of the app" }).click();
+  await expect(page.getByLabel("One-time code")).toHaveAttribute("inputmode", "numeric");
+  await page.unroute("**/api/v1/login");
+
+  // In the page, with the second factor on.
+  await answerWith(page, "/api/v1/auth", (auth) => {
+    if (auth.username) auth.totp = true;
+  });
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the recovery kit" }).click();
+  const dialog = page.getByRole("dialog", { name: "Recovery kit" });
+  await expect(dialog.getByLabel("One-time code")).toHaveAttribute("inputmode", "numeric");
+  await dialog.getByRole("button", { name: "Use a recovery code" }).click();
+  await expect(dialog.getByLabel("Recovery code")).toHaveAttribute("inputmode", "text");
+  await dialog.getByLabel("Recovery code").fill("ABCDE-23456");
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  expect(await overflows(page)).toEqual([]);
+  const asked = page.waitForRequest("**/api/v1/recovery-kit");
+  await page.route("**/api/v1/recovery-kit", (route) => route.fulfill({ status: 403, json: { error: "reauth_wrong", problems: [] } }));
+  await dialog.getByRole("button", { name: "Show the recovery kit" }).click();
+  expect((await asked).headers()["x-reauth-code"]).toBe("ABCDE-23456");
+});
+
 test("the first setup says how long a password may be", async ({ page }) => {
   // The answers of an install without an account, whose setup refuses a short password.
   await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));

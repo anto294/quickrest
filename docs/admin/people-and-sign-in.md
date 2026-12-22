@@ -62,6 +62,9 @@ factor. To change the username alone, leave the new password empty: the current 
 3. Keep the **recovery codes**: each replaces a one-time code once. They are shown only now:
    **Download** them as a text file or **Print** them, and keep them apart from the password.
 
+At the login, and wherever QuickRest asks for a code, **Use a recovery code** under the field
+takes one of those instead: on a phone the field then opens the keyboard with letters.
+
 Turning it off needs your password and a code (or a recovery code).
 
 Wrong codes are counted for the account: after 5, its six-digit codes are refused for 15

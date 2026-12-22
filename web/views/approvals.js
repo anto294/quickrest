@@ -133,7 +133,8 @@ function proveAgain(box, by, sent, again) {
   };
   if (sent["X-Reauth-Code"]) {
     return new Promise((resolve) => {
-      const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code", "aria-label": t("security.code") });
+      const typed = codeField();
+      const code = typed.input;
       const run = button(t("action.run_now"), async () => {
         if (!code.value.trim()) return;
         run.disabled = true;
@@ -148,7 +149,7 @@ function proveAgain(box, by, sent, again) {
         resolve(answer);
       }, "small");
       code.addEventListener("keydown", (event) => event.key === "Enter" && run.click());
-      row.append(code, run);
+      row.append(typed, run);
       ask(t("approval.code_again", { by }));
       code.focus();
     });

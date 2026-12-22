@@ -581,6 +581,30 @@ function numberInput(value, min, max, attrs = {}) {
   return node;
 }
 
+// The field of a code of the second factor, its input in node.input. A phone shows only
+// digits for a one-time code, and a recovery code has letters: where one is taken too, a
+// button under the field turns it to a field for that, and back.
+function codeField(recovery = true) {
+  const input = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
+  const node = field(t("security.code"), input);
+  node.input = input;
+  if (!recovery) return node;
+  const words = document.createTextNode(t("action.use_recovery_code"));
+  let letters = false;
+  const swap = button(words, () => {
+    letters = !letters;
+    input.inputMode = letters ? "text" : "numeric";
+    input.autocomplete = letters ? "off" : "one-time-code";
+    input.autocapitalize = letters ? "characters" : "off";
+    input.value = "";
+    node.querySelector("label").textContent = t(letters ? "security.recovery_code" : "security.code");
+    words.data = t(letters ? "action.use_app_code" : "action.use_recovery_code");
+    input.focus();
+  }, "link small");
+  node.querySelector(".field-error").before(swap);
+  return node;
+}
+
 // A secret input: never filled; a placeholder says when one is saved.
 function secretInput(saved, attrs = {}) {
   return el("input", { type: "password", autocomplete: "new-password", spellcheck: "false", placeholder: saved ? t("secret.saved") : "", ...attrs });

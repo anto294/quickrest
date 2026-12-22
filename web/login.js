@@ -83,7 +83,20 @@ function askCode(form) {
   document.getElementById("username-field").hidden = true;
   document.getElementById("password-field").hidden = true;
   document.getElementById("code-field").hidden = false;
+  document.getElementById("code-swap").hidden = false;
   form.otp.required = true;
+  form.otp.focus();
+}
+
+// The button under the code: a phone shows only digits for a one-time code, and a recovery
+// code has letters, so it turns the field to one for that, and back.
+function swapCode(form) {
+  const letters = form.otp.inputMode === "numeric";
+  form.otp.inputMode = letters ? "text" : "numeric";
+  form.otp.autocomplete = letters ? "off" : "one-time-code";
+  form.otp.value = "";
+  const words = [["#code-field > span", letters ? "security.recovery_code" : "security.code"], ["#code-field > small", letters ? "login.recovery_help" : "login.code_help"], ["#code-swap", letters ? "action.use_app_code" : "action.use_recovery_code"]];
+  for (const [node, key] of words) document.querySelector(node).textContent = t(key);
   form.otp.focus();
 }
 
@@ -107,6 +120,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (setup) showSetup(form);
   else showSso(status);
   showSsoError(error);
+  document.getElementById("code-swap").addEventListener("click", () => swapCode(form));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.textContent = "";
@@ -114,7 +128,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       error.textContent = t("error.password_mismatch");
       return;
     }
-    const button = form.querySelector("button");
+    const button = document.getElementById("login-button");
     button.disabled = true;
     const body = setup
       ? { code: form.code.value, username: form.username.value, password: form.password.value }

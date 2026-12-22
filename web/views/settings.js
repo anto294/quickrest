@@ -107,14 +107,13 @@ function ssoReauthBox(askReason = true) {
 function reauthBox(askReason = true) {
   if (STATE.auth?.kind === "sso") return ssoReauthBox(askReason);
   const password = el("input", { type: "password", autocomplete: "current-password" });
-  const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
-  const totp = Boolean(STATE.auth && STATE.auth.totp);
+  const code = STATE.auth && STATE.auth.totp ? codeField() : null;
   const reason = askReason ? approvalReasonField() : null;
   const box = el("div", { class: "grid-fields reauth" },
     reason,
     field(t("security.current_password"), password),
-    totp ? field(t("security.code"), code) : null);
-  box.headers = () => ({ "X-Reauth-Password": encodeURIComponent(password.value), "X-Reauth-Code": encodeURIComponent(code.value.trim()), ...(reason ? reason.header() : {}) });
+    code);
+  box.headers = () => ({ "X-Reauth-Password": encodeURIComponent(password.value), "X-Reauth-Code": code ? encodeURIComponent(code.input.value.trim()) : "", ...(reason ? reason.header() : {}) });
   box.first = () => password;
   return box;
 }
@@ -609,13 +608,14 @@ function securityPane(pane) {
   // Turn the second factor on (enable) or off: the password and a code of it.
   const confirmBox = (enable) => {
     const pass = el("input", { type: "password", autocomplete: "current-password" });
-    const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
+    // Turned on with a code of the app; off with a recovery code too, for a phone lost.
+    const code = codeField(!enable);
     const err = el("p", { class: "error", role: "alert" });
     return el("div", { class: "stack" },
-      el("div", { class: "grid-fields" }, field(t("security.current_password"), pass), field(t("security.code"), code)),
+      el("div", { class: "grid-fields" }, field(t("security.current_password"), pass), code),
       err,
       el("div", { class: "actions" }, button(enable ? t("action.totp_on") : t("action.totp_off"), async () => {
-        const answer = await api("POST", enable ? "/api/v1/auth/totp/confirm" : "/api/v1/auth/totp/disable", { current: pass.value, code: code.value.trim() });
+        const answer = await api("POST", enable ? "/api/v1/auth/totp/confirm" : "/api/v1/auth/totp/disable", { current: pass.value, code: code.input.value.trim() });
         if (!answer.ok) {
           err.textContent = errorText(answer.data);
           return;
