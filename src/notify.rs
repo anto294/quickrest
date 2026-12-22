@@ -461,7 +461,8 @@ async fn deliver(
 /// A TCP connection to host (a name or an IP address) on port, to an address forbidden allows, and its name for TLS.
 ///
 /// Every address the name resolves to is checked, and the one connected to is one of
-/// those checked: a resolver that answers differently later cannot slip past.
+/// those checked: a resolver that answers differently later cannot slip past. The allowed
+/// ones are tried side by side (reach::dial).
 pub async fn connect(
     host: &str,
     port: u16,
@@ -488,14 +489,10 @@ pub async fn connect(
             "it is (or resolves only to) the server itself, or link-local",
         ));
     }
-    let mut last_error = String::from("cannot connect");
-    for address in allowed {
-        match TcpStream::connect(address).await {
-            Ok(stream) => return Ok((stream, server_name)),
-            Err(err) => last_error = format!("cannot connect: {err}"),
-        }
+    match crate::reach::dial(allowed).await {
+        Ok(stream) => Ok((stream, server_name)),
+        Err(err) => Err(NotifyError::failed(format!("cannot connect: {err}"))),
     }
-    Err(NotifyError::failed(last_error))
 }
 
 // ---------------------------

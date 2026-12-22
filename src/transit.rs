@@ -291,7 +291,7 @@ impl Settings {
             None => String::new(),
         };
         let work = async {
-            let stream = tokio::net::TcpStream::connect((bare.as_str(), port))
+            let stream = crate::reach::open(&bare, port)
                 .await
                 .map_err(|err| format!("Vault at {} cannot be reached: {err}", self.addr))?;
             if url.scheme() == "https" {

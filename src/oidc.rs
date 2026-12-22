@@ -793,7 +793,7 @@ async fn http(
         .body(Full::new(Bytes::from(body.unwrap_or_default())))
         .map_err(|_| "a request to the provider cannot be made".to_string())?;
     let work = async {
-        let stream = tokio::net::TcpStream::connect((bare.as_str(), port))
+        let stream = crate::reach::open(&bare, port)
             .await
             .map_err(|err| format!("{host} cannot be reached: {err}"))?;
         if url.scheme() == "https" {

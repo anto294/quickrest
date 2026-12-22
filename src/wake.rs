@@ -1,7 +1,7 @@
 //! Wake-on-LAN: wake the machine of a storage (a NAS that sleeps) before an operation on it,
 //! then wait until it answers on its port, or for a while when its port cannot be known.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::time::Duration;
 
 use tokio_util::sync::CancellationToken;
@@ -86,18 +86,13 @@ pub async fn wait_for(address: Option<(String, u16)>, wait: Duration, cancel: &C
 // ---------------------------
 //   answers
 // ---------------------------
-/// Whether a TCP connection to host:port opens within CONNECT.
+/// Whether a TCP connection to host:port, at any of its addresses, opens within CONNECT.
 async fn answers(host: &str, port: u16) -> bool {
     let Ok(addresses) = tokio::net::lookup_host((host, port)).await else {
         return false;
     };
-    let addresses: Vec<SocketAddr> = addresses.collect();
-    for address in addresses {
-        if let Ok(Ok(_)) = tokio::time::timeout(CONNECT, tokio::net::TcpStream::connect(address)).await {
-            return true;
-        }
-    }
-    false
+    let opened = crate::reach::dial(addresses.collect());
+    matches!(tokio::time::timeout(CONNECT, opened).await, Ok(Ok(_)))
 }
 
 #[cfg(test)]
