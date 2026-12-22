@@ -423,8 +423,10 @@ fn password_ok(password: &str) -> bool {
 //   name_ok
 // ---------------------------
 /// Whether a name of a person added by an admin is valid: letters, digits, ".", "_", "@", "-".
+/// Not "." nor "..": in the address of a person a browser takes them as steps of the path, and
+/// whoever has such a name could not be changed nor removed from the page.
 pub fn name_ok(name: &str) -> bool {
-    !name.is_empty()
+    !matches!(name, "" | "." | "..")
         && name.chars().count() <= MAX_NAME
         && name
             .chars()
@@ -1253,6 +1255,11 @@ mod tests {
             store.add_user("a b", "longenough", &viewer, "admin"),
             Err(AuthError::Code("invalid_username"))
         ));
+        assert!(matches!(
+            store.add_user("..", "longenough", &viewer, "admin"),
+            Err(AuthError::Code("invalid_username"))
+        ));
+        assert!(!name_ok(".") && !name_ok("") && name_ok("a..b") && name_ok("anna.b"));
         assert!(matches!(
             store.add_user("Admin", "longenough", &viewer, "admin"),
             Err(AuthError::Code("user_exists"))
