@@ -29,6 +29,9 @@ const MAX_LINE: usize = 1024;
 const MAX_LINES: usize = 64;
 /// The most characters of a subject.
 const SUBJECT_LENGTH: usize = 130;
+/// The most bytes of text in one encoded word of a header, which may have 75 characters: 12 are
+/// "=?UTF-8?B?" and "?=", the others four for every three bytes.
+const ENCODED_WORD: usize = 45;
 /// The name the client gives in EHLO.
 const CLIENT_NAME: &str = "quickrest.localdomain";
 
@@ -120,6 +123,28 @@ async fn send_with(email: &Email, text: &str, urgent: bool, forbidden: fn(IpAddr
 }
 
 // ---------------------------
+//   encoded_words
+// ---------------------------
+/// A header's text as RFC 2047 writes one that is not plain ASCII: words of at most 75
+/// characters, each of whole characters, on a line of its own.
+fn encoded_words(text: &str) -> String {
+    let mut parts = vec![String::new()];
+    for c in text.chars() {
+        if parts.last().is_some_and(|part| part.len() + c.len_utf8() > ENCODED_WORD) {
+            parts.push(String::new());
+        }
+        if let Some(part) = parts.last_mut() {
+            part.push(c);
+        }
+    }
+    let words: Vec<String> = parts
+        .iter()
+        .map(|part| format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(part)))
+        .collect();
+    words.join("\r\n ")
+}
+
+// ---------------------------
 //   compose
 // ---------------------------
 /// The message: headers and the text in base64, lines ending in CRLF.
@@ -128,12 +153,11 @@ fn compose(email: &Email, text: &str, urgent: bool) -> String {
     // with it, after the install's name when one is set): a mailbox can filter on it.
     let first = notify::titled(text.lines().next().unwrap_or_default());
     let subject: String = first.chars().take(SUBJECT_LENGTH).collect();
-    let encoded_subject = format!("=?UTF-8?B?{}?=", base64::engine::general_purpose::STANDARD.encode(subject));
     let body = base64::engine::general_purpose::STANDARD.encode(text);
     let mut lines = vec![
         format!("From: QuickRest <{}>", email.from),
-        format!("To: {}", email.to.join(", ")),
-        format!("Subject: {encoded_subject}"),
+        format!("To: {}", email.to.join(",\r\n ")),
+        format!("Subject: {}", encoded_words(&subject)),
         format!("Date: {}", crate::clock::mail_date()),
         format!("Message-ID: <{}@quickrest>", random::token(24)),
         "MIME-Version: 1.0".to_string(),
@@ -290,6 +314,7 @@ where
 //   expect
 // ---------------------------
 /// Read one answer (its lines "250-..." up to "250 ..."); an error unless its code is wanted.
+/// 251 is as good as 250: a recipient taken, whose mail goes on to another address.
 async fn expect<S>(session: &mut BufReader<S>, wanted: u16) -> Result<Vec<String>, NotifyError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -313,7 +338,7 @@ where
         let last = line.as_bytes().get(3) != Some(&b'-');
         lines.push(line.get(4..).unwrap_or_default().to_string());
         if last {
-            if code != wanted {
+            if code != wanted && (code, wanted) != (251, 250) {
                 let text: String = line.chars().take(200).collect();
                 return Err(NotifyError::failed(format!("the server answered {text}")));
             }
@@ -374,16 +399,16 @@ mod tests {
             ("\r\n", "235 ok\r\n"),
             ("\r\n", "250 ok\r\n"),
             ("\r\n", "250 ok\r\n"),
-            ("\r\n", "251 forwarded\r\n"),
+            ("\r\n", "550 nobody of that name\r\n"),
         ];
         let played = tokio::spawn(server(far, script));
         let mut session = BufReader::new(client);
         expect(&mut session, 220).await.unwrap();
         let features = ehlo(&mut session).await.unwrap();
         assert_eq!(features, ["AUTH LOGIN PLAIN", "SIZE 1000"]);
-        // The second recipient is answered 251: not 250, an error.
+        // The second recipient is refused.
         let err = deliver(&mut session, &email(1, "me"), &features, "x\r\n").await.unwrap_err();
-        assert!(err.text.contains("RCPT"), "{err}");
+        assert!(err.text.contains("RCPT") && err.text.contains("550"), "{err}");
         let seen = played.await.unwrap();
         let token = base64::engine::general_purpose::STANDARD.encode("\0me\0pw");
         assert!(seen.contains(&format!("AUTH PLAIN {token}\r\n")), "{seen}");
@@ -397,7 +422,7 @@ mod tests {
             ("\r\n", "250 mail\r\n"),
             ("\r\n", "250 ok\r\n"),
             ("\r\n", "250 ok\r\n"),
-            ("\r\n", "250 ok\r\n"),
+            ("\r\n", "251 taken, and forwarded\r\n"),
             ("DATA\r\n", "354 go\r\n"),
             ("\r\n.\r\n", "250 queued\r\n"),
             ("QUIT\r\n", "221 bye\r\n"),
@@ -412,19 +437,28 @@ mod tests {
         let seen = played.await.unwrap();
         assert!(!seen.contains("AUTH"), "no login without a user");
         assert!(seen.contains("X-Priority: 1\r\n"));
-        assert!(seen.contains("To: a@example.com, b@example.com\r\n"));
+        assert!(seen.contains("To: a@example.com,\r\n b@example.com\r\n"));
         let body = base64::engine::general_purpose::STANDARD.encode("Backup of Photos failed\nsecond line");
         assert!(seen.contains(&body));
         // The program's name is in the subject once, whether the text starts with it or not.
         let subject = |text: &str| {
             let message = compose(&mail, text, false);
-            let line = message.lines().find(|l| l.starts_with("Subject: ")).unwrap().to_string();
-            let coded = line
-                .trim_start_matches("Subject: =?UTF-8?B?")
-                .trim_end_matches("?=")
-                .to_string();
-            String::from_utf8(base64::engine::general_purpose::STANDARD.decode(coded).unwrap()).unwrap()
+            let (_, rest) = message.split_once("\r\nSubject: ").unwrap();
+            let (header, _) = rest.split_once("\r\nDate: ").unwrap();
+            // Each word is within its limit, and whole characters by itself.
+            let words = header.split("\r\n ").map(|word| {
+                assert!(word.len() <= 75, "{word}");
+                let coded = word.strip_prefix("=?UTF-8?B?").and_then(|word| word.strip_suffix("?="));
+                let text = base64::engine::general_purpose::STANDARD.decode(coded.unwrap()).unwrap();
+                String::from_utf8(text).unwrap()
+            });
+            words.collect::<String>()
         };
+        let long = "Copia di «Città e perché» non riuscita: ".repeat(6);
+        assert_eq!(
+            subject(&long),
+            format!("QuickRest: {long}").chars().take(SUBJECT_LENGTH).collect::<String>()
+        );
         assert_eq!(subject("Backup of Photos failed\nmore"), "QuickRest: Backup of Photos failed");
         assert_eq!(subject("QuickRest: test notification"), "QuickRest: test notification");
         assert_eq!(

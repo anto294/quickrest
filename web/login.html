@@ -6,6 +6,7 @@
   <title>QuickRest</title>
   <link rel="icon" href="/static/favicon.svg" type="image/svg+xml">
   <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="apple-touch-icon" href="/static/apple-touch-icon.png">
   <meta name="theme-color" content="#0b1528">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="QuickRest">
@@ -33,8 +34,9 @@
       <label class="field" id="password-field"><span data-i18n="security.password"></span>
         <input type="password" name="password" autocomplete="current-password" required></label>
       <label class="field" id="code-field" hidden><span data-i18n="security.code"></span>
-        <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" spellcheck="false">
+        <input type="text" name="otp" inputmode="numeric" autocomplete="one-time-code" spellcheck="false" autocapitalize="characters">
         <small class="muted" data-i18n="login.code_help"></small></label>
+      <button type="button" class="link small" id="code-swap" data-i18n="action.use_recovery_code" hidden></button>
       <label class="field" id="setup-confirm-field" hidden><span data-i18n="setup.confirm"></span>
         <input type="password" name="confirm" autocomplete="new-password"></label>
       <p class="error" id="login-error" role="alert"></p>

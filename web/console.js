@@ -70,6 +70,7 @@ function resticConsole(plan) {
   stop.hidden = true;
   let running = null;
   let timer = 0;
+  let closed = false;
   let back = CONSOLE_HISTORY.length;
   // Lines in the output: one node each, the oldest dropped past CONSOLE_LINES.
   const write = (text, kind = "") => {
@@ -89,6 +90,8 @@ function resticConsole(plan) {
   let next = null;
   const follow = async () => {
     const answer = await api("GET", `/api/v1/operations/${running}`);
+    // Closed while the server answered: nothing is followed any more.
+    if (closed) return;
     if (!answer.ok) {
       write(errorText(answer.data), "bad");
       finish();
@@ -212,6 +215,9 @@ function resticConsole(plan) {
     confirm,
     el("p", { class: "muted small", text: t("console.help") }));
   // Closing stops following; a running command goes on, in Activity.
-  openDialog(t("console.title", { name: plan.name }), body, () => clearTimeout(timer));
+  openDialog(t("console.title", { name: plan.name }), body, () => {
+    closed = true;
+    clearTimeout(timer);
+  });
   input.focus();
 }

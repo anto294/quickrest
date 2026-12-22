@@ -2,11 +2,11 @@
 //!
 //! The address and the format come from the settings (the vault's notify_url,
 //! notify_format); the health check address of a plan gets a ping at the start, the end and
-//! on failure of each backup. One POST per message, with a short timeout: alerts are rare,
+//! on failure of each backup. One request per message, with a short timeout: alerts are rare,
 //! and a dead server must not hold anything up. Redirects are never followed (the message
 //! would go wherever the server says), and no proxy variable of the environment is read.
 //!
-//! The POST comes from the server's network, as root's process: it is never sent to the
+//! The request comes from the server's network, as root's process: it is never sent to the
 //! server itself (loopback), to link-local addresses (169.254.0.0/16, the metadata service
 //! of a cloud; fe80::/10), to unspecified or multicast ones, nor to IPv4 addresses mapped on
 //! these (forbidden_ip). The check is made on the address the connection itself uses (each
@@ -21,8 +21,8 @@ use std::time::Duration;
 use base64::Engine as _;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
-use hyper::Request;
 use hyper::header::{AUTHORIZATION, CONTENT_TYPE, HOST, HeaderValue};
+use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use percent_encoding::percent_decode_str;
 use rustls_pki_types::ServerName;
@@ -45,6 +45,8 @@ pub const NOTIFY_FAILED: &str = "notify_failed";
 pub const NOTIFY_FORBIDDEN: &str = "notify_address_forbidden";
 /// The longest text a health check ping carries.
 const PING_TEXT: usize = 10_000;
+/// The longest reason given to an Uptime Kuma push monitor, in characters: it goes in the address.
+const PUSH_REASON: usize = 250;
 /// The longest text of a Telegram message, in characters (the Bot API's limit).
 const TELEGRAM_TEXT: usize = 4096;
 /// The code of a Telegram address that names no chat.
@@ -299,20 +301,75 @@ pub fn telegram_chat(url: &str) -> bool {
 // ---------------------------
 //   ping
 // ---------------------------
-/// Ping a health check address: url/start at the start, url at success, url/fail at a failure.
+/// Tell a health check address that a backup starts ("start"), went well ("success") or not
+/// ("fail"): reason is why, on a line; log is the last lines of its log.
+pub async fn ping(url: &str, event: &str, reason: &str, log: &str) -> Result<(), NotifyError> {
+    match ping_request(url, event, reason, log)? {
+        Some((Method::GET, address, _)) => request(&Method::GET, &address, Vec::new(), "", &[], forbidden_ip).await,
+        Some((_, address, body)) => post(&address, body, "text/plain; charset=utf-8", &[], forbidden_ip).await,
+        None => Ok(()),
+    }
+}
+
+// ---------------------------
+//   ping_request
+// ---------------------------
+/// The method, the address and the body that tell a health check of an event, or None when
+/// its service has nothing to be told of it.
 ///
-/// The format of healthchecks.io (and of the services that copy it): the body may carry the
-/// last lines of the log, shown with the ping.
-pub async fn ping(url: &str, event: &str, message: &str) -> Result<(), NotifyError> {
-    let base = url.trim_end_matches('/');
-    let target = match event {
-        "start" => format!("{base}/start"),
-        "fail" => format!("{base}/fail"),
-        _ => base.to_string(),
+/// The format of healthchecks.io (and of the services that copy it): a POST to the address,
+/// with /start after its path at the start and /fail at a failure (before the query, which
+/// may hold create=1), and the log as the body, shown with the ping.
+///
+/// An Uptime Kuma push monitor (push_monitor) has one address for all, and reads how it went
+/// from the query: status is up or down, msg is what it shows. Nothing is sent at the start:
+/// any call without status=down would count as a success.
+fn ping_request(url: &str, event: &str, reason: &str, log: &str) -> Result<Option<(Method, String, Vec<u8>)>, NotifyError> {
+    let mut address = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
+    if push_monitor(&address) {
+        let reason: String = reason.split_whitespace().collect::<Vec<_>>().join(" ");
+        let (status, message) = match event {
+            "start" => return Ok(None),
+            "fail" if reason.is_empty() => ("down", "Failed".to_string()),
+            "fail" => ("down", reason.chars().take(PUSH_REASON).collect()),
+            _ => ("up", "OK".to_string()),
+        };
+        let kept: Vec<(String, String)> = address
+            .query_pairs()
+            .filter(|(name, _)| name != "status" && name != "msg")
+            .map(|(name, value)| (name.into_owned(), value.into_owned()))
+            .collect();
+        address
+            .query_pairs_mut()
+            .clear()
+            .append_pair("status", status)
+            .append_pair("msg", &message)
+            .extend_pairs(kept);
+        return Ok(Some((Method::GET, address.to_string(), Vec::new())));
+    }
+    let end = match event {
+        "start" => "/start",
+        "fail" => "/fail",
+        _ => "",
     };
-    let skip = message.chars().count().saturating_sub(PING_TEXT);
-    let text: String = message.chars().skip(skip).collect();
-    post(&target, text.into_bytes(), "text/plain; charset=utf-8", &[], forbidden_ip).await
+    let path = format!("{}{end}", address.path().trim_end_matches('/'));
+    address.set_path(&path);
+    let skip = log.chars().count().saturating_sub(PING_TEXT);
+    let text: String = log.chars().skip(skip).collect();
+    Ok(Some((Method::POST, address.to_string(), text.into_bytes())))
+}
+
+// ---------------------------
+//   push_monitor
+// ---------------------------
+/// Whether an address is the one of an Uptime Kuma push monitor: its path ends with
+/// /api/push/<token>, also below the path of a proxy.
+fn push_monitor(address: &Url) -> bool {
+    let parts: Vec<&str> = address
+        .path_segments()
+        .map(|parts| parts.filter(|part| !part.is_empty()).collect())
+        .unwrap_or_default();
+    matches!(parts.as_slice(), [.., "api", "push", _])
 }
 
 // ---------------------------
@@ -326,8 +383,24 @@ fn json_bytes(value: &Value) -> Vec<u8> {
 // ---------------------------
 //   post
 // ---------------------------
-/// POST body to url within NOTIFY_TIMEOUT, to an address forbidden does not refuse; an answer of 300 or more is a failure.
+/// POST body to url (see request).
 async fn post(
+    url: &str,
+    body: Vec<u8>,
+    content_type: &str,
+    headers: &[(&str, &str)],
+    forbidden: fn(IpAddr) -> bool,
+) -> Result<(), NotifyError> {
+    request(&Method::POST, url, body, content_type, headers, forbidden).await
+}
+
+// ---------------------------
+//   request
+// ---------------------------
+/// Send a request to url within NOTIFY_TIMEOUT, to an address forbidden does not refuse; an
+/// answer of 300 or more is a failure. content_type is empty for one without a body.
+async fn request(
+    method: &Method,
     url: &str,
     body: Vec<u8>,
     content_type: &str,
@@ -336,7 +409,8 @@ async fn post(
 ) -> Result<(), NotifyError> {
     let parsed = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
     let where_ = where_of(&parsed);
-    match tokio::time::timeout(NOTIFY_TIMEOUT, deliver(&parsed, body, content_type, headers, forbidden)).await {
+    let sent = deliver(method, &parsed, body, content_type, headers, forbidden);
+    match tokio::time::timeout(NOTIFY_TIMEOUT, sent).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(err)) => Err(NotifyError {
             text: format!("{where_}: {}", err.text),
@@ -352,8 +426,9 @@ async fn post(
 // ---------------------------
 //   deliver
 // ---------------------------
-/// Connect to an address of the URL's host that forbidden allows, over TLS for https, and send the POST.
+/// Connect to an address of the URL's host that forbidden allows, over TLS for https, and send the request.
 async fn deliver(
+    method: &Method,
     url: &Url,
     body: Vec<u8>,
     content_type: &str,
@@ -374,10 +449,10 @@ async fn deliver(
     };
     let (stream, server_name) = connect(&host, port, forbidden).await?;
     if !https {
-        return exchange(stream, url, body, content_type, headers).await;
+        return exchange(stream, method, url, body, content_type, headers).await;
     }
     let tls = tls_over(stream, server_name).await?;
-    exchange(tls, url, body, content_type, headers).await
+    exchange(tls, method, url, body, content_type, headers).await
 }
 
 // ---------------------------
@@ -386,7 +461,8 @@ async fn deliver(
 /// A TCP connection to host (a name or an IP address) on port, to an address forbidden allows, and its name for TLS.
 ///
 /// Every address the name resolves to is checked, and the one connected to is one of
-/// those checked: a resolver that answers differently later cannot slip past.
+/// those checked: a resolver that answers differently later cannot slip past. The allowed
+/// ones are tried side by side (reach::dial).
 pub async fn connect(
     host: &str,
     port: u16,
@@ -413,14 +489,10 @@ pub async fn connect(
             "it is (or resolves only to) the server itself, or link-local",
         ));
     }
-    let mut last_error = String::from("cannot connect");
-    for address in allowed {
-        match TcpStream::connect(address).await {
-            Ok(stream) => return Ok((stream, server_name)),
-            Err(err) => last_error = format!("cannot connect: {err}"),
-        }
+    match crate::reach::dial(allowed).await {
+        Ok(stream) => Ok((stream, server_name)),
+        Err(err) => Err(NotifyError::failed(format!("cannot connect: {err}"))),
     }
-    Err(NotifyError::failed(last_error))
 }
 
 // ---------------------------
@@ -455,9 +527,10 @@ pub static TLS_CONFIG: LazyLock<Arc<rustls::ClientConfig>> = LazyLock::new(|| {
 // ---------------------------
 //   exchange
 // ---------------------------
-/// Send the POST over a connection made, and check the status of the answer.
+/// Send the request over a connection made, and check the status of the answer.
 async fn exchange<S>(
     stream: S,
+    method: &Method,
     url: &Url,
     body: Vec<u8>,
     content_type: &str,
@@ -475,10 +548,14 @@ where
         path.push('?');
         path.push_str(query);
     }
-    let mut request = Request::post(path)
+    let mut request = Request::builder()
+        .method(method)
+        .uri(path)
         .header(HOST, host_header(url))
-        .header(CONTENT_TYPE, content_type)
         .header("User-Agent", AGENT);
+    if !content_type.is_empty() {
+        request = request.header(CONTENT_TYPE, content_type);
+    }
     for (name, value) in headers {
         request = request.header(*name, *value);
     }
@@ -735,6 +812,119 @@ mod tests {
     }
 
     #[test]
+    fn pings_of_healthchecks() {
+        let sent = |url: &str, event: &str| {
+            let (method, address, body) = ping_request(url, event, "the reason", "the log").unwrap().unwrap();
+            assert_eq!((method, body), (Method::POST, b"the log".to_vec()), "{url} {event}");
+            address
+        };
+        for (url, start, success, fail) in [
+            (
+                "https://hc-ping.com/5a1c",
+                "https://hc-ping.com/5a1c/start",
+                "https://hc-ping.com/5a1c",
+                "https://hc-ping.com/5a1c/fail",
+            ),
+            (
+                "https://hc-ping.com/5a1c/",
+                "https://hc-ping.com/5a1c/start",
+                "https://hc-ping.com/5a1c",
+                "https://hc-ping.com/5a1c/fail",
+            ),
+            // A check named by its slug, made at the first ping: the query stays at the end.
+            (
+                "https://hc-ping.com/key/nas-docs?create=1",
+                "https://hc-ping.com/key/nas-docs/start?create=1",
+                "https://hc-ping.com/key/nas-docs?create=1",
+                "https://hc-ping.com/key/nas-docs/fail?create=1",
+            ),
+            (
+                "http://u:p@hc.lan:8000/ping/a%20b",
+                "http://u:p@hc.lan:8000/ping/a%20b/start",
+                "http://u:p@hc.lan:8000/ping/a%20b",
+                "http://u:p@hc.lan:8000/ping/a%20b/fail",
+            ),
+        ] {
+            assert_eq!(sent(url, "start"), start);
+            assert_eq!(sent(url, "success"), success);
+            assert_eq!(sent(url, "fail"), fail);
+        }
+        // Only the end of a long log is sent.
+        let log = format!("{}{}", "a".repeat(PING_TEXT), "é".repeat(PING_TEXT));
+        let (_, _, body) = ping_request("https://hc-ping.com/5a1c", "fail", "", &log).unwrap().unwrap();
+        assert_eq!(String::from_utf8(body).unwrap(), "é".repeat(PING_TEXT));
+        assert!(ping_request("not an address", "fail", "", "").is_err());
+    }
+
+    #[test]
+    fn pings_of_uptime_kuma() {
+        let sent = |url: &str, event: &str, reason: &str| {
+            ping_request(url, event, reason, "the log")
+                .unwrap()
+                .map(|(method, address, body)| (method, address, body.len()))
+        };
+        // As Uptime Kuma gives it, with a query that says up: a failure must not say so too.
+        let url = "https://kuma.lan/api/push/t0ken?status=up&msg=OK&ping=";
+        assert_eq!(sent(url, "start", ""), None);
+        assert_eq!(
+            sent(url, "success", ""),
+            Some((
+                Method::GET,
+                "https://kuma.lan/api/push/t0ken?status=up&msg=OK&ping=".to_string(),
+                0
+            ))
+        );
+        assert_eq!(
+            sent(url, "fail", "Fatal: no space\n  left & more"),
+            Some((
+                Method::GET,
+                "https://kuma.lan/api/push/t0ken?status=down&msg=Fatal%3A+no+space+left+%26+more&ping=".to_string(),
+                0
+            ))
+        );
+        // Without its query, below a proxy's path, and with no reason to give.
+        assert_eq!(
+            sent("http://10.0.0.5:3001/kuma/api/push/t0ken", "fail", " "),
+            Some((
+                Method::GET,
+                "http://10.0.0.5:3001/kuma/api/push/t0ken?status=down&msg=Failed".to_string(),
+                0
+            ))
+        );
+        // A long reason is cut: it goes in the address.
+        let (_, address, _) = sent(url, "fail", &"é".repeat(5000)).unwrap();
+        let address = Url::parse(&address).unwrap();
+        let message = address.query_pairs().find(|(name, _)| name == "msg").unwrap().1.into_owned();
+        assert_eq!(message, "é".repeat(PUSH_REASON));
+        // Not one: a path that only looks like it.
+        for other in [
+            "https://hc.example/api/push",
+            "https://hc.example/api/push/a/b",
+            "https://hc.example/push/a",
+        ] {
+            assert!(!push_monitor(&Url::parse(other).unwrap()), "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_without_a_body() {
+        let (port, seen) = one_shot(200).await;
+        let url = format!("http://127.0.0.1:{port}/api/push/t0ken?status=down&msg=a+b");
+        request(&Method::GET, &url, Vec::new(), "", &[], |_| false).await.unwrap();
+        let head = seen.await.unwrap().to_ascii_lowercase();
+        assert!(
+            head.starts_with("get /api/push/t0ken?status=down&msg=a+b http/1.1\r\n"),
+            "{head}"
+        );
+        assert!(!head.contains("content-type"), "{head}");
+        // The monitor is gone, or paused.
+        let (port, _seen) = one_shot(404).await;
+        let url = format!("http://127.0.0.1:{port}/api/push/t0ken");
+        let err = request(&Method::GET, &url, Vec::new(), "", &[], |_| false).await.unwrap_err();
+        assert_eq!(err.text, format!("127.0.0.1:{port}: HTTP 404"));
+    }
+
+    #[test]
     fn the_name_once_in_front() {
         assert_eq!(titled("Backup of Docs failed"), "QuickRest: Backup of Docs failed");
         assert_eq!(titled("QuickRest: Backup of Docs failed"), "QuickRest: Backup of Docs failed");
@@ -794,9 +984,9 @@ mod tests {
         assert_eq!(err.code, NOTIFY_FORBIDDEN);
         let err = send("http://localhost:9/x", "json", "hi", true).await.unwrap_err();
         assert_eq!(err.code, NOTIFY_FORBIDDEN);
-        let err = ping("ftp://example.com/x", "start", "").await.unwrap_err();
+        let err = ping("ftp://example.com/x", "start", "", "").await.unwrap_err();
         assert_eq!(err.code, NOTIFY_FAILED);
-        let err = ping("not a url", "fail", "").await.unwrap_err();
+        let err = ping("not a url", "fail", "", "").await.unwrap_err();
         assert_eq!(err.code, NOTIFY_FAILED);
     }
 }

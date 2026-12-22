@@ -3,14 +3,15 @@
 //! hooks and health check pings.
 
 use super::{
-    Arc, BTreeMap, BufReader, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, Engine,
-    HOOK_TIMEOUT, Line, Map, OpError, OpResult, Operation, PRUNE, Plan, Redactor, Repo, Running, SOURCE_HOOK, SOURCE_RESTIC,
-    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING,
-    code_of, config, history, json, keys, lock, maintenance_target, new_session, next_line, notify, paths, pick, progress_of,
-    prune_args, random, stop_child, unchanged_source_hash,
+    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, EXIT_WRONG_PASSWORD,
+    Engine, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult, Operation, PRUNE, Plan, Redactor, Repo, Running,
+    SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES,
+    VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark, history, json, keys, lock, maintenance_target,
+    new_session, notify, paths, pick, progress_of, prune_args, random, stop_child, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use std::io::Write as _;
+use tokio::io::AsyncRead;
 
 impl Engine {
     /// Wake the machine of a repository's storage before the operation uses it (wake).
@@ -107,6 +108,7 @@ impl Engine {
             params.get("retention").and_then(Value::as_bool).unwrap_or(false) && plan.forget && !plan.retention.empty();
         let prune = params.get("prune").and_then(Value::as_bool).unwrap_or(false);
         let (_slot, _alone) = self.slot_and_exclusive(PRUNE, &[&repo.storage], &repo.id, &op.cancel).await?;
+        let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         self.log(
             op,
@@ -180,6 +182,7 @@ impl Engine {
         // A prune or a check typed here keeps to the storage's places, as a queued one does.
         let heavy = if crate::console::is_heavy(&args) { PRUNE } else { COMMAND };
         let (_slot, _alone) = self.slot_and_exclusive(heavy, &[&repo.storage], &repo.id, &op.cancel).await?;
+        let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
         let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
@@ -224,6 +227,7 @@ impl Engine {
         }
         {
             let (_slot, _alone) = self.slot_and_exclusive(CHECK, &[&repo.storage], &repo.id, &op.cancel).await?;
+            let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             self.restic(op, &target, &args, None, None).await?;
         }
@@ -245,6 +249,7 @@ impl Engine {
         let (repo, target) = self.repo(&op.repo)?;
         let data = {
             let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+            let target = self.with_key_now(&target, &repo.id);
             self.start(op);
             self.restic.json(&target, &["stats", "--mode=raw-data"], &op.cancel).await?
         };
@@ -435,6 +440,7 @@ impl Engine {
     ) -> OpResult<()> {
         let runs = self.restore_plan(request, plan, true).await?;
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+        let target = &self.with_key_now(target, &repo.id);
         self.start(op);
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.
@@ -575,41 +581,161 @@ impl Engine {
         Ok(run)
     }
 
-    /// Change the key of a repository: restic key passwd with the new one (params new).
+    /// Change the key of a repository (params new, and own: a key of its own, or the global
+    /// one), and save it in the vault before the repository is let go.
+    ///
+    /// At no moment the vault is without a key that opens the repository, whatever fails or
+    /// stops: the new key is added beside the old one, then saved, and only then the old one
+    /// is removed. What goes wrong before the save leaves the old key in force. After it the
+    /// new one is, and an old key that cannot be removed (the storage refuses deletions) is a
+    /// warning: it still opens the repository.
     pub(super) async fn key(&self, op: &Operation) -> OpResult<()> {
-        let repo = self
-            .store
-            .config()
-            .repo(&op.repo)
-            .cloned()
-            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
-        // Opened with the key in force now: the vault changes only once this succeeded (keys.rs).
-        let target = self.store.target(&repo, None)?;
-        let new = lock(&op.params)
-            .get("new")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+        let params = std::mem::take(&mut *lock(&op.params));
+        let own = params.get("own").and_then(Value::as_bool).unwrap_or(true);
+        let new = params.get("new").and_then(Value::as_str).unwrap_or_default().to_string();
+        let (repo, _) = self.repo(&op.repo)?;
+        if new.is_empty() {
+            return Err(OpError::failed("internal_error", "no new key"));
+        }
+        let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(&repo.id, &op.cancel))
+            .await
+            .map_err(|_| OpError::failed("repo_not_free", ""))??;
+        let (repo, old) = self.repo(&op.repo)?;
         self.start(op);
-        std::fs::create_dir_all(&self.tmp_dir).map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
+        // The key it has already (only where it is from may change, own or global): nothing to
+        // add, once it is seen to open it.
+        let same = new == old.password;
+        let tried = if same {
+            let listed = self.restic.json(&old, &["key", "list"], &op.cancel).await;
+            listed.map(|_| ()).map_err(OpError::from)
+        } else {
+            self.add_key(op, &old, &new, None).await
+        };
+        let (opened, added) = match tried {
+            Err(err) if err.code() == "repo_wrong_password" => {
+                // The vault lost the key of this repository (up to 0.3.9 a key change whose page
+                // was closed did that): its recovery key, when it has one, opens it all the same.
+                let recovery = self.store.vault().recovery_key(&repo.id).to_string();
+                if recovery.is_empty() {
+                    return Err(err);
+                }
+                let target = Target {
+                    password: recovery,
+                    ..old.clone()
+                };
+                let added = new != target.password;
+                if added {
+                    self.add_key(op, &target, &new, None).await?;
+                }
+                self.log(
+                    op,
+                    "The key saved here no longer opened it: opened with the recovery key",
+                    SOURCE_RESTIC,
+                );
+                (target, added)
+            }
+            tried => {
+                tried?;
+                (old.clone(), !same)
+            }
+        };
+        let now = Target {
+            password: new.clone(),
+            ..old.clone()
+        };
+        if let Err(err) = self.save_key(&repo.id, own.then_some(&new)).await {
+            // Nothing knows the new key: it does not stay in the repository either.
+            if added {
+                let _ = self.remove_key(op, &now, &opened).await;
+            }
+            return Err(err);
+        }
+        self.log(op, "The new key opens the repository, and is saved", SOURCE_RESTIC);
+        if same {
+            return Ok(());
+        }
+        // From here on the change is made: nothing below may say that it failed.
+        if let Err(err) = self.retire_key(op, &repo, &old, &now).await {
+            self.log(
+                op,
+                &format!("The old key still opens the repository, it was not removed: {}", err.text()),
+                SOURCE_RESTIC,
+            );
+            op.warn("key_old_kept", err.text());
+        }
+        Ok(())
+    }
+
+    /// Save the key of a repository (own: its own, None: the global one), which holds it by
+    /// now. The configuration saved there is sealed with the key: the next backup saves it again.
+    async fn save_key(&self, repo: &str, own: Option<&String>) -> OpResult<()> {
+        let history = Arc::clone(&self.history);
+        let mark = config_mark(repo);
+        let forgotten = tokio::task::spawn_blocking(move || history.delete_meta(&mark)).await;
+        if !matches!(forgotten, Ok(Ok(()))) {
+            return Err(OpError::failed("save_failed", "history.db cannot be written"));
+        }
+        self.store
+            .set_repo_key(repo, own.map(String::as_str))
+            .await
+            .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))
+    }
+
+    /// Add a key to a repository (restic key add), beside the one target opens it with. restic
+    /// opens it with the new one before it says that it is there.
+    async fn add_key(&self, op: &Operation, target: &Target, key: &str, user: Option<&str>) -> OpResult<()> {
+        let failed = |err: std::io::Error| OpError::failed("save_failed", &err.to_string());
+        std::fs::create_dir_all(&self.tmp_dir).map_err(failed)?;
         // A new file with a random name, mode 0600, removed when this ends (the drop).
         let mut file = tempfile::Builder::new()
             .prefix(".key-")
             .tempfile_in(&self.tmp_dir)
-            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
-        file.write_all(new.as_bytes())
-            .and_then(|()| file.flush())
-            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
-        let args = vec![
-            "key".to_string(),
-            "passwd".into(),
-            format!("--new-password-file={}", file.path().display()),
-        ];
-        let result = self.restic(op, &target, &args, None, None).await;
-        drop(file);
-        *lock(&op.params) = Value::Null;
-        result.map(|_| ())
+            .map_err(failed)?;
+        file.write_all(key.as_bytes()).and_then(|()| file.flush()).map_err(failed)?;
+        let mut args = vec!["key".to_string(), "add".into(), format!("--host={}", self.host)];
+        args.extend(user.map(|user| format!("--user={user}")));
+        args.push(format!("--new-password-file={}", file.path().display()));
+        self.restic(op, target, &args, None, None).await.map(|_| ())
+    }
+
+    /// Take the old key away from a repository, opening it with the new one, until the old one
+    /// opens it no longer: the same password may be there more than once. A failure when it
+    /// must stay, or cannot be removed.
+    async fn retire_key(&self, op: &Operation, repo: &Repo, old: &Target, now: &Target) -> OpResult<()> {
+        let (config, vault) = self.store.config_and_vault();
+        if config.storage(&repo.storage).is_some_and(|s| s.append_only) {
+            return Err(OpError::failed("storage_append_only", "the storage refuses deletions"));
+        }
+        if old.password == vault.recovery_key(&repo.id) {
+            return Err(OpError::failed("key_old_kept", "it is also the repository's recovery key"));
+        }
+        for _ in 0..SAME_KEYS {
+            if !self.remove_key(op, old, now).await? {
+                return Ok(());
+            }
+        }
+        Err(OpError::failed("key_old_kept", "it is there more times than expected"))
+    }
+
+    /// Remove from a repository the key that old opens it with (restic key remove), opening it
+    /// with another; false when old does not open it.
+    async fn remove_key(&self, op: &Operation, old: &Target, with: &Target) -> OpResult<bool> {
+        let keys = match self.restic.json(old, &["key", "list"], &op.cancel).await {
+            Ok(keys) => keys,
+            Err(err) if err.exit_code == Some(EXIT_WRONG_PASSWORD) => return Ok(false),
+            Err(err) => return Err(err.into()),
+        };
+        let used = keys
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|key| key.get("current").and_then(Value::as_bool) == Some(true))
+            .and_then(|key| key.get("id"))
+            .and_then(Value::as_str)
+            .ok_or_else(|| OpError::failed("restic_bad_output", "restic does not say which key it used"))?;
+        let args = ["key", "remove", "--", used].map(str::to_string);
+        self.restic(op, with, &args, None, None).await?;
+        Ok(true)
     }
 
     /// A restore test of the plan's newest snapshot in a repository: see the module's notes.
@@ -618,6 +744,7 @@ impl Engine {
         let (_slot, _shared) = self
             .slot_and_shared(VERIFY, &[&repo.storage], &[&repo.id], &op.cancel)
             .await?;
+        let target = self.with_key_now(&target, &repo.id);
         self.start(op);
         let tag = format!("--tag={}{}", config::PLAN_TAG_PREFIX, repo.plan);
         let found = self
@@ -742,26 +869,9 @@ impl Engine {
         let key = random::token(keys::GENERATED_LENGTH);
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         // Opened with the key in force once the lock is held: a key change may have ended meanwhile.
-        let target = self.store.target(&repo, None)?;
+        let (repo, target) = self.repo(&op.repo)?;
         self.start(op);
-        std::fs::create_dir_all(&self.tmp_dir).map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
-        let mut file = tempfile::Builder::new()
-            .prefix(".key-")
-            .tempfile_in(&self.tmp_dir)
-            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
-        file.write_all(key.as_bytes())
-            .and_then(|()| file.flush())
-            .map_err(|err| OpError::failed("save_failed", &err.to_string()))?;
-        let args = vec![
-            "key".to_string(),
-            "add".into(),
-            "--user=recovery".into(),
-            format!("--host={}", self.host),
-            format!("--new-password-file={}", file.path().display()),
-        ];
-        let result = self.restic(op, &target, &args, None, None).await;
-        drop(file);
-        result?;
+        self.add_key(op, &target, &key, Some("recovery")).await?;
         self.store
             .set_recovery_key(&repo.id, &key)
             .await
@@ -840,30 +950,7 @@ impl Engine {
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let mut running = Running::new(child);
         let read = async {
-            let lines = |stream| async move {
-                let mut found = Vec::new();
-                if let Some(stream) = stream {
-                    let mut reader = BufReader::new(stream);
-                    while let Ok(Some(Line::Text(text))) = next_line(&mut reader, 64 * 1024).await {
-                        found.push(text);
-                    }
-                }
-                found
-            };
-            let out = async {
-                if let Some(stream) = stdout {
-                    let mut reader = BufReader::new(stream);
-                    while let Ok(Some(line)) = next_line(&mut reader, 64 * 1024).await {
-                        if let Line::Text(text) = line {
-                            self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
-                        }
-                    }
-                }
-            };
-            let ((), errors) = tokio::join!(out, lines(stderr));
-            for text in errors {
-                self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
-            }
+            tokio::join!(self.hook_lines(op, name, stdout), self.hook_lines(op, name, stderr));
             running.wait().await
         };
         let status = tokio::select! {
@@ -887,13 +974,50 @@ impl Engine {
         }
     }
 
-    /// Ping a plan's health check address; a failure is logged, never raised.
-    pub(super) async fn ping(&self, op: &Operation, url: &str, event: &str, body: &str) {
+    /// Log what a hook writes on one of its streams, line by line as it comes, to its end.
+    async fn hook_lines<R: AsyncRead + Unpin>(&self, op: &Operation, name: &str, stream: Option<R>) {
+        let Some(stream) = stream else { return };
+        let mut lines = Lines::new(stream, 64 * 1024);
+        while let Ok(Some(line)) = lines.next().await {
+            let text = match &line {
+                Line::Text(text) => text,
+                Line::TooLong => "(line too long, skipped)",
+            };
+            self.log(op, &format!("[{name}] {text}"), SOURCE_HOOK);
+        }
+    }
+
+    /// Tell the health check of a backup's plan that it starts; a failure to reach it is
+    /// logged, never raised.
+    pub(super) async fn ping_start(&self, op: &Operation) {
+        self.ping(op, "start", "").await;
+    }
+
+    /// Tell the health check of a backup's plan how it ended: a warning, a cancel and a
+    /// backup that could not start are failures too.
+    pub(super) async fn ping_end(&self, op: &Operation, result: &OpResult<()>) {
+        let (event, reason) = match result {
+            Err(err) => ("fail", err.text().to_string()),
+            Ok(()) if op.status() == WARNING => ("fail", lock(&op.state).row.error.clone().unwrap_or_default()),
+            Ok(()) => ("success", String::new()),
+        };
+        self.ping(op, event, &reason).await;
+    }
+
+    /// Ping the health check address of a backup's plan, when it has one, with its log so far.
+    async fn ping(&self, op: &Operation, event: &str, reason: &str) {
+        let plan = op.plan.as_deref().unwrap_or_default();
+        let url = self.store.vault().healthcheck_url(plan).to_string();
         if url.is_empty() {
             return;
         }
-        if let Err(err) = notify::ping(url, event, body).await {
-            self.log(op, &format!("Health check ping failed: {err}"), SOURCE_RESTIC);
+        let mut log: Vec<String> = lock(&op.state).log.iter().cloned().collect();
+        // The line that says why it failed is logged only after this ping.
+        if !log.iter().any(|line| line.contains(reason)) {
+            log.push(reason.to_string());
+        }
+        if let Err(err) = notify::ping(&url, event, reason, &log.join("\n")).await {
+            self.log(op, &format!("Health check ping failed ({event}): {err}"), SOURCE_RESTIC);
         }
     }
 }

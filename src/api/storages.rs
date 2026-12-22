@@ -274,6 +274,22 @@ pub(super) async fn test_storage(State(app): State<App>, Path(id): Path<String>)
 }
 
 // ---------------------------
+//   server_failed
+// ---------------------------
+/// The 502 of a server that showed nothing to trust: the code of why, the address it was for
+/// (the page's texts of a failed connection name it) and what the system said.
+fn server_failed(code: &str, text: &str, server: Option<(String, u16)>) -> Response {
+    let mut params = server
+        .map(|(host, port)| crate::reach::params(code, &host, port))
+        .filter(Value::is_object)
+        .unwrap_or_else(|| json!({}));
+    params["text"] = json!(text);
+    let problems = json!([{"field": "", "code": code, "params": params}]);
+    let answer = json!({"error": code, "params": params, "problems": problems});
+    (StatusCode::BAD_GATEWAY, Json(answer)).into_response()
+}
+
+// ---------------------------
 //   post_certificates
 // ---------------------------
 /// Certificates for a storage to trust, before it is saved: those of "pem" (pasted or read
@@ -295,17 +311,7 @@ pub(super) async fn post_certificates(body: Bytes) -> Response {
         },
         (None, Some(address)) => match crate::certs::fetch(address.trim()).await {
             Ok(pem) => pem,
-            Err((code, text)) => {
-                // What the system said, and the address that did not answer for the page's text.
-                let mut params = crate::reach::host_and_port(address.trim())
-                    .map(|(host, port)| crate::reach::params(&code, &host, port))
-                    .filter(Value::is_object)
-                    .unwrap_or_else(|| json!({}));
-                params["text"] = json!(text);
-                let problems = json!([{"field": "", "code": code, "params": params}]);
-                let answer = json!({"error": code, "params": params, "problems": problems});
-                return (StatusCode::BAD_GATEWAY, Json(answer)).into_response();
-            }
+            Err((code, text)) => return server_failed(&code, &text, crate::reach::host_and_port(address.trim())),
         },
         _ => return error(400, "invalid_json"),
     };
@@ -352,11 +358,10 @@ pub(super) async fn post_host_keys(body: Bytes) -> Response {
                     &json!([{"field": "options.host", "code": "location_invalid"}]),
                 );
             };
-            match crate::hostkeys::fetch(host.trim_matches(['[', ']']), port).await {
+            let host = host.trim_matches(['[', ']']);
+            match crate::hostkeys::fetch(host, port).await {
                 Ok(key) => vec![key],
-                Err((code, text)) => {
-                    return error_with(502, &code, &json!([{"field": "", "code": code, "params": {"text": text}}]));
-                }
+                Err((code, text)) => return server_failed(&code, &text, Some((host.to_string(), port))),
             }
         }
         _ => return error(400, "invalid_json"),

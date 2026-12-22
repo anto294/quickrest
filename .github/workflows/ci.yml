@@ -214,9 +214,13 @@ jobs:
           # second file, since the package does not hold /etc/quickrest/env.
           sudo grep -q '^FORCE_HTTPS=true$' /etc/quickrest/env
           echo '# edited here' | sudo tee -a /etc/quickrest/env >/dev/null
+          test "$(sudo stat -c %a /srv/quickrest/restore)" = 700
+          sudo chmod 0755 /srv/quickrest
+          sudo chmod 2775 /srv/quickrest/restore
           sudo apt-get install -y --reinstall "./$deb"
           sudo grep -q '^# edited here$' /etc/quickrest/env
           test "$(stat -c %a /etc/quickrest/env)" = 600
+          test "$(sudo stat -c %a /srv/quickrest/restore)" = 2775
           test -z "$(sudo find /etc/quickrest -name 'env.dpkg-*')"
           # ("! command" never ends a step: the shell's -e leaves a negated command alone.)
           conffiles=$(dpkg-query -W -f='${Conffiles}' quickrest)
@@ -230,6 +234,13 @@ jobs:
           systemctl is-active quickrest.service
           if sudo test -e /var/lib/quickrest/.was-enabled; then echo "the note of the removal is still there"; exit 1; fi
           sudo systemctl disable --now quickrest.service
+          sudo apt-get install -y --reinstall "./$deb" | tee "$RUNNER_TEMP/told"
+          grep -q 'service of QuickRest is off' "$RUNNER_TEMP/told"
+          if systemctl is-active quickrest.service; then echo "a service turned off was started"; exit 1; fi
+          # Also with the configuration in a folder of the admin's own.
+          sudo install -d -m 0700 "/srv/its own"
+          sudo mv /var/lib/quickrest/config.json "/srv/its own/config.json"
+          echo 'CONFIG_DIR="/srv/its own"' | sudo tee -a /etc/quickrest/env >/dev/null
           sudo apt-get install -y --reinstall "./$deb" | tee "$RUNNER_TEMP/told"
           grep -q 'service of QuickRest is off' "$RUNNER_TEMP/told"
           if systemctl is-active quickrest.service; then echo "a service turned off was started"; exit 1; fi

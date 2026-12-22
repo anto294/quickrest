@@ -3,9 +3,10 @@
 
 use super::{
     AUTH_FAILURE_DELAY, Arc, AuthError, Code, Gateway, HeaderMap, HeaderValue, Identity, IntoResponse, Kind, REAUTH_CODE,
-    REAUTH_PASSWORD, Request, Response, State, TooManyAttempts, Value, client_of, cookie, error, field, header,
+    REAUTH_PASSWORD, Request, Response, State, StatusCode, TooManyAttempts, Value, client_of, cookie, error, field, header,
     header_decoded, is_https, json, read_object, totp, with_session,
 };
+use crate::auth::password_lengths;
 
 /// The name an authenticator app shows beside the account.
 const TOTP_ISSUER: &str = "QuickRest";
@@ -142,6 +143,16 @@ pub(super) async fn get_auth(State(gateway): State<Arc<Gateway>>, request: Reque
     axum::Json(status).into_response()
 }
 
+/// The answer of a change of the accounts that is refused; of a password's, with how long one
+/// may be, for the page's text.
+pub(super) fn refused(code: &str) -> Response {
+    if code != "password_too_short" {
+        return error(400, code);
+    }
+    let body = json!({"error": code, "params": password_lengths(), "problems": []});
+    (StatusCode::BAD_REQUEST, axum::Json(body)).into_response()
+}
+
 /// The answer of a failed write of the credentials.
 pub(super) fn save_failed(gateway: &Gateway, err: &std::io::Error) -> Response {
     (gateway.log)(&format!("ERROR: cannot save the credentials: {err}"));
@@ -183,7 +194,7 @@ pub(super) async fn post_setup(State(gateway): State<Arc<Gateway>>, request: Req
         .await
     {
         Err(TooManyAttempts) => error(429, "too_many_attempts"),
-        Ok(Err(AuthError::Code(code))) => error(400, code),
+        Ok(Err(AuthError::Code(code))) => refused(code),
         Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
         Ok(Ok(_)) => {
             gateway.auth.end_all_sessions();
@@ -250,7 +261,7 @@ pub(super) async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Reque
                 gateway.event(&address, "Wrong current password when changing the credentials");
                 tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             }
-            error(400, code)
+            refused(code)
         }
         Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
         Ok(Ok(())) => {

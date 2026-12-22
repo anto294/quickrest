@@ -25,6 +25,7 @@ function askedPage() {
 //   Login
 // ---------------------------
 
+// Whether credentials exist, and the ways to log in; {} when the server does not say.
 async function authStatus() {
   try {
     const response = await fetch("/api/v1/auth", { headers: { "X-Requested-With": "fetch" } });
@@ -63,6 +64,7 @@ function showSsoError(error) {
   if (code && /^[a-z_]{1,40}$/.test(code)) error.textContent = t(`error.${code}`);
 }
 
+// The first setup instead of the login: the code of the log, and the password twice.
 function showSetup(form) {
   document.getElementById("setup-intro").hidden = false;
   document.getElementById("setup-code-field").hidden = false;
@@ -83,7 +85,20 @@ function askCode(form) {
   document.getElementById("username-field").hidden = true;
   document.getElementById("password-field").hidden = true;
   document.getElementById("code-field").hidden = false;
+  document.getElementById("code-swap").hidden = false;
   form.otp.required = true;
+  form.otp.focus();
+}
+
+// The button under the code: a phone shows only digits for a one-time code, and a recovery
+// code has letters, so it turns the field to one for that, and back.
+function swapCode(form) {
+  const letters = form.otp.inputMode === "numeric";
+  form.otp.inputMode = letters ? "text" : "numeric";
+  form.otp.autocomplete = letters ? "off" : "one-time-code";
+  form.otp.value = "";
+  const words = [["#code-field > span", letters ? "security.recovery_code" : "security.code"], ["#code-field > small", letters ? "login.recovery_help" : "login.code_help"], ["#code-swap", letters ? "action.use_app_code" : "action.use_recovery_code"]];
+  for (const [node, key] of words) document.querySelector(node).textContent = t(key);
   form.otp.focus();
 }
 
@@ -93,7 +108,7 @@ function warnPlainHttp() {
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
   if (location.protocol !== "http:" || loopback) return;
   const link = document.getElementById("plain-http-link");
-  link.href = `https://${location.host}${location.pathname}${location.search}`;
+  link.href = `https://${location.host}${location.pathname}${location.search}${askedPage()}`;
   document.getElementById("plain-http").hidden = false;
 }
 
@@ -107,6 +122,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   if (setup) showSetup(form);
   else showSso(status);
   showSsoError(error);
+  document.getElementById("code-swap").addEventListener("click", () => swapCode(form));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.textContent = "";
@@ -114,7 +130,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       error.textContent = t("error.password_mismatch");
       return;
     }
-    const button = form.querySelector("button");
+    const button = document.getElementById("login-button");
     button.disabled = true;
     const body = setup
       ? { code: form.code.value, username: form.username.value, password: form.password.value }
@@ -134,7 +150,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         askCode(form);
         return;
       }
-      error.textContent = t(`error.${data.error || "unknown"}`);
+      error.textContent = t(`error.${data.error || "unknown"}`, data.params || {});
     } catch {
       error.textContent = t("error.network");
     } finally {

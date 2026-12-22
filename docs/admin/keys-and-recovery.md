@@ -13,7 +13,7 @@ import), what to do after losing the machine, and sealing the secrets kept on di
 |---|---|---|
 | **Global key** | every repository that does not have its own | the vault (`secrets.json`), the recovery kit |
 | **Key of its own** | one repository (a plan's, or a copy's) | the vault, the recovery kit |
-| **Recovery key** | one repository: a second restic key, made for each | the recovery kit only |
+| **Recovery key** | one repository: a second restic key, made for each | the vault, the recovery kit (the only place that shows it) |
 
 Every key opens its repository with plain restic too: the backups never depend on QuickRest.
 
@@ -22,19 +22,38 @@ Every key opens its repository with plain restic too: the backups never depend o
 **Settings → Keys and recovery → Global encryption key.** Leave the field empty to generate
 32 random characters (shown once), or type your own (at least 12 characters).
 
-Changing it **re-keys every repository that uses it**: the new key is set inside each
-repository first (`restic key passwd`), then saved. A repository that cannot be changed now
-(a storage unreachable, a disk away) keeps the old key as a key of its own, and the page names
-it; it still opens, and can be moved to the global key later. Changing the key asks for the
-password, a typed phrase to confirm, and a few seconds' wait; save the new key at once.
+Changing it **re-keys every repository that uses it**, one after the other: the new key is
+added inside the repository, saved by QuickRest, and only then the old one is removed from it.
+A repository that cannot be changed now (a storage unreachable, a disk away, a backup at work
+in it) keeps the old key as a key of its own, and the page names it; it still opens, and can be
+moved to the global key later. Changing the key asks for the password, a typed phrase to
+confirm, and a few seconds' wait; save the new key at once, and the recovery kit again.
 
 ### A repository's key
 
 On the plan's page, **Repositories → Change the key**: a new key of its own (empty generates
-one), or **Use the global key**. As above, the repository is changed first, then the vault.
+one), or **Use the global key**. The steps are those above, for this repository alone.
 
 **Show the key** (admins, password again) shows a repository's key or the global key, for
 restic by hand.
+
+### While a key changes, and after
+
+- **A repository in use keeps its key.** The change waits up to 20 seconds for a backup, a
+  check or a restore at work in it, then says so and changes nothing: try again once that is
+  over. Operations that start after the change use the new key.
+- **A long change goes on by itself.** With many repositories, or a slow storage, it may take
+  longer than the page can wait (100 seconds), and closing the page does not stop it. Activity
+  lists a **Key change** for each repository; when they are over, **Show the key** has the new
+  key.
+- **An old key that cannot be removed still opens the backups**, and the page says so. It is so
+  on an [append-only storage](safeguards.md#append-only-storages), which refuses every
+  deletion. If the old key is one that others may know, remove it with restic and a login that
+  may delete: `restic key list` shows the keys, `restic key remove <ID>` removes one.
+- **A key that no longer opens its repository** ("Wrong encryption key"): when the repository
+  has a recovery key, **Change the key** opens it with that one, and gives it a new key of its
+  own, or the global key. Up to version 0.3.9 this could happen when the page was closed, or
+  waited more than two minutes, while a key was changing.
 
 ## Recovery kit
 
@@ -49,9 +68,9 @@ with its secret options. With it, the backups can be read without this install.
 
 ## The configuration in the repositories
 
-After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag
-`qr-config`) in every repository opened with the global key, sealed with a key derived from
-the global key. It holds the plans, the storages and their secrets, the notification and
+After each backup, when the configuration or the key changed, QuickRest saves it as a snapshot
+(tag `qr-config`) in every repository opened with the global key, sealed with a key derived
+from the global key. It holds the plans, the storages and their secrets, the notification and
 health check addresses; **never a key** (those come from the recovery kit). This is what
 [brings a configuration back](#bring-a-configuration-back) on a new install.
 

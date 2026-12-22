@@ -179,6 +179,47 @@ fn setup_codes_and_refusals() {
     );
 }
 
+/// Every file of /static/ reachable without a login is one of the page's: a name with no file
+/// behind it answered 404 (the icon of 512 pixels was one). And what a browser or a phone asks
+/// for without the login's cookie, the manifest and every icon it or a page names, is reachable.
+#[test]
+fn the_files_reachable_without_a_login_are_there_with_every_icon() {
+    for name in PUBLIC_PATHS.iter().filter_map(|path| path.strip_prefix("/static/")) {
+        assert!(
+            assets::get(name).is_some(),
+            "/static/{name} is reachable without a login, but no file of web/"
+        );
+    }
+    let mut asked = Vec::new();
+    // A link's attributes, in any order.
+    let link = regex::Regex::new(r"<link\s[^>]*>").unwrap();
+    let rel = regex::Regex::new(r#"\srel="([^"]*)""#).unwrap();
+    let href = regex::Regex::new(r#"\shref="([^"]*)""#).unwrap();
+    for page in ["index.html", "login.html"] {
+        let html = String::from_utf8_lossy(assets::get(page).unwrap().0).into_owned();
+        let mut iphone = false;
+        for tag in link.find_iter(&html).map(|found| found.as_str()) {
+            let kind = rel.captures(tag).map(|found| found[1].to_string()).unwrap_or_default();
+            if ["icon", "apple-touch-icon", "manifest"].contains(&kind.as_str()) {
+                iphone |= kind == "apple-touch-icon";
+                asked.push(href.captures(tag).unwrap_or_else(|| panic!("{page}: {tag} names no file"))[1].to_string());
+            }
+        }
+        assert!(iphone, "{page} names no icon for the iPhone");
+    }
+    let manifest: Value = serde_json::from_slice(assets::get("manifest.webmanifest").unwrap().0).unwrap();
+    asked.extend(
+        manifest["icons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|icon| icon["src"].as_str().unwrap().to_string()),
+    );
+    for path in &asked {
+        assert!(PUBLIC_PATHS.contains(&path.as_str()), "{path} needs a login");
+    }
+}
+
 #[tokio::test]
 async fn first_setup_login_and_forward() {
     let dir = tempfile::tempdir().unwrap();
@@ -207,6 +248,14 @@ async fn first_setup_login_and_forward() {
     assert_eq!(
         send(&router, "POST", "/api/v1/setup", &[FETCH], "{\"code\": 1}", LAN).await.0,
         400
+    );
+    // A password too short: the answer says how long one may be, for the page's text.
+    let short = json!({"code": code, "username": "ann", "password": "short"}).to_string();
+    let (status, _, body) = send(&router, "POST", "/api/v1/setup", &[FETCH], &short, LAN).await;
+    let lengths = json!({"error": "password_too_short", "params": {"min": 8, "max": 256}, "problems": []});
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()),
+        (400, lengths.clone())
     );
     let (status, headers, _) = send(
         &router,
@@ -448,6 +497,12 @@ async fn first_setup_login_and_forward() {
     assert_eq!(
         send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await.0,
         400
+    );
+    let change = json!({"username": "bob", "password": "short", "current": "a-long-password"}).to_string();
+    let (status, _, body) = send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await;
+    assert_eq!(
+        (status, serde_json::from_str::<Value>(&body).unwrap()),
+        (400, lengths.clone())
     );
     let change = json!({"username": "bob", "password": "another-password", "current": "a-long-password"}).to_string();
     let (status, headers, _) = send(&router, "PUT", "/api/v1/auth", &[cookie, FETCH], &change, LAN).await;
@@ -846,6 +901,106 @@ async fn people_and_roles() {
         assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted} in {lines:?}");
     }
     drop((gateway, core));
+}
+
+/// The browser of an admin goes away the moment a person's password and roles are changed: the
+/// rest of the change is made too. The sessions of the person end, and the audit tells it.
+#[tokio::test]
+async fn a_change_does_not_need_who_asked() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = [("WEBUI_USERNAME", "admin"), ("WEBUI_PASSWORD", "a-long-password")];
+    let (gateway, router, lines, core) = setup(dir.path(), &env).await;
+    let login = |user: &str, password: &str| json!({"username": user, "password": password}).to_string();
+    let (status, headers, _) = send(
+        &router,
+        "POST",
+        "/api/v1/login",
+        &[FETCH],
+        &login("admin", "a-long-password"),
+        LAN,
+    )
+    .await;
+    assert_eq!(status, 200);
+    let admin = session_of(&headers);
+    let again = [FETCH, ("cookie", admin.as_str()), (REAUTH_PASSWORD, "a-long-password")];
+    let anna = json!({"name": "anna", "password": "her-long-password", "roles": ["operator"]}).to_string();
+    assert_eq!(send(&router, "POST", "/api/v1/users", &again, &anna, LAN).await.0, 200);
+    let hers = "192.168.1.6";
+    let answer = send(
+        &router,
+        "POST",
+        "/api/v1/login",
+        &[FETCH],
+        &login("anna", "her-long-password"),
+        hers,
+    )
+    .await;
+    let session = session_of(&answer.1);
+    let token = session.split_once('=').unwrap().1.to_string();
+    assert!(gateway.auth.session(Some(&token)).is_some());
+    let body = json!({"password": "another-long-password", "roles": ["viewer"]}).to_string();
+    let change = send(&router, "PUT", "/api/v1/users/anna", &again, &body, LAN);
+    // Looked at each time the request moves, before it goes on: it is dropped with the change
+    // made and the rest to do, as when the browser closes the connection.
+    let changed = std::future::poll_fn(|_| {
+        let done = gateway.auth.users().iter().any(|u| u["roles"] == json!(["viewer"]));
+        if done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    });
+    tokio::select! {
+        biased;
+        () = changed => {}
+        _ = change => {}
+    }
+    let told = || {
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("Person \"anna\" changed: roles now viewer, password set; their sessions ended"))
+    };
+    for _ in 0..500 {
+        if told() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(told(), "{:?}", lines.lock().unwrap());
+    assert!(gateway.auth.session(Some(&token)).is_none());
+    core.stop.cancel();
+}
+
+/// Who asked for a password check goes away while it is made: the check holds its turn to its
+/// end. The same client has no other meanwhile, and another client's waits.
+#[tokio::test]
+async fn a_password_check_holds_its_turn_to_the_end() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, _router, _lines, core) = setup(dir.path(), &[]).await;
+    let (began, begun) = tokio::sync::oneshot::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let check = gateway.password_work(LAN, move || {
+        began.send(()).unwrap();
+        wait.recv().unwrap();
+    });
+    tokio::select! {
+        _ = check => panic!("it waits for go"),
+        _ = begun => {}
+    }
+    assert!(
+        gateway.password_work(LAN, || ()).await.is_err(),
+        "a second check of the same client"
+    );
+    let other = gateway.password_work("192.168.1.6", || ());
+    tokio::pin!(other);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut other).await;
+    assert!(early.is_err(), "two checks at the same time");
+    go.send(()).unwrap();
+    assert!(other.await.is_ok());
+    assert!(gateway.password_work(LAN, || ()).await.is_ok());
+    core.stop.cancel();
 }
 
 /// API tokens: made by an admin with the password again and shown once; a token kept to a

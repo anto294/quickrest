@@ -107,14 +107,13 @@ function ssoReauthBox(askReason = true) {
 function reauthBox(askReason = true) {
   if (STATE.auth?.kind === "sso") return ssoReauthBox(askReason);
   const password = el("input", { type: "password", autocomplete: "current-password" });
-  const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
-  const totp = Boolean(STATE.auth && STATE.auth.totp);
+  const code = STATE.auth && STATE.auth.totp ? codeField() : null;
   const reason = askReason ? approvalReasonField() : null;
   const box = el("div", { class: "grid-fields reauth" },
     reason,
     field(t("security.current_password"), password),
-    totp ? field(t("security.code"), code) : null);
-  box.headers = () => ({ "X-Reauth-Password": encodeURIComponent(password.value), "X-Reauth-Code": encodeURIComponent(code.value.trim()), ...(reason ? reason.header() : {}) });
+    code);
+  box.headers = () => ({ "X-Reauth-Password": encodeURIComponent(password.value), "X-Reauth-Code": code ? encodeURIComponent(code.input.value.trim()) : "", ...(reason ? reason.header() : {}) });
   box.first = () => password;
   return box;
 }
@@ -147,6 +146,18 @@ function showKey(key) {
   out.select();
 }
 
+// What a key change leaves to say besides its key: that it goes on (true: there is no report
+// yet), or which repositories the old key still opens.
+function keyChangeTold(report) {
+  if (report.running) {
+    toast(t("key.running"), "warning", [t("nav.activity"), () => go("activity")]);
+    return true;
+  }
+  const still = report.repos.filter((r) => r.ok && r.code === "key_old_kept");
+  if (still.length) toast(t("key.old_kept", { names: still.map((r) => repoName(r.repo)).join(", ") }), "warning");
+  return false;
+}
+
 // Change the key of a repository: back to the global key, or a key of its own.
 function repoKeyDialog(repo) {
   const useGlobal = toggle(t("key.use_global"), !repo.own_key, t("key.use_global_help"));
@@ -166,14 +177,19 @@ function repoKeyDialog(repo) {
       error.textContent = errorText(answer.data);
       return;
     }
+    if (keyChangeTold(answer.data)) {
+      closeDialog();
+      return;
+    }
     const result = answer.data.repos[0];
     if (!result.ok) {
       error.textContent = t("key.repo_failed", { error: t(`error.${result.code}`) });
       return;
     }
-    await refresh();
+    // The key shows first: it is given once, and reading the page again takes a while.
     if (answer.data.key) showKey(answer.data.key);
     else closeDialog();
+    await refresh();
   }, "", "key");
   const reveal = button(t("action.reveal_key"), async () => {
     const answer = await api("POST", "/api/v1/key/reveal", { repo: repo.id }, box.headers());
@@ -213,16 +229,21 @@ function globalKeyDialog(after) {
       error.textContent = errorText(answer.data);
       return;
     }
-    const failed = (answer.data.repos || []).filter((r) => !r.ok);
+    if (keyChangeTold(answer.data)) {
+      closeDialog();
+      return;
+    }
+    const failed = answer.data.repos.filter((r) => !r.ok);
     if (failed.length) toast(t("key.some_kept", { names: failed.map((r) => repoName(r.repo)).join(", ") }), "warning");
+    // The key shows first: it is given once, and reading the page again takes a while.
+    if (answer.data.key) showKey(answer.data.key);
+    else closeDialog();
     if (after) {
       await loadConfig();
       after();
     } else {
       await refresh();
     }
-    if (answer.data.key) showKey(answer.data.key);
-    else closeDialog();
   });
   phrase.addEventListener("input", ready);
   const timer = setInterval(() => {
@@ -319,6 +340,8 @@ async function saveSettings(changes, root, error) {
   }
   error.textContent = "";
   for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
+  // Saved: nothing of the form is lost by drawing the page again.
+  formSaved(root);
   await refresh();
   return true;
 }
@@ -351,15 +374,16 @@ function notificationsPane(pane) {
   let format = s.notify_format;
   const on = select(["failure", "always", "never"].map((x) => [x, t(`settings.notify_on_${x}`)]), s.notify_on);
   const summary = select(summaryChoices(s.summary_schedule ?? SUMMARY_DEFAULT), s.summary_schedule ?? SUMMARY_DEFAULT);
-  const url = secretInput(s.notify_set);
+  let url = null;
   // Telegram: the bot's token and the chat, put together into the address at save.
-  const token = secretInput(s.notify_set && s.notify_format === "telegram");
+  const tokenSaved = s.notify_set && s.notify_format === "telegram";
+  const token = secretField(t("settings.telegram_token"), tokenSaved, { help: t("settings.telegram_token_help") });
   const chat = textInput("", { class: "mono", placeholder: "-1001234567890", autocomplete: "off", spellcheck: "false" });
   const host = textInput(s.email_host || "", { placeholder: "smtp.example.com", spellcheck: "false" });
   const port = numberInput(s.email_port || 465, 1, 65535);
   let security = s.email_security || "tls";
   const user = textInput(s.email_user || "", { autocomplete: "off", spellcheck: "false" });
-  const password = secretInput(s.email_password_set);
+  const password = secretField(t("security.password"), s.email_password_set, { help: t("help.secret_keep") });
   const from = textInput(s.email_from || "", { type: "email", placeholder: "backup@example.com", spellcheck: "false" });
   const to = listInput(s.email_to || [], { placeholder: "me@example.com", rows: 2 });
   const details = el("div", { class: "stack" });
@@ -381,16 +405,20 @@ function notificationsPane(pane) {
         }), t(`settings.email_security_${security}_help`))),
         el("div", { class: "grid-fields" },
           named("email_user", field(t("settings.email_user"), user, t("settings.email_user_help"))),
-          named("email_password", field(t("security.password"), password, t("help.secret_keep")))),
+          named("email_password", password)),
         named("email_from", field(t("settings.email_from"), from)),
         named("email_to", field(t("settings.email_to"), to, t("settings.email_to_help"), true)));
     } else if (format === "telegram") {
       details.append(named("notify_url", el("div", { class: "stack" },
         el("div", { class: "grid-fields" },
-          field(t("settings.telegram_token"), token, t("settings.telegram_token_help")),
+          token,
           field(t("settings.telegram_chat"), chat, t("settings.telegram_chat_help"))))));
     } else {
-      details.append(named("notify_url", field(t("settings.notify_url"), url, t(`settings.notify_url_help_${format}`), true)));
+      // Its help is the service's; what was typed stays when another one is chosen.
+      const typed = url ? url.input.value : "";
+      url = secretField(t("settings.notify_url"), s.notify_set, { help: t(`settings.notify_url_help_${format}`), wide: true });
+      url.input.value = typed;
+      details.append(named("notify_url", url));
     }
   };
   draw();
@@ -398,17 +426,16 @@ function notificationsPane(pane) {
     const changes = { notify_format: format, notify_on: on.value, summary_schedule: summary.value };
     if (format === "email") {
       Object.assign(changes, { email_host: host.value.trim(), email_port: Number(port.value) || 465, email_security: security, email_user: user.value.trim(), email_from: from.value.trim(), email_to: to.values() });
-      if (password.value) changes.email_password = password.value;
+      changes.email_password = password.value_();
     } else if (format === "telegram") {
       // Both typed make the address; neither keeps the one saved (the core says if it names no chat).
-      const typed = [token.value.trim(), chat.value.trim()];
+      const typed = [token.input.value.trim(), chat.value.trim()];
       if (typed[0] || typed[1]) changes.notify_url = typed[0] && typed[1] ? `${TELEGRAM_API[0]}${typed[0]}${TELEGRAM_API[1]}${encodeURIComponent(typed[1])}` : TELEGRAM_API[0];
-    } else if (url.value) {
-      changes.notify_url = url.value;
+      else if (tokenSaved && token.value_() === "") changes.notify_url = "";
+    } else {
+      changes.notify_url = url.value_();
     }
-    const saved = await saveSettings(changes, root, error);
-    if (saved) formSaved(root);
-    return saved;
+    return saveSettings(changes, root, error);
   };
   root.append(
     settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack" },
@@ -570,7 +597,7 @@ function securityPane(pane) {
     const error = el("p", { class: "error", role: "alert" });
     openDialog(t("security.credentials"), el("div", { class: "stack" },
       field(t("security.username"), username),
-      field(t("security.new_password"), password, t("security.new_password_help")),
+      field(t("security.new_password"), password, t(owner ? "security.new_password_help_owner" : "security.new_password_help")),
       field(t("security.current_password"), current),
       error,
       el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
@@ -587,13 +614,14 @@ function securityPane(pane) {
   // Turn the second factor on (enable) or off: the password and a code of it.
   const confirmBox = (enable) => {
     const pass = el("input", { type: "password", autocomplete: "current-password" });
-    const code = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
+    // Turned on with a code of the app; off with a recovery code too, for a phone lost.
+    const code = codeField(!enable);
     const err = el("p", { class: "error", role: "alert" });
     return el("div", { class: "stack" },
-      el("div", { class: "grid-fields" }, field(t("security.current_password"), pass), field(t("security.code"), code)),
+      el("div", { class: "grid-fields" }, field(t("security.current_password"), pass), code),
       err,
       el("div", { class: "actions" }, button(enable ? t("action.totp_on") : t("action.totp_off"), async () => {
-        const answer = await api("POST", enable ? "/api/v1/auth/totp/confirm" : "/api/v1/auth/totp/disable", { current: pass.value, code: code.value.trim() });
+        const answer = await api("POST", enable ? "/api/v1/auth/totp/confirm" : "/api/v1/auth/totp/disable", { current: pass.value, code: code.input.value.trim() });
         if (!answer.ok) {
           err.textContent = errorText(answer.data);
           return;
@@ -1573,7 +1601,7 @@ function findSetting(body, words) {
 
 // Addresses that lead to another part: bringing a configuration back is in its configuration.
 const SETTINGS_MOVED = { "bring-back": "backup" };
-// The parts that are one form: their title and fields in a column of reading width, centred.
+// The parts that are one form: their title and fields in a column of reading width, centered.
 const SETTINGS_FORMS = ["notifications"];
 
 // The settings in one card: on top the menu of its parts, grouped by section (named for a
@@ -1583,7 +1611,7 @@ const SETTINGS_FORMS = ["notifications"];
 function settingsPage(list, chosen, find = "") {
   const menu = el("nav", { class: "settings-menu", "aria-label": t("nav.settings") });
   const head = el("div", { class: "settings-head" });
-  const body = el("div", { class: "settings-body" });
+  let body = el("div", { class: "settings-body" });
   const page = el("section", { class: "card settings-page" });
   const show = async (key, words = "") => {
     const [, iconName, pane] = list.find(([k]) => k === key);
@@ -1601,8 +1629,13 @@ function settingsPage(list, chosen, find = "") {
     page.classList.toggle("form-part", SETTINGS_FORMS.includes(key));
     clear(head).append(el("h2", {}, icon(iconName), el("span", { text: t(`settings.tab_${key}`) })), el("p", { class: "muted", text: t(`settings.about_${key}`) }));
     STATE.pageLabel = `${t("nav.settings")} · ${t(`settings.tab_${key}`)}`;
-    await pane(clear(body));
-    if (words) findSetting(body, words);
+    // Each part in a box of its own: one still reading from the API when another is chosen
+    // then writes into a box no longer in the page, not under the other.
+    const part = el("div", { class: "settings-body" });
+    body.replaceWith(part);
+    body = part;
+    await pane(part);
+    if (words) findSetting(part, words);
   };
   const sections = [...new Set(list.map(([, , , section]) => section))];
   for (const section of sections) {

@@ -83,8 +83,8 @@ Two kinds of default appear below:
 
 | What | Limit |
 |---|---|
-| Password | at least 8 characters |
-| Name of a person | letters, digits, `.`, `-`, `_`, `@`; up to 64 |
+| Password | 8 to 256 characters |
+| Name of a person | letters, digits, `.`, `-`, `_`, `@`; up to 64; not `.` or `..` alone |
 | Session | ends after 12 hours without a request, 7 days after the login (12 hours for single sign-on); 1,000 sessions at most |
 | Wrong passwords | 10 within 15 minutes from one address refuse it for a while; slowed down globally too |
 | Wrong one-time codes | 5, then codes refused for 15 minutes, doubling up to a day |
@@ -98,6 +98,7 @@ Two kinds of default appear below:
 | What | Limit |
 |---|---|
 | Global or own key typed | at least 12 characters (empty generates 32 random ones) |
+| Change of a key | one at a time; it waits up to 20 seconds for a repository in use, which then keeps its key; after 100 seconds the page is answered and the change goes on, in Activity |
 | Passphrase of an exported state | at least 12 characters |
 | Secret value (a password, an address) | up to 4,096 characters |
 | Sealed state brought in | up to 8 MiB |
@@ -116,6 +117,7 @@ Two kinds of default appear below:
 | Lists of files, changes of a comparison | the first 5,000 entries |
 | Snapshots read again from outside | within 6 hours, or at once with Read again |
 | A notification | 10 seconds; a health check ping's body up to 10,000 characters |
+| The audit sent to a syslog server | 8,192 bytes a line; up to 1,000 lines wait; a server that cannot be reached is tried again after 30 seconds |
 | Test of a storage reached through rclone | the connection given up after 20 seconds; the whole test after a minute |
 | Test of a REST server | the connection given up after 20 seconds; then 10 seconds for the TLS handshake (https) and 15 for the check of deletions |
 | Missed runs made up | within a day |

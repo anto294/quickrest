@@ -7,7 +7,7 @@
     engine/brands.py > web/brands.json
 
 The logos come from Simple Icons (CC0-1.0): one SVG path per brand, in the brand's own
-colour, drawn from the brand's official material. The release is pinned by version and
+color, drawn from the brand's official material. The release is pinned by version and
 checksum (VERSION, INTEGRITY); the script downloads it, refuses any other bytes and keeps
 only the brands below. A provider without a logo there keeps its monogram: no logo is drawn
 by hand or taken from elsewhere.
@@ -113,7 +113,7 @@ def package():
 #   Logos
 # ---------------------------
 def luminance(hex_colour):
-    """The relative luminance (0 dark to 1 light) of an RRGGBB colour."""
+    """The relative luminance (0 dark to 1 light) of an RRGGBB color."""
     def channel(value):
         c = value / 255
         return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
@@ -122,7 +122,7 @@ def luminance(hex_colour):
 
 
 def logo(files, data, slug):
-    """A brand's tile: its title, colour, the path of its logo and the shade the logo is drawn in."""
+    """A brand's tile: its title, color, the path of its logo and the shade the logo is drawn in."""
     entry = data[slug]
     svg = files[f"icons/{slug}.svg"].decode()
     paths = re.findall(r'<path d="([^"]+)"', svg)
@@ -132,7 +132,7 @@ def logo(files, data, slug):
         "title": entry["title"],
         "hex": entry["hex"],
         "path": paths[0],
-        # White on the colour when it keeps the 3:1 contrast WCAG asks of graphics.
+        # White on the color when it keeps the 3:1 contrast WCAG asks of graphics.
         "ink": "light" if 1.05 / (luminance(entry["hex"]) + 0.05) >= 3 else "dark",
     }
 

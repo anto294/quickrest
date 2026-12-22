@@ -23,7 +23,7 @@ pub fn choice(alphabet: &[u8], count: usize) -> String {
         "an alphabet of 1 to 256 letters"
     );
     let len = alphabet.len();
-    // The largest multiple of len that fits in a byte: values past it would favour the first letters.
+    // The largest multiple of len that fits in a byte: values past it would favor the first letters.
     let limit = 256 - 256 % len;
     let mut out = String::with_capacity(count);
     while out.len() < count {
@@ -52,7 +52,7 @@ pub fn below(bound: u64) -> u64 {
     if bound <= 1 {
         return 0;
     }
-    // The largest multiple of bound that fits: values above it would favour small numbers.
+    // The largest multiple of bound that fits: values above it would favor small numbers.
     let zone = u64::MAX - u64::MAX % bound;
     loop {
         let raw = u64::from_le_bytes(bytes(8).try_into().expect("8 bytes"));

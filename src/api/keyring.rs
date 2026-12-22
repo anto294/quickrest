@@ -2,9 +2,9 @@
 //! what it brings back.
 
 use super::{
-    App, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, EXIT_OK, IntoResponse, Json, KeyChangeError, Parts, Path, Response,
-    SOURCE_AUDIT, State, Target, Value, blocking, check_local_repo, check_repo_path, error, history, json, keys, read_json,
-    recovery, restic_error, store_error,
+    App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError, Parts,
+    Path, Response, SOURCE_AUDIT, State, StatusCode, Target, Value, blocking, check_local_repo, check_repo_path, error,
+    history, json, keys, read_json, recovery, restic_error, store_error,
 };
 
 // ---------------------------
@@ -13,8 +13,30 @@ use super::{
 /// The answer for a key change that failed.
 pub(super) fn key_error(parts: &Parts, err: KeyChangeError) -> Response {
     match err {
-        KeyChangeError::Code(code) => error(if code == "not_found" { 404 } else { 400 }, code),
+        KeyChangeError::Code(code) => {
+            let status = match code {
+                "not_found" => 404,
+                "key_changing" | "state_changing" => 409,
+                _ => 400,
+            };
+            error(status, code)
+        }
         KeyChangeError::Store(err) => store_error(parts, err),
+    }
+}
+
+// ---------------------------
+//   key_answer
+// ---------------------------
+/// The answer for a key change: its report once it ended. It runs in a task of its own, which
+/// nothing stops halfway: one that takes longer than KEY_ANSWER goes on, and the answer says
+/// so (202, {"running": true}); its operations are in Activity, and the key can be shown.
+async fn key_answer(parts: &Parts, change: impl Future<Output = Result<Value, KeyChangeError>> + Send + 'static) -> Response {
+    match tokio::time::timeout(KEY_ANSWER, tokio::spawn(change)).await {
+        Ok(Ok(Ok(report))) => Json(report).into_response(),
+        Ok(Ok(Err(err))) => key_error(parts, err),
+        Ok(Err(_)) => error(500, "internal_error"),
+        Err(_) => (StatusCode::ACCEPTED, Json(json!({"running": true}))).into_response(),
     }
 }
 
@@ -27,7 +49,7 @@ pub(super) async fn post_key(State(app): State<App>, body: Bytes) -> Response {
         Ok(data) => data,
         Err(response) => return response,
     };
-    let given = data.get("new").and_then(Value::as_str);
+    let given = data.get("new").and_then(Value::as_str).map(str::to_string);
     if data.get("new").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return error(400, "key_too_short");
     }
@@ -36,15 +58,12 @@ pub(super) async fn post_key(State(app): State<App>, body: Bytes) -> Response {
     if changing && data.get("confirm").and_then(Value::as_str) != Some(keys::CHANGE_PHRASE) {
         return error(400, "confirm_phrase");
     }
-    match keys::change_global(&app.parts.engine, given).await {
-        Ok(mut report) => {
-            if report["generated"] == true {
-                report["key"] = json!(app.parts.store.vault().global_password());
-            }
-            Json(report).into_response()
-        }
-        Err(err) => key_error(&app.parts, err),
-    }
+    let engine = Arc::clone(&app.parts.engine);
+    key_answer(
+        &app.parts,
+        async move { keys::change_global(&engine, given.as_deref()).await },
+    )
+    .await
 }
 
 // ---------------------------
@@ -64,15 +83,10 @@ pub(super) async fn post_repo_key(State(app): State<App>, Path(id): Path<String>
     if !data.is_object() || data.get("new").is_some_and(|v| !v.is_null() && !v.is_string()) {
         return error(400, "invalid_document");
     }
-    match keys::change_repo(&app.parts.engine, &id, use_global, data.get("new").and_then(Value::as_str)).await {
-        Ok(mut report) => {
-            if report["generated"] == true && report["repos"][0]["ok"] == true {
-                report["key"] = json!(app.parts.store.vault().repo_password(&id));
-            }
-            Json(report).into_response()
-        }
-        Err(err) => key_error(&app.parts, err),
-    }
+    let given = data.get("new").and_then(Value::as_str).map(str::to_string);
+    let engine = Arc::clone(&app.parts.engine);
+    let change = async move { keys::change_repo(&engine, &id, use_global, given.as_deref()).await };
+    key_answer(&app.parts, change).await
 }
 
 // ---------------------------
@@ -86,11 +100,11 @@ pub(super) async fn post_key_reveal(State(app): State<App>, body: Bytes) -> Resp
         Err(response) => return response,
     };
     let repo_id = data.get("repo").and_then(Value::as_str).unwrap_or_default();
-    let vault = parts.store.vault();
+    let (config, vault) = parts.store.config_and_vault();
     let key = if repo_id.is_empty() {
         vault.global_password().to_string()
     } else {
-        let Some(repo) = parts.store.config().repo(repo_id).cloned() else {
+        let Some(repo) = config.repo(repo_id) else {
             return error(404, "not_found");
         };
         vault.key_of(&repo.id, repo.own_key).to_string()

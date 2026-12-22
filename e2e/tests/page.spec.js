@@ -101,6 +101,36 @@ async function longHistory(page, count, asked = []) {
   return state;
 }
 
+/** The page sees an operation that goes on elsewhere while .running is true. */
+async function operationElsewhere(page) {
+  const state = { running: false };
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = state.running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
+  });
+  return state;
+}
+
+/** Wait until the page has read the status twice more: what one of them changes is drawn. */
+async function twoStatuses(page) {
+  for (let turn = 0; turn < 2; turn += 1) await page.waitForResponse("**/api/v1/status");
+}
+
+/** The names of values left in the texts of the page ("{address}"): their value was not given. */
+function placeholders(page) {
+  return page.evaluate(() => document.body.innerText.match(/\{[a-z_]+\}/g) || []);
+}
+
+/** Open the page of the plan the "flow" tests made. */
+async function openPlan(page) {
+  await page.goto("/#/plans");
+  await page.getByText("Documents", { exact: true }).first().click();
+  await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
+}
+
+test.afterEach(async ({ page }) => {
+  expect(await placeholders(page), "texts whose values were not given").toEqual([]);
+});
+
 test("no page runs out of the screen", async ({ page }) => {
   await logIn(page);
   for (const [turn, name] of PAGES.entries()) {
@@ -109,6 +139,7 @@ test("no page runs out of the screen", async ({ page }) => {
     await expect(page.locator("#view > *").first()).toBeVisible();
     await expect(page.locator("#view .skeleton")).toHaveCount(0);
     expect(await overflows(page), `#/${name}`).toEqual([]);
+    expect(await placeholders(page), `#/${name}`).toEqual([]);
   }
 });
 
@@ -355,10 +386,7 @@ test("the operations show a page at a time, and the filters look at all of them"
 
 test("a plan's runs go past the latest ones, and stay on their page when the plan is drawn again", async ({ page }) => {
   await longHistory(page, 70);
-  let running = false;
-  await answerWith(page, "/api/v1/status", (status) => {
-    status.operations = running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
-  });
+  const elsewhere = await operationElsewhere(page);
   await logIn(page);
   await page.goto("/#/plans");
   await page.getByText("Documents", { exact: true }).first().click();
@@ -373,7 +401,7 @@ test("a plan's runs go past the latest ones, and stay on their page when the pla
   await expect(rows).toHaveCount(20);
   // An operation starts elsewhere: the plan's page is drawn again, on the page it was.
   await rows.first().evaluate((node) => node.setAttribute("data-old", "1"));
-  running = true;
+  elsewhere.running = true;
   await expect(page.locator("[data-old]")).toHaveCount(0);
   await expect(foot).toContainText("51–70 of 70");
   // Another page and back: from the newest.
@@ -390,10 +418,7 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
     const one = answer.snapshots[0];
     answer.snapshots = Array.from({ length: 60 }, (_, n) => ({ ...one, id: hex(n + 1).repeat(8), short_id: hex(n + 1), time: new Date(Date.UTC(2026, 0, 1 + n)).toISOString() }));
   });
-  let running = false;
-  await answerWith(page, "/api/v1/status", (status) => {
-    status.operations = running ? [{ id: 999999, kind: "check", plan: null, repo: "other", status: "running", queued: 1, started: 1 }] : [];
-  });
+  const elsewhere = await operationElsewhere(page);
   await logIn(page);
   await page.goto("/#/plans");
   await page.getByText("Documents", { exact: true }).first().click();
@@ -419,7 +444,7 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
   expect(await overflows(page)).toEqual([]);
   // An operation starts elsewhere: the plan's page is drawn again, the same rows and choice.
   await rows.first().evaluate((node) => node.setAttribute("data-old", "1"));
-  running = true;
+  elsewhere.running = true;
   await expect(page.locator("[data-old]")).toHaveCount(0);
   await expect(foot).toContainText("51–60 of 60");
   await expect(page.getByRole("checkbox", { name: hex(1) })).toBeChecked();
@@ -659,6 +684,32 @@ test("a server that refuses the connection is said so, with its address, and its
   }
 });
 
+test("an error with the system's words is said once, with them", async ({ page }) => {
+  // Nothing is saved. The host key of a server that is not there: the core's own answer.
+  await logIn(page);
+  await page.goto("/#/storages/new");
+  const panel = page.getByRole("dialog", { name: "New storage" });
+  await panel.getByRole("button", { name: /^SSH\/SFTP/ }).click();
+  await panel.getByLabel("host *").fill("127.0.0.1");
+  await panel.getByLabel("port").fill("1");
+  await panel.getByRole("button", { name: "Get it from the server" }).click();
+  const refused = "The server refuses the connection at 127.0.0.1:1: nothing listens on that port, or a firewall refuses it.";
+  const part = panel.locator('[data-field="options.host_keys"]');
+  await expect(part.getByText(refused)).toHaveText(`${refused} (Connection refused (os error 111))`);
+  // Below the form too; a problem that says something else keeps its own line.
+  const problems = [
+    { field: "", code: "host_key_none", params: { text: "words of the server" } },
+    { field: "nowhere", code: "password_too_short", params: { min: 8, max: 256 } },
+  ];
+  await page.route("**/api/v1/storages", (route) => (route.request().method() === "POST" ? route.fulfill({ status: 502, json: { error: "host_key_none", problems } }) : route.continue()));
+  const texts = await (await page.request.get("/static/i18n/en.json")).json();
+  await panel.getByRole("button", { name: "Save and test" }).click();
+  const lengths = texts["error.password_too_short"].replace("{min}", "8").replace("{max}", "256");
+  const said = panel.locator("p.error").filter({ hasText: "words of the server" });
+  await expect(said).toHaveText(`${texts["error.host_key_none"]} (words of the server)\nnowhere: ${lengths}`, { useInnerText: true });
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("a REST server that refuses the connection is said so too, with its address", async ({ page }) => {
   // As above, without rclone: QuickRest connects to a REST server itself.
   const made = [];
@@ -784,4 +835,564 @@ test("a sheet printed is black on white whatever the theme, every line of it", a
   // At the top of the paper, not in its middle.
   expect(printed).toEqual({ text: "rgb(0, 0, 0)", paper: "rgb(255, 255, 255)", height: "none", overflow: "visible", top: 0 });
   await page.emulateMedia({ media: null });
+});
+
+test("the page has the icons a phone or a browser asks for to install it as an app", async ({ page, playwright, baseURL, browserName }) => {
+  // What a browser or a phone reads without the login's cookie: the manifest and every icon.
+  const anonymous = await playwright.request.newContext({ baseURL });
+  /** The width and height of a PNG, read in its header, as a manifest writes them. */
+  const size = (/** @type {Buffer} */ png) => `${png.readUInt32BE(16)}x${png.readUInt32BE(20)}`;
+  try {
+    const manifest = await (await anonymous.get("/static/manifest.webmanifest")).json();
+    /** What an icon is for: "any" when it says nothing. */
+    const purposes = (icon) => (icon.purpose || "any").split(" ");
+    const pngs = manifest.icons.filter((icon) => icon.type === "image/png");
+    // Chrome asks for 192 and 512 pixels; Android cuts a maskable icon to a shape of its own.
+    expect(pngs.filter((icon) => purposes(icon).includes("any")).map((icon) => icon.sizes).sort()).toEqual(["192x192", "512x512"]);
+    expect(pngs.filter((icon) => purposes(icon).includes("maskable")).map((icon) => icon.sizes)).toEqual(["512x512"]);
+    for (const icon of manifest.icons) {
+      const answer = await anonymous.get(icon.src);
+      expect(answer.status(), icon.src).toBe(200);
+      expect(answer.headers()["content-type"], icon.src).toBe(icon.type);
+      if (icon.type === "image/png") expect(size(await answer.body()), icon.src).toBe(icon.sizes);
+    }
+    // The iPhone's icon, named by the login page and by the page.
+    await page.goto("/login");
+    const named = [await page.locator('link[rel="apple-touch-icon"]').getAttribute("href")];
+    await logIn(page);
+    named.push(await page.locator('link[rel="apple-touch-icon"]').getAttribute("href"));
+    expect(named).toEqual(["/static/apple-touch-icon.png", "/static/apple-touch-icon.png"]);
+    const apple = await anonymous.get("/static/apple-touch-icon.png");
+    expect([apple.status(), apple.headers()["content-type"], size(await apple.body())]).toEqual([200, "image/png", "180x180"]);
+  } finally {
+    await anonymous.dispose();
+  }
+  // Their pixels, as the browser draws them. The maskable icon and the iPhone's fill their
+  // square, since an iPhone makes black what is transparent; out of the circle that Android
+  // always keeps (80% of the side) the maskable one has only its background, and out of the
+  // circle in the square the iPhone's too, so its rounded corners cut nothing.
+  const looked = await page.evaluate(async () => {
+    /** An icon drawn: its pixels not opaque, how far from its corner's color those out of the
+     * circle of radius share × side go, and whether something is drawn in that circle. */
+    async function look(src, share) {
+      const image = new Image();
+      image.src = src;
+      await image.decode();
+      const side = image.naturalWidth;
+      const canvas = document.createElement("canvas");
+      canvas.width = side;
+      canvas.height = side;
+      const context = /** @type {CanvasRenderingContext2D} */ (canvas.getContext("2d"));
+      context.drawImage(image, 0, 0);
+      const { data } = context.getImageData(0, 0, side, side);
+      const corner = [data[0], data[1], data[2]];
+      let notOpaque = 0;
+      let outside = 0;
+      let drawn = 0;
+      for (let at = 0; at < data.length; at += 4) {
+        const x = (at / 4) % side;
+        const y = Math.floor(at / 4 / side);
+        if (data[at + 3] < 255) notOpaque++;
+        const away = Math.max(...corner.map((value, i) => Math.abs(data[at + i] - value)));
+        if (Math.hypot(x + 0.5 - side / 2, y + 0.5 - side / 2) > share * side) outside = Math.max(outside, away);
+        else if (away > 64) drawn++;
+      }
+      return { notOpaque, outside, drawn: drawn > (side * side) / 100 };
+    }
+    return { maskable: await look("/static/icon-maskable-512.png", 0.4), apple: await look("/static/apple-touch-icon.png", 0.5) };
+  });
+  // A browser may move a color by a step or two when it draws it.
+  for (const icon of [looked.maskable, looked.apple]) {
+    expect(icon.notOpaque).toBe(0);
+    expect(icon.outside).toBeLessThanOrEqual(2);
+    expect(icon.drawn).toBe(true);
+  }
+  if (browserName === "chromium") {
+    // Chromium reads the manifest without an error, a member or a value it does not take being one.
+    const cdp = await page.context().newCDPSession(page);
+    expect((await cdp.send("Page.getAppManifest")).errors).toEqual([]);
+  }
+});
+
+test("a plan being written, or a repository being imported, stays when an operation starts or ends", async ({ page }) => {
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  for (const [name, field] of [["plans/new", "paths"], ["plans/import", "path"]]) {
+    await page.goto(`/#/${name}`);
+    const typed = page.locator(`[data-field="${field}"]`).locator("input, textarea");
+    await typed.fill("some/folder");
+    for (const running of [true, false]) {
+      elsewhere.running = running;
+      await twoStatuses(page);
+      await expect(typed, `${name}, running: ${running}`).toHaveValue("some/folder");
+    }
+    // Left unsaved, it is asked about: a new plan's page.
+    if (name === "plans/new") {
+      page.once("dialog", (dialog) => dialog.accept());
+      await page.reload();
+    }
+  }
+});
+
+test("what changes under a dialog is drawn once the dialog is closed", async ({ page }) => {
+  const history = await longHistory(page, 3);
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  const rows = page.locator("table.list tbody tr", { hasText: "Restore test" });
+  await expect(page.locator("table.list tbody tr").first()).toBeVisible();
+  await expect(rows).toHaveCount(0);
+  await page.locator("#search-button").click();
+  const dialog = page.locator("#dialog");
+  await expect(dialog).toBeVisible();
+  history.operations.unshift({ ...history.operations[0], id: 4, kind: "verify", queued: Date.now() / 1000 });
+  elsewhere.running = true;
+  await twoStatuses(page);
+  await page.locator("#dialog-close").click();
+  await expect(dialog).toBeHidden();
+  await expect(rows).toHaveCount(1);
+});
+
+test("a menu shows over the page's messages, and stays until it is closed", async ({ page }) => {
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  const actions = page.locator(".repo-actions");
+  await actions.scrollIntoViewIfNeeded();
+  // A message at the foot of the screen, that stays: over the buttons there.
+  await page.evaluate(() => toast("A message of more than one line.\n".repeat(8), "error"));
+  const more = actions.getByRole("button", { name: "More" });
+  await more.focus();
+  await page.keyboard.press("Enter");
+  const menu = page.getByRole("menu");
+  await expect(menu).toBeVisible();
+  await expect(more).toHaveAttribute("aria-expanded", "true");
+  // Each of its items is on the screen, with nothing over it (from the first frame it shows
+  // in: that is when it is put by its button).
+  const covered = () => menu.evaluate((list) => [...list.children].filter((item) => {
+    const place = item.getBoundingClientRect();
+    return !item.contains(document.elementFromPoint(place.x + place.width / 2, place.y + place.height / 2));
+  }).map((item) => item.textContent));
+  await expect.poll(covered).toEqual([]);
+  // The arrows go from the button to its items, and around them.
+  const items = menu.getByRole("menuitem");
+  await page.keyboard.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  await page.keyboard.press("ArrowUp");
+  await expect(items.last()).toBeFocused();
+  await page.keyboard.press("ArrowDown");
+  await expect(items.first()).toBeFocused();
+  // It stays by its button when the page scrolls.
+  const gap = () => menu.evaluate((list) => {
+    const [mine, button] = [list, list.previousElementSibling].map((node) => /** @type {Element} */ (node).getBoundingClientRect());
+    return Math.round(Math.min(Math.abs(mine.top - button.bottom), Math.abs(button.top - mine.bottom)));
+  });
+  await expect.poll(gap).toBe(4);
+  await page.evaluate(() => window.scrollBy(0, -30));
+  await expect(menu).toBeVisible();
+  await expect.poll(gap).toBe(4);
+  // The page is not drawn again under it, only after.
+  await actions.evaluate((node) => node.setAttribute("data-old", "1"));
+  elsewhere.running = true;
+  await twoStatuses(page);
+  await expect(menu).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(menu).toBeHidden();
+  await expect(page.locator("[data-old]")).toHaveCount(0);
+  await expect(more).toHaveAttribute("aria-expanded", "false");
+  // An item of it does what it says, and closes it.
+  await page.locator("#toasts .toast").getByRole("button", { name: "Close" }).click();
+  await more.click();
+  await page.getByRole("menuitem", { name: "Change the key" }).click();
+  await expect(menu).toBeHidden();
+  await expect(page.getByRole("dialog", { name: "Key of Documents" })).toBeVisible();
+});
+
+test("a part of the settings that is read late does not show under the next one", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  /** @type {() => void} */
+  let go = () => {};
+  const held = new Promise((resolve) => (go = () => resolve(undefined)));
+  await page.route("**/api/v1/system", async (route) => {
+    await held;
+    return route.continue();
+  });
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  const parts = page.locator(".settings-menu");
+  const body = page.locator(".settings-body");
+  await expect(body.getByRole("button", { name: "Show the recovery kit" })).toBeVisible();
+  await parts.getByRole("button", { name: "System", exact: true }).click();
+  await parts.getByRole("button", { name: "Keys and recovery", exact: true }).click();
+  await expect(body.getByRole("button", { name: "Show the recovery kit" })).toBeVisible();
+  const before = await body.innerText();
+  const answered = page.waitForResponse("**/api/v1/system");
+  go();
+  await (await answered).finished();
+  await twoStatuses(page);
+  expect(await body.innerText()).toBe(before);
+});
+
+test("the snapshots read late are not shown as another repository's", async ({ page }) => {
+  // The plan with a copy, whose list comes at once; the main repository's comes late.
+  await answerWith(page, "/api/v1/config", (config) => {
+    const main = config.repos[0];
+    config.repos.push({ ...main, id: "copy0001", name: "The copy", url: "/a/copy" });
+  });
+  /** @type {() => void} */
+  let go = () => {};
+  const held = new Promise((resolve) => (go = () => resolve(undefined)));
+  const one = (id) => ({ at: 1, snapshots: [{ id: id.repeat(64), short_id: id.repeat(8), time: "2026-01-02T03:04:05Z", plan: null, summary: null }] });
+  await page.route("**/api/v1/repos/*/snapshots?*", async (route) => {
+    if (route.request().url().includes("copy0001")) return route.fulfill({ json: one("c") });
+    await held;
+    return route.fulfill({ json: one("a") });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByLabel("Repository", { exact: true }).selectOption("The copy");
+  const list = page.locator(".tabpane");
+  await expect(list).toContainText("cccccccc");
+  const answered = page.waitForResponse((r) => r.url().includes("/snapshots?") && !r.url().includes("copy0001"));
+  go();
+  await (await answered).finished();
+  await twoStatuses(page);
+  await expect(list).toContainText("cccccccc");
+  await expect(list).not.toContainText("aaaaaaaa");
+});
+
+test("a new key is shown even when the page cannot be read again after it", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("tab", { name: "Repositories" }).click();
+  // The answers are made up: no key changes. From the change on, the configuration is not answered.
+  const key = "a-key-made-up-for-this-test-1234";
+  let changed = false;
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/key$/, (route) => {
+    changed = true;
+    return route.fulfill({ json: { repos: [{ repo: "x", ok: true, code: "" }], generated: true, key } });
+  });
+  await page.route("**/api/v1/config", (route) => (changed ? new Promise(() => {}) : route.continue()));
+  await page.locator(".repo-actions").getByRole("button", { name: "More" }).click();
+  await page.getByRole("menuitem", { name: "Change the key" }).click();
+  const dialog = page.getByRole("dialog", { name: "Key of Documents" });
+  await dialog.getByText("Use the global key", { exact: true }).click();
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByRole("button", { name: "Change the key" }).click();
+  await expect(page.locator("dialog[open] input.key-shown")).toHaveValue(key);
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+});
+
+test("a storage tested by hand says which address does not answer", async ({ page }) => {
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.locator("article.storage").first().getByRole("button", { name: "Test", exact: true }).click();
+  await expect(page.locator("#toasts")).toContainText("The server refuses the connection at nas.example:22:");
+});
+
+test("a recovery code can be typed on a phone, at the login and where the password is asked again", async ({ page }) => {
+  // A phone shows only digits for a one-time code; a recovery code has letters.
+  const sent = [];
+  await page.route("**/api/v1/login", (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 401, json: { error: sent.length > 1 ? "wrong_code" : "code_required", problems: [] } });
+  });
+  await page.goto("/");
+  await page.getByLabel("Username").fill("e2e");
+  await page.getByLabel("Password", { exact: true }).fill("e2e-password-123");
+  await expect(page.getByRole("button", { name: "Use a recovery code" })).toBeHidden();
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByLabel("One-time code")).toHaveAttribute("inputmode", "numeric");
+  await page.getByRole("button", { name: "Use a recovery code" }).click();
+  const recovery = page.getByLabel("Recovery code");
+  await expect(recovery).toHaveAttribute("inputmode", "text");
+  await expect(recovery).toBeFocused();
+  expect(await overflows(page)).toEqual([]);
+  await recovery.fill("ABCDE-23456");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect.poll(() => sent.at(-1).code).toBe("ABCDE-23456");
+  await page.getByRole("button", { name: "Use a code of the app" }).click();
+  await expect(page.getByLabel("One-time code")).toHaveAttribute("inputmode", "numeric");
+  await page.unroute("**/api/v1/login");
+
+  // In the page, with the second factor on.
+  await answerWith(page, "/api/v1/auth", (auth) => {
+    if (auth.username) auth.totp = true;
+  });
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the recovery kit" }).click();
+  const dialog = page.getByRole("dialog", { name: "Recovery kit" });
+  await expect(dialog.getByLabel("One-time code")).toHaveAttribute("inputmode", "numeric");
+  await dialog.getByRole("button", { name: "Use a recovery code" }).click();
+  await expect(dialog.getByLabel("Recovery code")).toHaveAttribute("inputmode", "text");
+  await dialog.getByLabel("Recovery code").fill("ABCDE-23456");
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  expect(await overflows(page)).toEqual([]);
+  const asked = page.waitForRequest("**/api/v1/recovery-kit");
+  await page.route("**/api/v1/recovery-kit", (route) => route.fulfill({ status: 403, json: { error: "reauth_wrong", problems: [] } }));
+  await dialog.getByRole("button", { name: "Show the recovery kit" }).click();
+  expect((await asked).headers()["x-reauth-code"]).toBe("ABCDE-23456");
+});
+
+test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {
+  // The answers of an install with four eyes and the second factor on.
+  const texts = await (await page.request.get("/static/i18n/en.json")).json();
+  await answerWith(page, "/api/v1/auth", (auth) => {
+    if (auth.username) Object.assign(auth, { totp: true, four_eyes: true });
+  });
+  const approval = { id: "a1b2c3d4", method: "POST", path: "/api/v1/key/reveal", body: {}, asked_by: "e2e", status: "pending" };
+  await page.route("**/api/v1/key/reveal", (route) => (route.request().headers()["x-reauth-code"] === "222222"
+    ? route.fulfill({ json: { key: "the-key-shown-once" } })
+    : route.fulfill({ status: 403, json: { error: "approval_pending", approval, problems: [] } })));
+  await page.route("**/api/v1/approvals/a1b2c3d4", (route) => route.fulfill({ json: approval }));
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the key", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Global encryption key" });
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByLabel("One-time code").fill("111111");
+  await dialog.getByRole("button", { name: "Show the key", exact: true }).click();
+  await expect(dialog.locator(".approval-wait")).toContainText(texts["approval.asked_title"]);
+  const above = await dialog.locator(".approval-wait").evaluate((box) => box.getBoundingClientRect().top - /** @type {Element} */ (box.previousElementSibling).getBoundingClientRect().bottom);
+  expect(above).toBeGreaterThan(8);
+  // Its dialog closed, to go on working: the request waits on, in the page.
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  const waiting = page.locator(".approval-wait");
+  await expect(waiting).toBeVisible();
+  await expect(waiting.getByRole("button", { name: "Withdraw" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  // Approved: the code used to ask is over, a new one is typed there, and it runs.
+  Object.assign(approval, { status: "approved", decided_by: "ann" });
+  await expect(waiting).toContainText(texts["approval.approved_title"]);
+  // A message that stays covers nothing of it, and the button is under the field.
+  await page.evaluate(() => toast("A message that stays until it is closed.", "error"));
+  await expect(page.locator(".toast.error")).toBeVisible();
+  const places = await waiting.evaluate((box) => [...box.querySelectorAll("input, button")].map((node) => {
+    const place = node.getBoundingClientRect();
+    const seen = node.contains(document.elementFromPoint(place.x + place.width / 2, place.y + place.height / 2));
+    return { name: node.textContent || node.tagName, seen, top: Math.round(place.top), bottom: Math.round(place.bottom) };
+  }));
+  expect(places.filter((place) => !place.seen)).toEqual([]);
+  const [code, run] = ["INPUT", "Run it"].map((name) => /** @type {{ top: number, bottom: number }} */ (places.find((place) => place.name === name)));
+  expect(run.top).toBeGreaterThanOrEqual(code.bottom);
+  expect(await overflows(page)).toEqual([]);
+  await waiting.getByLabel("One-time code").fill("222222");
+  await waiting.getByRole("button", { name: "Run it" }).click();
+  await expect(page.getByRole("dialog").locator(".key-shown")).toHaveValue("the-key-shown-once");
+  await page.keyboard.press("Escape");
+  await expect(page.getByRole("dialog")).toBeHidden();
+  await expect(waiting).toHaveCount(0);
+});
+
+test("the first setup says how long a password may be", async ({ page }) => {
+  // The answers of an install without an account, whose setup refuses a short password.
+  await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
+  await page.route("**/api/v1/setup", (route) => route.fulfill({ status: 400, json: { error: "password_too_short", params: { min: 8, max: 256 }, problems: [] } }));
+  await page.goto("/login");
+  await page.getByLabel("Setup code").fill("1234");
+  await page.getByLabel("Password", { exact: true }).fill("short");
+  await page.getByLabel("Password again").fill("short");
+  await page.getByRole("button", { name: "Create", exact: true }).click();
+  await expect(page.locator("#login-error")).toHaveText("A password has between 8 and 256 characters.");
+});
+
+test("the link to HTTPS of the login leads to the page asked for", async ({ page, baseURL }) => {
+  // Plain HTTP on a name that is not this machine's: the pages are those of the server under test.
+  await page.route("http://quickrest.test/**", async (route) => {
+    const url = route.request().url().replace("http://quickrest.test", /** @type {string} */ (baseURL));
+    return route.fulfill({ response: await route.fetch({ url }) });
+  });
+  await page.goto("http://quickrest.test/login#/plans/abcd1234/runs");
+  await expect(page.getByRole("link", { name: "Use HTTPS" })).toHaveAttribute("href", "https://quickrest.test/login#/plans/abcd1234/runs");
+});
+
+test("the notice that snapshots wait to be deleted does not show over their list", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.deletions = { waiting: 2, next: Math.floor(Date.now() / 1000) + 3600 };
+  });
+  await logIn(page);
+  await page.goto("/#/settings/general");
+  // Among the alerts under the bell, which open by themselves for a new one, over the menu on a phone.
+  const notice = page.locator("#banners").getByText("2 snapshots wait to be deleted");
+  await expect(notice).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(notice).toBeHidden();
+  const parts = page.locator(".settings-menu");
+  await parts.getByRole("button", { name: "Safeguards", exact: true }).click();
+  await expect(notice).toHaveCount(0);
+  await parts.getByRole("button", { name: "General", exact: true }).click();
+  await expect(notice).toHaveCount(1);
+});
+
+test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
+  // 40 daily snapshots; how many stay is what the engine itself answers for these policies
+  // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
+  // a month is as long as it is.
+  const newest = Date.UTC(2026, 11, 20, 12);
+  await page.route(/\/api\/v1\/repos\/[a-z0-9]{8}\/snapshots$/, (route) => route.fulfill({
+    json: Array.from({ length: 40 }, (_, n) => ({ id: String(n).padStart(64, "0"), time: new Date(newest - n * 86_400_000).toISOString() })),
+  }));
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await panel.getByRole("tab", { name: "Retention" }).click();
+  const field = (name) => panel.locator(`[data-field="retention.${name}"] input`);
+  const policies = [
+    [{ keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, 12],
+    [{ keep_monthly: 12 }, 3],
+    [{ keep_weekly: 52 }, 7],
+    [{ keep_daily: 14 }, 14],
+    [{ keep_within: "1m" }, 30],
+    [{ keep_within: "1m12h" }, 31],
+  ];
+  for (const [policy, kept] of policies) {
+    for (const name of ["keep_last", "keep_hourly", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"]) await field(name).fill(String(policy[name] || 0));
+    await field("keep_within").fill(policy.keep_within || "");
+    await expect(panel.locator(".actual"), JSON.stringify(policy)).toContainText(`${kept} of 40 stay, ${40 - Number(kept)} removed.`);
+  }
+});
+
+test("a schedule is said in words only when they are true", async ({ page }) => {
+  await logIn(page);
+  const said = await page.evaluate((list) => list.map((cron) => describeSchedule(cron)), ["*/15 * * * *", "*/2 * * * *", "*/45 * * * *", "*/7 8-18 * * *", "0 */6 * * *", "0 */5 * * *"]);
+  expect(said).toEqual(["Every 15 minutes", "Every 2 minutes", "Cron: */45 * * * *", "Cron: */7 8-18 * * *", "Every 6 hours, at minute 00", "Cron: 0 */5 * * *"]);
+  // The next runs are those of the expression as it is now, whichever answer comes last.
+  await page.route("**/api/v1/cron?*", async (route) => {
+    const late = new URL(route.request().url()).searchParams.get("expr") === "0 1 * * *";
+    if (late) await new Promise((resolve) => setTimeout(resolve, 800));
+    return route.fulfill({ json: { runs: [late ? 1_700_000_000 : 1_800_000_000] } });
+  });
+  const runs = await page.evaluate(async () => {
+    const list = document.createElement("ul");
+    await Promise.all([nextRuns("0 1 * * *", list), nextRuns("0 2 * * *", list)]);
+    return [...list.children].map((item) => item.textContent === when(1_800_000_000));
+  });
+  expect(runs).toEqual([true]);
+});
+
+/** The side panel that changes a storage, one the page has not read yet too. */
+async function editStorage(page, id, name) {
+  await page.goto("/#/storages");
+  await page.reload();
+  await page.locator(`article.storage[data-id="${id}"]`).getByRole("button", { name: "Edit" }).click();
+  return page.getByRole("dialog", { name: `Edit ${name}` });
+}
+
+/** Save a storage through the API, use it, then take it away: these tests change nothing. */
+async function withStorage(page, document, use) {
+  const headers = { "X-Requested-With": "fetch" };
+  const answer = await page.request.post("/api/v1/storages", { headers, data: document });
+  expect(answer.status(), await answer.text()).toBe(201);
+  const { id } = (await answer.json()).storage;
+  try {
+    await use(id, async () => (await (await page.request.get("/api/v1/config")).json()).storages.find((s) => s.id === id));
+  } finally {
+    expect.soft((await page.request.delete(`/api/v1/storages/${id}`, { headers })).ok(), `the storage ${id} is taken away`).toBe(true);
+  }
+}
+
+test("a storage's saved password is asked again for another server, and can be removed", async ({ page }) => {
+  await logIn(page);
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  const document = { name: "Rest", kind: "rest", location: "http://127.0.0.1:1/", secrets: { RESTIC_REST_USERNAME: "me", RESTIC_REST_PASSWORD: "a-rest-password" } };
+  await withStorage(page, document, async (id, saved) => {
+    const panel = await editStorage(page, id, "Rest");
+    const field = (name) => panel.locator(`[data-field="secrets.RESTIC_REST_${name}"]`);
+    await expect(field("PASSWORD").locator("input")).toHaveAttribute("placeholder", "Saved (empty keeps it)");
+    // Another server: nothing is saved until each is typed again, or removed.
+    await panel.getByLabel("Address", { exact: true }).fill("http://localhost:1/");
+    const save = panel.getByRole("button", { name: "Save", exact: true });
+    await save.click();
+    for (const name of ["USERNAME", "PASSWORD"]) await expect(field(name).locator(".field-error")).toContainText("The server changed: type this again, or remove it.");
+    expect((await saved()).location).toBe("http://127.0.0.1:1/");
+    expect(await overflows(page)).toEqual([]);
+    await field("USERNAME").locator("input").fill("you");
+    // The button begins where its field does.
+    const left = (node) => node.evaluate((at) => Math.round(at.getBoundingClientRect().left));
+    expect(await left(field("PASSWORD").getByRole("button"))).toBe(await left(field("PASSWORD").locator("input")));
+    // Removed, kept after all, removed: said in the field.
+    const password = field("PASSWORD").locator("input");
+    for (const [button, words] of [["Remove", "Removed when you save"], ["Keep", "Saved (empty keeps it)"], ["Remove", "Removed when you save"]]) {
+      await field("PASSWORD").getByRole("button", { name: `${button} the one saved` }).click();
+      await expect(password).toHaveAttribute("placeholder", words);
+      await expect(password).toBeFocused();
+      await expect(field("PASSWORD").locator(".field-error")).toBeEmpty();
+    }
+    await save.click();
+    await expect(panel.getByText(/^Cannot connect: /)).toBeVisible();
+    const now = await saved();
+    expect([now.location, now.secret_set]).toEqual(["http://localhost:1/", ["RESTIC_REST_USERNAME"]]);
+  });
+});
+
+test("a proxy with a login is shown to nobody, and stays when its storage is saved again", async ({ page }) => {
+  await logIn(page);
+  await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+  const document = { name: "Sftp", kind: "rclone", rclone_type: "sftp", options: { host: "127.0.0.1", port: "1", user: "me", socks_proxy: "me:a-proxy-password@127.0.0.1:1" }, secrets: {} };
+  await withStorage(page, document, async (id, saved) => {
+    expect(await (await page.request.get("/api/v1/config")).text()).not.toContain("a-proxy-password");
+    const panel = await editStorage(page, id, "Sftp");
+    const proxy = panel.locator('[data-field="secrets.socks_proxy"] input');
+    await expect(proxy).toHaveAttribute("placeholder", "Saved (empty keeps it)");
+    await panel.getByLabel("user", { exact: true }).fill("you");
+    await panel.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(panel.getByText(/^Cannot connect: /)).toBeVisible();
+    const now = await saved();
+    expect([now.options.user, now.options.socks_proxy, now.secret_set]).toEqual(["you", undefined, ["socks_proxy"]]);
+  });
+});
+
+test("the saved password of the email, and a plan's health check, can be removed", async ({ page }) => {
+  // The answers are made up and nothing is saved: what the page sends is looked at.
+  await answerWith(page, "/api/v1/config", (config) => {
+    Object.assign(config.settings, { ui_mode: "advanced", notify_format: "email", email_host: "mail.example.com", email_from: "q@example.com", email_to: ["me@example.com"], email_password_set: true });
+    config.plans[0].healthcheck_set = true;
+  });
+  const sent = [];
+  for (const address of ["**/api/v1/settings", "**/api/v1/plans/*"]) {
+    await page.route(address, (route) => {
+      if (route.request().method() !== "PUT") return route.continue();
+      sent.push(route.request().postDataJSON());
+      return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+    });
+  }
+  await logIn(page);
+  await page.goto("/#/settings/notifications");
+  const settings = page.locator(".settings-body");
+  const save = settings.getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await expect.poll(() => sent.length).toBe(1);
+  await settings.getByRole("button", { name: "Remove the one saved" }).click();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(2);
+  expect(sent.map((body) => body.email_password)).toEqual([null, ""]);
+  expect(await overflows(page)).toEqual([]);
+  // Left unsaved, it is asked about.
+  await page.evaluate(() => formSaved(document.querySelector("#view [data-dirty]")));
+  sent.length = 0;
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const editor = page.getByRole("dialog", { name: "Edit Documents" });
+  await editor.getByRole("tab", { name: "Advanced", exact: true }).click();
+  await editor.locator("summary", { hasText: "Outside monitoring" }).click();
+  const health = editor.locator('[data-field="healthcheck_url"]');
+  await health.getByRole("button", { name: "Remove the one saved" }).click();
+  await expect(health.locator("input")).toHaveAttribute("placeholder", "Removed when you save");
+  await editor.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0].healthcheck_url).toBe("");
+});
+
+test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {
+  await logIn(page);
+  // The plan's name is cut where a space was.
+  for (const name of ["abcdefghijklmnopqrstuvw xyz", "Città & perché", "—", ""]) {
+    expect(await page.evaluate((plan) => restoreFolderName(plan), name)).toMatch(/^restore-([a-z0-9]+-)*\d{8}-\d{4}$/);
+  }
 });

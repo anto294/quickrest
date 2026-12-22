@@ -13,7 +13,10 @@ fi
 # sample at the first install, and never again.
 [ -e /etc/quickrest/env ] || install -D -m 0600 /usr/share/quickrest/env.example /etc/quickrest/env
 chmod 0600 /etc/quickrest/env
-install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
+# Closed to the others when they are made; then the admin's, whose modes an update keeps.
+for folder in /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories; do
+    [ -d "$folder" ] || install -d -m 0700 "$folder"
+done
 # The log: root writes, the log readers' group (adm) reads, logrotate archives.
 install -d -m 0750 /var/log/quickrest
 getent group adm >/dev/null && chgrp adm /var/log/quickrest
@@ -22,9 +25,11 @@ getent group adm >/dev/null && chgrp adm /var/log/quickrest
 systemctl daemon-reload
 # The watch for an update asked from the page: it does nothing unless UPDATE_FROM_UI=true.
 systemctl enable --now quickrest-update.path >/dev/null 2>&1 || true
+# The folder of the configuration, which the settings may put elsewhere.
+data=$(sed -n 's/^[[:space:]]*CONFIG_DIR=//p' /etc/quickrest/env | tail -n 1 | tr -d "\"'" | sed 's/[[:space:]]*$//')
 if systemctl is-enabled --quiet quickrest.service 2>/dev/null; then
     systemctl try-restart quickrest.service
-elif [ ! -e /var/lib/quickrest/config.json ]; then
+elif [ ! -e "${data:-/var/lib/quickrest}/config.json" ]; then
     systemctl enable --now quickrest.service
     /usr/libexec/quickrest/first-start || true
 elif [ -e /var/lib/quickrest/.was-enabled ]; then

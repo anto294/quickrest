@@ -30,7 +30,7 @@ Meant to be safe for everyone, from a single server to a company: guided when yo
 every option when you need it.
 
 <p align="center">
-  <img src="img/screenshots/dashboard.png" alt="The quickrest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
+  <img src="img/screenshots/dashboard.png" alt="The QuickRest dashboard: every plan protected and on time, the steps that make the backups safe, the backups of the last 14 days and what runs in the next 24 hours">
 </p>
 
 📖 **Documentation:** [docs.drsprojects.app/quickrest](https://docs.drsprojects.app/quickrest/),

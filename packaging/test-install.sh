@@ -12,7 +12,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
-for path in /opt/quickrest /usr/bin/quickrest /etc/quickrest /var/lib/quickrest; do
+for path in /opt/quickrest /usr/bin/quickrest /etc/quickrest /var/lib/quickrest /srv/quickrest; do
     [ ! -e "$path" ] || { echo "$path is there: this test is for a machine without QuickRest" >&2; exit 1; }
 done
 work=$(mktemp -d)
@@ -20,8 +20,8 @@ trap 'rm -rf "$work"' EXIT
 failed=0
 said=""
 
-# Make an extracted release in $work/VERSION, whose program runs (good), ends at once (bad) or
-# is not even a program of this machine (alien).
+# Make an extracted release in $work/VERSION, whose program runs (good), ends at once (bad), is
+# not even a program of this machine (alien) or takes a while to say its version (slow).
 release() {
     tree="$work/$1"
     rm -rf "$tree"
@@ -33,9 +33,11 @@ release() {
         good) run="sleep 1; echo 'FIRST SETUP: enter this setup code: code-of-$1'; exec sleep infinity" ;;
         bad) run='exit 1' ;;
         alien) run='' ;;
+        slow) run='' ;;
     esac
     cat > "$tree/quickrest" <<PROGRAM
 #!/bin/sh
+[ $2 != slow ] || sleep 3
 [ "\${1:-}" != --version ] || { echo "quickrest $1"; exit 0; }
 $run
 PROGRAM
@@ -104,11 +106,16 @@ check "the address has the machine's name without the command hostname" says "ht
 
 echo '# edited here' >> /etc/quickrest/env
 echo '{}' > /var/lib/quickrest/config.json
+check "the folder of what is restored is root's alone" mode_is 700 /srv/quickrest/restore
+chmod 2775 /srv/quickrest/restore
+rmdir /srv/quickrest/repositories
 install_it ok 1.1.0
 check "an update runs the new version" version_is 1.1.0
 check "...started" active
 check "...and says from which to which" says "1.0.0"
 check "an update keeps the settings" grep -q '^# edited here$' /etc/quickrest/env
+check "...and the mode the admin gave a folder" mode_is 2775 /srv/quickrest/restore
+check "...and makes again one that is gone, closed" mode_is 700 /srv/quickrest/repositories
 
 # A copy that fails halfway (a full disk) leaves the old version, running.
 mkdir "$work/full"
@@ -129,6 +136,18 @@ check "...and no half file" test -z "$(find /opt/quickrest -name '*.new')"
 install_it refused 1.3.0
 check "a program that does not run here is refused" says "does not run on this machine"
 check "...and the old version still runs" active
+check "......the same" version_is 1.1.0
+
+# Stopped halfway, while the new program says its version: as with Ctrl+C.
+release 1.4.0 slow
+"$work/1.4.0/install.sh" >/dev/null 2>&1 &
+installing=$!
+sleep 1
+check "a new program is put beside the old one" test -e /opt/quickrest/bin/quickrest.new
+kill -TERM "$installing"
+wait "$installing" || true
+check "an install stopped halfway leaves nothing beside the old version" test -z "$(find /opt/quickrest -name '*.new')"
+check "...which still runs" active
 check "......the same" version_is 1.1.0
 
 install_it refused 1.2.0
@@ -185,6 +204,10 @@ check "a first start after another says its own setup code" says "code-of-1.1.1"
 said=$("$work/1.1.0/install.sh" --purge 2>&1) || true
 check "--purge removes settings, data and the user" not test -e /etc/quickrest -o -e /var/lib/quickrest
 check "...the user" not getent passwd quickrest
+# What was restored and the repositories stay; here they are empty, and go with the test, so
+# that the next one on this machine finds what a new install makes.
+check "...and keeps what was restored and the repositories" \
+    rmdir /srv/quickrest/restore /srv/quickrest/repositories /srv/quickrest
 
 # Without systemd running (a plain container, WSL without it) nothing is touched.
 sed "s|/run/systemd/system|$work/no-systemd|" "$here/install.sh" > "$work/1.1.0/install.sh"

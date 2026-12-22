@@ -28,9 +28,11 @@ form or the API sends.
 3. Fill in the connection:
    - **Local folder**: the folder, inside `REPO_ROOTS` (the page lists them).
    - **REST server**: its address, for example `https://backup.example.com:8000/`, and its
-     username and password if it asks for them.
+     username and password if it asks for them. A login written in the address, as restic
+     takes it (`https://user:password@backup.example.com:8000/`), is moved to those two fields
+     when the storage is saved: everyone who logs in can read an address.
    - **A provider**: its fields. Secret fields (passwords, keys, tokens) are **write only**:
-     once saved they are never sent back, and leaving one empty when editing keeps it. A
+     once saved they are never sent back ([how to change one](#changing-a-saved-password)). A
      secret goes on one line, but two kinds are pasted as they are, on their lines: an SFTP
      server's private key ([below](#sftp-signing-in-with-a-key)), and JSON, such as a Google
      service account's key or a Box app's `config.json`, which QuickRest puts on one line.
@@ -43,6 +45,22 @@ on any computer with a browser run `rclone authorize "<type>"` and paste the tok
 into the token field. Jottacloud signs in with a personal login token from its security
 settings: QuickRest uses it once and keeps only the access it gets.
 
+### Changing a saved password
+
+A saved password, key or token never shows again; its field says that there is one.
+
+- **Leave the field empty** to keep it, **type** a new one to replace it, or press **Remove the
+  one saved** under it to have none.
+- **With another server it is asked again.** When the host of the address changes, or an
+  address goes from `https://` to `http://`, the storage is saved only once each saved secret
+  is typed again or removed: what was given for one server is never sent to another by mistake.
+  Another port or folder of the same server keeps them.
+- A **proxy** with a login (`socks_proxy` or `http_proxy` of SFTP and FTP, as
+  `user:password@proxy:1080`) is kept among the secrets, whole.
+
+The same holds for the password of the email server, for that of a plan's database, and for
+the client secret of single sign-on.
+
 ## Test it: the green dot
 
 **Test** connects with the saved settings and checks that the storage can hold repositories.
@@ -52,7 +70,7 @@ The result stays next to the storage:
 |---|---|
 | Green, "Works" | Connected with these settings |
 | Red, "Fails" | The last test failed: the error says why, with a hint |
-| Grey, "Not checked" | Never tested with the settings saved now |
+| Gray, "Not checked" | Never tested with the settings saved now |
 
 For a storage on a server (a REST server, or SFTP, FTP, WebDAV and the clouds through
 rclone), a server that cannot be reached is said so, with the address tried:
@@ -62,7 +80,7 @@ rclone), a server that cannot be reached is said so, with the address tried:
 - **refuses the connection**: nothing listens on that port, or a firewall refuses it;
 - **is not known**: the name is not found. Check how it is written, and the DNS.
 
-Changing the settings makes the dot grey again until the next test. Operators may test a
+Changing the settings makes the dot gray again until the next test. Operators may test a
 storage; only admins change it.
 
 **Browse the storage** lists its folders, to pick where a plan's repository goes.
@@ -306,7 +324,7 @@ Every other kind has not been tried with QuickRest yet. A report of a kind that 
 | Oracle Cloud Infrastructure Object Storage (`oos`) | A |  |
 | restic REST server (`rest`) | A | restic's own REST server: the reference backend, append-only mode possible. |
 | SSH/SFTP (`sftp`) | A | A server you control over SSH: simple and dependable. |
-| Storj Decentralized Cloud Storage (`storj`) | A | Decentralised object storage; S3 gateway or native, both work. |
+| Storj Decentralized Cloud Storage (`storj`) | A | Decentralized object storage; S3 gateway or native, both work. |
 | Akamai NetStorage (`netstorage`) | B |  |
 | Box (`box`) | B | Upload size limit per file depends on the plan. |
 | Citrix Sharefile (`sharefile`) | B |  |

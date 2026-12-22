@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # The quickrest image, from the static binaries of the release (the same bytes the
-# tarballs and packages carry, with their build provenance), built by docker.yml:
+# tarballs and packages carry, with their build provenance), built by release.yml:
 #
 #   image/amd64/{quickrest,quickrest-engine}, image/arm64/{...}
 #   docker buildx build -f packaging/Dockerfile --platform linux/amd64,linux/arm64 image/

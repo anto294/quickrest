@@ -83,6 +83,8 @@ const UI_MODES: &[&str] = &["", "basic", "advanced"];
 /// The languages of the notifications (those of the page).
 // English only for now: the other translations come later.
 pub const LANGUAGES: &[&str] = &["en"];
+/// Heavy operations (backup, prune, check) at once on the whole node, by default.
+const CONCURRENT: i64 = 4;
 /// Heavy operations (backup, prune, check) at once on the whole node, at most.
 const MAX_CONCURRENT: i64 = 64;
 /// Heavy operations at once on one storage, at most.
@@ -346,6 +348,103 @@ pub fn maintenance_address_problem(address: &str) -> Option<&'static str> {
     http_url(address)
         .is_none_or(|url| !url.username().is_empty() || url.password().is_some())
         .then_some("location_invalid")
+}
+
+// ---------------------------
+//   login_in_address
+// ---------------------------
+/// The address of a REST server without the login written in it (https://user:password@host/),
+/// and that login as the secrets of REST_ENV that say the same. None when there is none, or
+/// when it cannot be kept as a secret.
+pub fn login_in_address(location: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let mut url = http_url(location)?;
+    let written = [url.username(), url.password().unwrap_or_default()];
+    let mut login = BTreeMap::new();
+    for (name, text) in REST_ENV.iter().zip(written).filter(|(_, text)| !text.is_empty()) {
+        let text = percent_encoding::percent_decode_str(text).decode_utf8().ok()?;
+        login.insert((*name).to_string(), text.into_owned());
+    }
+    if login.is_empty() || !login.values().all(|text| check_secret(text)) {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some((url.into(), login))
+}
+
+// ---------------------------
+//   take_logins
+// ---------------------------
+/// Take out of a storage the logins written where everyone who logs in reads: in the address of
+/// a REST server, in that of a proxy (which goes whole). What is taken, as secrets to keep.
+pub fn take_logins(storage: &mut Storage) -> BTreeMap<String, String> {
+    if storage.kind == "rest" {
+        return login_in_address(&storage.location).map_or_else(BTreeMap::new, |(location, login)| {
+            storage.location = location;
+            login
+        });
+    }
+    let mut taken = BTreeMap::new();
+    for name in providers::PROXIES {
+        let login = storage
+            .options
+            .get(*name)
+            .is_some_and(|proxy| proxy.contains('@') && check_rclone_secret(proxy));
+        if login && let Some(proxy) = storage.options.remove(*name) {
+            taken.insert((*name).to_string(), proxy);
+        }
+    }
+    taken
+}
+
+/// The problem of a saved secret whose server changed, when it is not typed again.
+pub const SECRET_SERVER_CHANGED: &str = "secret_server_changed";
+
+// ---------------------------
+//   server_of
+// ---------------------------
+/// The server an address names (an http(s) address, or host:port): its name, and whether it is
+/// spoken to in clear (http).
+fn server_of(address: &str) -> (String, bool) {
+    if let Some(url) = http_url(address.trim()) {
+        return (url.host_str().unwrap_or_default().to_lowercase(), url.scheme() == "http");
+    }
+    let rest = address.trim().rsplit("://").next().unwrap_or_default();
+    let place = rest.split('/').next().unwrap_or_default();
+    let place = place.rsplit('@').next().unwrap_or_default();
+    let name = match place.rsplit_once(':') {
+        Some((name, port)) if port.parse::<u16>().is_ok() && (!name.contains(':') || name.ends_with(']')) => name,
+        _ => place,
+    };
+    (name.trim_matches(['[', ']']).to_lowercase(), false)
+}
+
+// ---------------------------
+//   same_server
+// ---------------------------
+/// Whether two addresses name the same server, on whatever port and path, and the second one
+/// does not speak in clear where the first did not.
+pub fn same_server(old: &str, new: &str) -> bool {
+    let ((old, was_clear), (new, clear)) = (server_of(old), server_of(new));
+    old == new && (was_clear || !clear)
+}
+
+// ---------------------------
+//   same_storage_server
+// ---------------------------
+/// Whether the secrets saved for a storage would still go to the server they were given for,
+/// once it is changed: else they are asked again (secret_server_changed), so that a password is
+/// not sent where nobody meant to.
+pub fn same_storage_server(old: &Storage, new: &Storage) -> bool {
+    let option = |storage: &Storage, name: &str| storage.options.get(name).cloned().unwrap_or_default();
+    let encrypted = |storage: &Storage| ["tls", "explicit_tls"].iter().any(|name| option(storage, name) == "true");
+    old.kind == new.kind
+        && old.rclone_type == new.rclone_type
+        && same_server(&old.location, &new.location)
+        && providers::SERVERS
+            .iter()
+            .all(|name| same_server(&option(old, name), &option(new, name)))
+        && (encrypted(new) || !encrypted(old))
 }
 
 // ---------------------------
@@ -742,6 +841,19 @@ pub struct Database {
 //   Database impl
 // ---------------------------
 impl Database {
+    /// Whether the password saved for this database would still go to the same server, once it is
+    /// changed to other (see same_storage_server).
+    pub fn same_server(&self, other: &Self) -> bool {
+        // This machine has several names, and the folder of a socket is one of them.
+        let host = |db: &Self| {
+            let host = db.host.trim().to_lowercase();
+            let here = matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1") || host.starts_with('/');
+            if here { String::new() } else { host }
+        };
+        (&self.kind, &self.runtime, &self.container) == (&other.kind, &other.runtime, &other.container)
+            && host(self) == host(other)
+    }
+
     /// Whether the plan dumps a database.
     pub fn is_set(&self) -> bool {
         !self.kind.is_empty()
@@ -950,6 +1062,17 @@ pub struct Settings {
 }
 
 // ---------------------------
+//   Settings impl
+// ---------------------------
+impl Settings {
+    /// Whether the email password saved would still go to the same server, once these are changed
+    /// to other (see same_storage_server). Without a server it goes nowhere.
+    pub fn same_mail_server(&self, other: &Self) -> bool {
+        other.email_host.is_empty() || self.email_host.eq_ignore_ascii_case(&other.email_host)
+    }
+}
+
+// ---------------------------
 //   Settings Default
 // ---------------------------
 impl Default for Settings {
@@ -961,7 +1084,7 @@ impl Default for Settings {
             notify_format: "ntfy".into(),
             notify_on: "failure".into(),
             notify_language: "en".into(),
-            max_concurrent: 4,
+            max_concurrent: CONCURRENT,
             email_host: String::new(),
             email_port: 465,
             email_security: "tls".into(),
@@ -1296,7 +1419,10 @@ pub fn storage_from_json(data: &Value, id: &str, roots: Option<&Roots>) -> Resul
         if rclone_type == "sftp" {
             host_keys_of(&mut options, &mut check);
         }
-        secret_names_of(&mut check, &provider.secrets())
+        let mut names = secret_names_of(&mut check, &provider.secrets());
+        // A proxy given in clear takes the place of the one saved with its login.
+        names.retain(|name| !options.contains_key(name));
+        names
     } else {
         if let Some(code) = check_location(&kind, &location, roots.map(|r| r.repo.as_slice())) {
             check.problem("location", code, Value::Null);
@@ -2273,7 +2399,7 @@ pub fn settings_from_json(data: &Value) -> Result<Settings, Vec<Problem>> {
         notify_format,
         notify_on: check.choice("notify_on", "failure", NOTIFY_ON),
         notify_language: check.choice("notify_language", "en", LANGUAGES),
-        max_concurrent: check.number("max_concurrent", 1, 1, MAX_CONCURRENT),
+        max_concurrent: check.number("max_concurrent", CONCURRENT, 1, MAX_CONCURRENT),
         email_host: check.text("email_host", "", email, 253),
         email_port: check.number("email_port", 465, 1, 65535),
         email_security: check.choice("email_security", "tls", EMAIL_SECURITY),
@@ -2491,6 +2617,100 @@ mod tests {
         assert!(within("/etc", &["/"]));
         let env: Env = [("BACKUP_ROOTS".to_string(), "/a".to_string())].into_iter().collect();
         assert_eq!(Roots::from_env(&env), roots(&["/a"], &[], &[]));
+    }
+
+    #[test]
+    fn servers_that_are_the_same() {
+        for (old, new, same) in [
+            ("https://nas.lan:8000/me/", "https://NAS.lan/other/", true),
+            ("http://nas.lan:8000/", "https://nas.lan:8443/", true),
+            // The password would go in clear.
+            ("https://nas.lan/", "http://nas.lan/", false),
+            ("https://nas.lan/", "https://nas.lan.example.com/", false),
+            ("https://nas.lan/", "https://nas.lan@evil.example/", false),
+            ("https://[fd00::1]:8000/", "https://[fd00::1]/", true),
+            ("nas.lan", "nas.lan:22", true),
+            ("fd00::1", "fd00::2", false),
+            ("s3.example.com", "https://s3.example.com/", true),
+            ("12abc@us1.storj.io:7777", "12abc@eu1.storj.io:7777", false),
+            ("", "", true),
+            ("", "s3.example.com", false),
+        ] {
+            assert_eq!(same_server(old, new), same, "{old} -> {new}");
+        }
+        let storage = |kind: &str, options: Value| {
+            let data = json!({"name": "S", "kind": "rclone", "rclone_type": kind, "options": options});
+            storage_from_json(&data, "abcd1234", None).unwrap()
+        };
+        let sftp = storage("sftp", json!({"host": "nas.lan", "user": "me"}));
+        for (new, same) in [
+            (
+                storage("sftp", json!({"host": "nas.lan", "user": "you", "port": "2222"})),
+                true,
+            ),
+            (storage("sftp", json!({"host": "other.lan", "user": "me"})), false),
+            (storage("ftp", json!({"host": "nas.lan", "user": "me"})), false),
+        ] {
+            assert_eq!(same_storage_server(&sftp, &new), same, "{:?}", new.options);
+        }
+        let clear = storage("ftp", json!({"host": "nas.lan"}));
+        let tls = storage("ftp", json!({"host": "nas.lan", "explicit_tls": "true"}));
+        assert!(same_storage_server(&clear, &tls) && !same_storage_server(&tls, &clear));
+        // A provider of S3 has an address of its own.
+        let s3 = |provider: &str| storage("s3", json!({"provider": provider}));
+        assert!(same_storage_server(&s3("AWS"), &s3("AWS")) && !same_storage_server(&s3("AWS"), &s3("Wasabi")));
+        let db = |host: &str, container: &str| Database {
+            kind: "postgresql".into(),
+            host: host.into(),
+            container: container.into(),
+            ..Database::default()
+        };
+        for (old, new, same) in [
+            (db("", ""), db("127.0.0.1", ""), true),
+            (db("localhost", ""), db("/run/postgresql", ""), true),
+            (db("", ""), db("db.lan", ""), false),
+            (db("", "one"), db("", "two"), false),
+        ] {
+            assert_eq!(old.same_server(&new), same, "{old:?} {new:?}");
+        }
+    }
+
+    #[test]
+    fn a_login_in_an_address_is_taken_out() {
+        let secrets = |user: &str, password: &str| {
+            let given = REST_ENV.iter().zip([user, password]);
+            given
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(name, text)| ((*name).to_string(), text.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (address, bare, login) in [
+            (
+                "https://me:pw@nas.lan:8000/x/",
+                "https://nas.lan:8000/x/",
+                secrets("me", "pw"),
+            ),
+            ("http://me@nas.lan/", "http://nas.lan/", secrets("me", "")),
+            ("http://:pw@nas.lan/", "http://nas.lan/", secrets("", "pw")),
+            (
+                "https://a%40b:p%3Aw%2F1@[fd00::2]/",
+                "https://[fd00::2]/",
+                secrets("a@b", "p:w/1"),
+            ),
+        ] {
+            assert_eq!(login_in_address(address), Some((bare.to_string(), login)), "{address}");
+            assert_eq!(login_in_address(bare), None);
+        }
+        // Nothing that could not be a secret (a line break, bytes that are no text) is taken.
+        for address in [
+            "https://nas.lan/me:pw@x",
+            "https://me:p%0Aw@nas.lan/",
+            "https://me:%ff@nas.lan/",
+            "me:pw@nas.lan",
+            "",
+        ] {
+            assert_eq!(login_in_address(address), None, "{address}");
+        }
     }
 
     #[test]
@@ -3402,6 +3622,8 @@ mod tests {
     fn settings_and_urls() {
         let settings =
             settings_from_json(&json!({"notify_format": "gotify", "notify_language": "en", "max_concurrent": 2})).unwrap();
+        // A document that leaves something out gets its default, the one of a new install.
+        assert_eq!(settings_from_json(&json!({})).unwrap(), Settings::default());
         assert_eq!(settings.notify_language, "en");
         assert_eq!(settings.instance_name, "");
         assert_eq!(

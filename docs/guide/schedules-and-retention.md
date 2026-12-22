@@ -112,6 +112,10 @@ one count is kept.
 | Yearly | `--keep-yearly` | per year |
 | Keep everything within | `--keep-within` | every snapshot this recent: `1y6m`, `30d`, `12h` |
 
+Until an hourly, daily, weekly, monthly or yearly count has as many snapshots as it asks for,
+restic keeps the oldest snapshot too: with 12 monthly, the first backup stays until twelve
+months have one.
+
 Counts go up to 100,000. A retention that is on must keep something (at least one count, or a
 "within").
 

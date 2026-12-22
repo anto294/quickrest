@@ -24,6 +24,12 @@ links to the page that covers it in full.
 > from the environment instead and the setup page is skipped. The page then cannot change
 > those credentials.
 
+From the browser's menu, the page can be installed as an app, or added to a phone's home
+screen (on an iPhone or iPad: **Share**, then **Add to Home Screen**), with QuickRest's icon.
+Chrome offers it only for a page whose certificate it trusts, not for one accepted at its
+warning ([your own certificate](../admin/network-and-https.md#https)). On Android, Chrome has
+the app built by a Google server (a WebAPK), and sends it the page's address and its icons.
+
 ## 2. Choose how much the page shows
 
 At the first login QuickRest asks for a **mode**:

@@ -73,6 +73,11 @@ Then `e2e/tests/page.spec.js` looks at the page the first steps left, on a phone
 desktop, in Chrome and in WebKit: no page runs out of the screen, a notice keeps its words in
 its box, and what beats keeps its beat.
 
+The PNG icons of the page, for a browser or a phone that installs it as an app, are drawn from
+`web/logo.svg` by `e2e/icons.js`: run `node icons.js` in `e2e/` when the logo changes. The
+page's tests check their sizes, and that what Android or an iPhone cuts off them is only
+background.
+
 With a Keycloak running the realm of `e2e/keycloak/realm.json` (CI starts one),
 `E2E_KEYCLOAK=http://localhost:8080 npx playwright test` also signs in through it: an admin, a
 viewer whom the core refuses a change, and someone no rule names, who is refused. Without it

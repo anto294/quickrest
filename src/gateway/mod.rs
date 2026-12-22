@@ -82,7 +82,8 @@ use self::sso::{delete_oidc, get_oidc, post_oidc_test, put_oidc, sso_callback, s
 pub const CSRF_HEADER: &str = "x-requested-with";
 /// A wrong password waits this long before its answer.
 pub const AUTH_FAILURE_DELAY: Duration = Duration::from_secs(1);
-/// Reachable without a login: the login page and what it loads, and /healthz.
+/// Reachable without a login: the login page and what it loads, and /healthz. The icons too: a
+/// browser or a phone asks for those of the manifest, and the iPhone's, without the login's cookie.
 pub const PUBLIC_PATHS: &[&str] = &[
     "/healthz",
     "/login",
@@ -99,7 +100,10 @@ pub const PUBLIC_PATHS: &[&str] = &[
     "/static/https.js",
     "/static/logo.svg",
     "/static/favicon.svg",
+    "/static/icon-192.png",
     "/static/icon-512.png",
+    "/static/icon-maskable-512.png",
+    "/static/apple-touch-icon.png",
     "/static/manifest.webmanifest",
 ];
 /// Reachable without a login: the translations.
@@ -667,11 +671,11 @@ pub struct Gateway {
     /// The API tokens.
     pub tokens: Tokens,
     /// The counts of wrong passwords.
-    pub logins: LoginLimiter,
+    pub logins: Arc<LoginLimiter>,
     /// The first setup's code.
     pub setup: SetupCode,
     /// One password check at a time.
-    password_checks: Semaphore,
+    password_checks: Arc<Semaphore>,
     /// The slowed checks wait one after the other.
     slow_checks: tokio::sync::Mutex<()>,
     /// FORCE_HTTPS (off when HTTPS failed).
@@ -706,9 +710,9 @@ struct TooManyAttempts;
 //   Busy
 // ---------------------------
 /// The mark of a password check under way: removed when dropped.
-struct Busy<'a> {
+struct Busy {
     /// The limiter.
-    logins: &'a LoginLimiter,
+    logins: Arc<LoginLimiter>,
     /// The client.
     address: String,
 }
@@ -716,7 +720,7 @@ struct Busy<'a> {
 // ---------------------------
 //   Busy Drop
 // ---------------------------
-impl Drop for Busy<'_> {
+impl Drop for Busy {
     /// The check is over.
     fn drop(&mut self) {
         self.logins.end(&self.address);
@@ -761,9 +765,9 @@ impl Gateway {
         Arc::new(Self {
             auth: Arc::new(auth),
             tokens,
-            logins: LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW, LOGIN_MAX_GLOBAL),
+            logins: Arc::new(LoginLimiter::new(LOGIN_MAX_FAILURES, LOGIN_WINDOW, LOGIN_MAX_GLOBAL)),
             setup: SetupCode::new(),
-            password_checks: Semaphore::new(1),
+            password_checks: Arc::new(Semaphore::new(1)),
             slow_checks: tokio::sync::Mutex::new(()),
             force_https,
             allow,
@@ -854,6 +858,10 @@ impl Gateway {
     /// most one check waiting or running: a burst of parallel guesses would otherwise all
     /// pass the limit before the first failure is counted. The limit is checked again once
     /// it is this check's turn.
+    ///
+    /// A check that began holds its turn to its end, even when who asked has gone and nobody
+    /// waits for it any more: the hash is computed all the same, and a client that leaves at
+    /// once and asks again would have as many computed together as it likes.
     async fn password_work<T: Send + 'static>(
         &self,
         address: &str,
@@ -862,8 +870,8 @@ impl Gateway {
         if !self.logins.begin(address) {
             return Err(TooManyAttempts);
         }
-        let _busy = Busy {
-            logins: &self.logins,
+        let busy = Busy {
+            logins: Arc::clone(&self.logins),
             address: address.to_string(),
         };
         let wait = self.logins.delay(address);
@@ -873,11 +881,18 @@ impl Gateway {
             let _slow = self.slow_checks.lock().await;
             tokio::time::sleep(wait).await;
         }
-        let _turn = self.password_checks.acquire().await.map_err(|_| TooManyAttempts)?;
+        let turn = Arc::clone(&self.password_checks)
+            .acquire_owned()
+            .await
+            .map_err(|_| TooManyAttempts)?;
         if self.logins.blocked(address) {
             return Err(TooManyAttempts);
         }
-        tokio::task::spawn_blocking(work).await.map_err(|_| TooManyAttempts)
+        let held = move || {
+            let _until_the_end = (busy, turn);
+            work()
+        };
+        tokio::task::spawn_blocking(held).await.map_err(|_| TooManyAttempts)
     }
 
     /// Whether a password logs in (off with single sign-on only, unless WEBUI_LOCAL_LOGIN).
@@ -1520,9 +1535,29 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
 }
 
 // ---------------------------
+//   finished
+// ---------------------------
+/// Run a change of the gateway's own (people, credentials, tokens, single sign-on, approvals)
+/// to its end, in a task of its own.
+///
+/// When the browser goes away the server drops the answer's future wherever it waits. A
+/// password already changed would leave the sessions it ends open, and have no line in the
+/// audit log. What goes to the core is not run so: the core finishes its changes itself, and
+/// must see who asked go away for what only looks.
+async fn finished(request: Request, next: Next) -> Response {
+    if [Method::GET, Method::HEAD].contains(request.method()) {
+        return next.run(request).await;
+    }
+    tokio::spawn(next.run(request))
+        .await
+        .unwrap_or_else(|_| error(500, "internal_error"))
+}
+
+// ---------------------------
 //   router
 // ---------------------------
-/// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS, login, CSRF).
+/// The gateway's router, with its middlewares (outermost first: network, host, headers, HTTPS,
+/// login, CSRF; innermost, for its own endpoints alone, finished).
 pub fn router(gateway: &Arc<Gateway>) -> Router {
     Router::new()
         .route("/", get(index))
@@ -1549,6 +1584,7 @@ pub fn router(gateway: &Arc<Gateway>) -> Router {
         .route("/api/v1/approvals/{id}/approve", post(post_approve))
         .route("/api/v1/approvals/{id}/deny", post(post_deny))
         .route("/static/{*path}", get(static_file))
+        .route_layer(middleware::from_fn(finished))
         .fallback(any(forward))
         .layer(middleware::from_fn(csrf))
         .layer(middleware::from_fn_with_state(Arc::clone(gateway), authentication))

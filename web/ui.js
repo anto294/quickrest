@@ -260,12 +260,15 @@ async function apiOnce(method, path, body, headers = {}) {
   return { ok: response.ok, status: response.status, data };
 }
 
-// The text of an error answer: its code, then each problem of a field.
-function errorText(data) {
-  const lines = [t(`error.${data.error || "unknown"}`, data.params || {})];
-  for (const problem of data.problems || []) {
-    lines.push(problemText(problem));
-  }
+// The text of an error answer: its code, then the problems given (all of them, or those with
+// no field of the form to stand next to). A problem of no field with the code of the answer is
+// the same error, with what the server or the system said of it: it is said once.
+function errorText(data, problems = data.problems || []) {
+  const code = data.error || "unknown";
+  const params = data.params || {};
+  const again = (problem) => !problem.field && problem.code === code;
+  const lines = problems.map((problem) => problemText(again(problem) ? { ...problem, params: { ...params, ...problem.params } } : problem));
+  if (!problems.some(again)) lines.unshift(t(`error.${code}`, params));
   return lines.join("\n");
 }
 
@@ -374,15 +377,22 @@ function banner(kind, text, ...actions) {
 //   Dialog and side panel
 // ---------------------------
 
-// Open the dialog with a title and a body; onclose runs once when it closes.
+// Open the dialog with a title and a body; onclose runs once when it closes, or when another
+// takes its place.
 function openDialog(title, body, onclose) {
   const dialog = document.getElementById("dialog");
+  // The browser tells that a dialog closed a moment after: what waits for it runs now, not
+  // when this one closes.
+  if (dialog.onclose) dialog.onclose(null);
   document.getElementById("dialog-title").textContent = title;
   clear(document.getElementById("dialog-body")).append(body);
-  dialog.onclose = () => {
+  dialog.onclose = (event) => {
+    // The word that the one before closed, come late: this one is open.
+    if (event && dialog.open) return;
     dialog.onclose = null;
     if (onclose) onclose();
-    redrawIfStale();
+    // Not when another takes its place: the view is drawn when that one closes.
+    if (event) redrawIfStale();
   };
   if (!dialog.open) dialog.showModal();
 }
@@ -530,12 +540,15 @@ async function leaveView() {
   return true;
 }
 
-// Whether a dialog or the side panel is open (the views do not redraw under them).
+// Whether drawing the view again would take something away: a dialog, the side panel or a
+// menu is open over it, or something is being written in it (a form with changes not saved,
+// or a page that is all one draft: data-editing). The view is then drawn once that is over.
 function busy() {
-  return document.getElementById("dialog").open || !document.getElementById("panel").hidden;
+  return document.getElementById("dialog").open || !document.getElementById("panel").hidden
+    || Boolean(document.querySelector(".menu-list:popover-open, #view [data-dirty], #view [data-editing]"));
 }
 
-// Redraw the view once nothing covers it, when a refresh was held back meanwhile.
+// Draw the view again once nothing is in the way, when that was held back meanwhile.
 function redrawIfStale() {
   if (!STATE.stale || busy()) return;
   STATE.stale = false;
@@ -546,7 +559,7 @@ function redrawIfStale() {
 //   Fields
 // ---------------------------
 
-// A labelled field around a control, with help and a place for its error.
+// A labeled field around a control, with help and a place for its error.
 function field(label, control, help = "", wide = false) {
   const id = control.id || `f${Math.random().toString(36).slice(2, 9)}`;
   control.id = id;
@@ -571,9 +584,68 @@ function numberInput(value, min, max, attrs = {}) {
   return node;
 }
 
+// The field of a code of the second factor, its input in node.input. A phone shows only
+// digits for a one-time code, and a recovery code has letters: where one is taken too, a
+// button under the field turns it to a field for that, and back.
+function codeField(recovery = true) {
+  const input = textInput("", { inputmode: "numeric", autocomplete: "one-time-code" });
+  const node = field(t("security.code"), input);
+  node.input = input;
+  if (!recovery) return node;
+  const words = document.createTextNode(t("action.use_recovery_code"));
+  let letters = false;
+  const swap = button(words, () => {
+    letters = !letters;
+    input.inputMode = letters ? "text" : "numeric";
+    input.autocomplete = letters ? "off" : "one-time-code";
+    input.autocapitalize = letters ? "characters" : "off";
+    input.value = "";
+    node.querySelector("label").textContent = t(letters ? "security.recovery_code" : "security.code");
+    words.data = t(letters ? "action.use_app_code" : "action.use_recovery_code");
+    input.focus();
+  }, "link small");
+  node.querySelector(".field-error").before(swap);
+  return node;
+}
+
 // A secret input: never filled; a placeholder says when one is saved.
 function secretInput(saved, attrs = {}) {
   return el("input", { type: "password", autocomplete: "new-password", spellcheck: "false", placeholder: saved ? t("secret.saved") : "", ...attrs });
+}
+
+// The field of a secret, its input in node.input (a secretInput, or a text area that shows
+// nothing either). Under one that is saved, a button takes it away at the next save, or keeps
+// it after all; removed: already chosen so. node.value_() is what to send: the text typed, null
+// to keep the one saved, "" for none; onchange gets it whenever it changes.
+function secretField(label, saved, { help = "", wide = false, input = secretInput(saved), removed = false, onchange = null } = {}) {
+  const node = field(label, input, help, wide);
+  let gone = Boolean(saved && removed);
+  node.input = input;
+  node.value_ = () => (input.value !== "" ? input.value : saved && !gone ? null : "");
+  const words = document.createTextNode("");
+  const swap = button(words, () => {
+    gone = !gone;
+    input.value = "";
+    // Said as typing is: the form holds a change now.
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.focus();
+  }, "link small");
+  const draw = () => {
+    words.data = t(gone ? "action.keep_saved" : "action.remove_saved");
+    swap.setAttribute("aria-label", `${words.data}: ${label}`);
+    if (saved) input.placeholder = t(gone ? "secret.removed" : "secret.saved");
+  };
+  input.addEventListener("input", () => {
+    // One typed takes the place of the one saved: nothing is removed.
+    if (input.value !== "") gone = false;
+    // What was wrong with it was answered.
+    node.querySelector(".field-error").textContent = "";
+    draw();
+    if (onchange) onchange(node.value_());
+  });
+  draw();
+  if (saved) node.querySelector(".field-error").before(swap);
+  return node;
 }
 
 // A select of [value, label] pairs.
@@ -657,10 +729,10 @@ function showProblems(root, data, box) {
       const task = target.closest(".task-body");
       if (task) task.hidden = false;
     } else {
-      rest.push(problemText(problem));
+      rest.push(problem);
     }
   }
-  if (box) box.textContent = [t(`error.${data.error || "unknown"}`, data.params || {}), ...rest].join("\n");
+  if (box) box.textContent = errorText(data, rest);
 }
 
 // A folded part: its title and what it is for, then its fields when opened.
@@ -680,7 +752,7 @@ function named(name, node) {
 //   Pieces
 // ---------------------------
 
-// The dot of something tested: green tested with this configuration, red failed, grey not tested.
+// The dot of something tested: green tested with this configuration, red failed, gray not tested.
 function dot(tested) {
   const state = (tested && tested.state) || "untested";
   let title = t(`tested.${state}`);
@@ -809,7 +881,7 @@ function facts(pairs) {
   return el("dl", { class: "facts" }, pairs.filter(Boolean).map(([key, value]) => [el("dt", { text: key }), el("dd", {}, value ?? "—")]));
 }
 
-// What shows while something is read: grey bars where its lines will be, a light sweeping
+// What shows while something is read: gray bars where its lines will be, a light sweeping
 // over them; the text is for screen readers. lines: how many bars; tall: a block (a chart).
 function loading(lines = 3, text = t("message.loading"), tall = false) {
   const bars = Array.from({ length: lines }, () => el("i", { class: tall ? "tall" : "" }));

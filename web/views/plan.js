@@ -207,10 +207,18 @@ async function snapshotsPane(pane, plan) {
     load();
   } })) : null;
   pane.append(...[picker, body].filter(Boolean));
+  // Which reading is the latest: one of another repository that comes late is not shown.
+  let latest = 0;
   // fresh: read the list from the repository again (and its size), not the one kept.
   const load = async (fresh = false) => {
+    const mine = latest += 1;
     clear(body).append(loading(3, t(fresh ? "snapshot.reading" : "message.loading")));
-    const answer = await api("GET", `/api/v1/repos/${repo}/snapshots?meta=1${fresh ? "&refresh=1" : ""}`);
+    // The deletions that wait, besides the list: both are here before anything is drawn.
+    const [answer, waiting] = await Promise.all([
+      api("GET", `/api/v1/repos/${repo}/snapshots?meta=1${fresh ? "&refresh=1" : ""}`),
+      api("GET", "/api/v1/deletions"),
+    ]);
+    if (mine !== latest) return;
     clear(body);
     if (!answer.ok) {
       body.append(el("p", { class: "error", text: errorText(answer.data) }));
@@ -247,7 +255,6 @@ async function snapshotsPane(pane, plan) {
       return;
     }
     // The deletions that wait in this repository, by snapshot.
-    const waiting = await api("GET", "/api/v1/deletions");
     const delay = waiting.ok ? waiting.data.delay : 0;
     const deletions = waiting.ok ? waiting.data.deletions.filter((d) => d.repo === repo) : [];
     const deletionOf = (snap) => deletions.find((d) => snap.id.startsWith(d.snapshot) || d.snapshot.startsWith(snap.id));
@@ -484,7 +491,7 @@ function repositoriesPane(pane, plan) {
       el("div", { class: "repo-actions" },
         !can("run") ? null : button(t("action.test"), async () => {
           const answer = await api("POST", `/api/v1/repos/${repo.id}/test`);
-          toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`), answer.ok && answer.data.state === "ok" ? "ok" : "error");
+          toast(answer.ok && answer.data.state === "ok" ? t("tested.ok") : t(`error.${answer.data.code || answer.data.error || "unknown"}`, answer.data.params || {}), answer.ok && answer.data.state === "ok" ? "ok" : "error");
           await refresh();
         }, "secondary small", "check"),
         menu(t("action.more"), [

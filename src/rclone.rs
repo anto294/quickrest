@@ -43,12 +43,12 @@ use nix::sys::signal::Signal;
 use regex::Regex;
 use serde_json::{Value, json};
 use sha2::Digest as _;
-use tokio::io::{AsyncWriteExt, BufReader};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Remote;
-use crate::procs::{Line, Running, new_session, next_line};
+use crate::procs::{Line, Lines, Running, new_session};
 use crate::providers;
 use crate::restic::Redactor;
 use crate::storage;
@@ -208,14 +208,20 @@ fn is_encrypted_conf(data: &[u8]) -> bool {
 // ---------------------------
 /// The page's code for a connection that failed, as Go (so rclone) words it, with the
 /// address or the name it was for: storage_no_answer (nothing came back: the server is off,
-/// or its packets are dropped on the way), storage_refused (nothing takes connections on
-/// that port), storage_host_unknown (the name is not found). None when it says something else.
+/// its packets are dropped on the way, or there is no way to it), storage_refused (nothing
+/// takes connections on that port), storage_host_unknown (the DNS does not know the name, or
+/// cannot be asked). None when it says something else.
 fn connection_code(text: &str) -> Option<(&'static str, String)> {
     static DIAL: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"dial tcp (\S+): (?:connect: )?(i/o timeout|connection timed out|no route to host|connection refused)")
-            .expect("valid")
+        Regex::new(
+            r"dial tcp (\S+): (?:connect: )?(i/o timeout|connection timed out|no route to host|network is unreachable|connection refused)",
+        )
+        .expect("valid")
     });
-    static LOOKUP: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"lookup (\S+?)(?: on \S+)?: no such host").expect("valid"));
+    // Whatever the DNS said, or did not: a connection that ends at the lookup of the name.
+    static LOOKUP: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"dial tcp: lookup (\S+?)(?: on \S+)?: |lookup (\S+?)(?: on \S+)?: no such host").expect("valid")
+    });
     if let Some(found) = DIAL.captures(text) {
         let code = if &found[2] == "connection refused" {
             "storage_refused"
@@ -224,9 +230,9 @@ fn connection_code(text: &str) -> Option<(&'static str, String)> {
         };
         return Some((code, found[1].to_string()));
     }
-    LOOKUP
-        .captures(text)
-        .map(|found| ("storage_host_unknown", found[1].to_string()))
+    let found = LOOKUP.captures(text)?;
+    let name = found.get(1).or_else(|| found.get(2))?;
+    Some(("storage_host_unknown", name.as_str().to_string()))
 }
 
 // ---------------------------
@@ -653,11 +659,11 @@ impl Rclone {
                 .spawn()
                 .map_err(|err| RcloneError::new(format!("cannot run rclone: {err}"), "rclone_missing"))?,
         );
-        let mut reader = BufReader::new(running.child().stderr.take().expect("piped"));
+        let mut lines = Lines::new(running.child().stderr.take().expect("piped"), SYNC_LINE_LIMIT);
         let mut errors: Vec<String> = Vec::new();
         loop {
             let line = tokio::select! {
-                line = next_line(&mut reader, SYNC_LINE_LIMIT) => line,
+                line = lines.next() => line,
                 () = cancel.cancelled() => {
                     running.stop(Signal::SIGINT).await;
                     return Err(RcloneError::new("cancelled", "cancelled"));
@@ -862,7 +868,26 @@ pub mod tests {
             Some(("storage_host_unknown", "nas.lan".to_string()))
         );
         assert_eq!(
-            said("dial tcp: lookup nas.lan: no such host"),
+            said(&format!("{ssh} dial tcp 192.0.2.7:22: connect: network is unreachable")),
+            Some(("storage_no_answer", "192.0.2.7:22".to_string()))
+        );
+        // The DNS says no, says something else, refuses, is silent, or cannot be reached.
+        for answer in [
+            ": no such host",
+            " on 127.0.0.53:53: server misbehaving",
+            " on 127.0.0.9:53: read udp 127.0.0.1:44963->127.0.0.9:53: read: connection refused",
+            " on 192.0.2.53:53: read udp 192.0.2.7:40939->192.0.2.53:53: i/o timeout",
+            " on 192.0.2.1:53: dial udp 192.0.2.1:53: connect: network is unreachable",
+            " on [::1]:53: read udp [::1]:37187->[::1]:53: read: connection refused",
+        ] {
+            assert_eq!(
+                said(&format!("{ssh} dial tcp: lookup nas.lan{answer}")),
+                Some(("storage_host_unknown", "nas.lan".to_string())),
+                "{answer}"
+            );
+        }
+        assert_eq!(
+            said("cannot list: lookup nas.lan: no such host"),
             Some(("storage_host_unknown", "nas.lan".to_string()))
         );
         // Anything else is not a connection that failed.

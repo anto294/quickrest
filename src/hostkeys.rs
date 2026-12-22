@@ -47,7 +47,7 @@ const FAMILIES: &[&[&str]] = &[
     &["ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521"],
     &["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"],
 ];
-/// How long one connection to the server may take.
+/// How long the server may take to show its key, once connected.
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// What this side calls itself to the server.
 const BANNER: &[u8] = b"SSH-2.0-quickrest\r\n";
@@ -305,12 +305,19 @@ fn hello(types: &[&str]) -> Vec<u8> {
 //   read_banner
 // ---------------------------
 /// Read up to the server's banner ("SSH-2.0-..." or "SSH-1.99-..."): false when what answers
-/// is not an SSH server of version 2.
+/// is not an SSH server of version 2, also when it ends the connection after another
+/// protocol's words. An error when the connection ends before a word.
 async fn read_banner(stream: &mut TcpStream) -> std::io::Result<bool> {
+    let mut said = false;
     for _ in 0..BANNER_LINES {
         let mut line = Vec::new();
         loop {
-            let byte = stream.read_u8().await?;
+            let byte = match stream.read_u8().await {
+                Ok(byte) => byte,
+                Err(_) if said => return Ok(false),
+                Err(err) => return Err(err),
+            };
+            said = true;
             if byte == b'\n' {
                 break;
             }
@@ -347,13 +354,14 @@ async fn read_packet(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>>
 // ---------------------------
 //   ask
 // ---------------------------
-/// The key of one of types the server at host and port shows; None when it has none of them
-/// (it then ends the connection, with or without a word). An error when it cannot be reached.
-async fn ask(host: &str, port: u16, types: &[&str]) -> std::io::Result<Option<HostKey>> {
-    let mut stream = TcpStream::connect((host, port)).await?;
+/// The key of one of types the server at the other end of stream shows; None when it has none
+/// of them (it then ends the connection, with or without a word). An error when the connection
+/// is lost before the server says what it is, of kind InvalidData when it is no SSH server.
+async fn ask(mut stream: TcpStream, types: &[&str]) -> std::io::Result<Option<HostKey>> {
     stream.write_all(BANNER).await?;
     if !read_banner(&mut stream).await? {
-        return Err(std::io::Error::other("no SSH server of version 2 answers there"));
+        let kind = std::io::ErrorKind::InvalidData;
+        return Err(std::io::Error::new(kind, "no SSH server of version 2 answers there"));
     }
     stream.write_all(&hello(types)).await?;
     // The server's own lists, perhaps a few messages to ignore, then its half with its key.
@@ -378,14 +386,23 @@ async fn ask(host: &str, port: u16, types: &[&str]) -> std::io::Result<Option<Ho
 // ---------------------------
 /// The key the SSH server at host and port shows: an ed25519 key when it has one, else an
 /// ECDSA key, else an RSA key. For the user to compare its fingerprint, then trust it. The
-/// code and text of the failure when there is none.
+/// code and text of the failure when there is none: those of reach::connect for a server that
+/// cannot be reached or says nothing, host_key_not_ssh when something else answers there,
+/// host_key_none when it has no key of these types.
 pub async fn fetch(host: &str, port: u16) -> Result<HostKey, (String, String)> {
     for types in FAMILIES {
-        match tokio::time::timeout(TIMEOUT, ask(host, port, types)).await {
+        let stream = crate::reach::connect(host, port).await?;
+        match tokio::time::timeout(TIMEOUT, ask(stream, types)).await {
             Ok(Ok(Some(key))) => return Ok(key),
             Ok(Ok(None)) => {}
-            Ok(Err(err)) => return Err(("storage_unreachable".into(), err.to_string())),
-            Err(_) => return Err(("test_timeout".into(), String::new())),
+            Ok(Err(err)) if err.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(("host_key_not_ssh".into(), err.to_string()));
+            }
+            Ok(Err(err)) => return Err((crate::reach::NO_ANSWER.into(), err.to_string())),
+            Err(_) => {
+                let text = format!("connected, then nothing in {} s", TIMEOUT.as_secs());
+                return Err((crate::reach::NO_ANSWER.into(), text));
+            }
         }
     }
     Err(("host_key_none".into(), String::new()))
@@ -587,12 +604,17 @@ pub(crate) mod tests {
         cut.blob.truncate(30);
         let port = server(vec![cut]).await;
         assert_eq!(fetch("127.0.0.1", port).await.unwrap_err().0, "host_key_none");
-        // Nothing listens, and something that is not SSH.
-        let free = {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            listener.local_addr().unwrap().port()
-        };
-        assert_eq!(fetch("127.0.0.1", free).await.unwrap_err().0, "storage_unreachable");
+        // Nothing listens, nothing answers, the name is not found, and something that is not SSH.
+        let taken = tokio::net::TcpSocket::new_v4().unwrap();
+        taken.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let closed = taken.local_addr().unwrap().port();
+        assert_eq!(fetch("127.0.0.1", closed).await.unwrap_err().0, crate::reach::REFUSED);
+        let unknown = fetch("nothing-here.invalid", 22).await.unwrap_err();
+        assert_eq!(unknown.0, crate::reach::HOST_UNKNOWN);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closes = listener.local_addr().unwrap().port();
+        tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+        assert_eq!(fetch("127.0.0.1", closes).await.unwrap_err().0, crate::reach::NO_ANSWER);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let web = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -600,6 +622,15 @@ pub(crate) mod tests {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             }
         });
-        assert_eq!(fetch("127.0.0.1", web).await.unwrap_err().0, "storage_unreachable");
+        assert_eq!(fetch("127.0.0.1", web).await.unwrap_err().0, "host_key_not_ssh");
+    }
+
+    /// The first address of the name says nothing: the key comes from the other, at once.
+    #[tokio::test]
+    async fn takes_the_key_on_the_address_that_answers() {
+        let port = server(vec![sample("ssh-ed25519")]).await;
+        let _silent = crate::reach::tests::silent_beside(port).await;
+        let shown = tokio::time::timeout(Duration::from_secs(5), fetch("localhost", port)).await;
+        assert_eq!(shown.unwrap().unwrap(), sample("ssh-ed25519"));
     }
 }

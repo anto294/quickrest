@@ -420,11 +420,21 @@ fn password_ok(password: &str) -> bool {
 }
 
 // ---------------------------
+//   password_lengths
+// ---------------------------
+/// How many characters a password may have, as the page's text of a refused one takes it.
+pub fn password_lengths() -> Value {
+    json!({"min": MIN_PASSWORD_LENGTH, "max": MAX_FIELD_LENGTH})
+}
+
+// ---------------------------
 //   name_ok
 // ---------------------------
 /// Whether a name of a person added by an admin is valid: letters, digits, ".", "_", "@", "-".
+/// Not "." nor "..": in the address of a person a browser takes them as steps of the path, and
+/// whoever has such a name could not be changed nor removed from the page.
 pub fn name_ok(name: &str) -> bool {
-    !name.is_empty()
+    !matches!(name, "" | "." | "..")
         && name.chars().count() <= MAX_NAME
         && name
             .chars()
@@ -1000,7 +1010,8 @@ impl AuthStore {
         list
     }
 
-    /// Set or change the main account's credentials. Blocking (scrypt, a write); the caller ends the sessions after.
+    /// Set or change the main account's credentials; an empty password keeps the current one (a
+    /// new name alone). Blocking (scrypt, a write); the caller ends the sessions after.
     pub fn set_credentials(&self, username: &str, password: &str, current: &str) -> Result<Vec<String>, AuthError> {
         if self.source() == SOURCE_ENV {
             return Err(AuthError::Code("auth_from_env"));
@@ -1016,6 +1027,8 @@ impl AuthStore {
         {
             return Err(AuthError::Code("invalid_username"));
         }
+        // The current one was just proved; at the first setup there is none, and it is empty.
+        let password = if password.is_empty() { current } else { password };
         if !password_ok(password) {
             return Err(AuthError::Code("password_too_short"));
         }
@@ -1218,7 +1231,19 @@ mod tests {
             store.set_credentials("me", "short", ""),
             Err(AuthError::Code("password_too_short"))
         ));
-        store.set_credentials(" me ", "longenough", "").unwrap();
+        assert!(matches!(
+            store.set_credentials("me", "", ""),
+            Err(AuthError::Code("password_too_short")),
+        ));
+        assert!(matches!(
+            store.set_credentials("me", &"x".repeat(257), ""),
+            Err(AuthError::Code("password_too_short")),
+        ));
+        assert_eq!(password_lengths(), json!({"min": 8, "max": 256}));
+        store.set_credentials(" you ", "longenough", "").unwrap();
+        // A new name alone: the password stays.
+        store.set_credentials(" me ", "", "longenough").unwrap();
+        assert!(store.check("me", "longenough") && !store.check("you", "longenough"));
         assert_eq!(store.username(), "me");
         assert!(matches!(
             store.set_credentials("me", "another-one", "wrong"),
@@ -1253,6 +1278,11 @@ mod tests {
             store.add_user("a b", "longenough", &viewer, "admin"),
             Err(AuthError::Code("invalid_username"))
         ));
+        assert!(matches!(
+            store.add_user("..", "longenough", &viewer, "admin"),
+            Err(AuthError::Code("invalid_username"))
+        ));
+        assert!(!name_ok(".") && !name_ok("") && name_ok("a..b") && name_ok("anna.b"));
         assert!(matches!(
             store.add_user("Admin", "longenough", &viewer, "admin"),
             Err(AuthError::Code("user_exists"))

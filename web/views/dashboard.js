@@ -515,7 +515,6 @@ function daysCard(board) {
 //   Next 24 hours
 // ---------------------------
 
-
 // What runs in the next 24 hours: a line with a dot for each run, then the list.
 function nextCard() {
   const span = 86400;
@@ -632,7 +631,6 @@ function storagesCard(board) {
   });
   return card(t("nav.storages"), link("#/storages", t("action.see_all")), el("div", { class: "storage-rows" }, rows));
 }
-
 
 // A day of the board ("2026-12-12") as the page writes dates; noon keeps it on its day.
 function boardDay(text) {

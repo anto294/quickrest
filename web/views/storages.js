@@ -82,7 +82,8 @@ function optionsFor(backend, provider) {
   return found;
 }
 
-// The control of one option: its value() gives the text to send ("" for unset), or null to keep a saved secret.
+// The control of one option: its value_() gives the text to send ("" for unset), or null to keep a
+// saved secret (that of a secret comes with its field: optionField).
 function optionControl(option, value, savedSecret) {
   let control;
   if (option.secret) {
@@ -90,7 +91,7 @@ function optionControl(option, value, savedSecret) {
     control = /pem|credentials/.test(option.name)
       ? el("textarea", { rows: 4, spellcheck: "false", class: "mono", placeholder: savedSecret ? t("secret.saved") : "" })
       : secretInput(savedSecret);
-    control.value_ = () => (control.value === "" ? (savedSecret ? null : "") : control.value);
+    control.saved_ = savedSecret;
   } else if (option.type === "bool") {
     const on = (value || option.default || "false") === "true";
     const node = toggle(option.name, on, "");
@@ -120,9 +121,15 @@ function optionField(option, control) {
     if (help) control.querySelector(".toggle-text").append(el("small", { class: "muted", text: help }));
     return named(`options.${option.name}`, el("div", {}, control, el("small", { class: "field-error", role: "alert" })));
   }
-  const node = field(`${label}${option.required ? " *" : ""}`, control, help, option.secret && control.tagName === "TEXTAREA");
+  const title = `${label}${option.required ? " *" : ""}`;
+  if (option.secret) {
+    const node = secretField(title, control.saved_, { help, wide: control.tagName === "TEXTAREA", input: control });
+    control.value_ = node.value_;
+    return named(`secrets.${option.name}`, node);
+  }
+  const node = field(title, control, help);
   if (control.list_) node.append(control.list_);
-  return named(option.secret ? `secrets.${option.name}` : `options.${option.name}`, node);
+  return named(`options.${option.name}`, node);
 }
 
 // ---------------------------
@@ -158,9 +165,8 @@ function storageForm(kind, existing, onsaved) {
     location = textInput(storage.location, { class: "mono", placeholder: "https://backup.example.com:8000/" });
     root.append(named("location", field(t("storage.rest_url"), location, t("storage.rest_url_help"), true)));
     for (const secret of STATE.config.rest_secrets) {
-      secretControls[secret] = secretInput((storage.secret_set || []).includes(secret));
-      secretControls[secret].value_ = () => (secretControls[secret].value === "" ? ((storage.secret_set || []).includes(secret) ? null : "") : secretControls[secret].value);
-      root.append(named(`secrets.${secret}`, field(t(`storage.${secret.toLowerCase()}`), secretControls[secret])));
+      secretControls[secret] = secretField(t(`storage.${secret.toLowerCase()}`), (storage.secret_set || []).includes(secret));
+      root.append(named(`secrets.${secret}`, secretControls[secret]));
     }
   } else {
     const backend = kind;
@@ -182,8 +188,10 @@ function storageForm(kind, existing, onsaved) {
       else if (all.some((o) => o.name === "token")) optionsBox.append(banner("info", t("storage.oauth_help", { type: backend.type })));
       const basic = all.filter((o) => !o.advanced);
       const advanced = all.filter((o) => o.advanced);
-      const add = (option, box) => {
-        const saved = (storage.secret_set || []).includes(option.name);
+      const add = (offered, box) => {
+        const saved = (storage.secret_set || []).includes(offered.name);
+        // A proxy with a login is kept among the secrets, whole.
+        const option = saved ? { ...offered, secret: true } : offered;
         // A new storage starts from the option's preset, when it has one.
         const control = optionControl(option, existing ? (storage.options || {})[option.name] : option.preset, saved);
         if (option.secret) secretControls[option.name] = control;
@@ -309,8 +317,11 @@ function storageForm(kind, existing, onsaved) {
       const value = control.value_();
       if (value === null || value !== "") documentToSend.secrets[key] = value;
     }
-    // Saved secrets not shown with this provider are kept.
-    for (const key of storage.secret_set || []) if (!(key in documentToSend.secrets) && !(key in secretControls)) documentToSend.secrets[key] = null;
+    // Saved secrets with no field here are kept, but for those of another provider.
+    const sameProvider = !providerSelect || providerSelect.value === ((storage.options || {}).provider || "");
+    if (sameProvider) {
+      for (const key of storage.secret_set || []) if (!(key in documentToSend.secrets) && !(key in secretControls)) documentToSend.secrets[key] = null;
+    }
     save.disabled = true;
     errorBox.textContent = "";
     const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
@@ -716,7 +727,7 @@ async function testStorage(storage) {
     return;
   }
   const ok = answer.ok && answer.data.state === "ok";
-  toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${(answer.data && (answer.data.code || answer.data.error)) || "unknown"}`) }), ok ? "ok" : "error");
+  toast(ok ? t("storage.test_ok") : t("storage.test_failed", { error: t(`error.${answer.data.code || answer.data.error || "unknown"}`, answer.data.params || {}) }), ok ? "ok" : "error");
   await refresh();
 }
 

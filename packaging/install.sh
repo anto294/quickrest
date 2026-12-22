@@ -100,6 +100,8 @@ old=""
 # New files beside the old ones, renamed only when all are there and the program runs: until
 # then the old version is whole, and its service is not touched.
 trap 'rm -f "$PREFIX"/bin/*.new "$PREFIX"/libexec/*.new "$LOGROTATE.new" "$UNIT.new"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM HUP
 install -d -m 0755 "$PREFIX" "$PREFIX/bin" "$PREFIX/libexec"
 install -m 0755 "$HERE/quickrest" "$PREFIX/bin/quickrest.new"
 new=$(version_of "$PREFIX/bin/quickrest.new") || new=""
@@ -117,7 +119,10 @@ fi
 install -d -m 0755 "$ETC"
 [ -f "$ETC/env" ] || install -m 0600 "$HERE/env.example" "$ETC/env"
 chmod 0600 "$ETC/env"
-install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
+# Closed to the others when they are made; then the admin's, whose modes an update keeps.
+for folder in /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories; do
+    [ -d "$folder" ] || install -d -m 0700 "$folder"
+done
 # The log: root writes, the log readers' group (adm) reads, logrotate archives.
 install -d -m 0750 "$LOGS"
 getent group adm >/dev/null && chgrp adm "$LOGS"

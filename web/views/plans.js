@@ -57,35 +57,62 @@ async function deletePlan(plan) {
   return true;
 }
 
-// A menu button: items [[label, icon, action, class]].
+// How far under its button a menu opens (px), and how close to the edge of the screen it comes.
+const MENU_GAP = 4;
+
+// Put a menu that just opened by its button: under it, or over it when there is no room below;
+// its end on the button's.
+function placeMenu(list, by) {
+  const at = by.getBoundingClientRect();
+  const page = document.documentElement;
+  const below = at.bottom + MENU_GAP;
+  const top = below + list.offsetHeight + MENU_GAP <= page.clientHeight ? below : at.top - MENU_GAP - list.offsetHeight;
+  list.style.top = `${Math.max(MENU_GAP, top)}px`;
+  list.style.insetInlineEnd = `${Math.max(MENU_GAP, page.dir === "rtl" ? at.left : page.clientWidth - at.right)}px`;
+}
+
+// A menu button: items [[label, icon, action, class]]. The list is a popover: it shows over
+// everything, a toast too, and the browser closes it on Escape, on a click elsewhere and when
+// another opens.
 function menu(label, items) {
-  const list = el("div", { class: "menu-list", role: "menu", hidden: true });
-  const toggleButton = iconButton("more", label, (event) => {
-    event.stopPropagation();
-    const open = list.hidden;
-    for (const other of document.querySelectorAll(".menu-list")) other.hidden = true;
-    list.hidden = !open;
-    toggleButton.setAttribute("aria-expanded", String(open));
-    if (open) {
-      const away = (e) => {
-        if (!box.contains(e.target)) {
-          list.hidden = true;
-          document.removeEventListener("click", away);
-        }
-      };
-      document.addEventListener("click", away);
-    }
-  }, "ghost");
-  toggleButton.setAttribute("aria-haspopup", "menu");
   // An item left out is null.
-  for (const [text, iconName, action, cls] of items.filter(Boolean)) {
-    list.append(el("button", { type: "button", role: "menuitem", class: cls || "", onclick: (e) => {
-      e.stopPropagation();
-      list.hidden = true;
+  const list = el("div", { class: "menu-list", role: "menu", popover: "auto", "aria-label": label }, items.filter(Boolean).map(([text, iconName, action, cls]) =>
+    el("button", { type: "button", role: "menuitem", class: cls || "", onclick: () => {
+      list.hidePopover();
       action();
-    } }, icon(iconName), text));
-  }
-  const box = el("div", { class: "menu" }, toggleButton, list);
+    } }, icon(iconName), text)));
+  const opener = iconButton("more", label, null, "ghost");
+  opener.popoverTargetElement = list;
+  opener.setAttribute("aria-haspopup", "menu");
+  opener.setAttribute("aria-expanded", "false");
+  // It stays by its button when the page scrolls or changes size, until the button is out of sight.
+  const follow = () => {
+    const at = opener.getBoundingClientRect();
+    if (at.bottom < 0 || at.top > document.documentElement.clientHeight) list.hidePopover();
+    else placeMenu(list, opener);
+  };
+  list.addEventListener("beforetoggle", (event) => {
+    const open = event.newState === "open";
+    opener.setAttribute("aria-expanded", String(open));
+    // Before it is painted, once it has a size.
+    if (open) requestAnimationFrame(follow);
+    // (Captured: what scrolls may be a box of the page.)
+    const listen = open ? "addEventListener" : "removeEventListener";
+    window[listen]("scroll", follow, true);
+    window[listen]("resize", follow);
+  });
+  // Closed: what the view held back meanwhile is drawn.
+  list.addEventListener("toggle", (event) => event.newState === "closed" && redrawIfStale());
+  // The arrows go from one item to the next, and from the button to the first or the last.
+  const box = el("div", { class: "menu" }, opener, list);
+  box.addEventListener("keydown", (event) => {
+    const step = { ArrowDown: 1, ArrowUp: -1 }[event.key];
+    if (!step || !list.matches(":popover-open")) return;
+    event.preventDefault();
+    const buttons = [...list.children];
+    const from = Math.max(buttons.indexOf(document.activeElement), step < 0 ? 0 : -1);
+    buttons.at((from + step) % buttons.length).focus();
+  });
   return box;
 }
 

@@ -1,9 +1,9 @@
-/* The documentation pages on GitHub Pages (packaging/docs-site.py): the colours of the
+/* The documentation pages on GitHub Pages (packaging/docs-site.py): the colors of the
    web page, light or dark as the system says, and the parts of GitHub's HTML they use
    (alerts, tables, code, heading permalinks). */
 
 /* ---------------------------
-     Colours
+     Colors
    --------------------------- */
 :root {
   color-scheme: light dark;
@@ -333,7 +333,7 @@ footer {
   border-left: 4px solid var(--border);
 }
 
-/* > [!NOTE] and the others: a bar of their colour and their title. */
+/* > [!NOTE] and the others: a bar of their color and their title. */
 .markdown-alert {
   margin: 1rem 0;
   padding: 0.5rem 1rem;

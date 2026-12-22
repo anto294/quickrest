@@ -430,6 +430,23 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
     }
     let parts = Arc::clone(&core.parts);
     if parts.store.broken().is_none() {
+        match parts.store.move_logins().await {
+            Ok(names) => {
+                for name in names {
+                    logs.add(
+                        SOURCE_QUICKREST,
+                        &format!("Storage \"{name}\": the login written in an address is kept among its secrets now"),
+                    );
+                }
+            }
+            Err(err) => logs.add(
+                SOURCE_QUICKREST,
+                &format!(
+                    "ERROR: {}",
+                    crate::declared::store_text("the login in a storage's address", &err)
+                ),
+            ),
+        }
         if let Err(err) = parts.store.write_rclone(&std::collections::BTreeSet::new()).await {
             logs.add(SOURCE_QUICKREST, &format!("ERROR: rclone.conf: {} ({})", err.text, err.code));
         }
@@ -518,6 +535,11 @@ mod tests {
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
         .collect();
+        // The configuration of an older QuickRest, with a login left in a storage's address.
+        std::fs::create_dir(&config).unwrap();
+        let older =
+            json!({"storages": [{"id": "rrrr0000", "name": "Rest", "kind": "rest", "location": "https://me:its-pw@b.lan/"}]});
+        std::fs::write(config.join(CONFIG_FILE), older.to_string()).unwrap();
         let logs = LogBuffer::new(500, false);
         // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
         let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
@@ -553,6 +575,9 @@ mod tests {
         assert!(!socket.exists());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
+        let moved = "Storage \"Rest\": the login written in an address is kept among its secrets now";
+        assert!(lines.iter().any(|l| l == moved), "{lines:?}");
+        assert!(!std::fs::read_to_string(config.join(CONFIG_FILE)).unwrap().contains("its-pw"));
         // An engine another user could change, or a path restic would split, refuses the start.
         let mut env = env;
         let open = dir.path().join("open");

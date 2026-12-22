@@ -6,7 +6,7 @@ use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, HOOK_TIMEOUT, OpError, OpResult, Operation, PathBuf, Plan,
     QUEUED, Redactor, Repo, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, code_of, config,
-    download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
+    config_mark, download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
 };
 
 impl Engine {
@@ -39,8 +39,7 @@ impl Engine {
         // Waits while a restore puts the plan's files back in place.
         let _files = self.files_shared(&plan.id, &op.cancel).await?;
         self.prepare_backup(op, &plan).await;
-        let health = self.store.vault().healthcheck_url(&plan.id).to_string();
-        self.ping(op, &health, "start", "").await;
+        self.ping_start(op).await;
         let result = async {
             if !plan.hooks.before.is_empty() {
                 self.start(op);
@@ -56,7 +55,6 @@ impl Engine {
             self.after_backup(op, &plan, &repo, &target).await
         }
         .await;
-        let log = || lock(&op.state).log.iter().cloned().collect::<Vec<_>>().join("\n");
         if let Err(err) = result {
             if !plan.hooks.failure.is_empty() {
                 op.phase("failure_hook");
@@ -79,7 +77,6 @@ impl Engine {
                     )
                     .await;
             }
-            self.ping(op, &health, "fail", &log()).await;
             return Err(err);
         }
         if !plan.hooks.after.is_empty() {
@@ -87,8 +84,6 @@ impl Engine {
             self.hook(op, &plan, &repo, &plan.hooks.after, "after", "", &op.cancel, HOOK_TIMEOUT)
                 .await?;
         }
-        let event = if op.status() == WARNING { "fail" } else { "success" };
-        self.ping(op, &health, event, &log()).await;
         Ok(())
     }
 
@@ -145,9 +140,10 @@ impl Engine {
                 let (_slot, _shared) = self
                     .slot_and_shared(BACKUP, &[&repo.storage], &[&repo.id], &op.cancel)
                     .await?;
+                let target = self.with_key_now(target, &repo.id);
                 self.start(op);
                 op.phase("backup");
-                self.backup_once(op, plan, repo, target, copy).await
+                self.backup_once(op, plan, repo, &target, copy).await
             }
             .await;
             match attempt {
@@ -456,8 +452,12 @@ impl Engine {
     }
 
     /// Retention on the repository, then copy to each replica and retention there; a replica's failure is a warning.
+    ///
+    /// A retention that fails is the end's failure, not the end: the snapshot of this backup is
+    /// there, and its copies are made first.
     pub(super) async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         let forget = plan.forget && !self.protect_snapshots;
+        let mut end = Ok(());
         if forget && self.keeps_all(repo).is_some() {
             self.log(
                 op,
@@ -466,11 +466,18 @@ impl Engine {
             );
         } else if forget {
             let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+            let target = self.with_key_now(target, &repo.id);
             op.phase("retention");
-            let removed = self.forget(op, plan, repo, target).await?;
-            op.summary(|s| {
-                s.insert("forgot".into(), json!(removed));
-            });
+            match self.forget(op, plan, repo, &target).await {
+                Ok(removed) => op.summary(|s| {
+                    s.insert("forgot".into(), json!(removed));
+                }),
+                Err(OpError::Cancelled) => return Err(OpError::Cancelled),
+                Err(err) => {
+                    self.log(op, &format!("Retention failed: {}", err.text()), SOURCE_RESTIC);
+                    end = Err(err);
+                }
+            }
         }
         self.save_config(op, repo, target).await?;
         self.measure(op, repo, target).await?;
@@ -502,6 +509,10 @@ impl Engine {
                             &op.cancel,
                         )
                         .await?;
+                    let (source, replica_target) = (
+                        self.with_key_now(target, &repo.id),
+                        self.with_key_now(&replica_target, &replica.id),
+                    );
                     let conflict: Vec<&String> = replica_target
                         .env
                         .iter()
@@ -519,12 +530,13 @@ impl Engine {
                         &replica_target,
                         &["copy".to_string(), format!("--tag={}", plan.tag())],
                         None,
-                        Some(target),
+                        Some(&source),
                     )
                     .await?;
                 }
                 if forget && self.keeps_all(&replica).is_none() {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;
+                    let replica_target = self.with_key_now(&replica_target, &replica.id);
                     self.forget(op, plan, &replica, &replica_target).await?;
                 }
                 self.save_config(op, &replica, &replica_target).await?;
@@ -547,7 +559,7 @@ impl Engine {
                 s.insert("replicas".into(), Value::Array(replicas));
             });
         }
-        Ok(())
+        end
     }
 
     /// The size of the repository after a backup (restic stats --mode raw-data, which reads the
@@ -558,7 +570,8 @@ impl Engine {
         op.phase("size");
         let found = {
             let _shared = self.shared(&[&repo.id], &op.cancel).await?;
-            self.restic.json(target, &["stats", "--mode=raw-data"], &op.cancel).await
+            let target = self.with_key_now(target, &repo.id);
+            self.restic.json(&target, &["stats", "--mode=raw-data"], &op.cancel).await
         };
         match found {
             Ok(data) => {
@@ -593,17 +606,19 @@ impl Engine {
     }
 
     /// Save the configuration bundle in a repository opened with the global key, when it changed
-    /// since the last one saved there, and keep the last CONFIG_KEEP. Only a cancel is an error;
-    /// a failure is a warning.
+    /// since the last one saved there or the key did, and keep the last CONFIG_KEEP. Only a
+    /// cancel is an error; a failure is a warning.
     pub(super) async fn save_config(&self, op: &Operation, repo: &Repo, target: &Target) -> OpResult<()> {
-        if repo.own_key {
+        // As it is now, not when the backup started: a key change may have given it another key.
+        let on_global = || self.store.config().repo(&repo.id).is_some_and(|r| !r.own_key);
+        if !on_global() {
             return Ok(());
         }
         let bundle = recovery::bundle(&self.store.config(), &self.store.vault(), &self.host);
         let fingerprint = bundle["fingerprint"].as_str().unwrap_or_default().to_string();
-        let key = format!("config_saved:{}", repo.id);
+        let mark = config_mark(&repo.id);
         let history = Arc::clone(&self.history);
-        let lookup = key.clone();
+        let lookup = mark.clone();
         let saved = tokio::task::spawn_blocking(move || history.get_meta(&lookup))
             .await
             .ok()
@@ -613,13 +628,18 @@ impl Engine {
             return Ok(());
         }
         op.phase("configuration");
-        let global_key = target.password.clone();
         let result = async {
-            let sealed = tokio::task::spawn_blocking(move || recovery::seal(&bundle, &global_key).to_string())
-                .await
-                .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
             {
                 let _shared = self.shared(&[&repo.id], &op.cancel).await?;
+                if !on_global() {
+                    return Ok(false);
+                }
+                // Sealed with the key that opens the repository: whoever has the one has the other.
+                let target = self.with_key_now(target, &repo.id);
+                let key = target.password.clone();
+                let sealed = tokio::task::spawn_blocking(move || recovery::seal(&bundle, &key).to_string())
+                    .await
+                    .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
                 let args = vec![
                     "backup".to_string(),
                     "--stdin".into(),
@@ -627,23 +647,32 @@ impl Engine {
                     format!("--tag={CONFIG_TAG}"),
                     format!("--host={}", self.host),
                 ];
-                let outcome = self.restic.run_input(target, &args, sealed.into_bytes(), &op.cancel).await?;
+                let outcome = self.restic.run_input(&target, &args, sealed.into_bytes(), &op.cancel).await?;
                 if outcome.exit_code != EXIT_OK {
                     return Err(OpError::failed(
                         &code_of(outcome.exit_code, "config_backup_failed"),
                         &outcome.error_text(),
                     ));
                 }
+                // Noted before the repository is let go: a key change that comes next takes the
+                // note away, and it must find it.
+                let history = Arc::clone(&self.history);
+                let stored = tokio::task::spawn_blocking(move || history.set_meta(&mark, &fingerprint)).await;
+                if !matches!(stored, Ok(Ok(()))) {
+                    self.logs
+                        .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
+                }
             }
             if self.keeps_all(repo).is_none() {
                 let _alone = self.exclusive(&repo.id, &op.cancel).await?;
+                let target = self.with_key_now(target, &repo.id);
                 let args = vec![
                     "forget".to_string(),
                     format!("--tag={CONFIG_TAG}"),
                     "--group-by=".into(),
                     format!("--keep-last={CONFIG_KEEP}"),
                 ];
-                let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+                let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
                 if outcome.exit_code != EXIT_OK {
                     return Err(OpError::failed(
                         &code_of(outcome.exit_code, "config_backup_failed"),
@@ -651,18 +680,14 @@ impl Engine {
                     ));
                 }
             }
-            Ok(())
+            Ok(true)
         }
         .await;
         match result {
-            Ok(()) => {
-                let history = Arc::clone(&self.history);
-                let stored = tokio::task::spawn_blocking(move || history.set_meta(&key, &fingerprint)).await;
-                if !matches!(stored, Ok(Ok(()))) {
-                    self.logs
-                        .add(SOURCE_RESTIC, &format!("#{} cannot note the configuration saved", op.id));
+            Ok(saved) => {
+                if saved {
+                    self.log(op, &format!("Configuration saved in {}", repo.name), SOURCE_RESTIC);
                 }
-                self.log(op, &format!("Configuration saved in {}", repo.name), SOURCE_RESTIC);
                 Ok(())
             }
             Err(OpError::Cancelled) => Err(OpError::Cancelled),

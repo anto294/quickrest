@@ -56,8 +56,11 @@ Every **protected operation** waits for another admin's approval before it runs:
 3. One of them **Approves** (with their own password) or **Denies** (with a note shown to who
    asked). Nobody approves their own request.
 4. Who asked runs it, **once, within an hour, exactly as shown**: the approval is bound to the
-   SHA-256 of that very request. If their one-time code was used when asking, they type a new
-   one; a person of single sign-on signs in again.
+   SHA-256 of that very request. The page does it by itself as soon as it is approved, as long
+   as it stays open: the box that waits may be left at the bottom of the page. If their
+   one-time code was used when asking, they type a new one in that box; a person of single
+   sign-on signs in again. With the page closed meanwhile, they ask for the very same thing
+   again within the hour.
 
 **Approvals** also lists the decisions of the last 7 days. Requests live in the gateway's
 memory only: a restart forgets those waiting.
