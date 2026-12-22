@@ -24,6 +24,12 @@ function cronNumber(text, max) {
   return /^\d{1,2}$/.test(text) && Number(text) <= max ? Number(text) : NaN;
 }
 
+// Whether "*/n" is every n of a whole: only when n divides it. "*/45" runs at minute 0 and at
+// minute 45, which no "every 45 minutes" says.
+function evenSteps(n, whole) {
+  return n > 0 && n < whole && whole % n === 0;
+}
+
 // The picker's state of an expression, or { mode: "cron" } when it has no simpler form.
 function parseSchedule(expression) {
   const text = (expression || "").trim().replace(/\s+/g, " ");
@@ -36,16 +42,16 @@ function parseSchedule(expression) {
   const minute = cronNumber(m, 59);
   // Every N minutes, all day or within hours a-b.
   const everyMinutes = /^\*\/(\d+)$/.exec(m);
-  if (everyMinutes && dom === "*" && dow === "*") {
+  if (everyMinutes && evenSteps(Number(everyMinutes[1]), 60) && dom === "*" && dow === "*") {
     const span = /^(\d+)-(\d+)$/.exec(h);
     if (h === "*") return { mode: "custom", kind: "minutes", every: Number(everyMinutes[1]), from: 0, to: 23 };
-    if (span) return { mode: "custom", kind: "minutes", every: Number(everyMinutes[1]), from: Number(span[1]), to: Number(span[2]) };
+    if (span && Number(span[1]) <= Number(span[2]) && Number(span[2]) < 24) return { mode: "custom", kind: "minutes", every: Number(everyMinutes[1]), from: Number(span[1]), to: Number(span[2]) };
     return raw;
   }
   if (Number.isNaN(minute)) return raw;
   // Every N hours.
   const everyHours = /^\*\/(\d+)$/.exec(h);
-  if (everyHours && dom === "*" && dow === "*") return { mode: "custom", kind: "hours", every: Number(everyHours[1]), minute };
+  if (everyHours && evenSteps(Number(everyHours[1]), 24) && dom === "*" && dow === "*") return { mode: "custom", kind: "hours", every: Number(everyHours[1]), minute };
   if (h === "*" && dom === "*" && dow === "*") return { mode: "custom", kind: "hours", every: 1, minute };
   const hours = h.split(",").map((x) => cronNumber(x, 23));
   if (hours.some(Number.isNaN)) return raw;
@@ -261,8 +267,10 @@ function schedulePicker(expression, allowOff = true, onchange = null) {
         );
       } else if (state.kind === "minutes") {
         const hours = Array.from({ length: 24 }, (_, h) => [h, clock(h, 0)]);
+        // One typed as cron and not offered (every 2 minutes) is in the list too.
+        const steps = [...new Set([...EVERY_MINUTES, state.every])].sort((a, b) => a - b);
         body.append(
-          field(t("schedule.every"), select(EVERY_MINUTES.map((n) => [n, t("schedule.n_minutes", { n })]), state.every, { onchange: (e) => {
+          field(t("schedule.every"), select(steps.map((n) => [n, t("schedule.n_minutes", { n })]), state.every, { onchange: (e) => {
             state.every = Number(e.target.value);
             changed();
           } })),

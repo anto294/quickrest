@@ -1185,3 +1185,21 @@ test("the retention says what restic would do to the snapshots there are", async
     await expect(panel.locator(".actual"), JSON.stringify(policy)).toContainText(`${kept} of 40 stay, ${40 - Number(kept)} removed.`);
   }
 });
+
+test("a schedule is said in words only when they are true", async ({ page }) => {
+  await logIn(page);
+  const said = await page.evaluate((list) => list.map((cron) => describeSchedule(cron)), ["*/15 * * * *", "*/2 * * * *", "*/45 * * * *", "*/7 8-18 * * *", "0 */6 * * *", "0 */5 * * *"]);
+  expect(said).toEqual(["Every 15 minutes", "Every 2 minutes", "Cron: */45 * * * *", "Cron: */7 8-18 * * *", "Every 6 hours, at minute 00", "Cron: 0 */5 * * *"]);
+  // The next runs are those of the expression as it is now, whichever answer comes last.
+  await page.route("**/api/v1/cron?*", async (route) => {
+    const late = new URL(route.request().url()).searchParams.get("expr") === "0 1 * * *";
+    if (late) await new Promise((resolve) => setTimeout(resolve, 800));
+    return route.fulfill({ json: { runs: [late ? 1_700_000_000 : 1_800_000_000] } });
+  });
+  const runs = await page.evaluate(async () => {
+    const list = document.createElement("ul");
+    await Promise.all([nextRuns("0 1 * * *", list), nextRuns("0 2 * * *", list)]);
+    return [...list.children].map((item) => item.textContent === when(1_800_000_000));
+  });
+  expect(runs).toEqual([true]);
+});
