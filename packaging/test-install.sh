@@ -104,11 +104,16 @@ check "the address has the machine's name without the command hostname" says "ht
 
 echo '# edited here' >> /etc/quickrest/env
 echo '{}' > /var/lib/quickrest/config.json
+check "the folder of what is restored is root's alone" mode_is 700 /srv/quickrest/restore
+chmod 2775 /srv/quickrest/restore
+rmdir /srv/quickrest/repositories
 install_it ok 1.1.0
 check "an update runs the new version" version_is 1.1.0
 check "...started" active
 check "...and says from which to which" says "1.0.0"
 check "an update keeps the settings" grep -q '^# edited here$' /etc/quickrest/env
+check "...and the mode the admin gave a folder" mode_is 2775 /srv/quickrest/restore
+check "...and makes again one that is gone, closed" mode_is 700 /srv/quickrest/repositories
 
 # A copy that fails halfway (a full disk) leaves the old version, running.
 mkdir "$work/full"

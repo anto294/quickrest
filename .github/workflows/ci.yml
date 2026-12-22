@@ -214,9 +214,13 @@ jobs:
           # second file, since the package does not hold /etc/quickrest/env.
           sudo grep -q '^FORCE_HTTPS=true$' /etc/quickrest/env
           echo '# edited here' | sudo tee -a /etc/quickrest/env >/dev/null
+          test "$(sudo stat -c %a /srv/quickrest/restore)" = 700
+          sudo chmod 0755 /srv/quickrest
+          sudo chmod 2775 /srv/quickrest/restore
           sudo apt-get install -y --reinstall "./$deb"
           sudo grep -q '^# edited here$' /etc/quickrest/env
           test "$(stat -c %a /etc/quickrest/env)" = 600
+          test "$(sudo stat -c %a /srv/quickrest/restore)" = 2775
           test -z "$(sudo find /etc/quickrest -name 'env.dpkg-*')"
           # ("! command" never ends a step: the shell's -e leaves a negated command alone.)
           conffiles=$(dpkg-query -W -f='${Conffiles}' quickrest)

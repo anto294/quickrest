@@ -13,7 +13,10 @@ fi
 # sample at the first install, and never again.
 [ -e /etc/quickrest/env ] || install -D -m 0600 /usr/share/quickrest/env.example /etc/quickrest/env
 chmod 0600 /etc/quickrest/env
-install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
+# Closed to the others when they are made; then the admin's, whose modes an update keeps.
+for folder in /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories; do
+    [ -d "$folder" ] || install -d -m 0700 "$folder"
+done
 # The log: root writes, the log readers' group (adm) reads, logrotate archives.
 install -d -m 0750 /var/log/quickrest
 getent group adm >/dev/null && chgrp adm /var/log/quickrest

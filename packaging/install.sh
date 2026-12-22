@@ -117,7 +117,10 @@ fi
 install -d -m 0755 "$ETC"
 [ -f "$ETC/env" ] || install -m 0600 "$HERE/env.example" "$ETC/env"
 chmod 0600 "$ETC/env"
-install -d -m 0700 /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories
+# Closed to the others when they are made; then the admin's, whose modes an update keeps.
+for folder in /srv/quickrest /srv/quickrest/restore /srv/quickrest/repositories; do
+    [ -d "$folder" ] || install -d -m 0700 "$folder"
+done
 # The log: root writes, the log readers' group (adm) reads, logrotate archives.
 install -d -m 0750 "$LOGS"
 getent group adm >/dev/null && chgrp adm "$LOGS"

@@ -26,7 +26,7 @@ the same.
 | `/etc/logrotate.d/quickrest` | root | daily rotation of the log file |
 | `/var/lib/quickrest/` | root, 0711 | the configuration folder (`CONFIG_DIR`) |
 | `/var/log/quickrest/quickrest.log` | root:adm, 0640 | the log file (`LOG_FILE`); archives in `/var/log/quickrest/archive` |
-| `/srv/quickrest/restore`, `/srv/quickrest/repositories` | root | the default `RESTORE_ROOTS` and `REPO_ROOTS` |
+| `/srv/quickrest/restore`, `/srv/quickrest/repositories` | root, 0700 when made | the default `RESTORE_ROOTS` and `REPO_ROOTS`: their owner and mode are yours to change, an update keeps them |
 
 The user `quickrest` (a system user without a home or shell) runs the gateway.
 
