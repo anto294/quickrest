@@ -169,8 +169,8 @@ pub struct LogBuffer {
     echo: Option<SyncSender<(String, String)>>,
     /// Lines that did not fit the queue since the last one that did.
     dropped: Mutex<u64>,
-    /// The queue of the audit's syslog server (time, text), when AUDIT_SYSLOG is set.
-    audit: std::sync::OnceLock<SyncSender<(String, String)>>,
+    /// The queue of the audit's syslog server, when AUDIT_SYSLOG is set.
+    audit: std::sync::OnceLock<crate::syslog::Queue>,
 }
 
 // ---------------------------
@@ -212,7 +212,7 @@ impl LogBuffer {
     }
 
     /// Send each line of the audit to queue too (a syslog server), from now on.
-    pub fn forward_audit(&self, queue: SyncSender<(String, String)>) {
+    pub fn forward_audit(&self, queue: crate::syslog::Queue) {
         let _ = self.audit.set(queue);
     }
 
@@ -248,8 +248,7 @@ impl LogBuffer {
         if source == crate::consts::SOURCE_AUDIT
             && let Some(queue) = self.audit.get()
         {
-            // A full queue: the syslog thread counts what it could not send, not this.
-            let _ = queue.try_send((time.clone(), text.to_string()));
+            queue.send(&time, text);
         }
         if let Some(sender) = &self.echo {
             let mut dropped = lock(&self.dropped);
@@ -759,12 +758,12 @@ mod tests {
         echoed.add("x", "to stdout");
         assert_eq!(echoed.since(0).len(), 1);
         // Only the audit goes to the syslog queue, from when it is set.
-        let (queue, sent) = std::sync::mpsc::sync_channel(4);
+        let (queue, sent) = crate::syslog::Queue::new(4);
         logs.add(crate::consts::SOURCE_AUDIT, "before");
         logs.forward_audit(queue);
         logs.add("x", "not audit");
         logs.add(crate::consts::SOURCE_AUDIT, "PUT /x: 200 ");
-        let got: Vec<String> = sent.try_iter().map(|(_, text)| text).collect();
+        let got: Vec<String> = sent.try_iter().map(|line| line.text).collect();
         assert_eq!(got, vec!["PUT /x: 200"]);
     }
 

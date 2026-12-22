@@ -141,8 +141,17 @@ With `AUDIT_SYSLOG`, every line of the audit log is also sent to a syslog server
 | `tls://host:6514` | TLS (RFC 5425), framed the same way, the server's certificate checked against the system's authorities |
 
 Each line names who (a person, `token:<name>`, or QuickRest itself), what, and from which
-address. A thread of its own sends them, so a slow or absent server never holds QuickRest up:
-lines that could not be sent are counted, and the next message says how many.
+address. A thread of its own sends them, so a slow or absent server never holds QuickRest up.
+Lines are not kept for later: those that could not be sent are counted, and the next message
+that goes ends with how many (`(3 earlier audit lines could not be sent)`).
+
+The log (Activity → Log, or the journal) says when the server cannot be reached and why, and,
+over TCP and TLS, when it takes the audit again and how many lines were lost. QuickRest tries
+again with the next line, 30 seconds after a failure or later.
+
+What no sender can tell: over UDP, whether a line arrived; over TCP and TLS, a line sent at
+the very moment the server stops, since syslog has no receipt. A server restarted between two
+lines is noticed, and the next one goes over a new connection.
 
 ## The configuration in git
 

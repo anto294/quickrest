@@ -117,6 +117,7 @@ Two kinds of default appear below:
 | Lists of files, changes of a comparison | the first 5,000 entries |
 | Snapshots read again from outside | within 6 hours, or at once with Read again |
 | A notification | 10 seconds; a health check ping's body up to 10,000 characters |
+| The audit sent to a syslog server | 8,192 bytes a line; up to 1,000 lines wait; a server that cannot be reached is tried again after 30 seconds |
 | Test of a storage reached through rclone | the connection given up after 20 seconds; the whole test after a minute |
 | Test of a REST server | the connection given up after 20 seconds; then 10 seconds for the TLS handshake (https) and 15 for the check of deletions |
 | Missed runs made up | within a day |

@@ -169,7 +169,8 @@ changes made", or in the journal.
 To keep it outside this machine (a SIEM), set `AUDIT_SYSLOG`: every audit line is also sent
 to a syslog server in RFC 5424, over `udp://host:514`, `tcp://host:601` or
 `tls://host:6514` (the server's certificate checked against the system's authorities). Whoever
-takes this machine cannot erase what was already sent.
+takes this machine cannot erase what was already sent. The log says when that server cannot be
+reached ([what happens to the lines meanwhile](../reference/integrations.md#audit-to-syslog)).
 
 ## Log files
 

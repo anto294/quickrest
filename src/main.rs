@@ -4,7 +4,7 @@ use std::io::Write as _;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use quickrest::consts::{Env, VERSION, env_text};
+use quickrest::consts::{Env, SOURCE_QUICKREST, VERSION, env_text};
 use quickrest::procs::LogBuffer;
 use quickrest::{core, gateway};
 use tokio::signal::unix::{SignalKind, signal};
@@ -177,7 +177,13 @@ async fn run_core(env: &Env, stop: CancellationToken) -> Result<(), String> {
     let program = std::env::current_exe().map_err(|err| format!("cannot find this program: {err}"))?;
     let logs = LogBuffer::standard(log_file(env)?);
     if let Some(destination) = audit_syslog(env)? {
-        logs.forward_audit(quickrest::syslog::start(destination));
+        // Weak: the log holds the queue of the thread that says this.
+        let log = Arc::downgrade(&logs);
+        logs.forward_audit(quickrest::syslog::start(destination, move |text| {
+            if let Some(logs) = log.upgrade() {
+                logs.add(SOURCE_QUICKREST, text);
+            }
+        }));
     }
     let core = core::build(env, &logs, &program).await?;
     core::serve(core, stop).await
