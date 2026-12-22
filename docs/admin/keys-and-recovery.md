@@ -57,7 +57,7 @@ restic by hand.
 
 ## Recovery kit
 
-**Settings → Keys and recovery → Recovery kit → Save the recovery kit** (password again): one
+**Settings → Keys and recovery → Recovery kit → Show the recovery kit** (password again): one
 sheet with the global key, the own key and recovery key of each repository, and each storage
 with its secret options. With it, the backups can be read without this install.
 

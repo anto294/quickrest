@@ -88,7 +88,7 @@ Everything else (maintenance, retries, hooks, filters, copies to a second storag
 
 ## 7. Save the recovery kit
 
-**Settings → Keys and recovery → Recovery kit → Save the recovery kit.** It asks for your
+**Settings → Keys and recovery → Recovery kit → Show the recovery kit.** It asks for your
 password again, then shows every key, repository and storage on one sheet. Download or print
 it, keep it offline (or in a password manager), then click **I saved it**. The page warns
 when the saved kit gets out of date (a key, repository or storage changed).
