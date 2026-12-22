@@ -132,8 +132,15 @@ fn numbers_as_python_prints_them() {
     assert_eq!(g15(f64::INFINITY), "+Inf");
     assert_eq!(g15(f64::NEG_INFINITY), "-Inf");
     assert_eq!(labels(&[("a", "x\"y\\\n")]), "{a=\"x\\\"y\\\\\\n\"}");
-    assert_eq!(download_name("/a/b c.txt", ""), "b_c.txt");
-    assert_eq!(download_name("/", "zip"), "snapshot.zip");
+    let names = |plain: &str, own: &str| (plain.to_string(), own.to_string());
+    assert_eq!(download_name("/a/b c.txt", ""), names("b_c.txt", "b c.txt"));
+    assert_eq!(download_name("/", "zip"), names("snapshot.zip", "snapshot.zip"));
+    assert_eq!(download_name("/a/perché.txt", ""), names("perch_.txt", "perché.txt"));
+    // No other name than the one read: a mark that turns the direction, a line, a drive.
+    assert_eq!(
+        download_name("/a/x\u{202e}gnp.\nC:\"y", "tar"),
+        names("x_gnp._C__y.tar", "x_gnp._C__y.tar")
+    );
 }
 
 #[test]

@@ -284,25 +284,22 @@ pub(super) async fn get_diff(
 // ---------------------------
 //   download_name
 // ---------------------------
-/// The file name of a download: the last part of path, in safe characters.
-pub(super) fn download_name(path: &str, archive: &str) -> String {
+/// The file name of a download, the last part of path: in plain ASCII, for what reads no other,
+/// and as it is but for what no name of a file may hold on some system.
+pub(super) fn download_name(path: &str, archive: &str) -> (String, String) {
     let last = path.rsplit('/').find(|p| !p.is_empty()).unwrap_or("snapshot");
-    let base: String = last
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || "._-".contains(c) {
-                c
-            } else {
-                '_'
-            }
-        })
-        .take(100)
-        .collect();
-    if archive.is_empty() {
-        base
-    } else {
-        format!("{base}.{archive}")
-    }
+    let of = |keep: &dyn Fn(char) -> bool| {
+        let base: String = last.chars().map(|c| if keep(c) { c } else { '_' }).take(100).collect();
+        if archive.is_empty() {
+            base
+        } else {
+            format!("{base}.{archive}")
+        }
+    };
+    let ascii = |c: char| c.is_ascii_alphanumeric() || "._-".contains(c);
+    // What a file system or a shell of some system reads as more than a name is not kept.
+    let own = |c: char| crate::text::printable(c.encode_utf8(&mut [0; 4])) && !"\\/:*?\"<>|".contains(c);
+    (of(&ascii), of(&own))
 }
 
 // ---------------------------
@@ -399,9 +396,9 @@ pub(super) async fn get_download(
             }
         },
     );
-    let name = download_name(&path, &archive);
+    let (plain, name) = download_name(&path, &archive);
     let disposition = format!(
-        "attachment; filename=\"{name}\"; filename*=UTF-8''{}",
+        "attachment; filename=\"{plain}\"; filename*=UTF-8''{}",
         utf8_percent_encode(&name, NON_ALPHANUMERIC)
     );
     let mut headers = HeaderMap::new();
