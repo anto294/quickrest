@@ -12,7 +12,7 @@ set -eu
 
 here=$(cd "$(dirname "$0")" && pwd)
 [ "$(id -u)" -eq 0 ] || { echo "run as root" >&2; exit 1; }
-for path in /opt/quickrest /usr/bin/quickrest /etc/quickrest /var/lib/quickrest; do
+for path in /opt/quickrest /usr/bin/quickrest /etc/quickrest /var/lib/quickrest /srv/quickrest; do
     [ ! -e "$path" ] || { echo "$path is there: this test is for a machine without QuickRest" >&2; exit 1; }
 done
 work=$(mktemp -d)
@@ -204,6 +204,10 @@ check "a first start after another says its own setup code" says "code-of-1.1.1"
 said=$("$work/1.1.0/install.sh" --purge 2>&1) || true
 check "--purge removes settings, data and the user" not test -e /etc/quickrest -o -e /var/lib/quickrest
 check "...the user" not getent passwd quickrest
+# What was restored and the repositories stay; here they are empty, and go with the test, so
+# that the next one on this machine finds what a new install makes.
+check "...and keeps what was restored and the repositories" \
+    rmdir /srv/quickrest/restore /srv/quickrest/repositories /srv/quickrest
 
 # Without systemd running (a plain container, WSL without it) nothing is touched.
 sed "s|/run/systemd/system|$work/no-systemd|" "$here/install.sh" > "$work/1.1.0/install.sh"
