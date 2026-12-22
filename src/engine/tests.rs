@@ -1592,8 +1592,12 @@ async fn a_lost_key_is_replaced_through_the_recovery_key() {
     assert!(key_opens(&engine, &repo, "last-key-12345").await);
     // On the global key, which opens it no longer: asked for again, it is not taken for good
     // unseen, and is put back in the repository.
+    let (global, last) = {
+        let vault = store.vault();
+        (vault.global_password().to_string(), vault.repo_password(&repo).to_string())
+    };
     store.set_repo_key(&repo, None).await.unwrap();
-    take_key_out(&engine, &repo, "global-key-123", "last-key-12345").await;
+    take_key_out(&engine, &repo, &global, &last).await;
     assert!(!key_opens(&engine, &repo, "global-key-123").await);
     let report = keys::change_repo(&engine, &repo, true, None).await.unwrap();
     assert_eq!(report["repos"][0], json!({"repo": repo, "ok": true, "code": ""}));
