@@ -47,8 +47,11 @@ const MAX_SHOWN: usize = 64 * 1024;
 const MAX_REASON: usize = 300;
 /// The letters of an ID.
 const ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
-/// The fields of a body shown masked: their names hold one of these.
+/// The fields of a body shown masked: their names hold one of these. The addresses of the
+/// notifications and of a health check are secrets too: whoever has one can write there.
 const SECRET_FIELDS: &[&str] = &[
+    "notify_url",
+    "healthcheck_url",
     "pass",
     "secret",
     "token",
@@ -510,6 +513,8 @@ mod tests {
             "keys": {"ab12cd34": "repo-key", "more": ["other-key"]},
             "login": {"user": "admin", "sas_url": "https://x/?sig=1", "port": 22},
             "address": "http://nas.lan/",
+            "notify_url": "https://ntfy.sh/my-topic",
+            "plans": [{"healthcheck_url": "https://hc-ping.com/my-check"}],
         });
         let shown = masked(&body, "", false);
         assert_eq!(shown["key"], "••••••");
@@ -519,6 +524,9 @@ mod tests {
         assert_eq!(shown["login"]["user"], "••••••");
         assert_eq!(shown["login"]["port"], 22);
         assert_eq!(shown["address"], "http://nas.lan/");
+        // Addresses that are secrets: the page itself never gives them back.
+        assert_eq!(shown["notify_url"], "••••••");
+        assert_eq!(shown["plans"][0]["healthcheck_url"], "••••••");
     }
 
     /// The main account renamed is still the one who asked.
