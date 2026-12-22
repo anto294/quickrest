@@ -56,7 +56,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An update of the package turned on again the watch for updates asked from the page (`quickrest-update.path`), when an admin had turned it off. It now stays as it was left.
 - Where QuickRest's repository is turned off (`enabled=0`, `Enabled: no`), the page no longer offers to update from it.
 - An email with a long subject, or to many addresses, had header lines longer than the standard allows, which some servers refuse or cut; and a server that answers that it forwards the mail (251) was taken as refusing it.
-- A file downloaded from a backup lost the accents and the spaces of its name: it now keeps them, where the browser can.
+- A file downloaded from a backup lost the accents and the spaces of its name: it now keeps them, where the browser can. One with a name of more than 100 characters lost its end too, and with it what kind of file it is (`.pdf`): the name now stays whole.
 - `install.sh` interrupted halfway (Ctrl+C) could leave the new files it had put beside the old ones. It now takes them away.
 - A person named `.` or `..` could be added and then neither changed nor removed. Such names are refused.
 - Settings sent through the API or the configuration file without `max_concurrent` allowed one heavy operation at a time, where the reference says 4.
