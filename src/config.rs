@@ -349,6 +349,28 @@ pub fn maintenance_address_problem(address: &str) -> Option<&'static str> {
 }
 
 // ---------------------------
+//   login_in_address
+// ---------------------------
+/// The address of a REST server without the login written in it (https://user:password@host/),
+/// and that login as the secrets of REST_ENV that say the same. None when there is none, or
+/// when it cannot be kept as a secret.
+pub fn login_in_address(location: &str) -> Option<(String, BTreeMap<String, String>)> {
+    let mut url = http_url(location)?;
+    let written = [url.username(), url.password().unwrap_or_default()];
+    let mut login = BTreeMap::new();
+    for (name, text) in REST_ENV.iter().zip(written).filter(|(_, text)| !text.is_empty()) {
+        let text = percent_encoding::percent_decode_str(text).decode_utf8().ok()?;
+        login.insert((*name).to_string(), text.into_owned());
+    }
+    if login.is_empty() || !login.values().all(|text| check_secret(text)) {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some((url.into(), login))
+}
+
+// ---------------------------
 //   check_location
 // ---------------------------
 /// The code of what is wrong with where a local or REST storage is, or None.
@@ -2491,6 +2513,44 @@ mod tests {
         assert!(within("/etc", &["/"]));
         let env: Env = [("BACKUP_ROOTS".to_string(), "/a".to_string())].into_iter().collect();
         assert_eq!(Roots::from_env(&env), roots(&["/a"], &[], &[]));
+    }
+
+    #[test]
+    fn a_login_in_an_address_is_taken_out() {
+        let secrets = |user: &str, password: &str| {
+            let given = REST_ENV.iter().zip([user, password]);
+            given
+                .filter(|(_, text)| !text.is_empty())
+                .map(|(name, text)| ((*name).to_string(), text.to_string()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        for (address, bare, login) in [
+            (
+                "https://me:pw@nas.lan:8000/x/",
+                "https://nas.lan:8000/x/",
+                secrets("me", "pw"),
+            ),
+            ("http://me@nas.lan/", "http://nas.lan/", secrets("me", "")),
+            ("http://:pw@nas.lan/", "http://nas.lan/", secrets("", "pw")),
+            (
+                "https://a%40b:p%3Aw%2F1@[fd00::2]/",
+                "https://[fd00::2]/",
+                secrets("a@b", "p:w/1"),
+            ),
+        ] {
+            assert_eq!(login_in_address(address), Some((bare.to_string(), login)), "{address}");
+            assert_eq!(login_in_address(bare), None);
+        }
+        // Nothing that could not be a secret (a line break, bytes that are no text) is taken.
+        for address in [
+            "https://nas.lan/me:pw@x",
+            "https://me:p%0Aw@nas.lan/",
+            "https://me:%ff@nas.lan/",
+            "me:pw@nas.lan",
+            "",
+        ] {
+            assert_eq!(login_in_address(address), None, "{address}");
+        }
     }
 
     #[test]

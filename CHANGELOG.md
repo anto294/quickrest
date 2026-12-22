@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Security
 
+- **The login of a REST server written in the storage's address was shown to everyone who logs in.** restic takes an address such as `https://user:password@host:8000/`, and QuickRest kept it as it was given: in `config.json`, which is meant to hold no secret, and in what the page and the API show to every person who logs in, viewers included, and to API tokens. The login is now taken out of the address and kept among the secrets, as one typed in its own two fields, however the storage comes in: the page, the API, the configuration file, a configuration brought back. For the storages already there it happens at the first start after the update, and the log says so. If a login was written that way and others can log in to this QuickRest, change it on the server.
 - Logins given up while their password was being checked no longer count for nothing. A check takes 128 MiB of memory and they go one at a time, but a client that closed the connection gave its turn to the next while its check went on: 24 of them at once took 1.2 GiB in a test, and no wrong password was counted nor written in the log. A check now keeps its turn until it ends, and is counted and logged, whatever becomes of who asked.
 
 ### Added

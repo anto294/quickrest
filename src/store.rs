@@ -466,10 +466,16 @@ impl Store {
 
     /// Write the vault, then config.json, the storages' certificates, then (when storages changed)
     /// rclone.conf; then the new state is in force.
-    async fn save(&self, config: Config, change: Change, remotes_changed: Option<BTreeSet<String>>) -> Result<(), StoreError> {
+    async fn save(
+        &self,
+        mut config: Config,
+        mut change: Change,
+        remotes_changed: Option<BTreeSet<String>>,
+    ) -> Result<(), StoreError> {
         if self.broken().is_some() {
             return Err(StoreError::Broken);
         }
+        keep_logins_apart(&mut config, &mut change);
         let mut vault = self.vault();
         if !change.is_empty() {
             vault = tokio::task::spawn_blocking(move || vault.apply(&change).map(|()| vault))
@@ -496,6 +502,23 @@ impl Store {
             self.write_rclone(&changed).await.map_err(StoreError::Rclone)?;
         }
         Ok(())
+    }
+
+    /// Take the logins out of the addresses of the storages saved by a QuickRest that left them
+    /// there (up to 0.3.9), at start: the names of those storages.
+    pub async fn move_logins(&self) -> Result<Vec<String>, StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let config = self.config();
+        let found: Vec<String> = config
+            .storages
+            .iter()
+            .filter(|s| s.kind == "rest" && config::login_in_address(&s.location).is_some())
+            .map(|s| s.name.clone())
+            .collect();
+        if !found.is_empty() {
+            self.save((*config).clone(), Change::default(), None).await?;
+        }
+        Ok(found)
     }
 
     /// Write rclone.conf from the rclone storages now (also at start).
@@ -583,7 +606,8 @@ impl Store {
             BTreeSet::new()
         };
         self.save(next, change, Some(changed)).await?;
-        Ok(storage)
+        // As it is kept: a login in its address is among its secrets now.
+        Ok(self.config().storage(&storage.id).cloned().unwrap_or(storage))
     }
 
     /// Remove a storage; refused while a plan uses it, for a repository or as the storage it
@@ -1218,6 +1242,40 @@ fn brought_secrets_problems(config: &Config, secrets: &Value) -> Vec<Problem> {
 }
 
 // ---------------------------
+//   keep_logins_apart
+// ---------------------------
+/// The login written in the address of a REST server goes where logins are kept: in the vault,
+/// out of config.json and of what everyone who logs in reads. It wins over the one saved, as it
+/// does for restic, not over one typed apart in the same change.
+fn keep_logins_apart(config: &mut Config, change: &mut Change) {
+    let mut moved = false;
+    for storage in config.storages.iter_mut().filter(|s| s.kind == "rest") {
+        let Some((location, login)) = config::login_in_address(&storage.location) else {
+            continue;
+        };
+        moved = true;
+        storage.location = location;
+        let secrets = change.storages.entry(storage.id.clone()).or_default();
+        for (name, value) in login {
+            if !storage.secret_names.contains(&name) {
+                storage.secret_names.push(name.clone());
+                storage.secret_names.sort();
+            }
+            if let Some(keep) = secrets.keep.as_mut().filter(|keep| !keep.contains(&name)) {
+                keep.push(name.clone());
+            }
+            let typed = secrets.values.get(&name).and_then(Option::as_deref).unwrap_or_default();
+            if typed.is_empty() {
+                secrets.values.insert(name, Some(value));
+            }
+        }
+    }
+    if moved {
+        config.derive();
+    }
+}
+
+// ---------------------------
 //   secret_values
 // ---------------------------
 /// The secret values of a storage's document ("secrets": name -> value, null keeps the saved
@@ -1782,6 +1840,62 @@ pub mod tests {
         with_password["email_password"] = json!("");
         store.save_settings(&with_password).await.unwrap();
         assert_eq!(store.vault().email_password(), "");
+    }
+    /// A login typed inside the address of a REST server is kept as logins are: config.json and
+    /// the page, which everyone who logs in reads, say only the address.
+    #[tokio::test]
+    async fn a_login_in_a_rest_address_goes_among_the_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let with_login = "https://me:first-pw@b.lan:8000/";
+        let made = store
+            .save_storage(None, &json!({"name": "Rest", "kind": "rest", "location": with_login}))
+            .await
+            .unwrap();
+        assert_eq!(made.location, "https://b.lan:8000/");
+        assert_eq!(made.secret_names, ["RESTIC_REST_PASSWORD", "RESTIC_REST_USERNAME"]);
+        let plan = plan_on(&store, dir.path(), &made.id, "docs", json!({})).await;
+        // What restic is given; and no password where it can be read.
+        let given = |password: &str| {
+            let target = store.target(store.config().repo(&plan.id).unwrap(), None).unwrap();
+            assert_eq!(target.url, "rest:https://b.lan:8000/docs");
+            assert_eq!(target.env["RESTIC_REST_USERNAME"], "me");
+            assert_eq!(target.env["RESTIC_REST_PASSWORD"], password);
+            let seen = store.public().to_string() + &std::fs::read_to_string(&store.path).unwrap();
+            assert!(!seen.contains(password), "{seen}");
+        };
+        given("first-pw");
+        // The address' login wins over the one saved, as it does for restic, not over one typed apart.
+        for (secrets, password) in [
+            (
+                json!({"RESTIC_REST_USERNAME": null, "RESTIC_REST_PASSWORD": null}),
+                "second-pw",
+            ),
+            (
+                json!({"RESTIC_REST_USERNAME": null, "RESTIC_REST_PASSWORD": "typed-apart"}),
+                "typed-apart",
+            ),
+        ] {
+            let data =
+                json!({"name": "Rest", "kind": "rest", "location": "https://me:second-pw@b.lan:8000/", "secrets": secrets});
+            store.save_storage(Some(&made.id), &data).await.unwrap();
+            given(password);
+        }
+        // Left there by an older QuickRest, or brought in with a state of one.
+        let older = |config: &mut Config| {
+            config.storages[0].location = with_login.into();
+            config.storages[0].secret_names.clear();
+            config.derive();
+        };
+        store.edit_config(older);
+        assert_eq!(store.move_logins().await.unwrap(), ["Rest"]);
+        given("first-pw");
+        assert!(store.move_logins().await.unwrap().is_empty());
+        store.edit_config(older);
+        let state = store.state_document("h", "manual");
+        assert!(state["config"].to_string().contains("first-pw"));
+        store.replace_state(&state).await.unwrap();
+        given("first-pw");
     }
 
     /// A state or a copy brought in with a secret of more than one line is refused whole: a

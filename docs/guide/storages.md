@@ -28,7 +28,9 @@ form or the API sends.
 3. Fill in the connection:
    - **Local folder**: the folder, inside `REPO_ROOTS` (the page lists them).
    - **REST server**: its address, for example `https://backup.example.com:8000/`, and its
-     username and password if it asks for them.
+     username and password if it asks for them. A login written in the address, as restic
+     takes it (`https://user:password@backup.example.com:8000/`), is moved to those two fields
+     when the storage is saved: everyone who logs in can read an address.
    - **A provider**: its fields. Secret fields (passwords, keys, tokens) are **write only**:
      once saved they are never sent back, and leaving one empty when editing keeps it. A
      secret goes on one line, but two kinds are pasted as they are, on their lines: an SFTP

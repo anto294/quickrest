@@ -648,6 +648,26 @@ fn review_storages(
             data.insert("secret_names".into(), json!(read.keys().collect::<Vec<_>>()));
             data.insert("secrets".into(), Value::Object(read));
         }
+        // A login in the address of a REST server is kept among the secrets (store.rs): it is
+        // compared as it is kept, so that the same file again changes nothing.
+        let rest = item.get("kind").and_then(Value::as_str) == Some("rest");
+        let address = item.get("location").and_then(Value::as_str).filter(|_| rest).map(str::trim);
+        if let Some((location, login)) = address.and_then(config::login_in_address) {
+            data.insert("location".into(), json!(location));
+            let mut given = data.get("secrets").and_then(Value::as_object).cloned().unwrap_or_default();
+            for (key, text) in login {
+                if given.get(&key).and_then(Value::as_str).is_some_and(|typed| !typed.is_empty()) {
+                    continue;
+                }
+                let saved = vault.and_then(|v| v.storage_secrets(&id, std::slice::from_ref(&key)).remove(&key));
+                if saved.as_ref() != Some(&text) {
+                    secret_changes.push(format!("secrets.{key}: changed"));
+                }
+                given.insert(key, Value::String(text));
+            }
+            data.insert("secret_names".into(), json!(given.keys().collect::<Vec<_>>()));
+            data.insert("secrets".into(), Value::Object(given));
+        }
         let data = Value::Object(data);
         let mut storage = match config::storage_from_json(&data, &id, roots) {
             Ok(storage) => storage,
@@ -805,7 +825,7 @@ fn review_plans(
 //   store_text
 // ---------------------------
 /// A failed save in words.
-fn store_text(at: &str, err: &StoreError) -> String {
+pub(crate) fn store_text(at: &str, err: &StoreError) -> String {
     match err {
         StoreError::Invalid(_, code, problems) if problems.is_empty() => format!("{at}: {code}"),
         StoreError::Invalid(_, _, problems) => problems.iter().map(|p| problem_text(at, p)).collect::<Vec<_>>().join("; "),
@@ -1482,5 +1502,39 @@ mod tests {
         store.save_storage(None, data).await.unwrap();
         let again = look();
         assert!(again.problems.is_empty() && again.steps.is_empty(), "{:?}", again.changes);
+    }
+
+    /// A login written in the address of a REST server is taken among the secrets, and the same
+    /// file again changes nothing.
+    #[tokio::test]
+    async fn a_login_in_an_address_is_taken_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let look = |password: &str| {
+            let text = format!(
+                "version: 1\nstorages:\n  - name: Rest\n    kind: rest\n    location: \"https://me:{password}@nas.example:8000/\"\n"
+            );
+            review(
+                &parse(&text).unwrap(),
+                &Secrets::default(),
+                &store.config(),
+                Some(&store.vault()),
+                Some(&store.roots),
+            )
+        };
+        let first = look("pw-one");
+        let Some(Step::Storage { id: None, data }) = first.steps.first() else {
+            panic!("{:?}", first.problems);
+        };
+        store.save_storage(None, data).await.unwrap();
+        let again = look("pw-one");
+        assert!(again.problems.is_empty() && again.steps.is_empty(), "{:?}", again.changes);
+        let changed = look("pw-two");
+        assert_eq!(changed.changes, ["~ storage Rest: secrets.RESTIC_REST_PASSWORD: changed"]);
+        let Some(Step::Storage { id: Some(id), data }) = changed.steps.first() else {
+            panic!("{:?}", changed.steps);
+        };
+        store.save_storage(Some(id), data).await.unwrap();
+        assert!(look("pw-two").steps.is_empty());
     }
 }
