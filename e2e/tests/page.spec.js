@@ -1201,6 +1201,24 @@ test("the first setup says how long a password may be", async ({ page }) => {
   await expect(page.locator("#login-error")).toHaveText("A password has between 8 and 256 characters.");
 });
 
+test("the notice that snapshots wait to be deleted does not show over their list", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.deletions = { waiting: 2, next: Math.floor(Date.now() / 1000) + 3600 };
+  });
+  await logIn(page);
+  await page.goto("/#/settings/general");
+  // Among the alerts under the bell, which open by themselves for a new one, over the menu on a phone.
+  const notice = page.locator("#banners").getByText("2 snapshots wait to be deleted");
+  await expect(notice).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(notice).toBeHidden();
+  const parts = page.locator(".settings-menu");
+  await parts.getByRole("button", { name: "Safeguards", exact: true }).click();
+  await expect(notice).toHaveCount(0);
+  await parts.getByRole("button", { name: "General", exact: true }).click();
+  await expect(notice).toHaveCount(1);
+});
+
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
   // 40 daily snapshots; how many stay is what the engine itself answers for these policies
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and

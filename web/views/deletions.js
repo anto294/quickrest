@@ -1,6 +1,6 @@
 "use strict";
 
-// Delayed deletions. With a delay set (Settings, General; or DELETE_DELAY_HOURS), a
+// Delayed deletions. With a delay set (Settings, Safeguards; or DELETE_DELAY_HOURS), a
 // deletion of snapshots chosen in the page, and each snapshot a plan's retention would
 // remove, waits that many hours: a notification says so, and anyone who may run the plan's
 // operations keeps the snapshot from here, or from the plan's list of snapshots. Shortening
@@ -134,13 +134,14 @@ async function saveDelay(hours, root, error) {
 //   Banner
 // ---------------------------
 
-// Under the bell, for whoever may keep them: snapshots wait to be deleted.
+// Under the bell, for whoever may keep them: snapshots wait to be deleted. Not where they are
+// listed (the address, not the route: another part of the settings changes only that).
 function deletionsBanner() {
   const waiting = (STATE.status && STATE.status.deletions) || {};
   const banners = document.getElementById("banners");
   const old = banners.querySelector("[data-deletions]");
   if (old) old.remove();
-  if (!waiting.waiting || !can("run") || (STATE.route.name === "settings" && STATE.route.id === "general")) return;
+  if (!waiting.waiting || !can("run") || pageOf(location.hash) === "settings/safeguards") return;
   const text = t("deletions.banner", { count: waiting.waiting, time: when(waiting.next) });
   const node = banner("info", text, can("admin") ? button(t("action.open"), () => go("settings/safeguards"), "secondary small") : null);
   node.dataset.deletions = "";
