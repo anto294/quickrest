@@ -512,7 +512,7 @@ impl Store {
         let found: Vec<String> = config
             .storages
             .iter()
-            .filter(|s| !config::take_logins(&mut (*s).clone()).is_empty())
+            .filter(|s| config::take_logins(&mut (*s).clone()).is_some())
             .map(|s| s.name.clone())
             .collect();
         if !found.is_empty() {
@@ -1272,17 +1272,20 @@ fn brought_secrets_problems(config: &Config, secrets: &Value) -> Vec<Problem> {
 // ---------------------------
 //   keep_logins_apart
 // ---------------------------
-/// The login written in the address of a REST server, or of a proxy, goes where logins are kept:
-/// in the vault, out of config.json and of what everyone who logs in reads. It wins over the one
-/// saved, as it does for restic, not over one typed apart in the same change.
+/// The login written in the address of a REST or WebDAV server, or of a proxy, goes where logins
+/// are kept: in the vault, out of config.json and of what everyone who logs in reads. That of a
+/// REST server wins over the one saved, as it does for restic, not over one typed apart in the
+/// same change; of a WebDAV server, see config::take_logins.
 fn keep_logins_apart(config: &mut Config, change: &mut Change) {
     let mut moved = false;
     for storage in &mut config.storages {
-        let login = config::take_logins(storage);
+        let Some(login) = config::take_logins(storage) else {
+            continue;
+        };
+        moved = true;
         if login.is_empty() {
             continue;
         }
-        moved = true;
         let secrets = change.storages.entry(storage.id.clone()).or_default();
         for (name, value) in login {
             if !storage.secret_names.contains(&name) {
@@ -1969,6 +1972,62 @@ pub mod tests {
         store.write_rclone(&BTreeSet::new()).await.unwrap();
         assert!(!clear().contains("proxy-pw") && written().contains(with_login));
         assert!(store.move_logins().await.unwrap().is_empty());
+    }
+
+    /// The login in the address of a WebDAV server is kept as one typed in its fields is; one
+    /// that rclone does not use is not kept at all.
+    #[tokio::test]
+    async fn the_login_in_a_webdav_address_goes_among_the_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let webdav = |url: &str, user: &str, secrets: Value| {
+            json!({"name": "Dav", "kind": "rclone", "rclone_type": "webdav",
+                "options": {"url": url, "user": user, "vendor": "other"}, "secrets": secrets})
+        };
+        let with_login = "https://me:dav-pw@dav.lan/files/";
+        let made = store.save_storage(None, &webdav(with_login, "", json!({}))).await.unwrap();
+        let seen = || store.public().to_string() + &std::fs::read_to_string(&store.path).unwrap();
+        let kept = || store.vault().storage_secrets(&made.id, &["pass".into()]).remove("pass");
+        let in_conf = || {
+            let text = std::fs::read_to_string(&store.rclone.conf).unwrap();
+            assert!(
+                text.contains("url = https://dav.lan/files/\n") && text.contains("user = me\n"),
+                "{text}"
+            );
+            assert!(text.contains("\npass = ") && !text.contains("dav-pw"), "{text}");
+        };
+        assert_eq!(
+            (
+                made.options["url"].as_str(),
+                made.options["user"].as_str(),
+                &made.secret_names
+            ),
+            ("https://dav.lan/files/", "me", &vec!["pass".to_string()])
+        );
+        assert_eq!(kept().as_deref(), Some("dav-pw"));
+        assert!(!seen().contains("dav-pw"));
+        in_conf();
+        // With a password saved rclone does not look at the one in the address: it goes away.
+        let other = webdav("https://you:not-used@dav.lan/files/", "me", json!({"pass": null}));
+        let again = store.save_storage(Some(&made.id), &other).await.unwrap();
+        assert_eq!(again.options, made.options);
+        assert_eq!(kept().as_deref(), Some("dav-pw"));
+        assert!(!seen().contains("not-used"));
+        in_conf();
+        // Left there by an older QuickRest, with the password in its field too or without.
+        for secrets in [vec!["pass".to_string()], Vec::new()] {
+            store.edit_config(|config| {
+                config.storages[0].options.insert("url".into(), with_login.into());
+                config.storages[0].secret_names.clone_from(&secrets);
+                config.derive();
+            });
+            assert_eq!(store.move_logins().await.unwrap(), ["Dav"]);
+            store.write_rclone(&BTreeSet::new()).await.unwrap();
+            assert_eq!(kept().as_deref(), Some("dav-pw"));
+            assert!(!seen().contains("dav-pw"));
+            in_conf();
+            assert!(store.move_logins().await.unwrap().is_empty());
+        }
     }
 
     /// A password saved is sent only to the server it was given for: with another one it is

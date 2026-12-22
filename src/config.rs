@@ -351,50 +351,89 @@ pub fn maintenance_address_problem(address: &str) -> Option<&'static str> {
 }
 
 // ---------------------------
+//   login_of
+// ---------------------------
+/// An http(s) address without the login written in it (https://user:password@host/), and that
+/// login's user and password as they are typed. None when there is none, or it is no text.
+fn login_of(address: &str) -> Option<(String, String, String)> {
+    let mut url = http_url(address)?;
+    let typed = |part: &str| {
+        let text = percent_encoding::percent_decode_str(part).decode_utf8();
+        text.ok().map(std::borrow::Cow::into_owned)
+    };
+    let (user, password) = (typed(url.username())?, typed(url.password().unwrap_or_default())?);
+    if user.is_empty() && password.is_empty() {
+        return None;
+    }
+    url.set_username("").ok()?;
+    url.set_password(None).ok()?;
+    Some((url.into(), user, password))
+}
+
+// ---------------------------
 //   login_in_address
 // ---------------------------
 /// The address of a REST server without the login written in it (https://user:password@host/),
 /// and that login as the secrets of REST_ENV that say the same. None when there is none, or
 /// when it cannot be kept as a secret.
 pub fn login_in_address(location: &str) -> Option<(String, BTreeMap<String, String>)> {
-    let mut url = http_url(location)?;
-    let written = [url.username(), url.password().unwrap_or_default()];
-    let mut login = BTreeMap::new();
-    for (name, text) in REST_ENV.iter().zip(written).filter(|(_, text)| !text.is_empty()) {
-        let text = percent_encoding::percent_decode_str(text).decode_utf8().ok()?;
-        login.insert((*name).to_string(), text.into_owned());
-    }
-    if login.is_empty() || !login.values().all(|text| check_secret(text)) {
-        return None;
-    }
-    url.set_username("").ok()?;
-    url.set_password(None).ok()?;
-    Some((url.into(), login))
+    let (bare, user, password) = login_of(location)?;
+    let login: BTreeMap<String, String> = REST_ENV
+        .iter()
+        .zip([user, password])
+        .filter(|(_, text)| !text.is_empty())
+        .map(|(name, text)| ((*name).to_string(), text))
+        .collect();
+    login.values().all(|text| check_secret(text)).then_some((bare, login))
 }
 
 // ---------------------------
 //   take_logins
 // ---------------------------
 /// Take out of a storage the logins written where everyone who logs in reads: in the address of
-/// a REST server, in that of a proxy (which goes whole). What is taken, as secrets to keep.
-pub fn take_logins(storage: &mut Storage) -> BTreeMap<String, String> {
+/// a REST or WebDAV server, in that of a proxy (which goes whole). What is taken, as secrets to
+/// keep; None when no login was there.
+///
+/// rclone gives a WebDAV server the login of its address only when the storage has no password
+/// or token of its own (secret_names says so): with one, that login is of no use, and is dropped.
+pub fn take_logins(storage: &mut Storage) -> Option<BTreeMap<String, String>> {
     if storage.kind == "rest" {
-        return login_in_address(&storage.location).map_or_else(BTreeMap::new, |(location, login)| {
-            storage.location = location;
-            login
-        });
+        let (location, login) = login_in_address(&storage.location)?;
+        storage.location = location;
+        return Some(login);
     }
     let mut taken = BTreeMap::new();
+    let mut found = false;
+    if storage.rclone_type == "webdav"
+        && let Some((url, user, password)) = storage.options.get("url").and_then(|url| login_of(url))
+        && !password.is_empty()
+        && check_rclone_secret(&password)
+        && text::printable(&user)
+    {
+        found = true;
+        storage.options.insert("url".into(), url);
+        if !storage
+            .secret_names
+            .iter()
+            .any(|name| name == "pass" || name == "bearer_token")
+        {
+            if !user.is_empty() {
+                storage.options.insert("user".into(), user);
+            }
+            taken.insert("pass".into(), password);
+        }
+    }
     for name in providers::PROXIES {
         let login = storage
             .options
             .get(*name)
             .is_some_and(|proxy| proxy.contains('@') && check_rclone_secret(proxy));
         if login && let Some(proxy) = storage.options.remove(*name) {
+            found = true;
             taken.insert((*name).to_string(), proxy);
         }
     }
-    taken
+    found.then_some(taken)
 }
 
 /// The problem of a saved secret whose server changed, when it is not typed again.
@@ -2710,6 +2749,40 @@ mod tests {
             "",
         ] {
             assert_eq!(login_in_address(address), None, "{address}");
+        }
+    }
+
+    /// The login in a WebDAV server's address goes where rclone would take it from: the user's
+    /// option and the password, unless the storage has a password or a token already.
+    #[test]
+    fn a_login_in_a_webdav_address_is_taken_out() {
+        let storage = |url: &str, more: Value, saved: &[&str]| {
+            let mut options = json!({"url": url, "vendor": "nextcloud"});
+            options.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            let data =
+                json!({"name": "S", "kind": "rclone", "rclone_type": "webdav", "options": options, "secret_names": saved});
+            storage_from_json(&data, "abcd1234", None).unwrap()
+        };
+        let bare = "https://cloud.lan/remote.php/dav/files/me/";
+        let with_login = "https://me%40lan:p%3Aw@cloud.lan/remote.php/dav/files/me/";
+        let pass = |text: &str| BTreeMap::from([("pass".to_string(), text.to_string())]);
+        for (more, saved, user, taken) in [
+            (json!({}), &[][..], Some("me@lan"), pass("p:w")),
+            (json!({"user": "old"}), &[], Some("me@lan"), pass("p:w")),
+            (json!({"user": "you"}), &["pass"], Some("you"), BTreeMap::new()),
+            (json!({}), &["bearer_token"], None, BTreeMap::new()),
+        ] {
+            let mut one = storage(with_login, more, saved);
+            assert_eq!(take_logins(&mut one), Some(taken), "{saved:?}");
+            assert_eq!(one.options["url"], bare);
+            assert_eq!(one.options.get("user").map(String::as_str), user);
+            assert_eq!(take_logins(&mut one), None);
+        }
+        // Nothing secret in it, or nothing that can be kept; and of another kind of storage.
+        for url in [bare, "https://me@cloud.lan/", "https://me:p%0Aw@cloud.lan/", "cloud.lan"] {
+            let mut one = storage(url, json!({}), &[]);
+            assert_eq!(take_logins(&mut one), None, "{url}");
+            assert_eq!(one.options["url"], url);
         }
     }
 

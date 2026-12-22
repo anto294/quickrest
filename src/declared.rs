@@ -682,18 +682,26 @@ fn review_storages(
             &mut found,
         );
         review.problems.extend(found);
+        // The secrets that are set, as the store counts them: not one kept (null) that nobody
+        // saved, nor one taken away ("").
+        storage.secret_names.retain(|name| match &data["secrets"][name.as_str()] {
+            Value::String(text) => !text.is_empty(),
+            _ => vault.is_none_or(|v| !v.storage_secrets(&id, std::slice::from_ref(name)).is_empty()),
+        });
         // A login in an address is kept among the secrets (store.rs): it is compared as it is
         // kept, so that the same file again changes nothing.
-        let login = config::take_logins(&mut storage);
-        if !login.is_empty() {
+        if let Some(login) = config::take_logins(&mut storage) {
             let mut given = data["secrets"].as_object().cloned().unwrap_or_default();
             for (key, text) in login {
                 if given.get(&key).and_then(Value::as_str).is_some_and(|typed| !typed.is_empty()) {
                     continue;
                 }
                 let saved = vault.and_then(|v| v.storage_secrets(&id, std::slice::from_ref(&key)).remove(&key));
+                // Compared once: not also as the "" that the file may give in its field.
+                let told = format!("secrets.{key}: changed");
+                secret_changes.retain(|change| *change != told);
                 if saved.as_ref() != Some(&text) {
-                    secret_changes.push(format!("secrets.{key}: changed"));
+                    secret_changes.push(told);
                 }
                 given.insert(key, Value::String(text));
             }
@@ -1542,38 +1550,65 @@ mod tests {
         assert!(again.problems.is_empty() && again.steps.is_empty(), "{:?}", again.changes);
     }
 
-    /// A login written in the address of a REST server is taken among the secrets, and the same
-    /// file again changes nothing.
+    /// A login written in the address of a REST or WebDAV server is taken among the secrets, and
+    /// the same file again changes nothing.
     #[tokio::test]
     async fn a_login_in_an_address_is_taken_once() {
-        let dir = tempfile::tempdir().unwrap();
-        let store = store_in(dir.path());
-        let look = |password: &str| {
-            let text = format!(
-                "version: 1\nstorages:\n  - name: Rest\n    kind: rest\n    location: \"https://me:{password}@nas.example:8000/\"\n"
+        for (kind, secret) in [
+            (
+                "kind: rest\n    location: \"https://me:PASSWORD@nas.example:8000/\"",
+                "RESTIC_REST_PASSWORD",
+            ),
+            (
+                "kind: rclone\n    rclone_type: webdav\n    options: {vendor: other, url: \"https://me:PASSWORD@nas.example/dav/\"}",
+                "pass",
+            ),
+            // None in its field: the one of the address is taken.
+            (
+                "kind: rclone\n    rclone_type: webdav\n    options: {vendor: other, url: \"https://me:PASSWORD@nas.example/dav/\"}\n    secrets: {pass: \"\"}",
+                "pass",
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = store_in(dir.path());
+            let look = |password: &str| {
+                let text = format!(
+                    "version: 1\nstorages:\n  - name: Server\n    {}\n",
+                    kind.replace("PASSWORD", password)
+                );
+                review(
+                    &parse(&text).unwrap(),
+                    &Secrets::default(),
+                    &store.config(),
+                    Some(&store.vault()),
+                    Some(&store.roots),
+                )
+            };
+            let first = look("pw-one");
+            let Some(Step::Storage { id: None, data }) = first.steps.first() else {
+                panic!("{:?}", first.problems);
+            };
+            assert_eq!(data["secrets"][secret], "pw-one", "{kind}");
+            let made = store.save_storage(None, data).await.unwrap();
+            let kept = || store.vault().storage_secrets(&made.id, &[secret.to_string()]).remove(secret);
+            assert_eq!(kept().as_deref(), Some("pw-one"), "{kind}");
+            let again = look("pw-one");
+            assert!(again.problems.is_empty() && again.steps.is_empty(), "{:?}", again.changes);
+            let changed = look("pw-two");
+            assert!(
+                changed
+                    .changes
+                    .contains(&format!("~ storage Server: secrets.{secret}: changed")),
+                "{:?}",
+                changed.changes
             );
-            review(
-                &parse(&text).unwrap(),
-                &Secrets::default(),
-                &store.config(),
-                Some(&store.vault()),
-                Some(&store.roots),
-            )
-        };
-        let first = look("pw-one");
-        let Some(Step::Storage { id: None, data }) = first.steps.first() else {
-            panic!("{:?}", first.problems);
-        };
-        store.save_storage(None, data).await.unwrap();
-        let again = look("pw-one");
-        assert!(again.problems.is_empty() && again.steps.is_empty(), "{:?}", again.changes);
-        let changed = look("pw-two");
-        assert_eq!(changed.changes, ["~ storage Rest: secrets.RESTIC_REST_PASSWORD: changed"]);
-        let Some(Step::Storage { id: Some(id), data }) = changed.steps.first() else {
-            panic!("{:?}", changed.steps);
-        };
-        store.save_storage(Some(id), data).await.unwrap();
-        assert!(look("pw-two").steps.is_empty());
+            let Some(Step::Storage { id: Some(id), data }) = changed.steps.first() else {
+                panic!("{:?}", changed.steps);
+            };
+            store.save_storage(Some(id), data).await.unwrap();
+            assert_eq!(kept().as_deref(), Some("pw-two"), "{kind}");
+            assert!(look("pw-two").steps.is_empty());
+        }
     }
 
     /// A proxy with a login is taken once too; and a secret that the file keeps (null) for a
