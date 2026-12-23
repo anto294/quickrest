@@ -306,9 +306,15 @@ function saveFile(text, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// The day of a time, local as every time the page shows, for the name of a file: YYYY-MM-DD.
+function fileDay(seconds = Date.now() / 1000) {
+  const date = new Date(seconds * 1000);
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+}
+
 // A file name with today's date: "<base>-YYYY-MM-DD.<extension>".
 function datedName(base, extension) {
-  return `${base}-${new Date().toISOString().slice(0, 10)}.${extension}`;
+  return `${base}-${fileDay()}.${extension}`;
 }
 
 // ---------------------------

@@ -1142,6 +1142,42 @@ test("a global key being changed is not changed twice", async ({ page }) => {
   expect(sent).toBe(1);
 });
 
+test.describe("half past midnight in Rome, still the day before in UTC", () => {
+  test.use({ timezoneId: "Europe/Rome" });
+
+  test("a file is named for the day it is here, and an old copy for its own", async ({ page }) => {
+    // The copies and their files are made up: nothing is exported.
+    await page.clock.setFixedTime(new Date("2026-03-09T23:30:00Z"));
+    const copy = { name: "state-old.json", created: Date.parse("2026-01-20T23:30:00Z") / 1000, reason: "schedule", size: 1000, plans: 1, storages: 1, history: false };
+    await page.route("**/api/v1/state/copies", (route) => route.fulfill({ json: { dir: "/etc/quickrest/copies", copies: [copy] } }));
+    const taken = [];
+    await page.route("**/api/v1/state/export", (route) => {
+      taken.push(route.request().postDataJSON().copy);
+      return route.fulfill({ json: { made: "up" } });
+    });
+    await logIn(page);
+    const exported = async (open) => {
+      await open.click();
+      const dialog = page.getByRole("dialog", { name: "Export to a file" });
+      await dialog.getByLabel("Passphrase", { exact: true }).fill("a passphrase of this test");
+      await dialog.getByLabel("Passphrase again").fill("a passphrase of this test");
+      await dialog.getByLabel("Current password").fill("e2e-password-123");
+      await dialog.getByRole("button", { name: "Export" }).click();
+      const [file] = await Promise.all([page.waitForEvent("download"), dialog.getByRole("link", { name: "Download" }).click()]);
+      await dialog.getByRole("button", { name: "Close" }).last().click();
+      return file.suggestedFilename();
+    };
+    await page.goto("/#/settings/backup");
+    const row = page.locator("tr", { hasText: "Restore" }).filter({ has: page.getByRole("button", { name: "Export" }) });
+    expect(await exported(row.getByRole("button", { name: "Export" }))).toMatch(/^quickrest-state-.+-2026-01-21\.json$/);
+    expect(await exported(page.locator(".setting-row").getByRole("button", { name: "Export" }))).toMatch(/^quickrest-state-.+-2026-03-10\.json$/);
+    expect(taken).toEqual(["state-old.json", null]);
+    await page.goto("/#/report");
+    const [list] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Export CSV" }).click()]);
+    expect(list.suggestedFilename()).toMatch(/^quickrest-report-\d+d-2026-03-10\.csv$/);
+  });
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);
