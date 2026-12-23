@@ -965,6 +965,7 @@
   "notify.test": "QuickRest: test notification",
   "notify.warning": "QuickRest: {kind} {name} completed with warnings: {error}",
   "offline.back": "QuickRest answers again.",
+  "offline.not_read": "The server did not give what this page shows. It is asked again every few seconds.",
   "offline.text": "QuickRest does not answer since {since}. Trying again in {seconds} s.",
   "operation.cancel_text": "{kind} of {target}: restic stops cleanly and removes its lock.",
   "operation.cancel_title": "Stop the operation",

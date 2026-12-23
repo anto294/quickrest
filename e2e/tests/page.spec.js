@@ -1142,6 +1142,38 @@ test("a global key being changed is not changed twice", async ({ page }) => {
   expect(sent).toBe(1);
 });
 
+test("what the page could not read when it opened is said, and read once the server gives it", async ({ page }) => {
+  // The status comes first, with an operation under way: its plan has no name yet.
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await logIn(page);
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = [{ id: 999999, kind: "check", plan: "aaaaaaaa", repo: "aaaaaaaa", status: "running", queued: 1, started: 1 }];
+  });
+  let down = true;
+  const refuse = (route) => (down ? route.fulfill({ status: 500, json: { error: "internal_error" } }) : route.continue());
+  for (const address of ["config", "auth", "dashboard?*"]) await page.route(`**/api/v1/${address}`, refuse);
+  await page.goto("/?again=1#/storages");
+  await expect(page.locator("#view").getByText("The server did not give what this page shows.")).toBeVisible();
+  await expect(page).toHaveTitle(/aaaaaaaa/);
+  expect(await overflows(page)).toEqual([]);
+  down = false;
+  // By itself, with what an admin may do.
+  await expect(page.getByRole("heading", { name: "Storages", level: 1 })).toBeVisible();
+  await expect(page.locator("#view").getByRole("button", { name: "Edit" }).first()).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+test("a proxy that answers for QuickRest while it starts again is not taken for QuickRest", async ({ page }) => {
+  await logIn(page);
+  let down = true;
+  await page.route("**/api/v1/status", (route) => (down ? route.fulfill({ status: 503, contentType: "text/html", body: "<h1>503</h1>" }) : route.continue()));
+  await expect(page.getByText(/^QuickRest does not answer since /)).toBeVisible();
+  down = false;
+  await expect(page.locator("#toasts").getByText("QuickRest answers again.")).toBeVisible();
+  await expect(page.getByText(/^QuickRest does not answer since /)).toHaveCount(0);
+});
+
 test.describe("half past midnight in Rome, still the day before in UTC", () => {
   test.use({ timezoneId: "Europe/Rome" });
 

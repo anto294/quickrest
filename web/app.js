@@ -59,7 +59,8 @@ async function loadStatus() {
   STATE.lastTry = Date.now();
   const answer = await api("GET", "/api/v1/status");
   if (!answer.ok) {
-    if (answer.status === 0) connectionLost();
+    // No answer, or a proxy's own while QuickRest starts again behind it.
+    if (answer.status === 0 || answer.status >= 502) connectionLost();
     return false;
   }
   connectionBack();
@@ -208,9 +209,9 @@ async function loadProviders() {
   return STATE.providers;
 }
 
-// A plan by ID.
+// A plan by ID; none before the configuration is read (the status may come first).
 function planOf(id) {
-  return (STATE.config.plans || []).find((p) => p.id === id);
+  return ((STATE.config && STATE.config.plans) || []).find((p) => p.id === id);
 }
 
 // A plan's name, or its ID.
@@ -252,7 +253,7 @@ function decodedPart(part) {
 
 // A repository's name, or its ID.
 function repoName(id) {
-  const repo = (STATE.config.repos || []).find((r) => r.id === id);
+  const repo = ((STATE.config && STATE.config.repos) || []).find((r) => r.id === id);
   return repo ? repo.name : id || "—";
 }
 
@@ -404,7 +405,11 @@ async function draw() {
   const view = el("div", { class: "view-page" });
   clear(document.getElementById("view")).append(view);
   clear(document.getElementById("banners"));
-  if (!STATE.config) return;
+  if (!STATE.config) {
+    // It could not be read: said, and read again with the status (follow()).
+    view.append(banner("error", t("offline.not_read"), button(t("action.try_now"), refresh, "secondary small", "refresh")));
+    return;
+  }
   STATE.pageLabel = "";
   await VIEWS[STATE.route.name](view);
   // Another page was drawn meanwhile: what follows is that page's to do.
@@ -491,6 +496,10 @@ async function follow() {
     drawNav();
     approvalsBanner();
   }
+  // What could not be read when the page opened is read now: without it the page is empty, or
+  // shows a person less than they may do.
+  const missing = [[STATE.config, loadConfig], [STATE.auth, loadAuth], [STATE.board, loadBoard]].filter(([have]) => !have);
+  if ((await Promise.all(missing.map(([, load]) => load()))).some(Boolean)) STATE.stale = true;
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   if (before !== after) tellEnded(JSON.parse(before));
   // The file of configuration as code read again (a reload) may have changed anything.

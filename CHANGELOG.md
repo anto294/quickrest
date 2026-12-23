@@ -15,6 +15,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Saving a plan whose storage does not answer took a minute and a half, and then said only that the test took too long. restic tries a server again and again without a word: after 5 seconds QuickRest now asks the server too, and says which address does not answer, refuses the connection or is not known. The repositories of a plan are tested at the same time and no longer one after the other: with two servers off, the page gave up before the answer, and showed an error for a plan that was saved.
 - Buttons whose work takes long, such as **Save** of a plan or of a storage and those that ask for the password, only turned grey. They now show that they are at work. The button that changes the global key can no longer be pressed again while the change goes on.
 - The name of a downloaded file has the day it is where you are. It had the day it is in UTC, the one before or after for some hours of each day. An older copy of the state has the day it was made, not the one it is downloaded.
+- A page opened while QuickRest was starting again could stay empty, without a word, until it was loaded again. It now says that it could not read its data and reads it by itself as soon as it can. A proxy that answers 502, 503 or 504 in place of QuickRest is told as QuickRest not answering: before, the page went on showing old data as if nothing had happened.
 
 ## [0.3.10] - 2026-12-22
 
