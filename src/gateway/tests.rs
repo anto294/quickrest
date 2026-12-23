@@ -1439,6 +1439,16 @@ async fn single_sign_on() {
     let (status, _, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
     assert_eq!(status, 200);
     assert!(body.contains("sso-done.js"));
+    // The login changed with passwords on, then passwords turned off: this session was opened with
+    // the login of before, and nobody came in with this one.
+    let mut other = settings.clone();
+    other["client_id"] = json!("another");
+    other["local_login"] = json!(true);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &other.to_string(), LAN).await;
+    assert_eq!(status, 200, "{body}");
+    other["local_login"] = json!(false);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &other.to_string(), LAN).await;
+    assert_eq!((status, body.contains("sso_untested")), (409, true), "{body}");
     let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
     assert_eq!(status, 200, "{body}");
 
@@ -1453,7 +1463,15 @@ async fn single_sign_on() {
             "sso_untested",
         ),
         ("client_secret", json!("another-secret"), "sso_untested"),
+        (
+            "ca",
+            json!(crate::certs::to_pem(&[crate::certs::tests::self_signed("id.local").0])),
+            "sso_untested",
+        ),
+        ("scopes", json!("openid"), "sso_untested"),
+        ("groups_claim", json!("teams"), "sso_no_admin"),
         ("rules", json!([{"group": "qr-ops", "roles": ["operator"]}]), "sso_no_admin"),
+        ("rules", json!([{"group": "qr-admin", "roles": ["admin"]}]), "sso_no_admin"),
     ] {
         let mut wrong = settings.clone();
         wrong["client_secret"] = Value::Null;

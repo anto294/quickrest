@@ -699,7 +699,7 @@
   "error.sso_from_env": "Single sign-on is set by the environment: change it there.",
   "error.sso_issuer_invalid": "The issuer must be an https address.",
   "error.sso_name_invalid": "Write a name for the button (up to 64 characters).",
-  "error.sso_no_admin": "With passwords off, one rule at least must give the Admin role: nobody could change anything any more.",
+  "error.sso_no_admin": "With these rules you would not be an admin any more when you log in through the provider. With passwords off there would be no other way in.",
   "error.sso_no_role": "You signed in, but no rule gives you a role here: ask an admin.",
   "error.sso_off": "Single sign-on is off.",
   "error.sso_other_person": "You signed in again as another person: sign in as yourself.",

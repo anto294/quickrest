@@ -226,10 +226,10 @@ pub(super) fn sso_failed(gateway: &Gateway, err: oidc::SsoError) -> Response {
 //   put_oidc
 // ---------------------------
 /// Set single sign-on (a protected operation). A client secret sent as null keeps the one
-/// saved. Passwords can be off only from a session of the provider, opened with the very login
-/// saved now: proof that it works. Else a mistake in the address of a new provider would leave no
-/// way in; nor would rules that make nobody an admin. The sessions of the provider end (its rules
-/// may have changed), but the caller's.
+/// saved. Passwords can be off only from a session of the provider, by an admin who came in with
+/// the very login being saved, and whom its rules still make one (Sso::still_in): a mistake in the
+/// address of a new provider, or in a rule, would leave no way in. The sessions of the provider
+/// end (its rules may have changed), but the caller's.
 pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let (who, address, request) = match admin_request(&gateway, request).await {
         Ok(found) => found,
@@ -249,18 +249,10 @@ pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
     let Ok(settings) = serde_json::from_value::<oidc::Settings>(data) else {
         return error(400, "invalid_document");
     };
-    let proved = || {
-        who.kind == Kind::Sso
-            && gateway
-                .sso
-                .settings()
-                .is_some_and(|now| now.same_login(&settings, keep_secret))
-    };
-    if !settings.local_login && !proved() {
-        return error(409, "sso_untested");
-    }
-    if !settings.local_login && !settings.makes_admins() {
-        return error(409, "sso_no_admin");
+    if !settings.local_login
+        && let Err(code) = gateway.sso.still_in(&who, &settings, keep_secret)
+    {
+        return error(409, code);
     }
     if let Some(refused) = last_admin(&gateway, None, Some(&settings)) {
         return refused;
