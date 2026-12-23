@@ -84,6 +84,16 @@ SECRET_PATTERN = re.compile(
     r"connection_string|access_grant"
 )
 
+# Options that hold a secret though the pattern does not tell: rclone's own notes, which its
+# interactive setup writes and a page can only be given as they are.
+SECRET_NAMES = {
+    "2fa_code",  # internxt: a one-time code
+    "_auth_session",  # iclouddrive: a sign-in under way
+    "auth_code",  # jottacloud: a one-time code
+    "mnemonic",  # internxt: the key everything in the account is encrypted with
+    "session_id",  # mega: an open session
+}
+
 # Options that look secret by the pattern but are not.
 NOT_SECRET = {
     "api_url",
@@ -103,6 +113,59 @@ NOT_SECRET = {
     "tenant_api_version",
     "token_expiry",
     "token_url",
+}
+
+# Options that rclone marks as sensitive (its Sensitive flag: not to be posted in a forum) and
+# that are shown all the same: they say who or where, and open nothing. One that is neither
+# here nor a secret stops the script (unread): an update of the engine never shows one that
+# nobody read.
+IDENTIFIERS = {
+    "account",
+    "account_id",
+    "api_url",
+    "app_id",
+    "apple_id",
+    "application_credential_id",
+    "application_credential_name",
+    "base_folder_uuid",
+    "bucket",
+    "client_id",
+    "client_uid",
+    "compartment",
+    "deleted_id",
+    "device_id",
+    "domain",
+    "drive_id",
+    "email",
+    "host",
+    "impersonate",
+    "impersonate_admin",
+    "msi_client_id",
+    "msi_mi_res_id",
+    "msi_object_id",
+    "namenode",
+    "namespace",
+    "project_number",
+    "public_key",
+    "root_folder_id",
+    "root_folder_slug",
+    "root_id",
+    "service_principal_name",
+    "spn",
+    "sse_customer_key_md5",
+    "sse_customer_key_sha256",
+    "sse_kms_key_id",
+    "team_drive",
+    "tenant",
+    "tenant_domain",
+    "tenant_id",
+    "url",
+    "user",
+    "user_id",
+    "user_project",
+    "username",
+    "workspace_id",
+    "workstation",
 }
 
 # Option types that never hold a secret.
@@ -183,11 +246,19 @@ def denied(option):
 def secret(option):
     """Whether an option holds a secret."""
     name = option["Name"]
-    if option.get("IsPassword"):
+    if option.get("IsPassword") or name in SECRET_NAMES:
         return True
     if option.get("Type") in PLAIN_TYPES:
         return False
     return name not in NOT_SECRET and bool(SECRET_PATTERN.search(name))
+
+
+# ---------------------------
+#   unread
+# ---------------------------
+def unread(option):
+    """Whether rclone calls an option sensitive, and nobody said yet what it is here."""
+    return bool(option.get("Sensitive")) and not secret(option) and option["Name"] not in IDENTIFIERS
 
 
 # ---------------------------
@@ -235,10 +306,12 @@ def main():
         sys.exit("usage: providers.py <engine>")
     raw = subprocess.run([sys.argv[1], "rclone", "config", "providers"], check=True, capture_output=True, text=True).stdout
     providers = []
+    new = []
     for backend in json.loads(raw):
         if backend.get("Hide") or backend["Name"] in DENIED_BACKENDS:
             continue
         kind = backend["Prefix"]
+        new += [f"{kind}.{o['Name']}" for o in backend["Options"] if not denied(o) and unread(o)]
         category = next((c for c, kinds in CATEGORIES.items() if kind in kinds), "cloud")
         providers.append(
             {
@@ -250,6 +323,8 @@ def main():
                 + [option_of(o, PRESETS.get(kind, {}), kind) for o in backend["Options"] if not denied(o)],
             }
         )
+    if new:
+        sys.exit(f"sensitive for rclone, to put in SECRET_NAMES or in IDENTIFIERS: {', '.join(new)}")
     providers.sort(key=lambda p: p["type"])
     print(json.dumps({"providers": providers}, ensure_ascii=False, separators=(",", ":"), sort_keys=True))
 
