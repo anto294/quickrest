@@ -385,6 +385,7 @@ async function render() {
     await drawing;
   } finally {
     drawing = null;
+    updateAlerts();
   }
   return undefined;
 }
@@ -557,7 +558,9 @@ function keepSeenAlerts(seen) {
 }
 
 // The bell: hidden with no alerts, else their count in the color of the worst; the
-// popover opens by itself once for each alert not seen yet in this session.
+// popover opens by itself once for each alert not seen yet in this session, and closes with
+// the last of them (not while a page is being drawn, which takes them all away and puts
+// back its own): it would stay open with nothing in it.
 function updateAlerts() {
   const list = [...document.getElementById("banners").children];
   const bell = document.getElementById("alerts-button");
@@ -571,6 +574,7 @@ function updateAlerts() {
     // Only messages: a plain bell, without a count.
     bell.title = t("alerts.recent");
     bell.setAttribute("aria-label", t("alerts.recent"));
+    if (bell.hidden && !drawing && popover.matches(":popover-open")) popover.hidePopover();
     return;
   }
   const worst = list.some((n) => n.classList.contains("error")) ? "error" : list.some((n) => n.classList.contains("warning")) ? "warning" : "info";

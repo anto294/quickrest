@@ -30,6 +30,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - In a repository left locked by a prune or a check that did not end, the page took two minutes to say that "The core does not answer" instead of the snapshots, the files and the downloads, a search said that nothing was found, and **Unlock** waited behind them. They now say within seconds that the repository is locked, and what to do.
 - The configuration could not be brought back on a new machine from a repository the old one had left locked, by a prune or a check that did not end: it is now read without a lock.
 - A file downloaded from a backup, alone or as an archive, began with a line that was not in it (`repo already locked, waiting up to 5m0s for the lock`) when another machine held the repository alone at that moment, for a prune or a check: the download seemed good, and the file was not the one backed up. The restore test, for the same reason, could say that a file read back differs. The backups were never touched, nor were the restores to a folder.
+- The alerts under the bell, open when the last of them went or when a page without alerts was opened by its address, stayed on the page as an empty box. They now close.
 
 ## [0.3.10] - 2026-12-22
 

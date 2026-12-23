@@ -565,6 +565,23 @@ test("a newer release comes with the command of the program that installed this 
   }
 });
 
+test("the alerts close with the last of them, and stay open while the page is read again", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.update = { ...status.update, kind: "apt", newer: true, can_install: false, from_ui: false, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
+  });
+  await logIn(page);
+  const alerts = page.locator("#alerts");
+  await expect(alerts).toContainText("9.9.9");
+  await page.evaluate(() => refresh());
+  await expect(alerts).toContainText("9.9.9");
+  await expect(alerts).toBeVisible();
+  // To a page with none of its own, by its address: no click closes them on the way.
+  await page.evaluate(() => { location.hash = "#/storages"; });
+  await expect(page.getByRole("heading", { name: "Storages", level: 1 })).toBeVisible();
+  await expect(alerts).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("an install from the package repository, with apt, dnf or pacman, can be updated from the page", async ({ page }) => {
   let kind = "";
   let allowed = false;
