@@ -396,7 +396,7 @@ pub async fn run(arguments: &[String], service: &Service, console: &mut Console<
     if let Reader::Lost(err) = std::mem::replace(&mut console.reader, Reader::There) {
         console.complain(&format!("cannot write the answer: {err}"));
         // An answer cut short is no answer. A backup that was made stays one.
-        if !asked.takes(&NO_WAIT) {
+        if !asked.takes(&NO_WAIT) || asked.has(&PREVIEW) {
             return EXIT_FAILED;
         }
     }

@@ -1004,6 +1004,13 @@ async fn a_restore_seen_before() {
     );
     let seen = bench.json(&["restore", "Data", &docs, "--preview", "--json"]).await;
     assert_eq!((&seen["add"], &seen["bytes"]), (&json!(2), &json!(10)));
+    // One that could not be written says nothing: a failure, unlike a restore that was made.
+    let (mut full, mut err) = (Full(std::io::ErrorKind::StorageFull), Vec::new());
+    let mut console = Console::new(&mut full, &mut err, false);
+    let words = ["restore", "Data", &docs, "--preview"].map(String::from);
+    let ended = run(&words, &bench.service, &mut console, &CancellationToken::new()).await;
+    let err = String::from_utf8(err).unwrap();
+    assert!(ended == EXIT_FAILED && err.contains("cannot write the answer"), "{err}");
     let out = bench.ok(&["restore", "Data", "/not/there", "--preview"]).await;
     assert!(out.contains("not in this snapshot"), "{out}");
     let (code, _, err) = bench.run(&["restore", "Data", &docs, "--preview", "--no-wait"]).await;

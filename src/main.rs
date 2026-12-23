@@ -138,15 +138,17 @@ fn config_check(env: &Env, file: &str) -> Result<(), String> {
     // As the core: a secret written in a file that others may read is a problem.
     let exposed = quickrest::declared::exposed(std::path::Path::new(file), &review);
     review.problems.extend(exposed);
-    for change in &review.changes {
-        println!("{change}");
-    }
+    let mut told = review.changes.clone();
     if review.changes.is_empty() && review.problems.is_empty() {
-        println!("{file}: no change");
+        told.push(format!("{file}: no change"));
     }
     if roots.is_none() {
-        println!("(the folders were not checked against BACKUP_ROOTS: the service checks them when it applies the file)");
+        told.push(
+            "(the folders were not checked against BACKUP_ROOTS: the service checks them when it applies the file)".into(),
+        );
     }
+    told.push(String::new());
+    print_all(&told.join("\n"))?;
     if review.problems.is_empty() {
         return Ok(());
     }
@@ -162,8 +164,20 @@ fn config_check(env: &Env, file: &str) -> Result<(), String> {
 /// Print the configuration in force as a file of configuration as code (no secret).
 fn config_export(env: &Env) -> Result<(), String> {
     let config = config_in_force(env)?;
-    print!("{}", quickrest::declared::export(&config, &config.settings.instance_name));
-    Ok(())
+    print_all(&quickrest::declared::export(&config, &config.settings.instance_name))
+}
+
+// ---------------------------
+//   print_all
+// ---------------------------
+/// Write text to standard output. A reader that had enough (head) is no error; what could not be
+/// written for another reason (a full disk) is, and never a panic as print! gives.
+fn print_all(text: &str) -> Result<(), String> {
+    let mut out = std::io::stdout();
+    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+        Err(err) if err.kind() != std::io::ErrorKind::BrokenPipe => Err(format!("cannot write the answer: {err}")),
+        _ => Ok(()),
+    }
 }
 
 // ---------------------------
