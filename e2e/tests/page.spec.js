@@ -1465,6 +1465,57 @@ test("a storage saved is not saved twice while the page reads it", async ({ page
   expect(found.length).toBe(1);
 });
 
+test("what comes late opens nothing over what the person went on to", async ({ page }) => {
+  /** The answers of path given 1.5 s later than they come. */
+  const late = (glob) => page.route(glob, async (route) => {
+    await new Promise((done) => setTimeout(done, 1500));
+    await route.continue().catch(() => {});
+  });
+  const dialog = page.locator("#dialog");
+  await logIn(page);
+  await page.goto("/#/storages");
+  // The folders of a storage, after Cancel.
+  await page.locator(".storage").first().getByRole("button", { name: "Browse the storage" }).click();
+  await expect(dialog.locator(".folders button").last()).toBeVisible();
+  await late("**/folders?**");
+  await dialog.locator(".folders button").last().click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.waitForTimeout(2500);
+  await expect(dialog).toBeHidden();
+  // An operation asked for on a page left meanwhile.
+  await late(/\/api\/v1\/operations\/\d+$/);
+  await page.goto("/#/activity");
+  await page.locator("table.ops tbody tr").first().click();
+  await page.waitForTimeout(200);
+  await page.goto("/#/settings/keys");
+  await page.waitForTimeout(2500);
+  await expect(dialog).toBeHidden();
+  // The key, once its dialog was closed; shown when it is waited for.
+  await late("**/api/v1/key/reveal");
+  for (const closed of [true, false]) {
+    await page.getByRole("button", { name: "Show the key" }).click();
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Show the key" }).click();
+    if (closed) {
+      await page.waitForTimeout(200);
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(2500);
+      await expect(dialog).toBeHidden();
+    } else await expect(dialog.locator(".key-shown")).toBeVisible();
+  }
+  await dialog.getByRole("button", { name: "Close" }).last().click();
+  // The report, read when another page is there already: its title is not written over.
+  await page.route("**/api/v1/report**", async (route) => {
+    await new Promise((done) => setTimeout(done, 3500));
+    await route.continue().catch(() => {});
+  });
+  await page.goto("/#/report");
+  await page.waitForTimeout(200);
+  await page.goto("/#/plans");
+  await page.waitForTimeout(4500);
+  await expect(page.locator("#title")).toHaveText("Plans");
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);

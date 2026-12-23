@@ -142,7 +142,9 @@ function pathOfName(name) {
 // A dialog to pick a folder: list(path) gives { path, folders, repo }; onpick gets the path.
 async function folderDialog(title, start, list, onpick, join) {
   const show = async (path) => {
+    const still = stillHere();
     const answer = await list(path);
+    if (!still(answer)) return;
     if (!answer.ok) {
       toast(errorText(answer.data), "error");
       return;

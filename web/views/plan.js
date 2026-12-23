@@ -402,7 +402,9 @@ function snapTime(snap) {
 // What changed from the snapshot older to newer, in the dialog: how many files were added,
 // changed and removed, the bytes, then each path, a file that is in newer to download.
 async function showDiff(repo, older, newer) {
+  const still = stillHere();
   const answer = await api("GET", `/api/v1/repos/${repo}/diff?from=${encodeURIComponent(older.id)}&to=${encodeURIComponent(newer.id)}`);
+  if (!still(answer)) return;
   if (!answer.ok) {
     toast(errorText(answer.data), "error");
     return;
@@ -434,7 +436,9 @@ async function showDiff(repo, older, newer) {
 
 // One folder of a snapshot in the dialog: open folders, download files or folders, restore what is chosen.
 async function browseSnapshot(repo, plan, snap, path) {
+  const still = stillHere();
   const answer = await api("GET", `/api/v1/repos/${repo}/ls?snapshot=${encodeURIComponent(snap.id)}&path=${encodeURIComponent(path)}`);
+  if (!still(answer)) return;
   if (!answer.ok) {
     toast(errorText(answer.data), "error");
     return;

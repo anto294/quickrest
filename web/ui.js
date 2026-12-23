@@ -239,13 +239,14 @@ function percent(fraction) {
 
 // Call the API: { ok, status, data }. With four eyes on, a protected request may wait for
 // another admin's approval (approvals.js): then it is sent again once approved, and this
-// is its answer. What proved the person the first time may be over by then (a one-time
-// code is used, a sign-in at the provider is no longer fresh): the wait asks for it again
-// and gives the new headers to send.
+// is its answer, marked as waited for. What proved the person the first time may be over by
+// then (a one-time code is used, a sign-in at the provider is no longer fresh): the wait asks
+// for it again and gives the new headers to send.
 async function api(method, path, body, headers = {}) {
   const answer = await apiOnce(method, path, body, headers);
   if (answer.status === 403 && answer.data.error === "approval_pending" && answer.data.approval && typeof waitForApproval === "function") {
-    return waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
+    const late = await waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
+    return { ...late, waited: true };
   }
   return answer;
 }
@@ -426,10 +427,29 @@ function banner(kind, text, ...actions) {
 //   Dialog and side panel
 // ---------------------------
 
+// How many times something was asked for that opens a dialog, and how many times one opened or
+// closed (stillHere).
+let dialogAsks = 0;
+let dialogTurns = 0;
+
+// Before asking the server for what a dialog shows: what this gives tells of its answer whether
+// the person still waits for it, on the same page, with nothing opened or closed meanwhile and
+// nothing else asked for. Else it stays closed: a list of folders after Cancel, or an operation
+// over the form of another page, would come from nowhere, and a key asked for and then closed
+// would show all the same. What another admin had to approve is always waited for: the person
+// may do something else meanwhile, and an approval is good once.
+function stillHere() {
+  const mine = (dialogAsks += 1);
+  const now = () => [pageOf(location.hash), document.getElementById("dialog").open, document.getElementById("panel").hidden, dialogTurns].join();
+  const before = now();
+  return (answer) => Boolean(answer.waited) || (mine === dialogAsks && now() === before);
+}
+
 // Open the dialog with a title and a body; onclose runs once when it closes, or when another
 // takes its place.
 function openDialog(title, body, onclose) {
   const dialog = document.getElementById("dialog");
+  dialogTurns += 1;
   // The browser tells that a dialog closed a moment after: what waits for it runs now, not
   // when this one closes.
   if (dialog.onclose) dialog.onclose(null);
@@ -438,6 +458,7 @@ function openDialog(title, body, onclose) {
   dialog.onclose = (event) => {
     // The word that the one before closed, come late: this one is open.
     if (event && dialog.open) return;
+    dialogTurns += 1;
     dialog.onclose = null;
     if (onclose) onclose();
     // Not when another takes its place: the view is drawn when that one closes.

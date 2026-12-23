@@ -754,6 +754,8 @@ async function deleteStorage(storage) {
 VIEWS.storages = async (view) => {
   setHeader(t("nav.storages"), null, can("admin") ? button(t("action.add_storage"), () => go("storages/new"), "", "plus") : null);
   await loadProviders();
+  // Another page was drawn meanwhile, and the address is that page's.
+  if (!view.isConnected) return;
   const storages = STATE.config.storages;
   const sizes = (STATE.board && STATE.board.sizes) || {};
   if (!storages.length) {

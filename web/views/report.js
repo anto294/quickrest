@@ -97,6 +97,8 @@ VIEWS.report = async (view) => {
   const days = Number(STATE.route.id) || 30;
   const period = select(REPORT_PERIODS.map((n) => [n, t("report.days", { count: n })]), days, { onchange: (e) => go(`report/${e.target.value}`), "aria-label": t("report.period") });
   const answer = await api("GET", `/api/v1/report?days=${days}`);
+  // Another page was drawn meanwhile: its title and its buttons are not this one's to change.
+  if (!view.isConnected) return;
   if (!answer.ok) {
     setHeader(t("nav.report"));
     view.append(el("p", { class: "error", text: errorText(answer.data) }));

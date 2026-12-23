@@ -187,7 +187,9 @@ function againButton(op) {
 // The details of an operation: status, what to do when it failed, the summary in words, the
 // log (copied in one click) and a way to run it again.
 async function showOperation(id) {
+  const still = stillHere();
   const answer = await api("GET", `/api/v1/operations/${id}`);
+  if (!still(answer)) return;
   if (!answer.ok) {
     toast(errorText(answer.data), "error");
     return;

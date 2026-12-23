@@ -192,7 +192,9 @@ function repoKeyDialog(repo) {
     await refresh();
   }, "", "key");
   const reveal = button(t("action.reveal_key"), async () => {
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/key/reveal", { repo: repo.id }, box.headers());
+    if (!still(answer)) return;
     if (!answer.ok) error.textContent = errorText(answer.data);
     else showKey(answer.data.key);
   }, "secondary", "eye");
@@ -278,7 +280,9 @@ function kitDownload(kit) {
 // Show the recovery kit (after the password), and confirm it was saved.
 function showRecoveryKit() {
   withReauth(t("kit.title"), t("kit.reauth"), t("action.show_kit"), async (headers) => {
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/recovery-kit", undefined, headers);
+    if (!still(answer)) return "";
     if (!answer.ok) return errorText(answer.data);
     const kit = answer.data;
     const sheet = el("div", { class: "kit-sheet" },
@@ -657,7 +661,9 @@ function securityPane(pane) {
   const totpAction = auth.totp
     ? button(t("action.totp_off"), () => openDialog(t("security.totp"), confirmBox(false)), "secondary small")
     : button(t("action.totp_begin"), async () => {
+      const still = stillHere();
       const answer = await api("POST", "/api/v1/auth/totp", {});
+      if (!still(answer)) return;
       if (!answer.ok) {
         toast(errorText(answer.data), "error");
         return;
@@ -754,7 +760,9 @@ function keysPane(pane) {
     ? el("span", { class: "state ok" }, icon("check"), t("key.set"))
     : el("span", { class: "state late", text: t("key.not_set") });
   const reveal = set ? button(t("action.reveal_key"), () => withReauth(t("key.global_title"), "", t("action.reveal_key"), async (headers) => {
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/key/reveal", {}, headers);
+    if (!still(answer)) return "";
     if (!answer.ok) return errorText(answer.data);
     showKey(answer.data.key);
     return "";
@@ -803,7 +811,9 @@ function exportState(copy = null) {
   const intro = el("div", { class: "stack" }, el("p", { class: "muted", text: t("selfbackup.export_help") }), passphrase);
   withReauth(t("selfbackup.export_title"), intro, t("action.export_state"), async (headers) => {
     if (!passphrase.value()) return t("selfbackup.passphrase_differs");
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/state/export", { passphrase: passphrase.value(), copy: copy && copy.name }, headers);
+    if (!still(answer)) return "";
     if (!answer.ok) return errorText(answer.data);
     openDialog(t("selfbackup.export_title"), el("div", { class: "stack" },
       banner("warning", t("selfbackup.export_keep")),
