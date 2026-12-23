@@ -1516,6 +1516,37 @@ test("what comes late opens nothing over what the person went on to", async ({ p
   await expect(page.locator("#title")).toHaveText("Plans");
 });
 
+test("a session that ends while something is written keeps it, and goes on after the login", async ({ page }) => {
+  let asked = 0;
+  page.on("dialog", async (question) => {
+    asked += 1;
+    await question.dismiss();
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const name = page.locator('[data-field="name"] input');
+  await name.fill("Half written");
+  await page.context().clearCookies();
+  const band = page.getByText(/^Your session is over/);
+  await expect(band).toBeVisible();
+  // Read again more than once: said once, and never asked to leave.
+  await page.waitForTimeout(5000);
+  await expect(band).toHaveCount(1);
+  expect(await overflows(page)).toEqual([]);
+  // The login of another tab is this page's too.
+  await page.request.post("/api/v1/login", { headers: { "X-Requested-With": "fetch" }, data: { username: "e2e", password: "e2e-password-123" } });
+  await expect(page.locator("#toasts").getByText("You are logged in again")).toBeVisible();
+  await expect(band).toHaveCount(0);
+  await expect(name).toHaveValue("Half written");
+  expect(asked).toBe(0);
+  // With nothing written, the login comes by itself, as before.
+  await page.evaluate(() => {
+    for (const node of document.querySelectorAll("#view [data-dirty]")) delete (/** @type {HTMLElement} */ (node)).dataset.dirty;
+  });
+  await page.context().clearCookies();
+  await expect(page).toHaveURL(/\/login#\/plans\/new$/);
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);

@@ -64,6 +64,7 @@ async function loadStatus() {
     return false;
   }
   connectionBack();
+  sessionBack();
   STATE.status = answer.data;
   document.getElementById("version").textContent = `v${answer.data.version}`;
   drawNav();
@@ -105,6 +106,36 @@ function connectionBack() {
   offlineBand.remove();
   offlineBand = null;
   toast(t("offline.back"), "ok");
+  refresh();
+}
+
+// ---------------------------
+//   Session
+// ---------------------------
+
+// The band that says the session is over, while something written here is not saved; else null.
+let sessionBand = null;
+
+// The session is over: to the login, and after it back to this page. Not with something written
+// and not saved: leaving would lose it, and the browser would ask about it at every reading of
+// the status. A band leads to the login in another tab, whose session this page then has too.
+function sessionOver() {
+  if (!panelDirty() && !viewDirty()) {
+    location.href = `/login${location.hash}`;
+    return;
+  }
+  if (sessionBand) return;
+  sessionBand = el("div", { class: "offline-band", role: "alert" }, icon("warning"), el("span", { text: t("session.over") }),
+    el("a", { href: "/login", target: "_blank", rel: "noopener", class: "button secondary small", text: t("action.login") }));
+  document.querySelector(".main").prepend(sessionBand);
+}
+
+// Logged in again, in another tab: the band goes, and what this person may do is read again.
+function sessionBack() {
+  if (!sessionBand) return;
+  sessionBand.remove();
+  sessionBand = null;
+  toast(t("session.back"), "ok");
   refresh();
 }
 

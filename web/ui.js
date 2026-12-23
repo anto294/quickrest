@@ -254,7 +254,7 @@ async function api(method, path, body, headers = {}) {
 // What a call gives when QuickRest gave no answer.
 const NO_ANSWER = Object.freeze({ ok: false, status: 0, data: Object.freeze({ error: "network", problems: [] }) });
 
-// Call the API once: { ok, status, data }. A 401 means the session is over: back to the login.
+// Call the API once: { ok, status, data }. A 401 means the session is over (sessionOver()).
 async function apiOnce(method, path, body, headers = {}) {
   const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
   if (body !== undefined) {
@@ -268,8 +268,7 @@ async function apiOnce(method, path, body, headers = {}) {
     return NO_ANSWER;
   }
   if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
-    // The session ended: after the login again, back to this page.
-    location.href = `/login${location.hash}`;
+    sessionOver();
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
   // Every good answer of QuickRest is JSON, or empty. Any other is of what stands in front of
