@@ -901,7 +901,6 @@ async function planEditorPage(view, template = "") {
       const first = (answer.data.problems || [])[0];
       if (first) show(sections.findIndex(([key]) => key === sectionOf(first.field)));
       errorBox.textContent = said;
-      body.append(errorBox);
       return;
     }
     formSaved(page);

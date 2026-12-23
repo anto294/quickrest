@@ -1403,6 +1403,34 @@ test("a request approved and not run yet can still be withdrawn, and its wait en
   await expect(dialog.getByRole("alert").filter({ hasText: "withdrawn" })).toBeVisible();
 });
 
+test("a new plan refused once still says what a step misses", async ({ page }) => {
+  await page.route("**/api/v1/plans", (route) => (route.request().method() === "POST"
+    ? route.fulfill({ status: 400, json: { error: "invalid_document", problems: [{ field: "name", code: "required", params: {} }] } })
+    : route.fallback()));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const name = page.locator('[data-field="name"] input');
+  await name.fill("Refused");
+  await page.locator('[data-field="paths"] textarea').fill("/srv/e2e");
+  const next = page.getByRole("button", { name: "Next" });
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  const missing = page.getByRole("alert").filter({ hasText: "Fill in what is marked before going on." });
+  await next.click();
+  await page.locator('[data-field="path"] input').fill("refused");
+  while (!(await save.isVisible())) await next.click();
+  await save.click();
+  // Back on the step of the problem; what is missing there is said again at the next try.
+  await expect(name).toBeVisible();
+  await name.fill("");
+  await next.click();
+  await expect(missing).toBeVisible();
+  await name.fill("Refused");
+  await next.click();
+  await page.locator('[data-field="path"] input').fill("");
+  await next.click();
+  await expect(missing).toBeVisible();
+});
+
 test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {
   // The answers of an install with four eyes and the second factor on.
   const texts = await (await page.request.get("/static/i18n/en.json")).json();

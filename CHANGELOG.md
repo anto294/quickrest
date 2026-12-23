@@ -23,6 +23,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The maintenance of an append-only storage reached through rclone (S3, B2, SFTP and the others) had no field for the login that may delete: it always ran with the storage's own keys, and the storage refused it. It now asks for that storage's keys, a private key of several lines included. A REST server was not concerned.
 - With four eyes on, a request that was not written as the page expects (one sent by a script, with a role as a word and not a list) left the page of the approvals empty: no request could be approved there until that one expired. It now shows its method and address, and the others as before.
 - **Withdraw** did nothing in sight on a request already approved that waited for a one-time code or a sign-in: it was withdrawn, and the box still asked for the code. The wait now ends. When withdrawing fails, the page says so instead of saying that it was done.
+- After a new plan was refused by QuickRest, the steps no longer said "Fill in what is marked before going on" under what was missing.
 
 ## [0.3.10] - 2026-12-22
 
