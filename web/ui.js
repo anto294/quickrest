@@ -64,13 +64,25 @@ function clear(node) {
   return node;
 }
 
+// Whether the last click on a button started an action that takes time. The second half of a
+// double click then does nothing, on that button or on the one drawn in its place meanwhile: a
+// quick action is over, and the page drawn again, before it comes.
+let clickAsked = false;
+
 // A button: label, action, classes, icon. An action that returns a promise keeps the button
 // busy until it settles (a spinner after a moment, no second click meanwhile); one that ends
 // with an answer that went well (queue(), api()) ticks the button for a moment.
 function button(label, onclick, cls = "", iconName = "") {
+  let going = false;
   const node = el("button", { type: "button", class: cls, onclick: onclick ? (event) => {
+    if (going || (clickAsked && event.detail > 1)) return;
     const result = onclick(event);
-    if (result && typeof result.then === "function") working(node, result);
+    clickAsked = Boolean(result) && typeof result.then === "function";
+    if (!clickAsked) return;
+    going = true;
+    const over = () => (going = false);
+    result.then(over, over);
+    working(node, result);
   } : null }, label);
   if (iconName) node.prepend(icon(iconName));
   return node;

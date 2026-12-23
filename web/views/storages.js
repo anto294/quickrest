@@ -327,13 +327,15 @@ function storageForm(kind, existing, onsaved) {
     save.disabled = true;
     errorBox.textContent = "";
     const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
-    save.disabled = false;
     if (!answer.ok) {
+      save.disabled = false;
       showProblems(root, answer.data, errorBox);
       if (answer.data.error === "changed_elsewhere") await loadConfig();
       return;
     }
-    onsaved(answer.data);
+    // Busy until the form gives way to what comes next: pressed again while the page reads what
+    // was saved, it would make a second storage.
+    await onsaved(answer.data);
   }, "", "check");
   root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
   return root;

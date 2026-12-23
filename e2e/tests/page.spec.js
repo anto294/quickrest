@@ -1405,6 +1405,66 @@ test("a change made elsewhere shows by itself", async ({ page }) => {
   }
 });
 
+test("a double click does a thing once", async ({ page }) => {
+  /** @type {string[]} */
+  const sent = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST") sent.push(new URL(request.url()).pathname);
+  });
+  const tokens = async () => (await (await page.request.get("/api/v1/tokens")).json()).tokens.filter((one) => one.name === "clicked twice");
+  await logIn(page);
+  await page.goto("/#/settings/access");
+  await page.getByRole("button", { name: "New token" }).click();
+  const dialog = page.locator("#dialog");
+  await dialog.getByLabel("What it is for").fill("clicked twice");
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  sent.length = 0;
+  await dialog.getByRole("button", { name: "Make the token" }).dblclick();
+  await expect(dialog.locator(".key-shown")).toBeVisible();
+  // Time for a second one to be asked for, and made.
+  await page.waitForTimeout(1500);
+  const made = await tokens();
+  for (const token of made) {
+    await page.request.delete(`/api/v1/tokens/${token.id}`, { headers: { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" } });
+  }
+  expect([sent, made.length]).toEqual([["/api/v1/tokens"], 1]);
+  await dialog.getByRole("button", { name: "Close" }).last().click();
+  // One that is over at once, before the second click comes.
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "ok" } }));
+  await page.goto("/#/storages");
+  sent.length = 0;
+  await page.locator(".storage").first().getByRole("button", { name: "Test", exact: true }).dblclick({ delay: 120 });
+  await page.waitForTimeout(1000);
+  expect(sent.length).toBe(1);
+});
+
+test("a storage saved is not saved twice while the page reads it", async ({ page }) => {
+  await logIn(page);
+  const folder = path.join(root, "repos", "once");
+  fs.mkdirSync(folder, { recursive: true });
+  const made = async () => (await (await page.request.get("/api/v1/config")).json()).storages.filter((one) => one.location === folder);
+  await page.goto("/#/storages/new");
+  const panel = page.locator("#panel");
+  await panel.getByRole("button", { name: /^Local folder/ }).first().click();
+  await panel.getByLabel("Name").fill("Once");
+  await panel.getByLabel("Folder").fill(folder);
+  // A slow line: the page reads again what it shows, for a while.
+  await page.route("**/api/v1/dashboard**", async (route) => {
+    await new Promise((done) => setTimeout(done, 2500));
+    await route.continue().catch(() => {});
+  });
+  const save = panel.getByRole("button", { name: "Save and test" });
+  const saved = page.waitForResponse((answer) => answer.request().method() === "POST" && answer.url().endsWith("/api/v1/storages"));
+  await save.click();
+  await saved;
+  await page.waitForTimeout(500);
+  await save.click({ force: true });
+  await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+  const found = await made();
+  for (const one of found) await page.request.delete(`/api/v1/storages/${one.id}`, { headers: { "X-Requested-With": "fetch" } });
+  expect(found.length).toBe(1);
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);
