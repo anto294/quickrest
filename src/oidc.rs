@@ -380,6 +380,22 @@ impl Settings {
         Ok(())
     }
 
+    /// Whether a login goes the same way with other: the same provider, client and way back, and
+    /// the same secret, or the one kept (empty in other when keep_secret).
+    pub fn same_login(&self, other: &Self, keep_secret: bool) -> bool {
+        self.issuer == other.issuer
+            && self.client_id == other.client_id
+            && self.redirect_url == other.redirect_url
+            && (keep_secret || self.client_secret == other.client_secret)
+    }
+
+    /// Whether some rule makes somebody an admin.
+    pub fn makes_admins(&self) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.roles.iter().any(|role| role == roles::ADMIN))
+    }
+
     /// For the page: everything but the secret, and whether it is set.
     pub fn public(&self) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or_default();

@@ -1439,6 +1439,30 @@ async fn single_sign_on() {
     let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
     assert_eq!(status, 200, "{body}");
 
+    // The provider is the only way in now: another one, or its client or secret changed, was seen
+    // by nobody to let anyone in, and rules without an admin would leave nobody to change them.
+    for (field, value, code) in [
+        ("issuer", json!("https://id.example.com"), "sso_untested"),
+        ("client_id", json!("another"), "sso_untested"),
+        (
+            "redirect_url",
+            json!("https://other.local/login/oidc/callback"),
+            "sso_untested",
+        ),
+        ("client_secret", json!("another-secret"), "sso_untested"),
+        ("rules", json!([{"group": "qr-ops", "roles": ["operator"]}]), "sso_no_admin"),
+    ] {
+        let mut wrong = settings.clone();
+        wrong["client_secret"] = Value::Null;
+        wrong[field] = value;
+        let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &wrong.to_string(), LAN).await;
+        assert_eq!((status, body.contains(code)), (409, true), "{field}: {body}");
+    }
+    settings["name"] = json!("Our people");
+    settings["client_secret"] = Value::Null;
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+    assert_eq!((status, body.contains("Our people")), (200, true), "{body}");
+
     // Passwords are off: the main account's session ended, and its password no longer logs in.
     assert!(!gateway.local_login());
     let (status, _, _) = send(&app, "GET", "/api/v1/oidc", &as_admin, "", LAN).await;
