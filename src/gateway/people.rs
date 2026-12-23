@@ -236,10 +236,15 @@ pub(super) async fn put_user(
         }
     }
     gateway.auth.end_sessions_of(Kind::Local, &name, None);
+    let changed = if done.is_empty() {
+        String::new()
+    } else {
+        format!(" changed: {}", done.join(", "))
+    };
     gateway.audit(
         &who.audit_name(),
         &address,
-        &format!("Person {name:?} changed: {}; their sessions ended", done.join(", ")),
+        &format!("Person {name:?}{changed}; their sessions ended"),
     );
     axum::Json(json!({"ok": true})).into_response()
 }

@@ -1156,6 +1156,7 @@ function addPersonDialog(redraw) {
 // Change a person: roles, a new password, the second factor removed (a lost phone).
 function changePersonDialog(person, redraw) {
   const roles = rolesPicker(person.roles);
+  const shown = roles.value();
   const password = el("input", { type: "password", autocomplete: "new-password", placeholder: t("people.password_keep") });
   const totpOff = person.totp ? toggle(t("people.totp_off"), false, t("people.totp_off_help")) : null;
   const box = reauthBox();
@@ -1167,7 +1168,10 @@ function changePersonDialog(person, redraw) {
     el("p", { class: "muted small", text: t("people.sessions_end") }),
     box, error,
     el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
-      const body = { roles: roles.value() };
+      // The roles only when they were changed here: those given elsewhere since this page was
+      // read, or taken away, are not brought back by a new password.
+      const chosen = roles.value();
+      const body = chosen.join() === shown.join() ? {} : { roles: chosen };
       if (password.value) body.password = password.value;
       if (totpOff && totpOff.input.checked) body.totp_off = true;
       const answer = await api("PUT", `/api/v1/users/${encodeURIComponent(person.name)}`, body, box.headers());
@@ -1453,6 +1457,8 @@ function ssoDialog(status, redraw) {
   const error = el("p", { class: "error", role: "alert" });
   const save = button(t("action.save"), async () => {
     const body = {
+      // As this dialog read them: rules changed elsewhere since do not come back.
+      rev: s.rev,
       name: name.value.trim(), issuer: issuer.value.trim(), client_id: clientId.value.trim(),
       client_secret: secret.value ? secret.value : noSecret && noSecret.input.checked ? "" : null,
       redirect_url: redirect.value.trim(), scopes: scopes.value.trim(), username_claim: userClaim.value.trim(),

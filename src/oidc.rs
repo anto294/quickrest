@@ -396,11 +396,17 @@ impl Settings {
             .any(|rule| rule.roles.iter().any(|role| role == roles::ADMIN))
     }
 
-    /// For the page: everything but the secret, and whether it is set.
+    /// What the settings are now, in a few letters: other ones as soon as anything changes.
+    pub fn revision(&self) -> String {
+        hex::encode(&Sha256::digest(serde_json::to_vec(self).unwrap_or_default())[..8])
+    }
+
+    /// For the page: everything but the secret, whether it is set, and the revision.
     pub fn public(&self) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or_default();
         value["client_secret"] = Value::Null;
         value["secret_set"] = json!(!self.client_secret.is_empty());
+        value["rev"] = json!(self.revision());
         value
     }
 }
@@ -496,10 +502,15 @@ impl Sso {
         })
     }
 
-    /// Save settings from the page; a secret sent as null keeps the one saved. Blocking (a write).
-    pub fn save(&self, mut settings: Settings, keep_secret: bool) -> Result<(), SsoError> {
+    /// Save settings from the page; a secret sent as null keeps the one saved. read: the revision
+    /// of those the page read, refused when others are saved since: rules changed elsewhere would
+    /// come back as they were, and with them the roles they gave. Blocking (a write).
+    pub fn save(&self, mut settings: Settings, keep_secret: bool, read: Option<&str>) -> Result<(), SsoError> {
         if self.from_env {
             return Err(SsoError::Code("sso_from_env"));
+        }
+        if read.is_some() && read != self.settings().map(|now| now.revision()).as_deref() {
+            return Err(SsoError::Code("changed_elsewhere"));
         }
         if keep_secret && let Some(saved) = lock(&self.settings).as_ref() {
             // It is kept for the provider it was given for: another one gets one typed again.
@@ -1495,11 +1506,11 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("calls itself")
         );
-        sso.save(settings(&issuer), false).unwrap();
+        sso.save(settings(&issuer), false, None).unwrap();
         assert!(Sso::new(dir.path(), &Env::new()).enabled());
         let mut changed = settings(&issuer);
         changed.client_secret = String::new();
-        sso.save(changed, true).unwrap();
+        sso.save(changed, true, None).unwrap();
         assert_eq!(
             sso.settings().unwrap().client_secret,
             "client-secret",
@@ -1508,7 +1519,7 @@ pub(crate) mod tests {
         let mut elsewhere = settings("https://id.example.net/realms/other");
         elsewhere.client_secret = String::new();
         assert!(
-            matches!(sso.save(elsewhere, true), Err(SsoError::Code("secret_server_changed"))),
+            matches!(sso.save(elsewhere, true, None), Err(SsoError::Code("secret_server_changed"))),
             "not for another provider"
         );
         assert_eq!(sso.settings().unwrap().issuer, issuer);

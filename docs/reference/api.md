@@ -73,6 +73,10 @@ it names was changed by somebody else meanwhile, the answer is `409 changed_else
 nothing is saved, instead of undoing that change. Read it again, then change it. A document
 without `rev` is written over whatever is there.
 
+The single sign-on settings of `GET /api/v1/oidc` have a `rev` too, and `PUT` follows the same
+rule. Of a person, `PUT /api/v1/users/{name}` changes only what is sent: leave `roles` out to
+set a password.
+
 The whole configuration has a `rev` of its own, which is `config_rev` in `GET /api/v1/status`:
 read the configuration again when it is not the one you have.
 

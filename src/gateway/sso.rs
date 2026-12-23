@@ -213,7 +213,8 @@ pub(super) async fn get_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
 /// The answer of a change of single sign-on that could not be made.
 pub(super) fn sso_failed(gateway: &Gateway, err: oidc::SsoError) -> Response {
     match err {
-        oidc::SsoError::Code(code) => error(if code == "sso_from_env" { 409 } else { 400 }, code),
+        oidc::SsoError::Code(code @ ("sso_from_env" | "changed_elsewhere")) => error(409, code),
+        oidc::SsoError::Code(code) => error(400, code),
         oidc::SsoError::Io(err) => {
             (gateway.log)(&format!("ERROR: cannot save {}: {err}", oidc::OIDC_FILE));
             error(500, "save_failed")
@@ -240,6 +241,7 @@ pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
         Err(response) => return response,
     };
     let keep_secret = data.get("client_secret").is_none_or(Value::is_null);
+    let read = data.get("rev").and_then(Value::as_str).map(str::to_string);
     let mut data = Value::Object(data);
     if keep_secret {
         data["client_secret"] = json!("");
@@ -265,7 +267,7 @@ pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
     }
     let (issuer, rules, local) = (settings.issuer.clone(), settings.rules.len(), settings.local_login);
     let worker = Arc::clone(&gateway);
-    match tokio::task::spawn_blocking(move || worker.sso.save(settings, keep_secret)).await {
+    match tokio::task::spawn_blocking(move || worker.sso.save(settings, keep_secret, read.as_deref())).await {
         Ok(Ok(())) => {
             let mut ended = vec![Kind::Sso];
             if !gateway.local_login() {

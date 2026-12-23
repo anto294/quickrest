@@ -1394,6 +1394,36 @@ test("a page left open does not undo what was changed elsewhere", async ({ page 
   }
 });
 
+test("a new password from a page left open does not bring back the roles of then", async ({ page }) => {
+  const headers = { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" };
+  const person = async () => (await (await page.request.get("/api/v1/users")).json()).users.find((one) => one.name === "eve");
+  await logIn(page);
+  await page.request.post("/api/v1/users", { headers, data: { name: "eve", password: "the-password-of-eve", roles: ["admin"] } });
+  try {
+    await page.goto("/#/settings/people");
+    const row = page.locator("tr").filter({ hasText: "eve" });
+    await expect(row).toBeVisible();
+    // Another admin takes the role away.
+    await page.request.put("/api/v1/users/eve", { headers, data: { roles: ["viewer"] } });
+    await row.getByRole("button", { name: "Change" }).click();
+    const dialog = page.locator("#dialog");
+    await dialog.getByLabel("New password").fill("another-password-of-eve");
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    expect((await person()).roles).toEqual(["viewer"]);
+    // A role changed here is.
+    await row.getByRole("button", { name: "Change" }).click();
+    await dialog.getByText("Operator", { exact: true }).click();
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    expect((await person()).roles).toEqual(["operator"]);
+  } finally {
+    await page.request.delete("/api/v1/users/eve", { headers });
+  }
+});
+
 test("a change made elsewhere shows by itself", async ({ page }) => {
   const plan = (config) => config.plans.find((p) => p.name.startsWith("Documents"));
   await logIn(page);

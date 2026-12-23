@@ -893,6 +893,8 @@ async fn people_and_roles() {
     let (status, _, body) = send(&app, "PUT", "/api/v1/users/anna", &reauth, &change, LAN).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(send(&app, "GET", "/api/v1/status", &as_anna, "", LAN).await.0, 401);
+    // What is not sent stays as it is: the password, and her roles below.
+    assert_eq!(send(&app, "PUT", "/api/v1/users/anna", &reauth, "{}", LAN).await.0, 200);
     let (status, headers, _) = send(
         &app,
         "POST",
@@ -941,6 +943,7 @@ async fn people_and_roles() {
         "AUDIT: Person \"anna\" added (viewer) by \"admin\"",
         "AUDIT: Login by \"anna\"",
         "AUDIT: Person \"anna\" changed: roles now operator; their sessions ended by \"admin\"",
+        "AUDIT: Person \"anna\"; their sessions ended by \"admin\"",
         "AUDIT: Person \"anna\" removed; their sessions ended by \"admin\"",
     ] {
         assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted} in {lines:?}");
@@ -1460,6 +1463,13 @@ async fn single_sign_on() {
     }
     settings["name"] = json!("Our people");
     settings["client_secret"] = Value::Null;
+    // Settings read before others were saved do not bring back the rules of then.
+    settings["rev"] = json!("0011223344556677");
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+    assert_eq!((status, body.contains("changed_elsewhere")), (409, true), "{body}");
+    let (_, _, body) = send(&app, "GET", "/api/v1/oidc", &as_boss, "", LAN).await;
+    settings["rev"] = serde_json::from_str::<Value>(&body).unwrap()["settings"]["rev"].clone();
+    assert!(settings["rev"].is_string());
     let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
     assert_eq!((status, body.contains("Our people")), (200, true), "{body}");
 
