@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.11] - 2026-12-23
+
 ### Security
 
 - **The key of an Internxt account was shown to everyone who logs in.** Five options that rclone keeps for itself hold a secret, and QuickRest took them for any other option: they were in `config.json`, which is meant to hold no secret, and in what the page and the API show to every person who logs in, viewers included, and to API tokens. The one that matters most is Internxt's `mnemonic`, the key everything in the account is encrypted with: every Internxt storage has it, since rclone does not work without. The others are Mega's `session_id` and iCloud Drive's `_auth_session`, when they were filled in, and two one-time codes (Internxt's `2fa_code`, Jottacloud's `auth_code`). They are now kept among the secrets. Those already there are moved at the first start after the update, and the log says so; a file or a script that gives them among the options still works. If you have an Internxt storage and others can log in to this QuickRest, take that key as known to them.
@@ -522,7 +524,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.10...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.11...HEAD
+[0.3.11]: https://github.com/anto294/quickrest/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/anto294/quickrest/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/anto294/quickrest/compare/v0.3.8...v0.3.9
 [0.3.8]: https://github.com/anto294/quickrest/compare/v0.3.7...v0.3.8
