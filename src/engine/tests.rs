@@ -1,6 +1,6 @@
 use super::*;
 use crate::rclone::tests::fake_rclone_reading;
-use crate::restic::tests::{fake_restic, leave_lock};
+use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::{local_storage, plan_on, store_in};
 use std::os::unix::fs::PermissionsExt;
 
@@ -2421,6 +2421,11 @@ async fn restore_tests_read_back_and_compare() {
     let recorded: Value =
         serde_json::from_str(&engine.history.get_meta(&format!("verified:{repo}")).unwrap().unwrap()).unwrap();
     assert_eq!(recorded["files"], 1);
+    // The repository held by another run for a moment: what restic says of it is no part of the file.
+    let held = leave_lock_until(&dir.path().join("repos/disk/main"), "dump");
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!held.exists());
     // The source changed since: read back, not compared.
     let source = dir.path().join("data/docs/a.txt");
     std::fs::write(&source, "HELLO").unwrap();

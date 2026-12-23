@@ -58,6 +58,10 @@ const STALE_LOCK: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
 const LOCK_MARGIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// With more locks than this in a repository none is looked at: each takes a run of restic.
 const STALE_LOCKS: usize = 50;
+/// The command that writes a file of a snapshot on stdout, with what keeps stdout to the file:
+/// without --quiet, a restic that finds the repository locked writes there that it waits, and
+/// the line would be the first of the file.
+pub const DUMP: [&str; 2] = ["dump", "--quiet"];
 /// The lines of stderr kept for the error message and the history.
 const STDERR_LINES: usize = 40;
 /// One line of restic is at most this long (ls of a file with a very long name).
@@ -1334,6 +1338,15 @@ pub mod tests {
         file
     }
 
+    /// Put a lock in a repository of the fake whose run ends while a run of command waits for it; its file.
+    pub fn leave_lock_until(repo: &std::path::Path, command: &str) -> std::path::PathBuf {
+        let file = leave_lock(repo, '9', 1);
+        let mut lock: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        lock["until"] = command.into();
+        std::fs::write(&file, lock.to_string()).unwrap();
+        file
+    }
+
     /// The locks of runs that are no more (over half an hour old) are removed, and what met them
     /// runs once more, however restic is run. A lock that may be of a live run stays, and with it
     /// every other: restic's unlock is not even called.
@@ -1690,12 +1703,8 @@ echo 'words with secret-password'
                 .unwrap();
             let actual = std::fs::metadata(data.join("f.txt")).unwrap().modified().unwrap();
             assert!(crate::clock::same_instant(node["mtime"].as_str().unwrap(), actual), "{url}");
-            let dump = [
-                "dump".to_string(),
-                "--".into(),
-                "latest".into(),
-                node["path"].as_str().unwrap().to_string(),
-            ];
+            let mut dump = DUMP.map(String::from).to_vec();
+            dump.extend(["--".into(), "latest".into(), node["path"].as_str().unwrap().to_string()]);
             let (size, hash) = restic.dump_hash(&to, &dump, &cancel).await.unwrap();
             assert_eq!(size, 7);
             assert_eq!(
@@ -1738,5 +1747,47 @@ echo 'words with secret-password'
             by_recovery.password = "recovery-key-1".into();
             restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
         }
+        // Read while another run holds the repository alone: restic waits, and what it says of
+        // it is not in the file. The lock is that of a check stopped as soon as it is there.
+        let (locks, to) = (dir.path().join("local/locks"), target(&folder("local")));
+        let held = || {
+            let files = std::fs::read_dir(&locks).unwrap().map(|file| file.unwrap().path());
+            files.into_iter().find(|file| file.file_name().unwrap().len() == 64)
+        };
+        for _ in 0..100 {
+            let mut check = std::process::Command::new(&binary)
+                .args(["restic", "check", "--no-cache"])
+                .env_clear()
+                .envs([("RESTIC_REPOSITORY", &to.url), ("RESTIC_PASSWORD", &to.password)])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            while held().is_none() && check.try_wait().unwrap().is_none() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            let _ = check.kill();
+            check.wait().unwrap();
+            if held().is_some() {
+                break;
+            }
+        }
+        let lock = held().expect("a check stopped with its lock in place");
+        let gone = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(2));
+            std::fs::remove_file(lock).unwrap();
+        });
+        let (mut dump, started) = (DUMP.map(String::from).to_vec(), std::time::Instant::now());
+        dump.extend([
+            "--".into(),
+            "latest".into(),
+            data.join("f.txt").to_string_lossy().into_owned(),
+        ]);
+        dump.insert(2, format!("--path={}", data.display()));
+        let outcome = restic.run(&to, &dump, None, None, None, true, &cancel).await.unwrap();
+        assert_eq!(outcome.exit_code, EXIT_OK, "{:?}", outcome.stderr);
+        assert!(started.elapsed() >= Duration::from_secs(2), "it did not wait");
+        assert_eq!(outcome.stdout, std::fs::read(data.join("f.txt")).unwrap());
+        gone.join().unwrap();
     }
 }

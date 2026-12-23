@@ -161,9 +161,21 @@ def readable_locks(folder):
     return found
 
 
-def refuse_if_locked(folder):
-    """As restic with a lock in the repository (each is taken for an exclusive one): exit 11."""
+def refuse_if_locked(folder, command, opts):
+    """As restic with a lock in the repository (each is taken for an exclusive one): exit 11.
+
+    One with "until" (a command) is of a run that ends while that command waits for it, and is
+    met by no other: restic says on stdout that it waits, unless told to be quiet or to write
+    JSON, and goes on.
+    """
     locks = readable_locks(folder)
+    for name, lock in list(locks.items()):
+        if lock is not None and "until" in lock:
+            del locks[name]
+            if lock["until"] == command:
+                (folder / "locks" / name).unlink()
+                if not {"quiet", "json"} & set(opts):
+                    print(f"repo already locked, waiting up to {opts['retry-lock'][0]} for the lock", flush=True)
     for name, lock in locks.items():
         if lock is not None and lock.get("renewals"):
             # Its run is alive, and writes it anew under another name while this one waits.
@@ -305,9 +317,9 @@ def main():
         print(f"successfully removed {len(gone)} locks" if gone else "unlock done")
         return
     if "no-lock" not in opts:
-        refuse_if_locked(folder)
+        refuse_if_locked(folder, command, opts)
         if command == "copy":
-            refuse_if_locked(Path(os.environ["RESTIC_FROM_REPOSITORY"]))
+            refuse_if_locked(Path(os.environ["RESTIC_FROM_REPOSITORY"]), command, opts)
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":

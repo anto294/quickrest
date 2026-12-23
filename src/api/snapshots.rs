@@ -3,7 +3,7 @@
 //! and finding a file by its name.
 
 use super::{
-    ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, EXIT_OK, FIND_BATCH,
+    ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
     FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue,
     IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, PREVIEW,
     PREVIEW_TIME, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value,
@@ -345,7 +345,7 @@ pub(super) async fn get_download(
     if !["", "zip", "tar"].contains(&archive.as_str()) {
         return error(400, "archive_invalid");
     }
-    let mut args = vec!["dump".to_string()];
+    let mut args = DUMP.map(String::from).to_vec();
     if !archive.is_empty() {
         args.push(format!("--archive={archive}"));
     }

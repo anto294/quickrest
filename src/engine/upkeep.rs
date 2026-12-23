@@ -3,11 +3,11 @@
 //! hooks and health check pings.
 
 use super::{
-    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, Duration, EXIT_OK, EXIT_WRONG_PASSWORD,
-    Engine, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult, Operation, PRUNE, Plan, Redactor, Repo, Running,
-    SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES,
-    VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark, history, json, keys, lock, maintenance_target,
-    new_session, notify, paths, pick, progress_of, prune_args, random, stop_child, unchanged_source_hash,
+    Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
+    EXIT_WRONG_PASSWORD, Engine, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult, Operation, PRUNE, Plan,
+    Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY,
+    VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark, history, json, keys, lock,
+    maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, stop_child, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use std::io::Write as _;
@@ -807,7 +807,8 @@ impl Engine {
                     .cloned()
                     .unwrap_or_default(),
             );
-            let args = vec!["dump".to_string(), "--".into(), snapshot.clone(), path.clone()];
+            let mut args = DUMP.map(String::from).to_vec();
+            args.extend(["--".into(), snapshot.clone(), path.clone()]);
             let (read, hash) = self.restic.dump_hash(&target, &args, &op.cancel).await?;
             if read != size {
                 return Err(OpError::failed(

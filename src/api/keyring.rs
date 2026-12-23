@@ -2,8 +2,8 @@
 //! what it brings back.
 
 use super::{
-    App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError, Parts,
-    Path, Response, SOURCE_AUDIT, State, StatusCode, Target, Value, blocking, check_local_repo, check_repo_path, error,
+    App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, DUMP, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
+    Parts, Path, Response, SOURCE_AUDIT, State, StatusCode, Target, Value, blocking, check_local_repo, check_repo_path, error,
     history, json, keys, read_json, recovery, restic_error, run_error, store_error,
 };
 
@@ -242,7 +242,8 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
         return error(404, "config_backup_missing");
     };
     let file = format!("/{}", recovery::BUNDLE_FILE);
-    let args = ["dump".to_string(), "--no-lock".into(), snapshot, file];
+    let mut args = DUMP.map(String::from).to_vec();
+    args.extend(["--no-lock".into(), snapshot, file]);
     let dumped = match parts.restic.run(&target, &args, None, None, None, true, &cancel).await {
         Ok(outcome) if outcome.exit_code == EXIT_OK => outcome.stdout,
         Ok(outcome) => return run_error(&outcome),

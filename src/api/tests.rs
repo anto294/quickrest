@@ -1,7 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
 use crate::procs::LogBuffer;
-use crate::restic::tests::{fake_restic, leave_lock};
+use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::store_in;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -2700,6 +2700,12 @@ async fn a_locked_repository_is_told_to_who_asks() {
     idle(&core).await;
     let (status, _, _) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
     assert_eq!((status, left.exists()), (200, false));
+    // Held by a run that ends in time: the file, and in it nothing of restic's wait.
+    let held = leave_lock_until(&location.join("docs"), "dump");
+    let file = format!("/api/v1/repos/{id}/download?snapshot=latest&path={}/a.txt", data.display());
+    let (status, _, body) = call(socket, "GET", &file, &[], "").await;
+    assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (200, "one"));
+    assert!(!held.exists());
     core.stop.cancel();
 }
 
