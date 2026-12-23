@@ -1555,6 +1555,21 @@ test("the notice that snapshots wait to be deleted does not show over their list
   await expect(notice).toHaveCount(1);
 });
 
+test("one snapshot that waits to be deleted is not told as many", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.deletions = { waiting: 1, next: Math.floor(Date.now() / 1000) + 3600 };
+  });
+  await answerWith(page, "/api/v1/deletions", (answer) => {
+    answer.delay = 24;
+  });
+  await logIn(page);
+  await page.goto("/#/settings/general");
+  await expect(page.locator("#banners").getByText("One snapshot waits to be deleted")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.locator(".settings-menu").getByRole("button", { name: "Safeguards", exact: true }).click();
+  await expect(page.locator('[data-field="delete_delay"] option:checked')).toHaveText("1 day");
+});
+
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
   // 40 daily snapshots; how many stay is what the engine itself answers for these policies
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and

@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A download stopped halfway in the browser left restic's lock in the repository. The next prune, check or pin of that repository then waited for it, and failed, until the lock was half an hour old or somebody pressed **Unlock**. Backups went on. restic is now read until it has ended, and removes its lock.
 - A download from a backup that broke off halfway left no word of why, in the page or in the log. The log now has what restic said.
 - The lines of the log had their numbers from 0 at each start. A script that asks for those newer than the last it has (`GET /api/v1/logs?since=`), or the **Log** tab of a page open on a QuickRest without a login, saw nothing of a new start until it had more lines than the one before. The numbers now go on from one start to the next.
+- "1 snapshots" and "1 days" in the deletions with a delay: one is now told as one.
 
 ## [0.3.11] - 2026-12-23
 

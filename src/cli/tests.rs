@@ -631,3 +631,20 @@ fn where_the_service_is() {
     );
     assert!(!who(&env(&[])).is_empty());
 }
+
+/// One of something is told as one, here and in the page.
+#[test]
+fn one_is_not_many() {
+    let one = |key: &str| {
+        let time = [("count", "1".into()), ("time", "noon".into()), ("delay", "a day".into())];
+        text(key, &time)
+    };
+    for key in [
+        "deletions.banner",
+        "deletions.kept",
+        "snapshot.forget_delayed",
+        "snapshot.forget_text_delayed",
+    ] {
+        assert!(one(key).contains("ne snapshot") && !one(key).contains('{'), "{}", one(key));
+    }
+}
