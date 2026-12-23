@@ -800,6 +800,8 @@ async function savePlan(draft, id, root, errorBox) {
   }
   if (!answer.ok) {
     showProblems(root, answer.data, errorBox);
+    // What it is now, for when it is opened again.
+    if (answer.data.error === "changed_elsewhere") await loadConfig();
     return answer;
   }
   const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
@@ -1018,7 +1020,9 @@ function sentenceOf(draft, root) {
 // ---------------------------
 
 // Edit a plan in the side panel, its sections as tabs, open on the section asked for.
-function editPlanPanel(plan, section = "what") {
+function editPlanPanel(shown, section = "what") {
+  // As it is now: the page that offers this may have been drawn before it changed.
+  const plan = planOf(shown.id) || shown;
   const draft = JSON.parse(JSON.stringify(plan));
   const sections = planSections(draft, false);
   const errorBox = el("p", { class: "error", role: "alert" });

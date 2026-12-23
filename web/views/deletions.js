@@ -85,11 +85,12 @@ async function deletionsGroup(root, error) {
   const answer = await api("GET", "/api/v1/deletions");
   if (!answer.ok) return null;
   const { delay, forced, deletions } = answer.data;
+  const drawn = STATE.config.settings;
   const group = settingGroup("trash", t("deletions.title"), el("p", { class: "muted small", text: t("deletions.help") }));
   const picker = select(delayChoices(delay), delay, { onchange: async (e) => {
     const hours = Number(e.target.value);
     e.target.value = delay;
-    await saveDelay(hours, root, error);
+    await saveDelay(hours, root, error, drawn);
   } });
   picker.disabled = forced || !can("admin");
   if (forced) group.append(banner("info", t("deletions.forced", { delay: delayText(delay) })));
@@ -106,10 +107,10 @@ async function deletionsGroup(root, error) {
   return group;
 }
 
-// Save a new delay: a shorter one asks for the password again.
-async function saveDelay(hours, root, error) {
-  const body = settingsBody({ delete_delay: hours });
-  const answer = await api("PUT", "/api/v1/settings", body);
+// Save a new delay: a shorter one asks for the password again. drawn: the settings the page
+// showed (putSettings).
+async function saveDelay(hours, root, error, drawn) {
+  const answer = await putSettings({ delete_delay: hours }, drawn);
   if (answer.ok) {
     toast(t("message.saved"), "ok");
     await refresh();
@@ -121,7 +122,7 @@ async function saveDelay(hours, root, error) {
   }
   const text = hours ? t("deletions.shorter_text", { delay: delayText(hours) }) : t("deletions.off_text");
   withReauth(t("deletions.shorter_title"), text, t("action.save"), async (headers) => {
-    const again = await api("PUT", "/api/v1/settings", body, headers);
+    const again = await putSettings({ delete_delay: hours }, drawn, headers);
     if (!again.ok) return errorText(again.data);
     closeDialog();
     toast(t("message.saved"), "ok");

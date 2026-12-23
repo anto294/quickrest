@@ -145,6 +145,16 @@ Two things came with it. An operation reads the key of its repository again once
 
 A request that changes something runs in a task of its own in the core, up to its audit line. The gateway gives up on an answer after two minutes, and drops the request when the browser goes away; if that dropped the work too, it would stop wherever it was, between the write of a file and the state in memory, or before the audit said what had been done. Only the two requests that look for long and change nothing (the dry run of a plan, the preview of a restore) stop with the browser, and leave their place to the next.
 
+## What was changed elsewhere is never undone by an older page
+
+The page sends a plan, a storage and the settings back whole: the server checks a document, not a list of changes, and a field left out takes its default. So a page that had read the plan the day before and only paused it brought back the plan of the day before, a folder added meanwhile lost from the backup without a word. Pages are left open for days, on more than one device, and more than one person may be an admin.
+
+Each plan, each storage and the settings now have a revision (`rev`): the start of the SHA-256 of the item as it is kept. Not a counter: nothing more to save, and it is the same after a restart or a copy of the state brought back. The page sends it back with the document, and the check and the save are made under the same lock. The answer to an older one is a refusal, not a merge: the server cannot know which of the two is meant. The page can when it changes one thing (a pause, a setting): it reads again and sends that one change over what is there now, and refuses by itself when the very field it changes is another one. A form left open is refused, and says so.
+
+`rev` may be left out: a script that says what a plan must be, and not what it saw, writes over whatever is there as before, and so does the file of configuration as code.
+
+The status has the revision of the whole configuration, so a page left open reads it again within a few seconds of any change, and shows what is there.
+
 ## The licenses of what is in the programs
 
 QuickRest's two programs are static: some 180 crates in one, some 240 Go modules in the other, and nearly every license asks that its text go with each copy. Up to 0.3.9 only restic's and rclone's did. `packaging/licenses.py` collects them all from the sources the programs are built from, at each release, so nobody keeps a list by hand: the crates from what cargo compiles for that target, the Go modules from what the build compiles, checked against the list Go writes in the engine itself. Rust's own library comes with a document of its own, copied as it is; musl's license is kept in the repository, since the toolchain has the library and not its text.

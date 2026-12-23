@@ -321,7 +321,7 @@ function showRecoveryKit() {
 // ---------------------------
 
 // The whole document of the settings with changes over those in force, so that nothing
-// falls back to its default.
+// falls back to its default, and the revision they were read at (rev).
 function settingsBody(changes) {
   const s = STATE.config.settings;
   return {
@@ -330,13 +330,27 @@ function settingsBody(changes) {
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
     summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT, delete_delay: s.delete_delay ?? 0,
+    rev: s.rev,
     ...changes,
   };
 }
 
-// Save settings: the whole document (settingsBody).
-async function saveSettings(changes, root, error) {
-  const answer = await api("PUT", "/api/v1/settings", settingsBody(changes));
+// Send changes of the settings: the answer. Settings changed elsewhere since this page read them
+// are read again first, once, and kept. drawn: those the form showed; when one of its own fields
+// is another now, nothing is sent: what was typed over would be lost without a word.
+async function putSettings(changes, drawn, headers = {}) {
+  const theirs = () => Object.keys(changes).some((key) => JSON.stringify(STATE.config.settings[key]) !== JSON.stringify(drawn[key]));
+  for (let again = false; ; again = true) {
+    if (theirs()) return { ok: false, status: 409, data: { error: "changed_elsewhere", problems: [] } };
+    const answer = await api("PUT", "/api/v1/settings", settingsBody(changes), headers);
+    if (again || answer.ok || answer.data.error !== "changed_elsewhere") return answer;
+    if (!(await loadConfig())) return answer;
+  }
+}
+
+// Save settings: the whole document (settingsBody). drawn: those the form showed (putSettings).
+async function saveSettings(changes, root, error, drawn = STATE.config.settings) {
+  const answer = await putSettings(changes, drawn);
   if (!answer.ok) {
     showProblems(root, answer.data, error);
     return false;
@@ -438,7 +452,7 @@ function notificationsPane(pane) {
     } else {
       changes.notify_url = url.value_();
     }
-    return saveSettings(changes, root, error);
+    return saveSettings(changes, root, error, s);
   };
   root.append(
     settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack" },
@@ -518,16 +532,16 @@ function generalPane(pane) {
   const error = el("p", { class: "error", role: "alert" });
   const root = el("div", { class: "stack" });
   const concurrent = select(counts, s.max_concurrent, { onchange: async (e) => {
-    if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error)) toast(t("message.saved"), "ok");
+    if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error, s)) toast(t("message.saved"), "ok");
   } });
   const instance = textInput(s.instance_name || "", { maxlength: 60, placeholder: STATE.config.host || "" });
   const saveName = async () => {
     if (instance.value.trim() === (s.instance_name || "")) return;
-    if (await saveSettings({ instance_name: instance.value.trim() }, root, error)) toast(t("message.saved"), "ok");
+    if (await saveSettings({ instance_name: instance.value.trim() }, root, error, s)) toast(t("message.saved"), "ok");
   };
   instance.addEventListener("change", saveName);
   const mode = select([["basic", t("mode.basic")], ["advanced", t("mode.advanced")]], advancedMode() ? "advanced" : "basic", { onchange: async (e) => {
-    if (await saveSettings({ ui_mode: e.target.value }, root, error)) toast(t("message.saved"), "ok");
+    if (await saveSettings({ ui_mode: e.target.value }, root, error, s)) toast(t("message.saved"), "ok");
   } });
   const advanced = advancedMode();
   // A part of advanced mode is false in basic mode: left out.
@@ -900,7 +914,7 @@ function copiesDialog(done) {
       return;
     }
     save.disabled = true;
-    const saved = await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, body, error);
+    const saved = await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, body, error, s);
     save.disabled = false;
     if (!saved) return;
     closeDialog();

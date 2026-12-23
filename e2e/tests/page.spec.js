@@ -1330,6 +1330,81 @@ test.describe("half past midnight in Rome, still the day before in UTC", () => {
   });
 });
 
+/** The configuration as the server has it, and a change made in it from elsewhere: another
+ * page, another person. path: of the item; item: how it is found; change: its new fields. */
+async function changeElsewhere(page, path, item, change) {
+  const config = async () => (await page.request.get("/api/v1/config")).json();
+  const { rev, ...now } = item(await config());
+  const answer = await page.request.put(path(now), { headers: { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" }, data: { ...now, ...change } });
+  expect(answer.status(), await answer.text()).toBe(200);
+  return async () => item(await config());
+}
+
+test("a page left open does not undo what was changed elsewhere", async ({ page }) => {
+  const plan = (config) => config.plans.find((p) => p.name.startsWith("Documents"));
+  const ofPlan = (p) => `/api/v1/plans/${p.id}`;
+  const settings = (config) => config.settings;
+  // A page that has not read again yet that the configuration is another one.
+  await answerWith(page, "/api/v1/status", (status) => {
+    delete status.config_rev;
+  });
+  await logIn(page);
+  await openPlan(page);
+  const was = plan(await (await page.request.get("/api/v1/config")).json());
+  try {
+    // One click that sends the whole plan: only what it is for changes.
+    let now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso"], schedule: "15 5 * * *" });
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Pause" }).click();
+    await expect(page.locator("#toasts")).toContainText("paused");
+    expect(await now()).toMatchObject({ enabled: false, excludes: ["*.iso"], schedule: "15 5 * * *" });
+    // An editor open while it changed: nothing is saved, and it says why; open again, it is right.
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    const panel = page.locator("#panel");
+    now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso", "*.img"] });
+    await panel.locator('[data-field="name"] input').fill("Documents of the old page");
+    await panel.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(panel.locator(".error").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+    expect(await now()).toMatchObject({ name: "Documents", excludes: ["*.iso", "*.img"] });
+    await panel.getByRole("button", { name: "Close" }).click();
+    await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    await expect(panel.locator('[data-field="excludes"] textarea')).toHaveValue("*.iso\n*.img");
+    await panel.getByRole("button", { name: "Close" }).click();
+    // A setting: the others are as they were made elsewhere.
+    await page.goto("/#/settings/general");
+    now = await changeElsewhere(page, () => "/api/v1/settings", settings, { summary_schedule: "0 8 * * *" });
+    await page.locator('[data-field="instance_name"] input').fill("Old page");
+    await page.locator('[data-field="instance_name"] input').press("Tab");
+    await expect(page.locator("#instance")).toHaveText("Old page");
+    expect(await now()).toMatchObject({ instance_name: "Old page", summary_schedule: "0 8 * * *" });
+    // A form with a field that is another now: nothing is sent.
+    await page.locator(".settings-menu").getByRole("button", { name: "Notifications", exact: true }).click();
+    const when = page.locator('[data-field="notify_on"] select');
+    await expect(when).toBeVisible();
+    now = await changeElsewhere(page, () => "/api/v1/settings", settings, { summary_schedule: "" });
+    await when.selectOption("always");
+    await page.locator(".settings-page").getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.locator(".settings-page .error").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+    expect(await now()).toMatchObject({ notify_on: "failure", summary_schedule: "" });
+  } finally {
+    await changeElsewhere(page, ofPlan, plan, { name: was.name, enabled: was.enabled, excludes: was.excludes, schedule: was.schedule });
+    await changeElsewhere(page, () => "/api/v1/settings", settings, { instance_name: "", notify_on: "failure", summary_schedule: "0 8 * * 1" });
+  }
+});
+
+test("a change made elsewhere shows by itself", async ({ page }) => {
+  const plan = (config) => config.plans.find((p) => p.name.startsWith("Documents"));
+  await logIn(page);
+  await openPlan(page);
+  await changeElsewhere(page, (p) => `/api/v1/plans/${p.id}`, plan, { name: "Documents renamed" });
+  try {
+    await expect(page.getByRole("heading", { name: "Documents renamed", level: 1 })).toBeVisible();
+  } finally {
+    await changeElsewhere(page, (p) => `/api/v1/plans/${p.id}`, plan, { name: "Documents" });
+  }
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);

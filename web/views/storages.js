@@ -299,6 +299,8 @@ function storageForm(kind, existing, onsaved) {
       wake_wait: Number(wakeWait.value) || 120,
       secrets: {},
     };
+    // As this form read it: a change made elsewhere since is not undone.
+    if (existing) documentToSend.rev = existing.rev;
     if (certs) documentToSend.ca_cert = certs.value();
     if (appendOnly) documentToSend.append_only = appendOnly.input.checked;
     if (maintenance) documentToSend.maintenance_location = maintenance.value.trim();
@@ -328,6 +330,7 @@ function storageForm(kind, existing, onsaved) {
     save.disabled = false;
     if (!answer.ok) {
       showProblems(root, answer.data, errorBox);
+      if (answer.data.error === "changed_elsewhere") await loadConfig();
       return;
     }
     onsaved(answer.data);
@@ -706,8 +709,10 @@ async function newStoragePanel() {
 }
 
 // Change a storage in the side panel.
-async function editStoragePanel(storage) {
+async function editStoragePanel(shown) {
   await loadProviders();
+  // As it is now: the page that offers this may have been drawn before it changed.
+  const storage = storageOf(shown.id) || shown;
   const kind = kindOf(storage);
   const body = el("div");
   if (fromFile("storages", storage.name)) body.append(fromFileBanner("storage"));

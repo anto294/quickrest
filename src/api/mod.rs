@@ -690,16 +690,17 @@ async fn get_status(State(app): State<App>) -> Response {
             })
             .collect::<Vec<_>>();
         let kit = recovery::state(&store.config(), &store.vault(), &host);
-        (plans, kit, cron::zone(), updates.status())
+        (plans, kit, cron::zone(), updates.status(), store.revision())
     })
     .await;
-    let Ok((plans, kit, zone, update)) = reads else {
+    let Ok((plans, kit, zone, update, revision)) = reads else {
         return error(500, "internal_error");
     };
     Json(json!({
         "version": *VERSION,
         "operations": parts.engine.status(),
         "plans": plans,
+        "config_rev": revision,
         "checks": checks_now(&parts),
         "broken": parts.store.broken().is_some(),
         "protect": parts.protect,

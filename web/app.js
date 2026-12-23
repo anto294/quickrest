@@ -503,8 +503,10 @@ async function follow() {
   if ((await Promise.all(missing.map(([, load]) => load()))).some(Boolean)) STATE.stale = true;
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   if (before !== after) tellEnded(JSON.parse(before));
-  // The file of configuration as code read again (a reload) may have changed anything.
-  const reread = (declared() && declared().at) !== readBefore;
+  // The file of configuration as code read again (a reload) may have changed anything; and what
+  // is saved in another page, by another person or by a script changes the revision.
+  const moved = Boolean(STATE.config && STATE.status && STATE.status.config_rev && STATE.status.config_rev !== STATE.config.rev);
+  const reread = moved || (declared() && declared().at) !== readBefore;
   if (before !== after || reread) await Promise.all([loadBoard(), loadConfig()]);
   // The plan list redraws its own rows (data-live), so a search being typed keeps its focus.
   const follows = STATE.route.name === "dashboard" || (STATE.route.name === "plans" && STATE.route.id);

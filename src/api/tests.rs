@@ -3419,3 +3419,68 @@ async fn roles_and_scopes() {
             .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
     );
 }
+
+/// A document read before something was changed elsewhere is refused, so that the change is not
+/// undone without a word; one that does not say what it read is written over whatever is there.
+#[tokio::test]
+async fn what_changed_elsewhere_is_not_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk");
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
+    assert_eq!(status, 201);
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let plan =
+        json!({"name": "Data", "storage": storage, "path": "main", "paths": [dir.path().join("data").to_string_lossy()]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    let read = async |path: &str| parsed(&call(socket, "GET", path, &[], "").await.2);
+    // Each: where it is in the configuration, its address, and a field that is not what is asked.
+    for (kind, field, asked, other) in [
+        ("storages", "max_concurrent", json!(7), "name"),
+        ("plans", "excludes", json!(["*.iso"]), "name"),
+        ("settings", "max_concurrent", json!(5), "instance_name"),
+    ] {
+        let item = async || {
+            let config = read("/api/v1/config").await;
+            let item = &config[kind];
+            if item.is_array() { item[0].clone() } else { item.clone() }
+        };
+        let before = item().await;
+        let path = match before["id"].as_str() {
+            Some(id) => format!("/api/v1/{kind}/{id}"),
+            None => format!("/api/v1/{kind}"),
+        };
+        let revision = read("/api/v1/status").await["config_rev"].clone();
+        assert!(
+            revision.is_string() && revision == read("/api/v1/config").await["rev"],
+            "{kind}"
+        );
+        let put = async |mut document: Value, change: (&str, Value)| {
+            document[change.0] = change.1;
+            let (status, _, body) = call(socket, "PUT", &path, &[], &document.to_string()).await;
+            (status, parsed(&body)["error"].clone())
+        };
+        assert_eq!(put(before.clone(), (field, asked.clone())).await.0, 200, "{kind}");
+        assert_ne!(read("/api/v1/status").await["config_rev"], revision, "{kind}");
+        // The other page still has what it read before.
+        assert_eq!(
+            put(before.clone(), (other, json!("Renamed"))).await,
+            (409, json!("changed_elsewhere")),
+            "{kind}"
+        );
+        assert_eq!(item().await[field], asked, "{kind}");
+        // Read again, it is changed, and both changes are there.
+        assert_eq!(put(item().await, (other, json!("Renamed"))).await.0, 200, "{kind}");
+        let after = item().await;
+        assert_eq!((&after[field], &after[other]), (&asked, &json!("Renamed")), "{kind}");
+        // A script that says what it wants, and not what it saw.
+        let mut document = before.clone();
+        document.as_object_mut().unwrap().remove("rev");
+        assert_eq!(put(document, (other, json!("Script"))).await.0, 200, "{kind}");
+        assert_eq!(item().await[field], before[field], "{kind}");
+    }
+}
