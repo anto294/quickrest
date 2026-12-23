@@ -502,6 +502,22 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
   expect([query.get("from"), query.get("to")]).toEqual([hex(1).repeat(8), hex(60).repeat(8)]);
 });
 
+test("two snapshots of the hour that comes twice are compared the older first", async ({ page }) => {
+  // The end of the daylight saving time: 02:50, then 02:10 of the hour after.
+  const [older, newer] = [["aaaaaaaa", "2026-10-25T02:50:00+02:00"], ["bbbbbbbb", "2026-10-25T02:10:00+01:00"]];
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const one = answer.snapshots[0];
+    answer.snapshots = [newer, older].map(([id, time]) => ({ ...one, id: id.repeat(8), short_id: id, time }));
+  });
+  await logIn(page);
+  await openPlan(page);
+  for (const [id] of [newer, older]) await page.getByRole("checkbox", { name: id }).check();
+  const compared = page.waitForRequest("**/diff?*");
+  await page.locator(".chosen-actions").getByRole("button", { name: "Compare" }).click();
+  const query = new URL((await compared).url()).searchParams;
+  expect([query.get("from"), query.get("to")]).toEqual([older, newer].map(([id]) => id.repeat(8)));
+});
+
 test("the calendar shows the runs of a month long past, and says when it cannot read them", async ({ page }) => {
   // A server whose latest operations are all of today, and whose last month had a failed backup.
   await longHistory(page, 600);

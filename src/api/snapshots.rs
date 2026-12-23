@@ -80,10 +80,20 @@ pub(super) async fn get_snapshots(
         })
         .map(snapshot_view)
         .collect();
-    snapshots.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
+    snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
     let list = json!({"snapshots": snapshots, "at": at});
     parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
     answer(list, false)
+}
+
+// ---------------------------
+//   made
+// ---------------------------
+/// When a snapshot of restic's list was made, to order them. Not its text: that is in the time
+/// zone of the machine that made it, and two of the hour that comes twice when the daylight
+/// saving time ends, or of machines in two zones, have texts in another order.
+pub(super) fn made(snapshot: &Value) -> Option<jiff::Timestamp> {
+    snapshot["time"].as_str()?.parse().ok()
 }
 
 // ---------------------------
@@ -1165,12 +1175,12 @@ pub(super) async fn get_find(
             return Json(json!({"found": [], "snapshots": [], "truncated": true})).into_response();
         }
     };
-    let mut snapshots: Vec<(String, String)> = listed
+    let mut snapshots: Vec<(Option<jiff::Timestamp>, String)> = listed
         .as_array()
         .into_iter()
         .flatten()
         .filter(|s| !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG)))
-        .filter_map(|s| Some((s["time"].as_str()?.to_string(), s["id"].as_str()?.to_string())))
+        .filter_map(|s| Some((made(s), s["id"].as_str()?.to_string())))
         .collect();
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
     let own_name = !pattern.contains('/');
@@ -1240,6 +1250,6 @@ pub(super) async fn get_find(
         .filter(|s| s["id"].as_str().is_some_and(|id| seen.binary_search(&id).is_ok()))
         .map(snapshot_view)
         .collect();
-    matched.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
+    matched.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
     Json(json!({"found": found, "snapshots": matched, "truncated": truncated})).into_response()
 }

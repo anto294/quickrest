@@ -92,10 +92,12 @@ use self::snapshots::{
     post_restore_preview, post_unpin_snapshot,
 };
 #[cfg(test)]
-use self::snapshots::{download_name, find_pattern, name_matches};
+use self::snapshots::{download_name, find_pattern, made, name_matches};
 use self::state::{
     delete_state_copy, get_state_copies, post_state_copy, post_state_copy_restore, post_state_export, post_state_import,
 };
+#[cfg(test)]
+use self::storages::repository_summary;
 pub use self::storages::storage_saved;
 use self::storages::{
     delete_storage, get_storage_folders, post_certificates, post_host_keys, post_probe_repository, save_new_storage,

@@ -289,11 +289,11 @@ async function snapshotsPane(pane, plan) {
     forget.disabled = true;
     // Two snapshots chosen: compare the older with the newer.
     const compare = button(t("action.compare_chosen"), () => {
-      const pair = snaps.filter((snap) => chosen.has(snap.id)).sort((a, b) => a.time.localeCompare(b.time));
+      const pair = snaps.filter((snap) => chosen.has(snap.id)).sort(byAge);
       if (pair.length === 2) showDiff(repo, pair[0], pair[1]);
     }, "secondary small", "history");
     compare.disabled = true;
-    const ordered = [...snaps].sort((a, b) => a.time.localeCompare(b.time));
+    const ordered = [...snaps].sort(byAge);
     const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
     // Comparing reads the files' names (restorers); deleting is for admins; with neither, nothing to choose.
     const canCompare = can("restore") && !protect;
@@ -386,6 +386,12 @@ async function snapshotsPane(pane, plan) {
     drawRows();
   };
   await load();
+}
+
+// The older of two snapshots first, to sort them: by when they were made, not by the text of it,
+// which is in the time zone of the machine that made each.
+function byAge(a, b) {
+  return new Date(a.time) - new Date(b.time);
 }
 
 // The time of a snapshot, short.

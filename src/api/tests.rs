@@ -1635,6 +1635,30 @@ async fn operations_removed_from_the_history() {
     core.stop.cancel();
 }
 
+/// The hour that comes twice when the daylight saving time ends, and a machine in another time
+/// zone: the snapshots go by when they were made, not by the text of it.
+#[tokio::test]
+async fn snapshots_go_by_the_instant_they_were_made() {
+    let times = [
+        ("aaaaaaaa", "2026-10-25T02:50:00.5+02:00"),
+        ("bbbbbbbb", "2026-10-25T02:10:00.123456789+01:00"),
+        ("cccccccc", "2026-10-25T01:20:00Z"),
+        ("dddddddd", "2026-10-24T23:59:00-04:00"),
+    ];
+    let listed: Vec<Value> = times
+        .iter()
+        .map(|(id, time)| json!({"id": id.repeat(8), "short_id": id, "time": time, "hostname": "nas", "paths": [id]}))
+        .collect();
+    let found = repository_summary(&json!(listed));
+    assert_eq!((&found["first"], &found["last"]), (&json!(times[0].1), &json!(times[3].1)));
+    assert_eq!(found["paths"], json!(["dddddddd"]), "of the newest");
+    let mut newest_first = listed;
+    newest_first.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    let ids: Vec<_> = newest_first.iter().filter_map(|s| s["short_id"].as_str()).collect();
+    assert_eq!(ids, ["dddddddd", "cccccccc", "bbbbbbbb", "aaaaaaaa"]);
+    assert_eq!(made(&json!({"time": "yesterday"})), None);
+}
+
 #[test]
 fn what_needs_the_password_again() {
     for path in [

@@ -1,6 +1,7 @@
 //! The storages: their tests, saving and deleting them, signing in to a provider,
 //! their certificates, the repositories already in them and their folders.
 
+use super::snapshots::made;
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
     LOGIN_TOKEN, PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode,
@@ -501,7 +502,7 @@ pub(super) fn repository_summary(listed: &Value) -> Value {
     let all: Vec<&Value> = listed.as_array().into_iter().flatten().collect();
     let config = all.iter().any(|s| has(s, &|t| t == CONFIG_TAG));
     let mut snapshots: Vec<&Value> = all.into_iter().filter(|s| !has(s, &|t| t == CONFIG_TAG)).collect();
-    snapshots.sort_by_key(|s| s["time"].as_str().unwrap_or_default().to_string());
+    snapshots.sort_by_cached_key(|s| made(s));
     let mut hosts: Vec<&str> = snapshots.iter().filter_map(|s| s["hostname"].as_str()).collect();
     hosts.sort_unstable();
     hosts.dedup();
