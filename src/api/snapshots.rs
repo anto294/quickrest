@@ -975,7 +975,12 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
 // ---------------------------
 //   find_pattern
 // ---------------------------
-/// The pattern restic find gets for what was typed: a name part becomes *part*, a glob stays; None when unusable.
+/// The pattern restic find gets for what was typed: a name part becomes *part*, a glob
+/// stays; None when unusable.
+///
+/// restic refuses a broken pattern, and a name may well hold what breaks one ("report
+/// [draft"): a `[` that opens no set, and a `\` that is not before a character it makes
+/// plain, are taken as themselves.
 pub(super) fn find_pattern(typed: &str) -> Option<String> {
     let typed = typed.trim();
     if typed.is_empty()
@@ -985,11 +990,61 @@ pub(super) fn find_pattern(typed: &str) -> Option<String> {
     {
         return None;
     }
-    Some(if typed.contains(['*', '?', '[']) {
-        typed.to_string()
-    } else {
-        format!("*{typed}*")
-    })
+    let typed: Vec<char> = typed.chars().collect();
+    let (mut pattern, mut glob, mut at) = (String::new(), false, 0);
+    while at < typed.len() {
+        let taken = match typed[at] {
+            '[' => set_length(&typed[at..]),
+            '\\' => typed.get(at + 1).filter(|c| "*?[\\".contains(**c)).map(|_| 2),
+            _ => Some(1),
+        };
+        if taken.is_none() {
+            pattern.push('\\');
+        }
+        glob |= matches!(typed[at], '*' | '?' | '[') && taken.is_some();
+        let next = at + taken.unwrap_or(1);
+        pattern.extend(&typed[at..next]);
+        at = next;
+    }
+    Some(if glob { pattern } else { format!("*{pattern}*") })
+}
+
+// ---------------------------
+//   set_length
+// ---------------------------
+/// The length of the set (`[a-z]`) at the start of p; None when it is not one restic takes.
+/// A `/` ends it: restic matches a pattern one name of the path at a time.
+fn set_length(p: &[char]) -> Option<usize> {
+    let inside = p.split(|c| *c == '/').next().unwrap_or(p);
+    let mut k = if inside.get(1) == Some(&'^') { 2 } else { 1 };
+    let mut first = true;
+    while first || *inside.get(k)? != ']' {
+        first = false;
+        (_, _, k) = set_range(inside, k)?;
+    }
+    Some(k + 1)
+}
+
+// ---------------------------
+//   set_range
+// ---------------------------
+/// What a set takes at k: a character, or a range (`a-z`), as its first and last, and where
+/// the next starts; None where Go's pattern is broken (a bare `-` or `]`, or nothing left).
+fn set_range(p: &[char], k: usize) -> Option<(char, char, usize)> {
+    /// One character at k, escaped or not, and where the next starts.
+    fn one(p: &[char], k: usize) -> Option<(char, usize)> {
+        match *p.get(k)? {
+            '\\' => p.get(k + 1).map(|c| (*c, k + 2)),
+            '-' | ']' => None,
+            c => Some((c, k + 1)),
+        }
+    }
+    let (low, next) = one(p, k)?;
+    if p.get(next) == Some(&'-') {
+        let (high, next) = one(p, next + 1)?;
+        return Some((low, high, next));
+    }
+    Some((low, low, next))
 }
 
 // ---------------------------
@@ -1003,15 +1058,6 @@ pub(super) fn find_pattern(typed: &str) -> Option<String> {
 /// One pass with a single point to go back to (the last *): time in O(pattern × name),
 /// whatever the pattern, so no search can be made to spin.
 pub(super) fn name_matches(pattern: &str, name: &str) -> bool {
-    /// One character of a set at k, escaped or not, and where the next starts; None
-    /// where Go's pattern is broken (a bare `-` or `]`, or nothing left).
-    fn one(p: &[char], k: usize) -> Option<(char, usize)> {
-        match *p.get(k)? {
-            '\\' => p.get(k + 1).map(|c| (*c, k + 2)),
-            '-' | ']' => None,
-            c => Some((c, k + 1)),
-        }
-    }
     /// The length of the item at the start of p, and whether it takes c (one char); None
     /// when the pattern is broken there.
     fn item(p: &[char], c: char) -> Option<(usize, bool)> {
@@ -1028,12 +1074,7 @@ pub(super) fn name_matches(pattern: &str, name: &str) -> bool {
                         return Some((k + 1, hit != negated));
                     }
                     first = false;
-                    let (low, next) = one(p, k)?;
-                    let (high, next) = if p.get(next) == Some(&'-') {
-                        one(p, next + 1)?
-                    } else {
-                        (low, next)
-                    };
+                    let (low, high, next) = set_range(p, k)?;
                     hit |= (low..=high).contains(&c);
                     k = next;
                 }

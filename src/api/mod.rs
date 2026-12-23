@@ -92,7 +92,7 @@ use self::snapshots::{
     post_restore_preview, post_unpin_snapshot,
 };
 #[cfg(test)]
-use self::snapshots::{download_name, name_matches};
+use self::snapshots::{download_name, find_pattern, name_matches};
 use self::state::{
     delete_state_copy, get_state_copies, post_state_copy, post_state_copy_restore, post_state_export, post_state_import,
 };

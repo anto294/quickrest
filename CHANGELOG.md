@@ -19,6 +19,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **Copy** did nothing in a page open over plain HTTP from another machine, where a browser gives no clipboard, and said nothing when the browser refused. It now copies there too, and says so when it cannot.
 - A restore in place of several files that keeps the ones there now, as the API can ask, left some of them away from their place when one could not be set aside (a name too long, a file that cannot be renamed): nothing was restored, and the files moved before that one stayed under `<name>.before-restore-<time>`, without a word. They now go back to their place. The page asks for one file at a time, and was not concerned.
 - An empty file could not be downloaded from a backup: the page got an error in its place. Restoring it worked.
+- Finding a file by a name with an open `[`, such as `report [draft`, showed an error of restic instead of the file, and a name with a `\` was not found. What is not a pattern is now a part of the name.
 
 ## [0.3.10] - 2026-12-22
 

@@ -183,6 +183,36 @@ fn names_and_globs() {
     ] {
         assert!(!name_matches(pattern, name), "{pattern} {name}");
     }
+    // What is typed becomes a pattern restic takes: what cannot be one is a part of the name.
+    for (typed, pattern) in [
+        ("doc", "*doc*"),
+        (" *.pdf ", "*.pdf"),
+        ("photos/2024", "*photos/2024*"),
+        ("IMG_[0-9]?.jpg", "IMG_[0-9]?.jpg"),
+        ("[^a\\]]x", "[^a\\]]x"),
+        ("a\\[b", "*a\\[b*"),
+        ("report [draft", "*report \\[draft*"),
+        ("*.[jp", "*.\\[jp"),
+        ("[]", "*\\[]*"),
+        ("[a-]", "*\\[a-]*"),
+        ("[a/b]*", "\\[a/b]*"),
+        ("a\\b", "*a\\\\b*"),
+        ("end\\", "*end\\\\*"),
+    ] {
+        assert_eq!(find_pattern(typed).as_deref(), Some(pattern), "{typed}");
+    }
+    for (typed, name) in [
+        ("report [draft", "My report [draft 2].txt"),
+        ("*.[jp", "x.[jp"),
+        ("[]", "a[].txt"),
+        ("a\\b", "xa\\bx"),
+        ("end\\", "the end\\"),
+    ] {
+        assert!(name_matches(&find_pattern(typed).unwrap(), name), "{typed} {name}");
+    }
+    for typed in ["", "  ", "-x", "a\nb"] {
+        assert_eq!(find_pattern(typed), None, "{typed}");
+    }
     // Many stars against a long name that never matches: at once.
     let started = Instant::now();
     assert!(!name_matches(&format!("{}b", "*a".repeat(90)), &"a".repeat(200)));
