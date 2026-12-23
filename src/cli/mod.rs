@@ -20,12 +20,19 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use http_body_util::{BodyExt as _, Full};
+use hyper::body::Incoming;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::show::{Names, clean, text};
-use self::table::{Asked, COMMANDS, COPY, JSON, LIMIT, NO_WAIT, SNAPSHOT, TO, command_help, help, setup_help};
-use crate::consts::{COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, env_text};
+use self::table::{
+    ALL, Asked, COMMANDS, COPY, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE,
+    TO, ZIP, command_help, help, setup_help, usage,
+};
+use crate::consts::{
+    COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
+    SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, env_text,
+};
 use crate::history::{DONE, SUCCESS, WARNING};
 
 /// The folder of the configuration with the packages and the install script (CONFIG_DIR of the unit).
@@ -52,6 +59,42 @@ const OPERATIONS: u32 = 20;
 const OPERATIONS_MAX: u32 = 500;
 /// The last lines of the log shown under an operation that failed.
 const LOG_TAIL: usize = 10;
+/// The lines of the service's log shown unless --lines says otherwise.
+const LINES_SHOWN: u32 = 50;
+/// The most lines of its log the service keeps (LOG_BUFFER_LINES).
+const LINES_MAX: u32 = 2000;
+/// The days of the calendar unless --days says otherwise.
+const CALENDAR_DAYS: u32 = 7;
+/// The most days the calendar gives (dashboard::CALENDAR_SPAN).
+const CALENDAR_DAYS_MAX: u32 = 62;
+/// The days of the report unless --days says otherwise.
+const REPORT_DAYS: u32 = 30;
+/// The most days of a report (rpo::MAX_DAYS).
+const REPORT_DAYS_MAX: u32 = 365;
+/// The sources of the service's log.
+const LOG_SOURCES: [&str; 8] = [
+    SOURCE_QUICKREST,
+    SOURCE_SCHEDULER,
+    SOURCE_RESTIC,
+    SOURCE_RCLONE,
+    SOURCE_HOOK,
+    SOURCE_ALERTS,
+    SOURCE_GATEWAY,
+    SOURCE_AUDIT,
+];
+
+// ---------------------------
+//   Reader
+// ---------------------------
+/// What became of who reads what a command writes.
+enum Reader {
+    /// There, as far as is known.
+    There,
+    /// It left, having read enough (head): not an error.
+    Left,
+    /// Nothing can be written any more, and why (a full disk).
+    Lost(String),
+}
 
 // ---------------------------
 //   Console
@@ -64,10 +107,12 @@ pub struct Console<'a> {
     err: &'a mut (dyn Write + Send),
     /// Whether err is a terminal: a wait then shows how it goes, on a line written over.
     live: bool,
+    /// Whether out is a terminal: the content of a file is not written there.
+    screen: bool,
     /// Whether that line is there now.
     shown: bool,
-    /// Why what was asked for could not be written (a full disk), if it could not.
-    lost: Option<String>,
+    /// Who reads out.
+    reader: Reader,
 }
 
 // ---------------------------
@@ -80,9 +125,17 @@ impl<'a> Console<'a> {
             out,
             err,
             live,
+            screen: false,
             shown: false,
-            lost: None,
+            reader: Reader::There,
         }
+    }
+
+    /// Say whether out is a terminal.
+    #[must_use]
+    pub fn on_screen(mut self, screen: bool) -> Self {
+        self.screen = screen;
+        self
     }
 
     /// Text for a terminal, its lines kept.
@@ -100,14 +153,20 @@ impl<'a> Console<'a> {
         self.write(&show::json_text(value));
     }
 
-    /// Write to out. A reader that left (head) is not an error; anything else is kept in lost.
+    /// Write text to out.
     fn write(&mut self, text: &str) {
         self.wipe();
-        if let Err(err) = self.out.write_all(text.as_bytes()).and_then(|()| self.out.flush())
-            && err.kind() != std::io::ErrorKind::BrokenPipe
-        {
-            self.lost = Some(err.to_string());
+        self.pass(text.as_bytes());
+    }
+
+    /// Write to out as it is: whether more can be written.
+    fn pass(&mut self, bytes: &[u8]) -> bool {
+        match self.out.write_all(bytes).and_then(|()| self.out.flush()) {
+            Ok(()) => return true,
+            Err(err) if err.kind() == std::io::ErrorKind::BrokenPipe => self.reader = Reader::Left,
+            Err(err) => self.reader = Reader::Lost(err.to_string()),
         }
+        false
     }
 
     /// Say an error.
@@ -181,12 +240,11 @@ impl Service {
         }
     }
 
-    /// Send a request: the status and the JSON of the answer.
-    async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Step<(u16, Value)> {
+    /// Send a request: the answer, its body still to be read.
+    async fn open(&self, method: &str, path: &str, body: Option<&Value>) -> Step<hyper::Response<Incoming>> {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .map_err(|err| Halt::Failed(self.not_there(&err)))?;
-        let broken = |err: String| Halt::Failed(format!("the service did not answer: {err}"));
         let request = hyper::Request::builder()
             .method(method)
             .uri(path)
@@ -194,15 +252,14 @@ impl Service {
             .header("content-type", "application/json")
             .header(HEADER_USER, crate::text::header_name(&self.who))
             .body(Full::new(Bytes::from(body.map(Value::to_string).unwrap_or_default())))
-            .map_err(|err| broken(err.to_string()))?;
-        let answer = crate::gateway::request_on(stream, request).await.map_err(broken)?;
-        let status = answer.status().as_u16();
-        let body = tokio::time::timeout(BODY_TIME, answer.into_body().collect())
-            .await
-            .map_err(|_| broken("timeout".into()))?
-            .map_err(|err| broken(err.to_string()))?
-            .to_bytes();
-        Ok((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+            .map_err(|err| broken(&err.to_string()))?;
+        crate::gateway::request_on(stream, request).await.map_err(|err| broken(&err))
+    }
+
+    /// Send a request: the status and the JSON of the answer.
+    async fn send(&self, method: &str, path: &str, body: Option<&Value>) -> Step<(u16, Value)> {
+        let answer = self.open(method, path, body).await?;
+        Ok((answer.status().as_u16(), read_json(answer).await?))
     }
 
     /// Ask for something: the JSON of an answer that went well, else why not.
@@ -224,6 +281,24 @@ impl Service {
             _ => format!("cannot reach the service on {}: {err}", self.socket.display()),
         }
     }
+}
+
+// ---------------------------
+//   Answers
+// ---------------------------
+/// The service was reached, and gave no answer.
+fn broken(why: &str) -> Halt {
+    Halt::Failed(format!("the service did not answer: {why}"))
+}
+
+/// The JSON of an answer, null for anything else.
+async fn read_json(answer: hyper::Response<Incoming>) -> Step<Value> {
+    let body = tokio::time::timeout(BODY_TIME, answer.into_body().collect())
+        .await
+        .map_err(|_| broken("timeout"))?
+        .map_err(|err| broken(&err.to_string()))?
+        .to_bytes();
+    Ok(serde_json::from_slice(&body).unwrap_or(Value::Null))
 }
 
 // ---------------------------
@@ -318,7 +393,7 @@ pub async fn run(arguments: &[String], service: &Service, console: &mut Console<
         done = command(&asked, service, console, stop) => done,
         () = stop.cancelled() => Err(Halt::Left),
     };
-    if let Some(err) = console.lost.take() {
+    if let Reader::Lost(err) = std::mem::replace(&mut console.reader, Reader::There) {
         console.complain(&format!("cannot write the answer: {err}"));
         // An answer cut short is no answer. A backup that was made stays one.
         if !asked.takes(&NO_WAIT) {
@@ -367,11 +442,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             }
         }
         "operations" => {
-            let limit = match asked.choice(&LIMIT).map(str::parse::<u32>) {
-                None => OPERATIONS,
-                Some(Ok(limit)) if (1..=OPERATIONS_MAX).contains(&limit) => limit,
-                Some(_) => return Err(Halt::Usage(format!("--limit is a number from 1 to {OPERATIONS_MAX}"))),
-            };
+            let limit = number(asked, &LIMIT, OPERATIONS, OPERATIONS_MAX)?;
             let names = names(service).await?;
             let mut path = format!("/api/v1/operations?limit={limit}");
             if !asked.words.is_empty() {
@@ -384,7 +455,14 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::operations(&list, &names));
             }
         }
+        "log" if asked.words.is_empty() => return service_log(asked, service, console).await,
         "log" => {
+            if let Some(choice) = [LINES, SOURCE, FOLLOW].iter().find(|c| asked.has(c)) {
+                return Err(Halt::Usage(format!(
+                    "--{} is for the service's log: quickrest log without an ID",
+                    choice.name
+                )));
+            }
             let id = operation_id(asked.word(0))?;
             let op = match service.send("GET", &format!("/api/v1/operations/{id}"), None).await? {
                 (200, op) => op,
@@ -444,6 +522,61 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::found(&found));
             }
         }
+        "calendar" => {
+            let days = number(asked, &DAYS_AHEAD, CALENDAR_DAYS, CALENDAR_DAYS_MAX)?;
+            let names = names(service).await?;
+            let only = (!asked.words.is_empty()).then(|| plan(&names, asked.word(0))).transpose()?;
+            let from = jiff::Timestamp::now().as_second();
+            let to = from + i64::from(days) * 86400;
+            let mut runs = service
+                .ask("GET", &format!("/api/v1/calendar?from={from}&to={to}"), None)
+                .await?;
+            if let (Some(only), Some(runs)) = (only, runs["runs"].as_array_mut()) {
+                runs.retain(|run| run["plan"] == only.as_str());
+            }
+            if json {
+                console.say_json(&runs);
+            } else {
+                console.say(&show::calendar(&runs, &names, days));
+            }
+        }
+        "report" => {
+            let days = number(asked, &DAYS_BACK, REPORT_DAYS, REPORT_DAYS_MAX)?;
+            let report = service.ask("GET", &format!("/api/v1/report?days={days}"), None).await?;
+            if json {
+                console.say_json(&report);
+            } else {
+                console.say(&show::report(&report));
+            }
+        }
+        "system" => {
+            let system = service.ask("GET", "/api/v1/system", None).await?;
+            if json {
+                console.say_json(&system);
+            } else {
+                console.say(&show::system(&system));
+            }
+        }
+        "deletions" => {
+            let waiting = service.ask("GET", "/api/v1/deletions", None).await?;
+            if json {
+                console.say_json(&waiting);
+            } else {
+                let names = names(service).await?;
+                console.say(&show::deletions(&waiting, &names));
+            }
+        }
+        "keep" => return keep(asked, service, console).await,
+        "diff" => return diff(asked, service, console).await,
+        "cat" => return cat(asked, service, console).await,
+        "test" | "test-storage" => return test(asked, service, console).await,
+        "pin" => {
+            let names = names(service).await?;
+            let (_, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots/pin");
+            let body = json!({"snapshot": asked.word(1)});
+            return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
+        }
         "restore" => return restore(asked, service, console, stop).await,
         name => {
             let names = names(service).await?;
@@ -451,6 +584,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             let path = match name {
                 "backup" => format!("/api/v1/plans/{plan}/run"),
                 "retention" => format!("/api/v1/plans/{plan}/forget"),
+                "size" => format!("/api/v1/repos/{repo}/stats"),
                 _ => format!("/api/v1/repos/{repo}/{name}"),
             };
             return operate(asked, service, console, stop, &names, &path, None).await;
@@ -460,11 +594,195 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
 }
 
 // ---------------------------
+//   service_log
+// ---------------------------
+/// Print the service's log: its last lines, and with --follow those that come after them.
+async fn service_log(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let most = number(asked, &LINES, LINES_SHOWN, LINES_MAX)? as usize;
+    let source = asked.choice(&SOURCE);
+    if source.is_some_and(|source| !LOG_SOURCES.contains(&source)) {
+        return Err(Halt::Usage(format!("--source is one of: {}", LOG_SOURCES.join(", "))));
+    }
+    if asked.has(&FOLLOW) && asked.has(&JSON) {
+        return Err(Halt::Usage("--follow goes without --json".into()));
+    }
+    // The lines of the source, and the number of the last of any.
+    let read = async |since: u64| -> Step<(Vec<Value>, u64)> {
+        let mut lines = match service.ask("GET", &format!("/api/v1/logs?since={since}"), None).await? {
+            Value::Array(lines) => lines,
+            _ => Vec::new(),
+        };
+        let last = lines.iter().filter_map(|line| line["seq"].as_u64()).max().unwrap_or(since);
+        lines.retain(|line| source.is_none_or(|source| line["source"] == source));
+        Ok((lines, last))
+    };
+    let (mut lines, mut last) = read(0).await?;
+    lines.drain(..lines.len().saturating_sub(most));
+    if asked.has(&JSON) {
+        console.say_json(&Value::Array(lines));
+        return Ok(EXIT_OK);
+    }
+    if lines.is_empty() {
+        console.note("Nothing since the service started.");
+    }
+    console.say(&show::log_lines(&lines));
+    let mut patience = Patience::default();
+    while asked.has(&FOLLOW) && matches!(console.reader, Reader::There) {
+        tokio::time::sleep(POLL).await;
+        match read(last).await {
+            Ok((lines, newest)) => {
+                patience.answered();
+                last = newest;
+                if !lines.is_empty() {
+                    console.say(&show::log_lines(&lines));
+                }
+            }
+            Err(halt) => patience.wait(halt, console)?,
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   diff
+// ---------------------------
+/// Print what changed between two snapshots: unless they are given, the one before the newest
+/// and the newest.
+async fn diff(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let names = names(service).await?;
+    let (_, repo) = place(&names, asked)?;
+    // Newest first.
+    let list = service.ask("GET", &format!("/api/v1/repos/{repo}/snapshots"), None).await?;
+    let known = |at: usize| list[at]["id"].as_str().map(str::to_string);
+    let given = |word: usize| Some(asked.word(word)).filter(|id| !id.is_empty() && *id != "latest");
+    let newest = known(0).ok_or_else(|| Halt::Failed("there is no snapshot.".into()))?;
+    let to = given(2).map_or_else(|| newest.clone(), str::to_string);
+    let from = match (given(1), asked.word(1)) {
+        (Some(id), _) => id.to_string(),
+        (None, "") => {
+            known(1).ok_or_else(|| Halt::Failed("there is only one snapshot: nothing to compare it with.".into()))?
+        }
+        (None, _) => newest,
+    };
+    let path = format!("/api/v1/repos/{repo}/diff?from={}&to={}", escaped(&from), escaped(&to));
+    let changes = service.ask("GET", &path, None).await?;
+    if asked.has(&JSON) {
+        console.say_json(&changes);
+    } else {
+        console.say(&show::diff(&changes, &list, &from, &to));
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   cat
+// ---------------------------
+/// Write a file of a snapshot, or a folder as an archive, as it is. Never on a terminal, where
+/// its bytes would act; and one that the service could not read to its end is a failure.
+async fn cat(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    if console.screen {
+        return Err(Halt::Usage(
+            "a file is not written on a terminal: send it to a file (> FILE) or to a program (| PROGRAM)".into(),
+        ));
+    }
+    let names = names(service).await?;
+    let (_, repo) = place(&names, asked)?;
+    let query = format!(
+        "/api/v1/repos/{repo}/download?snapshot={}&path={}&archive={}",
+        escaped(asked.choice(&SNAPSHOT).unwrap_or("latest")),
+        escaped(asked.word(1)),
+        if asked.has(&ZIP) { "zip" } else { "" }
+    );
+    let mut answer = service.open("GET", &query, None).await?;
+    if !answer.status().is_success() {
+        return Err(Halt::Failed(show::error_text(&read_json(answer).await?)));
+    }
+    while let Some(part) = answer.body_mut().frame().await {
+        let part = part.map_err(|_| {
+            Halt::Failed("this is not the whole of it: reading it from the backup broke off. quickrest log says why".into())
+        })?;
+        if part.data_ref().is_some_and(|bytes| !console.pass(bytes)) {
+            break;
+        }
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   test
+// ---------------------------
+/// Test a storage, or the repository of a plan: a failure when it cannot be used now.
+async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let names = names(service).await?;
+    let (path, name, fine) = if asked.command.name == "test-storage" {
+        let id = item(&names, "storages", asked.word(0))?;
+        let name = names.name("storages", &id);
+        (format!("/api/v1/storages/{id}/test"), name, "storage.test_ok")
+    } else {
+        let (_, repo) = place(&names, asked)?;
+        let name = names.name("repos", &repo);
+        (format!("/api/v1/repos/{repo}/test"), name, "tested.ok")
+    };
+    console.progress("Testing...");
+    let tested = service.ask("POST", &path, None).await?;
+    let why = show::test_failure(&tested);
+    if asked.has(&JSON) {
+        console.say_json(&tested);
+        return Ok(if why.is_none() { EXIT_OK } else { EXIT_FAILED });
+    }
+    match why {
+        None => console.say(&format!("{}: {}\n", clean(&name), text(fine, &[]))),
+        Some(why) => return Err(Halt::Failed(format!("{}: {why}", clean(&name)))),
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   keep
+// ---------------------------
+/// Keep snapshots that wait to be deleted: those named, or with --all every one.
+async fn keep(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    if asked.has(&ALL) != asked.words.is_empty() {
+        return Err(Halt::Usage(usage(asked.command)));
+    }
+    let mut ids = asked.words.clone();
+    if asked.has(&ALL) {
+        ids = show::waiting(&service.ask("GET", "/api/v1/deletions", None).await?);
+        if ids.is_empty() {
+            console.say(&format!("{}\n", text("deletions.none", &[])));
+            return Ok(EXIT_OK);
+        }
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    let kept = match service
+        .send("POST", "/api/v1/deletions/keep", Some(&json!({"ids": ids})))
+        .await?
+    {
+        (200, answer) => answer["kept"].as_u64().unwrap_or_default(),
+        (404, _) => 0,
+        (_, data) => return Err(Halt::Failed(show::error_text(&data))),
+    };
+    if kept > 0 {
+        console.say(&format!("{}\n", text("deletions.kept", &[("count", kept.to_string())])));
+    }
+    match ids.len() as u64 - kept {
+        0 => Ok(EXIT_OK),
+        others => Err(Halt::Failed(format!(
+            "{others} of those asked did not wait to be deleted: quickrest deletions lists those that do"
+        ))),
+    }
+}
+
+// ---------------------------
 //   restore
 // ---------------------------
 /// Restore paths of a snapshot into a new folder of RESTORE_ROOTS. Where it may go is the
 /// core's to say: this only finds the folder's name when none is given.
 async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, stop: &CancellationToken) -> Step<u8> {
+    if asked.has(&PREVIEW) && asked.has(&NO_WAIT) {
+        return Err(Halt::Usage("--preview goes without --no-wait: nothing is queued".into()));
+    }
     let names = names(service).await?;
     let (plan, repo) = place(&names, asked)?;
     let roots: Vec<&str> = names.config["roots"]["restore"]
@@ -495,6 +813,16 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         console.note(&format!("Into {root}/{name}"));
     }
     let path = format!("/api/v1/repos/{repo}/restore");
+    if asked.has(&PREVIEW) {
+        console.progress(&text("restore.previewing", &[]));
+        let seen = service.ask("POST", &format!("{path}/preview"), Some(&body)).await?;
+        if asked.has(&JSON) {
+            console.say_json(&seen);
+        } else {
+            console.say(&show::preview(&seen));
+        }
+        return Ok(EXIT_OK);
+    }
     operate(asked, service, console, stop, &names, &path, Some(&body)).await
 }
 
@@ -553,6 +881,35 @@ async fn operate(
 }
 
 // ---------------------------
+//   Patience
+// ---------------------------
+/// The wait for a service that does not answer: it restarts, for an update, and answers again soon.
+#[derive(Default)]
+struct Patience {
+    /// Since when it does not.
+    since: Option<Instant>,
+}
+
+// ---------------------------
+//   Patience impl
+// ---------------------------
+impl Patience {
+    /// It answered.
+    fn answered(&mut self) {
+        self.since = None;
+    }
+
+    /// It did not: say that it is waited for, or give up after LOST_FOR.
+    fn wait(&mut self, halt: Halt, console: &mut Console<'_>) -> Step<()> {
+        if !matches!(halt, Halt::Failed(_)) || self.since.get_or_insert_with(Instant::now).elapsed() > LOST_FOR {
+            return Err(halt);
+        }
+        console.progress("The service does not answer: waiting for it...");
+        Ok(())
+    }
+}
+
+// ---------------------------
 //   follow
 // ---------------------------
 /// Wait for the end of an operation, showing how it goes: the operation as it ended.
@@ -564,7 +921,7 @@ async fn follow(
     id: i64,
 ) -> Step<Value> {
     let path = format!("/api/v1/operations/{id}");
-    let mut lost: Option<Instant> = None;
+    let mut patience = Patience::default();
     let leave = |console: &mut Console<'_>| {
         console.note(&format!(
             "#{id} goes on. How it goes: quickrest log {id}. To stop it: quickrest cancel {id}"
@@ -580,7 +937,7 @@ async fn follow(
         };
         match answer {
             Ok((200, op)) => {
-                lost = None;
+                patience.answered();
                 if DONE.contains(&op["status"].as_str().unwrap_or_default()) {
                     console.wipe();
                     return Ok(op);
@@ -588,14 +945,10 @@ async fn follow(
                 console.progress(&show::progress(&op, names));
             }
             Ok((_, data)) => return Err(Halt::Failed(show::error_text(&data))),
-            // The service restarts, for an update: it answers again soon.
-            Err(Halt::Failed(why)) => {
-                if lost.get_or_insert_with(Instant::now).elapsed() > LOST_FOR {
-                    return Err(Halt::Failed(format!("{why}\nHow #{id} went is in quickrest log {id}")));
-                }
-                console.progress("The service does not answer: waiting for it...");
-            }
-            Err(halt) => return Err(halt),
+            Err(halt) => patience.wait(halt, console).map_err(|halt| match halt {
+                Halt::Failed(why) => Halt::Failed(format!("{why}\nHow #{id} went is in quickrest log {id}")),
+                halt => halt,
+            })?,
         }
         tokio::select! {
             () = tokio::time::sleep(POLL) => {}
@@ -613,15 +966,22 @@ async fn names(service: &Service) -> Step<Names> {
     Ok(Names { config })
 }
 
-/// The ID of the plan a word names: by its ID, by its name, or by its name in other cases of the letters.
+/// The ID of the plan a word names.
 fn plan(names: &Names, word: &str) -> Step<String> {
-    names.find("plans", word).map_err(|found| {
+    item(names, "plans", word)
+}
+
+/// The ID of what a word names in a list ("plans", "storages"): by its ID, by its name, or by its
+/// name in other cases of the letters.
+fn item(names: &Names, kind: &str, word: &str) -> Step<String> {
+    names.find(kind, word).map_err(|found| {
+        let one = kind.trim_end_matches('s');
         let mut why = if found.is_empty() {
-            format!("there is no plan {word:?}.")
+            format!("there is no {one} {word:?}.")
         } else {
-            format!("more than one plan is named {word:?}: use its ID.")
+            format!("more than one {one} is named {word:?}: use its ID.")
         };
-        let shown = if found.is_empty() { names.list("plans") } else { found };
+        let shown = if found.is_empty() { names.list(kind) } else { found };
         for (id, name) in shown {
             let _ = write!(why, "\n  {id}  {}", clean(&name));
         }
@@ -653,6 +1013,15 @@ fn place(names: &Names, asked: &Asked) -> Step<(String, String)> {
         let _ = write!(why, "\n  {repo}  {}", clean(name));
     }
     Err(Halt::Failed(why))
+}
+
+/// The value of an option that is a number from 1 to most, what it is unless it is written.
+fn number(asked: &Asked, choice: &Choice, unless: u32, most: u32) -> Step<u32> {
+    match asked.choice(choice).map(str::parse::<u32>) {
+        None => Ok(unless),
+        Some(Ok(number)) if (1..=most).contains(&number) => Ok(number),
+        Some(_) => Err(Halt::Usage(format!("--{} is a number from 1 to {most}", choice.name))),
+    }
 }
 
 /// The number of an operation, with or without its #.

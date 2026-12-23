@@ -490,6 +490,9 @@ def main():
             sys.stdout.flush()
             print("Fatal: the storage went away", file=sys.stderr)
             sys.exit(1)
+        elif not source.exists():
+            print(f'Fatal: cannot dump file: path "{pos[1]}" not found in snapshot', file=sys.stderr)
+            sys.exit(1)
         else:
             sys.stdout.buffer.write(source.read_bytes())
     elif command == "restore":

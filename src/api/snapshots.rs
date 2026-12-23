@@ -384,7 +384,7 @@ pub(super) async fn get_download(
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-            return restic_error(&code_of(code, "restic_failed"), &text);
+            return restic_error(&code_of(code, "restic_failed"), text.trim());
         }
     }
     // The answer has begun when it fails: only the log can still say why.

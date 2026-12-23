@@ -97,8 +97,8 @@ async fn main() -> ExitCode {
 /// Run a command of the command line in this terminal: its exit code.
 async fn command(env: &Env, arguments: &[String], stop: &CancellationToken) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
-    let live = err.is_terminal();
-    let mut console = cli::Console::new(&mut out, &mut err, live);
+    let (screen, live) = (out.is_terminal(), err.is_terminal());
+    let mut console = cli::Console::new(&mut out, &mut err, live).on_screen(screen);
     cli::run(arguments, &cli::Service::of(env), &mut console, stop).await
 }
 

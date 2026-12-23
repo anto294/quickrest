@@ -2,6 +2,7 @@
 
 use std::fmt::Write as _;
 
+use super::show::capital;
 use crate::consts::VERSION;
 
 // ---------------------------
@@ -72,6 +73,55 @@ pub const LIMIT: Choice = Choice {
     does: "how many, newest first (default 20, at most 500)",
 };
 
+/// --lines.
+pub const LINES: Choice = Choice {
+    name: "lines",
+    value: "N",
+    does: "how many of the last lines (default 50, at most 2000)",
+};
+/// --source.
+pub const SOURCE: Choice = Choice {
+    name: "source",
+    value: "NAME",
+    does: "one source alone: quickrest, scheduler, restic, rclone, hook, alerts, gateway or audit",
+};
+/// --follow.
+pub const FOLLOW: Choice = Choice {
+    name: "follow",
+    value: "",
+    does: "go on with the lines as they come, until Ctrl+C",
+};
+/// --days of what is to come.
+pub const DAYS_AHEAD: Choice = Choice {
+    name: "days",
+    value: "N",
+    does: "how many days from now (default 7, at most 62)",
+};
+/// --days of what was.
+pub const DAYS_BACK: Choice = Choice {
+    name: "days",
+    value: "N",
+    does: "how many days up to now (default 30, at most 365)",
+};
+/// --zip.
+pub const ZIP: Choice = Choice {
+    name: "zip",
+    value: "",
+    does: "a folder as a zip archive, not a tar one",
+};
+/// --preview.
+pub const PREVIEW: Choice = Choice {
+    name: "preview",
+    value: "",
+    does: "say what it would write and whether there is room, and write nothing",
+};
+/// --all.
+pub const ALL: Choice = Choice {
+    name: "all",
+    value: "",
+    does: "every one that waits",
+};
+
 /// Every command that talks to the service.
 pub const COMMANDS: &[Command] = &[
     Command {
@@ -113,11 +163,39 @@ pub const COMMANDS: &[Command] = &[
     Command {
         name: "log",
         group: "",
-        takes: "ID",
-        words: (1, 1),
+        takes: "[ID]",
+        words: (0, 1),
+        choices: &[&LINES, &SOURCE, &FOLLOW, &JSON],
+        does: "one operation: how it went, and its log; without ID, the service's log",
+        more: "ID is the number quickrest operations shows. The options but --json are for the service's log: its\n\
+               last lines since it started. The older ones are where the system keeps them: journalctl -u quickrest.",
+    },
+    Command {
+        name: "calendar",
+        group: "",
+        takes: "[PLAN]",
+        words: (0, 1),
+        choices: &[&DAYS_AHEAD, &JSON],
+        does: "what is scheduled in the next days",
+        more: "",
+    },
+    Command {
+        name: "report",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&DAYS_BACK, &JSON],
+        does: "how each plan kept its objective, with its backups, restore tests, checks and copies",
+        more: "",
+    },
+    Command {
+        name: "system",
+        group: "",
+        takes: "",
+        words: (0, 0),
         choices: &[&JSON],
-        does: "one operation: how it went, and its log",
-        more: "ID is the number quickrest operations shows.",
+        does: "versions, time zone, the room left on the disks, and what is missing",
+        more: "",
     },
     Command {
         name: "backup",
@@ -166,18 +244,66 @@ pub const COMMANDS: &[Command] = &[
         more: "NAME may be a pattern in quotes: '*.pdf'.",
     },
     Command {
+        name: "diff",
+        group: "",
+        takes: "PLAN [FROM [TO]]",
+        words: (1, 3),
+        choices: &[&COPY, &JSON],
+        does: "what changed between two snapshots",
+        more: "FROM and TO are IDs from quickrest snapshots. TO is the newest unless it is written, and FROM the\n\
+               one before the newest: with neither, it is what the last backup found changed. The signs: + added,\n\
+               - removed, M changed, T another type, U only its owner, times or permissions.",
+    },
+    Command {
+        name: "cat",
+        group: "",
+        takes: "PLAN PATH",
+        words: (2, 2),
+        choices: &[&SNAPSHOT, &COPY, &ZIP],
+        does: "a file of a snapshot as it is, or a folder as an archive, to standard output",
+        more: "Send it to a file (> FILE) or to a program (| PROGRAM): it is not written on a terminal. When the\n\
+               exit code is not 0, what was written is not the whole of it.",
+    },
+    Command {
         name: "restore",
         group: "",
         takes: "PLAN PATH...",
         words: (2, 101),
-        choices: &[&SNAPSHOT, &TO, &COPY, &NO_WAIT, &JSON],
+        choices: &[&SNAPSHOT, &TO, &COPY, &PREVIEW, &NO_WAIT, &JSON],
         does: "restore files or folders into a new folder",
         more: "It never writes over a file: the new folder is made inside one of RESTORE_ROOTS, and what is\n\
                restored keeps its whole path in it. To put files back where they were, use the page.",
     },
     Command {
-        name: "check",
+        name: "pin",
+        group: "",
+        takes: "PLAN SNAPSHOT",
+        words: (2, 2),
+        choices: &[&COPY, &NO_WAIT, &JSON],
+        does: "keep a snapshot whatever the retention says, here and in the copies",
+        more: "To unpin one, use the page: it asks for the password.",
+    },
+    Command {
+        name: "test",
         group: "Maintain",
+        takes: "PLAN",
+        words: (1, 1),
+        choices: &[&COPY, &JSON],
+        does: "reach a plan's repository, and open it with its key",
+        more: "",
+    },
+    Command {
+        name: "test-storage",
+        group: "",
+        takes: "STORAGE",
+        words: (1, 1),
+        choices: &[&JSON],
+        does: "reach a storage",
+        more: "STORAGE is the name of a storage, or its ID: quickrest storages lists both.",
+    },
+    Command {
+        name: "check",
+        group: "",
         takes: "PLAN",
         words: (1, 1),
         choices: &[&COPY, &NO_WAIT, &JSON],
@@ -194,6 +320,15 @@ pub const COMMANDS: &[Command] = &[
         more: "",
     },
     Command {
+        name: "size",
+        group: "",
+        takes: "PLAN",
+        words: (1, 1),
+        choices: &[&COPY, &NO_WAIT, &JSON],
+        does: "measure what the repository takes on its storage",
+        more: "",
+    },
+    Command {
         name: "retention",
         group: "",
         takes: "PLAN",
@@ -201,6 +336,24 @@ pub const COMMANDS: &[Command] = &[
         choices: &[&NO_WAIT, &JSON],
         does: "forget the snapshots the plan's retention does not keep",
         more: "",
+    },
+    Command {
+        name: "deletions",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "the snapshots that wait to be deleted, with a delay set in the page",
+        more: "",
+    },
+    Command {
+        name: "keep",
+        group: "",
+        takes: "[ID...]",
+        words: (0, 100),
+        choices: &[&ALL],
+        does: "keep snapshots that wait to be deleted",
+        more: "ID is the one quickrest deletions shows, not the snapshot's.",
     },
     Command {
         name: "prune",
@@ -376,10 +529,7 @@ pub fn setup_help(name: &str) -> String {
 
 /// The first letter in upper case, and a full stop.
 fn sentence(text: &str) -> String {
-    let mut letters = text.chars();
-    letters
-        .next()
-        .map_or_else(String::new, |first| format!("{}{}.", first.to_uppercase(), letters.as_str()))
+    format!("{}.", capital(text))
 }
 
 /// Two columns, the first as wide as its widest.

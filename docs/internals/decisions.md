@@ -567,6 +567,6 @@ What the service is told is how the operation ended, whatever ended it: a hook a
 
 **Restores only into a new folder.** Over files, the page shows first what would change and asks the password; a command has neither.
 
-**What is printed cannot act on the terminal.** The names of files come from the backups, and whoever makes a file chooses its name: an escape sequence in one would act on root's terminal. Control characters, line breaks and invisible formatting are written by escape, in the text and in the JSON (where the escape reads back as the same name).
+**What is printed cannot act on the terminal.** The names of files come from the backups, and whoever makes a file chooses its name: an escape sequence in one would act on root's terminal. Control characters, line breaks and invisible formatting are written by escape, in the text and in the JSON (where the escape reads back as the same name). `quickrest cat` writes the bytes of a file as they are, which is what a pipe wants: so it refuses a terminal, and has no option to do it all the same (`| less` shows a text). Its exit code is the only sign that a file is not whole, since what was written cannot be taken back.
 
-**No library for the arguments.** Sixteen commands and six options are a table and forty lines: not enough for one more dependency in a program that runs as root.
+**No library for the arguments.** The commands and their options are a table and sixty lines that read it: not enough for one more dependency in a program that runs as root.

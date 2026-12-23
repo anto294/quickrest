@@ -11,6 +11,8 @@ use crate::text::for_terminal;
 
 /// How a date and time is written.
 const WHEN: &str = "%Y-%m-%d %H:%M";
+/// How the time of a line of the log is written.
+const WHEN_LOGGED: &str = "%Y-%m-%d %H:%M:%S";
 /// What is written where there is nothing.
 const NOTHING: &str = "-";
 /// The widest line of a wait: one that wrapped could not be written over.
@@ -39,6 +41,20 @@ const SUMMARY_SHORT: &[&str] = &[
     "target",
     "files_restored",
     "bytes_restored",
+    "total_size",
+    "total_uncompressed_size",
+    "compression_ratio",
+];
+/// The changes of a preview shown, as in the page: --json has all.
+const PREVIEW_SHOWN: usize = 200;
+/// The counts of a retention, in the order they are told.
+const RETENTION_COUNTS: [&str; 6] = [
+    "keep_last",
+    "keep_hourly",
+    "keep_daily",
+    "keep_weekly",
+    "keep_monthly",
+    "keep_yearly",
 ];
 
 // ---------------------------
@@ -47,6 +63,14 @@ const SUMMARY_SHORT: &[&str] = &[
 /// Text for a terminal, on one line.
 pub fn clean(text: &str) -> String {
     for_terminal(text, |c| c.escape_default().to_string()).into_owned()
+}
+
+/// The first letter in upper case.
+pub fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), letters.as_str()))
 }
 
 /// A text of the page's catalogue, with each {name} replaced; the key itself when it has none.
@@ -166,6 +190,14 @@ fn size(value: &Value) -> String {
     format!("{} {unit}", number.strip_suffix(".0").unwrap_or(&number))
 }
 
+/// A number that is not a size: at most two decimals.
+fn number(value: &Value) -> String {
+    match value.as_f64() {
+        Some(number) if !(value.is_i64() || value.is_u64()) => format!("{number:.2}"),
+        _ => plain(value),
+    }
+}
+
 /// Seconds as a whole number, for a clock.
 #[allow(clippy::cast_possible_truncation)]
 fn whole(seconds: f64) -> i64 {
@@ -191,12 +223,17 @@ fn when(at: &Value) -> String {
         .unwrap_or_else(|| NOTHING.into())
 }
 
-/// A time restic wrote (RFC 3339) as a local date and time.
-fn when_text(at: &Value) -> String {
+/// A time in text (RFC 3339, as restic writes it) as a local date and time in a format.
+fn local_when(at: &Value, format: &str) -> String {
     at.as_str()
         .and_then(|at| at.parse::<jiff::Timestamp>().ok())
-        .and_then(|at| local_text(at.as_second(), WHEN))
+        .and_then(|at| local_text(at.as_second(), format))
         .unwrap_or_else(|| NOTHING.into())
+}
+
+/// A time restic wrote as a local date and time.
+fn when_text(at: &Value) -> String {
+    local_when(at, WHEN)
 }
 
 /// How long an operation took, "" while it runs or when it never started.
@@ -276,7 +313,7 @@ pub struct Names {
 // ---------------------------
 impl Names {
     /// The name of the item of a list ("plans", "repos", "storages") with an ID, else the ID.
-    fn name(&self, kind: &str, id: &str) -> String {
+    pub fn name(&self, kind: &str, id: &str) -> String {
         list(&self.config[kind])
             .iter()
             .find(|item| item["id"] == id)
@@ -380,7 +417,7 @@ fn why(op: &Value) -> Vec<String> {
 fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
     let label = text(&format!("summary.{key}"), &[]);
     let label = if label.starts_with("summary.") {
-        key.replace('_', " ")
+        capital(&key.replace('_', " "))
     } else {
         label
     };
@@ -390,6 +427,7 @@ fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
     let shown = match (key, value) {
         ("total_duration", Value::Number(_)) => duration(value.as_f64().unwrap_or_default()),
         (_, Value::Number(_)) if sized => size(value),
+        (_, Value::Number(_)) => number(value),
         ("backup_start" | "backup_end", Value::String(_)) => when_text(value),
         ("resumed_from" | "backup_operation", _) => format!("#{}", plain(value)),
         ("backup_snapshot" | "snapshot_id", Value::String(_)) => short(value),
@@ -675,10 +713,7 @@ pub fn status(status: &Value, names: &Names) -> String {
     if look.is_empty() {
         shown.push_str("\nNothing needs a look.\n");
     } else {
-        shown.push_str("\nTo look at\n");
-        for line in look {
-            let _ = writeln!(shown, "  - {}", clean(&line));
-        }
+        shown.push_str(&looks(&look));
     }
     shown
 }
@@ -689,12 +724,7 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
     if status["broken"] == true {
         look.push(text("check.broken", &[]));
     }
-    for check in list(&status["checks"]).iter().filter(|check| check["quiet"] != true) {
-        look.push(text_of(
-            &format!("check.{}", check["code"].as_str().unwrap_or_default()),
-            &check["params"],
-        ));
-    }
+    look.extend(checks(&status["checks"], false));
     look.extend(list(&names.config["load_problems"]).iter().map(problem_text));
     let file = &status["declared"];
     if let Some(state @ ("refused" | "failed" | "missing")) = file["state"].as_str() {
@@ -729,6 +759,328 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
         ));
     }
     look
+}
+
+/// The checks made at the start in words, but for the quiet ones unless all are asked for.
+fn checks(checks: &Value, all: bool) -> Vec<String> {
+    list(checks)
+        .iter()
+        .filter(|check| all || check["quiet"] != true)
+        .map(|check| {
+            text_of(
+                &format!("check.{}", check["code"].as_str().unwrap_or_default()),
+                &check["params"],
+            )
+        })
+        .collect()
+}
+
+/// The health of the install, as the page's System tab: what is installed, the machine, the room
+/// on the disks, and what is not as it should be.
+pub fn system(system: &Value) -> String {
+    let word = |key: &str| text(&format!("system.{key}"), &[]);
+    let program = |name: &str| {
+        system[name]
+            .as_str()
+            .map_or_else(|| text("system.missing", &[("name", name.into())]), str::to_string)
+    };
+    let zone = match (system["zone"]["name"].as_str(), system["zone"]["offset"].as_str()) {
+        (Some(name), Some(offset)) => format!("{name} (UTC{offset})"),
+        (None, Some(offset)) => format!("UTC{offset}"),
+        _ => NOTHING.into(),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let now = jiff::Timestamp::now().as_second() as f64;
+    let mut shown = format!(
+        "QuickRest {} on {}\n",
+        plain(&system["version"]),
+        clean(&plain(&system["host"]))
+    );
+    shown.push_str(&facts(&[
+        ("Restic".into(), program("restic")),
+        ("Rclone".into(), program("rclone")),
+        (word("zone"), zone),
+        (
+            word("uptime"),
+            system["started"]
+                .as_f64()
+                .map_or_else(|| NOTHING.into(), |at| duration(now - at)),
+        ),
+        (
+            word("root"),
+            text(if system["root"] == true { "value.yes" } else { "value.no" }, &[]),
+        ),
+        (word("history_size"), size(&system["history_size"])),
+    ]));
+    let mut rows = Vec::new();
+    for disk in list(&system["disks"]) {
+        let (free, total) = (disk["free"].as_f64().unwrap_or(0.0), disk["total"].as_f64().unwrap_or(0.0));
+        let used = if total > 0.0 { (total - free) / total } else { 0.0 };
+        let room = [size(&disk["free"]), size(&disk["total"]), format!("{}%", whole(used * 100.0))];
+        // The room is the disk's: said once, beside the first of its folders.
+        for (at, folder) in list(&disk["folders"]).iter().enumerate() {
+            let mut row = if at == 0 { room.to_vec() } else { vec![String::new(); 3] };
+            row.push(word(&format!("use_{}", folder["use"].as_str().unwrap_or_default())));
+            row.push(plain(&folder["path"]));
+            rows.push(row);
+        }
+    }
+    if !rows.is_empty() {
+        let _ = write!(
+            shown,
+            "\n{}\n{}",
+            word("space"),
+            table(&[">FREE", ">OF", ">USED", "FOR", "FOLDER"], &rows)
+        );
+    }
+    let mut look = checks(&system["checks"], true);
+    if system["broken"] == true {
+        look.insert(0, text("check.broken", &[]));
+    }
+    if look.is_empty() {
+        let _ = writeln!(shown, "\n{}", word("checks_ok"));
+    } else {
+        shown.push_str(&looks(&look));
+    }
+    shown
+}
+
+/// What needs a look, as a list.
+fn looks(look: &[String]) -> String {
+    let mut shown = "\nTo look at\n".to_string();
+    for line in look {
+        let _ = writeln!(shown, "  - {}", clean(line));
+    }
+    shown
+}
+
+/// Lines of the service's log.
+pub fn log_lines(lines: &[Value]) -> String {
+    let mut shown = String::new();
+    for line in lines {
+        let _ = writeln!(
+            shown,
+            "{} [{}] {}",
+            local_when(&line["time"], WHEN_LOGGED),
+            clean(&plain(&line["source"])),
+            clean(&plain(&line["text"]))
+        );
+    }
+    shown
+}
+
+/// What is scheduled in some days.
+pub fn calendar(calendar: &Value, names: &Names, days: u32) -> String {
+    let rows: Vec<Vec<String>> = list(&calendar["runs"])
+        .iter()
+        .map(|run| {
+            vec![
+                when(&run["at"]),
+                kind(run),
+                names.name("repos", run["repo"].as_str().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    let mut shown = if rows.is_empty() {
+        format!(
+            "Nothing is scheduled in {}.\n",
+            text("report.days", &[("count", days.to_string())])
+        )
+    } else {
+        table(&["WHEN", "WHAT", "PLAN"], &rows)
+    };
+    if calendar["truncated"] == true {
+        let _ = writeln!(shown, "{}", text("calendar.truncated", &[]));
+    }
+    shown
+}
+
+/// Why a storage or a repository that was tested cannot be used now; None when it can.
+pub fn test_failure(tested: &Value) -> Option<String> {
+    if tested["waiting"] == "disk_absent" {
+        return Some(text("disk.away_test", &[]));
+    }
+    let code = tested["code"].as_str().filter(|code| !code.is_empty()).unwrap_or("unknown");
+    (tested["state"] != "ok").then(|| text_of(&format!("error.{code}"), &tested["params"]))
+}
+
+// ---------------------------
+//   Report in words
+// ---------------------------
+/// The compliance report, as the page's: the whole, then each plan.
+pub fn report(report: &Value) -> String {
+    let word = |key: &str| text(&format!("report.{key}"), &[]);
+    let totals = &report["totals"];
+    let instance = Some(plain(&report["instance"])).filter(|name| !name.is_empty());
+    let mut shown = format!("{}\n", text("report.title", &[("days", plain(&report["days"]))]));
+    shown.push_str(&facts(&[
+        (word("instance"), instance.unwrap_or_else(|| NOTHING.into())),
+        (
+            word("period"),
+            format!("{} to {}", when(&report["from"]), when(&report["to"])),
+        ),
+        (word("plans"), plain(&totals["plans"])),
+        (word("with_objective"), plain(&totals["with_objective"])),
+        (word("meeting"), plain(&totals["meeting"])),
+        (word("average"), share(&totals["average_percent"])),
+    ]));
+    for plan in list(&report["plans"]) {
+        let paused = if plan["enabled"] == true { "" } else { ", paused" };
+        let _ = writeln!(shown, "\n{}{paused}", clean(&plain(&plan["name"])));
+        let hours = plan["rpo_hours"].as_i64().unwrap_or(0);
+        let mut pairs = vec![(word("objective"), objective(hours, &plan["met"]))];
+        if hours > 0 {
+            pairs.push((word("within"), share(&plan["percent"])));
+            pairs.push((word("breaches"), plain(&plan["breaches"])));
+        }
+        pairs.extend([
+            (
+                word("worst_gap"),
+                plan["worst_gap"].as_f64().map_or_else(|| NOTHING.into(), duration),
+            ),
+            (
+                word("last_point"),
+                if plan["last_point"].is_number() {
+                    when(&plan["last_point"])
+                } else {
+                    text("plan.never_run", &[])
+                },
+            ),
+            (word("backups"), runs(&plan["backups"])),
+            (word("restore_tests"), runs(&plan["restore_tests"])),
+            (word("checks"), runs(&plan["checks"])),
+            (word("protection"), copies(list(&plan["copies"]))),
+            (
+                text("plan.retention", &[]),
+                retention(&plan["retention"], plan["forget"] == true),
+            ),
+        ]);
+        shown.push_str(&facts(&pairs));
+    }
+    shown
+}
+
+/// A share in percent, with one decimal below 100.
+fn share(value: &Value) -> String {
+    value.as_f64().map_or_else(
+        || NOTHING.into(),
+        |share| {
+            let share = if share >= 99.95 { 100.0 } else { share };
+            let shown = format!("{share:.1}");
+            format!("{}%", shown.strip_suffix(".0").unwrap_or(&shown))
+        },
+    )
+}
+
+/// An objective in hours, and whether it is met now.
+fn objective(hours: i64, met: &Value) -> String {
+    let (unit, count) = match hours {
+        0 => return text("rpo.none", &[]),
+        hours if hours % 168 == 0 => ("weeks", hours / 168),
+        hours if hours % 24 == 0 => ("days", hours / 24),
+        hours => ("hours", hours),
+    };
+    let now = match met.as_bool() {
+        Some(true) => "report.met",
+        Some(false) => "report.missed",
+        None => "report.not_measured",
+    };
+    let length = text(&format!("rpo.{unit}"), &[("count", count.to_string())]);
+    format!("{length} ({})", text(now, &[]))
+}
+
+/// How many runs went well and how many failed, and when the last good one was if it is said.
+fn runs(counts: &Value) -> String {
+    let failed = counts["failed"].as_u64().unwrap_or(0);
+    if failed == 0 && counts["good"].as_u64().unwrap_or(0) == 0 {
+        return text("report.none_yet", &[]);
+    }
+    let mut parts = vec![plain(&counts["good"])];
+    if failed > 0 {
+        parts.push(text("report.failed_count", &[("count", failed.to_string())]));
+    }
+    if counts["last_good"].is_number() {
+        parts.push(text("report.last_good", &[("time", when(&counts["last_good"]))]));
+    }
+    parts.join(", ")
+}
+
+/// The copies of a plan in words: how many, how many away from this machine, append-only.
+fn copies(copies: &[Value]) -> String {
+    let count = |what: &str| copies.iter().filter(|copy| copy[what] == true).count();
+    let counted = |key: &str, count: usize| text(key, &[("count", count.to_string())]);
+    let mut parts = vec![counted("report.copies", copies.len())];
+    parts.push(match count("offsite") {
+        0 => text("report.no_offsite", &[]),
+        away => counted("report.offsite", away),
+    });
+    if count("append_only") > 0 {
+        parts.push(counted("report.append_only", count("append_only")));
+    }
+    parts.join(", ")
+}
+
+/// A retention in a few words.
+fn retention(policy: &Value, forget: bool) -> String {
+    let mut parts: Vec<String> = RETENTION_COUNTS
+        .iter()
+        .filter(|name| policy[**name].as_i64().is_some_and(|count| count > 0))
+        .map(|name| text(&format!("retention.short_{name}"), &[("n", plain(&policy[*name]))]))
+        .collect();
+    if let Some(within) = policy["keep_within"].as_str().filter(|within| !within.is_empty()) {
+        parts.push(text("retention.short_within", &[("within", within.into())]));
+    }
+    if !forget || parts.is_empty() {
+        return text("retention.everything", &[]);
+    }
+    parts.join(", ")
+}
+
+// ---------------------------
+//   Deletions in words
+// ---------------------------
+/// The IDs of the deletions that wait: not those of the snapshots somebody kept.
+pub fn waiting(deletions: &Value) -> Vec<String> {
+    list(&deletions["deletions"])
+        .iter()
+        .filter(|deletion| deletion["kept_by"].as_str().is_none_or(str::is_empty))
+        .map(|deletion| plain(&deletion["id"]))
+        .collect()
+}
+
+/// The delay before a deletion, and the deletions that wait.
+pub fn deletions(deletions: &Value, names: &Names) -> String {
+    let count = |unit: &str, count: i64| text(&format!("deletions.delay_{unit}"), &[("count", count.to_string())]);
+    let delay = match deletions["delay"].as_i64().unwrap_or(0) {
+        0 => text("deletions.delay_off", &[]),
+        hours if hours % 24 == 0 => count("days", hours / 24),
+        hours => count("hours", hours),
+    };
+    let mut shown = format!("{}: {delay}\n\n", text("deletions.delay", &[]));
+    let rows: Vec<Vec<String>> = list(&deletions["deletions"])
+        .iter()
+        .map(|deletion| {
+            vec![
+                plain(&deletion["id"]),
+                names.name("repos", deletion["repo"].as_str().unwrap_or_default()),
+                short(&deletion["snapshot"]),
+                match deletion["by"].as_str().unwrap_or_default() {
+                    "retention" => text("deletions.by_retention", &[]),
+                    by => by.to_string(),
+                },
+                match deletion["kept_by"].as_str().unwrap_or_default() {
+                    "" => when(&deletion["due"]),
+                    who => text("deletions.kept_by", &[("who", who.into())]),
+                },
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        let _ = writeln!(shown, "{}", text("deletions.none", &[]));
+    } else {
+        shown.push_str(&table(&["ID", "PLAN", "SNAPSHOT", "ASKED BY", "DELETED AFTER"], &rows));
+    }
+    shown
 }
 
 // ---------------------------
@@ -809,6 +1161,82 @@ pub fn found(found: &Value) -> String {
     if found["truncated"] == true {
         shown.push_str(TRUNCATED);
     }
+    shown
+}
+
+/// What changed from a snapshot to another: each path with restic's sign, then how much. The
+/// list of the repository's snapshots says when the two were made.
+pub fn diff(diff: &Value, snapshots: &Value, from: &str, to: &str) -> String {
+    let named = |id: &str| {
+        let made = list(snapshots)
+            .iter()
+            .find(|s| s["id"].as_str().is_some_and(|full| full.starts_with(id)))
+            .map_or_else(String::new, |s| format!(" ({})", when_text(&s["time"])));
+        format!("{}{made}", id.chars().take(SHORT_ID).collect::<String>())
+    };
+    let title = text("snapshot.diff_title", &[("from", named(from)), ("to", named(to))]);
+    let mut shown = format!("{}\n", clean(&title));
+    let changes = list(&diff["changes"]);
+    for change in changes {
+        let _ = writeln!(
+            shown,
+            "  {:<2} {}",
+            clean(&plain(&change["modifier"])),
+            clean(&plain(&change["path"]))
+        );
+    }
+    if changes.is_empty() {
+        let _ = writeln!(shown, "{}", text("snapshot.diff_none", &[]));
+        return shown;
+    }
+    if diff["truncated"] == true {
+        let _ = writeln!(shown, "{}", text("snapshot.diff_truncated", &[]));
+    }
+    let stats = &diff["stats"];
+    let count = |value: &Value| value.as_u64().unwrap_or(0);
+    let _ = writeln!(
+        shown,
+        "{} {}, {} {}, {} {}, {} {}",
+        count(&stats["added"]["files"]),
+        text("snapshot.diff_added", &[]),
+        count(&stats["changed_files"]),
+        text("snapshot.diff_changed", &[]),
+        count(&stats["removed"]["files"]),
+        text("snapshot.diff_removed", &[]),
+        size(&stats["added"]["bytes"]),
+        text("snapshot.diff_bytes", &[])
+    );
+    shown
+}
+
+/// What a restore into a new folder would write, and whether there is room.
+pub fn preview(seen: &Value) -> String {
+    let changes = list(&seen["changes"]);
+    let mut shown = String::new();
+    for change in changes.iter().take(PREVIEW_SHOWN) {
+        let _ = writeln!(shown, "  {}", clean(&plain(&change["path"])));
+    }
+    if seen["truncated"] == true || changes.len() > PREVIEW_SHOWN {
+        let most = changes.len().min(PREVIEW_SHOWN).to_string();
+        let _ = writeln!(shown, "{}", text("restore.preview_more", &[("shown", most)]));
+    }
+    if seen["partial"] == true {
+        let _ = writeln!(shown, "{}", text("restore.preview_partial", &[]));
+    }
+    // The folders above them are made too, and counted.
+    let files = seen["add"].as_u64().unwrap_or(0);
+    if files == 0 && seen["partial"] != true {
+        let _ = writeln!(shown, "{}", text("restore.preview_nothing", &[]));
+        return shown;
+    }
+    let (bytes, free) = (&seen["bytes"], &seen["free"]);
+    let key = match (bytes.as_f64(), free.as_f64()) {
+        (_, None) => "restore.preview_bytes",
+        (Some(bytes), Some(free)) if bytes > free => "restore.preview_no_space",
+        _ => "restore.preview_space",
+    };
+    let room = text(key, &[("size", size(bytes)), ("free", size(free))]);
+    let _ = writeln!(shown, "Files and folders: {files}. {room}");
     shown
 }
 
