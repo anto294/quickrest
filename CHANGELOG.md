@@ -27,6 +27,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - After a new plan was refused by QuickRest, the steps no longer said "Fill in what is marked before going on" under what was missing.
 - The snapshots of a repository were put in order by the text of their time: those made in the hour that comes twice when the daylight saving time ends, or by machines in different time zones, could show in the wrong order, and **Compare** could take the newer for the older. They now go by the instant they were made.
 - With the disk of the configuration full, no scheduled backup started and nobody was told: the only trace was a line of the log, and the runs missed were not made when there was room again, but at the next start or on the next day. A notification now says it, once, and the scheduled backups missed start within a minute of when the history can be written again. **Run it** says what is wrong, not "Internal error". A backup due in the moment a configuration is being brought back is made up the same way.
+- In a repository left locked by a prune or a check that did not end, the page took two minutes to say that "The core does not answer" instead of the snapshots, the files and the downloads, a search said that nothing was found, and **Unlock** waited behind them. They now say within seconds that the repository is locked, and what to do.
+- The configuration could not be brought back on a new machine from a repository the old one had left locked, by a prune or a check that did not end: it is now read without a lock.
 
 ## [0.3.10] - 2026-12-22
 

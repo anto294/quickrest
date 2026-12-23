@@ -4,7 +4,7 @@
 use super::{
     App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError, Parts,
     Path, Response, SOURCE_AUDIT, State, StatusCode, Target, Value, blocking, check_local_repo, check_repo_path, error,
-    history, json, keys, read_json, recovery, restic_error, store_error,
+    history, json, keys, read_json, recovery, restic_error, run_error, store_error,
 };
 
 // ---------------------------
@@ -215,6 +215,7 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
         bwlimit: String::new(),
         ca_cert: parts.store.ca_file(&storage),
         low_priority: false,
+        asked: true,
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {
@@ -222,9 +223,12 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
         Ok(Err(err)) => return error(409, err.code),
         Err(response) => return response,
     }
+    // Read without a lock: the machine that is no more may have left its own, and there is no
+    // plan here yet to unlock the repository from.
     let cancel = CancellationToken::new();
     let tag = format!("--tag={CONFIG_TAG}");
-    let found = parts.restic.json(&target, &["snapshots", &tag, "--latest=1"], &cancel).await;
+    let find = ["snapshots", &tag, "--latest=1", "--no-lock"];
+    let found = parts.restic.json(&target, &find, &cancel).await;
     let snapshot = match found {
         Ok(list) => list
             .as_array()
@@ -237,10 +241,11 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
     let Some(snapshot) = snapshot else {
         return error(404, "config_backup_missing");
     };
-    let args = ["dump".to_string(), snapshot, format!("/{}", recovery::BUNDLE_FILE)];
+    let file = format!("/{}", recovery::BUNDLE_FILE);
+    let args = ["dump".to_string(), "--no-lock".into(), snapshot, file];
     let dumped = match parts.restic.run(&target, &args, None, None, None, true, &cancel).await {
         Ok(outcome) if outcome.exit_code == EXIT_OK => outcome.stdout,
-        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Ok(outcome) => return run_error(&outcome),
         Err(err) => return restic_error(&err.code, &err.text),
     };
     let opened = blocking(move || recovery::unseal(&dumped, &key).map(|bundle| (bundle, key))).await;

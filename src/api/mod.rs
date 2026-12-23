@@ -57,7 +57,7 @@ use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
-use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
+use crate::restic::{EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, code_of, snapshot_id};
 use crate::roles;
 use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
@@ -320,6 +320,15 @@ fn restic_error(code: &str, text: &str) -> Response {
     let skip = text.chars().count().saturating_sub(ERROR_TAIL);
     let tail: String = text.chars().skip(skip).collect();
     error_with(502, code, &json!([{"field": "", "code": code, "params": {"text": tail}}]))
+}
+
+// ---------------------------
+//   run_error
+// ---------------------------
+/// The answer for a run of restic that failed: its own code when it says what is wrong (a
+/// locked repository, a wrong password), and the last lines restic wrote.
+fn run_error(outcome: &Outcome) -> Response {
+    restic_error(&code_of(outcome.exit_code, "restic_failed"), &outcome.error_text())
 }
 
 // ---------------------------
@@ -843,9 +852,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
     let Some(repo) = config.repo(repo_id) else {
         return Err(Failure::coded("not_found"));
     };
-    let Ok(target) = parts.store.target(repo, Some(&vault)) else {
+    let Ok(mut target) = parts.store.target(repo, Some(&vault)) else {
         return Err(Failure::coded("global_key_unset"));
     };
+    target.asked = true;
     let cancel = CancellationToken::new();
     let cat = ["cat".to_string(), "config".into()];
     let unreached = async {
@@ -1028,7 +1038,8 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 // ---------------------------
 /// Share a repository with the other reads, waiting at most READ_WAIT for an operation
 /// that holds it alone; else repo_busy, rather than the gateway's timeout. target then has
-/// the key of now: the operation waited for may have changed it.
+/// the key of now: the operation waited for may have changed it. And it is asked: a lock that
+/// another machine, or a run that did not end, left in the repository is told in seconds too.
 async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
     let shared = tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
         .await
@@ -1036,6 +1047,7 @@ async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio
     if let Some(key) = parts.store.key_now(id) {
         target.password = key;
     }
+    target.asked = true;
     Ok(shared)
 }
 

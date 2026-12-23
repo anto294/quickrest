@@ -47,6 +47,9 @@ pub const EXIT_LOCKED: i32 = 11;
 pub const EXIT_WRONG_PASSWORD: i32 = 12;
 /// How long restic waits for a lock held by another run before it gives up.
 const RETRY_LOCK: &str = "5m";
+/// The same when somebody waits for the answer (Target::asked): well under the gateway's limit,
+/// which would answer that it took too long and not that the repository is locked.
+const RETRY_LOCK_ASKED: &str = "10s";
 /// A lock older than this belongs to a run that is no more: restic's own measure (a run writes
 /// its lock anew every 5 minutes, and stops by itself when it cannot).
 const STALE_LOCK: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
@@ -209,6 +212,9 @@ pub struct Target {
     pub ca_cert: String,
     /// restic starts at low priority (procs::LOW_NICE): the backups of a plan that asks for it.
     pub low_priority: bool,
+    /// Somebody waits for the answer, a request of the page: a lock is waited for
+    /// RETRY_LOCK_ASKED only, and one left by a run that is no more is told, not removed.
+    pub asked: bool,
 }
 
 // ---------------------------
@@ -440,7 +446,8 @@ impl Restic {
 
     /// The options every command on target (and, for copy, from source) takes.
     pub fn global_args(&self, target: &Target, source: Option<&Target>) -> Vec<String> {
-        let mut args = vec![format!("--retry-lock={RETRY_LOCK}")];
+        let retry = if target.asked { RETRY_LOCK_ASKED } else { RETRY_LOCK };
+        let mut args = vec![format!("--retry-lock={retry}")];
         args.extend(target.options.iter().map(|o| format!("--option={o}")));
         let rclone = std::iter::once(target).chain(source).any(|t| t.url.starts_with("rclone:"));
         if rclone && !self.rclone_program.is_empty() {
@@ -692,7 +699,7 @@ impl Restic {
         seen: &mut Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<After, ResticError> {
-        if outcome.exit_code != EXIT_LOCKED {
+        if outcome.exit_code != EXIT_LOCKED || target.asked {
             return Ok(After::Stop);
         }
         let mut found = Vec::new();
@@ -1249,6 +1256,11 @@ pub mod tests {
                 .contains(&"--option=rclone.program=/opt/quickrest-engine rclone".to_string())
         );
         assert_eq!(restic.global_args(&cloud, None), vec!["--retry-lock=5m"]);
+        let asked = Target {
+            asked: true,
+            ..cloud.clone()
+        };
+        assert_eq!(restic.global_args(&asked, None), vec!["--retry-lock=10s"]);
         let from = Target {
             url: "/s".into(),
             password: "p2".into(),

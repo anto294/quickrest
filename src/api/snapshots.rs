@@ -7,8 +7,8 @@ use super::{
     FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue,
     IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, PREVIEW,
     PREVIEW_TIME, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value,
-    append_only, blocking, clean_path, error, header, header_name, history, json, latest_filter, paths, query, read_json,
-    read_repo, repo_plan, repo_target, restic_error, snapshot_id, submit, utf8_percent_encode,
+    append_only, blocking, clean_path, code_of, error, header, header_name, history, json, latest_filter, paths, query,
+    read_json, read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit, utf8_percent_encode,
 };
 use crate::restoring::{self, Request};
 
@@ -208,7 +208,7 @@ pub(super) async fn get_ls(
     };
     match result {
         Ok(outcome) if outcome.exit_code == EXIT_OK => {}
-        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Ok(outcome) => return run_error(&outcome),
         Err(err) => return restic_error(&err.code, &err.text),
     }
     // The root has no entry of its own: every snapshot has one.
@@ -285,7 +285,7 @@ pub(super) async fn get_diff(
     };
     match result {
         Ok(outcome) if outcome.exit_code == EXIT_OK => {}
-        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Ok(outcome) => return run_error(&outcome),
         Err(err) => return restic_error(&err.code, &err.text),
     }
     Json(json!({"changes": changes, "truncated": truncated, "stats": stats})).into_response()
@@ -383,7 +383,7 @@ pub(super) async fn get_download(
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-            return restic_error("restic_failed", &text);
+            return restic_error(&code_of(code, "restic_failed"), &text);
         }
     }
     let stream = futures_util::stream::unfold(
@@ -555,7 +555,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
                     .run(&target, &args, Some(&mut on_json), None, None, false, &cancel);
                 match tokio::time::timeout_at(deadline, work).await {
                     Ok(Ok(outcome)) if outcome.exit_code == EXIT_OK => {}
-                    Ok(Ok(outcome)) => return restic_error("restic_failed", &outcome.error_text()),
+                    Ok(Ok(outcome)) => return run_error(&outcome),
                     Ok(Err(err)) => return restic_error(&err.code, &err.text),
                     Err(_) => {
                         cancel.cancel();
@@ -581,7 +581,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
             .run(&target, &args, Some(&mut on_json), None, None, false, &cancel);
         match tokio::time::timeout_at(deadline, work).await {
             Ok(Ok(outcome)) if outcome.exit_code == EXIT_OK => {}
-            Ok(Ok(outcome)) => return restic_error("restic_failed", &outcome.error_text()),
+            Ok(Ok(outcome)) => return run_error(&outcome),
             Ok(Err(err)) => return restic_error(&err.code, &err.text),
             Err(_) => {
                 cancel.cancel();

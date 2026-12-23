@@ -316,6 +316,7 @@ impl Store {
                 .map(|s| self.ca_file(s))
                 .unwrap_or_default(),
             low_priority: false,
+            asked: false,
         })
     }
 

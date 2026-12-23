@@ -1,7 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
 use crate::procs::LogBuffer;
-use crate::restic::tests::fake_restic;
+use crate::restic::tests::{fake_restic, leave_lock};
 use crate::store::tests::store_in;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -2225,7 +2225,9 @@ async fn configuration_saved_and_restored() {
     let unclear = json!({"storage": storage, "path": "s", "key": "global-key-123", "paused": "yes"}).to_string();
     let (status, _, body) = call(socket, "POST", "/api/v1/recovery/restore", &reauth, &unclear).await;
     assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("invalid_json")));
-    // Restored: the plan is back, with its ID.
+    // Restored: the plan is back, with its ID. Also where the machine that is no more left its
+    // lock: nobody could unlock the repository from here, without a plan.
+    let left = leave_lock(&dir.path().join("repos/disk/s"), 'a', 5);
     let (status, _, body) = call(
         socket,
         "POST",
@@ -2235,6 +2237,7 @@ async fn configuration_saved_and_restored() {
     )
     .await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(left.exists());
     assert_eq!(parsed(&body)["plans"], 1);
     assert_eq!(parsed(&body)["own_keys_missing"], json!([]));
     assert_eq!(parsed(&body)["paused"], false);
@@ -2640,6 +2643,63 @@ async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
     );
     assert_eq!(parsed(&created.2)["state"], "ok", "{}", parsed(&created.2));
     assert_eq!(parsed(&looked.2)["code"], "repo_missing", "{}", parsed(&looked.2));
+    core.stop.cancel();
+}
+
+/// A repository locked by a run that did not end, or by another machine: whoever asks the page
+/// for something in it is told so, rather than left waiting as an operation does. The lock
+/// stays, however old: it goes with the next operation, or with Unlock.
+#[tokio::test]
+async fn a_locked_repository_is_told_to_who_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let (data, location) = (dir.path().join("data"), dir.path().join("repos/disk"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let document = json!({"name": "Docs", "storage": storage, "path": "docs", "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let run = format!("/api/v1/plans/{id}/run");
+    for _ in 0..2 {
+        assert_eq!(call(socket, "POST", &run, &[], "").await.0, 202);
+        idle(&core).await;
+    }
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let ids: Vec<String> = (0..2).map(|n| parsed(&body)[n]["id"].as_str().unwrap().to_string()).collect();
+    let left = leave_lock(&location.join("docs"), 'a', 45);
+    let back = json!({"snapshot": "latest", "paths": [data], "into": "in_place", "existing": "rollback"}).to_string();
+    for (method, path, body) in [
+        ("GET", "snapshots?refresh=1".to_string(), ""),
+        ("GET", "find?pattern=a.txt".to_string(), ""),
+        ("GET", "ls?snapshot=latest&path=/".to_string(), ""),
+        ("GET", format!("diff?from={}&to={}", ids[1], ids[0]), ""),
+        ("GET", format!("download?snapshot=latest&path={}/a.txt", data.display()), ""),
+        ("POST", "restore/preview".to_string(), back.as_str()),
+    ] {
+        let (status, _, body) = call(socket, method, &format!("/api/v1/repos/{id}/{path}"), &[], body).await;
+        assert_eq!(
+            (status, parsed(&body)["error"].clone()),
+            (502, json!("repo_locked")),
+            "{path}"
+        );
+    }
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["code"], "repo_locked", "{}", parsed(&body));
+    assert!(left.exists());
+    // Once unlocked, all is as before.
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/unlock"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let (status, _, _) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+    assert_eq!((status, left.exists()), (200, false));
     core.stop.cancel();
 }
 

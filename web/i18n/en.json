@@ -625,7 +625,7 @@
   "error.repo_busy": "The repository is busy with an operation that needs it alone (a prune, a check, a console command): try again when it ends, in Activity.",
   "error.repo_in_source": "Another plan backs up this folder of the storage: a repository here would be copied into its own backups. Choose a folder outside it.",
   "error.repo_init_failed": "The repository could not be created.",
-  "error.repo_locked": "The repository is locked.",
+  "error.repo_locked": "The repository is locked by another run, or by one that did not end. Once nothing else runs on it, Unlock on the plan's page (Repositories) removes the lock.",
   "error.repo_missing": "There is no repository at this address.",
   "error.repo_not_free": "Another operation is using the repository, and this one needs it alone. Try again when it ends: Activity shows it.",
   "error.repo_outside_roots": "Outside REPO_ROOTS.",
