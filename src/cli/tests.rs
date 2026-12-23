@@ -1,4 +1,5 @@
 //! The commands against a core API that runs, on a fake engine.
+use super::table::usage;
 use super::*;
 use crate::api::tests::Core;
 use crate::consts::SOURCE_AUDIT;

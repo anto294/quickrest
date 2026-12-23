@@ -17,7 +17,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | Module | Role |
 |---|---|
 | `main.rs` | Entry point: core, gateway, a command |
-| `cli/` | The command line: the commands, their options and exit codes, and the wait for an operation (`mod.rs`); the answers as text (`show.rs`) |
+| `cli/` | The command line: the commands and their options (`table.rs`); what each asks, the exit codes and the wait for an operation (`mod.rs`); the answers as text (`show.rs`) |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
 | `gateway/`, `auth.rs`, `totp.rs`, `qr.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP and the QR code of its setup, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
 | `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |
