@@ -15,6 +15,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- A download from a backup that broke off halfway left no word of why, in the page or in the log. The log now has what restic said.
 - The lines of the log had their numbers from 0 at each start. A script that asks for those newer than the last it has (`GET /api/v1/logs?since=`), or the **Log** tab of a page open on a QuickRest without a login, saw nothing of a new start until it had more lines than the one before. The numbers now go on from one start to the next.
 
 ## [0.3.11] - 2026-12-23

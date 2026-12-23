@@ -760,6 +760,20 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"f.txt\"")
     );
+    // One that breaks off is never taken for whole, and the log says why.
+    std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
+    let (status, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/download?snapshot={snapshot}&path={file}"),
+        &[],
+        "",
+    )
+    .await;
+    std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
+    assert_eq!((status, body.as_slice()), (200, b"<broken>".as_slice()));
+    let told = |l: crate::procs::LogLine| l.text.contains("f.txt") && l.text.ends_with("the storage went away");
+    assert!(core.parts.logs.since(0).into_iter().any(told));
     // An empty file is a file: restic writes nothing and ends well.
     std::fs::write(format!("{data}/nothing"), "").unwrap();
     assert_eq!(
