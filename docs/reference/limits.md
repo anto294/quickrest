@@ -87,6 +87,7 @@ Two kinds of default appear below:
 | Name of a person | letters, digits, `.`, `-`, `_`, `@`; up to 64; not `.` or `..` alone |
 | Session | ends after 12 hours without a request, 7 days after the login (12 hours for single sign-on); 1,000 sessions at most |
 | Wrong passwords | 10 within 15 minutes from one address refuse it for a while; slowed down globally too |
+| Password checks | one at a time, a few tenths of a second each; 5 more from the same address wait for their turn, for up to 10 seconds, and any other is told "Too many attempts" |
 | Wrong one-time codes | 5, then codes refused for 15 minutes, doubling up to a day |
 | Re-authentication by the provider (single sign-on) | counts for 5 minutes |
 | API token | 256 random bits; ends in 30 days, 90 days, a year, or never; kept to at most 100 plans |

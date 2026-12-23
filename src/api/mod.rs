@@ -57,7 +57,7 @@ use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
-use crate::restic::{EXIT_NO_REPO, EXIT_OK, Redactor, Restic, ResticError, Target, snapshot_id};
+use crate::restic::{DUMP, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, code_of, snapshot_id};
 use crate::roles;
 use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};
@@ -92,10 +92,12 @@ use self::snapshots::{
     post_restore_preview, post_unpin_snapshot,
 };
 #[cfg(test)]
-use self::snapshots::{download_name, name_matches};
+use self::snapshots::{download_name, find_pattern, made, name_matches};
 use self::state::{
     delete_state_copy, get_state_copies, post_state_copy, post_state_copy_restore, post_state_export, post_state_import,
 };
+#[cfg(test)]
+use self::storages::repository_summary;
 pub use self::storages::storage_saved;
 use self::storages::{
     delete_storage, get_storage_folders, post_certificates, post_host_keys, post_probe_repository, save_new_storage,
@@ -318,6 +320,15 @@ fn restic_error(code: &str, text: &str) -> Response {
     let skip = text.chars().count().saturating_sub(ERROR_TAIL);
     let tail: String = text.chars().skip(skip).collect();
     error_with(502, code, &json!([{"field": "", "code": code, "params": {"text": tail}}]))
+}
+
+// ---------------------------
+//   run_error
+// ---------------------------
+/// The answer for a run of restic that failed: its own code when it says what is wrong (a
+/// locked repository, a wrong password), and the last lines restic wrote.
+fn run_error(outcome: &Outcome) -> Response {
+    restic_error(&code_of(outcome.exit_code, "restic_failed"), &outcome.error_text())
 }
 
 // ---------------------------
@@ -774,31 +785,92 @@ async fn put_settings(State(app): State<App>, headers: HeaderMap, body: Bytes) -
 }
 
 // ---------------------------
+//   Failure
+// ---------------------------
+/// Why a test failed.
+struct Failure {
+    /// The page's code.
+    code: String,
+    /// The values of the code's placeholders (the address that did not answer), or null.
+    params: Value,
+    /// What was said, for the log (without secrets), or "".
+    text: String,
+}
+
+// ---------------------------
+//   Failure impl
+// ---------------------------
+impl Failure {
+    /// A failure that its code tells whole.
+    fn coded(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            params: Value::Null,
+            text: String::new(),
+        }
+    }
+}
+
+// ---------------------------
+//   Failure From<ResticError>
+// ---------------------------
+impl From<ResticError> for Failure {
+    /// What restic said.
+    fn from(err: ResticError) -> Self {
+        Self {
+            code: err.code,
+            params: Value::Null,
+            text: err.text,
+        }
+    }
+}
+
+/// How long a repository may take to open before its server is asked whether it is there.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+// ---------------------------
 //   run_test
 // ---------------------------
-/// Open a repository (restic cat config); with init, create it when there is none. The error code, or "".
-async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
+/// Open a repository (restic cat config); with init, create it when there is none.
+///
+/// restic tries a server that does not answer again and again, for longer than the test may
+/// take, and says nothing meanwhile: after PATIENCE the server is asked beside it, and one
+/// that cannot be reached ends the test with the reason and the address. Only while nothing
+/// was written: a creation is never cut short for it.
+async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), Failure> {
     let Some(repo) = parts.store.config().repo(repo_id).cloned() else {
-        return "not_found".into();
+        return Err(Failure::coded("not_found"));
     };
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => return err.code.to_string(),
-        Err(_) => return "internal_error".into(),
+        Ok(Err(err)) => return Err(Failure::coded(err.code)),
+        Err(_) => return Err(Failure::coded("internal_error")),
     }
     // The repository and its key of the same moment: it may be made with that key just below.
     let (config, vault) = parts.store.config_and_vault();
     let Some(repo) = config.repo(repo_id) else {
-        return "not_found".into();
+        return Err(Failure::coded("not_found"));
     };
-    let Ok(target) = parts.store.target(repo, Some(&vault)) else {
-        return "global_key_unset".into();
+    let Ok(mut target) = parts.store.target(repo, Some(&vault)) else {
+        return Err(Failure::coded("global_key_unset"));
     };
+    target.asked = true;
     let cancel = CancellationToken::new();
     let cat = ["cat".to_string(), "config".into()];
+    let unreached = async {
+        tokio::time::sleep(PATIENCE).await;
+        match storages::unreached(parts, &repo.storage).await {
+            Some(failure) => failure,
+            // It is there: what is wrong, if anything is, is for restic to say.
+            None => std::future::pending().await,
+        }
+    };
     let attempt = async {
-        let mut result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
+        let mut result = tokio::select! {
+            result = parts.restic.run(&target, &cat, None, None, None, true, &cancel) => result?,
+            failure = unreached => return Err(failure),
+        };
         if result.exit_code == EXIT_NO_REPO && init {
             parts
                 .logs
@@ -808,11 +880,7 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
                 .run(&target, &["init".into()], None, None, None, false, &cancel)
                 .await?;
             if created.exit_code != EXIT_OK {
-                return Err(ResticError::exited(
-                    &created.error_text(),
-                    created.exit_code,
-                    "repo_init_failed",
-                ));
+                return Err(ResticError::exited(&created.error_text(), created.exit_code, "repo_init_failed").into());
             }
             // Only a creation that happened is in the audit log.
             parts
@@ -823,19 +891,19 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
         }
         if result.exit_code != EXIT_OK {
-            return Err(ResticError::exited(&result.error_text(), result.exit_code, "restic_failed"));
+            return Err(ResticError::exited(&result.error_text(), result.exit_code, "restic_failed").into());
         }
         Ok(())
     };
     match tokio::time::timeout(TEST_TIMEOUT, attempt).await {
-        Ok(Ok(())) => String::new(),
-        Ok(Err(err)) => {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(failure)) => {
             parts
                 .logs
-                .add(SOURCE_RESTIC, &format!("Test of {} failed: {}", repo.name, err.text));
-            err.code
+                .add(SOURCE_RESTIC, &format!("Test of {} failed: {}", repo.name, failure.text));
+            Err(failure)
         }
-        Err(_) => "test_timeout".into(),
+        Err(_) => Err(Failure::coded("test_timeout")),
     }
 }
 
@@ -862,14 +930,15 @@ pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> V
     }
     let fingerprint = parts.store.fingerprint("repo", repo_id);
     // Plugged in but not mounted: nothing is created in the empty folder under it.
-    let code = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
-        "disk_not_mounted".to_string()
+    let result = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
+        Err(Failure::coded("disk_not_mounted"))
     } else {
         run_test(parts, repo_id, init).await
     };
+    let (code, params) = result.err().map_or_else(Default::default, |f| (f.code, f.params));
     let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
     blocking(move || {
-        store.record_test("repo", &id, code.is_empty(), &code, &Value::Null, Some(fingerprint));
+        store.record_test("repo", &id, code.is_empty(), &code, &params, Some(fingerprint));
         store.tested("repo", &id)
     })
     .await
@@ -919,7 +988,13 @@ async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, param
             .into_response(),
         Err(SubmitError::ShuttingDown) => error(409, "shutting_down"),
         Err(SubmitError::Held) => error(409, "state_changing"),
-        Err(SubmitError::Storage(_)) => error(500, "internal_error"),
+        Err(SubmitError::Storage(err)) => {
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: {kind} not started, the history cannot be written ({err})"),
+            );
+            error(500, "history_unwritable")
+        }
     }
 }
 
@@ -963,7 +1038,8 @@ fn append_only(config: &crate::config::Config, repo: &str) -> bool {
 // ---------------------------
 /// Share a repository with the other reads, waiting at most READ_WAIT for an operation
 /// that holds it alone; else repo_busy, rather than the gateway's timeout. target then has
-/// the key of now: the operation waited for may have changed it.
+/// the key of now: the operation waited for may have changed it. And it is asked: a lock that
+/// another machine, or a run that did not end, left in the repository is told in seconds too.
 async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio::sync::OwnedRwLockReadGuard<()>, Response> {
     let shared = tokio::time::timeout(READ_WAIT, parts.engine.repo_lock(id).read_owned())
         .await
@@ -971,6 +1047,7 @@ async fn read_repo(parts: &Parts, id: &str, target: &mut Target) -> Result<tokio
     if let Some(key) = parts.store.key_now(id) {
         target.password = key;
     }
+    target.asked = true;
     Ok(shared)
 }
 

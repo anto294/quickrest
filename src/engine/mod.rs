@@ -96,7 +96,8 @@ use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
-    EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of, snapshot_id,
+    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
+    snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 

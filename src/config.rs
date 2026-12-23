@@ -391,8 +391,9 @@ pub fn login_in_address(location: &str) -> Option<(String, BTreeMap<String, Stri
 //   take_logins
 // ---------------------------
 /// Take out of a storage the logins written where everyone who logs in reads: in the address of
-/// a REST or WebDAV server, in that of a proxy (which goes whole). What is taken, as secrets to
-/// keep; None when no login was there.
+/// a REST or WebDAV server, in that of a proxy (which goes whole), in an option that was not kept
+/// as a secret once (providers::MADE_SECRET). What is taken, as secrets to keep; None when no
+/// login was there.
 ///
 /// rclone gives a WebDAV server the login of its address only when the storage has no password
 /// or token of its own (secret_names says so): with one, that login is of no use, and is dropped.
@@ -423,14 +424,15 @@ pub fn take_logins(storage: &mut Storage) -> Option<BTreeMap<String, String>> {
             taken.insert("pass".into(), password);
         }
     }
-    for name in providers::PROXIES {
+    let proxies = providers::PROXIES.iter().map(|name| (name, true));
+    for (name, proxy) in proxies.chain(providers::MADE_SECRET.iter().map(|name| (name, false))) {
         let login = storage
             .options
             .get(*name)
-            .is_some_and(|proxy| proxy.contains('@') && check_rclone_secret(proxy));
-        if login && let Some(proxy) = storage.options.remove(*name) {
+            .is_some_and(|value| (!proxy || value.contains('@')) && check_rclone_secret(value));
+        if login && let Some(value) = storage.options.remove(*name) {
             found = true;
-            taken.insert((*name).to_string(), proxy);
+            taken.insert((*name).to_string(), value);
         }
     }
     found.then_some(taken)

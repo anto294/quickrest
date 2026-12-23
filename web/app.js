@@ -59,7 +59,8 @@ async function loadStatus() {
   STATE.lastTry = Date.now();
   const answer = await api("GET", "/api/v1/status");
   if (!answer.ok) {
-    if (answer.status === 0) connectionLost();
+    // No answer, or a proxy's own while QuickRest starts again behind it.
+    if (answer.status === 0 || answer.status >= 502) connectionLost();
     return false;
   }
   connectionBack();
@@ -208,9 +209,9 @@ async function loadProviders() {
   return STATE.providers;
 }
 
-// A plan by ID.
+// A plan by ID; none before the configuration is read (the status may come first).
 function planOf(id) {
-  return (STATE.config.plans || []).find((p) => p.id === id);
+  return ((STATE.config && STATE.config.plans) || []).find((p) => p.id === id);
 }
 
 // A plan's name, or its ID.
@@ -252,7 +253,7 @@ function decodedPart(part) {
 
 // A repository's name, or its ID.
 function repoName(id) {
-  const repo = (STATE.config.repos || []).find((r) => r.id === id);
+  const repo = ((STATE.config && STATE.config.repos) || []).find((r) => r.id === id);
   return repo ? repo.name : id || "—";
 }
 
@@ -384,6 +385,7 @@ async function render() {
     await drawing;
   } finally {
     drawing = null;
+    updateAlerts();
   }
   return undefined;
 }
@@ -404,7 +406,11 @@ async function draw() {
   const view = el("div", { class: "view-page" });
   clear(document.getElementById("view")).append(view);
   clear(document.getElementById("banners"));
-  if (!STATE.config) return;
+  if (!STATE.config) {
+    // It could not be read: said, and read again with the status (follow()).
+    view.append(banner("error", t("offline.not_read"), button(t("action.try_now"), refresh, "secondary small", "refresh")));
+    return;
+  }
   STATE.pageLabel = "";
   await VIEWS[STATE.route.name](view);
   // Another page was drawn meanwhile: what follows is that page's to do.
@@ -491,6 +497,10 @@ async function follow() {
     drawNav();
     approvalsBanner();
   }
+  // What could not be read when the page opened is read now: without it the page is empty, or
+  // shows a person less than they may do.
+  const missing = [[STATE.config, loadConfig], [STATE.auth, loadAuth], [STATE.board, loadBoard]].filter(([have]) => !have);
+  if ((await Promise.all(missing.map(([, load]) => load()))).some(Boolean)) STATE.stale = true;
   const after = JSON.stringify(((STATE.status && STATE.status.operations) || []).map((o) => [o.id, o.status]));
   if (before !== after) tellEnded(JSON.parse(before));
   // The file of configuration as code read again (a reload) may have changed anything.
@@ -548,7 +558,9 @@ function keepSeenAlerts(seen) {
 }
 
 // The bell: hidden with no alerts, else their count in the color of the worst; the
-// popover opens by itself once for each alert not seen yet in this session.
+// popover opens by itself once for each alert not seen yet in this session, and closes with
+// the last of them (not while a page is being drawn, which takes them all away and puts
+// back its own): it would stay open with nothing in it.
 function updateAlerts() {
   const list = [...document.getElementById("banners").children];
   const bell = document.getElementById("alerts-button");
@@ -562,6 +574,7 @@ function updateAlerts() {
     // Only messages: a plain bell, without a count.
     bell.title = t("alerts.recent");
     bell.setAttribute("aria-label", t("alerts.recent"));
+    if (bell.hidden && !drawing && popover.matches(":popover-open")) popover.hidePopover();
     return;
   }
   const worst = list.some((n) => n.classList.contains("error")) ? "error" : list.some((n) => n.classList.contains("warning")) ? "warning" : "info";

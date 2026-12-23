@@ -273,6 +273,52 @@ test("a repository that answers at an address with many folders gets no warning"
   await expect(notice).toBeVisible();
 });
 
+test("the maintenance of an append-only storage asks for the login that may delete", async ({ page }) => {
+  // The plan's storage is an append-only bucket, then an SFTP server that is given a key.
+  let kind = { rclone_type: "s3", options: { provider: "AWS" }, secret_set: ["access_key_id", "secret_access_key"] };
+  await answerWith(page, "/api/v1/config", (config) => {
+    for (const storage of config.storages) Object.assign(storage, { kind: "rclone", append_only: true }, kind);
+  });
+  let sent = null;
+  await page.route("**/api/v1/repos/*/maintain", (route) => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ status: 400, json: { error: "login_invalid", problems: [] } });
+  });
+  const open = async () => {
+    await page.goto("/#/plans");
+    await page.reload();
+    await page.getByText("Documents", { exact: true }).first().click();
+    await page.getByRole("tab", { name: "Repositories" }).click();
+    await page.locator(".repo-row").getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Maintenance" }).click();
+  };
+  const dialog = page.locator("#dialog");
+  const run = async () => {
+    await dialog.locator("input[autocomplete=current-password]").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Run the maintenance" }).click();
+    await expect.poll(() => sent).not.toBeNull();
+  };
+  await logIn(page);
+  await open();
+  // A bucket's keys: both, neither shown as it is typed.
+  await dialog.getByLabel("access key id").fill("AKIATEST");
+  await dialog.getByLabel("secret access key").fill("may-delete");
+  await expect(dialog.getByLabel("secret access key")).toHaveAttribute("type", "password");
+  expect(await overflows(page)).toEqual([]);
+  await run();
+  expect(sent.login).toEqual({ access_key_id: "AKIATEST", secret_access_key: "may-delete" });
+
+  // A user is typed in clear, and a private key keeps its lines.
+  kind = { rclone_type: "sftp", options: { host: "nas.lan", user: "writer" }, secret_set: ["key_pem"] };
+  sent = null;
+  await open();
+  await dialog.getByLabel("user", { exact: true }).fill("admin");
+  await dialog.getByLabel("key pem").fill("-----BEGIN KEY-----\nabc\n-----END KEY-----\n");
+  expect(await overflows(page)).toEqual([]);
+  await run();
+  expect(sent.login).toEqual({ user: "admin", key_pem: "-----BEGIN KEY-----\nabc\n-----END KEY-----\n" });
+});
+
 test("the dot of a running operation keeps its beat when its row is drawn again", async ({ page }) => {
   // A backup that runs for as long as the test looks: the page draws it again on each status.
   await answerWith(page, "/api/v1/status", (status) => {
@@ -456,6 +502,22 @@ test("the snapshots show a page at a time, and those chosen stay chosen", async 
   expect([query.get("from"), query.get("to")]).toEqual([hex(1).repeat(8), hex(60).repeat(8)]);
 });
 
+test("two snapshots of the hour that comes twice are compared the older first", async ({ page }) => {
+  // The end of the daylight saving time: 02:50, then 02:10 of the hour after.
+  const [older, newer] = [["aaaaaaaa", "2026-10-25T02:50:00+02:00"], ["bbbbbbbb", "2026-10-25T02:10:00+01:00"]];
+  await answerWith(page, "/api/v1/repos/*/snapshots?*", (answer) => {
+    const one = answer.snapshots[0];
+    answer.snapshots = [newer, older].map(([id, time]) => ({ ...one, id: id.repeat(8), short_id: id, time }));
+  });
+  await logIn(page);
+  await openPlan(page);
+  for (const [id] of [newer, older]) await page.getByRole("checkbox", { name: id }).check();
+  const compared = page.waitForRequest("**/diff?*");
+  await page.locator(".chosen-actions").getByRole("button", { name: "Compare" }).click();
+  const query = new URL((await compared).url()).searchParams;
+  expect([query.get("from"), query.get("to")]).toEqual([older, newer].map(([id]) => id.repeat(8)));
+});
+
 test("the calendar shows the runs of a month long past, and says when it cannot read them", async ({ page }) => {
   // A server whose latest operations are all of today, and whose last month had a failed backup.
   await longHistory(page, 600);
@@ -501,6 +563,23 @@ test("a newer release comes with the command of the program that installed this 
     await expect(dialog).toContainText("repository");
     expect(await overflows(page)).toEqual([]);
   }
+});
+
+test("the alerts close with the last of them, and stay open while the page is read again", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.update = { ...status.update, kind: "apt", newer: true, can_install: false, from_ui: false, current: "0.0.1", latest: { version: "9.9.9", url: "https://github.com/anto294/quickrest/releases/tag/v9.9.9" } };
+  });
+  await logIn(page);
+  const alerts = page.locator("#alerts");
+  await expect(alerts).toContainText("9.9.9");
+  await page.evaluate(() => refresh());
+  await expect(alerts).toContainText("9.9.9");
+  await expect(alerts).toBeVisible();
+  // To a page with none of its own, by its address: no click closes them on the way.
+  await page.evaluate(() => { location.hash = "#/storages"; });
+  await expect(page.getByRole("heading", { name: "Storages", level: 1 })).toBeVisible();
+  await expect(alerts).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
 });
 
 test("an install from the package repository, with apt, dnf or pacman, can be updated from the page", async ({ page }) => {
@@ -1085,6 +1164,172 @@ test("a new key is shown even when the page cannot be read again after it", asyn
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
+test("a button at work for long shows it, also one that its own action stops, and says why it failed", async ({ page }) => {
+  // The answers are made up, and come when the test says so: nothing is saved.
+  let answer = () => {};
+  const asked = new Promise((resolve) => (answer = () => resolve(null)));
+  await page.route(/\/api\/v1\/plans\/[a-z0-9]{8}$/, async (route) => {
+    const plan = { ...route.request().postDataJSON(), id: route.request().url().slice(-8) };
+    await asked;
+    const tested = { [plan.id]: { state: "failed", code: "storage_no_answer", params: { address: "nas.example:445" }, at: 1 } };
+    return route.fulfill({ json: { plan, tested } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const save = page.locator("#panel").getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await expect(save).toHaveAttribute("aria-busy", "true");
+  await expect(save).toBeDisabled();
+  expect(await save.evaluate((node) => getComputedStyle(node, "::before").animationName)).toBe("spin");
+  answer();
+  await expect(page.locator("#toasts").getByText("Saved, but the repository test failed: The server does not answer at nas.example:445")).toBeVisible();
+  await expect(page.locator("#panel")).toBeHidden();
+});
+
+test("a global key being changed is not changed twice", async ({ page }) => {
+  // The answer is made up, and comes when the test says so: no key changes.
+  let answer = () => {};
+  const asked = new Promise((resolve) => (answer = () => resolve(null)));
+  let sent = 0;
+  await page.route("**/api/v1/key", async (route) => {
+    sent += 1;
+    await asked;
+    return route.fulfill({ status: 403, json: { error: "reauth_wrong" } });
+  });
+  await page.clock.install();
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Change the key" }).click();
+  const dialog = page.getByRole("dialog", { name: "Global encryption key" });
+  const phrase = dialog.getByPlaceholder("CHANGE THE GLOBAL KEY");
+  await phrase.fill("CHANGE THE GLOBAL KEY");
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await page.clock.runFor(11_000);
+  const change = dialog.locator("button.danger");
+  await expect(change).toBeEnabled();
+  await change.click();
+  await expect(change).toHaveAttribute("aria-busy", "true");
+  // What is typed meanwhile does not give the button back.
+  await phrase.fill("CHANGE THE GLOBAL");
+  await phrase.fill("CHANGE THE GLOBAL KEY");
+  await expect(change).toBeDisabled();
+  answer();
+  await expect(change).toBeEnabled();
+  await expect(change).not.toHaveAttribute("aria-busy", "true");
+  await expect(dialog.getByText("Wrong password or code.")).toBeVisible();
+  expect(sent).toBe(1);
+});
+
+test("what the page could not read when it opened is said, and read once the server gives it", async ({ page }) => {
+  // The status comes first, with an operation under way: its plan has no name yet.
+  const errors = [];
+  page.on("pageerror", (error) => errors.push(error.message));
+  await logIn(page);
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.operations = [{ id: 999999, kind: "check", plan: "aaaaaaaa", repo: "aaaaaaaa", status: "running", queued: 1, started: 1 }];
+  });
+  let down = true;
+  const refuse = (route) => (down ? route.fulfill({ status: 500, json: { error: "internal_error" } }) : route.continue());
+  for (const address of ["config", "auth", "dashboard?*"]) await page.route(`**/api/v1/${address}`, refuse);
+  await page.goto("/?again=1#/storages");
+  await expect(page.locator("#view").getByText("The server did not give what this page shows.")).toBeVisible();
+  await expect(page).toHaveTitle(/aaaaaaaa/);
+  expect(await overflows(page)).toEqual([]);
+  down = false;
+  // By itself, with what an admin may do.
+  await expect(page.getByRole("heading", { name: "Storages", level: 1 })).toBeVisible();
+  await expect(page.locator("#view").getByRole("button", { name: "Edit" }).first()).toBeVisible();
+  expect(errors).toEqual([]);
+});
+
+for (const [how, answer] of [
+  ["an error while it starts again", { status: 503, contentType: "text/html", body: "<h1>503</h1>" }],
+  ["the page of a login of its own", { status: 200, contentType: "text/html", body: "<h1>Log in to go on</h1>" }],
+  ["an answer cut halfway", { status: 200, contentType: "application/json", body: '{"version": "9.9.9", "opera' }],
+]) {
+  test(`a proxy that answers for QuickRest is not taken for QuickRest: ${how}`, async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await logIn(page);
+    const version = await page.locator("#version").textContent();
+    let down = true;
+    await page.route("**/api/v1/status", (route) => (down ? route.fulfill(answer) : route.continue()));
+    await expect(page.getByText(/^QuickRest does not answer since /)).toBeVisible();
+    await expect(page.locator("#version")).toHaveText(version);
+    down = false;
+    await expect(page.locator("#toasts").getByText("QuickRest answers again.")).toBeVisible();
+    await expect(page.getByText(/^QuickRest does not answer since /)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
+
+for (const [how, copies] of [["a page open over plain HTTP", true], ["a browser that refuses", false]]) {
+  test(`copying works, or says that it did not: ${how}`, async ({ page }) => {
+    // Over HTTP, from another machine, a browser gives the page no clipboard. What Ctrl+C
+    // would copy is caught as it is copied; a browser that refuses copies nothing.
+    await page.addInitScript((works) => {
+      Object.defineProperty(Navigator.prototype, "clipboard", { get: () => undefined });
+      if (!works) document.execCommand = () => false;
+      document.addEventListener("copy", () => {
+        const field = /** @type {HTMLTextAreaElement} */ (document.activeElement);
+        document.documentElement.dataset.copied = field.value.slice(field.selectionStart, field.selectionEnd);
+      });
+    }, copies);
+    const lines = ["the first line", "  and one after it"];
+    await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { log: lines }));
+    await logIn(page);
+    await openPlan(page);
+    await page.getByRole("tab", { name: "Runs" }).click();
+    await page.locator("#view tr.clickable").first().click();
+    const details = page.getByRole("dialog");
+    await details.getByText("Log", { exact: true }).click();
+    const copy = details.getByRole("button", { name: "Copy the log" });
+    await copy.click();
+    const said = copies ? "Copied." : "The browser did not let it be copied: select it and copy it by hand.";
+    await expect(page.locator("#toasts").getByText(said)).toBeVisible();
+    if (copies) await expect(page.locator("html")).toHaveAttribute("data-copied", lines.join("\n"));
+    await expect(copy).toBeFocused();
+    await expect(details.locator("textarea")).toHaveCount(0);
+  });
+}
+
+test.describe("half past midnight in Rome, still the day before in UTC", () => {
+  test.use({ timezoneId: "Europe/Rome" });
+
+  test("a file is named for the day it is here, and an old copy for its own", async ({ page }) => {
+    // The copies and their files are made up: nothing is exported.
+    await page.clock.setFixedTime(new Date("2026-03-09T23:30:00Z"));
+    const copy = { name: "state-old.json", created: Date.parse("2026-01-20T23:30:00Z") / 1000, reason: "schedule", size: 1000, plans: 1, storages: 1, history: false };
+    await page.route("**/api/v1/state/copies", (route) => route.fulfill({ json: { dir: "/etc/quickrest/copies", copies: [copy] } }));
+    const taken = [];
+    await page.route("**/api/v1/state/export", (route) => {
+      taken.push(route.request().postDataJSON().copy);
+      return route.fulfill({ json: { made: "up" } });
+    });
+    await logIn(page);
+    const exported = async (open) => {
+      await open.click();
+      const dialog = page.getByRole("dialog", { name: "Export to a file" });
+      await dialog.getByLabel("Passphrase", { exact: true }).fill("a passphrase of this test");
+      await dialog.getByLabel("Passphrase again").fill("a passphrase of this test");
+      await dialog.getByLabel("Current password").fill("e2e-password-123");
+      await dialog.getByRole("button", { name: "Export" }).click();
+      const [file] = await Promise.all([page.waitForEvent("download"), dialog.getByRole("link", { name: "Download" }).click()]);
+      await dialog.getByRole("button", { name: "Close" }).last().click();
+      return file.suggestedFilename();
+    };
+    await page.goto("/#/settings/backup");
+    const row = page.locator("tr", { hasText: "Restore" }).filter({ has: page.getByRole("button", { name: "Export" }) });
+    expect(await exported(row.getByRole("button", { name: "Export" }))).toMatch(/^quickrest-state-.+-2026-01-21\.json$/);
+    expect(await exported(page.locator(".setting-row").getByRole("button", { name: "Export" }))).toMatch(/^quickrest-state-.+-2026-03-10\.json$/);
+    expect(taken).toEqual(["state-old.json", null]);
+    await page.goto("/#/report");
+    const [list] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Export CSV" }).click()]);
+    expect(list.suggestedFilename()).toMatch(/^quickrest-report-\d+d-2026-03-10\.csv$/);
+  });
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);
@@ -1136,6 +1381,87 @@ test("a recovery code can be typed on a phone, at the login and where the passwo
   await page.route("**/api/v1/recovery-kit", (route) => route.fulfill({ status: 403, json: { error: "reauth_wrong", problems: [] } }));
   await dialog.getByRole("button", { name: "Show the recovery kit" }).click();
   expect((await asked).headers()["x-reauth-code"]).toBe("ABCDE-23456");
+});
+
+test("a request not written as the page expects does not hide the others waiting for an approval", async ({ page }) => {
+  // The gateway keeps a request as it came: the core looks into it only once it is approved.
+  const asked = { asked_by: "bob", asked_at: 1, status: "pending", mine: false, body_size: 9, body_sha256: "00", reason: "", decided_by: "", note: "" };
+  const odd = [
+    { method: "POST", path: "/api/v1/users", body: { name: "eve", roles: "admin" } },
+    { method: "POST", path: "/api/v1/plans/documents/command", body: { args: "forget" } },
+    { method: "DELETE", path: "/api/v1/users/%zz", body: null },
+  ];
+  await answerWith(page, "/api/v1/approvals", (answer) => {
+    answer.enabled = true;
+    answer.approvals = [...odd, { method: "POST", path: "/api/v1/recovery-kit", body: null }].map((a, i) => ({ id: `a${i}`, ...asked, ...a }));
+  });
+  await logIn(page);
+  await page.goto("/#/approvals");
+  await expect(page.locator(".approval-card")).toHaveCount(4);
+  // What cannot be put in words is shown as it was sent.
+  const heads = page.locator(".approval-head strong");
+  for (const [i, request] of odd.entries()) await expect(heads.nth(i)).toHaveText(`${request.method} ${request.path}`);
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(4);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("a request approved and not run yet can still be withdrawn, and its wait ends", async ({ page }) => {
+  await answerWith(page, "/api/v1/auth", (auth) => {
+    if (auth.username) Object.assign(auth, { totp: true, four_eyes: true });
+  });
+  const approval = { id: "a1b2c3d4", method: "POST", path: "/api/v1/key/reveal", body: {}, asked_by: "e2e", status: "pending" };
+  await page.route("**/api/v1/key/reveal", (route) => route.fulfill({ status: 403, json: { error: "approval_pending", approval, problems: [] } }));
+  await page.route("**/api/v1/approvals/a1b2c3d4", (route) => route.fulfill({ json: approval }));
+  // The first try does not get through: the request is not withdrawn, and the page says so.
+  let refused = true;
+  await page.route("**/api/v1/approvals/a1b2c3d4/deny", (route) => (refused
+    ? route.fulfill({ status: 500, json: { error: "save_failed", problems: [] } })
+    : route.fulfill({ json: { ...approval, status: "cancelled" } })));
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the key", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Global encryption key" });
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByLabel("One-time code").fill("111111");
+  await dialog.getByRole("button", { name: "Show the key", exact: true }).click();
+  const waiting = dialog.locator(".approval-wait");
+  Object.assign(approval, { status: "approved", decided_by: "ann" });
+  await expect(waiting.getByRole("button", { name: "Run it" })).toBeVisible();
+  await waiting.getByRole("button", { name: "Withdraw" }).click();
+  await expect(waiting.getByRole("status")).toHaveClass(/error/);
+  await expect(waiting.getByRole("button", { name: "Run it" })).toBeVisible();
+  refused = false;
+  await waiting.getByRole("button", { name: "Withdraw" }).click();
+  await expect(waiting).toHaveCount(0);
+  await expect(dialog.getByRole("alert").filter({ hasText: "withdrawn" })).toBeVisible();
+});
+
+test("a new plan refused once still says what a step misses", async ({ page }) => {
+  await page.route("**/api/v1/plans", (route) => (route.request().method() === "POST"
+    ? route.fulfill({ status: 400, json: { error: "invalid_document", problems: [{ field: "name", code: "required", params: {} }] } })
+    : route.fallback()));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const name = page.locator('[data-field="name"] input');
+  await name.fill("Refused");
+  await page.locator('[data-field="paths"] textarea').fill("/srv/e2e");
+  const next = page.getByRole("button", { name: "Next" });
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  const missing = page.getByRole("alert").filter({ hasText: "Fill in what is marked before going on." });
+  await next.click();
+  await page.locator('[data-field="path"] input').fill("refused");
+  while (!(await save.isVisible())) await next.click();
+  await save.click();
+  // Back on the step of the problem; what is missing there is said again at the next try.
+  await expect(name).toBeVisible();
+  await name.fill("");
+  await next.click();
+  await expect(missing).toBeVisible();
+  await name.fill("Refused");
+  await next.click();
+  await page.locator('[data-field="path"] input').fill("");
+  await next.click();
+  await expect(missing).toBeVisible();
 });
 
 test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {

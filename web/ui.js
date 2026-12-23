@@ -82,11 +82,11 @@ const BUSY_AFTER_MS = 150;
 const DONE_FOR_MS = 1200;
 
 // Keep a button busy while promise runs; tick it when it ends with an answer that went well.
+// An action that disabled its own button enables it again by itself: here it only shows busy.
 function working(node, promise) {
   let ours = false;
   const timer = setTimeout(() => {
-    if (node.disabled) return;
-    ours = true;
+    ours = !node.disabled;
     node.disabled = true;
     node.classList.add("working");
     node.setAttribute("aria-busy", "true");
@@ -238,6 +238,9 @@ async function api(method, path, body, headers = {}) {
   return answer;
 }
 
+// What a call gives when QuickRest gave no answer.
+const NO_ANSWER = Object.freeze({ ok: false, status: 0, data: Object.freeze({ error: "network", problems: [] }) });
+
 // Call the API once: { ok, status, data }. A 401 means the session is over: back to the login.
 async function apiOnce(method, path, body, headers = {}) {
   const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
@@ -249,15 +252,21 @@ async function apiOnce(method, path, body, headers = {}) {
   try {
     response = await fetch(path, options);
   } catch {
-    return { ok: false, status: 0, data: { error: "network", problems: [] } };
+    return NO_ANSWER;
   }
   if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
     // The session ended: after the login again, back to this page.
     location.href = `/login${location.hash}`;
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
-  const data = await response.json().catch(() => ({}));
-  return { ok: response.ok, status: response.status, data };
+  // Every good answer of QuickRest is JSON, or empty. Any other is of what stands in front of
+  // it (the page of a proxy's own login), or was cut on the way: no answer.
+  try {
+    const text = await response.text();
+    return { ok: response.ok, status: response.status, data: text ? JSON.parse(text) : {} };
+  } catch {
+    return response.ok ? NO_ANSWER : { ok: false, status: response.status, data: {} };
+  }
 }
 
 // The text of an error answer: its code, then the problems given (all of them, or those with
@@ -306,9 +315,37 @@ function saveFile(text, name, type) {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
+// The day of a time, local as every time the page shows, for the name of a file: YYYY-MM-DD.
+function fileDay(seconds = Date.now() / 1000) {
+  const date = new Date(seconds * 1000);
+  return [date.getFullYear(), date.getMonth() + 1, date.getDate()].map((part) => String(part).padStart(2, "0")).join("-");
+}
+
 // A file name with today's date: "<base>-YYYY-MM-DD.<extension>".
 function datedName(base, extension) {
-  return `${base}-${new Date().toISOString().slice(0, 10)}.${extension}`;
+  return `${base}-${fileDay()}.${extension}`;
+}
+
+// Copy text for the person, and say whether it was. A browser gives its clipboard only to a
+// page it trusts (HTTPS, or this machine) and may refuse it: then the text is selected in a
+// field nobody sees and copied as Ctrl+C would.
+async function copyText(text) {
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    copied = true;
+  } catch {
+    const field = el("textarea", { class: "visually-hidden", readonly: "", tabindex: "-1" });
+    field.value = text;
+    const before = document.activeElement;
+    // Under an open dialog nothing else takes the keyboard: the field goes in it.
+    (document.querySelector("dialog[open]") || document.body).append(field);
+    field.select();
+    copied = document.execCommand("copy");
+    field.remove();
+    if (before && before.isConnected) before.focus({ preventScroll: true });
+  }
+  toast(t(copied ? "message.copied" : "message.not_copied"), copied ? "ok" : "error");
 }
 
 // ---------------------------

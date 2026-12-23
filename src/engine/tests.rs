@@ -1,6 +1,6 @@
 use super::*;
 use crate::rclone::tests::fake_rclone_reading;
-use crate::restic::tests::fake_restic;
+use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::{local_storage, plan_on, store_in};
 use std::os::unix::fs::PermissionsExt;
 
@@ -1211,6 +1211,21 @@ async fn restores_over_the_files_in_place() {
             .into_iter()
             .any(|e| e.file_name().to_string_lossy().starts_with("new.txt.before-restore-"))
     );
+    // Two files, the second with a name too long for the one it would be kept under:
+    // nothing is restored, and the first is back in its place.
+    let long = docs.join("n".repeat(240));
+    std::fs::write(&long, "long").unwrap();
+    std::fs::write(docs.join("first.txt"), "of today").unwrap();
+    let both = ask(
+        json!([docs.join("first.txt"), long]),
+        json!({"existing": "replace", "keep_current": true}),
+    );
+    let op = run(&engine, RESTORE, &repo, None, both).await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_keep_failed"), "{:?}", op.with_log());
+    assert_eq!(read("first.txt"), "of today");
+    assert!(op.row().summary.is_none_or(|summary| summary.get("kept").is_none()));
+    std::fs::remove_file(&long).unwrap();
+    std::fs::remove_file(docs.join("first.txt")).unwrap();
     // Into a folder chosen, straight into it, over what it holds.
     let folder = dir.path().join("inplace/back/here");
     std::fs::create_dir_all(&folder).unwrap();
@@ -1936,6 +1951,35 @@ async fn retries_and_cancels() {
     ));
 }
 
+/// A power cut during an operation leaves restic's lock in the repository. The next backups
+/// take it away by themselves once it is surely of a run that is no more, and say so; until
+/// then the backup fails, and the lock stays.
+#[tokio::test]
+async fn a_backup_gets_past_a_lock_left_by_a_power_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let at = std::path::PathBuf::from(
+        &engine
+            .store
+            .target(engine.store.config().repo(&repo).unwrap(), None)
+            .unwrap()
+            .url,
+    );
+    let young = leave_lock(&at, 'a', 10);
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("repo_locked"), "{:?}", op.with_log());
+    assert!(young.exists());
+    let old = leave_lock(&at, 'a', 45);
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!old.exists());
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("The lock was left by a run that did not end"), "{log}");
+}
+
 /// An operation waiting for its repository holds no place of the storage: with one place
 /// only, another plan's backup runs while the first waits behind what holds its repository.
 #[tokio::test]
@@ -2377,6 +2421,11 @@ async fn restore_tests_read_back_and_compare() {
     let recorded: Value =
         serde_json::from_str(&engine.history.get_meta(&format!("verified:{repo}")).unwrap().unwrap()).unwrap();
     assert_eq!(recorded["files"], 1);
+    // The repository held by another run for a moment: what restic says of it is no part of the file.
+    let held = leave_lock_until(&dir.path().join("repos/disk/main"), "dump");
+    let op = run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!held.exists());
     // The source changed since: read back, not compared.
     let source = dir.path().join("data/docs/a.txt");
     std::fs::write(&source, "HELLO").unwrap();

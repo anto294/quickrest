@@ -1,0 +1,62 @@
+# The tags of the container image that move: X.Y and latest, the ones people follow. The
+# release workflow pushes the image under its own version alone, when the release is still a
+# draft that nobody has looked at; the others move here, when the release is published (by
+# hand, a person's action). Nothing is built: they are pointed at the very image that was
+# signed, once its provenance is checked, and then read back.
+# The release is always the latest one GitHub shows, so starting this by hand is safe: it puts
+# the tags where they belong, or leaves them as they are.
+name: Image tags
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: image-tags
+  cancel-in-progress: false
+
+jobs:
+  move:
+    name: Point X.Y and latest at the latest release
+    # A pre-release (v1.2.3-rc.1) is not for who follows a tag.
+    if: github.event_name != 'release' || !github.event.release.prerelease
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+      attestations: read
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Move the tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          IMAGE: ghcr.io/${{ github.repository }}
+          PUBLISHED: ${{ github.event.release.tag_name }}
+        run: |
+          tag=$(gh api "repos/$REPO/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::the latest release is '$tag'"; exit 1; }
+          if [ -n "$PUBLISHED" ] && [ "$PUBLISHED" != "$tag" ]; then
+            echo "::warning::$PUBLISHED was published, but the latest release is $tag: the tags follow that one"
+          fi
+          version=${tag#v}
+          digest_of() { docker buildx imagetools inspect "$IMAGE:$1" --format '{{.Manifest.Digest}}'; }
+          # No image under this version: its job failed, or has not finished. Start this again after it.
+          image=$(digest_of "$version")
+          gh attestation verify "oci://$IMAGE@$image" --repo "$REPO" \
+            --signer-workflow "$REPO/.github/workflows/release.yml" --source-ref "refs/tags/$tag"
+          docker buildx imagetools create --tag "$IMAGE:${version%.*}" --tag "$IMAGE:latest" "$IMAGE@$image"
+          for moved in "${version%.*}" latest; do
+            now=$(digest_of "$moved")
+            [ "$now" = "$image" ] || { echo "::error::$moved is $now, not $version ($image)"; exit 1; }
+            echo "$moved is $version ($image)"
+          done

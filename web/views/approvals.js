@@ -20,8 +20,20 @@ const APPROVAL_ENDS = { denied: "approval_denied", cancelled: "approval_withdraw
 //   What is asked
 // ---------------------------
 
-// A request for approval in words, from what the gateway kept (never from who asked).
+// A request for approval in words. The gateway keeps it as it came, before the core looks into
+// it: one that is not written as the page expects shows its method and address, and hides
+// none of the others.
 function approvalWhat(a) {
+  try {
+    return approvalWords(a);
+  } catch {
+    return `${a.method} ${a.path}`;
+  }
+}
+
+// The words of a request, from what the gateway kept (never from who asked); an error when
+// its body or its address are not what such a request has.
+function approvalWords(a) {
   const path = a.path.split("?")[0];
   const body = a.body || {};
   const parts = path.split("/").filter(Boolean).slice(2);
@@ -104,6 +116,11 @@ function approvalBox(approval, withdraw) {
     button(t("action.withdraw"), withdraw, "secondary small"));
   box.state = state;
   box.title_ = title;
+  // What goes on, or (failed) what went wrong.
+  box.say = (text, failed = false) => {
+    state.textContent = text;
+    state.className = failed ? "error small" : "muted small";
+  };
   // The wait is over: the box goes, and stays away.
   box.end = () => {
     box.over = true;
@@ -142,7 +159,7 @@ function proveAgain(box, by, sent, again) {
   const row = el("div", { class: "inline-fields" });
   const ask = (text) => {
     box.title_.textContent = t("approval.approved_title");
-    box.state.textContent = text;
+    box.say(text);
     if (!row.isConnected) box.state.after(row);
   };
   if (sent["X-Reauth-Code"]) {
@@ -201,32 +218,35 @@ function proveAgain(box, by, sent, again) {
 // waitForApproval, for one request.
 function waitOnce(approval, again, sent) {
   return new Promise((resolve) => {
-    let over = false;
+    // Decided: nothing more to ask about, but it may still be withdrawn until it is sent again.
+    let decided = false;
     const end = (answer) => {
-      if (over) return;
-      over = true;
+      if (box.over) return;
       clearInterval(timer);
       box.end();
       resolve(answer);
     };
     const failed = (code, params = {}) => end({ ok: false, status: 403, data: { error: code, params, problems: [] } });
     const box = approvalBox(approval, async () => {
-      await apiOnce("POST", `/api/v1/approvals/${approval.id}/deny`, {});
-      failed("approval_withdrawn");
+      const answer = await apiOnce("POST", `/api/v1/approvals/${approval.id}/deny`, {});
+      if (answer.ok) {
+        failed("approval_withdrawn");
+        return;
+      }
+      // Not withdrawn: it still stands, and may still run.
+      box.say(errorText(answer.data), true);
     });
     const timer = setInterval(async () => {
       const answer = await apiOnce("GET", `/api/v1/approvals/${approval.id}`);
-      if (over) return;
+      if (decided || box.over) return;
       if (answer.status === 404) return failed("approval_lost");
       if (!answer.ok) return;
       const now = answer.data;
       if (now.status === "approved") {
-        over = true;
+        decided = true;
         clearInterval(timer);
-        box.state.textContent = t("approval.approved_running", { by: now.decided_by });
-        const result = await proveAgain(box, now.decided_by, sent, again);
-        box.end();
-        resolve(result);
+        box.say(t("approval.approved_running", { by: now.decided_by }));
+        end(await proveAgain(box, now.decided_by, sent, again));
         return;
       }
       if (APPROVAL_ENDS[now.status]) failed(APPROVAL_ENDS[now.status], { by: now.decided_by, note: now.note || "—" });

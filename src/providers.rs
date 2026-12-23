@@ -19,6 +19,10 @@ pub const FILE: &str = "providers.json";
 /// The options naming a proxy, which may hold a login (user:password@host:port): one that does
 /// is kept among the secrets (config::take_logins), one without is shown as any other option.
 pub const PROXIES: &[&str] = &["http_proxy", "socks_proxy"];
+/// The options that hold a secret and were shown as any other up to QuickRest 0.3.10 (an account's
+/// key, a session, a one-time code). One given in clear, by a storage saved then or by a file, is
+/// still taken, and kept among the secrets (config::take_logins).
+pub const MADE_SECRET: &[&str] = &["2fa_code", "_auth_session", "auth_code", "mnemonic", "session_id"];
 /// The options naming the server a storage's secrets are sent to, whatever the backend. An S3
 /// provider has an address of its own, used when no endpoint is given.
 pub const SERVERS: &[&str] = &[
@@ -68,11 +72,12 @@ pub struct Provider {
 //   Provider impl
 // ---------------------------
 impl Provider {
-    /// The names of its plain options.
+    /// The names of the options a storage may give in clear: those that hold no secret, and
+    /// those that were not kept as one (MADE_SECRET).
     pub fn plain(&self) -> Vec<&str> {
         self.options
             .iter()
-            .filter(|(_, o)| !o.secret)
+            .filter(|(n, o)| !o.secret || MADE_SECRET.contains(&n.as_str()))
             .map(|(n, _)| n.as_str())
             .collect()
     }
@@ -192,6 +197,24 @@ mod tests {
                     backend.plain().contains(name) && backend.secrets().contains(name),
                     "{kind} {name}"
                 );
+            }
+        }
+        // What was shown once is a secret in every backend that has it, and is still taken in clear.
+        for (kind, name) in [
+            ("iclouddrive", "_auth_session"),
+            ("internxt", "2fa_code"),
+            ("internxt", "mnemonic"),
+            ("jottacloud", "auth_code"),
+            ("mega", "session_id"),
+        ] {
+            let backend = find(kind).unwrap();
+            assert!(MADE_SECRET.contains(&name), "{name}");
+            assert!(backend.secrets().contains(&name), "{kind} {name} is a secret");
+            assert!(backend.plain().contains(&name), "{kind} {name} is taken in clear");
+        }
+        for name in MADE_SECRET {
+            for (kind, backend) in PROVIDERS.iter() {
+                assert!(backend.options.get(*name).is_none_or(|o| o.secret), "{kind} {name}");
             }
         }
         // Each of the names that say where a storage is belongs to a backend at least.

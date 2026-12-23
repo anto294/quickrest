@@ -136,6 +136,15 @@ jobs:
           if grep -q 'pulls' .github/workflows/site.yml; then
             echo "::error::The documentation site writes the count of pulls again"; exit 1
           fi
+      - name: The tags of the image that people follow wait for the release
+        run: |
+          # A draft moves neither latest nor X.Y (docs/internals/decisions.md): the release
+          # workflow pushes the version's own tag, image-tags.yml the others once it is out.
+          pushed=$(sed -n '/docker\/metadata-action/,/- id: push/p' .github/workflows/release.yml | grep 'type=' || true)
+          [ "$pushed" = "          tags: type=semver,pattern={{version}}" ] \
+            || { echo "::error::release.yml pushes other tags than the version's: $pushed"; exit 1; }
+          grep -q 'types: \[published\]' .github/workflows/image-tags.yml \
+            || { echo "::error::image-tags.yml does not wait for the release to be published"; exit 1; }
       - name: The documentation pages build
         env:
           GH_TOKEN: ${{ github.token }}

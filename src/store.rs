@@ -316,6 +316,7 @@ impl Store {
                 .map(|s| self.ca_file(s))
                 .unwrap_or_default(),
             low_priority: false,
+            asked: false,
         })
     }
 
@@ -1974,6 +1975,59 @@ pub mod tests {
         store.write_rclone(&BTreeSet::new()).await.unwrap();
         assert!(!clear().contains("proxy-pw") && written().contains(with_login));
         assert!(store.move_logins().await.unwrap().is_empty());
+    }
+
+    /// What was shown as any other option up to 0.3.10 is a secret, however it comes: in its own
+    /// field, in clear from a file or a script, or left there by an older QuickRest.
+    #[tokio::test]
+    async fn an_option_that_was_not_a_secret_goes_among_the_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let written = || std::fs::read_to_string(&store.rclone.conf).unwrap();
+        let clear = || store.public().to_string() + &std::fs::read_to_string(&store.path).unwrap();
+        for (kind, name) in [
+            ("iclouddrive", "_auth_session"),
+            ("internxt", "2fa_code"),
+            ("internxt", "mnemonic"),
+            ("jottacloud", "auth_code"),
+            ("mega", "session_id"),
+        ] {
+            let (first, second) = (format!("first-{kind}-{name}"), format!("second-{kind}-{name}"));
+            let data = |options: Value, secrets: Value| {
+                json!({"name": format!("{kind} {name}"), "kind": "rclone", "rclone_type": kind,
+                    "options": options, "secrets": secrets})
+            };
+            let made = store
+                .save_storage(None, &data(json!({name: first}), json!({})))
+                .await
+                .unwrap();
+            let kept = || store.vault().storage_secrets(&made.id, &[name.into()]).remove(name);
+            assert_eq!(made.secret_names, [name]);
+            assert!(made.options.is_empty(), "{:?}", made.options);
+            assert_eq!(kept(), Some(first.clone()));
+            assert!(!clear().contains(&first) && written().contains(&format!("{name} = {first}\n")));
+            // Typed in its field, and kept as it is.
+            for value in [json!(second), Value::Null] {
+                store
+                    .save_storage(Some(&made.id), &data(json!({}), json!({name: value})))
+                    .await
+                    .unwrap();
+                assert_eq!(kept(), Some(second.clone()));
+                assert!(!clear().contains(&second) && written().contains(&format!("{name} = {second}\n")));
+            }
+            // Left there by an older QuickRest.
+            store.edit_config(|config| {
+                let storage = config.storages.iter_mut().find(|s| s.id == made.id).unwrap();
+                storage.options.insert(name.into(), first.clone());
+                storage.secret_names.clear();
+                config.derive();
+            });
+            assert!(clear().contains(&first));
+            assert_eq!(store.move_logins().await.unwrap(), [format!("{kind} {name}")]);
+            assert_eq!(kept(), Some(first.clone()));
+            assert!(!clear().contains(&first));
+            assert!(store.move_logins().await.unwrap().is_empty());
+        }
     }
 
     /// The login in the address of a WebDAV server is kept as one typed in its fields is; one

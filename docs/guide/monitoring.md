@@ -115,6 +115,7 @@ What is notified:
 | Snapshots will be deleted after a delay (delayed deletions) | yes |
 | A request waits for an admin's approval (four eyes) | yes |
 | A USB disk's backups are done: it can be unplugged | no, yes if some failed |
+| No operation can start, because the history cannot be written (the disk of the configuration is full) | yes, once |
 | The summary of the week | yes when a plan needs a look |
 
 Each notification starts with the install's name when one is set (Settings → General →

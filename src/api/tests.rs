@@ -1,7 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
 use crate::procs::LogBuffer;
-use crate::restic::tests::fake_restic;
+use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::store_in;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
@@ -182,6 +182,36 @@ fn names_and_globs() {
         ("a\\", "a\\"),
     ] {
         assert!(!name_matches(pattern, name), "{pattern} {name}");
+    }
+    // What is typed becomes a pattern restic takes: what cannot be one is a part of the name.
+    for (typed, pattern) in [
+        ("doc", "*doc*"),
+        (" *.pdf ", "*.pdf"),
+        ("photos/2024", "*photos/2024*"),
+        ("IMG_[0-9]?.jpg", "IMG_[0-9]?.jpg"),
+        ("[^a\\]]x", "[^a\\]]x"),
+        ("a\\[b", "*a\\[b*"),
+        ("report [draft", "*report \\[draft*"),
+        ("*.[jp", "*.\\[jp"),
+        ("[]", "*\\[]*"),
+        ("[a-]", "*\\[a-]*"),
+        ("[a/b]*", "\\[a/b]*"),
+        ("a\\b", "*a\\\\b*"),
+        ("end\\", "*end\\\\*"),
+    ] {
+        assert_eq!(find_pattern(typed).as_deref(), Some(pattern), "{typed}");
+    }
+    for (typed, name) in [
+        ("report [draft", "My report [draft 2].txt"),
+        ("*.[jp", "x.[jp"),
+        ("[]", "a[].txt"),
+        ("a\\b", "xa\\bx"),
+        ("end\\", "the end\\"),
+    ] {
+        assert!(name_matches(&find_pattern(typed).unwrap(), name), "{typed} {name}");
+    }
+    for typed in ["", "  ", "-x", "a\nb"] {
+        assert_eq!(find_pattern(typed), None, "{typed}");
     }
     // Many stars against a long name that never matches: at once.
     let started = Instant::now();
@@ -730,6 +760,29 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"f.txt\"")
     );
+    // An empty file is a file: restic writes nothing and ends well.
+    std::fs::write(format!("{data}/nothing"), "").unwrap();
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let (status, headers, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}/nothing"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_slice()), (200, b"".as_slice()));
+    assert!(
+        headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("filename=\"nothing\"")
+    );
+    std::fs::remove_file(format!("{data}/nothing")).unwrap();
     assert_eq!(
         call(
             socket,
@@ -1020,6 +1073,17 @@ async fn repositories_plans_and_operations() {
     let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await;
     assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("already_queued")));
     let running = parsed(&body)["operation"]["id"].as_i64().unwrap();
+    // The history cannot be written, as on a full disk: nothing starts, and the page says why.
+    let db = rusqlite::Connection::open(dir.path().join("history.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON operations BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END",
+    )
+    .unwrap();
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/stats"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (500, json!("history_unwritable")));
+    let told = |line: &crate::procs::LogLine| line.text.contains("stats not started, the history cannot be written");
+    assert!(core.parts.logs.since(0).iter().any(told));
+    db.execute_batch("DROP TRIGGER full").unwrap();
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/operations/{running}/cancel"), &[], "")
             .await
@@ -1250,12 +1314,44 @@ async fn repositories_plans_and_operations() {
     }
     let document = json!({"login": {"user": "admin", "password": "pw"}, "address": "http://nas.lan:8001/", "retention": true});
     assert_eq!(call(socket, "POST", &maintain, &reauth, &document.to_string()).await.0, 202);
+    idle(&core).await;
     assert_eq!(
         call(socket, "POST", "/api/v1/repos/zzzz9999/maintain", &reauth, "{}").await.0,
         404
     );
+    // Through rclone the login may be a private key, longer than a password and on more than
+    // one line: it is taken as a storage's own is.
     core.parts.store.edit_config(|config| {
         for s in &mut config.storages {
+            s.kind = "rclone".into();
+            s.rclone_type = "sftp".into();
+        }
+    });
+    let key = format!(
+        "-----BEGIN KEY-----\n{}-----END KEY-----\n",
+        format!("{}\n", "a".repeat(70)).repeat(50)
+    );
+    for (login, answer) in [
+        (json!({"user": "admin", "key_pem": key}), 202),
+        (json!({"user": "a\nb"}), 400),
+        (json!({"key_pem": "a".repeat(20_000)}), 400),
+    ] {
+        let document = json!({"login": login, "prune": true});
+        let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+        assert_eq!(status, answer, "{body:?}");
+        if answer == 400 {
+            assert_eq!(parsed(&body)["error"], "login_invalid");
+        } else {
+            let op = parsed(&body)["id"].as_i64().unwrap();
+            if let Some(op) = core.parts.engine.active(op) {
+                op.finished().await;
+            }
+        }
+    }
+    core.parts.store.edit_config(|config| {
+        for s in &mut config.storages {
+            s.kind = "rest".into();
+            s.rclone_type = String::new();
             s.append_only = false;
         }
     });
@@ -1548,6 +1644,30 @@ async fn operations_removed_from_the_history() {
     assert_eq!(parsed(&body)["state"], "ok", "{body:?}");
     assert_eq!(created(), before);
     core.stop.cancel();
+}
+
+/// The hour that comes twice when the daylight saving time ends, and a machine in another time
+/// zone: the snapshots go by when they were made, not by the text of it.
+#[tokio::test]
+async fn snapshots_go_by_the_instant_they_were_made() {
+    let times = [
+        ("aaaaaaaa", "2026-10-25T02:50:00.5+02:00"),
+        ("bbbbbbbb", "2026-10-25T02:10:00.123456789+01:00"),
+        ("cccccccc", "2026-10-25T01:20:00Z"),
+        ("dddddddd", "2026-10-24T23:59:00-04:00"),
+    ];
+    let listed: Vec<Value> = times
+        .iter()
+        .map(|(id, time)| json!({"id": id.repeat(8), "short_id": id, "time": time, "hostname": "nas", "paths": [id]}))
+        .collect();
+    let found = repository_summary(&json!(listed));
+    assert_eq!((&found["first"], &found["last"]), (&json!(times[0].1), &json!(times[3].1)));
+    assert_eq!(found["paths"], json!(["dddddddd"]), "of the newest");
+    let mut newest_first = listed;
+    newest_first.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    let ids: Vec<_> = newest_first.iter().filter_map(|s| s["short_id"].as_str()).collect();
+    assert_eq!(ids, ["dddddddd", "cccccccc", "bbbbbbbb", "aaaaaaaa"]);
+    assert_eq!(made(&json!({"time": "yesterday"})), None);
 }
 
 #[test]
@@ -2105,7 +2225,9 @@ async fn configuration_saved_and_restored() {
     let unclear = json!({"storage": storage, "path": "s", "key": "global-key-123", "paused": "yes"}).to_string();
     let (status, _, body) = call(socket, "POST", "/api/v1/recovery/restore", &reauth, &unclear).await;
     assert_eq!((status, parsed(&body)["error"].clone()), (400, json!("invalid_json")));
-    // Restored: the plan is back, with its ID.
+    // Restored: the plan is back, with its ID. Also where the machine that is no more left its
+    // lock: nobody could unlock the repository from here, without a plan.
+    let left = leave_lock(&dir.path().join("repos/disk/s"), 'a', 5);
     let (status, _, body) = call(
         socket,
         "POST",
@@ -2115,6 +2237,7 @@ async fn configuration_saved_and_restored() {
     )
     .await;
     assert_eq!(status, 200, "{}", String::from_utf8_lossy(&body));
+    assert!(left.exists());
     assert_eq!(parsed(&body)["plans"], 1);
     assert_eq!(parsed(&body)["own_keys_missing"], json!([]));
     assert_eq!(parsed(&body)["paused"], false);
@@ -2448,6 +2571,142 @@ async fn a_storage_out_of_reach_says_why_and_where() {
     assert_eq!(body["params"]["address"], "127.0.0.1:1");
     assert!(body["params"]["text"].as_str().unwrap().contains("refused"), "{body}");
     assert_eq!(body["problems"][0]["params"], body["params"]);
+}
+
+/// restic tries a server that does not answer again and again: the test of a repository says
+/// why it is not reached and where, without waiting for it, and all those of a plan at the
+/// same time. A server that is there is waited for, however slow restic is.
+#[tokio::test]
+async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let slow = |seconds: &str| std::fs::write(dir.path().join("cat-slow"), seconds).unwrap();
+    slow("40");
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    // A port that refuses, until it is listened on below.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = port.local_addr().unwrap().to_string();
+    let far = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "noanswer.lan", "port": "2222", "user": "u"}});
+    let rest = json!({"name": "Rest", "kind": "rest", "location": format!("http://{address}/")});
+    let mut ids = Vec::new();
+    for document in [far, rest] {
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        ids.push(parsed(&body)["storage"]["id"].as_str().unwrap().to_string());
+    }
+    let document = json!({"name": "Docs", "storage": ids[0], "path": "docs", "paths": [data],
+        "replicas": [{"storage": ids[1], "path": "docs"}]});
+    let started = std::time::Instant::now();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    let took = started.elapsed();
+    let body = parsed(&body);
+    assert_eq!(status, 201, "{body}");
+    assert!(took < Duration::from_secs(20), "{took:?}: {body}");
+    let plan = body["plan"]["id"].as_str().unwrap().to_string();
+    let copy = body["plan"]["replicas"][0]["id"].as_str().unwrap().to_string();
+    let said = |tested: &Value| (tested["state"].clone(), tested["code"].clone(), tested["params"].clone());
+    let failed = |code: &str, address: &str| (json!("failed"), json!(code), json!({"address": address}));
+    let expected = [
+        (&plan, failed("storage_no_answer", "noanswer.lan:2222")),
+        (&copy, failed("storage_refused", &address)),
+    ];
+    // In the configuration too, where the page reads it.
+    let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
+    let config = parsed(&config);
+    for (repo, expected) in expected {
+        assert_eq!(said(&body["tested"][repo]), expected, "{body}");
+        let kept = config["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == **repo)
+            .unwrap();
+        assert_eq!(said(&kept["tested"]), expected, "{kept}");
+    }
+    // The server is there now, and restic takes longer than the wait before it is asked: the
+    // repository is created. A remote that fails for another reason leaves restic the word.
+    let _listener = port.listen(8).unwrap();
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "badhost.lan", "port": "2222", "user": "u"}});
+    slow("6");
+    let changed = format!("/api/v1/storages/{}", ids[0]);
+    let (status, _, _) = call(socket, "PUT", &changed, &[], &document.to_string()).await;
+    assert_eq!(status, 200);
+    let (create, look) = (format!("/api/v1/repos/{copy}/test"), format!("/api/v1/repos/{plan}/test"));
+    let (created, looked) = tokio::join!(
+        call(socket, "POST", &create, &[], "{\"create\": true}"),
+        call(socket, "POST", &look, &[], "")
+    );
+    assert_eq!(parsed(&created.2)["state"], "ok", "{}", parsed(&created.2));
+    assert_eq!(parsed(&looked.2)["code"], "repo_missing", "{}", parsed(&looked.2));
+    core.stop.cancel();
+}
+
+/// A repository locked by a run that did not end, or by another machine: whoever asks the page
+/// for something in it is told so, rather than left waiting as an operation does. The lock
+/// stays, however old: it goes with the next operation, or with Unlock.
+#[tokio::test]
+async fn a_locked_repository_is_told_to_who_asks() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let (data, location) = (dir.path().join("data"), dir.path().join("repos/disk"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::write(data.join("a.txt"), "one").unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let document = json!({"name": "Docs", "storage": storage, "path": "docs", "paths": [data]}).to_string();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let run = format!("/api/v1/plans/{id}/run");
+    for _ in 0..2 {
+        assert_eq!(call(socket, "POST", &run, &[], "").await.0, 202);
+        idle(&core).await;
+    }
+    let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots"), &[], "").await;
+    let ids: Vec<String> = (0..2).map(|n| parsed(&body)[n]["id"].as_str().unwrap().to_string()).collect();
+    let left = leave_lock(&location.join("docs"), 'a', 45);
+    let back = json!({"snapshot": "latest", "paths": [data], "into": "in_place", "existing": "rollback"}).to_string();
+    for (method, path, body) in [
+        ("GET", "snapshots?refresh=1".to_string(), ""),
+        ("GET", "find?pattern=a.txt".to_string(), ""),
+        ("GET", "ls?snapshot=latest&path=/".to_string(), ""),
+        ("GET", format!("diff?from={}&to={}", ids[1], ids[0]), ""),
+        ("GET", format!("download?snapshot=latest&path={}/a.txt", data.display()), ""),
+        ("POST", "restore/preview".to_string(), back.as_str()),
+    ] {
+        let (status, _, body) = call(socket, method, &format!("/api/v1/repos/{id}/{path}"), &[], body).await;
+        assert_eq!(
+            (status, parsed(&body)["error"].clone()),
+            (502, json!("repo_locked")),
+            "{path}"
+        );
+    }
+    let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/test"), &[], "").await;
+    assert_eq!(parsed(&body)["code"], "repo_locked", "{}", parsed(&body));
+    assert!(left.exists());
+    // Once unlocked, all is as before.
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/repos/{id}/unlock"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let (status, _, _) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?refresh=1"), &[], "").await;
+    assert_eq!((status, left.exists()), (200, false));
+    // Held by a run that ends in time: the file, and in it nothing of restic's wait.
+    let held = leave_lock_until(&location.join("docs"), "dump");
+    let file = format!("/api/v1/repos/{id}/download?snapshot=latest&path={}/a.txt", data.display());
+    let (status, _, body) = call(socket, "GET", &file, &[], "").await;
+    assert_eq!((status, String::from_utf8(body).unwrap().as_str()), (200, "one"));
+    assert!(!held.exists());
+    core.stop.cancel();
 }
 
 /// Send a POST over the Unix socket and go away after a while, without its answer.

@@ -1,11 +1,12 @@
 //! The storages: their tests, saving and deleting them, signing in to a provider,
 //! their certificates, the repositories already in them and their folders.
 
+use super::snapshots::made;
 use super::{
-    App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, HashMap, ID, IntoResponse, JOTTACLOUD, Json, LOGIN_TOKEN,
-    PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode, TEST_TIMEOUT,
-    Target, Value, blocking, check_local_repo, check_repo_path, error, error_with, json, paths, query, read_json,
-    restic_error, store_error,
+    App, Arc, Bytes, CONFIG_TAG, CancellationToken, FOLDER_LIMIT, Failure, HashMap, ID, IntoResponse, JOTTACLOUD, Json,
+    LOGIN_TOKEN, PLAN_TAG_PREFIX, PROBE_NAMES, Parts, Path, Query, Redactor, Response, SOURCE_RCLONE, State, StatusCode,
+    TEST_TIMEOUT, Target, Value, blocking, check_local_repo, check_repo_path, error, error_with, json, paths, query,
+    read_json, restic_error, store_error,
 };
 
 // ---------------------------
@@ -73,15 +74,9 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
             result
         }
         _ => match config.remote(&storage.id) {
-            Some(remote) => parts.rclone.test(remote).await.map_err(|err| {
-                params = err.params.clone();
-                let secrets: Vec<String> = parts
-                    .store
-                    .vault()
-                    .storage_secrets(&storage.id, &storage.secret_names)
-                    .into_values()
-                    .collect();
-                (err.code.to_string(), Redactor::new(secrets).apply(&err.text))
+            Some(remote) => list_top(parts, &storage, remote).await.map_err(|failure| {
+                params = failure.params;
+                (failure.code, failure.text)
             }),
             None => Err(("not_found".into(), String::new())),
         },
@@ -102,6 +97,46 @@ pub(super) async fn test_storage_now(parts: &Arc<Parts>, storage_id: &str) -> Va
     })
     .await
     .unwrap_or_default()
+}
+
+// ---------------------------
+//   list_top
+// ---------------------------
+/// List the top of an rclone storage (Rclone::test); what rclone said, without its secrets.
+async fn list_top(parts: &Parts, storage: &crate::config::Storage, remote: &crate::config::Remote) -> Result<(), Failure> {
+    parts.rclone.test(remote).await.map_err(|err| {
+        let secrets = parts.store.vault().storage_secrets(&storage.id, &storage.secret_names);
+        Failure {
+            code: err.code.into(),
+            params: err.params,
+            text: Redactor::new(secrets.into_values()).apply(&err.text),
+        }
+    })
+}
+
+// ---------------------------
+//   unreached
+// ---------------------------
+/// Why the server of a storage cannot be reached, within reach::CONNECT_TIMEOUT: its name is
+/// not found, it refuses the connection or it does not answer. None when it can, and for any
+/// other failure (a listing refused at the top says nothing of a folder below); None for a
+/// folder of this machine.
+pub(super) async fn unreached(parts: &Parts, storage_id: &str) -> Option<Failure> {
+    let config = parts.store.config();
+    let storage = config.storage(storage_id)?;
+    let failure = match config.remote(storage_id) {
+        Some(remote) => list_top(parts, storage, remote).await.err()?,
+        None if storage.kind == "rest" => {
+            let (host, port) = crate::reach::host_and_port(&storage.location)?;
+            let (code, text) = crate::reach::connect(&host, port).await.err()?;
+            let params = crate::reach::params(&code, &host, port);
+            Failure { code, params, text }
+        }
+        None => return None,
+    };
+    [crate::reach::HOST_UNKNOWN, crate::reach::REFUSED, crate::reach::NO_ANSWER]
+        .contains(&failure.code.as_str())
+        .then_some(failure)
 }
 
 // ---------------------------
@@ -431,6 +466,7 @@ pub(super) async fn post_probe_repository(State(app): State<App>, Path(id): Path
         bwlimit: String::new(),
         ca_cert: parts.store.ca_file(&storage),
         low_priority: false,
+        asked: true,
     };
     let (address, roots) = (target.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&address, &roots)).await {
@@ -467,7 +503,7 @@ pub(super) fn repository_summary(listed: &Value) -> Value {
     let all: Vec<&Value> = listed.as_array().into_iter().flatten().collect();
     let config = all.iter().any(|s| has(s, &|t| t == CONFIG_TAG));
     let mut snapshots: Vec<&Value> = all.into_iter().filter(|s| !has(s, &|t| t == CONFIG_TAG)).collect();
-    snapshots.sort_by_key(|s| s["time"].as_str().unwrap_or_default().to_string());
+    snapshots.sort_by_cached_key(|s| made(s));
     let mut hosts: Vec<&str> = snapshots.iter().filter_map(|s| s["hostname"].as_str()).collect();
     hosts.sort_unstable();
     hosts.dedup();

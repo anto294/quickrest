@@ -141,7 +141,7 @@ function showKey(key) {
     banner("warning", t("key.keep_it")),
     out,
     el("div", { class: "actions" },
-      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(key).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.copy"), () => copyText(key), "secondary", "copy"),
       button(t("action.close"), closeDialog))));
   out.select();
 }
@@ -214,16 +214,19 @@ function globalKeyDialog(after) {
   const caption = el("span");
   const label = () => (left > 0 ? t("key.wait", { seconds: left }) : set ? t("action.change_key") : t("action.set_key"));
   const confirm = el("button", { type: "button", class: set ? "danger" : "" }, icon("key"), caption);
-  // The button works once the wait is over and the phrase matches.
+  // The button works once the wait is over and the phrase matches, and not while a change goes on.
+  let changing = false;
   const ready = () => {
-    confirm.disabled = left > 0 || (set && phrase.value.trim() !== KEY_CHANGE_PHRASE);
+    confirm.disabled = changing || left > 0 || (set && phrase.value.trim() !== KEY_CHANGE_PHRASE);
     caption.textContent = label();
   };
-  confirm.addEventListener("click", async () => {
+  const change = async () => {
     const body = newKey.value ? { new: newKey.value } : {};
     if (set) body.confirm = phrase.value.trim();
-    confirm.disabled = true;
+    changing = true;
+    ready();
     const answer = await api("POST", "/api/v1/key", body, box.headers());
+    changing = false;
     ready();
     if (!answer.ok) {
       error.textContent = errorText(answer.data);
@@ -244,7 +247,8 @@ function globalKeyDialog(after) {
     } else {
       await refresh();
     }
-  });
+  };
+  confirm.addEventListener("click", () => working(confirm, change()));
   phrase.addEventListener("input", ready);
   const timer = setInterval(() => {
     left = Math.max(0, left - 1);
@@ -268,8 +272,7 @@ function globalKeyDialog(after) {
 // The kit as a file to download.
 function kitDownload(kit) {
   const blob = new Blob([`${JSON.stringify(kit, null, 2)}\n`], { type: "application/json" });
-  const stamp = new Date().toISOString().slice(0, 10);
-  return el("a", { href: URL.createObjectURL(blob), download: `quickrest-recovery-kit-${kit.host}-${stamp}.json`, class: "button secondary" }, icon("download"), t("action.download_kit"));
+  return el("a", { href: URL.createObjectURL(blob), download: `quickrest-recovery-kit-${kit.host}-${fileDay(kit.created)}.json`, class: "button secondary" }, icon("download"), t("action.download_kit"));
 }
 
 // Show the recovery kit (after the password), and confirm it was saved.
@@ -562,7 +565,7 @@ function showRecoveryCodes(codes) {
   const url = URL.createObjectURL(new Blob([`${[...lines, "", ...codes].join("\n")}\n`], { type: "text/plain" }));
   // A file name of letters, digits and dashes: quickrest-recovery-codes-<account>-<address>-<day>.txt.
   const words = [account, address].map((part) => part.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "")).filter(Boolean);
-  const name = `quickrest-recovery-codes-${[...words, made.toISOString().slice(0, 10)].join("-")}.txt`;
+  const name = `quickrest-recovery-codes-${[...words, fileDay(made.getTime() / 1000)].join("-")}.txt`;
   openDialog(t("security.recovery"), el("div", { class: "stack" },
     banner("warning", t("security.recovery_help")),
     el("div", { class: "kit-sheet" },
@@ -701,7 +704,7 @@ function sealingStep(text, command) {
   return el("div", { class: "stack" },
     el("p", { text }),
     el("pre", { class: "log", text: command }),
-    el("div", { class: "actions" }, button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary small", "copy")));
+    el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")));
 }
 
 // How to seal the secrets at rest: one tab a method, each its steps.
@@ -763,11 +766,10 @@ function downloadLink(data, name, label) {
   return el("a", { href: URL.createObjectURL(blob), download: name, class: "button" }, icon("download"), label);
 }
 
-// The name of a file of the state: quickrest-state-<install>-<day>.json.
+// The name of a file of the state: quickrest-state-<install>-<day>.json, the day its state is of.
 function stateFileName(created) {
   const install = (instanceName() || STATE.config.host || "quickrest").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  const stamp = new Date((created || Date.now() / 1000) * 1000).toISOString().slice(0, 10);
-  return `quickrest-state-${install || "quickrest"}-${stamp}.json`;
+  return `quickrest-state-${install || "quickrest"}-${fileDay(created)}.json`;
 }
 
 // The passphrase of a file, typed twice; value() gives it, or "" when the two differ.
@@ -781,17 +783,17 @@ function passphraseFields() {
   return box;
 }
 
-// Take the state (now, or of the copy named) away: sealed with a passphrase, after the password.
+// Take the state (now, or of a copy) away: sealed with a passphrase, after the password.
 function exportState(copy = null) {
   const passphrase = passphraseFields();
   const intro = el("div", { class: "stack" }, el("p", { class: "muted", text: t("selfbackup.export_help") }), passphrase);
   withReauth(t("selfbackup.export_title"), intro, t("action.export_state"), async (headers) => {
     if (!passphrase.value()) return t("selfbackup.passphrase_differs");
-    const answer = await api("POST", "/api/v1/state/export", { passphrase: passphrase.value(), copy }, headers);
+    const answer = await api("POST", "/api/v1/state/export", { passphrase: passphrase.value(), copy: copy && copy.name }, headers);
     if (!answer.ok) return errorText(answer.data);
     openDialog(t("selfbackup.export_title"), el("div", { class: "stack" },
       banner("warning", t("selfbackup.export_keep")),
-      el("div", { class: "actions" }, button(t("action.close"), closeDialog, "secondary"), downloadLink(answer.data, stateFileName(), t("action.download_kit")))));
+      el("div", { class: "actions" }, button(t("action.close"), closeDialog, "secondary"), downloadLink(answer.data, stateFileName(copy ? copy.created : undefined), t("action.download_kit")))));
     return "";
   });
 }
@@ -869,7 +871,7 @@ function copiesTable(copies, redraw) {
       el("td", { text: bytes(copy.size) }),
       el("td", { class: "row-actions" },
         copy.error ? null : button(t("action.restore_copy"), () => restoreCopy(copy), "secondary small", "restore"),
-        copy.error ? null : iconButton("download", t("action.export_state"), () => exportState(copy.name), "ghost"),
+        copy.error ? null : iconButton("download", t("action.export_state"), () => exportState(copy), "ghost"),
         iconButton("trash", t("action.delete"), () => removeCopy(copy, redraw), "ghost danger"))))));
 }
 
@@ -1185,7 +1187,7 @@ function showToken(token, plans) {
     el("p", { class: "muted small", text: t("token.example") }),
     el("pre", { class: "log", text: example }),
     el("div", { class: "actions" },
-      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(token).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.copy"), () => copyText(token), "secondary", "copy"),
       button(t("action.close"), closeDialog))));
   out.select();
 }
@@ -1483,7 +1485,7 @@ function removeSsoDialog(redraw) {
 function ssoGroup(status, redraw) {
   const s = status.settings;
   const callback = el("code", { class: "mono", text: s ? s.redirect_url : ssoCallback() });
-  const copy = iconButton("copy", t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(callback.textContent).then(() => toast(t("message.copied"), "ok")), "ghost");
+  const copy = iconButton("copy", t("action.copy"), () => copyText(callback.textContent), "ghost");
   const actions = status.from_env ? null : el("div", { class: "actions start" },
     button(s ? t("action.change") : t("action.set_up_sso"), () => ssoDialog(status, redraw), s ? "secondary" : "", s ? "edit" : "plus"),
     s ? button(t("action.remove"), () => removeSsoDialog(redraw), "secondary danger", "trash") : null);

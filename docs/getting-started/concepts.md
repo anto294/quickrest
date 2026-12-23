@@ -103,7 +103,7 @@ in the history (Activity):
 | Restore test | Restores a few random files of the newest snapshot aside and compares them with the source |
 | Restore | Writes files of a snapshot into a new folder or, where root allows it, into a folder chosen or back where they were |
 | Size | Measures the repository |
-| Unlock | Removes stale locks |
+| Unlock | Removes the locks of runs that did not end, without waiting for the 30 minutes after which they go by themselves |
 | Key change, recovery key | Changes a repository's keys |
 | Maintenance | Retention and prune of an append-only storage, with a login typed for it |
 | Restic command | A command of the restic console |

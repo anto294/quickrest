@@ -32,7 +32,7 @@ space, time zone.
 | Symptom | Fix |
 |---|---|
 | The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`sudo journalctl -u quickrest` shows it); a new one at every start |
-| "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address |
+| "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address. Without wrong passwords, many logins at the same moment from one address: a program that sends many requests together does better with an [API token](people-and-sign-in.md#api-tokens) |
 | One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
 | "You signed in, but no rule gives you a role here" | single sign-on worked, but no rule names you: an admin adds a rule for your group, username or email |
@@ -60,7 +60,7 @@ Each failed operation shows its error, and a hint when QuickRest knows the cause
 
 | Hint | Fix |
 |---|---|
-| The repository is locked by a run that did not end | **Unlock** on the plan's page (Repositories), once nothing else runs on it |
+| The repository is locked by a run that did not end | after a power cut, or a restic that was killed. Its lock is removed by the first operation that meets it once it is 30 minutes old, after 6 minutes more to see that no live run renews it (the log of the operation says so); to go on sooner, **Unlock** on the plan's page (Repositories), once nothing else runs on it |
 | The key does not open the repository | **Change the key** on the plan's page (Repositories): when the repository has a recovery key, it is opened with that one and gets a new key ([how](keys-and-recovery.md#while-a-key-changes-and-after)). Otherwise the key was changed outside QuickRest |
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
@@ -79,6 +79,7 @@ Other common cases:
 | Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
+| QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
 | Already queued or running | the same run is waiting or running: see Activity |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | Podman cannot be used for database dumps | reach the database by its port or socket instead ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |

@@ -289,11 +289,11 @@ async function snapshotsPane(pane, plan) {
     forget.disabled = true;
     // Two snapshots chosen: compare the older with the newer.
     const compare = button(t("action.compare_chosen"), () => {
-      const pair = snaps.filter((snap) => chosen.has(snap.id)).sort((a, b) => a.time.localeCompare(b.time));
+      const pair = snaps.filter((snap) => chosen.has(snap.id)).sort(byAge);
       if (pair.length === 2) showDiff(repo, pair[0], pair[1]);
     }, "secondary small", "history");
     compare.disabled = true;
-    const ordered = [...snaps].sort((a, b) => a.time.localeCompare(b.time));
+    const ordered = [...snaps].sort(byAge);
     const previous = (snap) => ordered[ordered.indexOf(snap) - 1];
     // Comparing reads the files' names (restorers); deleting is for admins; with neither, nothing to choose.
     const canCompare = can("restore") && !protect;
@@ -386,6 +386,12 @@ async function snapshotsPane(pane, plan) {
     drawRows();
   };
   await load();
+}
+
+// The older of two snapshots first, to sort them: by when they were made, not by the text of it,
+// which is in the time zone of the machine that made each.
+function byAge(a, b) {
+  return new Date(a.time) - new Date(b.time);
 }
 
 // The time of a snapshot, short.
@@ -505,13 +511,13 @@ function repositoriesPane(pane, plan) {
   }
 }
 
-// The names of the options of an rclone storage that log in: its secrets set, and the plain
-// ones that name who logs in; a maintenance types them again, with rights to delete.
+// The options of an rclone storage that log in: its secrets set, and the plain ones that name
+// who logs in; a maintenance types them again, with rights to delete.
 function loginOptions(storage) {
-  const backend = (STATE.providers || []).find((p) => p.name === storage.rclone_type);
-  const secrets = new Set(storage.secret_set || []);
-  const names = backend ? backend.options.filter((o) => o.secret ? secrets.has(o.name) : /^(user|username|account)$/.test(o.name) && storage.options[o.name]).map((o) => o.name) : [];
-  return [...new Set(names)];
+  const set = storage.options || {};
+  const secrets = storage.secret_set || [];
+  return optionsFor(kindOf(storage), set.provider || "")
+    .filter((o) => (o.secret ? secrets.includes(o.name) : /^(user|username|account|email|client_id)$/.test(o.name) && set[o.name]));
 }
 
 // The maintenance of a repository on an append-only storage: its retention and a prune, with
@@ -530,9 +536,10 @@ async function maintenanceDialog(repo, plan) {
     fields.append(field(t("maintain.address"), address, t("maintain.address_help"), true),
       field(t("maintain.user"), inputs.user), field(t("maintain.password"), inputs.password));
   } else {
-    for (const name of loginOptions(storage)) {
-      inputs[name] = el("input", { type: "password", autocomplete: "new-password", spellcheck: "false" });
-      fields.append(field(name, inputs[name]));
+    // A key keeps its lines, and who logs in is no secret: each has the control of the storage's form.
+    for (const option of loginOptions(storage)) {
+      inputs[option.name] = optionControl({ ...option, examples: null }, "", false);
+      fields.append(field(option.name.replaceAll("_", " "), inputs[option.name], "", inputs[option.name].tagName === "TEXTAREA"));
     }
   }
   const retention = plan.forget ? toggle(t("maintain.retention"), true, describeRetention(plan.retention, plan.forget)) : null;

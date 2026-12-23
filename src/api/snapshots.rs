@@ -3,12 +3,12 @@
 //! and finding a file by its name.
 
 use super::{
-    ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, EXIT_OK, FIND_BATCH,
+    ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
     FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue,
     IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, PREVIEW,
     PREVIEW_TIME, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value,
-    append_only, blocking, clean_path, error, header, header_name, history, json, latest_filter, paths, query, read_json,
-    read_repo, repo_plan, repo_target, restic_error, snapshot_id, submit, utf8_percent_encode,
+    append_only, blocking, clean_path, code_of, error, header, header_name, history, json, latest_filter, paths, query,
+    read_json, read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit, utf8_percent_encode,
 };
 use crate::restoring::{self, Request};
 
@@ -80,10 +80,20 @@ pub(super) async fn get_snapshots(
         })
         .map(snapshot_view)
         .collect();
-    snapshots.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
+    snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
     let list = json!({"snapshots": snapshots, "at": at});
     parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
     answer(list, false)
+}
+
+// ---------------------------
+//   made
+// ---------------------------
+/// When a snapshot of restic's list was made, to order them. Not its text: that is in the time
+/// zone of the machine that made it, and two of the hour that comes twice when the daylight
+/// saving time ends, or of machines in two zones, have texts in another order.
+pub(super) fn made(snapshot: &Value) -> Option<jiff::Timestamp> {
+    snapshot["time"].as_str()?.parse().ok()
 }
 
 // ---------------------------
@@ -198,7 +208,7 @@ pub(super) async fn get_ls(
     };
     match result {
         Ok(outcome) if outcome.exit_code == EXIT_OK => {}
-        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Ok(outcome) => return run_error(&outcome),
         Err(err) => return restic_error(&err.code, &err.text),
     }
     // The root has no entry of its own: every snapshot has one.
@@ -275,7 +285,7 @@ pub(super) async fn get_diff(
     };
     match result {
         Ok(outcome) if outcome.exit_code == EXIT_OK => {}
-        Ok(outcome) => return restic_error("restic_failed", &outcome.error_text()),
+        Ok(outcome) => return run_error(&outcome),
         Err(err) => return restic_error(&err.code, &err.text),
     }
     Json(json!({"changes": changes, "truncated": truncated, "stats": stats})).into_response()
@@ -335,7 +345,7 @@ pub(super) async fn get_download(
     if !["", "zip", "tar"].contains(&archive.as_str()) {
         return error(400, "archive_invalid");
     }
-    let mut args = vec!["dump".to_string()];
+    let mut args = DUMP.map(String::from).to_vec();
     if !archive.is_empty() {
         args.push(format!("--archive={archive}"));
     }
@@ -368,11 +378,12 @@ pub(super) async fn get_download(
     let mut first = vec![0u8; DOWNLOAD_CHUNK];
     let read = stdout.read(&mut first).await.unwrap_or(0);
     first.truncate(read);
-    if first.is_empty() {
+    let empty = first.is_empty();
+    if empty {
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-            return restic_error("restic_failed", &text);
+            return restic_error(&code_of(code, "restic_failed"), &text);
         }
     }
     let stream = futures_util::stream::unfold(
@@ -414,7 +425,9 @@ pub(super) async fn get_download(
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    (headers, Body::from_stream(stream)).into_response()
+    // An empty file: restic has ended, and there is nothing more to read or to wait for.
+    let body = if empty { Body::empty() } else { Body::from_stream(stream) };
+    (headers, body).into_response()
 }
 
 /// A lock guard that holds nothing, for the end of a failed download.
@@ -542,7 +555,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
                     .run(&target, &args, Some(&mut on_json), None, None, false, &cancel);
                 match tokio::time::timeout_at(deadline, work).await {
                     Ok(Ok(outcome)) if outcome.exit_code == EXIT_OK => {}
-                    Ok(Ok(outcome)) => return restic_error("restic_failed", &outcome.error_text()),
+                    Ok(Ok(outcome)) => return run_error(&outcome),
                     Ok(Err(err)) => return restic_error(&err.code, &err.text),
                     Err(_) => {
                         cancel.cancel();
@@ -568,7 +581,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
             .run(&target, &args, Some(&mut on_json), None, None, false, &cancel);
         match tokio::time::timeout_at(deadline, work).await {
             Ok(Ok(outcome)) if outcome.exit_code == EXIT_OK => {}
-            Ok(Ok(outcome)) => return restic_error("restic_failed", &outcome.error_text()),
+            Ok(Ok(outcome)) => return run_error(&outcome),
             Ok(Err(err)) => return restic_error(&err.code, &err.text),
             Err(_) => {
                 cancel.cancel();
@@ -933,6 +946,10 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
         Ok(data) => data,
         Err(response) => return response,
     };
+    // An rclone storage's login may be a private key: longer than a password, on more than one
+    // line until it is put as the storage's own is kept.
+    let storage = config.repo(&id).and_then(|repo| config.storage(&repo.storage));
+    let rclone_type = storage.filter(|s| s.kind == "rclone").map(|s| s.rclone_type.as_str());
     let mut login = serde_json::Map::new();
     for (name, value) in data.get("login").and_then(Value::as_object).into_iter().flatten() {
         let Some(value) = value.as_str() else {
@@ -942,7 +959,15 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
             && name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !named || value.len() > MAX_LOGIN_VALUE || !crate::text::printable(value) {
+        let (value, valid) = if let Some(kind) = rclone_type {
+            let value = crate::config::rclone_secret_value(kind, name, value);
+            let valid = crate::config::check_rclone_secret(&value);
+            (value, valid)
+        } else {
+            let valid = value.len() <= MAX_LOGIN_VALUE && crate::text::printable(value);
+            (value.to_string(), valid)
+        };
+        if !named || !valid {
             return error(400, "login_invalid");
         }
         login.insert(name.clone(), json!(value));
@@ -972,7 +997,12 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
 // ---------------------------
 //   find_pattern
 // ---------------------------
-/// The pattern restic find gets for what was typed: a name part becomes *part*, a glob stays; None when unusable.
+/// The pattern restic find gets for what was typed: a name part becomes *part*, a glob
+/// stays; None when unusable.
+///
+/// restic refuses a broken pattern, and a name may well hold what breaks one ("report
+/// [draft"): a `[` that opens no set, and a `\` that is not before a character it makes
+/// plain, are taken as themselves.
 pub(super) fn find_pattern(typed: &str) -> Option<String> {
     let typed = typed.trim();
     if typed.is_empty()
@@ -982,11 +1012,61 @@ pub(super) fn find_pattern(typed: &str) -> Option<String> {
     {
         return None;
     }
-    Some(if typed.contains(['*', '?', '[']) {
-        typed.to_string()
-    } else {
-        format!("*{typed}*")
-    })
+    let typed: Vec<char> = typed.chars().collect();
+    let (mut pattern, mut glob, mut at) = (String::new(), false, 0);
+    while at < typed.len() {
+        let taken = match typed[at] {
+            '[' => set_length(&typed[at..]),
+            '\\' => typed.get(at + 1).filter(|c| "*?[\\".contains(**c)).map(|_| 2),
+            _ => Some(1),
+        };
+        if taken.is_none() {
+            pattern.push('\\');
+        }
+        glob |= matches!(typed[at], '*' | '?' | '[') && taken.is_some();
+        let next = at + taken.unwrap_or(1);
+        pattern.extend(&typed[at..next]);
+        at = next;
+    }
+    Some(if glob { pattern } else { format!("*{pattern}*") })
+}
+
+// ---------------------------
+//   set_length
+// ---------------------------
+/// The length of the set (`[a-z]`) at the start of p; None when it is not one restic takes.
+/// A `/` ends it: restic matches a pattern one name of the path at a time.
+fn set_length(p: &[char]) -> Option<usize> {
+    let inside = p.split(|c| *c == '/').next().unwrap_or(p);
+    let mut k = if inside.get(1) == Some(&'^') { 2 } else { 1 };
+    let mut first = true;
+    while first || *inside.get(k)? != ']' {
+        first = false;
+        (_, _, k) = set_range(inside, k)?;
+    }
+    Some(k + 1)
+}
+
+// ---------------------------
+//   set_range
+// ---------------------------
+/// What a set takes at k: a character, or a range (`a-z`), as its first and last, and where
+/// the next starts; None where Go's pattern is broken (a bare `-` or `]`, or nothing left).
+fn set_range(p: &[char], k: usize) -> Option<(char, char, usize)> {
+    /// One character at k, escaped or not, and where the next starts.
+    fn one(p: &[char], k: usize) -> Option<(char, usize)> {
+        match *p.get(k)? {
+            '\\' => p.get(k + 1).map(|c| (*c, k + 2)),
+            '-' | ']' => None,
+            c => Some((c, k + 1)),
+        }
+    }
+    let (low, next) = one(p, k)?;
+    if p.get(next) == Some(&'-') {
+        let (high, next) = one(p, next + 1)?;
+        return Some((low, high, next));
+    }
+    Some((low, low, next))
 }
 
 // ---------------------------
@@ -1000,15 +1080,6 @@ pub(super) fn find_pattern(typed: &str) -> Option<String> {
 /// One pass with a single point to go back to (the last *): time in O(pattern × name),
 /// whatever the pattern, so no search can be made to spin.
 pub(super) fn name_matches(pattern: &str, name: &str) -> bool {
-    /// One character of a set at k, escaped or not, and where the next starts; None
-    /// where Go's pattern is broken (a bare `-` or `]`, or nothing left).
-    fn one(p: &[char], k: usize) -> Option<(char, usize)> {
-        match *p.get(k)? {
-            '\\' => p.get(k + 1).map(|c| (*c, k + 2)),
-            '-' | ']' => None,
-            c => Some((c, k + 1)),
-        }
-    }
     /// The length of the item at the start of p, and whether it takes c (one char); None
     /// when the pattern is broken there.
     fn item(p: &[char], c: char) -> Option<(usize, bool)> {
@@ -1025,12 +1096,7 @@ pub(super) fn name_matches(pattern: &str, name: &str) -> bool {
                         return Some((k + 1, hit != negated));
                     }
                     first = false;
-                    let (low, next) = one(p, k)?;
-                    let (high, next) = if p.get(next) == Some(&'-') {
-                        one(p, next + 1)?
-                    } else {
-                        (low, next)
-                    };
+                    let (low, high, next) = set_range(p, k)?;
                     hit |= (low..=high).contains(&c);
                     k = next;
                 }
@@ -1109,12 +1175,12 @@ pub(super) async fn get_find(
             return Json(json!({"found": [], "snapshots": [], "truncated": true})).into_response();
         }
     };
-    let mut snapshots: Vec<(String, String)> = listed
+    let mut snapshots: Vec<(Option<jiff::Timestamp>, String)> = listed
         .as_array()
         .into_iter()
         .flatten()
         .filter(|s| !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG)))
-        .filter_map(|s| Some((s["time"].as_str()?.to_string(), s["id"].as_str()?.to_string())))
+        .filter_map(|s| Some((made(s), s["id"].as_str()?.to_string())))
         .collect();
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
     let own_name = !pattern.contains('/');
@@ -1184,6 +1250,6 @@ pub(super) async fn get_find(
         .filter(|s| s["id"].as_str().is_some_and(|id| seen.binary_search(&id).is_ok()))
         .map(snapshot_view)
         .collect();
-    matched.sort_by_key(|s| std::cmp::Reverse(s["time"].as_str().unwrap_or_default().to_string()));
+    matched.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
     Json(json!({"found": found, "snapshots": matched, "truncated": truncated})).into_response()
 }
