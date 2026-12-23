@@ -32,7 +32,7 @@ space, time zone.
 | Symptom | Fix |
 |---|---|
 | The setup page asks for a code | it is in the log on the line `FIRST SETUP` (`sudo journalctl -u quickrest` shows it); a new one at every start |
-| "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address |
+| "Too many attempts: wait a few minutes" | 10 wrong passwords within 15 minutes from one address; wait, or log in from another address. Without wrong passwords, many logins at the same moment from one address: a program that sends many requests together does better with an [API token](people-and-sign-in.md#api-tokens) |
 | One-time codes are refused | the clock of the phone or the server is off (check `timedatectl`); after 5 wrong codes, codes are refused for a while: use a recovery code |
 | Forgot the password, lost the phone | see [Locked out?](people-and-sign-in.md#locked-out) |
 | "You signed in, but no rule gives you a role here" | single sign-on worked, but no rule names you: an admin adds a rule for your group, username or email |

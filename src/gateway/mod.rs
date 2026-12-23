@@ -43,7 +43,7 @@ use hyper_util::rt::TokioIo;
 use ipnet::IpNet;
 use regex::Regex;
 use serde_json::{Value, json};
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::api::error;
 use crate::approvals::{self, Approvals, Gate};
@@ -124,6 +124,10 @@ pub const LOGIN_SLOW_STEP: usize = 25;
 pub const LOGIN_SLOW_MAX: f64 = 30.0;
 /// How many global failures are remembered: enough for the delay to reach its maximum.
 pub const LOGIN_GLOBAL_KEEP: usize = 1000;
+/// Password checks of one client that wait for the one under way; one more is refused at once.
+pub const LOGIN_MAX_WAITING: usize = 5;
+/// How long a password check waits for those of the same client before it.
+pub const LOGIN_TURN_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 10 });
 /// Sec-Fetch-Site values of a request sent by a page of another site: never served by the API.
 pub const FOREIGN_SITES: &[&str] = &["same-site", "cross-site"];
 /// What plain HTTP still serves with FORCE_HTTPS.
@@ -219,7 +223,18 @@ struct LimiterState {
     /// The failures of all clients.
     global: VecDeque<Instant>,
     /// The clients with a password check waiting or running.
-    busy: Vec<String>,
+    lines: HashMap<String, Line>,
+}
+
+// ---------------------------
+//   Line
+// ---------------------------
+/// The password checks of one client, one after the other in the order they came.
+struct Line {
+    /// Held by the one under way.
+    turn: Arc<Semaphore>,
+    /// How many there are, the one under way included.
+    checks: usize,
 }
 
 // ---------------------------
@@ -298,24 +313,34 @@ impl LoginLimiter {
         state.global.len()
     }
 
-    /// Start a password check of the client of address; false when it is blocked or has one under way.
-    pub fn begin(&self, address: &str) -> bool {
-        let key = Self::client(address);
+    /// Put a password check in the line of the client of address, and give the turn it waits
+    /// for; None when the client is blocked, or has LOGIN_MAX_WAITING waiting already.
+    pub fn join(&self, address: &str) -> Option<Arc<Semaphore>> {
         if self.blocked(address) {
-            return false;
+            return None;
         }
         let mut state = lock(&self.state);
-        if state.busy.contains(&key) {
-            return false;
+        let line = state.lines.entry(Self::client(address)).or_insert_with(|| Line {
+            turn: Arc::new(Semaphore::new(1)),
+            checks: 0,
+        });
+        if line.checks > LOGIN_MAX_WAITING {
+            return None;
         }
-        state.busy.push(key);
-        true
+        line.checks += 1;
+        Some(Arc::clone(&line.turn))
     }
 
-    /// The password check of the client of address is over.
-    pub fn end(&self, address: &str) {
+    /// A password check of the client of address left its line: it is over, or it gave up.
+    pub fn leave(&self, address: &str) {
         let key = Self::client(address);
-        lock(&self.state).busy.retain(|k| *k != key);
+        let mut state = lock(&self.state);
+        if let Some(line) = state.lines.get_mut(&key) {
+            line.checks -= 1;
+            if line.checks == 0 {
+                state.lines.remove(&key);
+            }
+        }
     }
 
     /// Whether the client of address sent too many wrong passwords lately.
@@ -702,28 +727,31 @@ pub struct Gateway {
     refusal_log: RefusalLog,
 }
 
-/// A client with a password check under way, or blocked.
+/// A client that is blocked, or whose password checks before this one are too many or too slow.
 #[derive(Debug)]
 struct TooManyAttempts;
 
 // ---------------------------
-//   Busy
+//   Turn
 // ---------------------------
-/// The mark of a password check under way: removed when dropped.
-struct Busy {
+/// The place of a password check in the line of its client: left when dropped, for the next one.
+struct Turn {
     /// The limiter.
     logins: Arc<LoginLimiter>,
     /// The client.
     address: String,
+    /// The turn itself, once it came.
+    held: Option<OwnedSemaphorePermit>,
 }
 
 // ---------------------------
-//   Busy Drop
+//   Turn Drop
 // ---------------------------
-impl Drop for Busy {
-    /// The check is over.
+impl Drop for Turn {
+    /// The check is over, or it gave up.
     fn drop(&mut self) {
-        self.logins.end(&self.address);
+        self.logins.leave(&self.address);
+        drop(self.held.take());
     }
 }
 
@@ -854,10 +882,15 @@ impl Gateway {
     /// Run a password check or change for the client of address off the event loop, one at a time.
     ///
     /// Each scrypt hash takes 128 MiB: one at a time keeps a burst of wrong logins from
-    /// pushing the container past its memory limit, and slows guessing. A client has at
-    /// most one check waiting or running: a burst of parallel guesses would otherwise all
-    /// pass the limit before the first failure is counted. The limit is checked again once
-    /// it is this check's turn.
+    /// pushing the container past its memory limit, and slows guessing.
+    ///
+    /// The checks of one client go one after the other too, and only the first of them stands
+    /// among those of the other clients. Two at the same moment are no attack (two people
+    /// behind one address, two programs with a password): the second waits for its turn, up to
+    /// LOGIN_TURN_WAIT, with at most LOGIN_MAX_WAITING of them. The turn comes back with the
+    /// outcome, and who asked keeps it until a wrong password is counted: a burst of parallel
+    /// guesses would otherwise pass the limit before its failures are. The limit is checked
+    /// again once it is this check's turn.
     ///
     /// A check that began holds its turn to its end, even when who asked has gone and nobody
     /// waits for it any more: the hash is computed all the same, and a client that leaves at
@@ -866,14 +899,18 @@ impl Gateway {
         &self,
         address: &str,
         work: impl FnOnce() -> T + Send + 'static,
-    ) -> Result<T, TooManyAttempts> {
-        if !self.logins.begin(address) {
-            return Err(TooManyAttempts);
-        }
-        let busy = Busy {
+    ) -> Result<(T, Turn), TooManyAttempts> {
+        let line = self.logins.join(address).ok_or(TooManyAttempts)?;
+        let mut mine = Turn {
             logins: Arc::clone(&self.logins),
             address: address.to_string(),
+            held: None,
         };
+        let came = tokio::time::timeout(LOGIN_TURN_WAIT, line.acquire_owned()).await;
+        mine.held = came.ok().and_then(Result::ok);
+        if mine.held.is_none() || self.logins.blocked(address) {
+            return Err(TooManyAttempts);
+        }
         let wait = self.logins.delay(address);
         if !wait.is_zero() {
             // Past the global limit: the slowed checks wait one after the other, outside the
@@ -889,8 +926,8 @@ impl Gateway {
             return Err(TooManyAttempts);
         }
         let held = move || {
-            let _until_the_end = (busy, turn);
-            work()
+            let _until_the_end = turn;
+            (work(), mine)
         };
         tokio::task::spawn_blocking(held).await.map_err(|_| TooManyAttempts)
     }
@@ -1198,12 +1235,14 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, mut request: Reques
             .await
         {
             Err(TooManyAttempts) => return error(429, "too_many_attempts"),
-            Ok(Some(who)) => {
+            Ok((Some(who), turn)) => {
                 gateway.logins.succeeded(&address);
+                // The next check goes on now: what is asked may take long, and check a password itself.
+                drop(turn);
                 request.extensions_mut().insert(who);
                 return next.run(request).await;
             }
-            Ok(None) => {
+            Ok((None, _turn)) => {
                 gateway.failed_login(&address);
                 gateway.event(&address, "Wrong HTTP Basic credentials");
                 tokio::time::sleep(AUTH_FAILURE_DELAY).await;

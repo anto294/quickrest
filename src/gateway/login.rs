@@ -63,11 +63,14 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
             })
         })
         .await;
+    let (checked, _turn) = match checked {
+        Ok(done) => done,
+        Err(TooManyAttempts) => return error(429, "too_many_attempts"),
+    };
     match checked {
-        Err(TooManyAttempts) => error(429, "too_many_attempts"),
-        Ok(Err(err)) => save_failed(&gateway, &err),
-        Ok(Ok(Login::CodeRequired)) => error(401, "code_required"),
-        Ok(Ok(Login::Wrong)) => {
+        Err(err) => save_failed(&gateway, &err),
+        Ok(Login::CodeRequired) => error(401, "code_required"),
+        Ok(Login::Wrong) => {
             gateway.failed_login(&address);
             // A name nobody has is not written: it may be the password, typed in the wrong
             // field, and everyone who logs in reads the log.
@@ -79,19 +82,19 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             error(401, "wrong_credentials")
         }
-        Ok(Ok(Login::WrongCode(who))) => {
+        Ok(Login::WrongCode(who)) => {
             gateway
                 .wrong_code(&who, &address, "Wrong code at the login, after the right password")
                 .await;
             error(401, "wrong_code")
         }
-        Ok(Ok(Login::CodeLocked(who))) => {
+        Ok(Login::CodeLocked(who)) => {
             gateway
                 .wrong_code(&who, &address, "A code at the login while the codes are refused")
                 .await;
             error(429, "code_locked")
         }
-        Ok(Ok(Login::Right(who))) => {
+        Ok(Login::Right(who)) => {
             gateway.logins.succeeded(&address);
             gateway.audit(&who.audit_name(), &address, "Login");
             with_session(&gateway, who, json!({"ok": true}), secure)
@@ -194,14 +197,17 @@ pub(super) async fn post_setup(State(gateway): State<Arc<Gateway>>, request: Req
         return error(401, "wrong_setup_code");
     }
     let (auth, user, pass) = (Arc::clone(&gateway.auth), username.to_string(), password.to_string());
-    match gateway
+    let (made, _turn) = match gateway
         .password_work(&address, move || auth.set_credentials(&user, &pass, ""))
         .await
     {
-        Err(TooManyAttempts) => error(429, "too_many_attempts"),
-        Ok(Err(AuthError::Code(code))) => refused(code),
-        Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
-        Ok(Ok(_)) => {
+        Ok(done) => done,
+        Err(TooManyAttempts) => return error(429, "too_many_attempts"),
+    };
+    match made {
+        Err(AuthError::Code(code)) => refused(code),
+        Err(AuthError::Io(err)) => save_failed(&gateway, &err),
+        Ok(_) => {
             gateway.auth.end_all_sessions();
             gateway.logins.succeeded(&address);
             gateway.setup.used();
@@ -258,9 +264,12 @@ pub(super) async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Reque
             auth.set_password(&name, &current, &pass)
         }
     };
-    match gateway.password_work(&address, work).await {
-        Err(TooManyAttempts) => error(429, "too_many_attempts"),
-        Ok(Err(AuthError::Code(code))) => {
+    let (changed, _turn) = match gateway.password_work(&address, work).await {
+        Ok(done) => done,
+        Err(TooManyAttempts) => return error(429, "too_many_attempts"),
+    };
+    match changed {
+        Err(AuthError::Code(code)) => {
             if code == "wrong_password" {
                 gateway.failed_login(&address);
                 gateway.event(&address, "Wrong current password when changing the credentials");
@@ -268,8 +277,8 @@ pub(super) async fn put_auth(State(gateway): State<Arc<Gateway>>, request: Reque
             }
             refused(code)
         }
-        Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
-        Ok(Ok(())) => {
+        Err(AuthError::Io(err)) => save_failed(&gateway, &err),
+        Ok(()) => {
             gateway.auth.end_sessions_of(who.kind, &who.name, None);
             let now = if owner { gateway.auth.username() } else { who.name.clone() };
             let Some(after) = gateway.auth.identity(&now) else {
@@ -351,9 +360,12 @@ pub(super) async fn totp_change(gateway: Arc<Gateway>, request: Request, on: boo
             auth.disable_totp(&name, &current, &code)
         }
     };
-    match gateway.password_work(&address, work).await {
-        Err(TooManyAttempts) => error(429, "too_many_attempts"),
-        Ok(Err(AuthError::Code(code))) => {
+    let (changed, _turn) = match gateway.password_work(&address, work).await {
+        Ok(done) => done,
+        Err(TooManyAttempts) => return error(429, "too_many_attempts"),
+    };
+    match changed {
+        Err(AuthError::Code(code)) => {
             if code == "wrong_password" {
                 gateway.failed_login(&address);
                 gateway.event(&address, "Wrong password when changing the second factor");
@@ -365,8 +377,8 @@ pub(super) async fn totp_change(gateway: Arc<Gateway>, request: Request, on: boo
             }
             error(if code == "code_locked" { 429 } else { 400 }, code)
         }
-        Ok(Err(AuthError::Io(err))) => save_failed(&gateway, &err),
-        Ok(Ok(recovery)) => {
+        Err(AuthError::Io(err)) => save_failed(&gateway, &err),
+        Ok(recovery) => {
             gateway.auth.end_sessions_of(who.kind, &who.name, None);
             let done = if on {
                 "Own second factor turned on"
@@ -442,21 +454,24 @@ pub(super) async fn reauthenticate(gateway: &Gateway, who: &Identity, headers: &
             }
         })
         .await;
+    let (checked, _turn) = match checked {
+        Ok(done) => done,
+        Err(TooManyAttempts) => return Some(error(429, "too_many_attempts")),
+    };
     match checked {
-        Err(TooManyAttempts) => Some(error(429, "too_many_attempts")),
-        Ok(Err(err)) => Some(save_failed(gateway, &err)),
-        Ok(Ok(Some(Code::Right))) => None,
-        Ok(Ok(None)) => {
+        Err(err) => Some(save_failed(gateway, &err)),
+        Ok(Some(Code::Right)) => None,
+        Ok(None) => {
             gateway.failed_login(address);
             gateway.event(address, "Wrong password for a protected operation");
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             Some(error(403, "reauth_wrong"))
         }
-        Ok(Ok(Some(Code::Wrong))) => {
+        Ok(Some(Code::Wrong)) => {
             gateway.wrong_code(who, address, "Wrong code for a protected operation").await;
             Some(error(403, "reauth_wrong"))
         }
-        Ok(Ok(Some(Code::Locked))) => {
+        Ok(Some(Code::Locked)) => {
             gateway
                 .wrong_code(who, address, "A code for a protected operation while the codes are refused")
                 .await;

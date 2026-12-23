@@ -1,5 +1,6 @@
 use super::*;
 use crate::api::tests::{Core, start};
+use std::sync::atomic::{AtomicBool, Ordering};
 use tower::ServiceExt;
 
 /// A gateway in front of a test core, its log, and the core.
@@ -127,14 +128,28 @@ fn networks_and_hosts() {
 #[test]
 fn limits_wrong_passwords() {
     let limiter = LoginLimiter::new(3, Duration::from_secs(60), 8);
-    assert!(limiter.begin("10.0.0.1"));
-    assert!(!limiter.begin("::ffff:10.0.0.1"), "one check at a time per client");
-    limiter.end("10.0.0.1");
+    // The checks of a client stand in one line, however its address is written; a few wait at most.
+    let line = limiter.join("10.0.0.1").unwrap();
+    for _ in 0..LOGIN_MAX_WAITING {
+        assert!(Arc::ptr_eq(&line, &limiter.join("::ffff:10.0.0.1").unwrap()));
+    }
+    assert!(limiter.join("10.0.0.1").is_none(), "one more than may wait");
+    assert!(limiter.join("10.0.0.2").is_some(), "another client");
+    limiter.leave("10.0.0.2");
+    limiter.leave("10.0.0.1");
+    assert!(limiter.join("10.0.0.1").is_some(), "one left");
+    for _ in 0..=LOGIN_MAX_WAITING {
+        limiter.leave("10.0.0.1");
+    }
+    assert!(
+        lock(&limiter.state).lines.is_empty(),
+        "nothing is kept of a client that has no check"
+    );
     for _ in 0..3 {
         limiter.failed("10.0.0.1");
     }
     assert!(limiter.blocked("10.0.0.1"));
-    assert!(!limiter.begin("10.0.0.1"));
+    assert!(limiter.join("10.0.0.1").is_none());
     limiter.succeeded("10.0.0.1");
     assert!(!limiter.blocked("10.0.0.1"));
     // A /64 is slowed down, never refused.
@@ -1004,7 +1019,7 @@ async fn a_change_does_not_need_who_asked() {
 }
 
 /// Who asked for a password check goes away while it is made: the check holds its turn to its
-/// end. The same client has no other meanwhile, and another client's waits.
+/// end. Meanwhile another of the same client waits, and so does another client's.
 #[tokio::test]
 async fn a_password_check_holds_its_turn_to_the_end() {
     let dir = tempfile::tempdir().unwrap();
@@ -1019,17 +1034,102 @@ async fn a_password_check_holds_its_turn_to_the_end() {
         _ = check => panic!("it waits for go"),
         _ = begun => {}
     }
-    assert!(
-        gateway.password_work(LAN, || ()).await.is_err(),
-        "a second check of the same client"
-    );
+    let same = gateway.password_work(LAN, || ());
+    tokio::pin!(same);
+    let early = tokio::time::timeout(Duration::from_millis(200), &mut same).await;
+    assert!(early.is_err(), "two checks of the same client at the same time");
     let other = gateway.password_work("192.168.1.6", || ());
     tokio::pin!(other);
     let early = tokio::time::timeout(Duration::from_millis(200), &mut other).await;
     assert!(early.is_err(), "two checks at the same time");
     go.send(()).unwrap();
     assert!(other.await.is_ok());
+    assert!(same.await.is_ok());
     assert!(gateway.password_work(LAN, || ()).await.is_ok());
+    core.stop.cancel();
+}
+
+/// Password checks of one client at the same moment: they go one after the other, a few wait
+/// for their turn and no longer than LOGIN_TURN_WAIT, and none begins before a wrong password
+/// of the one before it is counted.
+#[tokio::test]
+async fn password_checks_of_one_client_wait_for_their_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, router, _lines, core) =
+        setup(dir.path(), &[("WEBUI_USERNAME", "me"), ("WEBUI_PASSWORD", "a-long-password")]).await;
+    // Two people behind the same address log in at the same moment: both are in. So are two
+    // programs that send the password with each request.
+    let login = json!({"username": "me", "password": "a-long-password"}).to_string();
+    let (one, two) = tokio::join!(
+        send(&router, "POST", "/api/v1/login", &[FETCH], &login, LAN),
+        send(&router, "POST", "/api/v1/login", &[FETCH], &login, LAN),
+    );
+    assert_eq!((one.0, two.0), (200, 200));
+    let basic = format!(
+        "Basic {}",
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, "me:a-long-password")
+    );
+    let basic = [("authorization", basic.as_str())];
+    let (one, two) = tokio::join!(
+        send(&router, "GET", "/api/v1/status", &basic, "", LAN),
+        send(&router, "GET", "/api/v1/status", &basic, "", LAN),
+    );
+    assert_eq!((one.0, two.0), (200, 200));
+    // A request that is two checks, the login and the password again, does not wait for itself.
+    let twice = [basic[0], FETCH, (REAUTH_PASSWORD, "a-long-password")];
+    let (status, _, body) = send(&router, "POST", "/api/v1/key/reveal", &twice, "{}", LAN).await;
+    assert_eq!(status, 200, "{body}");
+    // As many as may wait, and one more, while one is under way: the last is refused at once.
+    let (_outcome, turn) = gateway.password_work(LAN, || ()).await.unwrap();
+    let started = Instant::now();
+    let waiting: Vec<_> = (0..LOGIN_MAX_WAITING)
+        .map(|_| {
+            let gateway = Arc::clone(&gateway);
+            tokio::spawn(async move { gateway.password_work(LAN, || ()).await.is_ok() })
+        })
+        .collect();
+    let in_line = async {
+        while lock(&gateway.logins.state).lines[LAN].checks <= LOGIN_MAX_WAITING {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    };
+    let in_line = tokio::time::timeout(LOGIN_TURN_WAIT / 2, in_line).await;
+    assert!(in_line.is_ok(), "a check that did not wait for the one under way");
+    assert!(gateway.password_work(LAN, || ()).await.is_err(), "one more than may wait");
+    assert!(started.elapsed() < LOGIN_TURN_WAIT);
+    // Their turn does not come in time: they give up, and leave the line.
+    for one in waiting {
+        assert!(!one.await.unwrap());
+    }
+    let waited = started.elapsed();
+    assert!(waited >= LOGIN_TURN_WAIT && waited < LOGIN_TURN_WAIT * 5, "{waited:?}");
+    assert_eq!(lock(&gateway.logins.state).lines[LAN].checks, 1);
+    // The last wrong password before the client is refused: the check that waits is not made.
+    for _ in 1..LOGIN_MAX_FAILURES {
+        gateway.logins.failed(LAN);
+    }
+    let made = Arc::new(AtomicBool::new(false));
+    let mark = Arc::clone(&made);
+    let next = gateway.password_work(LAN, move || mark.store(true, Ordering::Relaxed));
+    tokio::pin!(next);
+    let early = tokio::time::timeout(Duration::from_millis(100), &mut next).await;
+    assert!(early.is_err(), "the turn is held until the outcome is counted");
+    gateway.logins.failed(LAN);
+    drop(turn);
+    assert!(next.await.is_err());
+    assert!(!made.load(Ordering::Relaxed), "a password checked past the limit");
+    assert!(lock(&gateway.logins.state).lines.is_empty());
+    // The same with two logins at the same moment: one try was left, and one was made.
+    gateway.logins.succeeded(LAN);
+    for _ in 1..LOGIN_MAX_FAILURES {
+        gateway.logins.failed(LAN);
+    }
+    let wrong = json!({"username": "me", "password": "nope"}).to_string();
+    let (one, two) = tokio::join!(
+        send(&router, "POST", "/api/v1/login", &[FETCH], &wrong, LAN),
+        send(&router, "POST", "/api/v1/login", &[FETCH], &wrong, LAN),
+    );
+    assert_eq!((one.0, two.0), (401, 429));
     core.stop.cancel();
 }
 
