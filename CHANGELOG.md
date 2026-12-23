@@ -18,6 +18,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A page opened while QuickRest was starting again could stay empty, without a word, until it was loaded again. It now says that it could not read its data and reads it by itself as soon as it can. A proxy that answers 502, 503 or 504 in place of QuickRest is told as QuickRest not answering: before, the page went on showing old data as if nothing had happened.
 - **Copy** did nothing in a page open over plain HTTP from another machine, where a browser gives no clipboard, and said nothing when the browser refused. It now copies there too, and says so when it cannot.
 - A restore in place of several files that keeps the ones there now, as the API can ask, left some of them away from their place when one could not be set aside (a name too long, a file that cannot be renamed): nothing was restored, and the files moved before that one stayed under `<name>.before-restore-<time>`, without a word. They now go back to their place. The page asks for one file at a time, and was not concerned.
+- An empty file could not be downloaded from a backup: the page got an error in its place. Restoring it worked.
 
 ## [0.3.10] - 2026-12-22
 

@@ -730,6 +730,29 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"f.txt\"")
     );
+    // An empty file is a file: restic writes nothing and ends well.
+    std::fs::write(format!("{data}/nothing"), "").unwrap();
+    assert_eq!(
+        call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await.0,
+        202
+    );
+    idle(&core).await;
+    let (status, headers, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/download?snapshot=latest&path={data}/nothing"),
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!((status, body.as_slice()), (200, b"".as_slice()));
+    assert!(
+        headers[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .contains("filename=\"nothing\"")
+    );
+    std::fs::remove_file(format!("{data}/nothing")).unwrap();
     assert_eq!(
         call(
             socket,

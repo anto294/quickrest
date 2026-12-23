@@ -368,7 +368,8 @@ pub(super) async fn get_download(
     let mut first = vec![0u8; DOWNLOAD_CHUNK];
     let read = stdout.read(&mut first).await.unwrap_or(0);
     first.truncate(read);
-    if first.is_empty() {
+    let empty = first.is_empty();
+    if empty {
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
@@ -414,7 +415,9 @@ pub(super) async fn get_download(
     if let Ok(value) = HeaderValue::from_str(&disposition) {
         headers.insert(header::CONTENT_DISPOSITION, value);
     }
-    (headers, Body::from_stream(stream)).into_response()
+    // An empty file: restic has ended, and there is nothing more to read or to wait for.
+    let body = if empty { Body::empty() } else { Body::from_stream(stream) };
+    (headers, body).into_response()
 }
 
 /// A lock guard that holds nothing, for the end of a failed download.
