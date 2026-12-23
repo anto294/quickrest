@@ -273,6 +273,52 @@ test("a repository that answers at an address with many folders gets no warning"
   await expect(notice).toBeVisible();
 });
 
+test("the maintenance of an append-only storage asks for the login that may delete", async ({ page }) => {
+  // The plan's storage is an append-only bucket, then an SFTP server that is given a key.
+  let kind = { rclone_type: "s3", options: { provider: "AWS" }, secret_set: ["access_key_id", "secret_access_key"] };
+  await answerWith(page, "/api/v1/config", (config) => {
+    for (const storage of config.storages) Object.assign(storage, { kind: "rclone", append_only: true }, kind);
+  });
+  let sent = null;
+  await page.route("**/api/v1/repos/*/maintain", (route) => {
+    sent = route.request().postDataJSON();
+    return route.fulfill({ status: 400, json: { error: "login_invalid", problems: [] } });
+  });
+  const open = async () => {
+    await page.goto("/#/plans");
+    await page.reload();
+    await page.getByText("Documents", { exact: true }).first().click();
+    await page.getByRole("tab", { name: "Repositories" }).click();
+    await page.locator(".repo-row").getByRole("button", { name: "More" }).click();
+    await page.getByRole("menuitem", { name: "Maintenance" }).click();
+  };
+  const dialog = page.locator("#dialog");
+  const run = async () => {
+    await dialog.locator("input[autocomplete=current-password]").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Run the maintenance" }).click();
+    await expect.poll(() => sent).not.toBeNull();
+  };
+  await logIn(page);
+  await open();
+  // A bucket's keys: both, neither shown as it is typed.
+  await dialog.getByLabel("access key id").fill("AKIATEST");
+  await dialog.getByLabel("secret access key").fill("may-delete");
+  await expect(dialog.getByLabel("secret access key")).toHaveAttribute("type", "password");
+  expect(await overflows(page)).toEqual([]);
+  await run();
+  expect(sent.login).toEqual({ access_key_id: "AKIATEST", secret_access_key: "may-delete" });
+
+  // A user is typed in clear, and a private key keeps its lines.
+  kind = { rclone_type: "sftp", options: { host: "nas.lan", user: "writer" }, secret_set: ["key_pem"] };
+  sent = null;
+  await open();
+  await dialog.getByLabel("user", { exact: true }).fill("admin");
+  await dialog.getByLabel("key pem").fill("-----BEGIN KEY-----\nabc\n-----END KEY-----\n");
+  expect(await overflows(page)).toEqual([]);
+  await run();
+  expect(sent.login).toEqual({ user: "admin", key_pem: "-----BEGIN KEY-----\nabc\n-----END KEY-----\n" });
+});
+
 test("the dot of a running operation keeps its beat when its row is drawn again", async ({ page }) => {
   // A backup that runs for as long as the test looks: the page draws it again on each status.
   await answerWith(page, "/api/v1/status", (status) => {

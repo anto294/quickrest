@@ -249,10 +249,10 @@ Mark such a storage **Append-only**. QuickRest then:
   is append-only");
 - checks, at each test, that the server really refuses deletions: it sends the DELETE of a key
   no repository holds, so nothing is ever deleted to find out;
-- runs the retention and the prune as a **maintenance**, with a login that may delete, typed
-  on the plan's page for that one maintenance and kept only in that operation's memory (never
-  in the history, the log or the audit). QuickRest's own password is asked too, as for any
-  deletion.
+- runs the retention and the prune as a **maintenance**, with a login that may delete (a user
+  and password, or other keys of the bucket or the server), typed on the plan's page for that
+  one maintenance and kept only in that operation's memory (never in the history, the log or
+  the audit). QuickRest's own password is asked too, as for any deletion.
 
 For a REST server, **Address for the maintenance** names a second server on the same
 repositories, started without `--append-only` and reachable only by those who maintain them.

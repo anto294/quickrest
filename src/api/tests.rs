@@ -1303,12 +1303,44 @@ async fn repositories_plans_and_operations() {
     }
     let document = json!({"login": {"user": "admin", "password": "pw"}, "address": "http://nas.lan:8001/", "retention": true});
     assert_eq!(call(socket, "POST", &maintain, &reauth, &document.to_string()).await.0, 202);
+    idle(&core).await;
     assert_eq!(
         call(socket, "POST", "/api/v1/repos/zzzz9999/maintain", &reauth, "{}").await.0,
         404
     );
+    // Through rclone the login may be a private key, longer than a password and on more than
+    // one line: it is taken as a storage's own is.
     core.parts.store.edit_config(|config| {
         for s in &mut config.storages {
+            s.kind = "rclone".into();
+            s.rclone_type = "sftp".into();
+        }
+    });
+    let key = format!(
+        "-----BEGIN KEY-----\n{}-----END KEY-----\n",
+        format!("{}\n", "a".repeat(70)).repeat(50)
+    );
+    for (login, answer) in [
+        (json!({"user": "admin", "key_pem": key}), 202),
+        (json!({"user": "a\nb"}), 400),
+        (json!({"key_pem": "a".repeat(20_000)}), 400),
+    ] {
+        let document = json!({"login": login, "prune": true});
+        let (status, _, body) = call(socket, "POST", &maintain, &reauth, &document.to_string()).await;
+        assert_eq!(status, answer, "{body:?}");
+        if answer == 400 {
+            assert_eq!(parsed(&body)["error"], "login_invalid");
+        } else {
+            let op = parsed(&body)["id"].as_i64().unwrap();
+            if let Some(op) = core.parts.engine.active(op) {
+                op.finished().await;
+            }
+        }
+    }
+    core.parts.store.edit_config(|config| {
+        for s in &mut config.storages {
+            s.kind = "rest".into();
+            s.rclone_type = String::new();
             s.append_only = false;
         }
     });

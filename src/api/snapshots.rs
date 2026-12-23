@@ -936,6 +936,10 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
         Ok(data) => data,
         Err(response) => return response,
     };
+    // An rclone storage's login may be a private key: longer than a password, on more than one
+    // line until it is put as the storage's own is kept.
+    let storage = config.repo(&id).and_then(|repo| config.storage(&repo.storage));
+    let rclone_type = storage.filter(|s| s.kind == "rclone").map(|s| s.rclone_type.as_str());
     let mut login = serde_json::Map::new();
     for (name, value) in data.get("login").and_then(Value::as_object).into_iter().flatten() {
         let Some(value) = value.as_str() else {
@@ -945,7 +949,15 @@ pub(super) async fn post_maintain(State(app): State<App>, Path(id): Path<String>
             && name
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
-        if !named || value.len() > MAX_LOGIN_VALUE || !crate::text::printable(value) {
+        let (value, valid) = if let Some(kind) = rclone_type {
+            let value = crate::config::rclone_secret_value(kind, name, value);
+            let valid = crate::config::check_rclone_secret(&value);
+            (value, valid)
+        } else {
+            let valid = value.len() <= MAX_LOGIN_VALUE && crate::text::printable(value);
+            (value.to_string(), valid)
+        };
+        if !named || !valid {
             return error(400, "login_invalid");
         }
         login.insert(name.clone(), json!(value));
