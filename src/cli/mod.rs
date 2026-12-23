@@ -565,8 +565,20 @@ async fn follow(
 ) -> Step<Value> {
     let path = format!("/api/v1/operations/{id}");
     let mut lost: Option<Instant> = None;
+    let leave = |console: &mut Console<'_>| {
+        console.note(&format!(
+            "#{id} goes on. How it goes: quickrest log {id}. To stop it: quickrest cancel {id}"
+        ));
+        Err(Halt::Left)
+    };
     loop {
-        match service.send("GET", &path, None).await {
+        // Ctrl+C may come while an answer is waited for too.
+        let answer = tokio::select! {
+            biased;
+            () = stop.cancelled() => return leave(console),
+            answer = service.send("GET", &path, None) => answer,
+        };
+        match answer {
             Ok((200, op)) => {
                 lost = None;
                 if DONE.contains(&op["status"].as_str().unwrap_or_default()) {
@@ -587,12 +599,7 @@ async fn follow(
         }
         tokio::select! {
             () = tokio::time::sleep(POLL) => {}
-            () = stop.cancelled() => {
-                console.note(&format!(
-                    "#{id} goes on. How it goes: quickrest log {id}. To stop it: quickrest cancel {id}"
-                ));
-                return Err(Halt::Left);
-            }
+            () = stop.cancelled() => return leave(console),
         }
     }
 }

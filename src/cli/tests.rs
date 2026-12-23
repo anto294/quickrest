@@ -394,6 +394,31 @@ async fn leaving_and_cancelling() {
     std::fs::remove_file(&hold).unwrap();
 }
 
+/// Ctrl+C says what goes on also while the service has not answered yet.
+#[tokio::test]
+async fn leaving_before_an_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let service = Service {
+        socket: dir.path().join(COMMAND_SOCKET),
+        who: "root".into(),
+    };
+    // It takes the connection, and says nothing.
+    let silent = tokio::net::UnixListener::bind(&service.socket).unwrap();
+    let stop = CancellationToken::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut console = Console::new(&mut out, &mut err, false);
+    let names = Names { config: Value::Null };
+    let asked = async {
+        let connection = silent.accept().await.unwrap();
+        stop.cancel();
+        connection
+    };
+    let (left, _connection) = tokio::join!(follow(&service, &mut console, &stop, &names, 7), asked);
+    assert!(matches!(left, Err(Halt::Left)));
+    let err = String::from_utf8(err).unwrap();
+    assert!(err.contains("#7 goes on") && err.contains("quickrest cancel 7"), "{err}");
+}
+
 /// Whatever is written to it is lost, with an error of this kind.
 struct Full(std::io::ErrorKind);
 
