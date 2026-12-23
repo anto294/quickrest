@@ -105,6 +105,7 @@ pub(super) async fn get_operation(
         if !caller.sees_repo(&config, &op.repo) {
             return error(404, "not_found");
         }
+        op.written().await;
         return Json(op.with_log()).into_response();
     }
     let history = Arc::clone(&app.parts.history);

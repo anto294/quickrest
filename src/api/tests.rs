@@ -3420,6 +3420,65 @@ async fn roles_and_scopes() {
     );
 }
 
+/// An operation is told as ended once the history has it: what is asked next, how its plan is or
+/// the same operation again, finds it ended too.
+#[tokio::test]
+async fn an_end_is_told_once_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk");
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let plan =
+        json!({"name": "Data", "storage": storage, "path": "main", "paths": [dir.path().join("data").to_string_lossy()]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    let id = core.parts.store.config().plans[0].id.clone();
+    let backup = format!("/api/v1/plans/{id}/run");
+    // What is left to do after its end is held up: the lists of snapshots cannot be dropped.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (holds, held) = std::sync::mpsc::channel();
+    let lists = Arc::clone(&core.parts.engine.lists);
+    let holder = std::thread::spawn(move || {
+        let _count = lists.lock().unwrap();
+        holds.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    held.recv().unwrap();
+    let (status, _, body) = call(socket, "POST", &backup, &[], "").await;
+    assert_eq!(status, 202, "{}", parsed(&body));
+    let id = parsed(&body)["id"].as_i64().unwrap();
+    let op = core.parts.engine.active(id).unwrap();
+    for _ in 0..1000 {
+        if op.status() == crate::history::SUCCESS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(op.status(), crate::history::SUCCESS);
+    let free = std::sync::atomic::AtomicBool::new(false);
+    let is_free = || free.load(std::sync::atomic::Ordering::SeqCst);
+    let ask = async {
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{id}"), &[], "").await;
+        assert_eq!((parsed(&body)["status"].clone(), is_free()), (json!("success"), true));
+        let record = core.parts.history.get(id).unwrap().unwrap();
+        assert_eq!(record.row.status, crate::history::SUCCESS, "the history has it");
+    };
+    let again = async { call(socket, "POST", &backup, &[], "").await.0 };
+    let let_go = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        free.store(true, std::sync::atomic::Ordering::SeqCst);
+        release.send(()).unwrap();
+    };
+    let (again, (), ()) = tokio::join!(again, ask, let_go);
+    assert_eq!(again, 202, "not taken for the one that ended");
+    holder.join().unwrap();
+    idle(&core).await;
+}
+
 /// A document read before something was changed elsewhere is refused, so that the change is not
 /// undone without a word; one that does not say what it read is written over whatever is there.
 #[tokio::test]

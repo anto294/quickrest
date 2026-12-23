@@ -143,6 +143,8 @@ pub const MAINTAIN: &str = "maintain";
 const WAKE_FRESH: Duration = Duration::from_secs(600);
 /// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
 const SPACE_EVERY: f64 = 6.0 * 3600.0;
+/// How long who asks for an operation that ended waits for it to be written down.
+const WRITTEN_WAIT: Duration = Duration::from_secs(10);
 /// The kinds that take a place among max_concurrent.
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
@@ -427,6 +429,17 @@ impl Operation {
         let _ = receiver.wait_for(|done| *done).await;
     }
 
+    /// Wait, when it ended and is being written down, for that to be done: told as ended before
+    /// it, a plan's last backup would still be the one before, and another one would be refused as
+    /// already queued. Whether it ended (one that cannot be written is told after a while).
+    pub async fn written(&self) -> bool {
+        let ended = lock(&self.state).row.ended.is_some();
+        if ended {
+            let _ = tokio::time::timeout(WRITTEN_WAIT, self.finished()).await;
+        }
+        ended
+    }
+
     /// Change the summary.
     fn summary(&self, change: impl FnOnce(&mut Map<String, Value>)) {
         change(&mut lock(&self.state).summary);
@@ -520,7 +533,7 @@ pub struct Engine {
     sources: OnceLock<(Arc<Rclone>, PathBuf)>,
     /// Counts the times cached snapshot lists were dropped: a list read before a drop is
     /// never kept after it (see keep_snapshot_list).
-    lists: Arc<Mutex<u64>>,
+    pub(crate) lists: Arc<Mutex<u64>>,
     /// When each storage with Wake-on-LAN was last woken.
     woken: Mutex<HashMap<String, std::time::Instant>>,
     /// Which disks plugged in when needed are there; unset, every storage is.
@@ -817,14 +830,14 @@ impl Engine {
         }
         // Its row is written between the look and the insert: one submission at a time.
         let _one = self.submitting.lock().await;
-        if kind != RESTORE {
-            let active = lock(&self.active);
-            if let Some(op) = active
-                .values()
-                .find(|op| op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
-            {
-                return Err(SubmitError::Duplicate(op.public()));
-            }
+        let same = lock(&self.active)
+            .values()
+            .find(|op| kind != RESTORE && op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
+            .cloned();
+        if let Some(op) = same
+            && !op.written().await
+        {
+            return Err(SubmitError::Duplicate(op.public()));
         }
         let row = OpRow {
             kind: kind.to_string(),
