@@ -1470,6 +1470,8 @@ function ssoDialog(status, redraw) {
     save.disabled = false;
     if (!answer.ok) {
       error.textContent = errorText(answer.data);
+      // What it is now, for when this is opened again.
+      if (answer.data.error === "changed_elsewhere") redraw();
       return;
     }
     closeDialog();
