@@ -4,10 +4,10 @@
 
 use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
-    EXIT_WRONG_PASSWORD, Engine, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult, Operation, PRUNE, Plan,
-    Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY,
-    VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark, history, json, keys, lock,
-    maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, stop_child, unchanged_source_hash,
+    EXIT_WRONG_PASSWORD, Engine, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult, Operation,
+    PRUNE, Plan, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError,
+    Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark, history, json,
+    keys, lock, maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use std::io::Write as _;
@@ -958,8 +958,19 @@ impl Engine {
         let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
         let mut running = Running::new(child);
         let read = async {
-            tokio::join!(self.hook_lines(op, name, stdout), self.hook_lines(op, name, stderr));
-            running.wait().await
+            let output = async { tokio::join!(self.hook_lines(op, name, stdout), self.hook_lines(op, name, stderr)) };
+            tokio::pin!(output);
+            tokio::select! {
+                _ = &mut output => running.wait().await,
+                // The end of the hook is its own. What it started in the background may hold its
+                // output open for as long as it runs: it is left alone, and not waited for.
+                status = running.wait() => {
+                    if tokio::time::timeout(HOOK_LAST_WORDS, output).await.is_err() {
+                        self.log(op, &format!("[{name}] ended; what it started goes on by itself"), SOURCE_HOOK);
+                    }
+                    status
+                }
+            }
         };
         let status = tokio::select! {
             status = tokio::time::timeout(limit, read) => status,
@@ -976,7 +987,7 @@ impl Engine {
             )),
             Ok(Err(err)) => Err(OpError::failed("hook_failed", &format!("{name}: {err}"))),
             Err(_) => {
-                stop_child(running.child(), Signal::SIGKILL, Duration::from_secs(5)).await;
+                running.stop(Signal::SIGKILL).await;
                 Err(OpError::failed("hook_timeout", name))
             }
         }

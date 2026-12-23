@@ -92,7 +92,7 @@ use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, S
 use crate::keys;
 use crate::notify;
 use crate::paths;
-use crate::procs::{Line, Lines, LogBuffer, Running, lock, new_session, stop_child};
+use crate::procs::{Line, Lines, LogBuffer, Running, lock, new_session};
 use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
@@ -151,6 +151,8 @@ const VERIFY_FILES: usize = 5;
 const VERIFY_MAX_SIZE: u64 = 256 * 1024 * 1024;
 /// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long the rest of a hook's output is read after it ended, when something still holds it open.
+const HOOK_LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// A failure hook run after a cancel gets this long.
 const CANCELLED_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The lines of an operation's log kept in memory.

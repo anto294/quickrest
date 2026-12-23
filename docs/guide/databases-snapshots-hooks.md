@@ -158,6 +158,9 @@ No arguments, no shell, an empty environment except:
 
 A hook may run for 15 minutes at most; after a cancel, the failure hook and the hook after a
 restore still run, for one minute at most. Its output goes to the operation's log (source **Hooks**).
+A hook has ended when its own program ends. What it started in the background goes on, and is not
+waited for: start a service with `systemctl start` or `docker start`, or send the output of a
+program started by hand elsewhere (`app >/dev/null 2>&1 &`), since nobody reads it any more.
 
 ### Example: a consistent copy of an SQLite database
 

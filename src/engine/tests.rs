@@ -1719,6 +1719,30 @@ async fn failures_hooks_and_replicas() {
     for line in ["(line too long, skipped)", "after 1", "after 2", "done"] {
         assert!(said.contains(&format!("[noisy.sh] {line}")), "{line}: {said}");
     }
+    // A hook that starts something and ends (a service started again): what it started goes on,
+    // and the backup does not wait for it.
+    let starts = hooks.join("starts.sh");
+    let alive = dir.path().join("alive");
+    let script = format!("#!/bin/sh\n(sleep 4; echo yes > {}) &\necho started\n", alive.display());
+    std::fs::write(&starts, script).unwrap();
+    std::fs::set_permissions(&starts, std::fs::Permissions::from_mode(0o755)).unwrap();
+    document["hooks"] = json!({"before": "starts.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!alive.exists(), "not waited for");
+    let said = op.with_log().to_string();
+    assert!(
+        said.contains("[starts.sh] started") && said.contains("goes on by itself"),
+        "{said}"
+    );
+    for _ in 0..100 {
+        if alive.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(alive.exists(), "left alone");
     // A failing before hook stops the backup, and the failure hook runs.
     document["hooks"] = json!({"before": "fail.sh", "failure": "note.sh"});
     document["replicas"] = json!([]);
