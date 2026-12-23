@@ -214,16 +214,19 @@ function globalKeyDialog(after) {
   const caption = el("span");
   const label = () => (left > 0 ? t("key.wait", { seconds: left }) : set ? t("action.change_key") : t("action.set_key"));
   const confirm = el("button", { type: "button", class: set ? "danger" : "" }, icon("key"), caption);
-  // The button works once the wait is over and the phrase matches.
+  // The button works once the wait is over and the phrase matches, and not while a change goes on.
+  let changing = false;
   const ready = () => {
-    confirm.disabled = left > 0 || (set && phrase.value.trim() !== KEY_CHANGE_PHRASE);
+    confirm.disabled = changing || left > 0 || (set && phrase.value.trim() !== KEY_CHANGE_PHRASE);
     caption.textContent = label();
   };
-  confirm.addEventListener("click", async () => {
+  const change = async () => {
     const body = newKey.value ? { new: newKey.value } : {};
     if (set) body.confirm = phrase.value.trim();
-    confirm.disabled = true;
+    changing = true;
+    ready();
     const answer = await api("POST", "/api/v1/key", body, box.headers());
+    changing = false;
     ready();
     if (!answer.ok) {
       error.textContent = errorText(answer.data);
@@ -244,7 +247,8 @@ function globalKeyDialog(after) {
     } else {
       await refresh();
     }
-  });
+  };
+  confirm.addEventListener("click", () => working(confirm, change()));
   phrase.addEventListener("input", ready);
   const timer = setInterval(() => {
     left = Math.max(0, left - 1);

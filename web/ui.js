@@ -82,11 +82,11 @@ const BUSY_AFTER_MS = 150;
 const DONE_FOR_MS = 1200;
 
 // Keep a button busy while promise runs; tick it when it ends with an answer that went well.
+// An action that disabled its own button enables it again by itself: here it only shows busy.
 function working(node, promise) {
   let ours = false;
   const timer = setTimeout(() => {
-    if (node.disabled) return;
-    ours = true;
+    ours = !node.disabled;
     node.disabled = true;
     node.classList.add("working");
     node.setAttribute("aria-busy", "true");

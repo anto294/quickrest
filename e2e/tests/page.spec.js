@@ -1085,6 +1085,63 @@ test("a new key is shown even when the page cannot be read again after it", asyn
   await page.unrouteAll({ behavior: "ignoreErrors" });
 });
 
+test("a button at work for long shows it, also one that its own action stops, and says why it failed", async ({ page }) => {
+  // The answers are made up, and come when the test says so: nothing is saved.
+  let answer = () => {};
+  const asked = new Promise((resolve) => (answer = () => resolve(null)));
+  await page.route(/\/api\/v1\/plans\/[a-z0-9]{8}$/, async (route) => {
+    const plan = { ...route.request().postDataJSON(), id: route.request().url().slice(-8) };
+    await asked;
+    const tested = { [plan.id]: { state: "failed", code: "storage_no_answer", params: { address: "nas.example:445" }, at: 1 } };
+    return route.fulfill({ json: { plan, tested } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  const save = page.locator("#panel").getByRole("button", { name: "Save", exact: true });
+  await save.click();
+  await expect(save).toHaveAttribute("aria-busy", "true");
+  await expect(save).toBeDisabled();
+  expect(await save.evaluate((node) => getComputedStyle(node, "::before").animationName)).toBe("spin");
+  answer();
+  await expect(page.locator("#toasts").getByText("Saved, but the repository test failed: The server does not answer at nas.example:445")).toBeVisible();
+  await expect(page.locator("#panel")).toBeHidden();
+});
+
+test("a global key being changed is not changed twice", async ({ page }) => {
+  // The answer is made up, and comes when the test says so: no key changes.
+  let answer = () => {};
+  const asked = new Promise((resolve) => (answer = () => resolve(null)));
+  let sent = 0;
+  await page.route("**/api/v1/key", async (route) => {
+    sent += 1;
+    await asked;
+    return route.fulfill({ status: 403, json: { error: "reauth_wrong" } });
+  });
+  await page.clock.install();
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Change the key" }).click();
+  const dialog = page.getByRole("dialog", { name: "Global encryption key" });
+  const phrase = dialog.getByPlaceholder("CHANGE THE GLOBAL KEY");
+  await phrase.fill("CHANGE THE GLOBAL KEY");
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await page.clock.runFor(11_000);
+  const change = dialog.locator("button.danger");
+  await expect(change).toBeEnabled();
+  await change.click();
+  await expect(change).toHaveAttribute("aria-busy", "true");
+  // What is typed meanwhile does not give the button back.
+  await phrase.fill("CHANGE THE GLOBAL");
+  await phrase.fill("CHANGE THE GLOBAL KEY");
+  await expect(change).toBeDisabled();
+  answer();
+  await expect(change).toBeEnabled();
+  await expect(change).not.toHaveAttribute("aria-busy", "true");
+  await expect(dialog.getByText("Wrong password or code.")).toBeVisible();
+  expect(sent).toBe(1);
+});
+
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
   await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "failed", code: "storage_refused", params: { address: "nas.example:22" } } }));
   await logIn(page);
