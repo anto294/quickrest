@@ -69,8 +69,13 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
         Ok(Ok(Login::CodeRequired)) => error(401, "code_required"),
         Ok(Ok(Login::Wrong)) => {
             gateway.failed_login(&address);
-            let shown: String = username.chars().take(64).collect();
-            gateway.event(&address, &format!("Wrong login for {shown:?}"));
+            // A name nobody has is not written: it may be the password, typed in the wrong
+            // field, and everyone who logs in reads the log.
+            let whose = gateway
+                .auth
+                .identity(username)
+                .map_or_else(|| "a username nobody has".to_string(), |who| format!("{:?}", who.name));
+            gateway.event(&address, &format!("Wrong login for {whose}"));
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
             error(401, "wrong_credentials")
         }

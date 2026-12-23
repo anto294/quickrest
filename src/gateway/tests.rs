@@ -611,6 +611,36 @@ async fn first_setup_login_and_forward() {
     assert_eq!(send(&router, "GET", "/healthz", &[], "", LAN).await.0, 503);
 }
 
+/// Everyone who logs in reads the log: a wrong login names there an account that exists, never a
+/// name nobody has, which may be a password typed in the wrong field.
+#[tokio::test]
+async fn a_password_typed_as_the_username_is_not_logged() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, router, lines, core) =
+        setup(dir.path(), &[("WEBUI_USERNAME", "me"), ("WEBUI_PASSWORD", "a-long-password")]).await;
+    gateway
+        .auth
+        .add_user("anna", "the-first-password", &["viewer".to_string()], "me")
+        .unwrap();
+    let wrong = |username: &str| json!({"username": username, "password": "nope"}).to_string();
+    for username in ["me", "anna", "a-long-password", "me "] {
+        let (status, _, body) = send(&router, "POST", "/api/v1/login", &[FETCH], &wrong(username), LAN).await;
+        assert_eq!((status, body.contains("wrong_credentials")), (401, true), "{username}");
+    }
+    let logged = lines.lock().unwrap().join("\n");
+    let told: Vec<&str> = logged.lines().filter(|line| line.contains("Wrong login")).collect();
+    assert_eq!(
+        told,
+        [
+            format!("Wrong login for \"me\" (from {LAN})"),
+            format!("Wrong login for \"anna\" (from {LAN})"),
+            format!("Wrong login for a username nobody has (from {LAN})"),
+            format!("Wrong login for a username nobody has (from {LAN})"),
+        ]
+    );
+    core.stop.cancel();
+}
+
 /// Behind a trusted reverse proxy the client is the one its X-Forwarded-For names: for
 /// WEBUI_ALLOW, for the wrong logins and in the log. From anyone else the header is nothing.
 #[tokio::test]
