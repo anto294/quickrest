@@ -9,6 +9,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **The key of an Internxt account was shown to everyone who logs in.** Five options that rclone keeps for itself hold a secret, and QuickRest took them for any other option: they were in `config.json`, which is meant to hold no secret, and in what the page and the API show to every person who logs in, viewers included, and to API tokens. The one that matters most is Internxt's `mnemonic`, the key everything in the account is encrypted with: every Internxt storage has it, since rclone does not work without. The others are Mega's `session_id` and iCloud Drive's `_auth_session`, when they were filled in, and two one-time codes (Internxt's `2fa_code`, Jottacloud's `auth_code`). They are now kept among the secrets. Those already there are moved at the first start after the update, and the log says so; a file or a script that gives them among the options still works. If you have an Internxt storage and others can log in to this QuickRest, take that key as known to them.
 - A password typed by mistake in the username's field of the login was written in the log, which everyone who logs in can read. The log now names an account that exists, and says "a username nobody has" of any other.
 
+### Changed
+
+- The tags `latest` and `X.Y` of the container image move when a release is published. They moved while it was still a draft, so who follows them could get an image before anyone had looked at it. The image is under its own version from the start, as before.
+
 ### Fixed
 
 - A missed run was not always made up. The one due at the very moment QuickRest was stopping counted as made, and the first one of a new plan was not known of: with the machine off that night, nothing was backed up until the next. Both are now made at the next start, as the others.

@@ -304,7 +304,8 @@ The assets of a release, for version 0.3.10:
 | `SHA256SUMS` | the checksums of all of them |
 | `quickrest-vX.Y.Z.intoto.jsonl` | the signed build provenance of all of them (0.3.1 and later) |
 
-The container image is tagged `0.3.10`, `0.3` and `latest` (final releases only).
+The container image is tagged with its version, `0.3.10`. The tags `0.3` and `latest` follow the
+latest final release: they move to it when it is published.
 
 Each release has `SHA256SUMS` and a build provenance signed in GitHub Actions (Sigstore):
 

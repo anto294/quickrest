@@ -212,12 +212,10 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ghcr.io/${{ github.repository }}
-          # latest only for a final release, never for a pre-release (v1.2.3-rc.1).
+          # Its own version alone: X.Y and latest, which people follow, move when the release
+          # is published (image-tags.yml), not while it is a draft.
           flavor: latest=false
-          tags: |
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=raw,value=latest,enable=${{ !contains(github.ref_name, '-') }}
+          tags: type=semver,pattern={{version}}
       - id: push
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
