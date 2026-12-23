@@ -47,6 +47,37 @@ async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, p
     op
 }
 
+/// An operation that breaks, for a fault of QuickRest's own (Engine::run knows it in the tests).
+pub(super) const BREAKS: &str = "breaks";
+
+/// A fault inside an operation ends it as a failure, recorded and told; the plan's next one runs.
+#[tokio::test]
+async fn an_operation_that_breaks_ends_and_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&told);
+    engine.set_on_done(Box::new(move |op| lock(&kept).push((op.status(), op.error_code()))));
+    for _ in 0..2 {
+        let op = tokio::time::timeout(Duration::from_secs(10), run(&engine, BREAKS, &repo, Some(&plan), Value::Null));
+        let op = op.await.expect("it ends");
+        assert_eq!(
+            (op.status(), op.error_code()),
+            (FAILED.to_string(), Some("internal_error".into()))
+        );
+        let kept = engine.history.get(op.id).unwrap().unwrap();
+        assert!(kept.row.error.unwrap_or_default().contains("a fault of its own"));
+        assert_eq!((kept.row.status.as_str(), engine.active_count()), (FAILED, 0));
+    }
+    assert_eq!(
+        *lock(&told),
+        [
+            (FAILED.to_string(), Some("internal_error".to_string())),
+            (FAILED.into(), Some("internal_error".into()))
+        ]
+    );
+}
+
 /// A console command's log keeps its last lines and counts those dropped; other
 /// operations' logs only keep their last lines.
 #[tokio::test]

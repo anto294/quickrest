@@ -76,6 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use nix::sys::signal::Signal;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
@@ -1002,9 +1003,17 @@ impl Engine {
                 PIN => self.pin(&op).await,
                 ADOPT => self.adopt(&op).await,
                 MAINTAIN => self.maintain(&op).await,
+                #[cfg(test)]
+                tests::BREAKS => panic!("a fault of its own"),
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
+        // A fault of QuickRest's own ends this operation as a failure, recorded and told. Left to
+        // end the task alone, the operation would stay among those that run, and every later
+        // backup of the plan would be skipped as already running, without a word.
+        let work = std::panic::AssertUnwindSafe(work).catch_unwind();
+        let work =
+            work.map(|ended| ended.unwrap_or_else(|fault| Err(OpError::failed("internal_error", &fault_text(&*fault)))));
         tokio::pin!(work);
         let mut save = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_SAVE, PROGRESS_SAVE);
         let result = loop {
@@ -1421,6 +1430,18 @@ impl Engine {
         let (id, code) = (repo.id.clone(), code.to_string());
         let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, &Value::Null, None)).await;
     }
+}
+
+// ---------------------------
+//   fault_text
+// ---------------------------
+/// What a panic said.
+fn fault_text(fault: &(dyn std::any::Any + Send)) -> String {
+    let said = fault
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| fault.downcast_ref::<&str>().copied());
+    format!("a fault in QuickRest: {}", said.unwrap_or("no reason given"))
 }
 
 // ---------------------------
