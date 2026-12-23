@@ -1246,6 +1246,7 @@ test("what the page could not read when it opened is said, and read once the ser
 for (const [how, answer] of [
   ["an error while it starts again", { status: 503, contentType: "text/html", body: "<h1>503</h1>" }],
   ["the page of a login of its own", { status: 200, contentType: "text/html", body: "<h1>Log in to go on</h1>" }],
+  ["an answer with nothing in it", { status: 200, body: "" }],
   ["an answer cut halfway", { status: 200, contentType: "application/json", body: '{"version": "9.9.9", "opera' }],
 ]) {
   test(`a proxy that answers for QuickRest is not taken for QuickRest: ${how}`, async ({ page }) => {

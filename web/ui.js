@@ -271,10 +271,11 @@ async function apiOnce(method, path, body, headers = {}) {
     sessionOver();
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
-  // Every good answer of QuickRest is JSON, or empty. Any other is of what stands in front of
-  // it (the page of a proxy's own login), or was cut on the way: no answer.
+  // Every good answer of QuickRest is JSON, or empty when nothing was asked for. Any other is of
+  // what stands in front of it (the page of a proxy's own login), or was cut on the way: no answer.
   try {
     const text = await response.text();
+    if (!text && response.ok && method === "GET") return NO_ANSWER;
     return { ok: response.ok, status: response.status, data: text ? JSON.parse(text) : {} };
   } catch {
     return response.ok ? NO_ANSWER : { ok: false, status: response.status, data: {} };
