@@ -11,15 +11,18 @@
 //! is followed from the minute it shows; set back by less, the loop waits for it to pass the
 //! minutes already ticked.
 //!
-//! The first time a schedule is seen nothing is made up: its time starts now.
+//! The first time a schedule is seen nothing is made up: its time starts now, at the start or
+//! at the first minute after it is set. A run that a stop refuses is not a run made: the next
+//! start finds it missed.
 //!
 //! A scheduled backup of a plan with start_delay waits a random time, up to that many minutes,
 //! once queued (the engine waits, so the page shows it queued and when it starts). Prune,
 //! check and restore tests of a plan never overlap its backup: the engine's lock of the
 //! repository makes them wait for it, and the backups are queued first in a minute.
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
@@ -29,6 +32,7 @@ use crate::config::Config;
 use crate::consts::SOURCE_SCHEDULER;
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, PRUNE, SubmitError, VERIFY};
+use crate::procs::lock;
 use crate::random::below as random_below;
 use crate::selfbackup;
 
@@ -119,6 +123,8 @@ pub struct Scheduler {
     clock: Clock,
     /// When the history was last purged.
     last_purge: AtomicI64,
+    /// The keys of the schedules whose time is kept, so that each is looked up once.
+    seen: Mutex<HashSet<String>>,
     /// Where the summary of the week goes, once set.
     notifier: std::sync::OnceLock<Arc<crate::alerts::Notifier>>,
 }
@@ -134,6 +140,7 @@ impl Scheduler {
             engine,
             clock,
             last_purge: AtomicI64::new(0),
+            seen: Mutex::default(),
             notifier: std::sync::OnceLock::new(),
         })
     }
@@ -180,34 +187,59 @@ impl Scheduler {
         }
     }
 
-    /// Queue a scheduled operation and record when; an operation already queued or running is not doubled.
+    /// Keep the time of the schedules seen for the first time at minute (a new plan, a task just
+    /// turned on), as if they last ran the minute before: a stop over their first run then
+    /// leaves one that was missed, not one that nobody knows of.
+    async fn see(&self, schedules: &[Schedule], minute: i64) {
+        for schedule in schedules {
+            if lock(&self.seen).contains(&schedule.key) {
+                continue;
+            }
+            let key = format!("ran:{}", schedule.key);
+            if self.get_meta(key.clone()).await.is_none() {
+                self.set_meta(key, (minute - 60).to_string()).await;
+            }
+            lock(&self.seen).insert(schedule.key.clone());
+        }
+    }
+
+    /// Queue a scheduled operation and record when; an operation already queued or running is
+    /// not doubled, and one that waits for its disk is made when it is plugged in. One refused
+    /// (by a stop, or while the state is replaced) is not recorded: it is a missed run.
     async fn queue(&self, schedule: &Schedule, trigger: &str, at: i64) {
-        self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
+        if self.submit(schedule, trigger).await {
+            self.set_meta(format!("ran:{}", schedule.key), at.to_string()).await;
+        }
+    }
+
+    /// Queue a scheduled operation, and log what came of it: false when it was refused.
+    async fn submit(&self, schedule: &Schedule, trigger: &str) -> bool {
         let key = &schedule.key;
         // A disk that is away: its plug runs the backups, never a failure each night.
         if let Some(name) = self.engine.waits_for_disk(&schedule.repo) {
             self.log(&format!("{key}: not queued ({name}: its disk is not plugged in)"));
-            return;
+            return true;
         }
         let params = if schedule.delay > 0 && trigger == "schedule" {
             json!({"delay": random_below(u64::try_from(schedule.delay).unwrap_or(0) + 1)})
         } else {
             Value::Null
         };
-        match self
+        let (made, told) = match self
             .engine
             .submit(schedule.kind, &schedule.repo, schedule.plan.as_deref(), trigger, params)
             .await
         {
-            Ok(op) => self.log(&format!("{key}: queued #{} ({trigger})", op.id)),
-            Err(SubmitError::Duplicate(op)) => self.log(&format!(
-                "{key}: #{} is still queued or running, this run is skipped",
-                op["id"]
-            )),
-            Err(SubmitError::ShuttingDown) => self.log(&format!("{key}: not queued (shutting_down)")),
-            Err(SubmitError::Held) => self.log(&format!("{key}: not queued (the state is being replaced)")),
-            Err(SubmitError::Storage(err)) => self.log(&format!("{key}: not queued ({err})")),
-        }
+            Ok(op) => (true, format!("queued #{} ({trigger})", op.id)),
+            Err(SubmitError::Duplicate(op)) => {
+                (true, format!("#{} is still queued or running, this run is skipped", op["id"]))
+            }
+            Err(SubmitError::ShuttingDown) => (false, "not queued (shutting_down)".into()),
+            Err(SubmitError::Held) => (false, "not queued (the state is being replaced)".into()),
+            Err(SubmitError::Storage(err)) => (false, format!("not queued ({err})")),
+        };
+        self.log(&format!("{key}: {told}"));
+        made
     }
 
     /// At the start: queue the runs missed while stopped (plans with run_missed), once each.
@@ -282,9 +314,11 @@ impl Scheduler {
     /// Queue what is due at minute (a timestamp on the minute), copy the state when its
     /// schedule says so, and purge the history hourly.
     pub async fn tick(&self, minute: i64) {
-        for schedule in self.schedules() {
+        let schedules = self.schedules();
+        self.see(&schedules, minute).await;
+        for schedule in &schedules {
             if cron::parse(&schedule.cron).is_ok_and(|c| c.matches(minute)) {
-                self.queue(&schedule, "schedule", minute).await;
+                self.queue(schedule, "schedule", minute).await;
             }
         }
         let settings = self.engine.store.config().settings.clone();
@@ -730,6 +764,41 @@ mod tests {
         // A broken value is ignored.
         engine.history.set_meta(&format!("ran:plan:{plan}"), "x").unwrap();
         scheduler.missed().await;
+    }
+
+    /// The run of a night when QuickRest was stopping is made at the next start, and so is the
+    /// first one of a plan made the evening before.
+    #[tokio::test]
+    async fn makes_the_run_a_stop_refused() {
+        for first in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let (engine, _, plan) = setup(dir.path()).await;
+            let (clock, now) = clock(at(2, 0));
+            let scheduler = Scheduler::new(Arc::clone(&engine), Some(Arc::clone(&clock)));
+            let kept = || engine.history.get_meta(&format!("ran:plan:{plan}")).unwrap();
+            if first {
+                // Off from 02:01 to 05:00: the plan was only ever seen by the minutes ticked.
+                scheduler.tick(at(2, 0)).await;
+                assert_eq!(kept(), Some(at(1, 59).to_string()));
+                scheduler.tick(at(2, 1)).await;
+                assert_eq!(kept(), Some(at(1, 59).to_string()), "kept once");
+            } else {
+                scheduler.missed().await;
+                let hold = engine.hold().await.unwrap();
+                scheduler.tick(at(3, 0)).await;
+                assert_eq!(kept(), Some(at(2, 0).to_string()), "a run refused is not one made");
+                drop(hold);
+            }
+            assert_eq!(engine.active_count(), 0);
+            *now.lock().unwrap() = at(5, 0);
+            let again = Scheduler::new(Arc::clone(&engine), Some(clock));
+            again.missed().await;
+            let ops = engine.status();
+            assert_eq!(ops.len(), 1, "{ops:?}");
+            assert_eq!((&ops[0]["trigger"], &ops[0]["plan"]), (&json!("missed"), &json!(plan)));
+            assert_eq!(kept(), Some(at(5, 0).to_string()));
+            engine.stop().await;
+        }
     }
 
     #[tokio::test]
