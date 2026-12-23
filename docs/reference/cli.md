@@ -102,7 +102,7 @@ used it) and `the command line` for the address.
 | `quickrest config export` | you, as root | prints the configuration in force as such a file, without any secret |
 | `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)) |
 | `quickrest --version` | anyone | prints `quickrest <version>` |
-| `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT |
+| `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed in a terminal, with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
 | `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 
 These need no service that runs, and exit with 0 when they succeeded and 1 otherwise, with the

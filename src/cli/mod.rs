@@ -652,6 +652,20 @@ pub fn config_dir(env: &Env) -> PathBuf {
 }
 
 // ---------------------------
+//   typed_alone
+// ---------------------------
+/// Whether `quickrest` without a command was typed by a person who wants to know what it does,
+/// and not started as the service: from a terminal, not by systemd, with no CONFIG_DIR given and
+/// no folder at the default place (the container's). It would else start a second QuickRest,
+/// with a configuration of its own in that folder, beside the one that runs.
+pub fn typed_alone(env: &Env, terminal: bool, default_dir: &Path) -> bool {
+    let started = ["CONFIG_DIR", "INVOCATION_ID"]
+        .iter()
+        .any(|name| !env_text(env, name).is_empty());
+    terminal && !started && !default_dir.exists()
+}
+
+// ---------------------------
 //   who
 // ---------------------------
 /// Who runs a command, for the audit log: the user, and with sudo the one who used it.

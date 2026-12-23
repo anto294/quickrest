@@ -11,6 +11,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Changed
 
 - A command that `quickrest` does not know exits with 2, not 1, and `quickrest --help` lists those it knows.
+- `quickrest` typed alone in a terminal prints the help. It started a second QuickRest beside the one that runs, with an empty configuration of its own in `/config`. Started by systemd, in a container or with `CONFIG_DIR` set, it is the service as before.
 
 ## [0.3.11] - 2026-12-23
 

@@ -605,6 +605,19 @@ fn the_line_of_a_wait() {
     assert!(err.is_empty());
 }
 
+/// Typed alone in a terminal it says what it does; started in any other way it is the service.
+#[test]
+fn typed_alone_or_started() {
+    let dir = tempfile::tempdir().unwrap();
+    let env = |name: &str| -> Env { std::iter::once((name.to_string(), "x".to_string())).collect() };
+    let none = dir.path().join("config");
+    assert!(typed_alone(&env("HOME"), true, &none));
+    assert!(!typed_alone(&env("HOME"), false, &none));
+    assert!(!typed_alone(&env("CONFIG_DIR"), true, &none));
+    assert!(!typed_alone(&env("INVOCATION_ID"), true, &none));
+    assert!(!typed_alone(&env("HOME"), true, dir.path()));
+}
+
 #[test]
 fn where_the_service_is() {
     let env = |pairs: &[(&str, &str)]| -> Env { pairs.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect() };

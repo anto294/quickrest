@@ -54,7 +54,13 @@ async fn main() -> ExitCode {
         }
     };
     let result = match arguments.iter().map(String::as_str).collect::<Vec<_>>().as_slice() {
-        [] => run_core(&env, stop).await,
+        [] => {
+            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            if cli::typed_alone(&env, terminal, std::path::Path::new(quickrest::consts::DEFAULT_CONFIG_DIR)) {
+                return ExitCode::from(command(&env, &["help".to_string()], &stop).await);
+            }
+            run_core(&env, stop).await
+        }
         ["gateway"] => {
             // Not println!, which panics once the core reading the output is gone.
             let log: gateway::Log = Arc::new(|text: &str| {
