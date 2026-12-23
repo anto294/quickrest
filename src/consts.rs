@@ -111,6 +111,10 @@ pub const DEFAULT_WEB_USER: &str = "quickrest";
 pub const CORE_SOCKET_ENV: &str = "QR_CORE_SOCKET";
 /// Where the gateway keeps its own files.
 pub const WEB_DIR_ENV: &str = "QR_WEB_DIR";
+/// The core's socket for the command line (cli/), in CONFIG_DIR: the user the core runs as alone.
+pub const COMMAND_SOCKET: &str = "cli.sock";
+/// What the audit log writes as the client address of a command.
+pub const COMMAND_CLIENT: &str = "the command line";
 /// Set by the gateway: the user of the session.
 pub const HEADER_USER: &str = "x-quickrest-user";
 /// Set by the gateway: the client address.

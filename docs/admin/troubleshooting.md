@@ -27,6 +27,10 @@ space, time zone.
 | Behind a proxy: changes are refused ("did not come from this page") | the proxy changes the `Host` header | pass `Host` through ([how](network-and-https.md#behind-a-reverse-proxy)) |
 | Behind a proxy: everyone is refused after a few wrong passwords | the proxy is not trusted, so everyone shares its address | set `WEBUI_TRUSTED_PROXIES` |
 
+While the page does not open, `sudo quickrest status` still says how the backups go, and
+`quickrest backup` and `quickrest restore` work ([Command line](../reference/cli.md)): they need
+the service, not the page. When they do not answer either, the service is down.
+
 ## Logging in
 
 | Symptom | Fix |
@@ -60,7 +64,7 @@ Each failed operation shows its error, and a hint when QuickRest knows the cause
 
 | Hint | Fix |
 |---|---|
-| The repository is locked by a run that did not end | after a power cut, or a restic that was killed. Its lock is removed by the first operation that meets it once it is 30 minutes old, after 6 minutes more to see that no live run renews it (the log of the operation says so); to go on sooner, **Unlock** on the plan's page (Repositories), once nothing else runs on it |
+| The repository is locked by a run that did not end | after a power cut, or a restic that was killed. Its lock is removed by the first operation that meets it once it is 30 minutes old, after 6 minutes more to see that no live run renews it (the log of the operation says so); to go on sooner, **Unlock** on the plan's page (Repositories) or `sudo quickrest unlock PLAN`, once nothing else runs on it |
 | The key does not open the repository | **Change the key** on the plan's page (Repositories): when the repository has a recovery key, it is opened with that one and gets a new key ([how](keys-and-recovery.md#while-a-key-changes-and-after)). Otherwise the key was changed outside QuickRest |
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |

@@ -4,6 +4,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- Commands for the terminal and for scripts, as root on the machine: `quickrest status`, `plans`, `storages`, `operations`, `log`, `backup`, `cancel`, `snapshots`, `ls`, `find`, `restore`, `check`, `verify`, `retention`, `prune` and `unlock`. They ask the service that runs, so what they start is in the same queue, history and audit log as the page's. A backup is waited for, and the exit code says how it went; `--json` prints the answer for a script. They work while the page cannot be reached. A restore only goes into a new folder, and whatever the page asks the password again for stays in the page. In a container: `docker exec quickrest quickrest status`. See [Command line](docs/reference/cli.md).
+
+### Changed
+
+- A command that `quickrest` does not know exits with 2, not 1, and `quickrest --help` lists those it knows.
+
 ## [0.3.11] - 2026-12-23
 
 ### Security

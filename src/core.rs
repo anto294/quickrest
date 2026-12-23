@@ -17,8 +17,9 @@ use crate::alerts::Notifier;
 use crate::api::{self, Parts};
 use crate::config::Roots;
 use crate::consts::{
-    CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_CONFIG,
-    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag, env_text,
+    CACHE_DIR, COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR,
+    RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag,
+    env_text,
 };
 use crate::engine::Engine;
 use crate::history::History;
@@ -36,6 +37,11 @@ use crate::vault::Vault;
 pub const MIN_RESTIC: (u32, u32) = (0, 17);
 /// The hours deletions wait when DELETE_DELAY_HOURS is set to something that is not a number.
 pub const FORCED_DELAY_FALLBACK: i64 = 24;
+/// How long the stop waits for a command of the command line that still wants its answer.
+const COMMANDS_STOP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The command line's socket as it is served: the task, its audit log and its path.
+type Commands = (tokio::task::JoinHandle<std::io::Result<()>>, Arc<api::AuditLog>, PathBuf);
 
 // ---------------------------
 //   Core
@@ -472,6 +478,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         server = Some((tokio::spawn(api::serve(listener, router, stop.clone())), audit));
         gateway.start();
     }
+    let commands = follow_commands(&core, &stop);
     stop.cancelled().await;
     if let Some(gateway) = &core.gateway {
         gateway.stop().await;
@@ -486,10 +493,46 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         let _ = task.await;
         audit.flush();
     }
+    if let Some((task, audit, path)) = commands {
+        // A command that still waits for an answer (a search) does not hold the stop.
+        let ended = task.abort_handle();
+        if tokio::time::timeout(COMMANDS_STOP, task).await.is_err() {
+            ended.abort();
+        }
+        audit.flush();
+        let _ = std::fs::remove_file(path);
+    }
     if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
         let _ = std::fs::remove_dir_all(folder);
     }
     Ok(())
+}
+
+// ---------------------------
+//   follow_commands
+// ---------------------------
+/// Answer the command line (cli/) on its own socket until stop: the task, its audit log and the
+/// socket. It needs no gateway, so the commands work where the page cannot start. Where the
+/// socket cannot be made (a CONFIG_DIR on a disk that takes none) the log says so, and the
+/// service goes on without the commands.
+fn follow_commands(core: &Core, stop: &CancellationToken) -> Option<Commands> {
+    let logs = &core.parts.logs;
+    match privsep::command_socket(&core.config_dir) {
+        Ok((listener, path)) => {
+            let (router, audit) = api::command_router(Arc::clone(&core.parts), nix::unistd::geteuid().as_raw());
+            Some((tokio::spawn(api::serve(listener, router, stop.clone())), audit, path))
+        }
+        Err(err) => {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!(
+                    "No commands from the command line: cannot listen on {}: {err}",
+                    core.config_dir.join(COMMAND_SOCKET).display()
+                ),
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -566,13 +609,20 @@ mod tests {
         assert_eq!(status, 200);
         let status: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status["protect"], true);
+        // The command line's own socket, in the configuration's folder: there while it serves.
+        let commands = config.join(COMMAND_SOCKET);
+        let (status, ..) = api::tests::call(&commands, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(status, 200);
+        let admin = [("x-quickrest-roles", "admin"), ("x-quickrest-reauth", "1")];
+        let (status, ..) = api::tests::call(&commands, "POST", "/api/v1/key/reveal", &admin, "{}").await;
+        assert_eq!(status, 403);
         stop.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(20), task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(!socket.exists());
+        assert!(!socket.exists() && !commands.exists());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
         let moved = "Storage \"Rest\": the login it showed, in an address or in an option, is kept among its secrets now";

@@ -162,8 +162,8 @@ Switching hides options, never resets them: nothing is lost.
   login, and forwards the requests of logged-in people to the core over a Unix socket.
 - The **engine** (`quickrest-engine`) is restic with rclone built in, started by the core for
   each run.
-- The same binary also has a **command line**: `quickrest config check`, `quickrest config
-  export`, `quickrest update`, `quickrest --version` (see [Command line](../reference/cli.md)).
+- The same binary also has a **command line**, for root on the machine: `quickrest status`,
+  `quickrest backup`, `quickrest restore` and others (see [Command line](../reference/cli.md)).
 
 **The environment sets the limits, not the page**: `BACKUP_ROOTS`, `RESTORE_ROOTS`,
 `RESTORE_INPLACE_ROOTS` and `REPO_ROOTS` say which folders the core may read and write. See

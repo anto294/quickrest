@@ -41,8 +41,9 @@ use tokio_util::sync::CancellationToken;
 use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
-    APPROVAL_NOTICE_PATH, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES, HEADER_USER,
-    REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
+    APPROVAL_NOTICE_PATH, COMMAND_CLIENT, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES,
+    HEADER_USER, REAUTH_PATTERN, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, STATE_IMPORT_PATH,
+    STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
 use crate::dashboard;
@@ -110,6 +111,8 @@ use self::system::{
     get_report, get_system, post_update_check, post_update_install,
 };
 
+/// What a command may do (command_router).
+const COMMAND_ROLES: &str = "operator,restorer";
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
 /// The ID of a repository, remote or plan in a path.
@@ -293,6 +296,8 @@ struct App {
     peers: Option<Arc<Vec<u32>>>,
     /// The audit log.
     audit: Arc<AuditLog>,
+    /// Whether this is the socket of the command line (command_router).
+    commands: bool,
 }
 
 // ---------------------------
@@ -369,6 +374,10 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
     {
         return error(403, "forbidden");
     }
+    let mut request = request;
+    if app.commands {
+        as_command(request.headers_mut());
+    }
     let path = request.uri().path().to_string();
     // The router decodes the path, REAUTH_PATHS does not: an escaped character could hide
     // a key path from the check. No path of the API holds one.
@@ -410,7 +419,6 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
             return error(403, "token_out_of_scope");
         }
     }
-    let mut request = request;
     request.extensions_mut().insert(caller);
     let method = request.method().clone();
     if method == Method::GET || method == Method::HEAD {
@@ -446,6 +454,23 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
     // this future is dropped wherever it waits. A change stopped there would be made by half,
     // and one already made would have no line in the audit log.
     tokio::spawn(work).await.unwrap_or_else(|_| error(500, "internal_error"))
+}
+
+// ---------------------------
+//   as_command
+// ---------------------------
+/// Make the headers those of a command, whatever came: the roles COMMAND_ROLES, no password
+/// given again, nobody's approval. Only who asked is kept, for the audit log.
+///
+/// So a command does what an operator and a restorer may do, and nothing that the page asks the
+/// password again for: the four eyes are the gateway's (approvals.rs), and a command does not
+/// pass there. Root can do all of it in other ways; what this keeps out is a mistake.
+fn as_command(headers: &mut HeaderMap) {
+    for name in [HEADER_REAUTH, HEADER_APPROVER, HEADER_PLANS] {
+        headers.remove(name);
+    }
+    headers.insert(HEADER_ROLES, HeaderValue::from_static(COMMAND_ROLES));
+    headers.insert(HEADER_CLIENT, HeaderValue::from_static(COMMAND_CLIENT));
 }
 
 // ---------------------------
@@ -517,11 +542,26 @@ fn header_name(headers: &HeaderMap, name: &str) -> String {
 // ---------------------------
 /// The core API; peers are the user IDs that may connect (None: anyone, as in the tests).
 pub fn router(parts: Arc<Parts>, peers: Option<Vec<u32>>) -> (Router, Arc<AuditLog>) {
+    routes(parts, peers, false)
+}
+
+// ---------------------------
+//   command_router
+// ---------------------------
+/// The core API for the command line (cli/), on a socket of its own: uid is the only user that
+/// may connect, and every request has the roles and the limits as_command gives it.
+pub fn command_router(parts: Arc<Parts>, uid: u32) -> (Router, Arc<AuditLog>) {
+    routes(parts, Some(vec![uid]), true)
+}
+
+/// The routes, for the gateway or for the command line.
+fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router, Arc<AuditLog>) {
     let audit = AuditLog::new(Arc::clone(&parts.logs));
     let app = App {
         parts,
         peers: peers.map(Arc::new),
         audit: Arc::clone(&audit),
+        commands,
     };
     let router = Router::new()
         .route("/healthz", get(|| async { "ok" }))

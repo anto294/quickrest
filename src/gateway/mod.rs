@@ -1373,6 +1373,14 @@ async fn core_request(
     request: hyper::Request<Full<Bytes>>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let stream = tokio::net::UnixStream::connect(socket).await.map_err(|err| err.to_string())?;
+    request_on(stream, request).await
+}
+
+/// Send one request to the core over a connection to one of its sockets (the command line's too).
+pub(crate) async fn request_on(
+    stream: tokio::net::UnixStream,
+    request: hyper::Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|err| err.to_string())?;
     tokio::spawn(connection);
     tokio::time::timeout(CORE_TIMEOUT, sender.send_request(request))

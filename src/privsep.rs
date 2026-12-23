@@ -19,12 +19,12 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use nix::unistd::{Gid, Uid, User, chown, geteuid, getuid};
 
-use crate::consts::{CORE_SOCKET_ENV, DEFAULT_WEB_USER, Env, WEB_DIR, WEB_DIR_ENV, env_text};
+use crate::consts::{COMMAND_SOCKET, CORE_SOCKET_ENV, DEFAULT_WEB_USER, Env, WEB_DIR, WEB_DIR_ENV, env_text};
 use crate::storage::write_atomic;
 
 /// The socket of the core, in its folder.
@@ -504,6 +504,33 @@ pub fn secure_socket(path: &Path, user: &WebUser) -> io::Result<()> {
 }
 
 // ---------------------------
+//   command_socket
+// ---------------------------
+/// Listen on COMMAND_SOCKET in config_dir, for the command line: only the user the core runs as
+/// may open it, never the gateway's (the caller checks who connects too).
+///
+/// It is in config_dir, and not beside the gateway's socket, because a service's /tmp is its own
+/// (PrivateTmp): a command started outside it would find nothing there. One left by a core that
+/// was killed is replaced; one another core still answers on is that core's, and stays.
+pub fn command_socket(config_dir: &Path) -> io::Result<(tokio::net::UnixListener, PathBuf)> {
+    let path = config_dir.join(COMMAND_SOCKET);
+    match fs::symlink_metadata(&path) {
+        Ok(info) if !info.file_type().is_socket() => {
+            return Err(io::Error::other("something that is not a socket is there"));
+        }
+        Ok(_) if std::os::unix::net::UnixStream::connect(&path).is_ok() => {
+            return Err(io::Error::other("another QuickRest answers there"));
+        }
+        Ok(_) => fs::remove_file(&path)?,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let listener = tokio::net::UnixListener::bind(&path)?;
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    Ok((listener, path))
+}
+
+// ---------------------------
 //   gateway_env
 // ---------------------------
 /// The environment of the gateway: GATEWAY_ENV, where to find the core and its folder, and the TLS pair to use.
@@ -723,6 +750,30 @@ mod tests {
                 gid: Some(65534)
             }
         ));
+    }
+
+    /// The command line's socket: its owner's alone, made anew over one left behind, and never
+    /// over anything else or one that answers.
+    #[tokio::test]
+    async fn the_socket_of_the_command_line() {
+        let dir = tempfile::tempdir().unwrap();
+        let (listener, path) = command_socket(dir.path()).unwrap();
+        assert_eq!((path.clone(), mode(&path)), (dir.path().join(COMMAND_SOCKET), 0o600));
+        assert!(
+            command_socket(dir.path())
+                .unwrap_err()
+                .to_string()
+                .contains("another QuickRest")
+        );
+        drop(listener);
+        assert!(path.exists(), "a core that was killed leaves it");
+        let (listener, _) = command_socket(dir.path()).unwrap();
+        drop(listener);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, "mine").unwrap();
+        assert!(command_socket(dir.path()).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "mine");
+        assert!(command_socket(&dir.path().join("none")).is_err());
     }
 
     #[test]

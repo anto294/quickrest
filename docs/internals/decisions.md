@@ -554,3 +554,19 @@ A plan has one address for its health check, and the services do not agree on wh
 There is no setting for the kind of service. It would be one more thing to choose, and a wrong choice would show only at the first backup that fails, when the monitor stays green.
 
 What the service is told is how the operation ended, whatever ended it: a hook after the backup, a disk that is not mounted, a plan that is no longer valid, a cancel. Only a backup stopped with QuickRest is not a failure: it goes on at the next start, and if it does not, the service warns by itself that nothing came.
+
+## The command line asks the service, on a socket of its own
+
+`quickrest backup` could have opened the repository itself. It would then have been a second way to do everything: a backup outside the queue, the limits per storage, the history, the notifications and the audit, running at the same time as the service's own. So a command is a request to the core that runs, with the page's API and the page's words, and does nothing when the service is down.
+
+**A second socket.** The gateway's is in a folder with a random name under `/tmp`, and with systemd's `PrivateTmp` a command started outside the service does not even see it. Its permissions are also the wrong ones: it is the gateway's user that may connect there. The command line's is in `CONFIG_DIR`, where the service, the container and the person all find it, with mode 0600 and the peer's user checked at each connection. The gateway's user is refused: a hole in the gateway must not find there a way around what the gateway's own socket asks of it. It is served with or without a gateway, so the commands work while the page cannot start. Where a file system takes no socket, the log says so and the service goes on.
+
+**The roles are the socket's, not the caller's.** The core believes the headers of the gateway, which has checked a login. On this socket nobody has: the core drops the headers that give a role, a password just checked or an approval, and puts the roles operator and restorer. Root can read `secrets.json` anyway, so this does not hold root back. It keeps a mistake in a script from deleting snapshots or showing a key, and it keeps four eyes true: the second person is asked by the gateway, and a command that could do what they approve would be the way around them. The name of who asked is taken as told (`SUDO_USER`), for the audit log only.
+
+**A backup that runs already is refused, not joined.** Waiting for it would be friendlier, and wrong: `dump-something && quickrest backup PLAN` would get a "done" from a backup that read the folder before the dump was there. The number of the one that runs is told instead, with exit code 1.
+
+**Restores only into a new folder.** Over files, the page shows first what would change and asks the password; a command has neither.
+
+**What is printed cannot act on the terminal.** The names of files come from the backups, and whoever makes a file chooses its name: an escape sequence in one would act on root's terminal. Control characters, line breaks and invisible formatting are written by escape, in the text and in the JSON (where the escape reads back as the same name).
+
+**No library for the arguments.** Sixteen commands and six options are a table and forty lines: not enough for one more dependency in a program that runs as root.

@@ -1,12 +1,13 @@
 //! Start quickrest: `quickrest` runs the core (as root), `quickrest gateway` the gateway (started by the core).
+//! Any other command is asked of the service that runs (cli/), or is one of the few done here.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 use std::process::ExitCode;
 use std::sync::Arc;
 
 use quickrest::consts::{Env, SOURCE_QUICKREST, VERSION, env_text};
 use quickrest::procs::LogBuffer;
-use quickrest::{core, gateway};
+use quickrest::{cli, core, gateway};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_util::sync::CancellationToken;
 
@@ -31,13 +32,20 @@ fn stop_on_signals() -> std::io::Result<CancellationToken> {
 // ---------------------------
 //   main
 // ---------------------------
-/// Run the core, or the gateway with the argument "gateway", until SIGTERM or SIGINT.
+/// Run the core, or the gateway with the argument "gateway", until SIGTERM or SIGINT; or a command.
 #[tokio::main]
 async fn main() -> ExitCode {
     // Everything written (configuration, secrets, history, the gateway's credentials) is its owner's alone.
     nix::sys::stat::umask(nix::sys::stat::Mode::from_bits_truncate(0o077));
     let env: Env = std::env::vars().collect();
-    let arguments: Vec<String> = std::env::args().skip(1).collect();
+    let arguments = match std::env::args_os().skip(1).map(std::ffi::OsString::into_string).collect() {
+        Ok(arguments) => arguments,
+        Err(argument) => {
+            eprintln!("quickrest: {} is not text in UTF-8", argument.display());
+            return ExitCode::from(cli::EXIT_USAGE);
+        }
+    };
+    let arguments: Vec<String> = arguments;
     let stop = match stop_on_signals() {
         Ok(stop) => stop,
         Err(err) => {
@@ -66,7 +74,7 @@ async fn main() -> ExitCode {
             println!("quickrest {}", *VERSION);
             Ok(())
         }
-        _ => Err("usage: quickrest [gateway | update | config check FILE | config export | --version]".to_string()),
+        _ => return ExitCode::from(command(&env, &arguments, &stop).await),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -78,17 +86,23 @@ async fn main() -> ExitCode {
 }
 
 // ---------------------------
+//   command
+// ---------------------------
+/// Run a command of the command line in this terminal: its exit code.
+async fn command(env: &Env, arguments: &[String], stop: &CancellationToken) -> u8 {
+    let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
+    let live = err.is_terminal();
+    let mut console = cli::Console::new(&mut out, &mut err, live);
+    cli::run(arguments, &cli::Service::of(env), &mut console, stop).await
+}
+
+// ---------------------------
 //   config_in_force
 // ---------------------------
-/// The configuration in force, read from config.json in CONFIG_DIR (the packages' folder
-/// when unset and it is there): empty when there is none yet.
+/// The configuration in force, read from config.json in CONFIG_DIR (cli::config_dir): empty
+/// when there is none yet.
 fn config_in_force(env: &Env) -> Result<quickrest::config::Config, String> {
-    let dir = match env_text(env, "CONFIG_DIR") {
-        "" if std::path::Path::new("/var/lib/quickrest/config.json").exists() => "/var/lib/quickrest".to_string(),
-        "" => quickrest::consts::DEFAULT_CONFIG_DIR.to_string(),
-        dir => dir.to_string(),
-    };
-    let path = std::path::Path::new(&dir).join(quickrest::consts::CONFIG_FILE);
+    let path = cli::config_dir(env).join(quickrest::consts::CONFIG_FILE);
     match quickrest::storage::read_small(&path, 64 * 1024 * 1024) {
         Ok(None) => Ok(quickrest::config::Config::default()),
         Ok(Some(raw)) => {

@@ -7,18 +7,49 @@
 /// separator, no space but the plain one, and no invisible formatting character (zero
 /// width, bidirectional overrides) that would make a name look like another.
 pub fn printable(text: &str) -> bool {
-    text.chars().all(|c| {
-        let code = u32::from(c);
-        !(c.is_control()
-            || (c.is_whitespace() && c != ' ')
-            || code == 0xAD
-            || (0x200B..=0x200F).contains(&code)
-            || (0x202A..=0x202E).contains(&code)
-            || (0x2060..=0x206F).contains(&code)
-            || code == 0xFEFF
-            || (0xFFF9..=0xFFFB).contains(&code)
-            || (0xE000..=0xF8FF).contains(&code))
-    })
+    text.chars().all(visible)
+}
+
+/// Whether one character can be shown (printable).
+fn visible(c: char) -> bool {
+    let code = u32::from(c);
+    !(c.is_control()
+        || (c.is_whitespace() && c != ' ')
+        || code == 0xAD
+        || (0x200B..=0x200F).contains(&code)
+        || (0x202A..=0x202E).contains(&code)
+        || (0x2060..=0x206F).contains(&code)
+        || code == 0xFEFF
+        || (0xFFF9..=0xFFFB).contains(&code)
+        || (0xE000..=0xF8FF).contains(&code))
+}
+
+// ---------------------------
+//   for_terminal
+// ---------------------------
+/// Text as a terminal may show it, on one line: whatever could act on it or mislead who reads
+/// (control characters, line breaks, invisible formatting) written by escape. A file name is
+/// chosen by whoever makes the file: one with an escape sequence in it would move the cursor of
+/// root's terminal, change its title or write over the lines above. The other spaces and the
+/// characters of private use, which file names do hold, do no harm and stay: a name shown can
+/// be copied into the next command.
+pub fn for_terminal(text: &str, escape: impl Fn(char) -> String) -> std::borrow::Cow<'_, str> {
+    let harmless = |c: char| {
+        let breaks = c.is_control() || matches!(c, '\u{2028}' | '\u{2029}');
+        visible(c) || (c.is_whitespace() && !breaks) || matches!(c, '\u{E000}'..='\u{F8FF}')
+    };
+    if text.chars().all(harmless) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut shown = String::with_capacity(text.len() + 8);
+    for c in text.chars() {
+        if harmless(c) {
+            shown.push(c);
+        } else {
+            shown.push_str(&escape(c));
+        }
+    }
+    std::borrow::Cow::Owned(shown)
 }
 
 // ---------------------------
@@ -90,6 +121,18 @@ pub fn name_of_header(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a terminal is shown: nothing that acts on it or misleads, and the rest as it is.
+    #[test]
+    fn terminals_get_no_sequence() {
+        let shown = |text: &str| for_terminal(text, |c| format!("<{:x}>", u32::from(c))).into_owned();
+        assert_eq!(
+            shown("a b/\u{e9}\u{a0}c\u{202f}d\u{f022}\u{1f600}"),
+            "a b/\u{e9}\u{a0}c\u{202f}d\u{f022}\u{1f600}"
+        );
+        assert_eq!(shown("a\u{1b}[2J\r\n\u{9b}m\u{7f}"), "a<1b>[2J<d><a><9b>m<7f>");
+        assert_eq!(shown("x\u{202e}y\u{200b}z\u{2028}"), "x<202e>y<200b>z<2028>");
+    }
 
     #[test]
     fn printable_texts() {

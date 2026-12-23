@@ -16,6 +16,7 @@ pub mod approvals;
 pub mod assets;
 pub mod auth;
 pub mod certs;
+pub mod cli;
 pub mod clock;
 pub mod config;
 pub mod console;
