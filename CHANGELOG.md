@@ -13,6 +13,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A command that `quickrest` does not know exits with 2, not 1, and `quickrest --help` lists those it knows.
 - `quickrest` typed alone in a terminal prints the help. It started a second QuickRest beside the one that runs, with an empty configuration of its own in `/config`. Started by systemd, in a container or with `CONFIG_DIR` set, it is the service as before.
 
+### Fixed
+
+- The lines of the log had their numbers from 0 at each start. A script that asks for those newer than the last it has (`GET /api/v1/logs?since=`), or the **Log** tab of a page open on a QuickRest without a login, saw nothing of a new start until it had more lines than the one before. The numbers now go on from one start to the next.
+
 ## [0.3.11] - 2026-12-23
 
 ### Security

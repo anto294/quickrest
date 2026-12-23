@@ -186,7 +186,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/operations/{op}` | V | one operation, with its progress and log |
 | `POST /api/v1/operations/{op}/cancel` | O | stop it |
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
-| `GET /api/v1/logs` | V | the log |
+| `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |
 | `GET /api/v1/deletions` | V | deletions waiting |
 | `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted |
 

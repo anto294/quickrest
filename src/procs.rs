@@ -217,11 +217,18 @@ impl LogBuffer {
     }
 
     /// The buffer of the core: LOG_BUFFER_LINES lines, echoed to stdout and to file, if any.
+    ///
+    /// Its lines are numbered from the milliseconds of the clock, not from 0: who follows the log
+    /// asks for what is newer than the last line it has, and the lines of a core that started
+    /// again are newer than those of the one before.
     pub fn standard(file: Option<PathBuf>) -> Arc<Self> {
-        Self::with_file(LOG_BUFFER_LINES, true, file)
+        let logs = Self::with_file(LOG_BUFFER_LINES, true, file);
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        lock(&logs.inner).1 = since.map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0));
+        logs
     }
 
-    /// Number of the newest line, 0 before the first.
+    /// Number of the newest line; before the first, the one the numbers start after.
     pub fn last_seq(&self) -> u64 {
         lock(&self.inner).1
     }
@@ -765,6 +772,22 @@ mod tests {
         logs.add(crate::consts::SOURCE_AUDIT, "PUT /x: 200 ");
         let got: Vec<String> = sent.try_iter().map(|line| line.text).collect();
         assert_eq!(got, vec!["PUT /x: 200"]);
+    }
+
+    /// Who follows the log of a core that starts again misses no line of the new one.
+    #[test]
+    fn the_numbers_of_the_lines_go_on_after_a_restart() {
+        let before = LogBuffer::standard(None);
+        for n in 0..5 {
+            before.add("x", &format!("line {n}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let after = LogBuffer::standard(None);
+        after.add("x", "started again");
+        let newer: Vec<String> = after.since(before.last_seq()).into_iter().map(|l| l.text).collect();
+        assert_eq!(newer, ["started again"]);
+        // A page reads the number as JavaScript does: whole up to 2^53.
+        assert!(after.last_seq() < 1 << 53);
     }
 
     #[test]
