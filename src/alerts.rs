@@ -232,9 +232,9 @@ fn retry_now(waiting: &mut VecDeque<Late>) {
 /// What makes a backup fail at night often keeps its notification from going too: the network
 /// is down. So one that could not be sent waits and is tried again (again: TRY_AGAIN), at once
 /// when another goes through, for as long as give_up (GIVE_UP_AFTER), and says that it is late.
-/// Not one that never can be (an address that is not allowed). It goes where notifications go
-/// by then (goes): to an address put right meanwhile, never to one that was taken away. They
-/// wait in memory: a stop loses them, and the log says so.
+/// Not one that never can be (an address that is not allowed), nor one that may have arrived.
+/// It goes where notifications go by then (goes): to an address put right meanwhile, never to
+/// one that was taken away. They wait in memory: a stop loses them, and the log says so.
 async fn deliver(
     mut receiver: mpsc::Receiver<Message>,
     send: impl AsyncFn(&Target, &str, bool) -> Result<(), NotifyError>,

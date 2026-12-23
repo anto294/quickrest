@@ -595,6 +595,7 @@
   "error.not_text": "Text expected.",
   "error.notify_address_forbidden": "This address is not allowed (local network).",
   "error.notify_failed": "The notification could not be sent.",
+  "error.notify_unanswered": "The service was given the message and did not say in time what came of it. It may have arrived all the same.",
   "error.notify_unset": "No notification address is set.",
   "error.number_range": "Between {min} and {max}.",
   "error.operations_running": "Wait until no operation is queued or running.",

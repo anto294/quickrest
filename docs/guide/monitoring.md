@@ -121,7 +121,8 @@ What is notified:
 A notification that cannot be sent (the network is down, the service does not answer) is tried
 again for a day, after 1, 5, 15 and 30 minutes and then every hour, and says that it is late. It
 goes where the settings say by then: nowhere, when notifications were turned off meanwhile. A
-restart of QuickRest loses those that wait. For the case where nothing leaves the machine for
+restart of QuickRest loses those that wait. One that the service was given, without an answer in
+time, is not sent again: it may have arrived. For the case where nothing leaves the machine for
 long, let a service that expects a sign of life tell you: [health check pings](#health-check-pings).
 
 Each notification starts with the install's name when one is set (Settings → General →
