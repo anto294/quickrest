@@ -1211,6 +1211,21 @@ async fn restores_over_the_files_in_place() {
             .into_iter()
             .any(|e| e.file_name().to_string_lossy().starts_with("new.txt.before-restore-"))
     );
+    // Two files, the second with a name too long for the one it would be kept under:
+    // nothing is restored, and the first is back in its place.
+    let long = docs.join("n".repeat(240));
+    std::fs::write(&long, "long").unwrap();
+    std::fs::write(docs.join("first.txt"), "of today").unwrap();
+    let both = ask(
+        json!([docs.join("first.txt"), long]),
+        json!({"existing": "replace", "keep_current": true}),
+    );
+    let op = run(&engine, RESTORE, &repo, None, both).await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_keep_failed"), "{:?}", op.with_log());
+    assert_eq!(read("first.txt"), "of today");
+    assert!(op.row().summary.is_none_or(|summary| summary.get("kept").is_none()));
+    std::fs::remove_file(&long).unwrap();
+    std::fs::remove_file(docs.join("first.txt")).unwrap();
     // Into a folder chosen, straight into it, over what it holds.
     let folder = dir.path().join("inplace/back/here");
     std::fs::create_dir_all(&folder).unwrap();

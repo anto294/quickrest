@@ -445,25 +445,32 @@ impl Engine {
         // Set aside last, once nothing is left to wait for: the file is away from its place
         // only while restic writes the one of the backup.
         let mut kept: Vec<(String, String)> = Vec::new();
+        let mut refused = None;
         if request.keep_current {
             let (wanted, roots) = (request.paths.clone(), self.store.roots.inplace.clone());
             let stamp = crate::clock::utc_text("%Y%m%dT%H%M%SZ", 0);
-            kept = tokio::task::spawn_blocking(move || {
+            (kept, refused) = tokio::task::spawn_blocking(move || {
                 let mut kept = Vec::new();
                 for path in wanted {
-                    if let Some(aside) = paths::set_aside(&path, &stamp, &roots)? {
-                        kept.push((path, aside));
+                    match paths::set_aside(&path, &stamp, &roots) {
+                        Ok(Some(aside)) => kept.push((path, aside)),
+                        Ok(None) => {}
+                        // Those set aside already are told too: they go back to their place.
+                        Err(err) => return (kept, Some(err)),
                     }
                 }
-                Ok::<_, paths::PathError>(kept)
+                (kept, None)
             })
             .await
-            .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
+            .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
             for (_, aside) in &kept {
                 self.log(op, &format!("The file in place is kept as {aside}"), SOURCE_RESTIC);
             }
         }
-        let result = self.restore_restic(op, request, repo, target, &runs).await;
+        let result = match refused {
+            Some(err) => Err(err.into()),
+            None => self.restore_restic(op, request, repo, target, &runs).await,
+        };
         // A restore that failed and left nothing where a file was set aside: the file goes
         // back to its place (never over what restic wrote).
         if result.is_err() && !kept.is_empty() {
