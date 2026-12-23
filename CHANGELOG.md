@@ -4,6 +4,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Security
+
+- **The password of a login could end up in the page's address.** Pressing **Log in** or Enter in the moment before the login page had heard from the server which login it has, on a slow line or on a busy machine, made the browser send the form by itself: the address became `/login?username=…&password=…` and the login page came back empty, without a word. Such an address stays in the browser's history, and in the log of a reverse proxy if there is one; QuickRest does not write it in its own. The login now waits for the server and goes on, and the browser is told never to send a form by itself. It was so in every version. If the login page ever came back empty when you logged in, look for `password=` in that log and in the browser's history, delete it there and change the password.
+
 ### Added
 
 - Commands for the terminal and for scripts, as root on the machine: `quickrest status`, `plans`, `storages`, `operations`, `log`, `calendar`, `report` and `system`; `backup` and `cancel`; `snapshots`, `ls`, `find`, `diff`, `cat`, `restore` and `pin`; `test`, `test-storage`, `check`, `verify`, `size`, `retention`, `deletions`, `keep`, `prune` and `unlock`. They ask the service that runs, so what they start is in the same queue, history and audit log as the page's. A backup is waited for, and the exit code says how it went; `--json` prints the answer for a script. They work while the page cannot be reached. `cat` writes a file of a backup to standard output, for a pipe or another file. A restore only goes into a new folder (`--preview` says first what it would write, and whether there is room), and whatever the page asks the password again for stays in the page. In a container: `docker exec quickrest quickrest status`. See [Command line](docs/reference/cli.md).

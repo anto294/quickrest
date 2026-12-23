@@ -1515,6 +1515,68 @@ test("a request that waits for another admin stays in sight when its dialog clos
   await expect(waiting).toHaveCount(0);
 });
 
+for (const how of ["the button", "Enter"]) {
+  test(`a login sent before the page is ready waits for it, and its password is in no address: ${how}`, async ({ page }) => {
+    /** @type {string[]} */
+    const opened = [];
+    page.on("request", (request) => {
+      if (request.isNavigationRequest()) opened.push(request.url());
+    });
+    /** @type {() => void} */
+    let answer = () => {};
+    const late = new Promise((done) => {
+      answer = () => done(undefined);
+    });
+    await page.route("**/api/v1/auth", async (route) => {
+      await late;
+      await route.continue();
+    });
+    await page.goto("/login");
+    await page.getByLabel("Username").fill("e2e");
+    const password = page.getByLabel("Password", { exact: true });
+    await password.fill("e2e-password-123");
+    if (how === "Enter") await password.press("Enter");
+    else await page.getByRole("button", { name: "Log in" }).click();
+    await expect(page.locator("#login-button")).toBeDisabled();
+    answer();
+    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    expect(opened.map((address) => new URL(address).search)).toEqual(["", ""]);
+  });
+}
+
+test("what was typed before the page asks for the first setup is not sent", async ({ page }) => {
+  /** @type {string[]} */
+  const sent = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST") sent.push(request.url());
+  });
+  await page.route("**/api/v1/auth", async (route) => {
+    await page.locator("#login-button:disabled").waitFor();
+    await route.fulfill({ json: { enabled: false } });
+  });
+  await page.goto("/login");
+  await page.getByLabel("Password", { exact: true }).fill("e2e-password-123");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByLabel("Setup code")).toBeFocused();
+  await expect(page.getByRole("button", { name: "Create", exact: true })).toBeEnabled();
+  expect(sent).toEqual([]);
+});
+
+test("a login page whose script did not come sends nothing by itself", async ({ page }) => {
+  await page.route("**/static/login.js", (route) => route.abort());
+  await page.goto("/login");
+  // What the browser refuses to do; asked once, before: after a form it did not send, Chrome's
+  // driver waits for the page that form would have opened.
+  const refused = page.evaluate(() => new Promise((done) => {
+    document.addEventListener("securitypolicyviolation", (event) => done(event.effectiveDirective));
+  }));
+  await page.locator('input[name="username"]').fill("e2e");
+  await page.locator('input[name="password"]').fill("e2e-password-123");
+  await page.keyboard.press("Enter");
+  expect(await refused).toBe("form-action");
+  expect(new URL(page.url()).search).toBe("");
+});
+
 test("the first setup says how long a password may be", async ({ page }) => {
   // The answers of an install without an account, whose setup refuses a short password.
   await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
