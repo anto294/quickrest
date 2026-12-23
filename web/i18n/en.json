@@ -801,7 +801,7 @@
   "help.secret_keep": "Write only: empty keeps the saved value.",
   "hint.certificate": "The server's certificate is not trusted: trust it in the storage's Certificate, or check its name and date.",
   "hint.key": "The key does not open the repository: check the plan's key, or the global key.",
-  "hint.locked": "The repository is locked by a run that did not end: unlock it once nothing else runs on it.",
+  "hint.locked": "The repository is locked by a run that did not end. Such a lock goes by itself after 30 minutes; to go on now, unlock it once nothing else runs on it.",
   "hint.no_space": "The storage is full: free some room, or prune the repository.",
   "hint.permission": "Permission refused: check the rights of the login on the storage, or of QuickRest on the folders.",
   "hint.unreachable": "The server did not answer: check that it is on and reachable from this machine, then test the storage.",

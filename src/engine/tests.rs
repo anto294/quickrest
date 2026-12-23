@@ -1,6 +1,6 @@
 use super::*;
 use crate::rclone::tests::fake_rclone_reading;
-use crate::restic::tests::fake_restic;
+use crate::restic::tests::{fake_restic, leave_lock};
 use crate::store::tests::{local_storage, plan_on, store_in};
 use std::os::unix::fs::PermissionsExt;
 
@@ -1949,6 +1949,35 @@ async fn retries_and_cancels() {
         engine.submit(PRUNE, &repo, None, "manual", Value::Null).await,
         Err(SubmitError::ShuttingDown)
     ));
+}
+
+/// A power cut during an operation leaves restic's lock in the repository. The next backups
+/// take it away by themselves once it is surely of a run that is no more, and say so; until
+/// then the backup fails, and the lock stays.
+#[tokio::test]
+async fn a_backup_gets_past_a_lock_left_by_a_power_cut() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let at = std::path::PathBuf::from(
+        &engine
+            .store
+            .target(engine.store.config().repo(&repo).unwrap(), None)
+            .unwrap()
+            .url,
+    );
+    let young = leave_lock(&at, 'a', 10);
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("repo_locked"), "{:?}", op.with_log());
+    assert!(young.exists());
+    let old = leave_lock(&at, 'a', 45);
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!old.exists());
+    let log = op.with_log()["log"].to_string();
+    assert!(log.contains("The lock was left by a run that did not end"), "{log}");
 }
 
 /// An operation waiting for its repository holds no place of the storage: with one place

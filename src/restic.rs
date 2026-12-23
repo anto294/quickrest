@@ -15,6 +15,10 @@
 //! Exit codes of restic (0.17 and later): 0 done, 1 failed, 3 a backup that could not read
 //! every file (the snapshot exists, incomplete), 10 no repository at that address, 11 the
 //! lock could not be taken, 12 wrong password, 130 interrupted.
+//!
+//! A run that is killed (a power cut) leaves its lock in the repository, and restic does not
+//! take it away by itself: every later run would end with 11. So a run that ends with 11 has
+//! the locks looked at, and goes once more without them when they were left (Restic::after).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
@@ -43,6 +47,14 @@ pub const EXIT_LOCKED: i32 = 11;
 pub const EXIT_WRONG_PASSWORD: i32 = 12;
 /// How long restic waits for a lock held by another run before it gives up.
 const RETRY_LOCK: &str = "5m";
+/// A lock older than this belongs to a run that is no more: restic's own measure (a run writes
+/// its lock anew every 5 minutes, and stops by itself when it cannot).
+const STALE_LOCK: jiff::SignedDuration = jiff::SignedDuration::from_mins(30);
+/// Waited besides RETRY_LOCK before the locks are looked at again: a live run writes its lock anew
+/// every 5 minutes too, and on a slow storage the new one takes a moment to be there.
+const LOCK_MARGIN: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+/// With more locks than this in a repository none is looked at: each takes a run of restic.
+const STALE_LOCKS: usize = 50;
 /// The lines of stderr kept for the error message and the history.
 const STDERR_LINES: usize = 40;
 /// One line of restic is at most this long (ls of a file with a very long name).
@@ -56,6 +68,8 @@ const SCAN_UNREADABLE: usize = 20;
 
 /// A snapshot ID as restic writes it (short or long), or "latest".
 static SNAPSHOT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^(?:[0-9a-f]{8,64}|latest)$").expect("a valid pattern"));
+/// The name of a lock in a repository, as restic list writes it.
+static LOCK_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-f]{64}$").expect("a valid pattern"));
 /// user:password@ in an address restic prints back (rest:https://user:pass@host/).
 static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/@\s]+@").expect("a valid pattern"));
 
@@ -217,6 +231,19 @@ impl Target {
             .chain(self.env.values().cloned())
             .collect()
     }
+}
+
+// ---------------------------
+//   After
+// ---------------------------
+/// What comes after a run that may have been stopped by a lock (Restic::after).
+enum After {
+    /// Nothing: how it ended stands.
+    Stop,
+    /// The run once more, then another look at the locks.
+    Again,
+    /// The locks are gone: the run for the last time.
+    Last,
 }
 
 // ---------------------------
@@ -534,17 +561,30 @@ impl Restic {
         input: Vec<u8>,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (mut running, redact) = self
-            .spawn_with(target, args, None, true, Path::new("/"), None)
-            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
-        let mut stdin = running.child().stdin.take().expect("piped");
-        // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
-        let writer = tokio::spawn(async move {
-            let _ = stdin.write_all(&input).await;
-        });
-        let outcome = self.run_spawned(running, redact, None, None, true, cancel).await;
-        writer.abort();
-        outcome
+        let input: Arc<[u8]> = input.into();
+        let (mut seen, mut last) = (Vec::new(), false);
+        loop {
+            let (mut running, redact) = self
+                .spawn_with(target, args, None, true, Path::new("/"), None)
+                .map_err(|err| not_started(&err, false))?;
+            let mut stdin = running.child().stdin.take().expect("piped");
+            let input = Arc::clone(&input);
+            // A restic that stops reading closes the pipe: the write fails, and its exit code tells why.
+            let writer = tokio::spawn(async move {
+                let _ = stdin.write_all(&input).await;
+            });
+            let outcome = self.run_spawned(running, redact, None, None, true, cancel).await;
+            writer.abort();
+            let outcome = outcome?;
+            if last {
+                return Ok(outcome);
+            }
+            match self.after(&outcome, target, None, None, &mut seen, cancel).await? {
+                After::Stop => return Ok(outcome),
+                After::Again => {}
+                After::Last => last = true,
+            }
+        }
     }
 
     /// Run restic to its end. Each JSON object of stdout goes to on_json, any other line (redacted) to on_text.
@@ -563,10 +603,9 @@ impl Restic {
         keep_stdout: bool,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (running, redact) = self
-            .spawn(target, args, source)
-            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
-        self.run_spawned(running, redact, on_json, on_text, keep_stdout, cancel).await
+        let root = Path::new("/");
+        self.run_at(root, target, args, on_json, on_text, source, None, keep_stdout, cancel)
+            .await
     }
 
     /// Run restic in folder dir, like run (stdout not kept, no source): a backup of "." there
@@ -580,10 +619,8 @@ impl Restic {
         on_text: Option<OnText<'_>>,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (running, redact) = self
-            .spawn_with(target, args, None, false, dir, None)
-            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
-        self.run_spawned(running, redact, on_json, on_text, false, cancel).await
+        self.run_at(dir, target, args, on_json, on_text, None, None, false, cancel)
+            .await
     }
 
     /// Run restic like run (stdout not kept, no source) in a mount namespace of its own where
@@ -597,24 +634,173 @@ impl Restic {
         binds: &crate::fssnap::Binds,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
-        let (running, redact) = self
-            .spawn_with(target, args, None, false, Path::new("/"), Some(binds))
-            .map_err(|err| {
-                // The namespace found another folder where a snapshot was (fssnap::Binds).
-                let text = if err.raw_os_error() == Some(nix::libc::ESTALE) {
-                    "a snapshot is no longer the folder that was made: something else was put at its name".to_string()
-                } else {
-                    format!("cannot start restic: {err}")
-                };
-                ResticError::new(&text, "snapshot_failed")
-            })?;
-        self.run_spawned(running, redact, on_json, on_text, false, cancel).await
+        let root = Path::new("/");
+        self.run_at(root, target, args, on_json, on_text, None, Some(binds), false, cancel)
+            .await
+    }
+
+    /// What run, run_in and run_bound do: restic to its end, and once more when all that
+    /// stopped it were locks left by runs that are no more.
+    // The parts of a run of restic: all needed, none worth a struct.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_at(
+        &self,
+        dir: &Path,
+        target: &Target,
+        args: &[String],
+        mut on_json: Option<OnJson<'_>>,
+        mut on_text: Option<OnText<'_>>,
+        source: Option<&Target>,
+        binds: Option<&crate::fssnap::Binds>,
+        keep_stdout: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut seen, mut last) = (Vec::new(), false);
+        loop {
+            let (running, redact) = self
+                .spawn_with(target, args, source, false, dir, binds)
+                .map_err(|err| not_started(&err, binds.is_some()))?;
+            let json = on_json.as_mut().map(|call| &mut **call as OnJson<'_>);
+            let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
+            let outcome = self.run_spawned(running, redact, json, text, keep_stdout, cancel).await?;
+            if last {
+                return Ok(outcome);
+            }
+            let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
+            match self.after(&outcome, target, source, text, &mut seen, cancel).await? {
+                After::Stop => return Ok(outcome),
+                After::Again => {}
+                After::Last => last = true,
+            }
+        }
+    }
+
+    /// What comes after a run: nothing, unless it could not take the lock (11). Then, when every
+    /// lock of the repository (and of the source) is old, the run goes again after LOCK_MARGIN,
+    /// and waits RETRY_LOCK more; and when the locks are still the same after it, they were left by runs
+    /// that are no more: they are removed (restic unlock), and the run goes for the last time.
+    /// Not at the first look: the age is told by the clock of the machine that wrote the lock,
+    /// and by this one's, and either may be wrong by hours. A live run writes its lock anew,
+    /// under another name, in those minutes, whatever its clock says. seen: the locks of the
+    /// look before. Each step is said to on_text.
+    async fn after(
+        &self,
+        outcome: &Outcome,
+        target: &Target,
+        source: Option<&Target>,
+        on_text: Option<OnText<'_>>,
+        seen: &mut Vec<String>,
+        cancel: &CancellationToken,
+    ) -> Result<After, ResticError> {
+        if outcome.exit_code != EXIT_LOCKED {
+            return Ok(After::Stop);
+        }
+        let mut found = Vec::new();
+        for repo in std::iter::once(target).chain(source) {
+            match self.old_locks(repo, cancel).await? {
+                Some(names) if names.is_empty() => {}
+                Some(names) => found.push((repo, names)),
+                None => return Ok(After::Stop),
+            }
+        }
+        let names: Vec<String> = found.iter().flat_map(|(_, names)| names.clone()).collect();
+        let tell = |text: &str| {
+            if let Some(on_text) = on_text {
+                on_text(text);
+            }
+        };
+        if names.is_empty() {
+            return Ok(After::Stop);
+        }
+        if seen.is_empty() {
+            *seen = names;
+            tell("The lock is over 30 minutes old: waiting 6 minutes more, to see that no live run renews it");
+            return tokio::select! {
+                () = cancel.cancelled() => Err(ResticError::cancelled()),
+                () = tokio::time::sleep(LOCK_MARGIN) => Ok(After::Again),
+            };
+        }
+        if !names.iter().all(|name| seen.contains(name)) {
+            return Ok(After::Stop);
+        }
+        for (repo, _) in found {
+            if self.look(repo, &["unlock"], cancel).await?.exit_code != EXIT_OK {
+                return Ok(After::Stop);
+            }
+        }
+        tell("The lock was left by a run that did not end, over 30 minutes ago: removed, trying again");
+        Ok(After::Last)
+    }
+
+    /// The names of the locks of a repository when all of them are older than STALE_LOCK (none
+    /// when it has no lock that counts); None when one is not, or they cannot be read. One lock
+    /// that is younger and none is touched: restic would remove it too if its process were not
+    /// found here, which says little of a run on another machine of the same name, and it looks
+    /// for the process by sending it a SIGHUP, which after a restart may reach another program
+    /// that has the same number now.
+    async fn old_locks(&self, target: &Target, cancel: &CancellationToken) -> Result<Option<Vec<String>>, ResticError> {
+        let listed = self.look(target, &["list", "locks", "--no-lock"], cancel).await?;
+        let names = listed
+            .stdout
+            .split(|byte| *byte == b'\n')
+            .filter_map(|line| std::str::from_utf8(line).ok());
+        let names: Vec<String> = names.filter(|name| LOCK_ID.is_match(name)).map(str::to_string).collect();
+        if listed.exit_code != EXIT_OK || names.len() > STALE_LOCKS {
+            return Ok(None);
+        }
+        let mut unread = 0;
+        for name in &names {
+            let read = self.look(target, &["cat", "lock", name, "--no-lock"], cancel).await?;
+            match lock_time(&read) {
+                Some(time) if jiff::Timestamp::now().duration_since(time) > STALE_LOCK => {}
+                Some(_) => return Ok(None),
+                // Broken (a file left empty), and restic takes no account of it; or gone, written
+                // anew by a live run: then the look after this one finds another name.
+                None => unread += 1,
+            }
+        }
+        // None that counts: what is not removed is not looked for again either.
+        Ok(Some(if unread == names.len() { Vec::new() } else { names }))
+    }
+
+    /// Run a short command about the locks, its stdout kept: never run again, whatever it says.
+    async fn look(&self, target: &Target, args: &[&str], cancel: &CancellationToken) -> Result<Outcome, ResticError> {
+        let args: Vec<String> = args.iter().map(|arg| (*arg).to_string()).collect();
+        let (running, redact) = self.spawn(target, &args, None).map_err(|err| not_started(&err, false))?;
+        self.run_spawned(running, redact, None, None, true, cancel).await
     }
 
     /// Run restic like run (stdout not kept, no source) with what dump writes on its stdin
     /// (backup --stdin). stdin is closed only after a dump that ended well; when the dump
     /// fails restic is stopped first, so it saves nothing, and the dump's error is given.
     pub async fn run_fed(
+        &self,
+        target: &Target,
+        args: &[String],
+        mut on_json: Option<OnJson<'_>>,
+        mut on_text: Option<OnText<'_>>,
+        dump: &crate::dbdump::Command,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ResticError> {
+        let (mut seen, mut last) = (Vec::new(), false);
+        loop {
+            let json = on_json.as_mut().map(|call| &mut **call as OnJson<'_>);
+            let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
+            let outcome = self.feed(target, args, json, text, dump, cancel).await?;
+            if last {
+                return Ok(outcome);
+            }
+            let text = on_text.as_mut().map(|call| &mut **call as OnText<'_>);
+            match self.after(&outcome, target, None, text, &mut seen, cancel).await? {
+                After::Stop => return Ok(outcome),
+                After::Again => {}
+                After::Last => last = true,
+            }
+        }
+    }
+
+    /// One run of run_fed.
+    async fn feed(
         &self,
         target: &Target,
         args: &[String],
@@ -625,7 +811,7 @@ impl Restic {
     ) -> Result<Outcome, ResticError> {
         let (mut running, redact) = self
             .spawn_with(target, args, None, true, Path::new("/"), None)
-            .map_err(|err| ResticError::new(&format!("cannot run restic: {err}"), "restic_missing"))?;
+            .map_err(|err| not_started(&err, false))?;
         let stdin = running.child().stdin.take().expect("piped");
         let abort = cancel.child_token();
         let stop = abort.clone();
@@ -881,6 +1067,31 @@ impl Restic {
 }
 
 // ---------------------------
+//   not_started
+// ---------------------------
+/// The error of a restic that could not be started; bound: it was to run over snapshots.
+fn not_started(err: &std::io::Error, bound: bool) -> ResticError {
+    if !bound {
+        return ResticError::new(&format!("cannot run restic: {err}"), "restic_missing");
+    }
+    // The namespace found another folder where a snapshot was (fssnap::Binds).
+    if err.raw_os_error() == Some(nix::libc::ESTALE) {
+        let text = "a snapshot is no longer the folder that was made: something else was put at its name";
+        return ResticError::new(text, "snapshot_failed");
+    }
+    ResticError::new(&format!("cannot start restic: {err}"), "snapshot_failed")
+}
+
+// ---------------------------
+//   lock_time
+// ---------------------------
+/// When a lock was last written, from what restic cat lock answered; None when it could not be read.
+fn lock_time(read: &Outcome) -> Option<jiff::Timestamp> {
+    let lock: Value = serde_json::from_slice(&read.stdout).ok()?;
+    lock.get("time")?.as_str()?.parse().ok()
+}
+
+// ---------------------------
 //   read_part
 // ---------------------------
 /// The next line of stdout, or (keeping it whole) the next chunk appended to output.
@@ -1099,6 +1310,111 @@ pub mod tests {
             failed.error_text(),
             "unable to open the cache\nFatal: wrong password or no key found\n{\"message_type\":\"error\",\"item\":\"/x\"}\n{not json"
         );
+    }
+
+    /// Put a lock in a repository of the fake, last written minutes ago; its file.
+    pub fn leave_lock(repo: &std::path::Path, name: char, minutes: i64) -> std::path::PathBuf {
+        let time = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(minutes);
+        let file = repo.join("locks").join(name.to_string().repeat(64));
+        std::fs::create_dir_all(repo.join("locks")).unwrap();
+        let lock = serde_json::json!({"time": time.to_string(), "exclusive": true, "hostname": "box", "pid": 4321});
+        std::fs::write(&file, lock.to_string()).unwrap();
+        file
+    }
+
+    /// The locks of runs that are no more (over half an hour old) are removed, and what met them
+    /// runs once more, however restic is run. A lock that may be of a live run stays, and with it
+    /// every other: restic's unlock is not even called.
+    #[tokio::test]
+    async fn locks_left_behind_are_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, log) = fake_restic(dir.path());
+        let (at, other) = (dir.path().join("repo"), dir.path().join("other"));
+        let (repo, from) = (target(&at.to_string_lossy()), target(&other.to_string_lossy()));
+        let never = CancellationToken::new();
+        let words = |line: &str| line.split(' ').map(str::to_string).collect::<Vec<_>>();
+        let unlocks = || log.lock().unwrap().iter().filter(|l| l.ends_with(" unlock")).count();
+        for made in [&repo, &from] {
+            let init = restic.run(made, &words("init"), None, None, None, false, &never).await;
+            assert_eq!(init.unwrap().exit_code, EXIT_OK);
+        }
+
+        // Read, with a broken lock beside it (restic takes no account of one), and told.
+        let left = leave_lock(&at, 'a', 31);
+        std::fs::write(at.join("locks").join("b".repeat(64)), "").unwrap();
+        let mut told = Vec::new();
+        let mut on_text = |text: &str| told.push((text.to_string(), std::time::Instant::now()));
+        let outcome = restic
+            .run(&repo, &words("snapshots"), None, Some(&mut on_text), None, true, &never)
+            .await
+            .unwrap();
+        assert_eq!(outcome.exit_code, EXIT_OK, "{}", outcome.error_text());
+        assert!(!left.exists());
+        // Looked at twice, with the wait of a run and a margin between: the clock that dated it
+        // may be wrong.
+        let steps: Vec<_> = told.iter().filter(|(line, _)| line.starts_with("The lock ")).collect();
+        assert_eq!(steps.len(), 2, "{told:?}");
+        assert!(steps[0].0.contains("waiting 6 minutes more") && steps[1].0.contains("removed, trying again"));
+        assert!(steps[1].1 - steps[0].1 >= LOCK_MARGIN);
+        assert_eq!(log.lock().unwrap().iter().filter(|l| l.ends_with(" snapshots")).count(), 3);
+        assert_eq!(unlocks(), 1);
+        // What is given on stdin is given again, whole.
+        leave_lock(&at, 'a', 600);
+        let args = words("backup --json --stdin --stdin-filename=x.json");
+        let outcome = restic.run_input(&repo, &args, b"{}".to_vec(), &never).await.unwrap();
+        assert_eq!(outcome.exit_code, EXIT_OK, "{}", outcome.error_text());
+        assert!(String::from_utf8_lossy(&outcome.stdout).contains("\"data_added\": 2,"));
+        // A copy: the lock may be in the repository copied from.
+        leave_lock(&other, 'c', 31);
+        let copied = restic.run(&repo, &words("copy"), None, None, Some(&from), true, &never).await;
+        assert_eq!(copied.unwrap().exit_code, EXIT_OK);
+        assert_eq!(unlocks(), 3);
+
+        // Stopped while it waits for the second look: it ends there, and the lock stays.
+        let (left, stop) = (leave_lock(&at, 'a', 31), CancellationToken::new());
+        let mut on_text = |text: &str| {
+            if text.contains("waiting 6 minutes more") {
+                stop.cancel();
+            }
+        };
+        let stopped = restic
+            .run(&repo, &words("snapshots"), None, Some(&mut on_text), None, true, &stop)
+            .await;
+        assert_eq!(stopped.unwrap_err().code, "cancelled");
+        assert!(left.exists() && unlocks() == 3);
+
+        // A run that is alive, or may be: nothing is removed, not even what is old.
+        let (old, young) = (leave_lock(&at, 'a', 600), leave_lock(&at, 'd', 29));
+        let err = restic.json(&repo, &["snapshots"], &never).await.unwrap_err();
+        assert_eq!(err.code, "repo_locked");
+        assert!(old.exists() && young.exists());
+        assert_eq!(unlocks(), 3);
+        std::fs::remove_file(young).unwrap();
+        // One that its run writes anew while it is looked at.
+        let renewed = leave_lock(&at, 'e', 31);
+        let mut lock: Value = serde_json::from_slice(&std::fs::read(&renewed).unwrap()).unwrap();
+        lock["renewed_as"] = Value::from("f".repeat(64));
+        std::fs::write(&renewed, lock.to_string()).unwrap();
+        let err = restic.json(&repo, &["snapshots"], &never).await.unwrap_err();
+        assert_eq!((err.code.as_str(), unlocks()), ("repo_locked", 3));
+        assert!(old.exists() && !renewed.exists());
+        std::fs::remove_file(at.join("locks").join("f".repeat(64))).unwrap();
+        // One of a run on a machine whose clock is two hours slow: it is alive, and writes it anew
+        // while the runs wait.
+        let slow = leave_lock(&at, '1', 120);
+        let mut lock: Value = serde_json::from_slice(&std::fs::read(&slow).unwrap()).unwrap();
+        lock["renewals"] = serde_json::json!(["2".repeat(64), "3".repeat(64), "4".repeat(64)]);
+        std::fs::write(&slow, lock.to_string()).unwrap();
+        let err = restic.json(&repo, &["snapshots"], &never).await.unwrap_err();
+        assert_eq!((err.code.as_str(), unlocks()), ("repo_locked", 3));
+        assert!(old.exists() && at.join("locks").join("3".repeat(64)).exists());
+        std::fs::remove_file(at.join("locks").join("3".repeat(64))).unwrap();
+        // So many that looking at each would take long: left to who can look.
+        for name in 0..STALE_LOCKS {
+            std::fs::copy(&old, at.join("locks").join(format!("{name:064}"))).unwrap();
+        }
+        let err = restic.json(&repo, &["snapshots"], &never).await.unwrap_err();
+        assert_eq!((err.code.as_str(), unlocks()), ("repo_locked", 3));
     }
 
     #[tokio::test]

@@ -149,6 +149,33 @@ def options(args):
     return opts, pos
 
 
+def readable_locks(folder):
+    """The locks of a repository: files of its folder locks (put there by the tests, as a run that was
+    killed leaves them), by name. One that is not JSON is told apart with None."""
+    found = {}
+    for file in sorted((folder / "locks").glob("*")):
+        try:
+            found[file.name] = json.loads(file.read_text())
+        except ValueError:
+            found[file.name] = None
+    return found
+
+
+def refuse_if_locked(folder):
+    """As restic with a lock in the repository (each is taken for an exclusive one): exit 11."""
+    locks = readable_locks(folder)
+    for name, lock in locks.items():
+        if lock is not None and lock.get("renewals"):
+            # Its run is alive, and writes it anew under another name while this one waits.
+            (folder / "locks" / name).unlink()
+            (folder / "locks" / lock["renewals"].pop(0)).write_text(json.dumps(lock))
+    for lock in locks.values():
+        if lock is not None:
+            print(f"unable to create lock in backend: repository is already locked exclusively by PID {lock['pid']} on {lock['hostname']}", file=sys.stderr)
+            print("the `unlock` command can be used to remove stale locks", file=sys.stderr)
+            sys.exit(11)
+
+
 def find(data, ident, tags=()):
     if ident == "latest":
         mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
@@ -255,6 +282,32 @@ def main():
     if command == "cat" and slow.exists():
         time.sleep(float(slow.read_text()))
     folder, data = load(url, password)
+    if command == "list" and pos == ["locks"]:
+        print("\n".join(readable_locks(folder)))
+        return
+    if command == "cat" and pos[0] == "lock":
+        lock = readable_locks(folder).get(pos[1])
+        if lock is not None and "renewed_as" in lock:
+            # Its run is alive, and writes it anew under another name just before it is read.
+            (folder / "locks" / pos[1]).rename(folder / "locks" / lock["renewed_as"])
+            lock = None
+        if lock is None:
+            print("LoadRaw(<lock>): invalid data returned", file=sys.stderr)
+            sys.exit(1)
+        out(lock)
+        return
+    if command == "unlock":
+        # As restic where the processes of the locks are not found: also the young ones go. One
+        # that cannot be read stays.
+        gone = [name for name, lock in readable_locks(folder).items() if lock is not None]
+        for name in gone:
+            (folder / "locks" / name).unlink()
+        print(f"successfully removed {len(gone)} locks" if gone else "unlock done")
+        return
+    if "no-lock" not in opts:
+        refuse_if_locked(folder)
+        if command == "copy":
+            refuse_if_locked(Path(os.environ["RESTIC_FROM_REPOSITORY"]))
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})
     elif command == "backup":
@@ -565,7 +618,7 @@ def main():
         print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "stats":
         out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
-    elif command in ("prune", "check", "unlock"):
+    elif command in ("prune", "check"):
         print(f"{command} done")
     else:
         print(f"Fatal: unknown command {command}", file=sys.stderr)

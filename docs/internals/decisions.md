@@ -89,6 +89,16 @@ A long first backup can take days, and a host restarts in the meantime. The prog
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 
+## A lock left by a run that did not end goes by itself, after half an hour
+
+restic writes a lock in the repository while it works. A run that is killed (a power cut, the kernel out of memory) leaves it there, and restic never takes away another run's lock unless told to. Until 0.3.10 QuickRest left that to the **Unlock** button: after a power cut during a backup every later retention failed, and after one during a prune or a check every later backup did, each night, until somebody pressed it.
+
+Now a run of restic that cannot take the lock (exit code 11, after the 5 minutes it waits) has the repository's locks looked at. When all of them are over 30 minutes old it goes again a minute later, which with the wait for the lock is 6 minutes more, and when they are still the same after it, `restic unlock` removes them and the run goes for the last time. The log of the operation says each step. 30 minutes is restic's own measure: a run that is alive writes its lock anew every 5 minutes, under another name, and stops by itself when it could not for a little over 20.
+
+The second look is there because the age alone is told by two clocks, the one of the machine that wrote the lock and this one's, and a clock can be wrong by hours (a board without a battery, a machine that keeps the local time as if it were UTC). A lock removed under a live backup, with a prune at the same moment, is data lost. That a live run changes the lock in those minutes holds whatever the clocks say, and the price is 6 minutes, after a power cut only (the minute is there because a live run renews its lock every 5 minutes too, and on a slow storage a little later).
+
+`restic unlock` would also remove a younger lock, when it was made on a machine of this name and its process is not found. That is left to the button, for two reasons. Two machines can have the same name (two copies of one virtual machine), and the run would be alive on the other. And restic looks for the process by sending it a SIGHUP: after a restart its number may belong to another program, which that signal can end. So one lock that is younger, or that was written anew while it was looked at, and nothing is touched. The retries of a plan (two, ten minutes apart, unless changed) usually last until the half hour is over.
+
 ## Restore tests read back, never write
 
 `restic check` proves the repository is sound; it does not prove a file comes back as it was. Every week by default (`verify_schedule`), each repository of a plan reads back five files chosen at random in the plan's newest snapshot with `restic dump`, hashing them as they come: nothing is written to disk, so a test cannot fill it or overwrite anything. restic checks every piece it reads; QuickRest checks the size against the snapshot and, when the source file has not changed since (same size, same time to the nanosecond), its SHA-256 against the source's. A source is read only if it is a regular file inside the backup roots, as a real path. The page shows when each plan was last verified.
