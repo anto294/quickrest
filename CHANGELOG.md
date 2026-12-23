@@ -21,6 +21,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - An empty file could not be downloaded from a backup: the page got an error in its place. Restoring it worked.
 - Finding a file by a name with an open `[`, such as `report [draft`, showed an error of restic instead of the file, and a name with a `\` was not found. What is not a pattern is now a part of the name.
 - The maintenance of an append-only storage reached through rclone (S3, B2, SFTP and the others) had no field for the login that may delete: it always ran with the storage's own keys, and the storage refused it. It now asks for that storage's keys, a private key of several lines included. A REST server was not concerned.
+- With four eyes on, a request that was not written as the page expects (one sent by a script, with a role as a word and not a list) left the page of the approvals empty: no request could be approved there until that one expired. It now shows its method and address, and the others as before.
+- **Withdraw** did nothing in sight on a request already approved that waited for a one-time code or a sign-in: it was withdrawn, and the box still asked for the code. The wait now ends. When withdrawing fails, the page says so instead of saying that it was done.
 
 ## [0.3.10] - 2026-12-22
 

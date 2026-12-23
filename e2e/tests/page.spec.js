@@ -1350,6 +1350,59 @@ test("a recovery code can be typed on a phone, at the login and where the passwo
   expect((await asked).headers()["x-reauth-code"]).toBe("ABCDE-23456");
 });
 
+test("a request not written as the page expects does not hide the others waiting for an approval", async ({ page }) => {
+  // The gateway keeps a request as it came: the core looks into it only once it is approved.
+  const asked = { asked_by: "bob", asked_at: 1, status: "pending", mine: false, body_size: 9, body_sha256: "00", reason: "", decided_by: "", note: "" };
+  const odd = [
+    { method: "POST", path: "/api/v1/users", body: { name: "eve", roles: "admin" } },
+    { method: "POST", path: "/api/v1/plans/documents/command", body: { args: "forget" } },
+    { method: "DELETE", path: "/api/v1/users/%zz", body: null },
+  ];
+  await answerWith(page, "/api/v1/approvals", (answer) => {
+    answer.enabled = true;
+    answer.approvals = [...odd, { method: "POST", path: "/api/v1/recovery-kit", body: null }].map((a, i) => ({ id: `a${i}`, ...asked, ...a }));
+  });
+  await logIn(page);
+  await page.goto("/#/approvals");
+  await expect(page.locator(".approval-card")).toHaveCount(4);
+  // What cannot be put in words is shown as it was sent.
+  const heads = page.locator(".approval-head strong");
+  for (const [i, request] of odd.entries()) await expect(heads.nth(i)).toHaveText(`${request.method} ${request.path}`);
+  await expect(page.getByRole("button", { name: "Approve" })).toHaveCount(4);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("a request approved and not run yet can still be withdrawn, and its wait ends", async ({ page }) => {
+  await answerWith(page, "/api/v1/auth", (auth) => {
+    if (auth.username) Object.assign(auth, { totp: true, four_eyes: true });
+  });
+  const approval = { id: "a1b2c3d4", method: "POST", path: "/api/v1/key/reveal", body: {}, asked_by: "e2e", status: "pending" };
+  await page.route("**/api/v1/key/reveal", (route) => route.fulfill({ status: 403, json: { error: "approval_pending", approval, problems: [] } }));
+  await page.route("**/api/v1/approvals/a1b2c3d4", (route) => route.fulfill({ json: approval }));
+  // The first try does not get through: the request is not withdrawn, and the page says so.
+  let refused = true;
+  await page.route("**/api/v1/approvals/a1b2c3d4/deny", (route) => (refused
+    ? route.fulfill({ status: 500, json: { error: "save_failed", problems: [] } })
+    : route.fulfill({ json: { ...approval, status: "cancelled" } })));
+  await logIn(page);
+  await page.goto("/#/settings/keys");
+  await page.getByRole("button", { name: "Show the key", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "Global encryption key" });
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByLabel("One-time code").fill("111111");
+  await dialog.getByRole("button", { name: "Show the key", exact: true }).click();
+  const waiting = dialog.locator(".approval-wait");
+  Object.assign(approval, { status: "approved", decided_by: "ann" });
+  await expect(waiting.getByRole("button", { name: "Run it" })).toBeVisible();
+  await waiting.getByRole("button", { name: "Withdraw" }).click();
+  await expect(waiting.getByRole("status")).toHaveClass(/error/);
+  await expect(waiting.getByRole("button", { name: "Run it" })).toBeVisible();
+  refused = false;
+  await waiting.getByRole("button", { name: "Withdraw" }).click();
+  await expect(waiting).toHaveCount(0);
+  await expect(dialog.getByRole("alert").filter({ hasText: "withdrawn" })).toBeVisible();
+});
+
 test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {
   // The answers of an install with four eyes and the second factor on.
   const texts = await (await page.request.get("/static/i18n/en.json")).json();
