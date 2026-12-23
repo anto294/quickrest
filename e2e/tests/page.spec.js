@@ -1164,15 +1164,26 @@ test("what the page could not read when it opened is said, and read once the ser
   expect(errors).toEqual([]);
 });
 
-test("a proxy that answers for QuickRest while it starts again is not taken for QuickRest", async ({ page }) => {
-  await logIn(page);
-  let down = true;
-  await page.route("**/api/v1/status", (route) => (down ? route.fulfill({ status: 503, contentType: "text/html", body: "<h1>503</h1>" }) : route.continue()));
-  await expect(page.getByText(/^QuickRest does not answer since /)).toBeVisible();
-  down = false;
-  await expect(page.locator("#toasts").getByText("QuickRest answers again.")).toBeVisible();
-  await expect(page.getByText(/^QuickRest does not answer since /)).toHaveCount(0);
-});
+for (const [how, answer] of [
+  ["an error while it starts again", { status: 503, contentType: "text/html", body: "<h1>503</h1>" }],
+  ["the page of a login of its own", { status: 200, contentType: "text/html", body: "<h1>Log in to go on</h1>" }],
+  ["an answer cut halfway", { status: 200, contentType: "application/json", body: '{"version": "9.9.9", "opera' }],
+]) {
+  test(`a proxy that answers for QuickRest is not taken for QuickRest: ${how}`, async ({ page }) => {
+    const errors = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await logIn(page);
+    const version = await page.locator("#version").textContent();
+    let down = true;
+    await page.route("**/api/v1/status", (route) => (down ? route.fulfill(answer) : route.continue()));
+    await expect(page.getByText(/^QuickRest does not answer since /)).toBeVisible();
+    await expect(page.locator("#version")).toHaveText(version);
+    down = false;
+    await expect(page.locator("#toasts").getByText("QuickRest answers again.")).toBeVisible();
+    await expect(page.getByText(/^QuickRest does not answer since /)).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+}
 
 for (const [how, copies] of [["a page open over plain HTTP", true], ["a browser that refuses", false]]) {
   test(`copying works, or says that it did not: ${how}`, async ({ page }) => {

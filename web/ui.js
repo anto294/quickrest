@@ -238,6 +238,9 @@ async function api(method, path, body, headers = {}) {
   return answer;
 }
 
+// What a call gives when QuickRest gave no answer.
+const NO_ANSWER = Object.freeze({ ok: false, status: 0, data: Object.freeze({ error: "network", problems: [] }) });
+
 // Call the API once: { ok, status, data }. A 401 means the session is over: back to the login.
 async function apiOnce(method, path, body, headers = {}) {
   const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
@@ -249,15 +252,21 @@ async function apiOnce(method, path, body, headers = {}) {
   try {
     response = await fetch(path, options);
   } catch {
-    return { ok: false, status: 0, data: { error: "network", problems: [] } };
+    return NO_ANSWER;
   }
   if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
     // The session ended: after the login again, back to this page.
     location.href = `/login${location.hash}`;
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
-  const data = await response.json().catch(() => ({}));
-  return { ok: response.ok, status: response.status, data };
+  // Every good answer of QuickRest is JSON, or empty. Any other is of what stands in front of
+  // it (the page of a proxy's own login), or was cut on the way: no answer.
+  try {
+    const text = await response.text();
+    return { ok: response.ok, status: response.status, data: text ? JSON.parse(text) : {} };
+  } catch {
+    return response.ok ? NO_ANSWER : { ok: false, status: response.status, data: {} };
+  }
 }
 
 // The text of an error answer: its code, then the problems given (all of them, or those with
