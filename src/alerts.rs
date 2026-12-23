@@ -7,9 +7,9 @@
 //! texts are the notify.* keys of web/i18n/<lang>.json, the same files the page uses,
 //! embedded in the binary. Messages go through a queue of at most QUEUE_SIZE to one sender
 //! task, so an operation never waits for the server; a message that cannot be sent is
-//! logged, never raised.
+//! logged, never raised, and tried again for a day (deliver).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,16 @@ pub const QUEUE_SIZE: usize = 100;
 pub const NOTIFIED_KINDS: &[&str] = &[BACKUP, FORGET, PRUNE, CHECK, VERIFY, RESTORE, MAINTAIN];
 /// How long stop waits for the message being sent.
 const STOP_WAIT: Duration = Duration::from_secs(15);
+/// When a message that could not be sent is tried again: after each of these, then every last one.
+const TRY_AGAIN: &[Duration] = &[
+    Duration::from_secs(60),
+    Duration::from_secs(5 * 60),
+    Duration::from_secs(15 * 60),
+    Duration::from_secs(30 * 60),
+    Duration::from_secs(60 * 60),
+];
+/// A message is tried again for this long, then given up.
+const GIVE_UP_AFTER: Duration = Duration::from_secs(24 * 3600);
 
 /// The texts of one language: key to text.
 type Texts = Arc<HashMap<String, String>>;
@@ -182,6 +192,124 @@ impl Target {
 }
 
 // ---------------------------
+//   Late
+// ---------------------------
+/// A message that could not be sent, and waits to be tried again.
+struct Late {
+    /// The text, saying that it comes late.
+    text: String,
+    /// Whether it is urgent.
+    urgent: bool,
+    /// When it was given up the first time.
+    since: tokio::time::Instant,
+    /// How many times it was tried again.
+    tries: usize,
+    /// When it is tried again.
+    next: tokio::time::Instant,
+}
+
+// ---------------------------
+//   retry_now
+// ---------------------------
+/// The service answers again: the messages that wait go now.
+fn retry_now(waiting: &mut VecDeque<Late>) {
+    let now = tokio::time::Instant::now();
+    for late in waiting {
+        late.next = now;
+    }
+}
+
+// ---------------------------
+//   deliver
+// ---------------------------
+/// Send the messages of receiver one at a time with send, until it is closed.
+///
+/// What makes a backup fail at night often keeps its notification from going too: the network
+/// is down. So one that could not be sent waits and is tried again (again: TRY_AGAIN), at once
+/// when another goes through, for as long as give_up (GIVE_UP_AFTER), and says that it is late.
+/// Not one that never can be (an address that is not allowed). It goes where notifications go
+/// by then (goes): to an address put right meanwhile, never to one that was taken away. They
+/// wait in memory: a stop loses them, and the log says so.
+async fn deliver(
+    mut receiver: mpsc::Receiver<Message>,
+    send: impl AsyncFn(&Target, &str, bool) -> Result<(), NotifyError>,
+    late_text: impl Fn(&str) -> String,
+    goes: impl Fn() -> Option<Target>,
+    logs: &LogBuffer,
+    (again, give_up): (&[Duration], Duration),
+) {
+    let mut waiting: VecDeque<Late> = VecDeque::new();
+    loop {
+        let next = waiting.iter().map(|late| late.next).min();
+        let message = tokio::select! {
+            message = receiver.recv() => Some(message),
+            () = async { tokio::time::sleep_until(next.expect("one waits")).await }, if next.is_some() => None,
+        };
+        let now = tokio::time::Instant::now();
+        match message {
+            // Closed: a stop.
+            Some(None) => break,
+            Some(Some((target, text, urgent))) => match send(&target, &text, urgent).await {
+                // It answers again: those that wait go now.
+                Ok(()) => retry_now(&mut waiting),
+                Err(err) => {
+                    logs.add(SOURCE_ALERTS, &format!("Cannot send a notification: {}", err.text));
+                    if err.may_pass() && waiting.len() < QUEUE_SIZE {
+                        waiting.push_back(Late {
+                            text: late_text(&text),
+                            urgent,
+                            since: now,
+                            tries: 0,
+                            next: now + again[0],
+                        });
+                    }
+                }
+            },
+            None => {
+                let Some(mut late) = waiting
+                    .iter()
+                    .position(|late| late.next <= now)
+                    .and_then(|at| waiting.remove(at))
+                else {
+                    continue;
+                };
+                let Some(target) = goes() else {
+                    logs.add(
+                        SOURCE_ALERTS,
+                        "Notifications are off now: one that waited to be tried again is dropped",
+                    );
+                    continue;
+                };
+                match send(&target, &late.text, late.urgent).await {
+                    Ok(()) => {
+                        logs.add(SOURCE_ALERTS, "A notification that could not be sent was sent now");
+                        retry_now(&mut waiting);
+                    }
+                    Err(err) if now.duration_since(late.since) >= give_up => logs.add(
+                        SOURCE_ALERTS,
+                        &format!("Cannot send a notification, tried again for a day and given up: {}", err.text),
+                    ),
+                    Err(_) => {
+                        late.tries += 1;
+                        late.next = now + again[late.tries.min(again.len() - 1)];
+                        waiting.push_back(late);
+                    }
+                }
+            }
+        }
+    }
+    if !waiting.is_empty() {
+        logs.add(
+            SOURCE_ALERTS,
+            &format!(
+                "Notifications that waited to be tried again, lost with this stop: {}",
+                waiting.len()
+            ),
+        );
+    }
+}
+
+// ---------------------------
 //   named
 // ---------------------------
 /// A message with the instance's name in front, when it has one: "[Office] …".
@@ -214,14 +342,22 @@ pub struct Notifier {
 impl Notifier {
     /// A notifier and its sender task.
     pub fn start(store: Arc<Store>, logs: Arc<LogBuffer>) -> Arc<Self> {
-        let (sender, mut receiver) = mpsc::channel::<Message>(QUEUE_SIZE);
-        let log = Arc::clone(&logs);
+        let (sender, receiver) = mpsc::channel::<Message>(QUEUE_SIZE);
+        let (log, settings) = (Arc::clone(&logs), Arc::clone(&store));
         let task = tokio::spawn(async move {
-            while let Some((target, text, urgent)) = receiver.recv().await {
-                if let Err(err) = target.send(&text, urgent).await {
-                    log.add(SOURCE_ALERTS, &format!("Cannot send a notification: {}", err.text));
-                }
-            }
+            let late = |text: &str| {
+                texts(&settings.config().settings.notify_language)
+                    .get("notify.late")
+                    .map_or("{text}", String::as_str)
+                    .replace("{time}", &crate::deletions::local_time(crate::deletions::now()))
+                    .replace("{text}", text)
+            };
+            let goes = || {
+                let off = settings.config().settings.notify_on == "never";
+                (!off).then(|| Target::of(&settings)).flatten()
+            };
+            let send = async |target: &Target, text: &str, urgent: bool| target.send(text, urgent).await;
+            deliver(receiver, send, late, goes, &log, (TRY_AGAIN, GIVE_UP_AFTER)).await;
         });
         Arc::new(Self {
             store,
@@ -556,6 +692,76 @@ mod tests {
         );
     }
 
+    /// A message that cannot be sent is tried again until it goes, or is given up; the others go
+    /// meanwhile, and one that goes through brings those that waited with it.
+    #[tokio::test]
+    async fn a_message_that_cannot_be_sent_is_tried_again() {
+        let logs = LogBuffer::new(100, false);
+        let told = |text: &str| logs.since(0).iter().filter(|l| l.text.contains(text)).count();
+        let (sender, receiver) = mpsc::channel::<Message>(10);
+        let target = Target::Web("https://notify.invalid/hook".into(), "json".into());
+        let down = std::sync::atomic::AtomicBool::new(true);
+        let sent: Mutex<Vec<String>> = Mutex::default();
+        let now_goes = Mutex::new(Some(target.clone()));
+        let send = async |to: &Target, text: &str, _: bool| {
+            if text == "never" {
+                return Err(NotifyError::forbidden("not there"));
+            }
+            if down.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(NotifyError::failed("no route"));
+            }
+            let Target::Web(url, _) = to else { panic!("{to:?}") };
+            lock(&sent).push(format!("{url} {text}"));
+            Ok(())
+        };
+        let goes = || lock(&now_goes).clone();
+        let ms = Duration::from_millis;
+        let waits = [ms(20), ms(40)];
+        let work = deliver(receiver, send, |text| format!("late {text}"), goes, &logs, (&waits, ms(1500)));
+        let ask = async {
+            let until = async |what: &str, done: &dyn Fn() -> bool| {
+                for _ in 0..1000 {
+                    if done() {
+                        return;
+                    }
+                    tokio::time::sleep(ms(10)).await;
+                }
+                panic!("{what}: {:?}", logs.since(0));
+            };
+            let say = async |text: &str| assert!(sender.send((target.clone(), text.into(), true)).await.is_ok());
+            for text in ["first", "never", "second"] {
+                say(text).await;
+            }
+            until("each said once", &|| told("Cannot send") == 3).await;
+            tokio::time::sleep(ms(200)).await;
+            assert_eq!((told("Cannot send"), lock(&sent).len()), (3, 0), "tried again without a word");
+            // The address was wrong, and is put right: they go to the right one.
+            *lock(&now_goes) = Some(Target::Web("right".into(), "json".into()));
+            down.store(false, std::sync::atomic::Ordering::SeqCst);
+            until("both go", &|| lock(&sent).len() == 2).await;
+            lock(&sent).sort();
+            assert_eq!(*lock(&sent), ["right late first", "right late second"]);
+            until("said", &|| told("was sent now") == 2).await;
+            // Down for longer than one is kept.
+            down.store(true, std::sync::atomic::Ordering::SeqCst);
+            say("third").await;
+            until("given up", &|| told("given up") == 1).await;
+            // The address is taken away: what waited goes nowhere.
+            say("nobody's").await;
+            until("nobody's", &|| told("no route") == 5).await;
+            *lock(&now_goes) = None;
+            until("dropped", &|| told("are off now") == 1).await;
+            *lock(&now_goes) = Some(target.clone());
+            // One that waits is lost with a stop, and said so.
+            say("fourth").await;
+            until("fourth", &|| told("no route") == 6).await;
+            drop(sender);
+        };
+        tokio::join!(work, ask);
+        assert_eq!(told("lost with this stop: 1"), 1);
+        assert_eq!(lock(&sent).len(), 2);
+    }
+
     #[tokio::test]
     async fn queues_what_the_settings_ask_for() {
         let dir = tempfile::tempdir().unwrap();
@@ -614,13 +820,14 @@ mod tests {
         assert_eq!(notifier.name_of(&failed), "Main");
         assert!(notifier.test().await.is_err());
         notifier.stop().await;
-        let lines: Vec<String> = logs
+        let mut lines: Vec<String> = logs
             .since(0)
             .into_iter()
             .filter(|l| l.source == SOURCE_ALERTS)
             .map(|l| l.text)
             .collect();
-        assert_eq!(lines.len(), 6, "{lines:?}");
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert!(lines.pop().is_some_and(|l| l.contains("lost with this stop: 5")), "{lines:?}");
         assert_eq!(lines.iter().filter(|l| l.starts_with("Summary")).count(), 1, "{lines:?}");
         assert!(
             lines

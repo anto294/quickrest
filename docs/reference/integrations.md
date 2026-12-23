@@ -59,7 +59,8 @@ notifications cover the same ground from inside QuickRest.
 Each notification is one message, `QuickRest: <what happened>` (with the install's name in
 brackets when one is set), and whether it is **urgent** (failures, warnings, a plan out of its
 objective, deletions waiting, approvals, a week that needs a look). It is sent with a POST,
-within 10 seconds; an answer of 300 or more is a failure, written in the log.
+within 10 seconds; an answer of 300 or more is a failure, written in the log, and the message is
+sent again later, for a day, with a line that says when it was due.
 
 | Service | Request |
 |---|---|

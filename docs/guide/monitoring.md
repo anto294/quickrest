@@ -118,6 +118,12 @@ What is notified:
 | No operation can start, because the history cannot be written (the disk of the configuration is full) | yes, once |
 | The summary of the week | yes when a plan needs a look |
 
+A notification that cannot be sent (the network is down, the service does not answer) is tried
+again for a day, after 1, 5, 15 and 30 minutes and then every hour, and says that it is late. It
+goes where the settings say by then: nowhere, when notifications were turned off meanwhile. A
+restart of QuickRest loses those that wait. For the case where nothing leaves the machine for
+long, let a service that expects a sign of life tell you: [health check pings](#health-check-pings).
+
 Each notification starts with the install's name when one is set (Settings → General →
 Name), to tell several installs apart. The payload of each service is in
 [Integrations](../reference/integrations.md#notification-payloads).

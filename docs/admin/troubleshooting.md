@@ -111,7 +111,7 @@ A file or secret file that is not root's, or that others may write, is refused. 
 | The test fails with an address on this machine | notifications may not go to loopback (`localhost`, `127.0.0.1`): use the machine's LAN address or name |
 | Email: refused | the port and encryption must match (465 with TLS, 587 with STARTTLS); STARTTLS is required, never skipped |
 | Telegram: no chat | write to the bot first, or add it to the group; the chat of a group starts with `-100` |
-| Nothing arrives | **Notify** may be set to Never; the log (source Notifications) names failures |
+| Nothing arrives | **Notify** may be set to Never; the log (source Notifications) names failures. One that could not be sent is tried again for a day |
 
 ## Updates
 

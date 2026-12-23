@@ -76,8 +76,13 @@ impl NotifyError {
         }
     }
 
+    /// Whether trying again may help: not with an address that is not allowed, or incomplete.
+    pub fn may_pass(&self) -> bool {
+        ![NOTIFY_FORBIDDEN, TELEGRAM_CHAT_MISSING].contains(&self.code)
+    }
+
     /// A forbidden address.
-    fn forbidden(text: impl Into<String>) -> Self {
+    pub fn forbidden(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             code: NOTIFY_FORBIDDEN,

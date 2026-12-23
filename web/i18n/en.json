@@ -960,6 +960,7 @@
   "notify.disk_failed_mounted": "QuickRest: {name}: {failed} backups failed, {ok} done. The disk is still mounted: unmount it before unplugging it.",
   "notify.failed": "QuickRest: {kind} {name} failed: {error}",
   "notify.history_unwritable": "QuickRest: the history cannot be written ({error}): no backup starts until it can. Look at the free space of the disk its configuration is on.",
+  "notify.late": "{text}\n(Sent late: it could not be sent on {time}.)",
   "notify.rpo_breached": "QuickRest: {name} has no backup within its recovery point objective of {hours} h: the last one is {age} h old.",
   "notify.rpo_met": "QuickRest: {name} is back within its recovery point objective of {hours} h.",
   "notify.success": "QuickRest: {kind} {name} completed",
