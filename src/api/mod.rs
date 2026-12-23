@@ -978,7 +978,13 @@ async fn submit(parts: &Parts, kind: &str, repo: &str, plan: Option<&str>, param
             .into_response(),
         Err(SubmitError::ShuttingDown) => error(409, "shutting_down"),
         Err(SubmitError::Held) => error(409, "state_changing"),
-        Err(SubmitError::Storage(_)) => error(500, "internal_error"),
+        Err(SubmitError::Storage(err)) => {
+            parts.logs.add(
+                SOURCE_QUICKREST,
+                &format!("ERROR: {kind} not started, the history cannot be written ({err})"),
+            );
+            error(500, "history_unwritable")
+        }
     }
 }
 

@@ -1073,6 +1073,17 @@ async fn repositories_plans_and_operations() {
     let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/prune"), &[], "").await;
     assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("already_queued")));
     let running = parsed(&body)["operation"]["id"].as_i64().unwrap();
+    // The history cannot be written, as on a full disk: nothing starts, and the page says why.
+    let db = rusqlite::Connection::open(dir.path().join("history.db")).unwrap();
+    db.execute_batch(
+        "CREATE TRIGGER full BEFORE INSERT ON operations BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END",
+    )
+    .unwrap();
+    let (status, _, body) = call(socket, "POST", &format!("/api/v1/repos/{id}/stats"), &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (500, json!("history_unwritable")));
+    let told = |line: &crate::procs::LogLine| line.text.contains("stats not started, the history cannot be written");
+    assert!(core.parts.logs.since(0).iter().any(told));
+    db.execute_batch("DROP TRIGGER full").unwrap();
     assert_eq!(
         call(socket, "POST", &format!("/api/v1/operations/{running}/cancel"), &[], "")
             .await

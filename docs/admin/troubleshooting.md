@@ -79,6 +79,7 @@ Other common cases:
 | Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
+| QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
 | Already queued or running | the same run is waiting or running: see Activity |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | Podman cannot be used for database dumps | reach the database by its port or socket instead ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |

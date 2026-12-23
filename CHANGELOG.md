@@ -25,6 +25,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **Withdraw** did nothing in sight on a request already approved that waited for a one-time code or a sign-in: it was withdrawn, and the box still asked for the code. The wait now ends. When withdrawing fails, the page says so instead of saying that it was done.
 - After a new plan was refused by QuickRest, the steps no longer said "Fill in what is marked before going on" under what was missing.
 - The snapshots of a repository were put in order by the text of their time: those made in the hour that comes twice when the daylight saving time ends, or by machines in different time zones, could show in the wrong order, and **Compare** could take the newer for the older. They now go by the instant they were made.
+- With the disk of the configuration full, no scheduled backup started and nobody was told: the only trace was a line of the log, and the runs missed were not made when there was room again, but at the next start or on the next day. A notification now says it, once, and the scheduled backups missed start within a minute of when the history can be written again. **Run it** says what is wrong, not "Internal error". A backup due in the moment a configuration is being brought back is made up the same way.
 
 ## [0.3.10] - 2026-12-22
 

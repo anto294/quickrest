@@ -345,6 +345,34 @@ impl Notifier {
         }
     }
 
+    /// The history cannot be written (error), so no operation starts: a backup that did not
+    /// even begin, which no other message would tell. Queued unless notifications are off,
+    /// always urgent. Never fails, never waits.
+    pub fn unwritten(&self, error: &str) {
+        let settings = self.store.config().settings.clone();
+        if settings.notify_on == "never" {
+            return;
+        }
+        let Some(target) = Target::of(&self.store) else {
+            return;
+        };
+        let table = texts(&settings.notify_language);
+        let key = "notify.history_unwritable";
+        let text = table
+            .get(key)
+            .cloned()
+            .unwrap_or_else(|| key.to_string())
+            .replace("{error}", error);
+        let text = named(&settings.instance_name, text);
+        let Some(queue) = lock(&self.queue).clone() else {
+            return;
+        };
+        if queue.try_send((target, text, true)).is_err() {
+            self.logs
+                .add(SOURCE_ALERTS, "Too many notifications waiting: one was dropped");
+        }
+    }
+
     /// Snapshots of a repository wait to be deleted (delayed deletions): how many, and when.
     /// Queued unless notifications are off, whatever they are on (someone may want to keep
     /// them). Never fails, never waits.
