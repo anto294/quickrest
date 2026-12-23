@@ -206,7 +206,7 @@ async function showOperation(id) {
     if (!SUMMARY_HIDDEN.includes(key) && value !== null && value !== undefined) pairs.push(summaryPair(key, value));
   }
   const lines = op.log || [];
-  const copy = lines.length ? button(t("action.copy_log"), () => navigator.clipboard && navigator.clipboard.writeText(lines.join("\n")).then(() => toast(t("message.copied"), "ok")), "ghost small", "copy") : null;
+  const copy = lines.length ? button(t("action.copy_log"), () => copyText(lines.join("\n")), "ghost small", "copy") : null;
   const remove = OPERATION_DONE.includes(op.status) && can("admin")
     ? button(t("action.remove_from_history"), async () => {
       if (await removeOperations([op.id])) {

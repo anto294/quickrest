@@ -423,7 +423,7 @@ function diskSetup(storage) {
     ...steps.map(([text, command]) => el("div", { class: "stack" },
       el("p", { text }),
       el("pre", { class: "log", text: command }),
-      el("div", { class: "actions" }, button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary small", "copy")))),
+      el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")))),
     el("p", { class: "muted small", text: t("disk.setup_after") }));
 }
 

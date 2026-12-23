@@ -141,7 +141,7 @@ function showKey(key) {
     banner("warning", t("key.keep_it")),
     out,
     el("div", { class: "actions" },
-      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(key).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.copy"), () => copyText(key), "secondary", "copy"),
       button(t("action.close"), closeDialog))));
   out.select();
 }
@@ -704,7 +704,7 @@ function sealingStep(text, command) {
   return el("div", { class: "stack" },
     el("p", { text }),
     el("pre", { class: "log", text: command }),
-    el("div", { class: "actions" }, button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary small", "copy")));
+    el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")));
 }
 
 // How to seal the secrets at rest: one tab a method, each its steps.
@@ -1187,7 +1187,7 @@ function showToken(token, plans) {
     el("p", { class: "muted small", text: t("token.example") }),
     el("pre", { class: "log", text: example }),
     el("div", { class: "actions" },
-      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(token).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.copy"), () => copyText(token), "secondary", "copy"),
       button(t("action.close"), closeDialog))));
   out.select();
 }
@@ -1485,7 +1485,7 @@ function removeSsoDialog(redraw) {
 function ssoGroup(status, redraw) {
   const s = status.settings;
   const callback = el("code", { class: "mono", text: s ? s.redirect_url : ssoCallback() });
-  const copy = iconButton("copy", t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(callback.textContent).then(() => toast(t("message.copied"), "ok")), "ghost");
+  const copy = iconButton("copy", t("action.copy"), () => copyText(callback.textContent), "ghost");
   const actions = status.from_env ? null : el("div", { class: "actions start" },
     button(s ? t("action.change") : t("action.set_up_sso"), () => ssoDialog(status, redraw), s ? "secondary" : "", s ? "edit" : "plus"),
     s ? button(t("action.remove"), () => removeSsoDialog(redraw), "secondary danger", "trash") : null);

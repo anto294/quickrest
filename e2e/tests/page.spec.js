@@ -1174,6 +1174,36 @@ test("a proxy that answers for QuickRest while it starts again is not taken for 
   await expect(page.getByText(/^QuickRest does not answer since /)).toHaveCount(0);
 });
 
+for (const [how, copies] of [["a page open over plain HTTP", true], ["a browser that refuses", false]]) {
+  test(`copying works, or says that it did not: ${how}`, async ({ page }) => {
+    // Over HTTP, from another machine, a browser gives the page no clipboard. What Ctrl+C
+    // would copy is caught as it is copied; a browser that refuses copies nothing.
+    await page.addInitScript((works) => {
+      Object.defineProperty(Navigator.prototype, "clipboard", { get: () => undefined });
+      if (!works) document.execCommand = () => false;
+      document.addEventListener("copy", () => {
+        const field = /** @type {HTMLTextAreaElement} */ (document.activeElement);
+        document.documentElement.dataset.copied = field.value.slice(field.selectionStart, field.selectionEnd);
+      });
+    }, copies);
+    const lines = ["the first line", "  and one after it"];
+    await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { log: lines }));
+    await logIn(page);
+    await openPlan(page);
+    await page.getByRole("tab", { name: "Runs" }).click();
+    await page.locator("#view tr.clickable").first().click();
+    const details = page.getByRole("dialog");
+    await details.getByText("Log", { exact: true }).click();
+    const copy = details.getByRole("button", { name: "Copy the log" });
+    await copy.click();
+    const said = copies ? "Copied." : "The browser did not let it be copied: select it and copy it by hand.";
+    await expect(page.locator("#toasts").getByText(said)).toBeVisible();
+    if (copies) await expect(page.locator("html")).toHaveAttribute("data-copied", lines.join("\n"));
+    await expect(copy).toBeFocused();
+    await expect(details.locator("textarea")).toHaveCount(0);
+  });
+}
+
 test.describe("half past midnight in Rome, still the day before in UTC", () => {
   test.use({ timezoneId: "Europe/Rome" });
 

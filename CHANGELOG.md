@@ -16,6 +16,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - Buttons whose work takes long, such as **Save** of a plan or of a storage and those that ask for the password, only turned grey. They now show that they are at work. The button that changes the global key can no longer be pressed again while the change goes on.
 - The name of a downloaded file has the day it is where you are. It had the day it is in UTC, the one before or after for some hours of each day. An older copy of the state has the day it was made, not the one it is downloaded.
 - A page opened while QuickRest was starting again could stay empty, without a word, until it was loaded again. It now says that it could not read its data and reads it by itself as soon as it can. A proxy that answers 502, 503 or 504 in place of QuickRest is told as QuickRest not answering: before, the page went on showing old data as if nothing had happened.
+- **Copy** did nothing in a page open over plain HTTP from another machine, where a browser gives no clipboard, and said nothing when the browser refused. It now copies there too, and says so when it cannot.
 
 ## [0.3.10] - 2026-12-22
 

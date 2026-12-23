@@ -317,6 +317,28 @@ function datedName(base, extension) {
   return `${base}-${fileDay()}.${extension}`;
 }
 
+// Copy text for the person, and say whether it was. A browser gives its clipboard only to a
+// page it trusts (HTTPS, or this machine) and may refuse it: then the text is selected in a
+// field nobody sees and copied as Ctrl+C would.
+async function copyText(text) {
+  let copied = false;
+  try {
+    await navigator.clipboard.writeText(text);
+    copied = true;
+  } catch {
+    const field = el("textarea", { class: "visually-hidden", readonly: "", tabindex: "-1" });
+    field.value = text;
+    const before = document.activeElement;
+    // Under an open dialog nothing else takes the keyboard: the field goes in it.
+    (document.querySelector("dialog[open]") || document.body).append(field);
+    field.select();
+    copied = document.execCommand("copy");
+    field.remove();
+    if (before && before.isConnected) before.focus({ preventScroll: true });
+  }
+  toast(t(copied ? "message.copied" : "message.not_copied"), copied ? "ok" : "error");
+}
+
 // ---------------------------
 //   Toasts
 // ---------------------------

@@ -66,7 +66,7 @@ function howToUpdate(u) {
     el("pre", { class: "log", text: command }),
     u.from_repository && !u.from_ui ? el("p", { class: "muted small", text: t("update.allow_help") }) : null,
     el("div", { class: "actions" },
-      button(t("action.copy"), () => navigator.clipboard && navigator.clipboard.writeText(command).then(() => toast(t("message.copied"), "ok")), "secondary", "copy"),
+      button(t("action.copy"), () => copyText(command), "secondary", "copy"),
       button(t("action.close"), closeDialog))));
 }
 

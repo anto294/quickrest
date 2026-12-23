@@ -920,6 +920,7 @@
   "maintain.user": "Username",
   "message.copied": "Copied.",
   "message.loading": "Loading…",
+  "message.not_copied": "The browser did not let it be copied: select it and copy it by hand.",
   "message.notify_sent": "Test notification sent.",
   "message.queued": "Queued (#{id}).",
   "message.saved": "Saved.",
