@@ -249,6 +249,11 @@ def main():
         folder, data = load(url, password)
         key_command(folder, data, password, pos[0], opts, pos[1:])
         return
+    # With a file cat-slow in FAKE_RESTIC_STATE a repository opens after its seconds, as where a
+    # server does not answer and restic tries it again and again.
+    slow = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "cat-slow"
+    if command == "cat" and slow.exists():
+        time.sleep(float(slow.read_text()))
     folder, data = load(url, password)
     if command == "cat":
         out({"version": 2, "id": "1234abcd"})

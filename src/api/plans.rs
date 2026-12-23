@@ -154,12 +154,13 @@ pub async fn plan_saved<S: std::hash::BuildHasher>(
         .engine
         .drop_snapshot_lists(repos.iter().map(|(id, _)| id.clone()).collect())
         .await;
-    let mut tested = serde_json::Map::new();
-    for (repo_id, url) in repos {
+    // All at the same time: servers that do not answer are waited for once, not one by one.
+    let tests = repos.into_iter().map(|(repo_id, url)| async move {
         let init = before.get(&repo_id) != Some(&url);
-        tested.insert(repo_id.clone(), test_and_record(parts, &repo_id, init).await);
-    }
-    Value::Object(tested)
+        let tested = test_and_record(parts, &repo_id, init).await;
+        (repo_id, tested)
+    });
+    Value::Object(futures_util::future::join_all(tests).await.into_iter().collect())
 }
 
 // ---------------------------

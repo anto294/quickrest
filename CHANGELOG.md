@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Fixed
 
 - A missed run was not always made up. The one due at the very moment QuickRest was stopping counted as made, and the first one of a new plan was not known of: with the machine off that night, nothing was backed up until the next. Both are now made at the next start, as the others.
+- Saving a plan whose storage does not answer took a minute and a half, and then said only that the test took too long. restic tries a server again and again without a word: after 5 seconds QuickRest now asks the server too, and says which address does not answer, refuses the connection or is not known. The repositories of a plan are tested at the same time and no longer one after the other: with two servers off, the page gave up before the answer, and showed an error for a plan that was saved.
 
 ## [0.3.10] - 2026-12-22
 

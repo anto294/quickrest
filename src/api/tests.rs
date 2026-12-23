@@ -2450,6 +2450,79 @@ async fn a_storage_out_of_reach_says_why_and_where() {
     assert_eq!(body["problems"][0]["params"], body["params"]);
 }
 
+/// restic tries a server that does not answer again and again: the test of a repository says
+/// why it is not reached and where, without waiting for it, and all those of a plan at the
+/// same time. A server that is there is waited for, however slow restic is.
+#[tokio::test]
+async fn a_repository_out_of_reach_says_why_without_waiting_for_restic() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let socket = &core.socket;
+    let slow = |seconds: &str| std::fs::write(dir.path().join("cat-slow"), seconds).unwrap();
+    slow("40");
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&data).unwrap();
+    // A port that refuses, until it is listened on below.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = port.local_addr().unwrap().to_string();
+    let far = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "noanswer.lan", "port": "2222", "user": "u"}});
+    let rest = json!({"name": "Rest", "kind": "rest", "location": format!("http://{address}/")});
+    let mut ids = Vec::new();
+    for document in [far, rest] {
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", String::from_utf8_lossy(&body));
+        ids.push(parsed(&body)["storage"]["id"].as_str().unwrap().to_string());
+    }
+    let document = json!({"name": "Docs", "storage": ids[0], "path": "docs", "paths": [data],
+        "replicas": [{"storage": ids[1], "path": "docs"}]});
+    let started = std::time::Instant::now();
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document.to_string()).await;
+    let took = started.elapsed();
+    let body = parsed(&body);
+    assert_eq!(status, 201, "{body}");
+    assert!(took < Duration::from_secs(20), "{took:?}: {body}");
+    let plan = body["plan"]["id"].as_str().unwrap().to_string();
+    let copy = body["plan"]["replicas"][0]["id"].as_str().unwrap().to_string();
+    let said = |tested: &Value| (tested["state"].clone(), tested["code"].clone(), tested["params"].clone());
+    let failed = |code: &str, address: &str| (json!("failed"), json!(code), json!({"address": address}));
+    let expected = [
+        (&plan, failed("storage_no_answer", "noanswer.lan:2222")),
+        (&copy, failed("storage_refused", &address)),
+    ];
+    // In the configuration too, where the page reads it.
+    let (_, _, config) = call(socket, "GET", "/api/v1/config", &[], "").await;
+    let config = parsed(&config);
+    for (repo, expected) in expected {
+        assert_eq!(said(&body["tested"][repo]), expected, "{body}");
+        let kept = config["repos"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["id"] == **repo)
+            .unwrap();
+        assert_eq!(said(&kept["tested"]), expected, "{kept}");
+    }
+    // The server is there now, and restic takes longer than the wait before it is asked: the
+    // repository is created. A remote that fails for another reason leaves restic the word.
+    let _listener = port.listen(8).unwrap();
+    let document = json!({"name": "Far", "kind": "rclone", "rclone_type": "sftp",
+        "options": {"host": "badhost.lan", "port": "2222", "user": "u"}});
+    slow("6");
+    let changed = format!("/api/v1/storages/{}", ids[0]);
+    let (status, _, _) = call(socket, "PUT", &changed, &[], &document.to_string()).await;
+    assert_eq!(status, 200);
+    let (create, look) = (format!("/api/v1/repos/{copy}/test"), format!("/api/v1/repos/{plan}/test"));
+    let (created, looked) = tokio::join!(
+        call(socket, "POST", &create, &[], "{\"create\": true}"),
+        call(socket, "POST", &look, &[], "")
+    );
+    assert_eq!(parsed(&created.2)["state"], "ok", "{}", parsed(&created.2));
+    assert_eq!(parsed(&looked.2)["code"], "repo_missing", "{}", parsed(&looked.2));
+    core.stop.cancel();
+}
+
 /// Send a POST over the Unix socket and go away after a while, without its answer.
 async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, after: Duration) {
     use tokio::io::AsyncWriteExt;

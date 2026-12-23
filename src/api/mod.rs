@@ -774,31 +774,91 @@ async fn put_settings(State(app): State<App>, headers: HeaderMap, body: Bytes) -
 }
 
 // ---------------------------
+//   Failure
+// ---------------------------
+/// Why a test failed.
+struct Failure {
+    /// The page's code.
+    code: String,
+    /// The values of the code's placeholders (the address that did not answer), or null.
+    params: Value,
+    /// What was said, for the log (without secrets), or "".
+    text: String,
+}
+
+// ---------------------------
+//   Failure impl
+// ---------------------------
+impl Failure {
+    /// A failure that its code tells whole.
+    fn coded(code: &str) -> Self {
+        Self {
+            code: code.into(),
+            params: Value::Null,
+            text: String::new(),
+        }
+    }
+}
+
+// ---------------------------
+//   Failure From<ResticError>
+// ---------------------------
+impl From<ResticError> for Failure {
+    /// What restic said.
+    fn from(err: ResticError) -> Self {
+        Self {
+            code: err.code,
+            params: Value::Null,
+            text: err.text,
+        }
+    }
+}
+
+/// How long a repository may take to open before its server is asked whether it is there.
+const PATIENCE: Duration = Duration::from_secs(5);
+
+// ---------------------------
 //   run_test
 // ---------------------------
-/// Open a repository (restic cat config); with init, create it when there is none. The error code, or "".
-async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
+/// Open a repository (restic cat config); with init, create it when there is none.
+///
+/// restic tries a server that does not answer again and again, for longer than the test may
+/// take, and says nothing meanwhile: after PATIENCE the server is asked beside it, and one
+/// that cannot be reached ends the test with the reason and the address. Only while nothing
+/// was written: a creation is never cut short for it.
+async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), Failure> {
     let Some(repo) = parts.store.config().repo(repo_id).cloned() else {
-        return "not_found".into();
+        return Err(Failure::coded("not_found"));
     };
     let (url, roots) = (repo.url.clone(), parts.store.roots.repo.clone());
     match blocking(move || check_local_repo(&url, &roots)).await {
         Ok(Ok(())) => {}
-        Ok(Err(err)) => return err.code.to_string(),
-        Err(_) => return "internal_error".into(),
+        Ok(Err(err)) => return Err(Failure::coded(err.code)),
+        Err(_) => return Err(Failure::coded("internal_error")),
     }
     // The repository and its key of the same moment: it may be made with that key just below.
     let (config, vault) = parts.store.config_and_vault();
     let Some(repo) = config.repo(repo_id) else {
-        return "not_found".into();
+        return Err(Failure::coded("not_found"));
     };
     let Ok(target) = parts.store.target(repo, Some(&vault)) else {
-        return "global_key_unset".into();
+        return Err(Failure::coded("global_key_unset"));
     };
     let cancel = CancellationToken::new();
     let cat = ["cat".to_string(), "config".into()];
+    let unreached = async {
+        tokio::time::sleep(PATIENCE).await;
+        match storages::unreached(parts, &repo.storage).await {
+            Some(failure) => failure,
+            // It is there: what is wrong, if anything is, is for restic to say.
+            None => std::future::pending().await,
+        }
+    };
     let attempt = async {
-        let mut result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
+        let mut result = tokio::select! {
+            result = parts.restic.run(&target, &cat, None, None, None, true, &cancel) => result?,
+            failure = unreached => return Err(failure),
+        };
         if result.exit_code == EXIT_NO_REPO && init {
             parts
                 .logs
@@ -808,11 +868,7 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
                 .run(&target, &["init".into()], None, None, None, false, &cancel)
                 .await?;
             if created.exit_code != EXIT_OK {
-                return Err(ResticError::exited(
-                    &created.error_text(),
-                    created.exit_code,
-                    "repo_init_failed",
-                ));
+                return Err(ResticError::exited(&created.error_text(), created.exit_code, "repo_init_failed").into());
             }
             // Only a creation that happened is in the audit log.
             parts
@@ -823,19 +879,19 @@ async fn run_test(parts: &Parts, repo_id: &str, init: bool) -> String {
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
         }
         if result.exit_code != EXIT_OK {
-            return Err(ResticError::exited(&result.error_text(), result.exit_code, "restic_failed"));
+            return Err(ResticError::exited(&result.error_text(), result.exit_code, "restic_failed").into());
         }
         Ok(())
     };
     match tokio::time::timeout(TEST_TIMEOUT, attempt).await {
-        Ok(Ok(())) => String::new(),
-        Ok(Err(err)) => {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(failure)) => {
             parts
                 .logs
-                .add(SOURCE_RESTIC, &format!("Test of {} failed: {}", repo.name, err.text));
-            err.code
+                .add(SOURCE_RESTIC, &format!("Test of {} failed: {}", repo.name, failure.text));
+            Err(failure)
         }
-        Err(_) => "test_timeout".into(),
+        Err(_) => Err(Failure::coded("test_timeout")),
     }
 }
 
@@ -862,14 +918,15 @@ pub async fn test_and_record(parts: &Arc<Parts>, repo_id: &str, init: bool) -> V
     }
     let fingerprint = parts.store.fingerprint("repo", repo_id);
     // Plugged in but not mounted: nothing is created in the empty folder under it.
-    let code = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
-        "disk_not_mounted".to_string()
+    let result = if parts.engine.disk_not_mounted(repo_id).await.is_some() {
+        Err(Failure::coded("disk_not_mounted"))
     } else {
         run_test(parts, repo_id, init).await
     };
+    let (code, params) = result.err().map_or_else(Default::default, |f| (f.code, f.params));
     let (store, id) = (Arc::clone(&parts.store), repo_id.to_string());
     blocking(move || {
-        store.record_test("repo", &id, code.is_empty(), &code, &Value::Null, Some(fingerprint));
+        store.record_test("repo", &id, code.is_empty(), &code, &params, Some(fingerprint));
         store.tested("repo", &id)
     })
     .await

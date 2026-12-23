@@ -803,7 +803,7 @@ async function savePlan(draft, id, root, errorBox) {
     return answer;
   }
   const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
-  if (failed.length) toast(t("plan.saved_untested", { error: [t(`error.${failed[0].code || "unknown"}`), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
+  if (failed.length) toast(t("plan.saved_untested", { error: [t(`error.${failed[0].code || "unknown"}`, failed[0].params || {}), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
   else toast(t("plan.saved", { name: answer.data.plan.name }), "ok");
   return answer;
 }
