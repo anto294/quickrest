@@ -86,6 +86,16 @@ pub fn texts(language: &str) -> Texts {
 }
 
 // ---------------------------
+//   counted
+// ---------------------------
+/// The text of key in a table for so many: that for one ("<key>_one") when there is one, as the
+/// page picks it.
+fn counted(table: &HashMap<String, String>, key: &str, count: u64) -> String {
+    let one = (count == 1).then(|| table.get(&format!("{key}_one"))).flatten();
+    one.or_else(|| table.get(key)).cloned().unwrap_or_else(|| key.to_string())
+}
+
+// ---------------------------
 //   message
 // ---------------------------
 /// The text of the notification of an operation that ended.
@@ -125,7 +135,7 @@ pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &
         .and_then(Value::as_f64)
         .map_or_else(|| "—".to_string(), |r| format!("{:.0}%", r * 100.0));
     let mut lines = vec![
-        text("notify.summary_head")
+        counted(&table, "notify.summary_head", backups)
             .replace("{count}", &backups.to_string())
             .replace("{rate}", &rate),
     ];
@@ -140,12 +150,7 @@ pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &
     }
     let urgent = !bad.is_empty();
     if urgent {
-        let key = if bad.len() == 1 {
-            "notify.summary_look_one"
-        } else {
-            "notify.summary_look"
-        };
-        lines.push(text(key).replace("{count}", &bad.len().to_string()));
+        lines.push(counted(&table, "notify.summary_look", bad.len() as u64).replace("{count}", &bad.len().to_string()));
         lines.extend(bad);
     } else {
         lines.push(text("notify.summary_fine"));
@@ -464,10 +469,8 @@ impl Notifier {
             (true, true) => "notify.disk_failed",
             (true, false) => "notify.disk_failed_mounted",
         };
-        let text = table
-            .get(key)
-            .cloned()
-            .unwrap_or_else(|| key.to_string())
+        // The number the sentence begins with.
+        let text = counted(&table, key, if failed > 0 { failed } else { ok } as u64)
             .replace("{name}", name)
             .replace("{ok}", &ok.to_string())
             .replace("{failed}", &failed.to_string());
@@ -520,10 +523,8 @@ impl Notifier {
         let Some(target) = Target::of(&self.store) else {
             return;
         };
-        let text = texts(&settings.notify_language)
-            .get("notify.deletions_waiting")
-            .cloned()
-            .unwrap_or_else(|| "notify.deletions_waiting".to_string())
+        let table = texts(&settings.notify_language);
+        let text = counted(&table, "notify.deletions_waiting", count as u64)
             .replace("{count}", &count.to_string())
             .replace("{repo}", repo)
             .replace("{due}", &crate::deletions::local_time(due));
@@ -659,6 +660,30 @@ mod tests {
             Some("QuickRest: test notification")
         );
         assert!(read_texts("none").is_empty());
+    }
+
+    /// One of a thing is told as one, in every text with a number in front of it.
+    #[test]
+    fn one_is_told_as_one() {
+        let table = texts("en");
+        for key in [
+            "deletions_waiting",
+            "disk_done",
+            "disk_done_mounted",
+            "disk_failed",
+            "disk_failed_mounted",
+            "summary_head",
+            "summary_look",
+        ] {
+            let key = format!("notify.{key}");
+            let (one, two) = (counted(&table, &key, 1), counted(&table, &key, 2));
+            assert!(
+                one != two && !one.contains("1 snapshots") && !one.contains("} backups") && !one.contains("} snapshots"),
+                "{one}"
+            );
+            assert_eq!(counted(&table, &key, 0), two, "{key}");
+        }
+        assert_eq!(counted(&table, "notify.none", 1), "notify.none");
     }
 
     #[tokio::test]
