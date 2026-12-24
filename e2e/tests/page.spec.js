@@ -2174,6 +2174,18 @@ test("the saved password of the email, and a plan's health check, can be removed
   expect(sent[0].healthcheck_url).toBe("");
 });
 
+test("a test notification that was not sent says why", async ({ page }) => {
+  // The answer is made up, as the service gives it: nothing leaves for a server.
+  const text = "ntfy.example.com: HTTP 403";
+  await page.route("**/api/v1/notify/test", (route) =>
+    route.fulfill({ status: 502, json: { error: "notify_failed", problems: [{ field: "", code: "notify_failed", params: { text } }] } }));
+  await logIn(page);
+  await page.goto("/#/settings/notifications");
+  await page.locator(".settings-body").getByRole("button", { name: "Send a test" }).click();
+  await expect(page.locator("#toasts")).toContainText(`The notification could not be sent. (${text})`);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("the name proposed for a folder of what is restored has no dash too many", async ({ page }) => {
   await logIn(page);
   // The plan's name is cut where a space was.

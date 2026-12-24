@@ -1,8 +1,8 @@
-//! The fields of a plan or a storage as a command writes them, FIELD=VALUE: what each one holds,
-//! what is wrong in what was written, and what it makes of the document the page would send.
+//! The fields of a plan, a storage or the settings as a command writes them, FIELD=VALUE: what each
+//! one holds, what is wrong in what was written, and what it makes of the document the page would send.
 //!
-//! The names are the page's own, those of the configuration as code. What a field holds is read
-//! in a plan and a storage of the program itself, so a field added there is known here too.
+//! The names are the page's own, those of the configuration as code. What a field holds is read in
+//! a plan, a storage and the settings of the program itself, so a field added there is known here too.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::LazyLock;
@@ -13,9 +13,9 @@ use super::show::{Names, clean, text};
 use crate::config::{self, REST_ENV};
 use crate::{hostkeys, providers};
 
-/// What a new storage and a new plan of this program are, for the names of their fields and
-/// what each one holds.
-static MODELS: LazyLock<(Value, Value)> = LazyLock::new(|| {
+/// What a new storage, a new plan and the settings of a new install are in this program, for the
+/// names of their fields and what each one holds.
+static MODELS: LazyLock<(Value, Value, Value)> = LazyLock::new(|| {
     let storage = json!({"name": "x", "kind": "local", "location": "/x"});
     let storage = config::storage_from_json(&storage, "aaaaaaaa", None).expect("a storage");
     let plan = json!({"name": "x", "storage": storage.id, "path": "x", "paths": ["/x"]});
@@ -23,12 +23,16 @@ static MODELS: LazyLock<(Value, Value)> = LazyLock::new(|| {
     (
         serde_json::to_value(storage).unwrap_or_default(),
         serde_json::to_value(plan).unwrap_or_default(),
+        serde_json::to_value(config::Settings::default()).unwrap_or_default(),
     )
 });
 /// QuickRest's own, never written by hand.
 const OWN: [&str; 2] = ["id", "secret_names"];
 /// The secrets of a plan: a key of its own, its database's password, its health check's address.
 const PLAN_SECRETS: [&str; 3] = ["password", "db_password", "healthcheck_url"];
+/// The secrets of the settings: where the notifications go (the address holds a token, or is
+/// itself what lets one write there), and the password of the email server.
+const SETTINGS_SECRETS: [&str; 2] = ["notify_url", "email_password"];
 /// The fields shown first, those one looks for; the others follow by name.
 const FIRST: [&str; 13] = [
     "name",
@@ -48,7 +52,7 @@ const FIRST: [&str; 13] = [
 /// How far a field's name may be from another to be taken for it badly written.
 const NEAR: usize = 2;
 /// What a person may call a field that has another name.
-const CALLED: [(Kind, &str, &str); 11] = [
+const CALLED: [(Kind, &str, &str); 19] = [
     (Kind::Plan, "copies", "replicas"),
     (Kind::Plan, "copy", "replicas"),
     (Kind::Plan, "folder", "paths"),
@@ -60,6 +64,14 @@ const CALLED: [(Kind, &str, &str); 11] = [
     (Kind::Storage, "address", "location"),
     (Kind::Storage, "server", "location"),
     (Kind::Storage, "type", "kind"),
+    (Kind::Settings, "name", "instance_name"),
+    (Kind::Settings, "language", "notify_language"),
+    (Kind::Settings, "address", "notify_url"),
+    (Kind::Settings, "url", "notify_url"),
+    (Kind::Settings, "service", "notify_format"),
+    (Kind::Settings, "email", "email_to"),
+    (Kind::Settings, "copies", "state_copies"),
+    (Kind::Settings, "summary", "summary_schedule"),
 ];
 /// The most letters shown of a value that changed.
 const SHOWN: usize = 100;
@@ -76,6 +88,8 @@ pub enum Kind {
     Plan,
     /// A storage.
     Storage,
+    /// The settings: one document, with no name and no ID.
+    Settings,
 }
 
 // ---------------------------
@@ -87,14 +101,16 @@ impl Kind {
         match self {
             Self::Plan => "plan",
             Self::Storage => "storage",
+            Self::Settings => "settings",
         }
     }
 
-    /// Their list, in the configuration and in the API's paths.
+    /// Where they are, in the configuration and in the API's paths.
     pub fn list(self) -> &'static str {
         match self {
             Self::Plan => "plans",
             Self::Storage => "storages",
+            Self::Settings => "settings",
         }
     }
 
@@ -103,6 +119,16 @@ impl Kind {
         match self {
             Self::Plan => &MODELS.1,
             Self::Storage => &MODELS.0,
+            Self::Settings => &MODELS.2,
+        }
+    }
+
+    /// Its secrets with a field of their own (those of a storage are secrets.NAME).
+    fn secrets(self) -> &'static [&'static str] {
+        match self {
+            Self::Plan => &PLAN_SECRETS,
+            Self::Storage => &[],
+            Self::Settings => &SETTINGS_SECRETS,
         }
     }
 }
@@ -178,6 +204,18 @@ pub fn has(given: &[Given], field: &str) -> bool {
     given.iter().any(|one| one.field == field)
 }
 
+/// Whether one of the fields written has a name that begins with one of these.
+pub fn any(given: &[Given], beginnings: &[&str]) -> bool {
+    let begins = |one: &Given| beginnings.iter().any(|start| one.field.starts_with(start));
+    given.iter().any(begins)
+}
+
+/// The first of the fields written that is not one of these.
+pub fn other_than<'a>(given: &'a [Given], fields: &[&str]) -> Option<&'a str> {
+    let mut names = given.iter().map(|one| one.field.as_str());
+    names.find(|name| !fields.contains(name))
+}
+
 /// A text of a file, without the line break that ends its last line.
 pub fn one_text(mut text: String) -> String {
     if text.ends_with('\n') {
@@ -208,9 +246,13 @@ pub fn read(kind: Kind, words: &[String], file: &mut dyn FnMut(&str) -> Result<S
 fn read_one(kind: Kind, word: &str, file: &mut dyn FnMut(&str) -> Result<String, String>) -> Result<Given, String> {
     let Some((name, value)) = word.split_once('=') else {
         let one = kind.word();
+        let which = if kind == Kind::Settings {
+            String::new()
+        } else {
+            format!(" {}", one.to_uppercase())
+        };
         return Err(format!(
-            "{word:?} is not FIELD=VALUE: quickrest {one} {} shows the fields",
-            one.to_uppercase()
+            "{word:?} is not FIELD=VALUE: quickrest {one}{which} shows the fields"
         ));
     };
     let (field, how) = match (name.strip_suffix('+'), name.strip_suffix('-')) {
@@ -322,7 +364,7 @@ fn holds(kind: Kind, field: &str) -> Result<Holds, String> {
         (Kind::Storage, "ca_cert", None) => return Ok(Holds::Long),
         (Kind::Plan, "storage" | "source", None) => return Ok(Holds::Storage),
         (Kind::Plan, "replicas", None) => return Ok(Holds::Copies),
-        (Kind::Plan, name, None) if PLAN_SECRETS.contains(&name) => return Ok(Holds::Secret),
+        (_, name, None) if kind.secrets().contains(&name) => return Ok(Holds::Secret),
         _ => {}
     }
     let model = kind.model();
@@ -361,9 +403,9 @@ pub fn names(kind: Kind) -> Vec<String> {
             _ => all.push(name.clone()),
         }
     }
-    match kind {
-        Kind::Plan => all.extend(PLAN_SECRETS.map(String::from)),
-        Kind::Storage => all.push("secrets.NAME".into()),
+    all.extend(kind.secrets().iter().map(|name| (*name).to_string()));
+    if kind == Kind::Storage {
+        all.push("secrets.NAME".into());
     }
     all
 }
@@ -371,7 +413,10 @@ pub fn names(kind: Kind) -> Vec<String> {
 /// What is said of a field that is not there: the one it may be, else all of them.
 fn unknown(kind: Kind, field: &str) -> String {
     let all = names(kind);
-    let wrong = format!("a {} has no field {field:?}", kind.word());
+    let wrong = match kind {
+        Kind::Settings => format!("the settings have no field {field:?}"),
+        _ => format!("a {} has no field {field:?}", kind.word()),
+    };
     if let Some((.., name)) = CALLED.iter().find(|(of, word, _)| *of == kind && *word == field) {
         return format!("{wrong}: is it {name}?");
     }
@@ -768,7 +813,7 @@ mod tests {
     /// Every field of a plan and of a storage can be written, and is read as what it holds.
     #[test]
     fn every_field_can_be_written() {
-        for kind in [Kind::Plan, Kind::Storage] {
+        for kind in [Kind::Plan, Kind::Storage, Kind::Settings] {
             for name in super::names(kind) {
                 let field = name.replace("NAME", "a_name");
                 assert!(holds(kind, &field).is_ok(), "{field}");
@@ -802,6 +847,15 @@ mod tests {
         ] {
             assert_eq!(holds(Kind::Storage, field), Ok(expected), "{field}");
         }
+        for (field, expected) in [
+            ("instance_name", Holds::Text),
+            ("max_concurrent", Holds::Number),
+            ("email_to", Holds::Texts),
+            ("notify_url", Holds::Secret),
+            ("email_password", Holds::Secret),
+        ] {
+            assert_eq!(holds(Kind::Settings, field), Ok(expected), "{field}");
+        }
     }
 
     /// A name badly written is told with the one it may be, and QuickRest's own are none.
@@ -825,6 +879,13 @@ mod tests {
                 "retention is more than one field: retention.keep_daily",
             ),
             (Kind::Storage, "options", "options has a name for each: options.NAME=VALUE"),
+            (
+                Kind::Settings,
+                "notify_urls",
+                "the settings have no field \"notify_urls\": is it notify_url?",
+            ),
+            (Kind::Settings, "email", "is it email_to?"),
+            (Kind::Settings, "global_key_set", "Its fields: "),
         ] {
             let told = holds(kind, wrong).unwrap_err();
             assert!(told.contains(right), "{wrong}: {told}");
@@ -844,6 +905,11 @@ mod tests {
     fn a_word_badly_written_is_refused() {
         for (kind, word, says) in [
             (Kind::Plan, "schedule", "\"schedule\" is not FIELD=VALUE: quickrest plan PLAN"),
+            (
+                Kind::Settings,
+                "notify_on",
+                "\"notify_on\" is not FIELD=VALUE: quickrest settings shows the fields",
+            ),
             (Kind::Plan, "retries=many", "retries is a number, not \"many\""),
             (Kind::Plan, "forget=maybe", "forget is yes or no, not \"maybe\""),
             (Kind::Plan, "name+=x", "name is not a list: name=VALUE"),
@@ -868,6 +934,8 @@ mod tests {
             (Kind::Plan, "password=hunter2"),
             (Kind::Plan, "db_password=hunter2"),
             (Kind::Plan, "healthcheck_url=https://hc.example/hunter2"),
+            (Kind::Settings, "notify_url=https://ntfy.example/hunter2"),
+            (Kind::Settings, "email_password=hunter2"),
             (Kind::Storage, "secrets.pass=hunter2"),
             (Kind::Storage, "secrets.RESTIC_REST_PASSWORD=hunter2"),
             (Kind::Storage, "location=https://me:hunter2@nas.example/"),

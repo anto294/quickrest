@@ -3,7 +3,7 @@
 
 use super::{
     AUDIT_IDS, App, Arc, Bytes, Caller, Extension, HashMap, IntoResponse, Json, OPERATIONS_REMOVE_MAX, Path, Query, Response,
-    SOURCE_AUDIT, State, Value, blocking, error, json, query, read_json,
+    SOURCE_ALERTS, SOURCE_AUDIT, State, Value, blocking, error, error_with, json, query, read_json,
 };
 
 use crate::history::{Filter, STATES};
@@ -174,10 +174,19 @@ pub(super) async fn post_approval_notice(State(app): State<App>, body: Bytes) ->
 // ---------------------------
 //   post_notify_test
 // ---------------------------
-/// Send a test notification with the saved settings.
+/// Send a test notification with the saved settings. One that fails says why, here and in the
+/// log: the reason never holds a token of the address (NotifyError).
 pub(super) async fn post_notify_test(State(app): State<App>) -> Response {
-    match app.parts.notifier.test().await {
-        Ok(()) => Json(json!({"ok": true})).into_response(),
-        Err(err) => error(502, err.code),
-    }
+    let Err(err) = app.parts.notifier.test().await else {
+        return Json(json!({"ok": true})).into_response();
+    };
+    app.parts
+        .logs
+        .add(SOURCE_ALERTS, &format!("Cannot send the test notification: {}", err.text));
+    let params = if err.code == "notify_unset" {
+        json!({})
+    } else {
+        json!({"text": err.text})
+    };
+    error_with(502, err.code, &json!([{"field": "", "code": err.code, "params": params}]))
 }

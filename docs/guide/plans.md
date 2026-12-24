@@ -95,7 +95,7 @@ less what the filters leave out, folder by folder, with restic's own scanner and
 the count is the backup's). Nothing is saved and no file is read: only names and sizes. It
 names folders that are not there now and items that cannot be read (a backup would end with a
 warning). It stops after a minute and then shows "at least". Admins only, since it walks
-whole folders as root.
+whole folders as root. From a terminal: [`quickrest dry-run`](../reference/cli.md#back-up).
 
 ## Where: storage, folder, key
 

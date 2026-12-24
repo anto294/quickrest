@@ -231,6 +231,20 @@ pub const COMMANDS: &[Command] = &[
                refused, since that backup may have read the files before you changed them.",
     },
     Command {
+        name: "dry-run",
+        group: "",
+        takes: "PLAN [FIELD=VALUE...]",
+        words: (1, WORDS_MAX),
+        choices: &[&JSON],
+        does: "count what a backup would hold: nothing is saved, no file is read",
+        more: "With fields written, it counts as if the plan had them: to try a folder or an exclusion first.\n\
+               \n\
+               \u{20} quickrest dry-run Documents excludes+='*.iso'\n\
+               \n\
+               They are paths, excludes, iexcludes, exclude_caches, exclude_larger_than and one_file_system, as\n\
+               quickrest change-plan takes them. After a minute it says what it counted until then.",
+    },
+    Command {
         name: "cancel",
         group: "",
         takes: "ID",
@@ -511,10 +525,64 @@ pub const COMMANDS: &[Command] = &[
         does: "take a storage that no plan uses out of QuickRest; what is in it stays",
         more: "",
     },
-    // Its name is of two words: the others of "quickrest config" are main.rs's.
+    Command {
+        name: "settings",
+        group: "Set up",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "the settings, each as change-settings takes it",
+        more: "Of the secrets, only the names. Those of the login, the people and the keys are in the page.",
+    },
+    Command {
+        name: "change-settings",
+        group: "",
+        takes: "FIELD=VALUE...",
+        words: (1, WORDS_MAX),
+        choices: &[&JSON],
+        does: "change settings, and nothing else of them",
+        more: "Where the notifications go, and when; the name of the install; the operations at once; the copies of\n\
+               QuickRest's own state:\n\
+               \n\
+               \u{20} quickrest change-settings notify_format=ntfy notify_url=@/root/ntfy-address\n\
+               \u{20} quickrest change-settings email_to+=anna@example.com notify_on=always\n\
+               \u{20} quickrest change-settings state_copy_schedule='15 0 * * *' state_copies=30\n\
+               \n\
+               notify_url and email_password are secrets: @FILE takes them from a file, @- from another program. A\n\
+               shorter delete_delay is the page's to set: it asks for the password.",
+    },
+    Command {
+        name: "test-notification",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "send a test notification where the settings say",
+        more: "",
+    },
+    // The names of two words: the others of "quickrest config" are main.rs's.
+    Command {
+        name: "config copies",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "the copies of QuickRest's own state on this machine",
+        more: "To bring one back, or to remove one, use the page: it asks for the password.",
+    },
+    Command {
+        name: "config copy",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "make one now: the configuration, the keys and the history",
+        more: "It stays on this machine, where root alone reads it, until it is removed in the page. For a place away\n\
+               from here there is the export of the page, encrypted with a passphrase.",
+    },
     Command {
         name: CONFIG_APPLY,
-        group: "Set up",
+        group: "",
         takes: "[FILE]",
         words: (0, 1),
         choices: &[&JSON],

@@ -88,7 +88,7 @@ it: they belong to the install.
 | Copies kept | 14 (0 makes none, at most 365) | the newest scheduled copies |
 
 A copy is also made **before every import or restore** (the newest 5 of those stay), and by
-hand with **Make a copy now** (kept until removed). Manual copies and those made before a
+hand with **Make a copy now** or `quickrest config copy` (kept until removed). Manual copies and those made before a
 change also hold the history. **Restore** goes back to a copy, with or without its history; a
 copy of the current state is made first, so it can be undone.
 

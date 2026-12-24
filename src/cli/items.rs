@@ -25,6 +25,18 @@ const STATE: [&str; 8] = [
 /// What is said to who makes a storage and does not say where it is.
 const WHERE: &str = "where is it? location=/a/folder of this machine, location=https://... for a REST server, or kind=... for one of \
                      rclone's: quickrest help add-storage";
+/// What is said while a plan or a storage is saved.
+const SAVING: &str = "Saving and testing...";
+/// The fields of a plan that say what a backup holds: those a dry run counts with
+/// (config::sources_from_json).
+const COUNTED: [&str; 6] = [
+    "paths",
+    "excludes",
+    "iexcludes",
+    "exclude_caches",
+    "exclude_larger_than",
+    "one_file_system",
+];
 /// The most letters of a folder made from a plan's name (editor.js, pathOfName).
 const FOLDER_MAX: usize = 60;
 
@@ -54,9 +66,8 @@ fn found(kind: Kind, asked: &Asked, names: &Names) -> Step<(String, Value)> {
 // ---------------------------
 //   given
 // ---------------------------
-/// The fields among the words after the first, with the files they name read.
-async fn given(kind: Kind, asked: &Asked, console: &Console<'_>) -> Step<Vec<Given>> {
-    let words = asked.words.get(1..).unwrap_or_default();
+/// The fields written in some words, with the files they name read.
+pub(super) async fn given(kind: Kind, words: &[String], console: &Console<'_>) -> Step<Vec<Given>> {
     let mut input = if fields::from_input(kind, words) {
         Some(console.read_input().await.map_err(Halt::Usage)?)
     } else {
@@ -94,7 +105,7 @@ pub(super) async fn add(
     console: &mut Console<'_>,
     stop: &CancellationToken,
 ) -> Step<u8> {
-    let given = given(kind, asked, console).await?;
+    let given = given(kind, asked.words.get(1..).unwrap_or_default(), console).await?;
     let (one, name) = (kind.word(), asked.word(0));
     if fields::has(&given, "name") {
         return Err(Halt::Usage(format!(
@@ -111,7 +122,7 @@ pub(super) async fn add(
     }
     let mut document = match kind {
         Kind::Plan => new_plan(name, &names),
-        Kind::Storage => json!({"name": name, "secrets": {}}),
+        Kind::Storage | Kind::Settings => json!({"name": name, "secrets": {}}),
     };
     fields::apply(kind, &mut document, &given, &names).map_err(Halt::Failed)?;
     // What is asked of a person first, and the service would say in the words of a form.
@@ -124,7 +135,7 @@ pub(super) async fn add(
         return Err(Halt::Failed(missing));
     }
     let path = format!("/api/v1/{}", kind.list());
-    match save(service, "POST", &path, &document, console, stop).await? {
+    match save(service, "POST", &path, &document, SAVING, console, stop).await? {
         (201, answer) => saved(kind, None, &answer, names, asked, service, console).await,
         (_, data) => Err(Halt::Failed(show::not_saved(&data, &names))),
     }
@@ -185,7 +196,7 @@ pub(super) async fn change(
     console: &mut Console<'_>,
     stop: &CancellationToken,
 ) -> Step<u8> {
-    let given = given(kind, asked, console).await?;
+    let given = given(kind, asked.words.get(1..).unwrap_or_default(), console).await?;
     // The service would leave it as it is without a word: the repository is made with its key.
     if kind == Kind::Plan && fields::has(&given, "password") {
         return Err(Halt::Usage(
@@ -215,7 +226,7 @@ pub(super) async fn change(
             (200, json!({kind.word(): before}))
         } else {
             let path = format!("/api/v1/{}/{id}", kind.list());
-            save(service, "PUT", &path, &document, console, stop).await?
+            save(service, "PUT", &path, &document, SAVING, console, stop).await?
         };
         if status == 200 {
             // What it is now, as the service keeps it.
@@ -248,17 +259,18 @@ fn kept_secrets(storage: &Value) -> Value {
 // ---------------------------
 //   save
 // ---------------------------
-/// Send a document to be saved and tested, which takes as long as a server that does not answer.
-/// Ctrl+C leaves it to the service, which goes on with what it has begun.
-async fn save(
+/// Send a document to be saved, and a plan or a storage tested, which takes as long as a server
+/// that does not answer. Ctrl+C leaves it to the service, which goes on with what it has begun.
+pub(super) async fn save(
     service: &Service,
     method: &str,
     path: &str,
     document: &Value,
+    doing: &str,
     console: &mut Console<'_>,
     stop: &CancellationToken,
 ) -> Step<(u16, Value)> {
-    console.progress("Saving and testing...");
+    console.progress(doing);
     tokio::select! {
         biased;
         answer = service.send(method, path, Some(document)) => answer,
@@ -323,7 +335,7 @@ async fn saved(
 pub(super) fn failing(kind: Kind, answer: &Value) -> Vec<(String, &Value)> {
     let tested = &answer["tested"];
     let all: Vec<(String, &Value)> = match kind {
-        Kind::Storage => vec![(String::new(), tested)],
+        Kind::Storage | Kind::Settings => vec![(String::new(), tested)],
         Kind::Plan => tested
             .as_object()
             .into_iter()
@@ -375,4 +387,44 @@ pub(super) async fn delete(kind: Kind, asked: &Asked, service: &Service, console
         ));
     }
     Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   dry_run
+// ---------------------------
+/// Count what a backup of a plan would hold, as it is or with some fields changed: nothing is
+/// saved, and no file is read. A warning when a backup would end with one, or the count was cut.
+pub(super) async fn dry_run(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let kind = Kind::Plan;
+    let given = given(kind, asked.words.get(1..).unwrap_or_default(), console).await?;
+    if let Some(field) = fields::other_than(&given, &COUNTED) {
+        return Err(Halt::Usage(format!(
+            "{field} does not change what a backup holds. These do: {}",
+            COUNTED.join(", ")
+        )));
+    }
+    let names = names(service).await?;
+    let (_, mut document) = found(kind, asked, &names)?;
+    fields::apply(kind, &mut document, &given, &names).map_err(Halt::Failed)?;
+    console.progress("Counting...");
+    let counted = match service.send("POST", "/api/v1/plans/dry-run", Some(&document)).await? {
+        (200, counted) => counted,
+        (_, data) => return Err(Halt::Failed(show::not_saved(&data, &names))),
+    };
+    let look = [&counted["missing"], &counted["unreadable"]]
+        .iter()
+        .any(|list| list.as_array().is_some_and(|list| !list.is_empty()));
+    let code = if look || counted["errors"] != 0 || counted["truncated"] == true {
+        EXIT_WARNING
+    } else {
+        EXIT_OK
+    };
+    if asked.has(&JSON) {
+        console.say_json(&counted);
+    } else {
+        let changed: Vec<String> = asked.words.iter().map(|word| fields::quoted(word)).collect();
+        let keep = (!given.is_empty()).then(|| changed.join(" "));
+        console.say(&show::dry_run(&show::name(&document), &counted, keep.as_deref()));
+    }
+    Ok(code)
 }

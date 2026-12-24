@@ -2986,6 +2986,26 @@ async fn keys_remotes_and_helpers() {
     assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "x").await.0, 400);
     let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
     assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("notify_unset")));
+    // One that fails says why, here and in the log, and never the address, which holds the token.
+    let settings = json!({"max_concurrent": 2, "notify_format": "json", "notify_url": "https://name.invalid/a-token"});
+    let (status, ..) = call(socket, "PUT", "/api/v1/settings", &[], &settings.to_string()).await;
+    assert_eq!(status, 200);
+    let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
+    let refused = parsed(&body);
+    assert_eq!((status, &refused["error"]), (502, &json!("notify_failed")));
+    let why = refused["problems"][0]["params"]["text"].as_str().unwrap().to_string();
+    assert!(why.starts_with("name.invalid: ") && !why.contains("a-token"), "{why}");
+    let told = format!("Cannot send the test notification: {why}");
+    assert!(core.parts.logs.since(0).iter().any(|line| line.text == told));
+    let (status, ..) = call(
+        socket,
+        "PUT",
+        "/api/v1/settings",
+        &[],
+        "{\"max_concurrent\": 2, \"notify_url\": \"\"}",
+    )
+    .await;
+    assert_eq!(status, 200);
     assert_eq!(
         parsed(&call(socket, "GET", "/api/v1/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
             .as_array()
@@ -3827,6 +3847,9 @@ fn what_a_command_may_do() {
         ("DELETE", "/api/v1/storages/{storage}"),
         ("POST", DECLARED_APPLY_PATH),
         ("POST", DECLARED_CHECK_PATH),
+        ("POST", "/api/v1/plans/dry-run"),
+        ("POST", "/api/v1/notify/test"),
+        ("PUT", "/api/v1/settings"),
     ] {
         assert!(may(method, template, template), "{method} {template}");
         assert!(
@@ -3834,6 +3857,8 @@ fn what_a_command_may_do() {
             "{template}"
         );
     }
+    let copies = "/api/v1/state/copies";
+    assert!(may("GET", copies, copies) && may("POST", copies, copies) && !may("DELETE", copies, copies));
     let operation = "/api/v1/plans/{plan}/{op}";
     for (last, allowed) in [("pause", true), ("resume", true), ("command", false), ("anything", false)] {
         assert_eq!(
@@ -3843,9 +3868,12 @@ fn what_a_command_may_do() {
         );
     }
     for (method, template) in [
-        ("PUT", "/api/v1/settings"),
-        ("POST", "/api/v1/plans/dry-run"),
         ("POST", "/api/v1/plans/{plan}/command/write"),
+        ("POST", "/api/v1/settings"),
+        ("POST", "/api/v1/state/copies/{name}/restore"),
+        ("DELETE", "/api/v1/state/copies/{name}"),
+        ("POST", "/api/v1/state/export"),
+        ("POST", "/api/v1/update/install"),
         ("POST", "/api/v1/storages/{storage}/repository"),
         ("GET", "/api/v1/storages/{storage}/folders"),
         ("POST", "/api/v1/host-keys"),

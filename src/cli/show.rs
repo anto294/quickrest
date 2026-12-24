@@ -148,9 +148,18 @@ fn problem_text(problem: &Value) -> String {
         .filter(|f| !f.is_empty())
         .map_or_else(String::new, |f| format!("{f}: "));
     let code = problem["code"].as_str().unwrap_or("unknown");
-    let more = problem["params"]["text"]
+    let mut more = problem["params"]["text"]
         .as_str()
         .map_or_else(String::new, |t| format!(" ({t})"));
+    // The page shows the choices in a menu.
+    let choices: Vec<String> = list(&problem["params"]["choices"])
+        .iter()
+        .map(plain)
+        .filter(|choice| !choice.is_empty())
+        .collect();
+    if !choices.is_empty() {
+        let _ = write!(more, " It is one of: {}.", choices.join(", "));
+    }
     format!("{field}{}{more}", text_of(&format!("error.{code}"), &problem["params"]))
 }
 
@@ -1265,8 +1274,8 @@ pub fn name(one: &Value) -> String {
     plain(&one["name"])
 }
 
-/// A plan or a storage with its fields, as the commands take them (all, or those that say
-/// something); then what is kept and not shown, and what is wrong in it.
+/// A plan, a storage or the settings with their fields, as the commands take them (all, or those
+/// that say something); then what is kept and not shown, and what is wrong in it.
 pub fn one(kind: Kind, document: &Value, names: &Names, all: bool) -> String {
     let mut shown = String::new();
     for line in fields::written(kind, document, names, all) {
@@ -1281,6 +1290,11 @@ pub fn one(kind: Kind, document: &Value, names: &Names, all: bool) -> String {
         Kind::Storage => list(&document["secret_set"])
             .iter()
             .map(|secret| format!("secrets.{}", clean(&plain(secret))))
+            .collect(),
+        Kind::Settings => [("notify_set", "notify_url"), ("email_password_set", "email_password")]
+            .iter()
+            .filter(|(set, _)| document[*set] == true)
+            .map(|(_, field)| (*field).to_string())
             .collect(),
     };
     if document["ca_cert"].as_str().is_some_and(|text| !text.is_empty()) {
@@ -1341,7 +1355,7 @@ pub fn saved(kind: Kind, one: &Value, changes: Option<&[String]>, tested: &Value
         Kind::Storage if tested["state"] == "ok" => {
             let _ = write!(told, " {}", text("storage.test_ok", &[]));
         }
-        Kind::Storage => {}
+        Kind::Storage | Kind::Settings => {}
     }
     told.push('\n');
     told
@@ -1383,6 +1397,30 @@ pub fn not_saved(data: &Value, names: &Names) -> String {
         why.push_str(GLOBAL_KEY_HINT);
     }
     why
+}
+
+/// What became of the settings just saved. sending: what was written is about the notifications.
+pub fn settings_saved(changes: &[String], sending: bool) -> String {
+    if changes.is_empty() {
+        return "The settings are so already: nothing changed.\n".into();
+    }
+    let more = if sending {
+        " To try the notifications: quickrest test-notification"
+    } else {
+        ""
+    };
+    format!("{}\nThe settings are changed.{more}\n", changes.join("\n"))
+}
+
+/// Why the settings were not saved, and what to do about it from here.
+pub fn settings_not_saved(data: &Value) -> String {
+    // The page asks the password for it: a command has none to give.
+    if data["error"] == "reauth_required" {
+        return "nothing was saved: with a shorter delete_delay, snapshots are deleted with less time to keep them. The \
+                page does it, after the password; so does a file of configuration as code: quickrest config apply"
+            .into();
+    }
+    error_text(data)
 }
 
 /// How to set the key of the backups, where there is none.
@@ -1547,4 +1585,87 @@ pub fn restore_name(plan: &str) -> String {
         .filter(|part| !part.is_empty())
         .collect::<Vec<_>>()
         .join("-")
+}
+
+// ---------------------------
+//   Dry run in words
+// ---------------------------
+/// What a backup of a plan would hold. keep: the words of the command that would save the
+/// fields it was counted with, None when they are the plan's own.
+pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>) -> String {
+    let words = |key: &str, of: &Value| {
+        let count = plain(&of["files"]);
+        text(key, &[("count", count.clone()), ("n", count), ("size", size(&of["bytes"]))])
+    };
+    let cut = counted["truncated"] == true;
+    let total = words(if cut { "dry_run.total_cut" } else { "dry_run.total" }, counted);
+    let mut shown = format!("A backup of {}: {}\n", clean(plan), total);
+    let folders = list(&counted["folders"]);
+    if folders.len() > 1 {
+        let each = |folder: &Value| (clean(&plain(&folder["path"])), words("dry_run.counted", folder));
+        shown.push_str(&facts(&folders.iter().map(each).collect::<Vec<_>>()));
+    }
+    if cut {
+        let _ = writeln!(shown, "! {}", text("dry_run.cut", &[]));
+    }
+    let missing: Vec<String> = list(&counted["missing"]).iter().map(|path| clean(&plain(path))).collect();
+    if !missing.is_empty() {
+        let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
+    }
+    if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {
+        let errors = plain(&counted["errors"]);
+        let _ = writeln!(
+            shown,
+            "! {}",
+            text("dry_run.unreadable", &[("count", errors.clone()), ("n", errors)])
+        );
+        for one in list(&counted["unreadable"]) {
+            let _ = writeln!(shown, "    {}: {}", clean(&plain(&one["item"])), clean(&plain(&one["error"])));
+        }
+    }
+    if let Some(words) = keep {
+        let _ = writeln!(shown, "Nothing was saved. To keep it so: quickrest change-plan {words}");
+    }
+    shown
+}
+
+// ---------------------------
+//   Copies of the state in words
+// ---------------------------
+/// The copies of QuickRest's own state on this machine, newest first.
+pub fn state_copies(copies: &Value) -> String {
+    let word = |key: &str| text(&format!("selfbackup.{key}"), &[]);
+    let rows: Vec<Vec<String>> = list(&copies["copies"])
+        .iter()
+        .map(|copy| {
+            let count = |key: &str| text(&format!("count.{key}"), &[("count", plain(&copy[key]))]);
+            let history = if copy["history"] == true {
+                format!(", {}", word("copy_history"))
+            } else {
+                String::new()
+            };
+            let (why, holds) = match copy["error"].as_str() {
+                Some(code) => (text(&format!("error.{code}"), &[]), NOTHING.to_string()),
+                None => (
+                    word(&format!("reason_{}", plain(&copy["reason"]))),
+                    format!("{}, {}{history}", count("plans"), count("storages")),
+                ),
+            };
+            vec![plain(&copy["name"]), when(&copy["created"]), why, holds, size(&copy["size"])]
+        })
+        .collect();
+    if rows.is_empty() {
+        return format!("{}\n", word("no_copies"));
+    }
+    let shown = table(&["NAME", "MADE", "WHY", "HOLDS", ">SIZE"], &rows);
+    format!("{shown}\n{} {}\n", word("copies_where"), clean(&plain(&copies["dir"])))
+}
+
+/// A copy of the state just made, and where it is when that is known.
+pub fn state_copied(made: &Value, copies: &Value) -> String {
+    let name = clean(&plain(&made["name"]));
+    match copies["dir"].as_str() {
+        Some(dir) => format!("Copy made: {name}, in {}\n", clean(dir)),
+        None => format!("Copy made: {name}\n"),
+    }
 }
