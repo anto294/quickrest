@@ -2085,3 +2085,107 @@ test("the name proposed for a folder of what is restored has no dash too many", 
     expect(await page.evaluate((plan) => restoreFolderName(plan), name)).toMatch(/^restore-([a-z0-9]+-)*\d{8}-\d{4}$/);
   }
 });
+
+test("the keyboard stays where it was: on the choice just made, and on what opened a panel", async ({ page, browserName }) => {
+  await page.route("**/api/v1/settings", (route) => (route.request().method() === "PUT" ? route.fulfill({ json: {} }) : route.continue()));
+  await logIn(page);
+  await openPlan(page);
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  const editor = page.getByRole("dialog", { name: "Edit Documents" });
+  await edit.focus();
+  await page.keyboard.press("Enter");
+  await expect(editor).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(editor).toBeHidden();
+  await expect(edit).toBeFocused();
+  await page.keyboard.press("Enter");
+  // Each is drawn again when it is used: a tab, what a schedule is made of, a day of the week.
+  const tab = (name) => editor.getByRole("tab", { name, exact: true });
+  const kind = (name) => editor.getByRole("radio", { name, exact: true }).first();
+  const tuesday = editor.getByRole("button", { name: "Tue", exact: true }).first();
+  for (const choice of [tab("When"), kind("Every month"), kind("Every week"), tuesday, kind("Every day")]) {
+    await choice.focus();
+    await page.keyboard.press("Space");
+    await expect(choice).toBeFocused();
+    expect(await choice.evaluate((node) => node.ariaSelected ?? node.ariaChecked ?? node.ariaPressed)).toBe("true");
+  }
+  // The keys go on moving a list drawn again at each step (Safari opens its menu instead).
+  const hour = editor.getByLabel("Hour", { exact: true }).first();
+  if (browserName === "chromium") {
+    await hour.focus();
+    for (let turn = 0; turn < 3; turn += 1) await page.keyboard.press("ArrowDown");
+    await expect(hour).toBeFocused();
+    await expect(hour).toHaveValue("6");
+  }
+  // Used with a mouse or a finger, nothing is given the keyboard: a phone could open the list again.
+  await kind("Every week").click();
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  // A choice inside a part that its own change draws again whole.
+  await page.evaluate(() => closePanel());
+  await page.getByRole("button", { name: "Browse", exact: true }).first().click();
+  const snapshot = page.getByRole("dialog");
+  for (const [depth, part] of path.join(root, "data", "docs").split("/").filter(Boolean).entries()) {
+    await snapshot.locator("table.files").getByRole("button", { name: part, exact: true }).click();
+    await expect(snapshot.locator(".path-crumbs button")).toHaveCount(depth + 2);
+  }
+  for (const name of ["Where they were", "Replace the older"]) {
+    const choice = snapshot.getByRole("radio", { name, exact: true });
+    await choice.focus();
+    await page.keyboard.press("Space");
+    await expect(choice).toBeFocused();
+    await expect(choice).toHaveAttribute("aria-checked", "true");
+  }
+  await page.keyboard.press("Escape");
+  // A choice saved at once: the page is read again, and this part of it from the API once more.
+  await page.goto("/#/settings/safeguards");
+  const wait = page.locator('[data-field="delete_delay"] select');
+  await wait.focus();
+  await page.keyboard.press("Shift");
+  await wait.evaluate((node) => {
+    node.dataset.before = "1";
+    node.selectedIndex = 1;
+    node.dispatchEvent(new Event("change"));
+  });
+  await expect(page.locator("[data-before]")).toHaveCount(0);
+  await expect(wait).toBeFocused();
+});
+
+test("the keyboard goes back to the same choice only, and never takes the place of another", async ({ page }) => {
+  await logIn(page);
+  await page.keyboard.press("Shift");
+  // Three lists drawn again, one of which had the keyboard: the place of the one that has it after (-1: none).
+  const after = (held, names, meanwhile = "") => page.evaluate(async ([from, drawn, then]) => {
+    const box = document.getElementById("view").appendChild(document.createElement("div"));
+    const draw = (words) => clear(box).append(...words.map((name) => select([["1", "1"], ["2", "2"]], "1", { "aria-label": name })));
+    draw(["Hour", "Hour", "Day"]);
+    box.children[from].focus();
+    clear(box);
+    const now = Date.now;
+    if (then === "late") Date.now = () => now() + 2001;
+    if (then === "elsewhere") document.querySelector("#nav a, nav a").focus();
+    // Read from the API first, for a frame.
+    if (then) await new Promise(requestAnimationFrame);
+    box.append(...drawn.map((name) => select([["1", "1"], ["2", "2"]], "1", { "aria-label": name })));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    Date.now = now;
+    const place = [...box.children].indexOf(document.activeElement);
+    document.activeElement.blur();
+    box.remove();
+    return place;
+  }, [held, names, meanwhile]);
+  expect(await after(1, ["Hour", "Hour", "Day"])).toBe(1);
+  expect(await after(2, ["Day", "Hour", "Hour"])).toBe(0);
+  expect(await after(2, ["Hour", "Hour", "Month"])).toBe(-1);
+  expect(await after(1, ["Hour", "Hour", "Day"], "read")).toBe(1);
+  expect(await after(1, ["Hour", "Hour", "Day"], "late")).toBe(-1);
+  expect(await after(1, ["Hour", "Hour", "Day"], "elsewhere")).toBe(-1);
+  // Never a button that does something: the row under one removed has the same.
+  expect(await page.evaluate(async () => {
+    const box = document.getElementById("view").appendChild(document.createElement("div"));
+    clear(box).append(button("Remove", () => {}));
+    box.firstChild.focus();
+    clear(box).append(button("Remove", () => {}));
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    return document.activeElement === document.body;
+  })).toBe(true);
+});

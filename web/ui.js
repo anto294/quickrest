@@ -58,8 +58,10 @@ function svg(tag, attrs = {}, ...children) {
   return node;
 }
 
-// Remove every child of a node.
+// Remove every child of a node; the keyboard goes back on the choice it was on, once drawn again.
 function clear(node) {
+  giveKeyboardBack();
+  keepKeyboard(node);
   node.replaceChildren();
   return node;
 }
@@ -124,6 +126,61 @@ function iconButton(iconName, label, onclick, cls = "") {
 // A link inside the page.
 function link(href, ...children) {
   return el("a", { href }, ...children);
+}
+
+// ---------------------------
+//   Keyboard
+// ---------------------------
+
+// Whether the last thing used was a pointer (a mouse, a finger) and not the keyboard.
+let pointed = false;
+document.addEventListener("pointerdown", () => (pointed = true), true);
+document.addEventListener("keydown", () => (pointed = false), true);
+// The controls that hold a choice. Never a button that does something: the one drawn in the
+// place of a row that was removed must not take a second press.
+const CHOICES = "select, [role=radio], [role=tab], [aria-pressed], input[type=checkbox]";
+// How long the choice is looked for: the page may read from the API before it draws it again.
+const KEYBOARD_KEPT_MS = 2000;
+// The choice the keyboard was on when its part of the page was emptied: { node, at, words, until }.
+let keyboardWas = null;
+
+// What tells a choice from the others: its words, or those of its list.
+function choiceWords(node) {
+  return `${node.tagName} ${node.getAttribute("aria-label") || (node.closest("label") || node).textContent}`;
+}
+
+// A part of the page is about to be emptied: remember the choice in it that has the keyboard.
+// Drawn again, it is another element, and who moves with the keys would start over from the top
+// of the page at each press. Not for a pointer, which has no place to lose: given to a list on
+// a phone, the keyboard could open it again.
+function keepKeyboard(node) {
+  const held = document.activeElement;
+  if (pointed || !held || !held.matches(CHOICES) || !node.contains(held)) return;
+  const mine = { node, at: [...node.querySelectorAll(CHOICES)].indexOf(held), words: choiceWords(held), until: Date.now() + KEYBOARD_KEPT_MS };
+  keyboardWas = mine;
+  // Drawn at once, or after what it shows was read from the API: looked for until it is there.
+  const look = () => {
+    giveKeyboardBack();
+    if (keyboardWas === mine) requestAnimationFrame(look);
+  };
+  queueMicrotask(look);
+}
+
+// Give the keyboard back to the same choice drawn again, if it is there by now and nothing else
+// was given it meanwhile.
+function giveKeyboardBack() {
+  if (!keyboardWas) return;
+  const { node, at, words, until } = keyboardWas;
+  if (pointed || document.activeElement !== document.body || Date.now() > until) {
+    keyboardWas = null;
+    return;
+  }
+  const same = (choice) => choice && choiceWords(choice) === words;
+  const choices = [...node.querySelectorAll(CHOICES)];
+  const again = same(choices[at]) ? choices[at] : choices.find(same);
+  if (!again) return;
+  keyboardWas = null;
+  again.focus({ preventScroll: true });
 }
 
 // ---------------------------
@@ -494,6 +551,7 @@ function openPanel(title, body, onclose) {
   document.getElementById("panel-title").textContent = title;
   clear(document.getElementById("panel-body")).append(body);
   panel.onclose = onclose || null;
+  if (panel.hidden) panel.opener = document.activeElement;
   delete panel.dataset.dirty;
   panel.hidden = false;
   document.body.classList.add("panel-open");
@@ -510,6 +568,9 @@ function closePanel() {
   delete panel.dataset.dirty;
   panel.hidden = true;
   clear(document.getElementById("panel-body"));
+  // Closed with the keyboard, it goes back to what opened the panel, as with a dialog.
+  if (!pointed && panel.opener) panel.opener.focus({ preventScroll: true });
+  panel.opener = null;
   const done = panel.onclose;
   panel.onclose = null;
   if (done) done();
