@@ -102,7 +102,8 @@ and JSON exports carry the same figures (`GET /api/v1/report?days=N` too).
 | Email | an SMTP server, always encrypted: TLS from the start (usually 465) or STARTTLS, required (usually 587); sender; up to 10 recipients; a user and password if the server needs them |
 
 **Notify**: on **Failures and warnings** (default), **Every operation**, or **Never**.
-**Send a test** checks the address. The address is kept with the secrets, never shown again.
+**Send a test** checks the address, and says why when nothing could be sent. The address is kept
+with the secrets, never shown again.
 
 Notification addresses may not be loopback, link-local, multicast or `0.0.0.0` addresses: a
 service on the same machine is reached by its LAN address or name, not `localhost`.

@@ -2986,6 +2986,26 @@ async fn keys_remotes_and_helpers() {
     assert_eq!(call(socket, "PUT", "/api/v1/settings", &[], "x").await.0, 400);
     let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
     assert_eq!((status, parsed(&body)["error"].clone()), (502, json!("notify_unset")));
+    // One that fails says why, here and in the log, and never the address, which holds the token.
+    let settings = json!({"max_concurrent": 2, "notify_format": "json", "notify_url": "https://name.invalid/a-token"});
+    let (status, ..) = call(socket, "PUT", "/api/v1/settings", &[], &settings.to_string()).await;
+    assert_eq!(status, 200);
+    let (status, _, body) = call(socket, "POST", "/api/v1/notify/test", &[], "").await;
+    let refused = parsed(&body);
+    assert_eq!((status, &refused["error"]), (502, &json!("notify_failed")));
+    let why = refused["problems"][0]["params"]["text"].as_str().unwrap().to_string();
+    assert!(why.starts_with("name.invalid: ") && !why.contains("a-token"), "{why}");
+    let told = format!("Cannot send the test notification: {why}");
+    assert!(core.parts.logs.since(0).iter().any(|line| line.text == told));
+    let (status, ..) = call(
+        socket,
+        "PUT",
+        "/api/v1/settings",
+        &[],
+        "{\"max_concurrent\": 2, \"notify_url\": \"\"}",
+    )
+    .await;
+    assert_eq!(status, 200);
     assert_eq!(
         parsed(&call(socket, "GET", "/api/v1/cron?expr=0+3+*+*+*", &[], "").await.2)["runs"]
             .as_array()
