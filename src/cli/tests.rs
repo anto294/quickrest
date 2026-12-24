@@ -3204,6 +3204,35 @@ async fn people_and_tokens_from_the_terminal() {
         "{told}"
     );
     assert_eq!(ask(&["delete-token", "ci"]).await.0, EXIT_OK);
+    // What was approved is what is done: a password made here would be another one each time.
+    for words in [
+        &["add-person", "eve", "roles=viewer"][..],
+        &["change-person", "anna", "--new-password"],
+    ] {
+        let (code, _, err) = ask(words).await;
+        assert!(
+            code == EXIT_FAILED && err.contains("with four eyes on") && err.contains("password=@FILE"),
+            "{err}"
+        );
+    }
+    let words = [
+        "add-person",
+        "eve",
+        "roles=viewer",
+        &from_file,
+        "--reason",
+        "She starts on Monday",
+    ];
+    let (_, _, err) = ask(&words).await;
+    let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
+    let listed = bench.ok(&["approvals"]).await;
+    assert!(
+        listed.contains("POST /api/v1/users") && listed.contains("  She starts on Monday\n"),
+        "{listed}"
+    );
+    bench.ok(&["approve", request, "--as", "anna", "--password", &own]).await;
+    assert_eq!(ask(&words).await.1, "eve can log in now.\n");
+
     let (_, _, err) = ask(&["key"]).await;
     let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
     let told = bench

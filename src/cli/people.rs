@@ -197,7 +197,7 @@ pub(super) async fn add_person(asked: &Asked, service: &Service, console: &mut C
         )));
     };
     let given = secret_of("password", written.one("password"), console).await?;
-    let made = given.is_none().then(new_password);
+    let made = made_for(given.is_none(), service).await?;
     let password = given.or_else(|| made.clone()).unwrap_or_default();
     let body = json!({"name": name, "roles": roles, "password": password});
     let answer = change(asked, service, console, "POST", "/api/v1/users", Some(&body)).await?;
@@ -209,6 +209,19 @@ pub(super) async fn add_person(asked: &Asked, service: &Service, console: &mut C
         &show::text("people.added", &[("name", clean(name))]),
     );
     Ok(EXIT_OK)
+}
+
+/// A password made here for a person, when one is wanted. Not with four eyes on: what is approved is
+/// what is done after, and it would be another password each time the command is given.
+async fn made_for(wanted: bool, service: &Service) -> Step<Option<String>> {
+    if wanted && look(service, "/api/v1/approvals").await?["enabled"] == true {
+        return Err(Halt::Failed(
+            "with four eyes on, what another admin approves must be what is done after: give the password from a file, \
+             password=@FILE"
+                .into(),
+        ));
+    }
+    Ok(wanted.then(new_password))
 }
 
 /// Say what was done, and a password made here: this once.
@@ -237,7 +250,7 @@ pub(super) async fn change_person(asked: &Asked, service: &Service, console: &mu
     if given.is_some() && asked.has(&NEW_PASSWORD) {
         return Err(Halt::Usage("either password=@FILE or --new-password".into()));
     }
-    let made = asked.has(&NEW_PASSWORD).then(new_password);
+    let made = made_for(asked.has(&NEW_PASSWORD), service).await?;
     if let Some(password) = given.as_ref().or(made.as_ref()) {
         body.insert("password".into(), json!(password));
     }

@@ -199,11 +199,12 @@ What the page asks the password again for, a command asks too, on the terminal:
 
 - **Who**: the main account, or the person of `--as NAME`. It counts as theirs: their roles, their
   second factor, the limit of wrong passwords, their name in the audit log. With
-  [four eyes](../admin/safeguards.md) on, it waits for another admin: once they approve it, give
-  the same command again within an hour.
+  [four eyes](../admin/safeguards.md) on, it waits for another admin, who reads why in `--reason`:
+  once they approve it, give the same command again within an hour.
 - **In a script**, `--password @FILE` takes the password from a file, `--password @-` from another
   program. A person with a second factor needs `--code` too, so make one without for a script, and
   with no more roles than it needs.
+- **In a container** the question needs a terminal: `docker exec -it quickrest quickrest key`.
 - Where only single sign-on logs in, there is no password to give: it is done in the page.
 - A file is written new, readable by its owner alone; one that is there is never written over.
 
@@ -222,7 +223,9 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest approve REQUEST`, `quickrest deny REQUEST` | decides one, as another admin than who asked: `--as NAME` |
 
 Looking asks nothing, since root has the files of the accounts anyway. Every change asks for
-[the password of an admin](#with-the-password-of-an-admin). Single sign-on is set in the page.
+[the password of an admin](#with-the-password-of-an-admin). With four eyes on, a person's password
+is given from a file: one made here would not be the one that was approved. Single sign-on is set in
+the page.
 
 ### Locked out
 

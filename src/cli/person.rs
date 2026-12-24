@@ -7,7 +7,7 @@ use serde_json::Value;
 
 use super::people::secret_of;
 use super::show;
-use super::table::{AS, Asked, CODE, PASSWORD};
+use super::table::{AS, Asked, CODE, PASSWORD, REASON};
 use super::{Console, Halt, Service, Step, escaped};
 use crate::consts::REAUTH_PATTERN;
 use crate::gateway;
@@ -26,6 +26,8 @@ pub(super) struct Person {
     password: String,
     /// The one-time code, or a recovery one; "" for who has no second factor.
     code: String,
+    /// Why, for the admin who approves it with four eyes on; "" when it is not said.
+    reason: String,
 }
 
 // ---------------------------
@@ -38,6 +40,7 @@ impl Person {
             (gateway::PERSON, escaped(&self.name)),
             (gateway::REAUTH_PASSWORD, escaped(&self.password)),
             (gateway::REAUTH_CODE, escaped(&self.code)),
+            (gateway::APPROVAL_REASON, escaped(&self.reason)),
         ]
     }
 }
@@ -144,5 +147,11 @@ pub(super) async fn ask(asked: &Asked, service: &Service, console: &mut Console<
         Some(code) => code.to_string(),
         None => answer(console, "One-time code, or a recovery code: ".into()).await?,
     };
-    Ok(Person { name, password, code })
+    let reason = asked.choice(&REASON).unwrap_or_default().to_string();
+    Ok(Person {
+        name,
+        password,
+        code,
+        reason,
+    })
 }
