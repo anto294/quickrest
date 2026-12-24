@@ -183,6 +183,33 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a file downloaded from a backup is in the audit log, with who took it", async ({ page }) => {
+  // The log is of advanced mode; the server saves nothing.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  const lines = async (since = 0) => (await page.request.get(`/api/v1/logs?since=${since}`)).json();
+  const last = (await lines()).at(-1).seq;
+  await openPlan(page);
+  const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
+  const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
+  // The snapshot opened at the file's folder: every folder above it takes restic a second.
+  const folder = path.join(root, "data", "docs");
+  await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, folder]);
+  const row = page.getByRole("dialog").locator("table.files tr").filter({ has: page.getByText("note.txt", { exact: true }) });
+  const [file] = await Promise.all([page.waitForEvent("download"), row.getByRole("link", { name: "Download" }).click()]);
+  expect(fs.readFileSync(await file.path(), "utf8")).toContain("the end-to-end test");
+  // One line for one download, and none for the folders opened on the way.
+  const taken = (await lines(last)).filter((line) => line.source === "audit" && line.text.startsWith("Download"));
+  expect(taken.map((line) => line.text)).toEqual([expect.stringMatching(/^Download from snapshot [0-9a-f]{8} of Documents by "e2e" from "[0-9a-f.:]+": ".+"$/)]);
+  expect(taken[0].text).toContain(`: "${folder}/note.txt"`);
+  await page.goto("/#/activity/log");
+  await page.getByLabel("Source").selectOption({ label: "Audit: who did what" });
+  await expect(page.locator("pre.log")).toContainText(taken[0].text);
+  await expect(page.locator("pre.log")).not.toContainText("[gateway]");
+});
+
 test("a REST server's address with too many folders is said where the plan is written and where it failed", async ({ page }) => {
   // The plan of the flow, as if it were on a REST server that refused three folders.
   await answerWith(page, "/api/v1/config", (config) => {

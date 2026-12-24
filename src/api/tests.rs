@@ -3740,3 +3740,74 @@ async fn previews_and_dry_runs_take_turns() {
         assert_eq!(call(&one.0.socket, "POST", path, &[], body).await.0, 200, "{path}");
     }
 }
+
+/// What is taken out of a backup is in the audit log: who took it, from where, which snapshot and
+/// which path. What only looks is not there, nor what was refused or not found.
+#[tokio::test]
+async fn a_download_is_in_the_audit_log() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir_all(&docs).unwrap();
+    // A name that would show as another one: its end turned round.
+    std::fs::write(docs.join("a \"b\"\u{202e}txt.exe"), "hello").unwrap();
+    std::fs::write(docs.join("empty"), "").unwrap();
+    let docs = docs.display();
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(&core.parts.store, dir.path(), &disk, "main", json!({})).await;
+    assert_eq!(test_and_record(&core.parts, &plan.id, true).await["state"], "ok");
+    let run = format!("/api/v1/plans/{}/run", plan.id);
+    assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
+    idle(&core).await;
+    let ask = async |method: &str, what: &str, role: &str| {
+        let who = [(HEADER_ROLES, role), (HEADER_USER, "anna"), (HEADER_CLIENT, "192.0.2.5")];
+        call(&core.socket, method, &format!("/api/v1/repos/{}/{what}", plan.id), &who, "").await
+    };
+    let audited = || {
+        let lines = core.parts.logs.since(0).into_iter();
+        let taken = lines.filter(|l| l.source == SOURCE_AUDIT && l.text.starts_with("Download"));
+        taken.map(|l| l.text).collect::<Vec<_>>()
+    };
+    let (_, _, body) = ask("GET", "snapshots", "restorer").await;
+    let snapshot = parsed(&body)[0]["id"].as_str().unwrap().to_string();
+    let file = format!("download?snapshot={snapshot}&path={docs}/a%20%22b%22%E2%80%AEtxt.exe");
+
+    for (method, what, role, status) in [
+        ("GET", format!("ls?snapshot={snapshot}&path={docs}"), "restorer", 200),
+        ("GET", "find?pattern=empty".to_string(), "restorer", 200),
+        ("HEAD", file.clone(), "restorer", 200),
+        ("GET", file.clone(), "operator", 403),
+        (
+            "GET",
+            format!("download?snapshot={snapshot}&path={docs}/none"),
+            "restorer",
+            502,
+        ),
+        ("GET", format!("{file}&archive=rar"), "restorer", 400),
+    ] {
+        assert_eq!(ask(method, &what, role).await.0, status, "{method} {what}");
+    }
+    assert_eq!(audited(), [""; 0]);
+
+    let mut expected = Vec::new();
+    let by = "by \"anna\" from \"192.0.2.5\"";
+    let (status, _, body) = ask("GET", &file, "restorer").await;
+    assert_eq!((status, body.as_slice()), (200, b"hello".as_slice()));
+    let first = format!(
+        "Download from snapshot {} of Data {by}: \"{docs}/a \\\"b\\\"\\u{{202e}}txt.exe\"",
+        &snapshot[..8]
+    );
+    expected.push(first.clone());
+    assert_eq!(audited(), expected);
+    let folder = format!("download?snapshot=latest&path={docs}&archive=zip");
+    assert_eq!(ask("GET", &folder, "admin").await.0, 200);
+    expected.push(format!("Download from the newest snapshot of Data {by}: \"{docs}\" as zip"));
+    let empty = format!("download?snapshot=latest&path={docs}/empty");
+    assert_eq!(ask("GET", &empty, "restorer").await.0, 200);
+    expected.push(format!("Download from the newest snapshot of Data {by}: \"{docs}/empty\""));
+    // One stopped halfway: what had gone by then was taken.
+    std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
+    assert_eq!(ask("GET", &file, "restorer").await.2, b"<broken>");
+    expected.push(first);
+    assert_eq!(audited(), expected);
+}

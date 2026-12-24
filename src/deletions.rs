@@ -37,7 +37,7 @@ const MAX_FILE: u64 = 16 * 1024 * 1024;
 /// The letters of an ID.
 const ID_ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyz0123456789";
 /// The shortest snapshot ID compared (restic's short IDs).
-const SHORT_ID: usize = 8;
+pub const SHORT_ID: usize = 8;
 
 // ---------------------------
 //   Deletion

@@ -32,7 +32,8 @@ program) are listed with a note: the plan's retention leaves them alone.
 **Browse** opens the snapshot's folders as a tree. From any file or folder:
 
 - **Download** a file, or a folder as a **zip** or **tar** archive (streamed by `restic dump`:
-  nothing is written on the server);
+  nothing is written on the server). Who downloaded what is in the
+  [audit log](monitoring.md#audit-log);
 - **Restore** it, alone or with the other entries ticked ([below](#restore));
 - **Put back** it where it was, in one step ([below](#put-back-one-file)), where root opened
   the restore over files.

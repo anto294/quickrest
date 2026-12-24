@@ -4,12 +4,14 @@
 
 use super::{
     ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
-    FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap, HeaderValue,
-    IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, NON_ALPHANUMERIC, PIN, PIN_TAG, PLAN_TAG_PREFIX, PREVIEW_TIME,
-    Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State, Value, append_only,
-    blocking, clean_path, code_of, error, header, header_name, history, json, latest_filter, paths, query, read_json,
-    read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit, utf8_percent_encode,
+    FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap,
+    HeaderValue, IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, Method, NON_ALPHANUMERIC, PIN, PIN_TAG,
+    PLAN_TAG_PREFIX, PREVIEW_TIME, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT,
+    SOURCE_QUICKREST, State, Value, append_only, blocking, clean_path, code_of, error, header, header_name, header_text,
+    history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
+    snapshot_id, submit, utf8_percent_encode,
 };
+use crate::deletions::SHORT_ID;
 use crate::restoring::{self, Request};
 
 // ---------------------------
@@ -321,17 +323,42 @@ pub(super) fn download_name(path: &str, archive: &str) -> (String, String) {
 }
 
 // ---------------------------
+//   download_line
+// ---------------------------
+/// The audit's line for a path of a snapshot taken out of a repository, as a file or in an
+/// archive, by who asks in headers. The path comes last: however long it is, who took it and
+/// from where are before it.
+fn download_line(repo: &str, snapshot: &str, path: &str, archive: &str, headers: &HeaderMap) -> String {
+    let snapshot = match snapshot {
+        "latest" => "the newest snapshot".to_string(),
+        id => format!("snapshot {}", crate::text::clip(id, SHORT_ID)),
+    };
+    let archive = if archive.is_empty() {
+        String::new()
+    } else {
+        format!(" as {archive}")
+    };
+    format!(
+        "Download from {snapshot} of {repo} by {:?} from {:?}: {path:?}{archive}",
+        header_name(headers, HEADER_USER),
+        header_text(headers, HEADER_CLIENT)
+    )
+}
+
+// ---------------------------
 //   get_download
 // ---------------------------
 /// Stream a file of a snapshot, or a folder as a zip or tar archive (restic dump).
 ///
-/// A dump that fails once started ends the answer with an error: the browser sees a broken
-/// download, never a complete-looking one, and the log says why. A client that goes away stops
-/// restic.
+/// It goes in the audit log with its first bytes, so one stopped halfway is there too. A dump
+/// that fails once started ends the answer with an error: the browser sees a broken download,
+/// never a complete-looking one, and the log says why. A client that goes away stops restic.
 pub(super) async fn get_download(
     State(app): State<App>,
     Path(id): Path<String>,
     Query(query): Query<HashMap<String, String>>,
+    method: Method,
+    asked_by: HeaderMap,
 ) -> Response {
     let parts = &app.parts;
     let mut target = match repo_target(parts, &id).await {
@@ -351,7 +378,7 @@ pub(super) async fn get_download(
         args.push(format!("--archive={archive}"));
     }
     args.extend(latest_filter(&snapshot, &repo_plan(parts, &id)));
-    args.extend(["--".to_string(), snapshot, path.clone()]);
+    args.extend(["--".to_string(), snapshot.clone(), path.clone()]);
     let shared = match read_repo(parts, &id, &mut target).await {
         Ok(shared) => shared,
         Err(busy) => return busy,
@@ -387,12 +414,14 @@ pub(super) async fn get_download(
             return restic_error(&code_of(code, "restic_failed"), text.trim());
         }
     }
+    let repo = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();
+    // HEAD only asks whether it is there: nothing is taken.
+    if method == Method::GET {
+        app.audit.write(&download_line(&repo, &snapshot, &path, &archive, &asked_by));
+    }
     // The answer has begun when it fails: only the log can still say why.
-    let (logs, name) = (
-        Arc::clone(&parts.logs),
-        parts.store.config().repo(&id).map(|r| r.name.clone()),
-    );
-    let asked = format!("{path:?} from {}", name.unwrap_or_default());
+    let logs = Arc::clone(&parts.logs);
+    let asked = format!("{path:?} from {repo}");
     let broke_off = async move |code: i32| {
         let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
         logs.add(

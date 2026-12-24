@@ -904,7 +904,7 @@
   "log.filter": "Filter",
   "log.source": "Source",
   "log.source_alerts": "Notifications",
-  "log.source_audit": "Audit: changes made",
+  "log.source_audit": "Audit: who did what",
   "log.source_gateway": "Web server",
   "log.source_hook": "Hooks",
   "log.source_quickrest": "QuickRest",

@@ -148,8 +148,9 @@ The commands have the roles **operator** and **restorer**, decided by the servic
 command. Of what an administrator manages they do two things more: pause a plan and let it run
 again, and apply a file of configuration as code. Whatever the page asks the password again for
 stays there: showing or changing keys, the recovery kit, deleting or unpinning snapshots,
-restoring over files. What a command starts, stops or changes is in the audit log, with the user
-who gave it (with `sudo`, the one who used it) and `the command line` for the address.
+restoring over files. What a command starts, stops, changes or takes out of a backup (`cat`) is in
+the audit log, with the user who gave it (with `sudo`, the one who used it) and `the command line`
+for the address.
 
 ## Set up and update
 
