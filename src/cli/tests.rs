@@ -1006,8 +1006,16 @@ async fn a_storage_and_a_repository_tested() {
         assert_eq!(code, EXIT_FAILED);
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["state"], "failed");
     }
-    // A repository that went missing is not made again by a test.
+    // A repository that went missing is not made again by a test, unless it is asked for.
     assert!(!Path::new(&place).exists());
+    std::fs::create_dir(&place).unwrap();
+    let (code, _, err) = bench.run(&["test", "Data"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("There is no repository at this address"), "{err}");
+    bench.ok(&["test", "Data", "--create"]).await;
+    bench.ok(&["test", "Data"]).await;
+    let (code, ..) = bench.run(&["test-storage", "disk", "--create"]).await;
+    assert_eq!(code, EXIT_USAGE);
     // On a disk that is away nothing was tested, whatever the last test said.
     let away = json!({"state": "ok", "code": "", "waiting": "disk_absent"});
     assert!(show::test_failure(&away).unwrap().contains("not plugged in"));

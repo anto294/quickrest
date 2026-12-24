@@ -54,6 +54,12 @@ pub const COPY: Choice = Choice {
     value: "STORAGE",
     does: "the plan's copy on this storage (name or ID), not its own repository",
 };
+/// --create.
+pub const CREATE: Choice = Choice {
+    name: "create",
+    value: "",
+    does: "make the repository, new and empty, when there is none there",
+};
 /// --snapshot.
 pub const SNAPSHOT: Choice = Choice {
     name: "snapshot",
@@ -306,9 +312,9 @@ pub const COMMANDS: &[Command] = &[
         group: "Maintain",
         takes: "PLAN",
         words: (1, 1),
-        choices: &[&COPY, &JSON],
+        choices: &[&COPY, &CREATE, &JSON],
         does: "reach a plan's repository, and open it with its key",
-        more: "",
+        more: "A repository that went missing may be on a disk that is not mounted: look, before --create.",
     },
     Command {
         name: "test-storage",

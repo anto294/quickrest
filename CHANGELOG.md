@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - `quickrest pause PLAN` and `quickrest resume PLAN` stop a plan's schedule and let it run again, from a terminal or a script. So does the API: `POST /api/v1/plans/{plan}/pause` and `/resume`.
+- `quickrest test PLAN --create` makes the repository of a plan when there is none there, as the button of the page does: one whose server was off when the plan was made, for example.
 
 ### Fixed
 

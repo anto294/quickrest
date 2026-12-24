@@ -26,8 +26,8 @@ use tokio_util::sync::CancellationToken;
 
 use self::show::{Names, clean, text};
 use self::table::{
-    ALL, Asked, COMMANDS, COPY, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE,
-    TO, ZIP, command_help, help, setup_help, usage,
+    ALL, Asked, COMMANDS, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT,
+    SOURCE, TO, ZIP, command_help, help, setup_help, usage,
 };
 use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
@@ -721,7 +721,8 @@ async fn cat(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Ste
 // ---------------------------
 //   test
 // ---------------------------
-/// Test a storage, or the repository of a plan: a failure when it cannot be used now.
+/// Test a storage, or the repository of a plan (--create: made when there is none there): a
+/// failure when it cannot be used now.
 async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let names = names(service).await?;
     let (path, name, fine) = if asked.command.name == "test-storage" {
@@ -734,7 +735,8 @@ async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> St
         (format!("/api/v1/repos/{repo}/test"), name, "tested.ok")
     };
     console.progress("Testing...");
-    let tested = service.ask("POST", &path, None).await?;
+    let create = asked.has(&CREATE).then(|| json!({"create": true}));
+    let tested = service.ask("POST", &path, create.as_ref()).await?;
     let why = show::test_failure(&tested);
     if asked.has(&JSON) {
         console.say_json(&tested);

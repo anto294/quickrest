@@ -59,7 +59,7 @@ plan that the configuration as code names is paused in the file (`enabled: false
 
 | Command | Does |
 |---|---|
-| `quickrest test PLAN` | reaches a plan's repository, and opens it with its key |
+| `quickrest test PLAN` | reaches a plan's repository, and opens it with its key; with `--create` it makes it, new and empty, when there is none there |
 | `quickrest test-storage STORAGE` | reaches a storage (its name or ID) |
 | `quickrest check PLAN` | checks the repository, and a part of its data |
 | `quickrest verify PLAN` | tests a restore: a few files read back and compared |
