@@ -1807,3 +1807,183 @@ pub fn brought_back(done: &Value) -> String {
     };
     format!("{}\n", text(key, &params))
 }
+
+// ---------------------------
+//   People and tokens in words
+// ---------------------------
+/// The roles of a list, as they are written.
+fn roles(of: &Value) -> String {
+    list(of).iter().map(plain).collect::<Vec<_>>().join(", ")
+}
+
+/// Who logs in.
+pub fn people(found: &Value) -> String {
+    let yes = |on: &Value| if *on == true { "yes" } else { "no" }.to_string();
+    let owner = &found["owner"];
+    let mut rows = vec![vec![
+        plain(&owner["name"]),
+        "admin (main account)".into(),
+        yes(&owner["totp"]),
+        NOTHING.into(),
+    ]];
+    rows.extend(list(&found["users"]).iter().map(|one| {
+        vec![
+            plain(&one["name"]),
+            roles(&one["roles"]),
+            yes(&one["totp"]),
+            when(&one["created"]),
+        ]
+    }));
+    let mut shown = table(&["NAME", "ROLES", "2FA", "ADDED"], &rows);
+    if found["broken"] == true {
+        let _ = writeln!(shown, "\n! {}", text("people.broken", &[]));
+    }
+    if found["local_login"] == false {
+        let _ = writeln!(shown, "\n! {}", text("error.local_login_off", &[]));
+    }
+    shown
+}
+
+/// The API tokens.
+pub fn tokens(found: &Value, names: &Names) -> String {
+    let rows: Vec<Vec<String>> = list(&found["tokens"])
+        .iter()
+        .map(|one| {
+            let plans = match one["plans"].as_array() {
+                Some(plans) => plans
+                    .iter()
+                    .map(|plan| names.plan_name(&plain(plan)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                None => text("token.every_plan", &[]),
+            };
+            let ends = match (one["expired"] == true, one["expires"].is_null()) {
+                (true, _) => text("token.expired", &[]),
+                (false, true) => text("token.days_never", &[]),
+                (false, false) => when(&one["expires"]),
+            };
+            let used = if one["last_used"].is_null() {
+                text("token.never_used", &[])
+            } else {
+                when(&one["last_used"])
+            };
+            vec![
+                plain(&one["id"]),
+                plain(&one["name"]),
+                roles(&one["roles"]),
+                plans,
+                ends,
+                used,
+            ]
+        })
+        .collect();
+    let mut shown = if rows.is_empty() {
+        "There are no tokens.\n".to_string()
+    } else {
+        table(&["ID", "NAME", "ROLES", "PLANS", "ENDS", "LAST USED"], &rows)
+    };
+    if found["broken"] == true {
+        let _ = writeln!(shown, "\n! {}", text("token.broken", &[]));
+    }
+    shown
+}
+
+/// The requests for approval.
+pub fn approvals(found: &Value) -> String {
+    if found["enabled"] != true {
+        return "Four eyes are off: what needs the password of an admin needs no second one.\n".into();
+    }
+    let rows: Vec<Vec<String>> = list(&found["approvals"])
+        .iter()
+        .map(|one| {
+            let what = format!("{} {}", plain(&one["method"]), plain(&one["path"]));
+            vec![
+                plain(&one["id"]),
+                when(&one["asked_at"]),
+                plain(&one["asked_by"]),
+                plain(&one["status"]),
+                what,
+                plain(&one["reason"]),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "Nothing waits for an approval.\n".into();
+    }
+    table(&["ID", "ASKED", "BY", "STATUS", "WHAT", "WHY"], &rows)
+}
+
+/// A request just decided.
+pub fn decided(done: &Value) -> String {
+    let (method, path) = (clean(&plain(&done["method"])), clean(&plain(&done["path"])));
+    let by = clean(&plain(&done["asked_by"]));
+    match done["status"].as_str() {
+        Some("approved") => format!("Approved: {method} {path}. {by} can do it now, once, within an hour.\n"),
+        Some("denied") => format!("Denied: {method} {path}, asked by {by}.\n"),
+        _ => format!("Withdrawn: {method} {path}.\n"),
+    }
+}
+
+// ---------------------------
+//   A storage from the inside, in words
+// ---------------------------
+/// The folders of a storage.
+pub fn folders(found: &Value) -> String {
+    let mut shown = String::new();
+    for name in list(&found["folders"]) {
+        let _ = writeln!(shown, "{}/", clean(&plain(name)));
+    }
+    if found["repo"] == true {
+        shown.push_str("This folder is a restic repository: quickrest repository looks at it.\n");
+    } else if shown.is_empty() {
+        shown.push_str("There is no folder here.\n");
+    }
+    if found["truncated"] == true {
+        shown.push_str("There are more: only the first are shown.\n");
+    }
+    shown
+}
+
+/// What a repository holds, and the command that makes a plan of it.
+pub fn repository(found: &Value, storage: &str, path: &str) -> String {
+    let many = |key: &str| list(&found[key]).iter().map(plain).collect::<Vec<_>>();
+    let mut pairs = vec![("Snapshots".to_string(), plain(&found["snapshots"]))];
+    if found["snapshots"] != 0 {
+        pairs.push(("From".into(), when_text(&found["first"])));
+        pairs.push(("To".into(), when_text(&found["last"])));
+    }
+    for (title, key) in [("Made on", "hosts"), ("Folders", "paths"), ("Left out", "excludes")] {
+        if !many(key).is_empty() {
+            pairs.push((title.into(), many(key).join("\n")));
+        }
+    }
+    let mut words = vec![format!("storage={storage}"), format!("path={path}")];
+    words.extend(many("paths").iter().map(|one| format!("paths={one}")));
+    words.extend(many("excludes").iter().map(|one| format!("excludes={one}")));
+    let words: Vec<String> = words.iter().map(|word| clean(&fields::quoted(word))).collect();
+    let mut shown = facts(&pairs);
+    if found["config"] == true {
+        shown.push_str("It holds a configuration of QuickRest too: the page brings it back (Settings, Backup).\n");
+    }
+    let _ = writeln!(
+        shown,
+        "To make a plan of it, with its snapshots as they are:\n  quickrest add-plan NAME {} own_key=yes password=@FILE",
+        words.join(" ")
+    );
+    shown
+}
+
+/// Whether there is a newer release.
+pub fn update(found: &Value) -> String {
+    let current = clean(&plain(&found["current"]));
+    if found["newer"] != true {
+        return format!("QuickRest {current} is the latest release.\n");
+    }
+    let latest = clean(&plain(&found["latest"]["version"]));
+    let how = if found["can_install"] == true {
+        "To install it: quickrest install-update\n"
+    } else {
+        "How to install it: https://docs.drsprojects.app/quickrest/updates/\n"
+    };
+    format!("QuickRest {latest} is out; {current} runs here.\n{how}")
+}

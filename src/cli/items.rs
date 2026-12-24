@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::fields::{self, Given, Kind};
 use super::show::{self, Names, clean};
-use super::table::{Asked, EVERY, JSON, PASSWORD, YES};
-use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, item, names, person, protected};
+use super::table::{Asked, EVERY, JSON, KEY, PASSWORD, YES};
+use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected};
 use crate::declared::MAX_SECRET_FILE;
 
 /// What the API adds to a plan or a storage it gives: how it is, not what it is.
@@ -442,4 +442,50 @@ pub(super) async fn dry_run(asked: &Asked, service: &Service, console: &mut Cons
         console.say(&show::dry_run(&show::name(&document), &counted, keep.as_deref()));
     }
     Ok(code)
+}
+
+// ---------------------------
+//   folders
+// ---------------------------
+/// The folders of a storage, in a path of it or at its top.
+pub(super) async fn folders(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let names = names(service).await?;
+    let id = item(&names, "storages", asked.word(0))?;
+    let path = format!("/api/v1/storages/{id}/folders?path={}", escaped(asked.word(1)));
+    console.progress("Looking...");
+    let found = service.ask("GET", &path, None).await?;
+    if asked.has(&JSON) {
+        console.say_json(&found);
+    } else {
+        console.say(&show::folders(&found));
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   repository
+// ---------------------------
+/// What a repository that is already in a storage holds, opened with its key, and the command that
+/// makes a plan of it. Nothing is written.
+pub(super) async fn repository(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let names = names(service).await?;
+    let id = item(&names, "storages", asked.word(0))?;
+    let key = match people::secret_of("key", asked.choice(&KEY), console).await? {
+        Some(key) => key,
+        None => console.ask("Key of the repository: ".into()).await.map_err(|no| {
+            Halt::Failed(format!(
+                "nothing was done: the repository opens with its key, and {no}. In a script: --key @FILE"
+            ))
+        })?,
+    };
+    console.progress("Looking...");
+    let body = json!({"path": asked.word(1), "password": key});
+    let path = format!("/api/v1/storages/{id}/repository");
+    let found = service.ask("POST", &path, Some(&body)).await?;
+    if asked.has(&JSON) {
+        console.say_json(&found);
+    } else {
+        console.say(&show::repository(&found, asked.word(0), asked.word(1)));
+    }
+    Ok(EXIT_OK)
 }

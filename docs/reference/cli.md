@@ -81,6 +81,8 @@ something cannot be read, and when the count was cut.
 | `quickrest keep ID...` | keeps snapshots that wait to be deleted, by the ID `quickrest deletions` shows; `--all` keeps every one |
 | `quickrest prune PLAN` | frees the space of forgotten snapshots |
 | `quickrest unlock PLAN` | removes the locks that a run that did not end left in the repository |
+| `quickrest delete-operations ID...` | takes operations that ended out of the history, with `--yes` |
+| `quickrest check-update` | asks for the latest release now |
 
 ### Plans and storages
 
@@ -90,6 +92,8 @@ something cannot be read, and when the count was cut.
 | `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
 | `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
 | `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |
+| `quickrest folders STORAGE [PATH]` | the folders in a storage, and whether one is a repository |
+| `quickrest repository STORAGE PATH` | looks at a repository that is there already, made by restic or by another install, and says the command that makes a plan of it |
 | `quickrest delete-plan PLAN`, `quickrest delete-storage STORAGE` | says what would go and what would stay, and does it only with `--yes`. The backups stay |
 
 ```bash
@@ -182,6 +186,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest unpin PLAN SNAPSHOT` | lets the retention remove a pinned snapshot again |
 | `quickrest restore PLAN PATH... --in-place` | puts files back where they were, inside [`RESTORE_INPLACE_ROOTS`](../guide/restore.md); `--existing` says what to do with a file that is there (`keep` unless set, `newer`, `replace`, `rollback`), `--backup-first` backs the plan up before. `--preview` asks nothing |
 | `quickrest restic PLAN COMMAND...` | a command of restic, as the console of the page takes it; one that only reads asks nothing |
+| `quickrest adopt PLAN` | makes the snapshots of an imported repository [the plan's](../guide/restore.md#make-imported-snapshots-the-plans) |
 | `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete |
 | `quickrest key [PLAN]` | shows the global key, or that of a plan's repository |
 | `quickrest change-key [PLAN] --yes` | changes the global key; for a plan, gives its repository a key of its own, or with `--global` the global one. Without `--yes` it says what it does |
@@ -201,6 +206,23 @@ What the page asks the password again for, a command asks too, on the terminal:
   with no more roles than it needs.
 - Where only single sign-on logs in, there is no password to give: it is done in the page.
 - A file is written new, readable by its owner alone; one that is there is never written over.
+
+### People and tokens
+
+| Command | Does |
+|---|---|
+| `quickrest people` | who logs in, with their [roles](../admin/people-and-sign-in.md) |
+| `quickrest add-person NAME roles=ROLE,...` | lets a person in; their first password is made here and shown once, or taken from a file with `password=@FILE` |
+| `quickrest change-person NAME ...` | changes their `roles`, gives them another password (`--new-password`, or `password=@FILE`), or removes a second factor they lost (`second_factor=no`) |
+| `quickrest delete-person NAME` | removes them |
+| `quickrest tokens` | the API tokens, without their secrets |
+| `quickrest add-token NAME roles=ROLE,...` | makes one, shown once; it ends in 90 days unless `days=N` or `days=never`, and `plans=PLAN` keeps it to a plan |
+| `quickrest delete-token TOKEN` | revokes one, by its ID or its name |
+| `quickrest approvals` | with four eyes on, the requests that wait |
+| `quickrest approve REQUEST`, `quickrest deny REQUEST` | decides one, as another admin than who asked: `--as NAME` |
+
+Looking asks nothing, since root has the files of the accounts anyway. Every change asks for
+[the password of an admin](#with-the-password-of-an-admin). Single sign-on is set in the page.
 
 ### Locked out
 

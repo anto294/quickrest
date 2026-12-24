@@ -217,6 +217,24 @@ pub const NO_PRUNE: Choice = Choice {
     value: "",
     does: "apply the retention, and do not prune",
 };
+/// --new-password.
+pub const NEW_PASSWORD: Choice = Choice {
+    name: "new-password",
+    value: "",
+    does: "make them a new password, and show it once",
+};
+/// --note.
+pub const NOTE: Choice = Choice {
+    name: "note",
+    value: "TEXT",
+    does: "why, for who asked",
+};
+/// --key.
+pub const KEY: Choice = Choice {
+    name: "key",
+    value: "@FILE",
+    does: "take the key of the repository from this file (default: ask it)",
+};
 /// --all of the fields.
 pub const EVERY: Choice = Choice {
     name: "all",
@@ -629,6 +647,24 @@ pub const COMMANDS: &[Command] = &[
         more: "",
     },
     Command {
+        name: "folders",
+        group: "",
+        takes: "STORAGE [PATH]",
+        words: (1, 2),
+        choices: &[&JSON],
+        does: "the folders in a storage, and whether one is a repository",
+        more: "",
+    },
+    Command {
+        name: "repository",
+        group: "",
+        takes: "STORAGE PATH",
+        words: (2, 2),
+        choices: &[&KEY, &JSON],
+        does: "look at a repository that is there already, to make a plan of it",
+        more: "It writes nothing, and says the command that makes the plan.",
+    },
+    Command {
         name: "delete-snapshots",
         group: "With the password of an admin",
         takes: "PLAN SNAPSHOT...",
@@ -657,6 +693,15 @@ pub const COMMANDS: &[Command] = &[
                \n\
                \u{20} quickrest restic Documents snapshots --tag important\n\
                \u{20} quickrest restic Documents tag --add important 1a2b3c4d",
+    },
+    Command {
+        name: "adopt",
+        group: "",
+        takes: "PLAN",
+        words: (1, 1),
+        choices: &[&COPY, &NO_WAIT, &JSON, &AS, &PASSWORD, &CODE],
+        does: "make the snapshots of an imported repository the plan's",
+        more: "",
     },
     Command {
         name: "maintain",
@@ -716,6 +761,101 @@ pub const COMMANDS: &[Command] = &[
         more: "",
     },
     Command {
+        name: "people",
+        group: "People and tokens",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "who logs in, with their roles",
+        more: "",
+    },
+    Command {
+        name: "add-person",
+        group: "",
+        takes: "NAME roles=ROLE,...",
+        words: (2, WORDS_MAX),
+        choices: &[&JSON, &AS, &PASSWORD, &CODE],
+        does: "let a person in: it asks for the password of an admin",
+        more: "Their first password is made here and shown once, or taken from a file with password=@FILE. The roles are\n\
+               viewer, operator, restorer and admin.",
+    },
+    Command {
+        name: "change-person",
+        group: "",
+        takes: "NAME [FIELD=VALUE...]",
+        words: (1, WORDS_MAX),
+        choices: &[&NEW_PASSWORD, &JSON, &AS, &PASSWORD, &CODE],
+        does: "change a person: roles=ROLE,... password=@FILE second_factor=no",
+        more: "second_factor=no removes it, for who lost the phone. --new-password is for who forgot theirs. It asks for\n\
+               the password of an admin; the main account is let back in by reset-password.",
+    },
+    Command {
+        name: "delete-person",
+        group: "",
+        takes: "NAME",
+        words: (1, 1),
+        choices: &[&AS, &PASSWORD, &CODE],
+        does: "remove a person: it asks for the password of an admin",
+        more: "",
+    },
+    Command {
+        name: "tokens",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "the API tokens, without their secrets",
+        more: "",
+    },
+    Command {
+        name: "add-token",
+        group: "",
+        takes: "NAME roles=ROLE,...",
+        words: (2, WORDS_MAX),
+        choices: &[&JSON, &AS, &PASSWORD, &CODE],
+        does: "make an API token: it asks for the password of an admin",
+        more: "plans=PLAN keeps it to some plans, one for each time it is written. It ends in 90 days unless days=N or\n\
+               days=never is written:\n\
+               \n\
+               \u{20} quickrest add-token monitoring roles=viewer days=365",
+    },
+    Command {
+        name: "delete-token",
+        group: "",
+        takes: "TOKEN",
+        words: (1, 1),
+        choices: &[&AS, &PASSWORD, &CODE],
+        does: "revoke a token, by its ID or its name",
+        more: "",
+    },
+    Command {
+        name: "approvals",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "with four eyes on, the requests that wait for another admin",
+        more: "",
+    },
+    Command {
+        name: "approve",
+        group: "",
+        takes: "REQUEST",
+        words: (1, 1),
+        choices: &[&NOTE, &JSON, &AS, &PASSWORD, &CODE],
+        does: "approve what another admin asked",
+        more: "With the password of the admin who approves, not of who asked: --as NAME.",
+    },
+    Command {
+        name: "deny",
+        group: "",
+        takes: "REQUEST",
+        words: (1, 1),
+        choices: &[&NOTE, &JSON, &AS, &PASSWORD, &CODE],
+        does: "deny it, or withdraw your own",
+        more: "",
+    },
+    Command {
         name: "settings",
         group: "Set up",
         takes: "",
@@ -748,6 +888,24 @@ pub const COMMANDS: &[Command] = &[
         words: (0, 0),
         choices: &[&JSON],
         does: "send a test notification where the settings say",
+        more: "",
+    },
+    Command {
+        name: "check-update",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "ask for the latest release now",
+        more: "",
+    },
+    Command {
+        name: "delete-operations",
+        group: "",
+        takes: "ID...",
+        words: (1, WORDS_MAX),
+        choices: &[&YES, &JSON],
+        does: "take operations that ended out of the history",
         more: "",
     },
     Command {

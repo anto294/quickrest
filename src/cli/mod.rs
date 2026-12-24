@@ -36,7 +36,7 @@ use self::person::Person;
 use self::show::{Names, clean, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
-    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, ZIP, command_help, help, setup_help, usage,
+    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, YES, ZIP, command_help, help, setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
@@ -699,6 +699,19 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::enabled(&answer));
             }
         }
+        "people" => return people::people(asked, service, console).await,
+        "add-person" => return people::add_person(asked, service, console).await,
+        "change-person" => return people::change_person(asked, service, console).await,
+        "delete-person" => return people::delete_person(asked, service, console).await,
+        "tokens" => return people::tokens(asked, service, console).await,
+        "add-token" => return people::add_token(asked, service, console).await,
+        "delete-token" => return people::delete_token(asked, service, console).await,
+        "approvals" => return people::approvals(asked, service, console).await,
+        "approve" | "deny" => return people::decide(asked, service, console).await,
+        "folders" => return items::folders(asked, service, console).await,
+        "repository" => return items::repository(asked, service, console).await,
+        "check-update" => return settings::check_update(asked, service, console).await,
+        "delete-operations" => return delete_operations(asked, service, console).await,
         "reset-password" => return people::reset_password(asked, service, console).await,
         "reset-2fa" => return people::reset_second_factor(asked, service, console).await,
         "settings" => return settings::show_all(asked, service, console).await,
@@ -733,6 +746,12 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             let path = format!("/api/v1/repos/{repo}/snapshots/forget");
             let body = json!({"snapshots": asked.words[1..]});
             return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
+        }
+        "adopt" => {
+            let names = names(service).await?;
+            let (_, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots/adopt");
+            return operate(asked, service, console, stop, &names, &path, None).await;
         }
         "maintain" => return protected::maintain(asked, service, console, stop).await,
         "restic" => return protected::restic(asked, service, console, stop).await,
@@ -1084,6 +1103,35 @@ async fn preview(asked: &Asked, service: &Service, console: &mut Console<'_>, pa
         console.say(&show::preview(&seen));
     }
     Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   delete_operations
+// ---------------------------
+/// Take operations that ended out of the history: with --yes, else say what goes and what stays.
+async fn delete_operations(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let ids = asked
+        .words
+        .iter()
+        .map(|word| operation_id(word))
+        .collect::<Step<Vec<i64>>>()?;
+    if !asked.has(&YES) {
+        return Err(Halt::Usage(format!(
+            "this takes them out of the history, with their logs. The backups stay.\nTo do it: quickrest delete-operations {} --yes",
+            asked.words.join(" ")
+        )));
+    }
+    let answer = service
+        .ask("POST", "/api/v1/operations/remove", Some(&json!({"ids": ids})))
+        .await?;
+    let removed = answer["removed"].as_array().map_or(0, Vec::len);
+    if asked.has(&JSON) {
+        console.say_json(&answer);
+    } else {
+        console.say(&format!("Taken out of the history: {removed} of {}\n", ids.len()));
+    }
+    // One that runs, or that is not there, stays as it is.
+    Ok(if removed == ids.len() { EXIT_OK } else { EXIT_FAILED })
 }
 
 // ---------------------------

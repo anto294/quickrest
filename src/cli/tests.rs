@@ -2240,6 +2240,9 @@ fn the_commands_it_names_are_its_own() {
         include_str!("show.rs"),
         include_str!("items.rs"),
         include_str!("settings.rs"),
+        include_str!("people.rs"),
+        include_str!("person.rs"),
+        include_str!("protected.rs"),
         include_str!("fields.rs"),
         include_str!("table.rs"),
         include_str!("../declared.rs"),
@@ -3032,4 +3035,230 @@ async fn keys_and_state_with_a_password() {
         .await;
     assert!(code == EXIT_FAILED && err.contains("The two passphrases differ."), "{err}");
     assert!(!std::path::Path::new(&bench.path("other.json")).exists());
+}
+
+/// People and tokens seen without a password, made and changed with one: as the page does.
+#[tokio::test]
+async fn people_and_tokens_from_the_terminal() {
+    let bench = Bench::new().await;
+    let gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    let ask = async |words: &[&str]| bench.run(&[words, &["--password", &password]].concat()).await;
+    let auth = &gateway.auth;
+    assert_eq!(
+        bench.ok(&["people"]).await,
+        "NAME   ROLES                 2FA  ADDED\nadmin  admin (main account)  no   -\n"
+    );
+
+    // Without a password nobody comes in.
+    let (code, _, err) = bench.run(&["add-person", "olga", "roles=operator"]).await;
+    assert!(
+        code == EXIT_FAILED && err.starts_with("This lets a person in.\n") && auth.users().is_empty(),
+        "{err}"
+    );
+    let (code, out, err) = ask(&["add-person", "olga", "roles=operator,restorer"]).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let made = out.lines().nth(1).unwrap().strip_prefix("Their password: ").unwrap();
+    assert!(out.starts_with("olga can log in now.\n") && auth.check("olga", made), "{out}");
+    let own = bench.file("own", "one of hers");
+    let from_file = format!("password={own}");
+    assert_eq!(
+        ask(&["add-person", "anna", "roles=admin", &from_file]).await.1,
+        "anna can log in now.\n"
+    );
+    assert!(auth.check("anna", "one of hers"));
+    let shown = bench.ok(&["people"]).await;
+    assert!(
+        shown.contains("\nolga   operator, restorer    no   ") && !shown.contains("one of hers"),
+        "{shown}"
+    );
+
+    let (code, out, _) = ask(&["change-person", "olga", "roles=viewer", "--new-password"]).await;
+    let new = out.lines().nth(1).unwrap().strip_prefix("Their password: ").unwrap();
+    assert!(
+        code == EXIT_OK && auth.check("olga", new) && !auth.check("olga", made),
+        "{out}"
+    );
+    assert_eq!(auth.identity("olga").unwrap().roles, ["viewer"]);
+    let secret = auth.begin_totp("olga").unwrap();
+    let step = crate::totp::now() / crate::totp::STEP;
+    auth.confirm_totp("olga", new, &crate::totp::code_at(&secret, step).unwrap())
+        .unwrap();
+    assert_eq!(ask(&["change-person", "olga", "second_factor=no"]).await.0, EXIT_OK);
+    assert!(!auth.totp_enabled("olga") && auth.check("olga", new));
+    for (words, code, says) in [
+        (
+            &["add-person", "x", "roles=boss"][..],
+            EXIT_USAGE,
+            "\"boss\" is no role: viewer, operator, restorer, admin",
+        ),
+        (&["add-person", "x", "password=hunter2"], EXIT_USAGE, "what may x do?"),
+        (
+            &["add-person", "x", "roles=viewer", "password=hunter2"],
+            EXIT_USAGE,
+            "every user of this machine can read",
+        ),
+        (
+            &["add-person", "x", "role=viewer"],
+            EXIT_USAGE,
+            "\"role=viewer\" is not one of: roles=..., password=...",
+        ),
+        (&["add-person", "olga", "roles=viewer"], EXIT_FAILED, "That name is taken."),
+        (&["change-person", "olga"], EXIT_USAGE, "usage: quickrest change-person"),
+        (
+            &["change-person", "olga", "second_factor=yes"],
+            EXIT_USAGE,
+            "they turn it on themselves",
+        ),
+        (&["change-person", "bob", "roles=viewer"], EXIT_FAILED, "Not found."),
+        (&["delete-person", "bob"], EXIT_FAILED, "Not found."),
+        (
+            &["add-token", "ci", "roles=viewer", "days=soon"],
+            EXIT_USAGE,
+            "days is a number, or never",
+        ),
+        (
+            &["add-token", "ci", "roles=viewer", "plans=Other"],
+            EXIT_FAILED,
+            "there is no plan \"Other\"",
+        ),
+        (&["delete-token", "ci"], EXIT_FAILED, "there is no token \"ci\""),
+    ] {
+        let (ended, _, err) = ask(words).await;
+        assert!(
+            ended == code && err.contains(says) && !err.contains("hunter2"),
+            "{words:?}: {err}"
+        );
+    }
+    assert_eq!(ask(&["delete-person", "olga"]).await.1, "olga was removed.\n");
+    assert!(auth.identity("olga").is_none());
+
+    assert_eq!(bench.ok(&["tokens"]).await, "There are no tokens.\n");
+    let (code, out, err) = ask(&["add-token", "ci", "roles=operator", "plans=Data"]).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let token = out.lines().next().unwrap();
+    let who = gateway.tokens.check(&format!("Bearer {token}")).unwrap();
+    assert_eq!(
+        (who.roles, who.plans),
+        (vec!["operator".to_string()], Some(vec![bench.plan.clone()]))
+    );
+    assert!(
+        out.contains("It ends in 90 days. To revoke it: quickrest delete-token "),
+        "{out}"
+    );
+    let (_, day, _) = ask(&["add-token", "day1", "roles=viewer", "days=1"]).await;
+    assert!(day.contains("It ends in 1 day. "), "{day}");
+    let (_, forever, _) = ask(&["add-token", "ci", "roles=viewer", "days=never"]).await;
+    assert!(forever.contains("It never ends."), "{forever}");
+    let listed = bench.ok(&["tokens"]).await;
+    assert!(
+        listed.contains("  ci    operator  Data        20") && listed.contains("  ci    viewer    Every plan  Never "),
+        "{listed}"
+    );
+    assert!(!listed.contains(token), "{listed}");
+    let (code, _, err) = ask(&["delete-token", "ci"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("more than one token is named \"ci\""),
+        "{err}"
+    );
+    let id = &token["qrt_".len()..][..8];
+    assert_eq!(ask(&["delete-token", id]).await.1, "ci is revoked: it no longer logs in.\n");
+    assert!(gateway.tokens.check(&format!("Bearer {token}")).is_none());
+
+    // Four eyes, decided from here by who did not ask.
+    assert!(bench.ok(&["approvals"]).await.starts_with("Four eyes are off"));
+    gateway.approvals.set_enabled(true).unwrap();
+    assert_eq!(bench.ok(&["approvals"]).await, "Nothing waits for an approval.\n");
+    let (code, _, err) = ask(&["delete-token", "ci"]).await;
+    let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
+    assert_eq!(code, EXIT_FAILED);
+    let listed = bench.ok(&["approvals"]).await;
+    assert!(
+        listed.contains(request) && listed.contains("  admin  pending  DELETE /api/v1/tokens/"),
+        "{listed}"
+    );
+    let (code, _, err) = ask(&["approve", request]).await;
+    assert!(code == EXIT_FAILED && err.contains("not who asked"), "{err}");
+    let told = bench.ok(&["approve", request, "--as", "anna", "--password", &own]).await;
+    assert!(
+        told.starts_with("Approved: DELETE /api/v1/tokens/") && told.ends_with("admin can do it now, once, within an hour.\n"),
+        "{told}"
+    );
+    assert_eq!(ask(&["delete-token", "ci"]).await.0, EXIT_OK);
+    let (_, _, err) = ask(&["key"]).await;
+    let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
+    let told = bench
+        .ok(&["deny", request, "--note", "not today", "--as", "anna", "--password", &own])
+        .await;
+    assert_eq!(told, "Denied: POST /api/v1/key/reveal, asked by admin.\n");
+    let (code, _, err) = ask(&["approve", "../users"]).await;
+    assert!(code == EXIT_FAILED && err.contains("is not a request"), "{err}");
+}
+
+/// A storage looked into, a repository that is there made a plan's, the history cleared, an update
+/// looked for.
+#[tokio::test]
+async fn the_small_ones_from_the_terminal() {
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    bench.ok(&["backup", "Data"]).await;
+    let top = bench.ok(&["folders", "disk"]).await;
+    assert!(top.contains("main/\n"), "{top}");
+    assert!(
+        bench
+            .ok(&["folders", "disk", "main"])
+            .await
+            .contains("This folder is a restic repository")
+    );
+
+    // The plan goes, its repository stays: another plan is made of it, as is said.
+    let key = bench.file("key", bench.core.parts.store.vault().global_password());
+    let (code, _, err) = bench.run(&["repository", "disk", "main", "--key", &key]).await;
+    assert!(code == EXIT_FAILED && err.contains("path: "), "{err}");
+    bench.ok(&["delete-plan", "Data", "--yes"]).await;
+    let (code, _, err) = bench.run(&["repository", "disk", "main"]).await;
+    assert!(code == EXIT_FAILED && err.contains("In a script: --key @FILE"), "{err}");
+    let seen = bench.ok(&["repository", "disk", "main", "--key", &key]).await;
+    let command = seen.lines().last().unwrap().trim().strip_prefix("quickrest ").unwrap();
+    let command = command.replace("NAME", "Again").replace("@FILE", &key);
+    let words: Vec<&str> = command.split(' ').collect();
+    let made = bench.ok(&words).await;
+    assert!(made.starts_with("Again is made: on disk, in main."), "{made}");
+    assert!(bench.ok(&["snapshots", "Again"]).await.lines().count() > 1);
+    let (code, _, err) = bench.run(&["adopt", "Again"]).await;
+    assert!(
+        code == EXIT_FAILED && err.starts_with("The retention of the plan will count"),
+        "{err}"
+    );
+    bench.ok(&["adopt", "Again", "--password", &password]).await;
+
+    let ended = async || bench.json(&["operations", "--json"]).await.as_array().unwrap().len();
+    let all = ended().await;
+    let (code, _, err) = bench.run(&["delete-operations", "1"]).await;
+    assert!(
+        code == EXIT_USAGE && err.ends_with("quickrest delete-operations 1 --yes\n") && ended().await == all,
+        "{err}"
+    );
+    assert_eq!(
+        bench.ok(&["delete-operations", "#1", "--yes"]).await,
+        "Taken out of the history: 1 of 1\n"
+    );
+    assert_eq!(bench.run(&["delete-operations", "1", "--yes"]).await.0, EXIT_FAILED);
+    assert_eq!(ended().await, all - 1);
+
+    let (code, _, err) = bench.run(&["check-update"]).await;
+    assert_eq!(
+        (code, err.as_str()),
+        (EXIT_FAILED, "quickrest: Cannot reach the release server.\n")
+    );
+    let found = json!({"current": "0.3.12", "newer": true, "can_install": true, "latest": {"version": "0.3.13"}});
+    assert_eq!(
+        show::update(&found),
+        "QuickRest 0.3.13 is out; 0.3.12 runs here.\nTo install it: quickrest install-update\n"
+    );
+    assert_eq!(
+        show::update(&json!({"current": "0.3.12", "newer": false})),
+        "QuickRest 0.3.12 is the latest release.\n"
+    );
 }

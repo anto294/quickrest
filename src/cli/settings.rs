@@ -112,3 +112,18 @@ pub(super) async fn copy(asked: &Asked, service: &Service, console: &mut Console
     console.say(&show::state_copied(&made, &copies));
     Ok(EXIT_OK)
 }
+
+// ---------------------------
+//   check_update
+// ---------------------------
+/// Ask for the latest release now.
+pub(super) async fn check_update(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    console.progress("Asking...");
+    let found = service.ask("POST", "/api/v1/update/check", None).await?;
+    if asked.has(&JSON) {
+        console.say_json(&found);
+    } else {
+        console.say(&show::update(&found));
+    }
+    Ok(EXIT_OK)
+}
