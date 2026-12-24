@@ -121,6 +121,10 @@ What the plan leaves out is read from the plan as it is today. A file the plan l
 the snapshot was taken, and backs up now, is deleted like any other the snapshot does not
 hold: the backup taken first holds it.
 
+A file that a backup could not read (that backup ended with a warning, and its details name the
+file) is not in its snapshot either, and a rollback to it deletes the file. Look for it in the
+preview, or choose **Replace the changed**.
+
 When what the plan leaves out cannot be told (an exclusion that starts with `!`, which says
 what to include again; or the folder chosen is itself left out of the backups, so no snapshot
 holds anything of it), the rollback is refused and says so: choose **Replace the changed**,

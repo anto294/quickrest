@@ -1,24 +1,163 @@
 # Command line
 
-QuickRest is one binary: the same `quickrest` program runs the service and answers a few
-commands on the machine. Everything else is done in the page or through the
-[HTTP API](api.md).
+QuickRest is one binary: the same `quickrest` program runs the service and answers commands on
+the machine. The commands look, back up, find, restore and maintain; plans, storages, people and
+keys are managed in the page, through the [HTTP API](api.md) or with
+[configuration as code](../admin/config-as-code.md).
 
+```bash
+sudo quickrest status                 # how it goes, and what needs a look
+sudo quickrest backup Documents       # back up a plan now, and wait for the end
+sudo quickrest --help                 # every command; quickrest COMMAND --help says more
 ```
-quickrest [gateway | update | config check FILE | config export | --version]
+
+In a container: `docker exec quickrest quickrest status`.
+
+## Commands
+
+The commands ask the service that runs on the machine, so they need it running, and root.
+`PLAN` is the name of a plan, or its ID (`quickrest plans` lists both).
+
+### Look
+
+| Command | Does |
+|---|---|
+| `quickrest status` | each plan's last and next backup, what runs now, what needs a look |
+| `quickrest plans`, `quickrest storages` | the plans and the storages, with their IDs |
+| `quickrest operations [PLAN]` | what ran and what runs, newest first (`--limit N`, 20 unless set) |
+| `quickrest log ID` | one operation: how it went, and its log |
+| `quickrest log` | the service's log: its last lines (`--lines N`, 50 unless set), those of one part of it (`--source restic`), and with `--follow` those that come |
+| `quickrest calendar [PLAN]` | what is scheduled in the next days (`--days N`, 7 unless set, at most 62) |
+| `quickrest report` | the [report](../guide/monitoring.md#compliance-report): how each plan kept its objective, with its backups, restore tests, checks and copies (`--days N`, 30 unless set, at most 365) |
+| `quickrest system` | versions, time zone, the room left on the disks, and what is missing |
+
+### Back up
+
+| Command | Does |
+|---|---|
+| `quickrest backup PLAN` | backs up a plan now |
+| `quickrest cancel ID` | stops an operation that is queued or runs |
+
+### Find and restore
+
+| Command | Does |
+|---|---|
+| `quickrest snapshots PLAN` | the snapshots of a plan, newest first |
+| `quickrest ls PLAN [PATH]` | a folder of a snapshot |
+| `quickrest find PLAN NAME` | a file by a part of its name, or a pattern in quotes (`'*.pdf'`), in every snapshot |
+| `quickrest diff PLAN [FROM [TO]]` | what changed between two snapshots; unless they are given, the one before the newest and the newest |
+| `quickrest cat PLAN PATH` | a file of a snapshot as it is, or a folder as an archive (tar, or `--zip`), to standard output |
+| `quickrest restore PLAN PATH...` | restores files or folders into a new folder; with `--preview`, says what it would write and writes nothing |
+| `quickrest pin PLAN SNAPSHOT` | keeps a snapshot whatever the retention says, here and in the copies |
+
+### Maintain
+
+| Command | Does |
+|---|---|
+| `quickrest test PLAN` | reaches a plan's repository, and opens it with its key |
+| `quickrest test-storage STORAGE` | reaches a storage (its name or ID) |
+| `quickrest check PLAN` | checks the repository, and a part of its data |
+| `quickrest verify PLAN` | tests a restore: a few files read back and compared |
+| `quickrest size PLAN` | measures what the repository takes on its storage |
+| `quickrest retention PLAN` | forgets the snapshots the plan's retention does not keep |
+| `quickrest deletions` | the snapshots that wait to be deleted, when the page sets a delay before a deletion |
+| `quickrest keep ID...` | keeps snapshots that wait to be deleted, by the ID `quickrest deletions` shows; `--all` keeps every one |
+| `quickrest prune PLAN` | frees the space of forgotten snapshots |
+| `quickrest unlock PLAN` | removes the locks that a run that did not end left in the repository |
+
+### Options of more than one command
+
+| Option | With | Does |
+|---|---|---|
+| `--json` | every command but `cancel`, `keep` and `cat` | prints the service's own answer, as the [HTTP API](api.md) gives it |
+| `--no-wait` | those that start something | queues it and leaves, without waiting for the end |
+| `--copy STORAGE` | all of *Find and restore*, and `test`, `check`, `verify`, `size`, `prune`, `unlock` | the plan's copy on that storage (its name or ID), not the plan's own repository |
+| `--snapshot ID` | `ls`, `cat`, `restore` | that snapshot; the newest unless set |
+
+### A backup, and the wait for it
+
+A command that starts something waits for its end, and says how it went. On a terminal a line
+shows how far it is. Ctrl+C leaves it going: `quickrest log ID` says how it went,
+`quickrest cancel ID` stops it. If the service restarts meanwhile (an update), the command waits
+up to a minute for it to answer again, and says that the backup was interrupted. The service
+takes it up again by itself, as an operation of its own, unless the plan says not to.
+
+A plan that is already being backed up is refused, with the number of the backup that runs: that
+one may have read the files before your script wrote them.
+
+### A restore
+
+```bash
+sudo quickrest find Documents report.odt
+sudo quickrest ls Documents /home/anna --snapshot 1a2b3c4d
+sudo quickrest restore Documents /home/anna/report.odt --snapshot 1a2b3c4d
 ```
+
+What is restored goes into a new folder inside one of `RESTORE_ROOTS`, and keeps its whole path
+in it. `--to` names the folder (a name, or its whole path inside one of `RESTORE_ROOTS`); else
+it is `restore-<plan>-<date>-<time>` in the first of them. A folder that exists is refused, so a
+command never writes over a file. `--preview` says how much it would write and how much is free
+there.
+
+### A file to standard output
+
+```bash
+sudo quickrest cat Documents /home/anna/report.odt > report.odt
+sudo quickrest cat Data /srv/dumps/shop.sql --snapshot 1a2b3c4d | psql shop
+sudo quickrest cat Documents /home/anna --zip > anna.zip
+```
+
+`cat` writes the bytes and nothing else, without a file on the way. It is refused on a terminal,
+where the content of a file could act on it. When the exit code is not 0, what was written is not
+the whole of it: a script that reads from a pipe needs `set -o pipefail` to see that.
+
+### The service's log
+
+`quickrest log` shows what the page shows in **Activity**, under **Log**: at most the last 2000
+lines since the service started, of all its parts. The older ones are in the journal
+(`journalctl -u quickrest`), or in the container's log. `--follow` goes on over a restart of the
+service, an update for example.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | done |
+| 1 | it failed, was cancelled, interrupted or refused, the service does not answer, or the answer could not be written; the reason is on standard error |
+| 2 | the command is not written as it should be: nothing was asked |
+| 3 | done, with a warning (files that could not be read, a copy that failed) |
+| 130 | Ctrl+C: the command left, what it started goes on |
+
+In a script that must not go on without a backup, with or without warnings:
+
+```bash
+quickrest backup Documents || [ $? -eq 3 ] || exit 1
+```
+
+`quickrest status` exits with 0 whenever the service answers, whatever it says: for monitoring,
+use [the metrics](integrations.md) or the notifications.
+
+### What a command may not do
+
+The commands have the roles **operator** and **restorer**, decided by the service and not by the
+command. Whatever the page asks the password again for stays there: showing or changing keys,
+the recovery kit, deleting or unpinning snapshots, restoring over files. So does what an
+administrator manages. What a command starts or stops is in the audit log, with the user who gave it (with `sudo`, the one who
+used it) and `the command line` for the address.
+
+## Set up and update
 
 | Command | Run by | Does |
 |---|---|---|
-| `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT |
-| `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 | `quickrest config check FILE` | you, as root | checks a file of [configuration as code](../admin/config-as-code.md) and prints what it would change |
 | `quickrest config export` | you, as root | prints the configuration in force as such a file, without any secret |
 | `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)) |
 | `quickrest --version` | anyone | prints `quickrest <version>` |
+| `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed in a terminal, with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
+| `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 
-Every command exits with 0 when it succeeded and 1 otherwise, with the reason on standard
-error (`quickrest: …`). A command it does not know prints the usage line and exits with 1.
+These need no service that runs, and exit with 0 when they succeeded and 1 otherwise, with the
+reason on standard error (`quickrest: …`).
 
 ## quickrest config check FILE
 

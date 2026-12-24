@@ -76,6 +76,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use futures_util::FutureExt as _;
 use nix::sys::signal::Signal;
 use serde_json::{Map, Value, json};
 use tokio::process::Command;
@@ -91,7 +92,7 @@ use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, S
 use crate::keys;
 use crate::notify;
 use crate::paths;
-use crate::procs::{Line, Lines, LogBuffer, Running, lock, new_session, stop_child};
+use crate::procs::{Line, Lines, LogBuffer, Running, lock, new_session};
 use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
@@ -142,6 +143,8 @@ pub const MAINTAIN: &str = "maintain";
 const WAKE_FRESH: Duration = Duration::from_secs(600);
 /// How often an rclone storage is asked for its room (after a measure of a repository on it), in seconds.
 const SPACE_EVERY: f64 = 6.0 * 3600.0;
+/// How long who asks for an operation that ended waits for it to be written down.
+const WRITTEN_WAIT: Duration = Duration::from_secs(10);
 /// The kinds that take a place among max_concurrent.
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
@@ -150,6 +153,8 @@ const VERIFY_FILES: usize = 5;
 const VERIFY_MAX_SIZE: u64 = 256 * 1024 * 1024;
 /// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// How long the rest of a hook's output is read after it ended, when something still holds it open.
+const HOOK_LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 /// A failure hook run after a cancel gets this long.
 const CANCELLED_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The lines of an operation's log kept in memory.
@@ -424,6 +429,17 @@ impl Operation {
         let _ = receiver.wait_for(|done| *done).await;
     }
 
+    /// Wait, when it ended and is being written down, for that to be done: told as ended before
+    /// it, a plan's last backup would still be the one before, and another one would be refused as
+    /// already queued. Whether it ended (one that cannot be written is told after a while).
+    pub async fn written(&self) -> bool {
+        let ended = lock(&self.state).row.ended.is_some();
+        if ended {
+            let _ = tokio::time::timeout(WRITTEN_WAIT, self.finished()).await;
+        }
+        ended
+    }
+
     /// Change the summary.
     fn summary(&self, change: impl FnOnce(&mut Map<String, Value>)) {
         change(&mut lock(&self.state).summary);
@@ -517,7 +533,7 @@ pub struct Engine {
     sources: OnceLock<(Arc<Rclone>, PathBuf)>,
     /// Counts the times cached snapshot lists were dropped: a list read before a drop is
     /// never kept after it (see keep_snapshot_list).
-    lists: Arc<Mutex<u64>>,
+    pub(crate) lists: Arc<Mutex<u64>>,
     /// When each storage with Wake-on-LAN was last woken.
     woken: Mutex<HashMap<String, std::time::Instant>>,
     /// Which disks plugged in when needed are there; unset, every storage is.
@@ -814,14 +830,14 @@ impl Engine {
         }
         // Its row is written between the look and the insert: one submission at a time.
         let _one = self.submitting.lock().await;
-        if kind != RESTORE {
-            let active = lock(&self.active);
-            if let Some(op) = active
-                .values()
-                .find(|op| op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
-            {
-                return Err(SubmitError::Duplicate(op.public()));
-            }
+        let same = lock(&self.active)
+            .values()
+            .find(|op| kind != RESTORE && op.kind == kind && op.repo == repo && op.plan.as_deref() == plan)
+            .cloned();
+        if let Some(op) = same
+            && !op.written().await
+        {
+            return Err(SubmitError::Duplicate(op.public()));
         }
         let row = OpRow {
             kind: kind.to_string(),
@@ -1002,9 +1018,17 @@ impl Engine {
                 PIN => self.pin(&op).await,
                 ADOPT => self.adopt(&op).await,
                 MAINTAIN => self.maintain(&op).await,
+                #[cfg(test)]
+                tests::BREAKS => panic!("a fault of its own"),
                 other => Err(OpError::failed("internal_error", &format!("unknown kind {other}"))),
             }
         };
+        // A fault of QuickRest's own ends this operation as a failure, recorded and told. Left to
+        // end the task alone, the operation would stay among those that run, and every later
+        // backup of the plan would be skipped as already running, without a word.
+        let work = std::panic::AssertUnwindSafe(work).catch_unwind();
+        let work =
+            work.map(|ended| ended.unwrap_or_else(|fault| Err(OpError::failed("internal_error", &fault_text(&*fault)))));
         tokio::pin!(work);
         let mut save = tokio::time::interval_at(tokio::time::Instant::now() + PROGRESS_SAVE, PROGRESS_SAVE);
         let result = loop {
@@ -1421,6 +1445,18 @@ impl Engine {
         let (id, code) = (repo.id.clone(), code.to_string());
         let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, &Value::Null, None)).await;
     }
+}
+
+// ---------------------------
+//   fault_text
+// ---------------------------
+/// What a panic said.
+fn fault_text(fault: &(dyn std::any::Any + Send)) -> String {
+    let said = fault
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| fault.downcast_ref::<&str>().copied());
+    format!("a fault in QuickRest: {}", said.unwrap_or("no reason given"))
 }
 
 // ---------------------------

@@ -326,7 +326,8 @@ pub(super) fn download_name(path: &str, archive: &str) -> (String, String) {
 /// Stream a file of a snapshot, or a folder as a zip or tar archive (restic dump).
 ///
 /// A dump that fails once started ends the answer with an error: the browser sees a broken
-/// download, never a complete-looking one. A client that goes away stops restic.
+/// download, never a complete-looking one, and the log says why. A client that goes away stops
+/// restic.
 pub(super) async fn get_download(
     State(app): State<App>,
     Path(id): Path<String>,
@@ -383,14 +384,27 @@ pub(super) async fn get_download(
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-            return restic_error(&code_of(code, "restic_failed"), &text);
+            return restic_error(&code_of(code, "restic_failed"), text.trim());
         }
     }
+    // The answer has begun when it fails: only the log can still say why.
+    let (logs, name) = (
+        Arc::clone(&parts.logs),
+        parts.store.config().repo(&id).map(|r| r.name.clone()),
+    );
+    let asked = format!("{path:?} from {}", name.unwrap_or_default());
+    let broke_off = async move |code: i32| {
+        let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
+        logs.add(
+            SOURCE_QUICKREST,
+            &format!("WARNING: the download of {asked} broke off (exit {code}): {}", text.trim()),
+        );
+    };
     let stream = futures_util::stream::unfold(
-        (Some(Bytes::from(first)), stdout, running, shared),
-        |(first, mut stdout, mut running, shared)| async move {
+        (Some(Bytes::from(first)), stdout, running, shared, Some(broke_off)),
+        |(first, mut stdout, mut running, shared, broke_off)| async move {
             if let Some(first) = first.filter(|f| !f.is_empty()) {
-                return Some((Ok(first), (None, stdout, running, shared)));
+                return Some((Ok(first), (None, stdout, running, shared, broke_off)));
             }
             let mut chunk = vec![0u8; DOWNLOAD_CHUNK];
             match stdout.read(&mut chunk).await {
@@ -400,18 +414,21 @@ pub(super) async fn get_download(
                     if code == EXIT_OK {
                         None
                     } else {
+                        if let Some(broke_off) = broke_off {
+                            broke_off(code).await;
+                        }
                         // Never a complete-looking file: the connection breaks.
                         Some((
                             Err(std::io::Error::other("restic dump failed")),
-                            (None, stdout, running, shared_none()),
+                            (None, stdout, running, shared_none(), None),
                         ))
                     }
                 }
                 Ok(read) => {
                     chunk.truncate(read);
-                    Some((Ok(Bytes::from(chunk)), (None, stdout, running, shared)))
+                    Some((Ok(Bytes::from(chunk)), (None, stdout, running, shared, broke_off)))
                 }
-                Err(err) => Some((Err(err), (None, stdout, running, shared))),
+                Err(err) => Some((Err(err), (None, stdout, running, shared, broke_off))),
             }
         },
     );

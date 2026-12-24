@@ -200,9 +200,10 @@ const APPROVALS_PREFIX: &str = "/api/v1/approvals";
 pub const FORWARD_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::ACCEPT];
 /// Headers passed from the core back to the client.
 pub const RETURN_HEADERS: &[HeaderName] = &[header::CONTENT_TYPE, header::CONTENT_DISPOSITION, header::CACHE_CONTROL];
-/// The content security policy of every answer: no inline script or style, nothing from elsewhere.
+/// The content security policy of every answer: no inline script or style, nothing from elsewhere,
+/// and no form sent by the browser itself (the page's scripts send what is typed).
 pub const CONTENT_SECURITY_POLICY: &str = "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; \
-     connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'";
+     connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'";
 /// The browser features the page never uses.
 pub const PERMISSIONS_POLICY: &str = "accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), \
      payment=(), usb=(), serial=(), bluetooth=(), hid=(), midi=(), interest-cohort=()";
@@ -1373,6 +1374,14 @@ async fn core_request(
     request: hyper::Request<Full<Bytes>>,
 ) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let stream = tokio::net::UnixStream::connect(socket).await.map_err(|err| err.to_string())?;
+    request_on(stream, request).await
+}
+
+/// Send one request to the core over a connection to one of its sockets (the command line's too).
+pub(crate) async fn request_on(
+    stream: tokio::net::UnixStream,
+    request: hyper::Request<Full<Bytes>>,
+) -> Result<hyper::Response<hyper::body::Incoming>, String> {
     let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await.map_err(|err| err.to_string())?;
     tokio::spawn(connection);
     tokio::time::timeout(CORE_TIMEOUT, sender.send_request(request))

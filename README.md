@@ -97,7 +97,7 @@ The pictures are of a demonstration install, with made-up names and data.
 |---|---|---|
 | **Web UI** | everyday use, from any browser (installable, mobile friendly, light and dark) | [First steps](docs/getting-started/first-steps.md) |
 | **HTTP API** | scripts, CI, monitoring: everything the page does, under `/api/v1/`, with API tokens | [HTTP API](docs/reference/api.md) |
-| **Command line** | the machine itself: `quickrest config check`, `quickrest config export`, `quickrest update`, `quickrest --version` | [Command line](docs/reference/cli.md) |
+| **Command line** | the machine itself, as root: `quickrest status`, `backup`, `find`, `restore`, `check`, `config check`… (`quickrest --help`) | [Command line](docs/reference/cli.md) |
 
 ## How it is built
 
@@ -105,7 +105,8 @@ Two processes from one binary:
 
 - The **core** runs as root, because backing up a whole system needs it. It holds the
   configuration, the secrets, the scheduler and the engine (restic with rclone built in), and
-  **listens on no port**: only on a Unix socket that the gateway's user alone can open.
+  **listens on no port**: only on a Unix socket that the gateway's user alone can open, and on
+  one for the command line that is root's alone.
 - The **gateway** runs as the unprivileged user `quickrest`. It holds the port, HTTPS and the
   login, and forwards to the core only the requests of a logged-in person, whose roles the core
   checks on every request.

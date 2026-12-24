@@ -18,7 +18,7 @@ use base64::Engine as _;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::config::Settings;
-use crate::notify::{self, NotifyError};
+use crate::notify::{self, Given, NOTIFY_FAILED, NotifyError};
 use crate::random;
 
 /// The whole email (connection, TLS, every command) takes at most this long.
@@ -90,6 +90,7 @@ pub async fn send(email: &Email, text: &str, urgent: bool) -> Result<(), NotifyE
 /// send, with the rule of the addresses refused (the tests reach a server on loopback).
 async fn send_with(email: &Email, text: &str, urgent: bool, forbidden: fn(IpAddr) -> bool) -> Result<(), NotifyError> {
     let message = compose(email, text, urgent);
+    let given = Given::default();
     let work = async {
         let (stream, name) = notify::connect(&email.host, email.port, forbidden).await?;
         if email.implicit_tls {
@@ -97,7 +98,7 @@ async fn send_with(email: &Email, text: &str, urgent: bool, forbidden: fn(IpAddr
             let mut session = BufReader::new(tls);
             expect(&mut session, 220).await?;
             let features = ehlo(&mut session).await?;
-            deliver(&mut session, email, &features, &message).await
+            deliver(&mut session, email, &features, &message, &given).await
         } else {
             let mut plain = BufReader::new(stream);
             expect(&mut plain, 220).await?;
@@ -105,21 +106,17 @@ async fn send_with(email: &Email, text: &str, urgent: bool, forbidden: fn(IpAddr
             let tls = notify::tls_over(plain.into_inner(), name).await?;
             let mut session = BufReader::new(tls);
             let features = ehlo(&mut session).await?;
-            deliver(&mut session, email, &features, &message).await
+            deliver(&mut session, email, &features, &message, &given).await
         }
     };
+    let where_ = format!("{}:{}", email.host, email.port);
     match tokio::time::timeout(EMAIL_TIMEOUT, work).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(NotifyError {
-            text: format!("{}:{}: {}", email.host, email.port, err.text),
-            code: err.code,
-        }),
-        Err(_) => Err(NotifyError::failed(format!(
-            "{}:{}: no answer in {} s",
-            email.host,
-            email.port,
-            EMAIL_TIMEOUT.as_secs()
-        ))),
+        Ok(Err(err)) => Err(given.error(&where_, &err.text, err.code)),
+        Err(_) => {
+            let text = format!("no answer in {} s", EMAIL_TIMEOUT.as_secs());
+            Err(given.error(&where_, &text, NOTIFY_FAILED))
+        }
     }
 }
 
@@ -219,7 +216,13 @@ where
 //   deliver
 // ---------------------------
 /// Over TLS: log in when a user is set, then the envelope, the message and QUIT.
-async fn deliver<S>(session: &mut BufReader<S>, email: &Email, features: &[String], message: &str) -> Result<(), NotifyError>
+async fn deliver<S>(
+    session: &mut BufReader<S>,
+    email: &Email,
+    features: &[String],
+    message: &str,
+    given: &Given,
+) -> Result<(), NotifyError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -232,7 +235,10 @@ where
     }
     command(session, "DATA", 354).await?;
     write(session, &format!("{message}.\r\n")).await?;
-    expect(session, 250).await?;
+    given.set(true);
+    let (code, _, shown) = answer(session).await?;
+    given.set(false);
+    wanted(code, 250, &shown)?;
     // The message is accepted: an error of QUIT changes nothing.
     let _ = command(session, "QUIT", 221).await;
     Ok(())
@@ -314,9 +320,33 @@ where
 // ---------------------------
 //   expect
 // ---------------------------
-/// Read one answer (its lines "250-..." up to "250 ..."); an error unless its code is wanted.
-/// 251 is as good as 250: a recipient taken, whose mail goes on to another address.
-async fn expect<S>(session: &mut BufReader<S>, wanted: u16) -> Result<Vec<String>, NotifyError>
+/// Read one answer: its lines; an error unless its code is the one asked for.
+async fn expect<S>(session: &mut BufReader<S>, asked: u16) -> Result<Vec<String>, NotifyError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (code, lines, shown) = answer(session).await?;
+    wanted(code, asked, &shown).map(|()| lines)
+}
+
+// ---------------------------
+//   wanted
+// ---------------------------
+/// An error, with the line shown, unless an answer's code is the one asked for. 251 is as good
+/// as 250: a recipient taken, whose mail goes on to another address.
+fn wanted(code: u16, asked: u16, shown: &str) -> Result<(), NotifyError> {
+    if code == asked || (code, asked) == (251, 250) {
+        return Ok(());
+    }
+    Err(NotifyError::failed(format!("the server answered {shown}")))
+}
+
+// ---------------------------
+//   answer
+// ---------------------------
+/// Read one answer (its lines "250-..." up to "250 ..."): its code, its lines, and the last
+/// one whole, as a message shows it.
+async fn answer<S>(session: &mut BufReader<S>) -> Result<(u16, Vec<String>, String), NotifyError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -339,11 +369,7 @@ where
         let last = line.as_bytes().get(3) != Some(&b'-');
         lines.push(line.get(4..).unwrap_or_default().to_string());
         if last {
-            if code != wanted && (code, wanted) != (251, 250) {
-                let text: String = line.chars().take(200).collect();
-                return Err(NotifyError::failed(format!("the server answered {text}")));
-            }
-            return Ok(lines);
+            return Ok((code, lines, line.chars().take(200).collect()));
         }
         if lines.len() >= MAX_LINES {
             return Err(NotifyError::failed("an answer too long"));
@@ -408,7 +434,10 @@ mod tests {
         let features = ehlo(&mut session).await.unwrap();
         assert_eq!(features, ["AUTH LOGIN PLAIN", "SIZE 1000"]);
         // The second recipient is refused.
-        let err = deliver(&mut session, &email(1, "me"), &features, "x\r\n").await.unwrap_err();
+        let given = Given::default();
+        let err = deliver(&mut session, &email(1, "me"), &features, "x\r\n", &given)
+            .await
+            .unwrap_err();
         assert!(err.text.contains("RCPT") && err.text.contains("550"), "{err}");
         let seen = played.await.unwrap();
         let token = base64::engine::general_purpose::STANDARD.encode("\0me\0pw");
@@ -434,7 +463,9 @@ mod tests {
         let features = ehlo(&mut session).await.unwrap();
         let mail = email(1, "");
         let message = compose(&mail, "Backup of Photos failed\nsecond line", true);
-        deliver(&mut session, &mail, &features, &message).await.unwrap();
+        deliver(&mut session, &mail, &features, &message, &Given::default())
+            .await
+            .unwrap();
         let seen = played.await.unwrap();
         assert!(!seen.contains("AUTH"), "no login without a user");
         assert!(seen.contains("X-Priority: 1\r\n"));
@@ -469,6 +500,25 @@ mod tests {
             "QuickRest: [nas] test notification"
         );
         assert!(seen.ends_with("\r\n.\r\nQUIT\r\n"));
+    }
+
+    /// A server that goes away with the whole message may have kept it; one that refuses it did not.
+    #[tokio::test]
+    async fn a_message_that_may_have_arrived() {
+        for (answer, code) in [(None, notify::NOTIFY_UNANSWERED), (Some("451 try later\r\n"), NOTIFY_FAILED)] {
+            let (client, far) = tokio::io::duplex(65536);
+            let mut script = vec![("\r\n", "250 ok\r\n"); 3];
+            script.push(("DATA\r\n", "354 go\r\n"));
+            script.push(("\r\n.\r\n", answer.unwrap_or_default()));
+            let played = tokio::spawn(server(far, script));
+            let mut session = BufReader::new(client);
+            expect(&mut session, 220).await.unwrap();
+            let (mail, given) = (email(1, ""), Given::default());
+            let err = deliver(&mut session, &mail, &[], "x\r\n", &given).await.unwrap_err();
+            let err = given.error("mail", &err.text, err.code);
+            assert_eq!((err.code, err.may_pass()), (code, answer.is_some()), "{err}");
+            assert!(played.await.unwrap().ends_with("\r\n.\r\n"));
+        }
     }
 
     #[tokio::test]

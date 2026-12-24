@@ -80,6 +80,35 @@ impl StoreError {
     fn not_found() -> Self {
         Self::Invalid(404, "not_found", Vec::new())
     }
+
+    /// It is no longer as who changes it read it (same_as_read).
+    fn changed_elsewhere() -> Self {
+        Self::Invalid(409, "changed_elsewhere", Vec::new())
+    }
+}
+
+// ---------------------------
+//   revision
+// ---------------------------
+/// What an item (a plan, a storage, the settings) or the whole configuration is now, in a few
+/// letters: another one as soon as anything in it changes, the same again after a restart.
+fn revision(item: &impl serde::Serialize) -> String {
+    hex::encode(&Sha256::digest(serde_json::to_vec(item).unwrap_or_default())[..8])
+}
+
+// ---------------------------
+//   same_as_read
+// ---------------------------
+/// Whether an item is still as the one who sends data read it: data says which revision that
+/// was ("rev", as public() gives it). A page left open sends back the whole of what it read, and
+/// would undo without a word what was changed elsewhere meanwhile. A document without "rev" is
+/// written over whatever is there: a script says what it wants, not what it saw.
+fn same_as_read(data: &Value, now: &impl serde::Serialize) -> Result<(), StoreError> {
+    match data.get("rev") {
+        None | Some(Value::Null) => Ok(()),
+        Some(read) if *read == revision(now) => Ok(()),
+        Some(_) => Err(StoreError::changed_elsewhere()),
+    }
 }
 
 // ---------------------------
@@ -394,7 +423,13 @@ impl Store {
         state
     }
 
-    /// The configuration for the page: no secret, only whether each is set; problems and test state of each item (blocking).
+    /// The revision of the whole configuration: a page reads it again when it is another one.
+    pub fn revision(&self) -> String {
+        revision(&self.config().to_json())
+    }
+
+    /// The configuration for the page: no secret, only whether each is set; problems, revision
+    /// and test state of each item (blocking).
     pub fn public(&self) -> Value {
         let config = self.config();
         let vault = self.vault();
@@ -419,6 +454,7 @@ impl Store {
                 let host_keys = storage.options.get(crate::hostkeys::OPTION).map_or("", String::as_str);
                 data["host_key_list"] = json!(crate::hostkeys::describe(host_keys));
                 data["plans"] = json!(config.repos.iter().filter(|r| r.storage == storage.id).count());
+                data["rev"] = json!(revision(storage));
                 data
             })
             .collect();
@@ -435,6 +471,7 @@ impl Store {
                 data["problems"] = json!(problems);
                 data["healthcheck_set"] = json!(!vault.healthcheck_url(&plan.id).is_empty());
                 data["db_password_set"] = json!(!vault.db_password(&plan.id).is_empty());
+                data["rev"] = json!(revision(plan));
                 data
             })
             .collect();
@@ -454,7 +491,9 @@ impl Store {
         // Where the key of the secrets at rest comes from (never the key), null when not sealed.
         settings["sealed_with"] = vault.sealer().map_or(Value::Null, |s| s.source().clone());
         settings["global_key_set"] = json!(!vault.global_password().is_empty());
+        settings["rev"] = json!(revision(&config.settings));
         json!({
+            "rev": revision(&config.to_json()),
             "settings": settings,
             "storages": storages,
             "plans": plans,
@@ -545,6 +584,7 @@ impl Store {
             Some(id) => Some(config.storage(id).ok_or_else(StoreError::not_found)?.clone()),
             None => None,
         };
+        old.as_ref().map_or(Ok(()), |old| same_as_read(data, old))?;
         let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
         let rclone_type = (data.get("kind").and_then(Value::as_str) == Some("rclone"))
             .then(|| data.get("rclone_type").and_then(Value::as_str).unwrap_or_default());
@@ -982,6 +1022,7 @@ impl Store {
             Some(id) => Some(config.plan(id).ok_or_else(StoreError::not_found)?.clone()),
             None => None,
         };
+        old.as_ref().map_or(Ok(()), |old| same_as_read(data, old))?;
         let new_id = id.map_or_else(|| Self::free_id(&config), str::to_string);
         let hooks = self.hooks();
         let others: Vec<Plan> = config.plans.iter().filter(|p| Some(p.id.as_str()) != id).cloned().collect();
@@ -1104,6 +1145,7 @@ impl Store {
     /// Check and save the settings, and the notification address when one is sent.
     pub async fn save_settings(&self, data: &Value) -> Result<Settings, StoreError> {
         let _guard = self.save_lock.lock().await;
+        same_as_read(data, &self.config().settings)?;
         let (settings, mut problems) = match config::settings_from_json(data) {
             Ok(settings) => (Some(settings), Vec::new()),
             Err(problems) => (None, problems),

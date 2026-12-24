@@ -48,6 +48,7 @@ Everything is written with mode 0600 and folders 0700 (the core runs with umask 
 | `staging/` | root | local copies of storage folders that plans back up (`STAGING_DIR`) |
 | `tmp/` | root | temporary files |
 | `update-request`, `update-result.json` | root | an update asked from the page, and how it went |
+| `cli.sock` | root | the core's Unix socket for the [command line](cli.md), there while QuickRest runs |
 | `web/` | quickrest | the gateway's own folder: root never writes in it |
 | `web/auth.json` | quickrest | the main account (scrypt hash) |
 | `web/users.json` | quickrest | the other people (scrypt hashes, roles, second factors) |

@@ -30,8 +30,8 @@ const DUMP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 const ERROR_LIMIT: usize = 16 * 1024;
 /// The size of one read of the dump.
 const CHUNK: usize = 256 * 1024;
-/// How long a dump that ended may take to give its exit status.
-const EXIT_WAIT: Duration = Duration::from_secs(30);
+/// How long a dump that wrote its last may take to end, and then what it said to be read.
+const EXIT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// Whether this service may enter a namespace, as podman exec does: tried once.
 static ENTERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -299,7 +299,7 @@ pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin)
     // Read to its end, the last of it kept: a dump that warns a lot is neither stopped by a
     // pipe nobody reads nor cut by one closed, and what it says last is why it failed.
     let stderr = child.stderr.take().expect("piped");
-    let errors =
+    let mut errors =
         tokio::spawn(async move { String::from_utf8_lossy(&crate::procs::read_end(stderr, ERROR_LIMIT).await).into_owned() });
     let mut buffer = vec![0u8; CHUNK];
     let mut written: u64 = 0;
@@ -320,7 +320,17 @@ pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin)
         return Err((DumpError::new("dump_failed", text), stdin));
     }
     let status = tokio::time::timeout(EXIT_WAIT, child.wait()).await;
-    let said = errors.await.unwrap_or_default();
+    if status.is_err() {
+        // Stopped before its errors are read to their end, which comes with its own.
+        let _ = child.kill().await;
+    }
+    let said = if let Ok(said) = tokio::time::timeout(EXIT_WAIT, &mut errors).await {
+        said.unwrap_or_default()
+    } else {
+        // Something it started holds them open.
+        errors.abort();
+        String::new()
+    };
     let last = said.trim().lines().last().unwrap_or_default().to_string();
     match status {
         Ok(Ok(status)) if status.success() => {
@@ -336,10 +346,7 @@ pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin)
             };
             Err((DumpError::new("dump_failed", text), stdin))
         }
-        _ => {
-            let _ = child.kill().await;
-            Err((DumpError::new("dump_failed", "the dump did not end"), stdin))
-        }
+        _ => Err((DumpError::new("dump_failed", "the dump did not end"), stdin)),
     }
 }
 
@@ -534,6 +541,15 @@ pub(crate) mod tests {
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(&shell("exit 3"), stdin).await.unwrap_err();
         assert_eq!(err.text, "the dump exited with code 3");
+        // A dump that writes all and never ends is stopped, and failed.
+        let (stdin, _read, _cat) = pipe();
+        let soon = Duration::from_secs(10);
+        let ended = tokio::time::timeout(soon, feed(&shell("echo all; exec sleep 60 >&-"), stdin)).await;
+        assert_eq!(ended.expect("not waited for").unwrap_err().0.text, "the dump did not end");
+        // One that ended well, with something it started still there, is a dump.
+        let (stdin, _read, _cat) = pipe();
+        let ended = tokio::time::timeout(soon, feed(&shell("echo all; sleep 60 >&- & exit 0"), stdin)).await;
+        assert_eq!(ended.expect("not waited for").unwrap().0, 4);
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(&shell("kill -9 $$"), stdin).await.unwrap_err();
         assert!(err.text.contains("a signal"), "{}", err.text);

@@ -1246,6 +1246,7 @@ test("what the page could not read when it opened is said, and read once the ser
 for (const [how, answer] of [
   ["an error while it starts again", { status: 503, contentType: "text/html", body: "<h1>503</h1>" }],
   ["the page of a login of its own", { status: 200, contentType: "text/html", body: "<h1>Log in to go on</h1>" }],
+  ["an answer with nothing in it", { status: 200, body: "" }],
   ["an answer cut halfway", { status: 200, contentType: "application/json", body: '{"version": "9.9.9", "opera' }],
 ]) {
   test(`a proxy that answers for QuickRest is not taken for QuickRest: ${how}`, async ({ page }) => {
@@ -1328,6 +1329,296 @@ test.describe("half past midnight in Rome, still the day before in UTC", () => {
     const [list] = await Promise.all([page.waitForEvent("download"), page.getByRole("button", { name: "Export CSV" }).click()]);
     expect(list.suggestedFilename()).toMatch(/^quickrest-report-\d+d-2026-03-10\.csv$/);
   });
+});
+
+/** The configuration as the server has it, and a change made in it from elsewhere: another
+ * page, another person. path: of the item; item: how it is found; change: its new fields. */
+async function changeElsewhere(page, path, item, change) {
+  const config = async () => (await page.request.get("/api/v1/config")).json();
+  const { rev, ...now } = item(await config());
+  const answer = await page.request.put(path(now), { headers: { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" }, data: { ...now, ...change } });
+  expect(answer.status(), await answer.text()).toBe(200);
+  return async () => item(await config());
+}
+
+test("a page left open does not undo what was changed elsewhere", async ({ page }) => {
+  const plan = (config) => config.plans.find((p) => p.name.startsWith("Documents"));
+  const ofPlan = (p) => `/api/v1/plans/${p.id}`;
+  const settings = (config) => config.settings;
+  // A page that has not read again yet that the configuration is another one.
+  await answerWith(page, "/api/v1/status", (status) => {
+    delete status.config_rev;
+  });
+  await logIn(page);
+  await openPlan(page);
+  const was = plan(await (await page.request.get("/api/v1/config")).json());
+  try {
+    // One click that sends the whole plan: only what it is for changes.
+    let now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso"], schedule: "15 5 * * *" });
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Pause" }).click();
+    await expect(page.locator("#toasts")).toContainText("paused");
+    expect(await now()).toMatchObject({ enabled: false, excludes: ["*.iso"], schedule: "15 5 * * *" });
+    // An editor open while it changed: nothing is saved, and it says why; open again, it is right.
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    const panel = page.locator("#panel");
+    now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso", "*.img"] });
+    await panel.locator('[data-field="name"] input').fill("Documents of the old page");
+    await panel.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(panel.locator(".error").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+    expect(await now()).toMatchObject({ name: "Documents", excludes: ["*.iso", "*.img"] });
+    await panel.getByRole("button", { name: "Close" }).click();
+    await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
+    await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    await expect(panel.locator('[data-field="excludes"] textarea')).toHaveValue("*.iso\n*.img");
+    await panel.getByRole("button", { name: "Close" }).click();
+    // A setting: the others are as they were made elsewhere.
+    await page.goto("/#/settings/general");
+    now = await changeElsewhere(page, () => "/api/v1/settings", settings, { summary_schedule: "0 8 * * *" });
+    await page.locator('[data-field="instance_name"] input').fill("Old page");
+    await page.locator('[data-field="instance_name"] input').press("Tab");
+    await expect(page.locator("#instance")).toHaveText("Old page");
+    expect(await now()).toMatchObject({ instance_name: "Old page", summary_schedule: "0 8 * * *" });
+    // A form with a field that is another now: nothing is sent.
+    await page.locator(".settings-menu").getByRole("button", { name: "Notifications", exact: true }).click();
+    const when = page.locator('[data-field="notify_on"] select');
+    await expect(when).toBeVisible();
+    now = await changeElsewhere(page, () => "/api/v1/settings", settings, { summary_schedule: "" });
+    await when.selectOption("always");
+    await page.locator(".settings-page").getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.locator(".settings-page .error").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+    expect(await now()).toMatchObject({ notify_on: "failure", summary_schedule: "" });
+  } finally {
+    await changeElsewhere(page, ofPlan, plan, { name: was.name, enabled: was.enabled, excludes: was.excludes, schedule: was.schedule });
+    await changeElsewhere(page, () => "/api/v1/settings", settings, { instance_name: "", notify_on: "failure", summary_schedule: "0 8 * * 1" });
+  }
+});
+
+test("a new password from a page left open does not bring back the roles of then", async ({ page }) => {
+  const headers = { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" };
+  const person = async () => (await (await page.request.get("/api/v1/users")).json()).users.find((one) => one.name === "eve");
+  await logIn(page);
+  await page.request.post("/api/v1/users", { headers, data: { name: "eve", password: "the-password-of-eve", roles: ["admin"] } });
+  try {
+    await page.goto("/#/settings/people");
+    const row = page.locator("tr").filter({ hasText: "eve" });
+    await expect(row).toBeVisible();
+    // Another admin takes the role away.
+    await page.request.put("/api/v1/users/eve", { headers, data: { roles: ["viewer"] } });
+    await row.getByRole("button", { name: "Change" }).click();
+    const dialog = page.locator("#dialog");
+    await dialog.getByLabel("New password").fill("another-password-of-eve");
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    expect((await person()).roles).toEqual(["viewer"]);
+    // A role changed here is.
+    await row.getByRole("button", { name: "Change" }).click();
+    await dialog.getByText("Operator", { exact: true }).click();
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(dialog).toBeHidden();
+    expect((await person()).roles).toEqual(["operator"]);
+  } finally {
+    await page.request.delete("/api/v1/users/eve", { headers });
+  }
+});
+
+test("single sign-on changed elsewhere is not written over, and shows when it is opened again", async ({ page }) => {
+  // The server's part, which its own tests try: what was read before the last change is refused.
+  // The one here may have single sign-on from the environment, and then nobody changes it.
+  const rule = (group) => ({ group, user: "", email: "", roles: ["admin"] });
+  const server = { turn: 1, settings: {
+    name: "Provider", issuer: "https://id.example.com", client_id: "quickrest", redirect_url: "https://nas.example.com/login/oidc/callback",
+    scopes: "openid profile", username_claim: "preferred_username", groups_claim: "groups", rules: [rule("everyone")], ca: "", local_login: true,
+  } };
+  await page.route("**/api/v1/oidc", async (route) => {
+    if (route.request().method() === "PUT") {
+      const { rev, ...asked } = route.request().postDataJSON();
+      if (rev !== `turn ${server.turn}`) return route.fulfill({ status: 409, json: { error: "changed_elsewhere" } });
+      Object.assign(server, { turn: server.turn + 1, settings: asked });
+      return route.fulfill({ json: { ok: true } });
+    }
+    const response = await route.fetch();
+    const settings = { ...server.settings, client_secret: null, secret_set: false, rev: `turn ${server.turn}` };
+    return route.fulfill({ response, json: { ...(await response.json()), from_env: false, problem: "", settings } });
+  });
+  await logIn(page);
+  await page.goto("/#/settings/access");
+  const change = page.locator(".setting-group").filter({ hasText: "https://id.example.com" }).getByRole("button", { name: "Change", exact: true });
+  await expect(change).toBeVisible();
+  // Another admin gives the Admin role to fewer people.
+  Object.assign(server, { turn: 2, settings: { ...server.settings, rules: [rule("admins")] } });
+  await change.click();
+  const dialog = page.locator("#dialog");
+  const rename = async () => {
+    await dialog.getByLabel("Name on the login page").fill("Our people");
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Save", exact: true }).click();
+  };
+  await rename();
+  await expect(dialog.getByRole("alert").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+  expect(server.settings.rules).toEqual([rule("admins")]);
+  // Opened again, it is as the other one left it, and it can be saved.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await change.click();
+  await rename();
+  await expect(dialog).toBeHidden();
+  expect([server.settings.name, server.settings.rules]).toEqual(["Our people", [rule("admins")]]);
+});
+
+test("a change made elsewhere shows by itself", async ({ page }) => {
+  const plan = (config) => config.plans.find((p) => p.name.startsWith("Documents"));
+  await logIn(page);
+  await openPlan(page);
+  await changeElsewhere(page, (p) => `/api/v1/plans/${p.id}`, plan, { name: "Documents renamed" });
+  try {
+    await expect(page.getByRole("heading", { name: "Documents renamed", level: 1 })).toBeVisible();
+  } finally {
+    await changeElsewhere(page, (p) => `/api/v1/plans/${p.id}`, plan, { name: "Documents" });
+  }
+});
+
+test("a double click does a thing once", async ({ page }) => {
+  /** @type {string[]} */
+  const sent = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST") sent.push(new URL(request.url()).pathname);
+  });
+  const tokens = async () => (await (await page.request.get("/api/v1/tokens")).json()).tokens.filter((one) => one.name === "clicked twice");
+  await logIn(page);
+  await page.goto("/#/settings/access");
+  await page.getByRole("button", { name: "New token" }).click();
+  const dialog = page.locator("#dialog");
+  await dialog.getByLabel("What it is for").fill("clicked twice");
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  sent.length = 0;
+  await dialog.getByRole("button", { name: "Make the token" }).dblclick();
+  await expect(dialog.locator(".key-shown")).toBeVisible();
+  // Time for a second one to be asked for, and made.
+  await page.waitForTimeout(1500);
+  const made = await tokens();
+  for (const token of made) {
+    await page.request.delete(`/api/v1/tokens/${token.id}`, { headers: { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" } });
+  }
+  expect([sent, made.length]).toEqual([["/api/v1/tokens"], 1]);
+  await dialog.getByRole("button", { name: "Close" }).last().click();
+  // One that is over at once, before the second click comes.
+  await page.route("**/api/v1/storages/*/test", (route) => route.fulfill({ json: { state: "ok" } }));
+  await page.goto("/#/storages");
+  sent.length = 0;
+  await page.locator(".storage").first().getByRole("button", { name: "Test", exact: true }).dblclick({ delay: 120 });
+  await page.waitForTimeout(1000);
+  expect(sent.length).toBe(1);
+});
+
+test("a storage saved is not saved twice while the page reads it", async ({ page }) => {
+  await logIn(page);
+  const folder = path.join(root, "repos", "once");
+  fs.mkdirSync(folder, { recursive: true });
+  const made = async () => (await (await page.request.get("/api/v1/config")).json()).storages.filter((one) => one.location === folder);
+  await page.goto("/#/storages/new");
+  const panel = page.locator("#panel");
+  await panel.getByRole("button", { name: /^Local folder/ }).first().click();
+  await panel.getByLabel("Name").fill("Once");
+  await panel.getByLabel("Folder").fill(folder);
+  // A slow line: the page reads again what it shows, for a while.
+  await page.route("**/api/v1/dashboard**", async (route) => {
+    await new Promise((done) => setTimeout(done, 2500));
+    await route.continue().catch(() => {});
+  });
+  const save = panel.getByRole("button", { name: "Save and test" });
+  const saved = page.waitForResponse((answer) => answer.request().method() === "POST" && answer.url().endsWith("/api/v1/storages"));
+  await save.click();
+  await saved;
+  await page.waitForTimeout(500);
+  await save.click({ force: true });
+  await expect(panel.getByRole("button", { name: "New plan on it" })).toBeVisible();
+  const found = await made();
+  for (const one of found) await page.request.delete(`/api/v1/storages/${one.id}`, { headers: { "X-Requested-With": "fetch" } });
+  expect(found.length).toBe(1);
+});
+
+test("what comes late opens nothing over what the person went on to", async ({ page }) => {
+  /** The answers of path given 1.5 s later than they come. */
+  const late = (glob) => page.route(glob, async (route) => {
+    await new Promise((done) => setTimeout(done, 1500));
+    await route.continue().catch(() => {});
+  });
+  const dialog = page.locator("#dialog");
+  await logIn(page);
+  await page.goto("/#/storages");
+  // The folders of a storage, after Cancel.
+  await page.locator(".storage").first().getByRole("button", { name: "Browse the storage" }).click();
+  await expect(dialog.locator(".folders button").last()).toBeVisible();
+  await late("**/folders?**");
+  await dialog.locator(".folders button").last().click();
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await page.waitForTimeout(2500);
+  await expect(dialog).toBeHidden();
+  // An operation asked for on a page left meanwhile.
+  await late(/\/api\/v1\/operations\/\d+$/);
+  await page.goto("/#/activity");
+  await page.locator("table.ops tbody tr").first().click();
+  await page.waitForTimeout(200);
+  await page.goto("/#/settings/keys");
+  await page.waitForTimeout(2500);
+  await expect(dialog).toBeHidden();
+  // The key, once its dialog was closed; shown when it is waited for.
+  await late("**/api/v1/key/reveal");
+  for (const closed of [true, false]) {
+    await page.getByRole("button", { name: "Show the key" }).click();
+    await dialog.getByLabel("Current password").fill("e2e-password-123");
+    await dialog.getByRole("button", { name: "Show the key" }).click();
+    if (closed) {
+      await page.waitForTimeout(200);
+      await page.keyboard.press("Escape");
+      await page.waitForTimeout(2500);
+      await expect(dialog).toBeHidden();
+    } else await expect(dialog.locator(".key-shown")).toBeVisible();
+  }
+  await dialog.getByRole("button", { name: "Close" }).last().click();
+  // The report, read when another page is there already: its title is not written over.
+  await page.route("**/api/v1/report**", async (route) => {
+    await new Promise((done) => setTimeout(done, 3500));
+    await route.continue().catch(() => {});
+  });
+  await page.goto("/#/report");
+  await page.waitForTimeout(200);
+  await page.goto("/#/plans");
+  await page.waitForTimeout(4500);
+  await expect(page.locator("#title")).toHaveText("Plans");
+});
+
+test("a session that ends while something is written keeps it, and goes on after the login", async ({ page }) => {
+  let asked = 0;
+  page.on("dialog", async (question) => {
+    asked += 1;
+    await question.dismiss();
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const name = page.locator('[data-field="name"] input');
+  await name.fill("Half written");
+  await page.context().clearCookies();
+  const band = page.getByText(/^Your session is over/);
+  await expect(band).toBeVisible();
+  // Read again more than once: said once, and never asked to leave.
+  await page.waitForTimeout(5000);
+  await expect(band).toHaveCount(1);
+  expect(await overflows(page)).toEqual([]);
+  // The login of another tab is this page's too.
+  await page.request.post("/api/v1/login", { headers: { "X-Requested-With": "fetch" }, data: { username: "e2e", password: "e2e-password-123" } });
+  await expect(page.locator("#toasts").getByText("You are logged in again")).toBeVisible();
+  await expect(band).toHaveCount(0);
+  await expect(name).toHaveValue("Half written");
+  expect(asked).toBe(0);
+  // With nothing written, the login comes by itself, as before.
+  await page.evaluate(() => {
+    for (const node of document.querySelectorAll("#view [data-dirty]")) delete (/** @type {HTMLElement} */ (node)).dataset.dirty;
+  });
+  await page.context().clearCookies();
+  await expect(page).toHaveURL(/\/login#\/plans\/new$/);
 });
 
 test("a storage tested by hand says which address does not answer", async ({ page }) => {
@@ -1515,6 +1806,68 @@ test("a request that waits for another admin stays in sight when its dialog clos
   await expect(waiting).toHaveCount(0);
 });
 
+for (const how of ["the button", "Enter"]) {
+  test(`a login sent before the page is ready waits for it, and its password is in no address: ${how}`, async ({ page }) => {
+    /** @type {string[]} */
+    const opened = [];
+    page.on("request", (request) => {
+      if (request.isNavigationRequest()) opened.push(request.url());
+    });
+    /** @type {() => void} */
+    let answer = () => {};
+    const late = new Promise((done) => {
+      answer = () => done(undefined);
+    });
+    await page.route("**/api/v1/auth", async (route) => {
+      await late;
+      await route.continue();
+    });
+    await page.goto("/login");
+    await page.getByLabel("Username").fill("e2e");
+    const password = page.getByLabel("Password", { exact: true });
+    await password.fill("e2e-password-123");
+    if (how === "Enter") await password.press("Enter");
+    else await page.getByRole("button", { name: "Log in" }).click();
+    await expect(page.locator("#login-button")).toBeDisabled();
+    answer();
+    await expect(page.getByRole("heading", { name: "Dashboard" })).toBeVisible();
+    expect(opened.map((address) => new URL(address).search)).toEqual(["", ""]);
+  });
+}
+
+test("what was typed before the page asks for the first setup is not sent", async ({ page }) => {
+  /** @type {string[]} */
+  const sent = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST") sent.push(request.url());
+  });
+  await page.route("**/api/v1/auth", async (route) => {
+    await page.locator("#login-button:disabled").waitFor();
+    await route.fulfill({ json: { enabled: false } });
+  });
+  await page.goto("/login");
+  await page.getByLabel("Password", { exact: true }).fill("e2e-password-123");
+  await page.getByRole("button", { name: "Log in" }).click();
+  await expect(page.getByLabel("Setup code")).toBeFocused();
+  await expect(page.getByRole("button", { name: "Create", exact: true })).toBeEnabled();
+  expect(sent).toEqual([]);
+});
+
+test("a login page whose script did not come sends nothing by itself", async ({ page }) => {
+  await page.route("**/static/login.js", (route) => route.abort());
+  await page.goto("/login");
+  // What the browser refuses to do; asked once, before: after a form it did not send, Chrome's
+  // driver waits for the page that form would have opened.
+  const refused = page.evaluate(() => new Promise((done) => {
+    document.addEventListener("securitypolicyviolation", (event) => done(event.effectiveDirective));
+  }));
+  await page.locator('input[name="username"]').fill("e2e");
+  await page.locator('input[name="password"]').fill("e2e-password-123");
+  await page.keyboard.press("Enter");
+  expect(await refused).toBe("form-action");
+  expect(new URL(page.url()).search).toBe("");
+});
+
 test("the first setup says how long a password may be", async ({ page }) => {
   // The answers of an install without an account, whose setup refuses a short password.
   await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
@@ -1553,6 +1906,21 @@ test("the notice that snapshots wait to be deleted does not show over their list
   await expect(notice).toHaveCount(0);
   await parts.getByRole("button", { name: "General", exact: true }).click();
   await expect(notice).toHaveCount(1);
+});
+
+test("one snapshot that waits to be deleted is not told as many", async ({ page }) => {
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.deletions = { waiting: 1, next: Math.floor(Date.now() / 1000) + 3600 };
+  });
+  await answerWith(page, "/api/v1/deletions", (answer) => {
+    answer.delay = 24;
+  });
+  await logIn(page);
+  await page.goto("/#/settings/general");
+  await expect(page.locator("#banners").getByText("One snapshot waits to be deleted")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await page.locator(".settings-menu").getByRole("button", { name: "Safeguards", exact: true }).click();
+  await expect(page.locator('[data-field="delete_delay"] option:checked')).toHaveText("1 day");
 });
 
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
@@ -1721,4 +2089,108 @@ test("the name proposed for a folder of what is restored has no dash too many", 
   for (const name of ["abcdefghijklmnopqrstuvw xyz", "Città & perché", "—", ""]) {
     expect(await page.evaluate((plan) => restoreFolderName(plan), name)).toMatch(/^restore-([a-z0-9]+-)*\d{8}-\d{4}$/);
   }
+});
+
+test("the keyboard stays where it was: on the choice just made, and on what opened a panel", async ({ page, browserName }) => {
+  await page.route("**/api/v1/settings", (route) => (route.request().method() === "PUT" ? route.fulfill({ json: {} }) : route.continue()));
+  await logIn(page);
+  await openPlan(page);
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  const editor = page.getByRole("dialog", { name: "Edit Documents" });
+  await edit.focus();
+  await page.keyboard.press("Enter");
+  await expect(editor).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(editor).toBeHidden();
+  await expect(edit).toBeFocused();
+  await page.keyboard.press("Enter");
+  // Each is drawn again when it is used: a tab, what a schedule is made of, a day of the week.
+  const tab = (name) => editor.getByRole("tab", { name, exact: true });
+  const kind = (name) => editor.getByRole("radio", { name, exact: true }).first();
+  const tuesday = editor.getByRole("button", { name: "Tue", exact: true }).first();
+  for (const choice of [tab("When"), kind("Every month"), kind("Every week"), tuesday, kind("Every day")]) {
+    await choice.focus();
+    await page.keyboard.press("Space");
+    await expect(choice).toBeFocused();
+    expect(await choice.evaluate((node) => node.ariaSelected ?? node.ariaChecked ?? node.ariaPressed)).toBe("true");
+  }
+  // The keys go on moving a list drawn again at each step (Safari opens its menu instead).
+  const hour = editor.getByLabel("Hour", { exact: true }).first();
+  if (browserName === "chromium") {
+    await hour.focus();
+    for (let turn = 0; turn < 3; turn += 1) await page.keyboard.press("ArrowDown");
+    await expect(hour).toBeFocused();
+    await expect(hour).toHaveValue("6");
+  }
+  // Used with a mouse or a finger, nothing is given the keyboard: a phone could open the list again.
+  await kind("Every week").click();
+  expect(await page.evaluate(() => document.activeElement === document.body)).toBe(true);
+  // A choice inside a part that its own change draws again whole.
+  await page.evaluate(() => closePanel());
+  await page.getByRole("button", { name: "Browse", exact: true }).first().click();
+  const snapshot = page.getByRole("dialog");
+  for (const [depth, part] of path.join(root, "data", "docs").split("/").filter(Boolean).entries()) {
+    await snapshot.locator("table.files").getByRole("button", { name: part, exact: true }).click();
+    await expect(snapshot.locator(".path-crumbs button")).toHaveCount(depth + 2);
+  }
+  for (const name of ["Where they were", "Replace the older"]) {
+    const choice = snapshot.getByRole("radio", { name, exact: true });
+    await choice.focus();
+    await page.keyboard.press("Space");
+    await expect(choice).toBeFocused();
+    await expect(choice).toHaveAttribute("aria-checked", "true");
+  }
+  await page.keyboard.press("Escape");
+  // A choice saved at once: the page is read again, and this part of it from the API once more.
+  await page.goto("/#/settings/safeguards");
+  const wait = page.locator('[data-field="delete_delay"] select');
+  await wait.focus();
+  await page.keyboard.press("Shift");
+  await wait.evaluate((node) => {
+    node.dataset.before = "1";
+    node.selectedIndex = 1;
+    node.dispatchEvent(new Event("change"));
+  });
+  await expect(page.locator("[data-before]")).toHaveCount(0);
+  await expect(wait).toBeFocused();
+});
+
+test("the keyboard goes back to the same choice only, and never takes the place of another", async ({ page }) => {
+  await logIn(page);
+  await page.keyboard.press("Shift");
+  // Three lists drawn again, one of which had the keyboard: the place of the one that has it after (-1: none).
+  const after = (held, names, meanwhile = "") => page.evaluate(async ([from, drawn, then]) => {
+    const box = document.getElementById("view").appendChild(document.createElement("div"));
+    const draw = (words) => clear(box).append(...words.map((name) => select([["1", "1"], ["2", "2"]], "1", { "aria-label": name })));
+    draw(["Hour", "Hour", "Day"]);
+    box.children[from].focus();
+    clear(box);
+    const now = Date.now;
+    if (then === "late") Date.now = () => now() + 2001;
+    if (then === "elsewhere") document.querySelector("#nav a, nav a").focus();
+    // Read from the API first, for a frame.
+    if (then) await new Promise(requestAnimationFrame);
+    box.append(...drawn.map((name) => select([["1", "1"], ["2", "2"]], "1", { "aria-label": name })));
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+    Date.now = now;
+    const place = [...box.children].indexOf(document.activeElement);
+    document.activeElement.blur();
+    box.remove();
+    return place;
+  }, [held, names, meanwhile]);
+  expect(await after(1, ["Hour", "Hour", "Day"])).toBe(1);
+  expect(await after(2, ["Day", "Hour", "Hour"])).toBe(0);
+  expect(await after(2, ["Hour", "Hour", "Month"])).toBe(-1);
+  expect(await after(1, ["Hour", "Hour", "Day"], "read")).toBe(1);
+  expect(await after(1, ["Hour", "Hour", "Day"], "late")).toBe(-1);
+  expect(await after(1, ["Hour", "Hour", "Day"], "elsewhere")).toBe(-1);
+  // Never a button that does something: the row under one removed has the same.
+  expect(await page.evaluate(async () => {
+    const box = document.getElementById("view").appendChild(document.createElement("div"));
+    clear(box).append(button("Remove", () => {}));
+    box.firstChild.focus();
+    clear(box).append(button("Remove", () => {}));
+    await new Promise((resolve) => requestAnimationFrame(resolve));
+    return document.activeElement === document.body;
+  })).toBe(true);
 });

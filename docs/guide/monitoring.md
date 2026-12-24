@@ -19,7 +19,9 @@ The first page. From top to bottom:
 - Figures: plans protected, success rate over 90 days, the next run.
 - **Running now** and **Next 24 hours**.
 - **Plans**: each plan's state, last backup, size, when a restore was last tested, and its last
-  days as a row of squares (one a day, colored by its worst backup).
+  days as a row of squares (one a day, colored by its worst backup). A plan is **Late** when a
+  run was due more than three hours ago and was not made; a schedule just changed counts from
+  its change on.
 - **Space used**: what the repositories take at the end of each day, per storage, with the
   pace ("grows about 3 GiB a month") and a forecast ("full in about 40 days at this pace")
   once a week has been measured.
@@ -117,6 +119,13 @@ What is notified:
 | A USB disk's backups are done: it can be unplugged | no, yes if some failed |
 | No operation can start, because the history cannot be written (the disk of the configuration is full) | yes, once |
 | The summary of the week | yes when a plan needs a look |
+
+A notification that cannot be sent (the network is down, the service does not answer) is tried
+again for a day, after 1, 5, 15 and 30 minutes and then every hour, and says that it is late. It
+goes where the settings say by then: nowhere, when notifications were turned off meanwhile. A
+restart of QuickRest loses those that wait. One that the service was given, without an answer in
+time, is not sent again: it may have arrived. For the case where nothing leaves the machine for
+long, let a service that expects a sign of life tell you: [health check pings](#health-check-pings).
 
 Each notification starts with the install's name when one is set (Settings → General →
 Name), to tell several installs apart. The payload of each service is in

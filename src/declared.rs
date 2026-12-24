@@ -928,13 +928,12 @@ pub async fn apply(parts: &Arc<Parts>, review: &Review) -> Result<(), String> {
                 if !problems.is_empty() {
                     return Err(problems.join("; "));
                 }
-                let before = crate::api::repo_urls(parts);
                 let plan = parts
                     .store
                     .save_plan(id.as_deref(), &with_ids)
                     .await
                     .map_err(|err| store_text(&at, &err))?;
-                crate::api::plan_saved(parts, &plan, &before).await;
+                crate::api::plan_saved(parts, &plan, &config).await;
             }
             Step::DeletePlan(id) => {
                 crate::api::plan_deleted(parts, id)

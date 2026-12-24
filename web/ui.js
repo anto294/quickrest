@@ -58,19 +58,33 @@ function svg(tag, attrs = {}, ...children) {
   return node;
 }
 
-// Remove every child of a node.
+// Remove every child of a node; the keyboard goes back on the choice it was on, once drawn again.
 function clear(node) {
+  giveKeyboardBack();
+  keepKeyboard(node);
   node.replaceChildren();
   return node;
 }
+
+// Whether the last click on a button started an action that takes time. The second half of a
+// double click then does nothing, on that button or on the one drawn in its place meanwhile: a
+// quick action is over, and the page drawn again, before it comes.
+let clickAsked = false;
 
 // A button: label, action, classes, icon. An action that returns a promise keeps the button
 // busy until it settles (a spinner after a moment, no second click meanwhile); one that ends
 // with an answer that went well (queue(), api()) ticks the button for a moment.
 function button(label, onclick, cls = "", iconName = "") {
+  let going = false;
   const node = el("button", { type: "button", class: cls, onclick: onclick ? (event) => {
+    if (going || (clickAsked && event.detail > 1)) return;
     const result = onclick(event);
-    if (result && typeof result.then === "function") working(node, result);
+    clickAsked = Boolean(result) && typeof result.then === "function";
+    if (!clickAsked) return;
+    going = true;
+    const over = () => (going = false);
+    result.then(over, over);
+    working(node, result);
   } : null }, label);
   if (iconName) node.prepend(icon(iconName));
   return node;
@@ -112,6 +126,61 @@ function iconButton(iconName, label, onclick, cls = "") {
 // A link inside the page.
 function link(href, ...children) {
   return el("a", { href }, ...children);
+}
+
+// ---------------------------
+//   Keyboard
+// ---------------------------
+
+// Whether the last thing used was a pointer (a mouse, a finger) and not the keyboard.
+let pointed = false;
+document.addEventListener("pointerdown", () => (pointed = true), true);
+document.addEventListener("keydown", () => (pointed = false), true);
+// The controls that hold a choice. Never a button that does something: the one drawn in the
+// place of a row that was removed must not take a second press.
+const CHOICES = "select, [role=radio], [role=tab], [aria-pressed], input[type=checkbox]";
+// How long the choice is looked for: the page may read from the API before it draws it again.
+const KEYBOARD_KEPT_MS = 2000;
+// The choice the keyboard was on when its part of the page was emptied: { node, at, words, until }.
+let keyboardWas = null;
+
+// What tells a choice from the others: its words, or those of its list.
+function choiceWords(node) {
+  return `${node.tagName} ${node.getAttribute("aria-label") || (node.closest("label") || node).textContent}`;
+}
+
+// A part of the page is about to be emptied: remember the choice in it that has the keyboard.
+// Drawn again, it is another element, and who moves with the keys would start over from the top
+// of the page at each press. Not for a pointer, which has no place to lose: given to a list on
+// a phone, the keyboard could open it again.
+function keepKeyboard(node) {
+  const held = document.activeElement;
+  if (pointed || !held || !held.matches(CHOICES) || !node.contains(held)) return;
+  const mine = { node, at: [...node.querySelectorAll(CHOICES)].indexOf(held), words: choiceWords(held), until: Date.now() + KEYBOARD_KEPT_MS };
+  keyboardWas = mine;
+  // Drawn at once, or after what it shows was read from the API: looked for until it is there.
+  const look = () => {
+    giveKeyboardBack();
+    if (keyboardWas === mine) requestAnimationFrame(look);
+  };
+  queueMicrotask(look);
+}
+
+// Give the keyboard back to the same choice drawn again, if it is there by now and nothing else
+// was given it meanwhile.
+function giveKeyboardBack() {
+  if (!keyboardWas) return;
+  const { node, at, words, until } = keyboardWas;
+  if (pointed || document.activeElement !== document.body || Date.now() > until) {
+    keyboardWas = null;
+    return;
+  }
+  const same = (choice) => choice && choiceWords(choice) === words;
+  const choices = [...node.querySelectorAll(CHOICES)];
+  const again = same(choices[at]) ? choices[at] : choices.find(same);
+  if (!again) return;
+  keyboardWas = null;
+  again.focus({ preventScroll: true });
 }
 
 // ---------------------------
@@ -227,13 +296,14 @@ function percent(fraction) {
 
 // Call the API: { ok, status, data }. With four eyes on, a protected request may wait for
 // another admin's approval (approvals.js): then it is sent again once approved, and this
-// is its answer. What proved the person the first time may be over by then (a one-time
-// code is used, a sign-in at the provider is no longer fresh): the wait asks for it again
-// and gives the new headers to send.
+// is its answer, marked as waited for. What proved the person the first time may be over by
+// then (a one-time code is used, a sign-in at the provider is no longer fresh): the wait asks
+// for it again and gives the new headers to send.
 async function api(method, path, body, headers = {}) {
   const answer = await apiOnce(method, path, body, headers);
   if (answer.status === 403 && answer.data.error === "approval_pending" && answer.data.approval && typeof waitForApproval === "function") {
-    return waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
+    const late = await waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
+    return { ...late, waited: true };
   }
   return answer;
 }
@@ -241,7 +311,7 @@ async function api(method, path, body, headers = {}) {
 // What a call gives when QuickRest gave no answer.
 const NO_ANSWER = Object.freeze({ ok: false, status: 0, data: Object.freeze({ error: "network", problems: [] }) });
 
-// Call the API once: { ok, status, data }. A 401 means the session is over: back to the login.
+// Call the API once: { ok, status, data }. A 401 means the session is over (sessionOver()).
 async function apiOnce(method, path, body, headers = {}) {
   const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
   if (body !== undefined) {
@@ -255,14 +325,14 @@ async function apiOnce(method, path, body, headers = {}) {
     return NO_ANSWER;
   }
   if (response.status === 401 && !path.startsWith("/api/v1/auth/")) {
-    // The session ended: after the login again, back to this page.
-    location.href = `/login${location.hash}`;
+    sessionOver();
     return { ok: false, status: 401, data: { error: "unauthorized", problems: [] } };
   }
-  // Every good answer of QuickRest is JSON, or empty. Any other is of what stands in front of
-  // it (the page of a proxy's own login), or was cut on the way: no answer.
+  // Every good answer of QuickRest is JSON, or empty when nothing was asked for. Any other is of
+  // what stands in front of it (the page of a proxy's own login), or was cut on the way: no answer.
   try {
     const text = await response.text();
+    if (!text && response.ok && method === "GET") return NO_ANSWER;
     return { ok: response.ok, status: response.status, data: text ? JSON.parse(text) : {} };
   } catch {
     return response.ok ? NO_ANSWER : { ok: false, status: response.status, data: {} };
@@ -414,10 +484,29 @@ function banner(kind, text, ...actions) {
 //   Dialog and side panel
 // ---------------------------
 
+// How many times something was asked for that opens a dialog, and how many times one opened or
+// closed (stillHere).
+let dialogAsks = 0;
+let dialogTurns = 0;
+
+// Before asking the server for what a dialog shows: what this gives tells of its answer whether
+// the person still waits for it, on the same page, with nothing opened or closed meanwhile and
+// nothing else asked for. Else it stays closed: a list of folders after Cancel, or an operation
+// over the form of another page, would come from nowhere, and a key asked for and then closed
+// would show all the same. What another admin had to approve is always waited for: the person
+// may do something else meanwhile, and an approval is good once.
+function stillHere() {
+  const mine = (dialogAsks += 1);
+  const now = () => [pageOf(location.hash), document.getElementById("dialog").open, document.getElementById("panel").hidden, dialogTurns].join();
+  const before = now();
+  return (answer) => Boolean(answer.waited) || (mine === dialogAsks && now() === before);
+}
+
 // Open the dialog with a title and a body; onclose runs once when it closes, or when another
 // takes its place.
 function openDialog(title, body, onclose) {
   const dialog = document.getElementById("dialog");
+  dialogTurns += 1;
   // The browser tells that a dialog closed a moment after: what waits for it runs now, not
   // when this one closes.
   if (dialog.onclose) dialog.onclose(null);
@@ -426,6 +515,7 @@ function openDialog(title, body, onclose) {
   dialog.onclose = (event) => {
     // The word that the one before closed, come late: this one is open.
     if (event && dialog.open) return;
+    dialogTurns += 1;
     dialog.onclose = null;
     if (onclose) onclose();
     // Not when another takes its place: the view is drawn when that one closes.
@@ -461,6 +551,7 @@ function openPanel(title, body, onclose) {
   document.getElementById("panel-title").textContent = title;
   clear(document.getElementById("panel-body")).append(body);
   panel.onclose = onclose || null;
+  if (panel.hidden) panel.opener = document.activeElement;
   delete panel.dataset.dirty;
   panel.hidden = false;
   document.body.classList.add("panel-open");
@@ -477,6 +568,9 @@ function closePanel() {
   delete panel.dataset.dirty;
   panel.hidden = true;
   clear(document.getElementById("panel-body"));
+  // Closed with the keyboard, it goes back to what opened the panel, as with a dialog.
+  if (!pointed && panel.opener) panel.opener.focus({ preventScroll: true });
+  panel.opener = null;
   const done = panel.onclose;
   panel.onclose = null;
   if (done) done();

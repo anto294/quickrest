@@ -380,14 +380,34 @@ impl Settings {
         Ok(())
     }
 
-    /// For the page: everything but the secret, and whether it is set.
+    /// Whether a login goes the same way with other: the same provider, trusted the same way,
+    /// the same client, secret and way back, asked for the same things.
+    fn same_login(&self, other: &Self) -> bool {
+        self.issuer == other.issuer
+            && self.ca == other.ca
+            && self.client_id == other.client_id
+            && self.client_secret == other.client_secret
+            && self.redirect_url == other.redirect_url
+            && self.scopes == other.scopes
+    }
+
+    /// What the settings are now, in a few letters: other ones as soon as anything changes.
+    pub fn revision(&self) -> String {
+        hex::encode(&Sha256::digest(serde_json::to_vec(self).unwrap_or_default())[..8])
+    }
+
+    /// For the page: everything but the secret, whether it is set, and the revision.
     pub fn public(&self) -> Value {
         let mut value = serde_json::to_value(self).unwrap_or_default();
         value["client_secret"] = Value::Null;
         value["secret_set"] = json!(!self.client_secret.is_empty());
+        value["rev"] = json!(self.revision());
         value
     }
 }
+
+/// A login that worked: with which settings, and the claims of who came in.
+type CameIn = (Settings, Map<String, Value>);
 
 // ---------------------------
 //   Sso
@@ -410,6 +430,9 @@ pub struct Sso {
     keys: tokio::sync::Mutex<Option<(String, Vec<Value>, Instant)>>,
     /// state -> the login under way.
     pending: Mutex<HashMap<String, Pending>>,
+    /// The admins who came in since the start, by subject: with which settings the last time, and
+    /// what the provider said of them (still_in).
+    came_in: Mutex<HashMap<String, CameIn>>,
 }
 
 // ---------------------------
@@ -440,6 +463,7 @@ impl Sso {
             discovery: tokio::sync::Mutex::new(None),
             keys: tokio::sync::Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
+            came_in: Mutex::default(),
         }
     }
 
@@ -480,10 +504,35 @@ impl Sso {
         })
     }
 
-    /// Save settings from the page; a secret sent as null keeps the one saved. Blocking (a write).
-    pub fn save(&self, mut settings: Settings, keep_secret: bool) -> Result<(), SsoError> {
+    /// Whether an admin of the provider would come in with other settings too, and as an admin, so
+    /// that passwords can be off with them: they came in with this very login (another address,
+    /// client or secret was tried by nobody yet), and its rules still make them one. Else the
+    /// code of the refusal. keep_secret: the secret of settings is the one saved.
+    pub fn still_in(&self, who: &Identity, settings: &Settings, keep_secret: bool) -> Result<(), &'static str> {
+        let mut settings = settings.clone();
+        if keep_secret && let Some(saved) = lock(&self.settings).as_ref() {
+            settings.client_secret.clone_from(&saved.client_secret);
+        }
+        let came_in = lock(&self.came_in);
+        let (_, claims) = came_in
+            .get(&who.subject)
+            .filter(|(with, _)| with.same_login(&settings))
+            .ok_or("sso_untested")?;
+        match identity_of(claims, &settings) {
+            Ok(who) if who.is_admin() => Ok(()),
+            _ => Err("sso_no_admin"),
+        }
+    }
+
+    /// Save settings from the page; a secret sent as null keeps the one saved. read: the revision
+    /// of those the page read, refused when others are saved since: rules changed elsewhere would
+    /// come back as they were, and with them the roles they gave. Blocking (a write).
+    pub fn save(&self, mut settings: Settings, keep_secret: bool, read: Option<&str>) -> Result<(), SsoError> {
         if self.from_env {
             return Err(SsoError::Code("sso_from_env"));
+        }
+        if read.is_some() && read != self.settings().map(|now| now.revision()).as_deref() {
+            return Err(SsoError::Code("changed_elsewhere"));
         }
         if keep_secret && let Some(saved) = lock(&self.settings).as_ref() {
             // It is kept for the provider it was given for: another one gets one typed again.
@@ -509,6 +558,7 @@ impl Sso {
             _ => {}
         }
         *lock(&self.settings) = None;
+        lock(&self.came_in).clear();
         self.forget();
         Ok(())
     }
@@ -624,17 +674,26 @@ impl Sso {
             .filter(|p| p.started.elapsed() < PENDING_LIFETIME)
             .ok_or(("sso_expired", "the login is unknown or too old".to_string()))?;
         let session = pending.session.clone();
-        let claims = self.claims(pending, code).await.map_err(|text| ("sso_failed", text))?;
         let settings = self.settings().ok_or(("sso_failed", "single sign-on is off".to_string()))?;
+        let claims = self
+            .claims(&settings, pending, code)
+            .await
+            .map_err(|text| ("sso_failed", text))?;
         let who = identity_of(&claims, &settings).map_err(|text| ("sso_no_role", text))?;
+        // Others were saved while the provider answered: these gave a role that may be gone.
+        if self.settings().as_ref() != Some(&settings) {
+            return Err(("sso_expired", "the settings changed during the login".to_string()));
+        }
+        if who.is_admin() {
+            lock(&self.came_in).insert(who.subject.clone(), (settings, claims));
+        }
         Ok(Finished { who, session })
     }
 
     /// The claims of the person a code is for: the ID token's, checked, with the userinfo's
     /// when the ID token has no groups.
-    async fn claims(&self, pending: Pending, code: &str) -> Result<Map<String, Value>, String> {
-        let settings = self.settings().ok_or("single sign-on is off")?;
-        let found = self.discovery(&settings).await?;
+    async fn claims(&self, settings: &Settings, pending: Pending, code: &str) -> Result<Map<String, Value>, String> {
+        let found = self.discovery(settings).await?;
         let mut form = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
@@ -1479,11 +1538,11 @@ pub(crate) mod tests {
                 .unwrap_err()
                 .contains("calls itself")
         );
-        sso.save(settings(&issuer), false).unwrap();
+        sso.save(settings(&issuer), false, None).unwrap();
         assert!(Sso::new(dir.path(), &Env::new()).enabled());
         let mut changed = settings(&issuer);
         changed.client_secret = String::new();
-        sso.save(changed, true).unwrap();
+        sso.save(changed, true, None).unwrap();
         assert_eq!(
             sso.settings().unwrap().client_secret,
             "client-secret",
@@ -1492,7 +1551,7 @@ pub(crate) mod tests {
         let mut elsewhere = settings("https://id.example.net/realms/other");
         elsewhere.client_secret = String::new();
         assert!(
-            matches!(sso.save(elsewhere, true), Err(SsoError::Code("secret_server_changed"))),
+            matches!(sso.save(elsewhere, true, None), Err(SsoError::Code("secret_server_changed"))),
             "not for another provider"
         );
         assert_eq!(sso.settings().unwrap().issuer, issuer);
@@ -1553,6 +1612,23 @@ pub(crate) mod tests {
         assert_eq!(
             sso.finish(&state, "c").await.unwrap().session.as_deref(),
             Some("session-token")
+        );
+        // Settings saved while the provider answers: the roles of those before are given to nobody.
+        let (_, state) = sso.start(None, "10.0.0.1").await.unwrap();
+        let nonce = lock(&sso.pending)[&state].nonce.clone();
+        *lock(&next) = claims(&issuer, &nonce, now());
+        let asked = lock(&seen).len();
+        let (ended, ()) = tokio::join!(sso.finish(&state, "c"), async {
+            while !lock(&seen)[asked..].iter().any(|(path, _)| path.ends_with("/token")) {
+                tokio::task::yield_now().await;
+            }
+            let mut fewer = sso.settings().unwrap();
+            fewer.rules.truncate(1);
+            sso.save(fewer, false, None).unwrap();
+        });
+        assert_eq!(
+            ended.unwrap_err(),
+            ("sso_expired", "the settings changed during the login".to_string())
         );
 
         // One address cannot fill the table.

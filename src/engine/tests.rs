@@ -47,6 +47,37 @@ async fn run(engine: &Arc<Engine>, kind: &str, repo: &str, plan: Option<&str>, p
     op
 }
 
+/// An operation that breaks, for a fault of QuickRest's own (Engine::run knows it in the tests).
+pub(super) const BREAKS: &str = "breaks";
+
+/// A fault inside an operation ends it as a failure, recorded and told; the plan's next one runs.
+#[tokio::test]
+async fn an_operation_that_breaks_ends_and_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let told = Arc::new(Mutex::new(Vec::new()));
+    let kept = Arc::clone(&told);
+    engine.set_on_done(Box::new(move |op| lock(&kept).push((op.status(), op.error_code()))));
+    for _ in 0..2 {
+        let op = tokio::time::timeout(Duration::from_secs(10), run(&engine, BREAKS, &repo, Some(&plan), Value::Null));
+        let op = op.await.expect("it ends");
+        assert_eq!(
+            (op.status(), op.error_code()),
+            (FAILED.to_string(), Some("internal_error".into()))
+        );
+        let kept = engine.history.get(op.id).unwrap().unwrap();
+        assert!(kept.row.error.unwrap_or_default().contains("a fault of its own"));
+        assert_eq!((kept.row.status.as_str(), engine.active_count()), (FAILED, 0));
+    }
+    assert_eq!(
+        *lock(&told),
+        [
+            (FAILED.to_string(), Some("internal_error".to_string())),
+            (FAILED.into(), Some("internal_error".into()))
+        ]
+    );
+}
+
 /// A console command's log keeps its last lines and counts those dropped; other
 /// operations' logs only keep their last lines.
 #[tokio::test]
@@ -1688,6 +1719,30 @@ async fn failures_hooks_and_replicas() {
     for line in ["(line too long, skipped)", "after 1", "after 2", "done"] {
         assert!(said.contains(&format!("[noisy.sh] {line}")), "{line}: {said}");
     }
+    // A hook that starts something and ends (a service started again): what it started goes on,
+    // and the backup does not wait for it.
+    let starts = hooks.join("starts.sh");
+    let alive = dir.path().join("alive");
+    let script = format!("#!/bin/sh\n(sleep 4; echo yes > {}) &\necho started\n", alive.display());
+    std::fs::write(&starts, script).unwrap();
+    std::fs::set_permissions(&starts, std::fs::Permissions::from_mode(0o755)).unwrap();
+    document["hooks"] = json!({"before": "starts.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!alive.exists(), "not waited for");
+    let said = op.with_log().to_string();
+    assert!(
+        said.contains("[starts.sh] started") && said.contains("goes on by itself"),
+        "{said}"
+    );
+    for _ in 0..100 {
+        if alive.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(alive.exists(), "left alone");
     // A failing before hook stops the backup, and the failure hook runs.
     document["hooks"] = json!({"before": "fail.sh", "failure": "note.sh"});
     document["replicas"] = json!([]);

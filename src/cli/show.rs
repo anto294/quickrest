@@ -1,0 +1,1265 @@
+//! What the commands print: the service's answers as text, in the words of the page.
+
+use std::fmt::Write as _;
+
+use serde_json::Value;
+
+use crate::alerts::texts;
+use crate::clock::local_text;
+use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
+use crate::text::for_terminal;
+
+/// How a date and time is written.
+const WHEN: &str = "%Y-%m-%d %H:%M";
+/// How the time of a line of the log is written.
+const WHEN_LOGGED: &str = "%Y-%m-%d %H:%M:%S";
+/// What is written where there is nothing.
+const NOTHING: &str = "-";
+/// The widest line of a wait: one that wrapped could not be written over.
+const PROGRESS_WIDTH: usize = 78;
+/// The letters of a snapshot's short ID.
+const SHORT_ID: usize = 8;
+/// The most letters of the plan's name in the name of a restore's folder.
+const SLUG_MAX: usize = 25;
+/// The fields of a summary not shown, as in the page: they say how it ran, not what it did.
+const SUMMARY_HIDDEN: &[&str] = &["message_type", "dry_run", "phase", "percent_done", "current"];
+/// The fields of a summary shown at the end of a command, in this order: `log` has all.
+const SUMMARY_SHORT: &[&str] = &[
+    "snapshot_id",
+    "files_new",
+    "files_changed",
+    "total_files_processed",
+    "total_bytes_processed",
+    "data_added",
+    "file_errors",
+    "missing_paths",
+    "replicas",
+    "forgot",
+    "delayed",
+    "check_subset",
+    "slice",
+    "target",
+    "files_restored",
+    "bytes_restored",
+    "total_size",
+    "total_uncompressed_size",
+    "compression_ratio",
+];
+/// The changes of a preview shown, as in the page: --json has all.
+const PREVIEW_SHOWN: usize = 200;
+/// The counts of a retention, in the order they are told.
+const RETENTION_COUNTS: [&str; 6] = [
+    "keep_last",
+    "keep_hourly",
+    "keep_daily",
+    "keep_weekly",
+    "keep_monthly",
+    "keep_yearly",
+];
+
+// ---------------------------
+//   Text
+// ---------------------------
+/// Text for a terminal, on one line.
+pub fn clean(text: &str) -> String {
+    for_terminal(text, |c| c.escape_default().to_string()).into_owned()
+}
+
+/// The first letter in upper case.
+pub fn capital(text: &str) -> String {
+    let mut letters = text.chars();
+    letters
+        .next()
+        .map_or_else(String::new, |first| format!("{}{}", first.to_uppercase(), letters.as_str()))
+}
+
+/// A text of the page's catalogue, with each {name} replaced; the key itself when it has none.
+/// A count of one picks the text for one, as in the page.
+pub fn text(key: &str, params: &[(&str, String)]) -> String {
+    let table = texts("en");
+    let one = params
+        .iter()
+        .any(|(name, value)| (*name == "count" || *name == "n") && value == "1");
+    let mut text = one
+        .then(|| table.get(&format!("{key}_one")))
+        .flatten()
+        .or_else(|| table.get(key))
+        .map_or(key, String::as_str)
+        .to_string();
+    for (name, value) in params {
+        text = text.replace(&format!("{{{name}}}"), value);
+    }
+    text
+}
+
+/// A text of the catalogue with the values of an answer.
+fn text_of(key: &str, params: &Value) -> String {
+    let params: Vec<(&str, String)> = params
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(name, value)| (name.as_str(), plain(value)))
+        .collect();
+    text(key, &params)
+}
+
+/// A JSON value as text.
+fn plain(value: &Value) -> String {
+    value.as_str().map_or_else(|| value.to_string(), str::to_string)
+}
+
+/// An answer's error in words: its problems, and the error first unless a problem is the same
+/// with more to say. As the page's errorText.
+pub fn error_text(data: &Value) -> String {
+    let code = data["error"].as_str().unwrap_or("unknown");
+    let problems = data["problems"].as_array().map_or(&[][..], Vec::as_slice);
+    let again = |problem: &Value| problem["field"].as_str().unwrap_or_default().is_empty() && problem["code"] == code;
+    let mut lines: Vec<String> = problems
+        .iter()
+        .map(|problem| {
+            let mut problem = problem.clone();
+            if again(&problem)
+                && let Some(params) = data["params"].as_object()
+            {
+                let mut all = params.clone();
+                all.extend(problem["params"].as_object().cloned().unwrap_or_default());
+                problem["params"] = Value::Object(all);
+            }
+            problem_text(&problem)
+        })
+        .collect();
+    if !problems.iter().any(again) {
+        lines.insert(0, text_of(&format!("error.{code}"), &data["params"]));
+    }
+    if code == "repo_locked" {
+        lines.push(UNLOCK_HINT.into());
+    }
+    lines.join("\n")
+}
+
+/// How the command line removes a lock, after the page's words on it.
+const UNLOCK_HINT: &str = "Here: quickrest unlock PLAN";
+
+/// One problem in words, with the field it is about.
+fn problem_text(problem: &Value) -> String {
+    let field = problem["field"]
+        .as_str()
+        .filter(|f| !f.is_empty())
+        .map_or_else(String::new, |f| format!("{f}: "));
+    let code = problem["code"].as_str().unwrap_or("unknown");
+    let more = problem["params"]["text"]
+        .as_str()
+        .map_or_else(String::new, |t| format!(" ({t})"));
+    format!("{field}{}{more}", text_of(&format!("error.{code}"), &problem["params"]))
+}
+
+/// A value as JSON for a terminal: what it must not show is written as \uXXXX, which reads back
+/// as the same text.
+pub fn json_text(value: &Value) -> String {
+    // None of them is past U+FFFF: one escape each.
+    let escape = |c: char| format!("\\u{:04x}", u32::from(c));
+    let mut text = serde_json::to_string_pretty(value)
+        .unwrap_or_default()
+        .lines()
+        .map(|line| for_terminal(line, escape).into_owned())
+        .collect::<Vec<_>>()
+        .join("\n");
+    text.push('\n');
+    text
+}
+
+// ---------------------------
+//   Numbers and times
+// ---------------------------
+/// A size, as the page writes it.
+#[allow(clippy::cast_precision_loss)]
+fn size(value: &Value) -> String {
+    let Some(mut size) = value.as_f64() else {
+        return NOTHING.into();
+    };
+    let mut units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"].into_iter();
+    let mut unit = units.next().unwrap_or_default();
+    for next in units {
+        if size < 1024.0 {
+            break;
+        }
+        size /= 1024.0;
+        unit = next;
+    }
+    let number = format!("{size:.1}");
+    format!("{} {unit}", number.strip_suffix(".0").unwrap_or(&number))
+}
+
+/// A number that is not a size: at most two decimals.
+fn number(value: &Value) -> String {
+    match value.as_f64() {
+        Some(number) if !(value.is_i64() || value.is_u64()) => format!("{number:.2}"),
+        _ => plain(value),
+    }
+}
+
+/// Seconds as a whole number, for a clock.
+#[allow(clippy::cast_possible_truncation)]
+fn whole(seconds: f64) -> i64 {
+    seconds.round() as i64
+}
+
+/// A duration in seconds, short: "3m 20s", "1h 5m", "2d 3h".
+fn duration(seconds: f64) -> String {
+    let s = whole(seconds).max(0);
+    let (days, hours, minutes) = (s / 86400, s % 86400 / 3600, s % 3600 / 60);
+    match (days, hours, minutes) {
+        (0, 0, 0) => format!("{s}s"),
+        (0, 0, _) => format!("{minutes}m {}s", s % 60),
+        (0, ..) => format!("{hours}h {minutes}m"),
+        _ => format!("{days}d {hours}h"),
+    }
+}
+
+/// A timestamp as a local date and time.
+fn when(at: &Value) -> String {
+    at.as_f64()
+        .and_then(|at| local_text(whole(at), WHEN))
+        .unwrap_or_else(|| NOTHING.into())
+}
+
+/// A time in text (RFC 3339, as restic writes it) as a local date and time in a format.
+fn local_when(at: &Value, format: &str) -> String {
+    at.as_str()
+        .and_then(|at| at.parse::<jiff::Timestamp>().ok())
+        .and_then(|at| local_text(at.as_second(), format))
+        .unwrap_or_else(|| NOTHING.into())
+}
+
+/// A time restic wrote as a local date and time.
+fn when_text(at: &Value) -> String {
+    local_when(at, WHEN)
+}
+
+/// How long an operation took, "" while it runs or when it never started.
+fn took(op: &Value) -> String {
+    match (op["started"].as_f64(), op["ended"].as_f64()) {
+        (Some(started), Some(ended)) => duration(ended - started),
+        _ => String::new(),
+    }
+}
+
+// ---------------------------
+//   Table
+// ---------------------------
+/// Rows in columns, under their titles; the columns whose title starts with ">" to the right.
+fn table(titles: &[&str], rows: &[Vec<String>]) -> String {
+    let right: Vec<bool> = titles.iter().map(|title| title.starts_with('>')).collect();
+    let head: Vec<String> = titles.iter().map(|title| title.trim_start_matches('>').to_string()).collect();
+    let rows: Vec<Vec<String>> = std::iter::once(head)
+        .chain(rows.iter().map(|row| row.iter().map(|cell| clean(cell)).collect()))
+        .collect();
+    let widths: Vec<usize> = (0..titles.len())
+        .map(|at| rows.iter().map(|row| row[at].chars().count()).max().unwrap_or(0))
+        .collect();
+    let mut text = String::new();
+    for row in &rows {
+        let mut line = String::new();
+        for (at, cell) in row.iter().enumerate() {
+            let room = " ".repeat(widths[at] - cell.chars().count());
+            let (first, then) = if right[at] {
+                (room.as_str(), cell.as_str())
+            } else {
+                (cell.as_str(), room.as_str())
+            };
+            line.extend([first, then, "  "]);
+        }
+        text.push_str(line.trim_end());
+        text.push('\n');
+    }
+    text
+}
+
+/// Names and values, one a line; the lines of a value under each other.
+fn facts(pairs: &[(String, String)]) -> String {
+    let width = pairs.iter().map(|(name, _)| name.chars().count()).max().unwrap_or(0);
+    let mut text = String::new();
+    for (name, value) in pairs {
+        for (at, line) in value.split('\n').enumerate() {
+            let name = if at == 0 { format!("{name}:") } else { String::new() };
+            text.push_str(format!("  {name:<w$}  {}", clean(line), w = width + 1).trim_end());
+            text.push('\n');
+        }
+    }
+    text
+}
+
+/// The first letters of an ID.
+fn short(id: &Value) -> String {
+    id.as_str().unwrap_or(NOTHING).chars().take(SHORT_ID).collect()
+}
+
+/// The items of a list of the API.
+fn list(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+// ---------------------------
+//   Names
+// ---------------------------
+/// The configuration as the API gives it, to find and to show things by name.
+pub struct Names {
+    /// GET /api/v1/config.
+    pub config: Value,
+}
+
+// ---------------------------
+//   Names impl
+// ---------------------------
+impl Names {
+    /// The name of the item of a list ("plans", "repos", "storages") with an ID, else the ID.
+    pub fn name(&self, kind: &str, id: &str) -> String {
+        list(&self.config[kind])
+            .iter()
+            .find(|item| item["id"] == id)
+            .and_then(|item| item["name"].as_str())
+            .unwrap_or(id)
+            .to_string()
+    }
+
+    /// The name of a plan.
+    pub fn plan_name(&self, id: &str) -> String {
+        self.name("plans", id)
+    }
+
+    /// What an operation is about: its plan, else its repository.
+    fn target(&self, op: &Value) -> String {
+        match (op["plan"].as_str(), op["repo"].as_str()) {
+            (Some(plan), _) => self.name("plans", plan),
+            (None, Some(repo)) => self.name("repos", repo),
+            (None, None) => NOTHING.into(),
+        }
+    }
+
+    /// An operation in a few words: "Backup #12 of Documents".
+    pub fn title(&self, op: &Value) -> String {
+        format!("{} #{} of {}", kind(op), op["id"], clean(&self.target(op)))
+    }
+
+    /// The IDs and names of a list.
+    pub fn list(&self, kind: &str) -> Vec<(String, String)> {
+        list(&self.config[kind])
+            .iter()
+            .map(|item| (plain(&item["id"]), plain(&item["name"])))
+            .collect()
+    }
+
+    /// The ID a word stands for in a list: an ID, else the name, else the name in other cases of
+    /// the letters. Err when none or more than one is meant: those it may be.
+    pub fn find(&self, kind: &str, word: &str) -> Result<String, Vec<(String, String)>> {
+        let all = self.list(kind);
+        if all.iter().any(|(id, _)| id == word) {
+            return Ok(word.to_string());
+        }
+        let lower = word.to_lowercase();
+        let mut named: Vec<_> = all.iter().filter(|(_, name)| name == word).cloned().collect();
+        if named.is_empty() {
+            named = all.into_iter().filter(|(_, name)| name.to_lowercase() == lower).collect();
+        }
+        match named.as_slice() {
+            [(id, _)] => Ok(id.clone()),
+            _ => Err(named),
+        }
+    }
+
+    /// The copies of a plan: the repository, and the ID and the name of its storage.
+    pub fn copies(&self, plan: &str) -> Vec<(String, String, String)> {
+        list(&self.config["repos"])
+            .iter()
+            .filter(|repo| repo["plan"] == plan && repo["id"] != plan)
+            .map(|repo| {
+                let storage = plain(&repo["storage"]);
+                (plain(&repo["id"]), storage.clone(), self.name("storages", &storage))
+            })
+            .collect()
+    }
+}
+
+// ---------------------------
+//   Operations in words
+// ---------------------------
+/// The kind of an operation in words.
+fn kind(op: &Value) -> String {
+    text(&format!("kind.{}", op["kind"].as_str().unwrap_or_default()), &[])
+}
+
+/// The state of an operation in words.
+fn state(op: &Value) -> String {
+    text(&format!("status.{}", op["status"].as_str().unwrap_or_default()), &[])
+}
+
+/// Why an operation did not go well: the page's words, and restic's or the hook's.
+fn why(op: &Value) -> Vec<String> {
+    let mut lines = Vec::new();
+    let code = op["error_code"].as_str().unwrap_or_default();
+    // "Cancelled" says it all: its code would say it again.
+    if !code.is_empty() && op["status"] != CANCELLED {
+        lines.push(text(&format!("error.{code}"), &[]));
+    }
+    lines.extend(
+        op["error"]
+            .as_str()
+            .filter(|error| !error.is_empty() && *error != code)
+            .map(str::to_string),
+    );
+    if code == "repo_locked" {
+        lines.push(UNLOCK_HINT.into());
+    }
+    lines
+}
+
+/// A field of a summary in words: its name and its value, as the page's summaryPair.
+fn summary_pair(key: &str, value: &Value, names: &Names) -> (String, String) {
+    let label = text(&format!("summary.{key}"), &[]);
+    let label = if label.starts_with("summary.") {
+        capital(&key.replace('_', " "))
+    } else {
+        label
+    };
+    let sized = ["bytes", "size", "data_added", "uncompressed"]
+        .iter()
+        .any(|part| key.contains(part));
+    let shown = match (key, value) {
+        ("total_duration", Value::Number(_)) => duration(value.as_f64().unwrap_or_default()),
+        (_, Value::Number(_)) if sized => size(value),
+        (_, Value::Number(_)) => number(value),
+        ("backup_start" | "backup_end", Value::String(_)) => when_text(value),
+        ("resumed_from" | "backup_operation", _) => format!("#{}", plain(value)),
+        ("backup_snapshot" | "snapshot_id", Value::String(_)) => short(value),
+        ("into", Value::String(into)) => text(&format!("restore.into_{into}"), &[]),
+        ("existing", Value::String(existing)) => text(&format!("restore.existing_{existing}"), &[]),
+        ("replicas", Value::Array(copies)) => copies
+            .iter()
+            .map(|copy| {
+                let went = if copy["ok"] == true {
+                    text("status.success", &[])
+                } else {
+                    text(&format!("error.{}", copy["code"].as_str().unwrap_or("unknown")), &[])
+                };
+                format!(
+                    "{}: {went}",
+                    clean(&names.name("repos", copy["repo"].as_str().unwrap_or_default()))
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+        (_, Value::Array(items)) if items.iter().all(Value::is_string) => {
+            items.iter().map(|item| clean(&plain(item))).collect::<Vec<_>>().join("\n")
+        }
+        _ => plain(value),
+    };
+    (label, shown)
+}
+
+/// How an operation that runs goes, on one line.
+pub fn progress(op: &Value, names: &Names) -> String {
+    let progress = &op["progress"];
+    let mut parts = vec![match progress["phase"].as_str() {
+        Some(phase) => text(&format!("phase.{phase}"), &[]),
+        None => state(op),
+    }];
+    if let Some(share) = progress["percent_done"].as_f64() {
+        parts.push(format!("{}%", whole(share * 100.0)));
+    }
+    if progress["bytes_done"].is_number() {
+        let total = ["total_bytes", "estimate_bytes"]
+            .into_iter()
+            .find(|key| progress[*key].as_f64().is_some_and(|n| n > 0.0));
+        parts.push(total.map_or_else(
+            || size(&progress["bytes_done"]),
+            |key| format!("{} of {}", size(&progress["bytes_done"]), size(&progress[key])),
+        ));
+    }
+    if let Some(left) = progress["seconds_remaining"].as_f64().filter(|left| *left > 0.0) {
+        parts.push(text("operation.remaining", &[("time", duration(left))]));
+    }
+    for (key, words) in [("starts_at", "operation.starts_at"), ("retry_at", "operation.retry_at")] {
+        if progress[key].is_number() {
+            parts.push(text(words, &[("time", when(&progress[key]))]));
+        }
+    }
+    let line = format!("{}: {}", names.title(op), parts.join(", "));
+    if line.chars().count() <= PROGRESS_WIDTH {
+        return line;
+    }
+    line.chars().take(PROGRESS_WIDTH - 3).chain("...".chars()).collect()
+}
+
+/// How an operation ended: the result, why, and what it did.
+pub fn outcome(op: &Value, names: &Names) -> String {
+    let took = took(op);
+    let time = if took.is_empty() { took } else { format!(", in {took}") };
+    let mut shown = format!("{}: {}{time}\n", names.title(op), state(op));
+    for line in why(op) {
+        let _ = writeln!(shown, "  {}", line.replace('\n', "\n  "));
+    }
+    let pairs: Vec<(String, String)> = SUMMARY_SHORT
+        .iter()
+        .filter(|key| !op["summary"][**key].is_null())
+        .map(|key| summary_pair(key, &op["summary"][*key], names))
+        .collect();
+    shown.push_str(&facts(&pairs));
+    shown
+}
+
+/// The last lines of an operation's log, and how to read the rest.
+pub fn log_tail(op: &Value, most: usize) -> String {
+    let log = list(&op["log"]);
+    let mut lines: Vec<String> = log[log.len().saturating_sub(most)..]
+        .iter()
+        .map(|line| format!("  | {}", clean(&plain(line))))
+        .collect();
+    lines.push(format!("The whole log: quickrest log {}", op["id"]));
+    lines.join("\n")
+}
+
+/// One operation: its times, what it did and its log.
+pub fn operation(op: &Value, names: &Names) -> String {
+    let mut shown = format!("{}: {}\n", names.title(op), state(op));
+    for line in why(op) {
+        let _ = writeln!(shown, "  {}", line.replace('\n', "\n  "));
+    }
+    let trigger = format!("trigger.{}", op["trigger"].as_str().unwrap_or_default());
+    let mut pairs = vec![(text("operation.trigger", &[]), text(&trigger, &[]))];
+    for key in ["queued", "started", "ended"] {
+        if op[key].is_number() {
+            pairs.push((text(&format!("operation.{key}"), &[]), when(&op[key])));
+        }
+    }
+    if !took(op).is_empty() {
+        pairs.push((text("operation.duration", &[]), took(op)));
+    }
+    let summary = op["summary"].as_object().into_iter().flatten();
+    pairs.extend(
+        summary
+            .filter(|(key, value)| !SUMMARY_HIDDEN.contains(&key.as_str()) && !value.is_null())
+            .map(|(key, value)| summary_pair(key, value, names)),
+    );
+    shown.push_str(&facts(&pairs));
+    if !DONE.contains(&op["status"].as_str().unwrap_or_default()) {
+        let _ = writeln!(shown, "{}", progress(op, names));
+    }
+    let log = list(&op["log"]);
+    if !log.is_empty() {
+        shown.push('\n');
+        for line in log {
+            shown.push_str(&clean(&plain(line)));
+            shown.push('\n');
+        }
+    }
+    shown
+}
+
+/// A list of operations.
+pub fn operations(ops: &Value, names: &Names) -> String {
+    let rows: Vec<Vec<String>> = list(ops)
+        .iter()
+        .map(|op| {
+            let at = if op["started"].is_number() {
+                &op["started"]
+            } else {
+                &op["queued"]
+            };
+            vec![
+                op["id"].to_string(),
+                when(at),
+                kind(op),
+                state(op),
+                took(op),
+                names.target(op),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return format!("{}\n", text("operation.none", &[]));
+    }
+    table(&[">ID", "WHEN", "WHAT", "RESULT", "TOOK", "PLAN"], &rows)
+}
+
+// ---------------------------
+//   Configuration in words
+// ---------------------------
+/// The plans.
+pub fn plans(names: &Names) -> String {
+    let rows: Vec<Vec<String>> = list(&names.config["plans"])
+        .iter()
+        .map(|plan| {
+            let id = plain(&plan["id"]);
+            let copies: Vec<String> = names.copies(&id).into_iter().map(|(_, _, name)| name).collect();
+            let runs = match (plan["enabled"] == true, plan["schedule"].as_str().unwrap_or_default()) {
+                (false, _) => text("plan_state.off", &[]),
+                (true, "") => "only by hand".into(),
+                (true, schedule) => schedule.to_string(),
+            };
+            vec![
+                id,
+                plain(&plan["name"]),
+                runs,
+                names.name("storages", plan["storage"].as_str().unwrap_or_default()),
+                if copies.is_empty() {
+                    NOTHING.into()
+                } else {
+                    copies.join(", ")
+                },
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return NO_PLAN.into();
+    }
+    table(&["ID", "PLAN", "RUNS (CRON)", "STORAGE", "COPIES"], &rows)
+}
+
+/// What is said where there is no plan yet.
+const NO_PLAN: &str = "No plan yet: make one in the page.\n";
+
+/// The storages.
+pub fn storages(names: &Names) -> String {
+    let rows: Vec<Vec<String>> = list(&names.config["storages"])
+        .iter()
+        .map(|storage| {
+            let tested = &storage["tested"];
+            let state = tested["state"].as_str().unwrap_or("untested");
+            let mut test = text(&format!("tested.short_{state}"), &[]);
+            if let Some(code) = tested["code"].as_str().filter(|code| !code.is_empty()) {
+                let _ = write!(test, ": {}", text_of(&format!("error.{code}"), &tested["params"]));
+            }
+            // A cloud's: the kind rclone gives it.
+            let kind = match storage["kind"].as_str().unwrap_or_default() {
+                "rclone" => storage["rclone_type"].as_str().unwrap_or_default(),
+                kind => kind,
+            };
+            let shown = text(&format!("storage.kind_{kind}_name"), &[]);
+            vec![
+                plain(&storage["id"]),
+                plain(&storage["name"]),
+                if shown.starts_with("storage.") {
+                    kind.to_string()
+                } else {
+                    shown
+                },
+                storage["plans"].to_string(),
+                test,
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "No storage yet: add one in the page.\n".into();
+    }
+    table(&["ID", "STORAGE", "KIND", ">PLANS", "LAST TEST"], &rows)
+}
+
+// ---------------------------
+//   Status in words
+// ---------------------------
+/// The status: each plan, what runs, and what needs a look.
+pub fn status(status: &Value, names: &Names) -> String {
+    let mut shown = format!(
+        "QuickRest {} on {}\n\n",
+        plain(&status["version"]),
+        clean(&plain(&names.config["host"]))
+    );
+    let of = |id: &str| {
+        list(&status["plans"])
+            .iter()
+            .find(|plan| plan["id"] == id)
+            .unwrap_or(&Value::Null)
+    };
+    let rows: Vec<Vec<String>> = list(&names.config["plans"])
+        .iter()
+        .map(|plan| {
+            let now = of(plan["id"].as_str().unwrap_or_default());
+            let last = &now["last"];
+            let verified = &now["verified"];
+            vec![
+                plain(&plan["name"]),
+                if last.is_object() {
+                    state(last)
+                } else {
+                    "No backup yet".into()
+                },
+                when(&last["started"]),
+                match (plan["enabled"] == true, now["next"].is_number()) {
+                    (false, _) => text("plan_state.off", &[]),
+                    (true, true) => when(&now["next"]),
+                    (true, false) => "only by hand".into(),
+                },
+                if verified.is_object() {
+                    when(&verified["time"])
+                } else {
+                    "never".into()
+                },
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        shown.push_str(NO_PLAN);
+    } else {
+        shown.push_str(&table(&["PLAN", "RESULT", "LAST BACKUP", "NEXT", "RESTORE TESTED"], &rows));
+    }
+    let running = list(&status["operations"]);
+    if !running.is_empty() {
+        shown.push_str("\nNow\n");
+        for op in running {
+            let _ = writeln!(shown, "  {}", progress(op, names));
+        }
+    }
+    let look = to_look_at(status, names);
+    if look.is_empty() {
+        shown.push_str("\nNothing needs a look.\n");
+    } else {
+        shown.push_str(&looks(&look));
+    }
+    shown
+}
+
+/// What needs a look, as the page's dashboard says it above everything else.
+fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
+    let mut look = Vec::new();
+    if status["broken"] == true {
+        look.push(text("check.broken", &[]));
+    }
+    look.extend(checks(&status["checks"], false));
+    look.extend(list(&names.config["load_problems"]).iter().map(problem_text));
+    let file = &status["declared"];
+    if let Some(state @ ("refused" | "failed" | "missing")) = file["state"].as_str() {
+        look.push(text(
+            &format!("declared.dashboard_{state}"),
+            &[("file", plain(&file["file"]))],
+        ));
+    }
+    for plan in list(&status["plans"]) {
+        let last = &plan["last"];
+        if let Some(WARNING | FAILED | INTERRUPTED | CANCELLED) = last["status"].as_str() {
+            let name = names.plan_name(plan["id"].as_str().unwrap_or_default());
+            let why = why(last).first().map_or_else(String::new, |why| format!(" ({why})"));
+            look.push(format!("{name}: {}{why}: quickrest log {}", state(last), last["id"]));
+        }
+    }
+    if names.config["settings"]["global_key_set"] == false {
+        look.push(text("help.global_key_first", &[]));
+    } else if !list(&names.config["repos"]).is_empty() {
+        match status["recovery_kit"]["state"].as_str() {
+            Some("outdated") => look.push(text("kit.outdated", &[])),
+            Some("unsaved") => look.push(text("kit.unsaved", &[])),
+            _ => {}
+        }
+    }
+    let update = &status["update"];
+    if update["newer"] == true {
+        let latest = &update["latest"]["version"];
+        look.push(text(
+            "update.out",
+            &[("version", plain(latest)), ("current", plain(&update["current"]))],
+        ));
+    }
+    look
+}
+
+/// The checks made at the start in words, but for the quiet ones unless all are asked for.
+fn checks(checks: &Value, all: bool) -> Vec<String> {
+    list(checks)
+        .iter()
+        .filter(|check| all || check["quiet"] != true)
+        .map(|check| {
+            text_of(
+                &format!("check.{}", check["code"].as_str().unwrap_or_default()),
+                &check["params"],
+            )
+        })
+        .collect()
+}
+
+/// The health of the install, as the page's System tab: what is installed, the machine, the room
+/// on the disks, and what is not as it should be.
+pub fn system(system: &Value) -> String {
+    let word = |key: &str| text(&format!("system.{key}"), &[]);
+    let program = |name: &str| {
+        system[name]
+            .as_str()
+            .map_or_else(|| text("system.missing", &[("name", name.into())]), str::to_string)
+    };
+    let zone = match (system["zone"]["name"].as_str(), system["zone"]["offset"].as_str()) {
+        (Some(name), Some(offset)) => format!("{name} (UTC{offset})"),
+        (None, Some(offset)) => format!("UTC{offset}"),
+        _ => NOTHING.into(),
+    };
+    #[allow(clippy::cast_precision_loss)]
+    let now = jiff::Timestamp::now().as_second() as f64;
+    let mut shown = format!(
+        "QuickRest {} on {}\n",
+        plain(&system["version"]),
+        clean(&plain(&system["host"]))
+    );
+    shown.push_str(&facts(&[
+        ("Restic".into(), program("restic")),
+        ("Rclone".into(), program("rclone")),
+        (word("zone"), zone),
+        (
+            word("uptime"),
+            system["started"]
+                .as_f64()
+                .map_or_else(|| NOTHING.into(), |at| duration(now - at)),
+        ),
+        (
+            word("root"),
+            text(if system["root"] == true { "value.yes" } else { "value.no" }, &[]),
+        ),
+        (word("history_size"), size(&system["history_size"])),
+    ]));
+    let mut rows = Vec::new();
+    for disk in list(&system["disks"]) {
+        let (free, total) = (disk["free"].as_f64().unwrap_or(0.0), disk["total"].as_f64().unwrap_or(0.0));
+        let used = if total > 0.0 { (total - free) / total } else { 0.0 };
+        let room = [size(&disk["free"]), size(&disk["total"]), format!("{}%", whole(used * 100.0))];
+        // The room is the disk's: said once, beside the first of its folders.
+        for (at, folder) in list(&disk["folders"]).iter().enumerate() {
+            let mut row = if at == 0 { room.to_vec() } else { vec![String::new(); 3] };
+            row.push(word(&format!("use_{}", folder["use"].as_str().unwrap_or_default())));
+            row.push(plain(&folder["path"]));
+            rows.push(row);
+        }
+    }
+    if !rows.is_empty() {
+        let _ = write!(
+            shown,
+            "\n{}\n{}",
+            word("space"),
+            table(&[">FREE", ">OF", ">USED", "FOR", "FOLDER"], &rows)
+        );
+    }
+    let mut look = checks(&system["checks"], true);
+    if system["broken"] == true {
+        look.insert(0, text("check.broken", &[]));
+    }
+    if look.is_empty() {
+        let _ = writeln!(shown, "\n{}", word("checks_ok"));
+    } else {
+        shown.push_str(&looks(&look));
+    }
+    shown
+}
+
+/// What needs a look, as a list.
+fn looks(look: &[String]) -> String {
+    let mut shown = "\nTo look at\n".to_string();
+    for line in look {
+        let _ = writeln!(shown, "  - {}", clean(line));
+    }
+    shown
+}
+
+/// Lines of the service's log.
+pub fn log_lines(lines: &[Value]) -> String {
+    let mut shown = String::new();
+    for line in lines {
+        let _ = writeln!(
+            shown,
+            "{} [{}] {}",
+            local_when(&line["time"], WHEN_LOGGED),
+            clean(&plain(&line["source"])),
+            clean(&plain(&line["text"]))
+        );
+    }
+    shown
+}
+
+/// What is scheduled in some days.
+pub fn calendar(calendar: &Value, names: &Names, days: u32) -> String {
+    let rows: Vec<Vec<String>> = list(&calendar["runs"])
+        .iter()
+        .map(|run| {
+            vec![
+                when(&run["at"]),
+                kind(run),
+                names.name("repos", run["repo"].as_str().unwrap_or_default()),
+            ]
+        })
+        .collect();
+    let mut shown = if rows.is_empty() {
+        format!(
+            "Nothing is scheduled in {}.\n",
+            text("report.days", &[("count", days.to_string())])
+        )
+    } else {
+        table(&["WHEN", "WHAT", "PLAN"], &rows)
+    };
+    if calendar["truncated"] == true {
+        let _ = writeln!(shown, "{}", text("calendar.truncated", &[]));
+    }
+    shown
+}
+
+/// Why a storage or a repository that was tested cannot be used now; None when it can.
+pub fn test_failure(tested: &Value) -> Option<String> {
+    if tested["waiting"] == "disk_absent" {
+        return Some(text("disk.away_test", &[]));
+    }
+    let code = tested["code"].as_str().filter(|code| !code.is_empty()).unwrap_or("unknown");
+    (tested["state"] != "ok").then(|| text_of(&format!("error.{code}"), &tested["params"]))
+}
+
+// ---------------------------
+//   Report in words
+// ---------------------------
+/// The compliance report, as the page's: the whole, then each plan.
+pub fn report(report: &Value) -> String {
+    let word = |key: &str| text(&format!("report.{key}"), &[]);
+    let totals = &report["totals"];
+    let instance = Some(plain(&report["instance"])).filter(|name| !name.is_empty());
+    let mut shown = format!("{}\n", text("report.title", &[("days", plain(&report["days"]))]));
+    shown.push_str(&facts(&[
+        (word("instance"), instance.unwrap_or_else(|| NOTHING.into())),
+        (
+            word("period"),
+            format!("{} to {}", when(&report["from"]), when(&report["to"])),
+        ),
+        (word("plans"), plain(&totals["plans"])),
+        (word("with_objective"), plain(&totals["with_objective"])),
+        (word("meeting"), plain(&totals["meeting"])),
+        (word("average"), share(&totals["average_percent"])),
+    ]));
+    for plan in list(&report["plans"]) {
+        let paused = if plan["enabled"] == true { "" } else { ", paused" };
+        let _ = writeln!(shown, "\n{}{paused}", clean(&plain(&plan["name"])));
+        let hours = plan["rpo_hours"].as_i64().unwrap_or(0);
+        let mut pairs = vec![(word("objective"), objective(hours, &plan["met"]))];
+        if hours > 0 {
+            pairs.push((word("within"), share(&plan["percent"])));
+            pairs.push((word("breaches"), plain(&plan["breaches"])));
+        }
+        pairs.extend([
+            (
+                word("worst_gap"),
+                plan["worst_gap"].as_f64().map_or_else(|| NOTHING.into(), duration),
+            ),
+            (
+                word("last_point"),
+                if plan["last_point"].is_number() {
+                    when(&plan["last_point"])
+                } else {
+                    text("plan.never_run", &[])
+                },
+            ),
+            (word("backups"), runs(&plan["backups"])),
+            (word("restore_tests"), runs(&plan["restore_tests"])),
+            (word("checks"), runs(&plan["checks"])),
+            (word("protection"), copies(list(&plan["copies"]))),
+            (
+                text("plan.retention", &[]),
+                retention(&plan["retention"], plan["forget"] == true),
+            ),
+        ]);
+        shown.push_str(&facts(&pairs));
+    }
+    shown
+}
+
+/// A share in percent, with one decimal below 100.
+fn share(value: &Value) -> String {
+    value.as_f64().map_or_else(
+        || NOTHING.into(),
+        |share| {
+            let share = if share >= 99.95 { 100.0 } else { share };
+            let shown = format!("{share:.1}");
+            format!("{}%", shown.strip_suffix(".0").unwrap_or(&shown))
+        },
+    )
+}
+
+/// An objective in hours, and whether it is met now.
+fn objective(hours: i64, met: &Value) -> String {
+    let (unit, count) = match hours {
+        0 => return text("rpo.none", &[]),
+        hours if hours % 168 == 0 => ("weeks", hours / 168),
+        hours if hours % 24 == 0 => ("days", hours / 24),
+        hours => ("hours", hours),
+    };
+    let now = match met.as_bool() {
+        Some(true) => "report.met",
+        Some(false) => "report.missed",
+        None => "report.not_measured",
+    };
+    let length = text(&format!("rpo.{unit}"), &[("count", count.to_string())]);
+    format!("{length} ({})", text(now, &[]))
+}
+
+/// How many runs went well and how many failed, and when the last good one was if it is said.
+fn runs(counts: &Value) -> String {
+    let failed = counts["failed"].as_u64().unwrap_or(0);
+    if failed == 0 && counts["good"].as_u64().unwrap_or(0) == 0 {
+        return text("report.none_yet", &[]);
+    }
+    let mut parts = vec![plain(&counts["good"])];
+    if failed > 0 {
+        parts.push(text("report.failed_count", &[("count", failed.to_string())]));
+    }
+    if counts["last_good"].is_number() {
+        parts.push(text("report.last_good", &[("time", when(&counts["last_good"]))]));
+    }
+    parts.join(", ")
+}
+
+/// The copies of a plan in words: how many, how many away from this machine, append-only.
+fn copies(copies: &[Value]) -> String {
+    let count = |what: &str| copies.iter().filter(|copy| copy[what] == true).count();
+    let counted = |key: &str, count: usize| text(key, &[("count", count.to_string())]);
+    let mut parts = vec![counted("report.copies", copies.len())];
+    parts.push(match count("offsite") {
+        0 => text("report.no_offsite", &[]),
+        away => counted("report.offsite", away),
+    });
+    if count("append_only") > 0 {
+        parts.push(counted("report.append_only", count("append_only")));
+    }
+    parts.join(", ")
+}
+
+/// A retention in a few words.
+fn retention(policy: &Value, forget: bool) -> String {
+    let mut parts: Vec<String> = RETENTION_COUNTS
+        .iter()
+        .filter(|name| policy[**name].as_i64().is_some_and(|count| count > 0))
+        .map(|name| text(&format!("retention.short_{name}"), &[("n", plain(&policy[*name]))]))
+        .collect();
+    if let Some(within) = policy["keep_within"].as_str().filter(|within| !within.is_empty()) {
+        parts.push(text("retention.short_within", &[("within", within.into())]));
+    }
+    if !forget || parts.is_empty() {
+        return text("retention.everything", &[]);
+    }
+    parts.join(", ")
+}
+
+// ---------------------------
+//   Deletions in words
+// ---------------------------
+/// The IDs of the deletions that wait: not those of the snapshots somebody kept.
+pub fn waiting(deletions: &Value) -> Vec<String> {
+    list(&deletions["deletions"])
+        .iter()
+        .filter(|deletion| deletion["kept_by"].as_str().is_none_or(str::is_empty))
+        .map(|deletion| plain(&deletion["id"]))
+        .collect()
+}
+
+/// The delay before a deletion, and the deletions that wait.
+pub fn deletions(deletions: &Value, names: &Names) -> String {
+    let count = |unit: &str, count: i64| text(&format!("deletions.delay_{unit}"), &[("count", count.to_string())]);
+    let delay = match deletions["delay"].as_i64().unwrap_or(0) {
+        0 => text("deletions.delay_off", &[]),
+        hours if hours % 24 == 0 => count("days", hours / 24),
+        hours => count("hours", hours),
+    };
+    let mut shown = format!("{}: {delay}\n\n", text("deletions.delay", &[]));
+    let rows: Vec<Vec<String>> = list(&deletions["deletions"])
+        .iter()
+        .map(|deletion| {
+            vec![
+                plain(&deletion["id"]),
+                names.name("repos", deletion["repo"].as_str().unwrap_or_default()),
+                short(&deletion["snapshot"]),
+                match deletion["by"].as_str().unwrap_or_default() {
+                    "retention" => text("deletions.by_retention", &[]),
+                    by => by.to_string(),
+                },
+                match deletion["kept_by"].as_str().unwrap_or_default() {
+                    "" => when(&deletion["due"]),
+                    who => text("deletions.kept_by", &[("who", who.into())]),
+                },
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        let _ = writeln!(shown, "{}", text("deletions.none", &[]));
+    } else {
+        shown.push_str(&table(&["ID", "PLAN", "SNAPSHOT", "ASKED BY", "DELETED AFTER"], &rows));
+    }
+    shown
+}
+
+// ---------------------------
+//   Snapshots in words
+// ---------------------------
+/// The snapshots of a repository.
+pub fn snapshots(snapshots: &Value) -> String {
+    let rows: Vec<Vec<String>> = list(snapshots)
+        .iter()
+        .map(|snapshot| {
+            let summary = &snapshot["summary"];
+            vec![
+                short(&snapshot["id"]),
+                when_text(&snapshot["time"]),
+                summary["total_files_processed"]
+                    .as_u64()
+                    .map_or_else(|| NOTHING.into(), |n| n.to_string()),
+                size(&summary["total_bytes_processed"]),
+                snapshot["host"].as_str().unwrap_or(NOTHING).to_string(),
+                if snapshot["pinned"] == true {
+                    "pinned".into()
+                } else {
+                    String::new()
+                },
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "No snapshot.\n".into();
+    }
+    table(&["ID", "MADE", ">FILES", ">SIZE", "HOST", ""], &rows)
+}
+
+/// The size, the time and the path of an entry: a folder has no size, and ends with a "/".
+fn entry(item: &Value, name: &str) -> [String; 3] {
+    let folder = item["type"] == "dir";
+    [
+        if folder { NOTHING.into() } else { size(&item["size"]) },
+        when_text(&item["mtime"]),
+        format!("{}{}", plain(&item[name]), if folder { "/" } else { "" }),
+    ]
+}
+
+/// What is said under a list that is not whole.
+const TRUNCATED: &str = "There is more than this: look for something narrower.\n";
+
+/// The entries of a folder.
+pub fn folder(folder: &Value) -> String {
+    let rows: Vec<Vec<String>> = list(&folder["entries"])
+        .iter()
+        .map(|item| entry(item, "name").to_vec())
+        .collect();
+    let mut shown = if rows.is_empty() {
+        "An empty folder.\n".into()
+    } else {
+        table(&[">SIZE", "CHANGED", "NAME"], &rows)
+    };
+    if folder["truncated"] == true {
+        shown.push_str(TRUNCATED);
+    }
+    shown
+}
+
+/// What a search found, newest snapshot first.
+pub fn found(found: &Value) -> String {
+    let rows: Vec<Vec<String>> = list(&found["found"])
+        .iter()
+        .map(|item| {
+            let [size, changed, path] = entry(item, "path");
+            vec![short(&item["snapshot"]), size, changed, path]
+        })
+        .collect();
+    let mut shown = if rows.is_empty() {
+        "Nothing found.\n".into()
+    } else {
+        table(&["SNAPSHOT", ">SIZE", "CHANGED", "PATH"], &rows)
+    };
+    if found["truncated"] == true {
+        shown.push_str(TRUNCATED);
+    }
+    shown
+}
+
+/// What changed from a snapshot to another: each path with restic's sign, then how much. The
+/// list of the repository's snapshots says when the two were made.
+pub fn diff(diff: &Value, snapshots: &Value, from: &str, to: &str) -> String {
+    let named = |id: &str| {
+        let made = list(snapshots)
+            .iter()
+            .find(|s| s["id"].as_str().is_some_and(|full| full.starts_with(id)))
+            .map_or_else(String::new, |s| format!(" ({})", when_text(&s["time"])));
+        format!("{}{made}", id.chars().take(SHORT_ID).collect::<String>())
+    };
+    let title = text("snapshot.diff_title", &[("from", named(from)), ("to", named(to))]);
+    let mut shown = format!("{}\n", clean(&title));
+    let changes = list(&diff["changes"]);
+    for change in changes {
+        let _ = writeln!(
+            shown,
+            "  {:<2} {}",
+            clean(&plain(&change["modifier"])),
+            clean(&plain(&change["path"]))
+        );
+    }
+    if changes.is_empty() {
+        let _ = writeln!(shown, "{}", text("snapshot.diff_none", &[]));
+        return shown;
+    }
+    if diff["truncated"] == true {
+        let _ = writeln!(shown, "{}", text("snapshot.diff_truncated", &[]));
+    }
+    let stats = &diff["stats"];
+    let count = |value: &Value| value.as_u64().unwrap_or(0);
+    let _ = writeln!(
+        shown,
+        "{} {}, {} {}, {} {}, {} {}",
+        count(&stats["added"]["files"]),
+        text("snapshot.diff_added", &[]),
+        count(&stats["changed_files"]),
+        text("snapshot.diff_changed", &[]),
+        count(&stats["removed"]["files"]),
+        text("snapshot.diff_removed", &[]),
+        size(&stats["added"]["bytes"]),
+        text("snapshot.diff_bytes", &[])
+    );
+    shown
+}
+
+/// What a restore into a new folder would write, and whether there is room.
+pub fn preview(seen: &Value) -> String {
+    let changes = list(&seen["changes"]);
+    let mut shown = String::new();
+    for change in changes.iter().take(PREVIEW_SHOWN) {
+        let _ = writeln!(shown, "  {}", clean(&plain(&change["path"])));
+    }
+    if seen["truncated"] == true || changes.len() > PREVIEW_SHOWN {
+        let most = changes.len().min(PREVIEW_SHOWN).to_string();
+        let _ = writeln!(shown, "{}", text("restore.preview_more", &[("shown", most)]));
+    }
+    if seen["partial"] == true {
+        let _ = writeln!(shown, "{}", text("restore.preview_partial", &[]));
+    }
+    // The folders above them are made too, and counted.
+    let files = seen["add"].as_u64().unwrap_or(0);
+    if files == 0 && seen["partial"] != true {
+        let _ = writeln!(shown, "{}", text("restore.preview_nothing", &[]));
+        return shown;
+    }
+    let (bytes, free) = (&seen["bytes"], &seen["free"]);
+    let key = match (bytes.as_f64(), free.as_f64()) {
+        (_, None) => "restore.preview_bytes",
+        (Some(bytes), Some(free)) if bytes > free => "restore.preview_no_space",
+        _ => "restore.preview_space",
+    };
+    let room = text(key, &[("size", size(bytes)), ("free", size(free))]);
+    let _ = writeln!(shown, "Files and folders: {files}. {room}");
+    shown
+}
+
+// ---------------------------
+//   restore_name
+// ---------------------------
+/// The name of a restore's new folder when none is given: "restore-<plan>-<date>-<time>", as
+/// the page proposes it, to the second so that two in the same minute do not meet.
+pub fn restore_name(plan: &str) -> String {
+    let mut slug = String::new();
+    for c in plan.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            slug.push(c);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug: String = slug.trim_matches('-').chars().take(SLUG_MAX).collect();
+    let stamp = crate::clock::now().strftime("%Y%m%d-%H%M%S").to_string();
+    let parts = ["restore", slug.trim_matches('-'), &stamp];
+    parts
+        .into_iter()
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join("-")
+}

@@ -112,30 +112,47 @@ function warnPlainHttp() {
   document.getElementById("plain-http").hidden = false;
 }
 
-document.addEventListener("DOMContentLoaded", async () => {
+// What this install asks for, its texts and fields put in the form: whether it is the first
+// setup, and whether a password logs in.
+async function prepare(form, error) {
   await loadI18n();
   warnPlainHttp();
-  const form = document.getElementById("login");
-  const error = document.getElementById("login-error");
   const status = await authStatus();
   const setup = status.enabled === false;
   if (setup) showSetup(form);
   else showSso(status);
   showSsoError(error);
+  return { setup, password: status.local_login !== false };
+}
+
+document.addEventListener("DOMContentLoaded", () => {
+  const form = document.getElementById("login");
+  const error = document.getElementById("login-error");
   document.getElementById("code-swap").addEventListener("click", () => swapCode(form));
+  let known = false;
+  const prepared = prepare(form, error).then((asked) => {
+    known = true;
+    return asked;
+  });
+  // Listened to before anything is waited for: a form that nobody listens to is sent by the
+  // browser itself, with the password in the page's address.
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
     error.textContent = "";
-    if (setup && form.password.value !== form.confirm.value) {
-      error.textContent = t("error.password_mismatch");
-      return;
-    }
     const button = document.getElementById("login-button");
     button.disabled = true;
-    const body = setup
-      ? { code: form.code.value, username: form.username.value, password: form.password.value }
-      : { username: form.username.value, password: form.password.value, code: form.otp.value };
     try {
+      const early = !known;
+      const { setup, password } = await prepared;
+      // Sent before the page knew what to ask for, and it asks for something else.
+      if (early && (setup || !password)) return;
+      if (setup && form.password.value !== form.confirm.value) {
+        error.textContent = t("error.password_mismatch");
+        return;
+      }
+      const body = setup
+        ? { code: form.code.value, username: form.username.value, password: form.password.value }
+        : { username: form.username.value, password: form.password.value, code: form.otp.value };
       const response = await fetch(setup ? "/api/v1/setup" : "/api/v1/login", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-Requested-With": "fetch" },

@@ -65,6 +65,21 @@ With four-eyes approval on, the first request answers `403` with
 page, or `POST /api/v1/approvals/{id}/approve`), the **same request**, byte for byte, sent again
 within an hour runs once.
 
+### Changing what was read
+
+A plan, a storage and the settings are sent back whole. `GET /api/v1/config` gives each a `rev`,
+which is another one as soon as anything in it changes. Send it back with the document: when what
+it names was changed by somebody else meanwhile, the answer is `409 changed_elsewhere` and
+nothing is saved, instead of undoing that change. Read it again, then change it. A document
+without `rev` is written over whatever is there.
+
+The single sign-on settings of `GET /api/v1/oidc` have a `rev` too, and `PUT` follows the same
+rule. Of a person, `PUT /api/v1/users/{name}` changes only what is sent: leave `roles` out to
+set a password.
+
+The whole configuration has a `rev` of its own, which is `config_rev` in `GET /api/v1/status`:
+read the configuration again when it is not the one you have.
+
 ## Roles
 
 **V** viewer (any role), **O** operator, **R** restorer, **A** admin. Operator and restorer
@@ -113,7 +128,7 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret) |
+| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)) |
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
@@ -186,7 +201,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/operations/{op}` | V | one operation, with its progress and log |
 | `POST /api/v1/operations/{op}/cancel` | O | stop it |
 | `POST /api/v1/operations/remove` | A | remove operations from the history |
-| `GET /api/v1/logs` | V | the log |
+| `GET /api/v1/logs?since=` | V | the last 2,000 lines of the log since QuickRest started, oldest first: `[{"seq", "time", "source", "text"}]`; with `since`, the `seq` of the last line read, only those after it. The numbers go on from one start to the next |
 | `GET /api/v1/deletions` | V | deletions waiting |
 | `POST /api/v1/deletions/keep` | O | keep snapshots waiting to be deleted |
 

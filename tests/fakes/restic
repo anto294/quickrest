@@ -483,6 +483,16 @@ def main():
         source = folder / "data" / snap["id"] / pos[1].lstrip("/")
         if "archive" in opts:
             sys.stdout.buffer.write(b"ARCHIVE:" + opts["archive"][0].encode())
+        elif (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "dump-breaks").exists():
+            # The storage goes away when half of the file is written.
+            content = source.read_bytes()
+            sys.stdout.buffer.write(content[: len(content) // 2])
+            sys.stdout.flush()
+            print("Fatal: the storage went away", file=sys.stderr)
+            sys.exit(1)
+        elif not source.exists():
+            print(f'Fatal: cannot dump file: path "{pos[1]}" not found in snapshot', file=sys.stderr)
+            sys.exit(1)
         else:
             sys.stdout.buffer.write(source.read_bytes())
     elif command == "restore":

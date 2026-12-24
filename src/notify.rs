@@ -15,6 +15,7 @@
 //! Gotify often run on the LAN.
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
@@ -41,6 +42,8 @@ const TITLE: &str = "QuickRest";
 const AGENT: &str = "quickrest";
 /// The code of a notification that could not be delivered.
 pub const NOTIFY_FAILED: &str = "notify_failed";
+/// The code of a notification the server was given whole, without a word of what came of it.
+pub const NOTIFY_UNANSWERED: &str = "notify_unanswered";
 /// The code of a notification to a forbidden address.
 pub const NOTIFY_FORBIDDEN: &str = "notify_address_forbidden";
 /// The longest text a health check ping carries.
@@ -76,8 +79,15 @@ impl NotifyError {
         }
     }
 
+    /// Whether trying again may help: not with an address that is not allowed, or incomplete;
+    /// nor when it may have arrived (a service slower to answer than the time it has would get
+    /// it again at each try).
+    pub fn may_pass(&self) -> bool {
+        ![NOTIFY_FORBIDDEN, TELEGRAM_CHAT_MISSING, NOTIFY_UNANSWERED].contains(&self.code)
+    }
+
     /// A forbidden address.
-    fn forbidden(text: impl Into<String>) -> Self {
+    pub fn forbidden(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             code: NOTIFY_FORBIDDEN,
@@ -92,6 +102,37 @@ impl std::fmt::Display for NotifyError {
     /// The reason.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.text)
+    }
+}
+
+// ---------------------------
+//   Given
+// ---------------------------
+/// Whether a server has a whole message and has not said yet what comes of it: a failure in
+/// between (no answer in time, a connection closed) does not mean that it did not arrive.
+#[derive(Debug, Default)]
+pub struct Given(AtomicBool);
+
+// ---------------------------
+//   Given impl
+// ---------------------------
+impl Given {
+    /// It has it, or has answered.
+    pub fn set(&self, waiting: bool) {
+        self.0.store(waiting, Ordering::SeqCst);
+    }
+
+    /// The error of a message that failed at where_ for the reason text.
+    pub fn error(&self, where_: &str, text: &str, code: &'static str) -> NotifyError {
+        let (more, code) = if self.0.load(Ordering::SeqCst) {
+            (" (it may have arrived: it is not sent again)", NOTIFY_UNANSWERED)
+        } else {
+            ("", code)
+        };
+        NotifyError {
+            text: format!("{where_}: {text}{more}"),
+            code,
+        }
     }
 }
 
@@ -409,17 +450,15 @@ async fn request(
 ) -> Result<(), NotifyError> {
     let parsed = Url::parse(url).map_err(|_| NotifyError::failed("not an address"))?;
     let where_ = where_of(&parsed);
-    let sent = deliver(method, &parsed, body, content_type, headers, forbidden);
+    let given = Given::default();
+    let sent = deliver(method, &parsed, body, content_type, headers, forbidden, &given);
     match tokio::time::timeout(NOTIFY_TIMEOUT, sent).await {
         Ok(Ok(())) => Ok(()),
-        Ok(Err(err)) => Err(NotifyError {
-            text: format!("{where_}: {}", err.text),
-            code: err.code,
-        }),
-        Err(_) => Err(NotifyError::failed(format!(
-            "{where_}: no answer in {} s",
-            NOTIFY_TIMEOUT.as_secs()
-        ))),
+        Ok(Err(err)) => Err(given.error(&where_, &err.text, err.code)),
+        Err(_) => {
+            let text = format!("no answer in {} s", NOTIFY_TIMEOUT.as_secs());
+            Err(given.error(&where_, &text, NOTIFY_FAILED))
+        }
     }
 }
 
@@ -434,6 +473,7 @@ async fn deliver(
     content_type: &str,
     headers: &[(&str, &str)],
     forbidden: fn(IpAddr) -> bool,
+    given: &Given,
 ) -> Result<(), NotifyError> {
     let https = match url.scheme() {
         "https" => true,
@@ -449,10 +489,10 @@ async fn deliver(
     };
     let (stream, server_name) = connect(&host, port, forbidden).await?;
     if !https {
-        return exchange(stream, method, url, body, content_type, headers).await;
+        return exchange(stream, method, url, body, content_type, headers, given).await;
     }
     let tls = tls_over(stream, server_name).await?;
-    exchange(tls, method, url, body, content_type, headers).await
+    exchange(tls, method, url, body, content_type, headers, given).await
 }
 
 // ---------------------------
@@ -535,6 +575,7 @@ async fn exchange<S>(
     body: Vec<u8>,
     content_type: &str,
     headers: &[(&str, &str)],
+    given: &Given,
 ) -> Result<(), NotifyError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
@@ -569,10 +610,12 @@ where
     let request = request
         .body(Full::new(Bytes::from(body)))
         .map_err(|_| NotifyError::failed("bad request"))?;
+    given.set(true);
     let response = sender
         .send_request(request)
         .await
         .map_err(|err| NotifyError::failed(format!("HTTP: {err}")))?;
+    given.set(false);
     let status = response.status();
     // Read (and drop) a short answer, so the server is not cut off mid-write: at most
     // ANSWER_LIMIT of it, whatever the server sends.
@@ -976,6 +1019,37 @@ mod tests {
         }
         assert!(telegram_chat("https://api.telegram.org/botX/sendMessage?chat_id=5"));
         assert_eq!(telegram("not a url", "hi", false).unwrap_err().code, NOTIFY_FAILED);
+    }
+
+    /// A server that takes a message and does not say what came of it: it may have arrived, and
+    /// is not sent again, as one it refuses is.
+    #[tokio::test]
+    async fn a_message_that_may_have_arrived() {
+        use tokio::io::AsyncReadExt;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://127.0.0.1:{}/x", listener.local_addr().unwrap().port());
+        let server = async {
+            // One that closes, then one that never answers.
+            let mut buffer = vec![0u8; 4096];
+            let (mut closes, _) = listener.accept().await.unwrap();
+            assert!(closes.read(&mut buffer).await.unwrap() > 0);
+            drop(closes);
+            let (mut silent, _) = listener.accept().await.unwrap();
+            while silent.read(&mut buffer).await.unwrap() > 0 {}
+        };
+        let client = async {
+            for why in ["HTTP", "no answer in"] {
+                let err = post(&url, b"hi".to_vec(), "text/plain", &[], |_| false).await.unwrap_err();
+                assert_eq!((err.code, err.may_pass()), (NOTIFY_UNANSWERED, false), "{err}");
+                assert!(err.text.contains(why) && err.text.contains("may have arrived"), "{err}");
+            }
+        };
+        tokio::join!(server, client);
+        let (port, _seen) = one_shot(503).await;
+        let err = post(&format!("http://127.0.0.1:{port}/x"), Vec::new(), "", &[], |_| false)
+            .await
+            .unwrap_err();
+        assert_eq!((err.code, err.may_pass()), (NOTIFY_FAILED, true), "{err}");
     }
 
     #[tokio::test]

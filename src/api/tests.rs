@@ -760,6 +760,20 @@ async fn repositories_plans_and_operations() {
             .unwrap()
             .contains("filename=\"f.txt\"")
     );
+    // One that breaks off is never taken for whole, and the log says why.
+    std::fs::write(dir.path().join("dump-breaks"), "").unwrap();
+    let (status, _, body) = call(
+        socket,
+        "GET",
+        &format!("/api/v1/repos/{id}/download?snapshot={snapshot}&path={file}"),
+        &[],
+        "",
+    )
+    .await;
+    std::fs::remove_file(dir.path().join("dump-breaks")).unwrap();
+    assert_eq!((status, body.as_slice()), (200, b"<broken>".as_slice()));
+    let told = |l: crate::procs::LogLine| l.text.contains("f.txt") && l.text.ends_with("the storage went away");
+    assert!(core.parts.logs.since(0).into_iter().any(told));
     // An empty file is a file: restic writes nothing and ends well.
     std::fs::write(format!("{data}/nothing"), "").unwrap();
     assert_eq!(
@@ -3404,4 +3418,177 @@ async fn roles_and_scopes() {
             .iter()
             .any(|l| l.source == SOURCE_AUDIT && l.text.contains("\"token:ci\""))
     );
+}
+
+/// An operation is told as ended once the history has it: what is asked next, how its plan is or
+/// the same operation again, finds it ended too.
+#[tokio::test]
+async fn an_end_is_told_once_it_is_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk");
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let plan =
+        json!({"name": "Data", "storage": storage, "path": "main", "paths": [dir.path().join("data").to_string_lossy()]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    let id = core.parts.store.config().plans[0].id.clone();
+    let backup = format!("/api/v1/plans/{id}/run");
+    // What is left to do after its end is held up: the lists of snapshots cannot be dropped.
+    let (release, released) = std::sync::mpsc::channel::<()>();
+    let (holds, held) = std::sync::mpsc::channel();
+    let lists = Arc::clone(&core.parts.engine.lists);
+    let holder = std::thread::spawn(move || {
+        let _count = lists.lock().unwrap();
+        holds.send(()).unwrap();
+        released.recv().unwrap();
+    });
+    held.recv().unwrap();
+    let (status, _, body) = call(socket, "POST", &backup, &[], "").await;
+    assert_eq!(status, 202, "{}", parsed(&body));
+    let id = parsed(&body)["id"].as_i64().unwrap();
+    let op = core.parts.engine.active(id).unwrap();
+    for _ in 0..1000 {
+        if op.status() == crate::history::SUCCESS {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(op.status(), crate::history::SUCCESS);
+    let free = std::sync::atomic::AtomicBool::new(false);
+    let is_free = || free.load(std::sync::atomic::Ordering::SeqCst);
+    let ask = async {
+        let (_, _, body) = call(socket, "GET", &format!("/api/v1/operations/{id}"), &[], "").await;
+        assert_eq!((parsed(&body)["status"].clone(), is_free()), (json!("success"), true));
+        let record = core.parts.history.get(id).unwrap().unwrap();
+        assert_eq!(record.row.status, crate::history::SUCCESS, "the history has it");
+    };
+    let again = async { call(socket, "POST", &backup, &[], "").await.0 };
+    let let_go = async {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        free.store(true, std::sync::atomic::Ordering::SeqCst);
+        release.send(()).unwrap();
+    };
+    let (again, (), ()) = tokio::join!(again, ask, let_go);
+    assert_eq!(again, 202, "not taken for the one that ended");
+    holder.join().unwrap();
+    idle(&core).await;
+}
+
+/// A document read before something was changed elsewhere is refused, so that the change is not
+/// undone without a word; one that does not say what it read is written over whatever is there.
+#[tokio::test]
+async fn what_changed_elsewhere_is_not_undone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk");
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
+    let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
+    assert_eq!(status, 201);
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let plan =
+        json!({"name": "Data", "storage": storage, "path": "main", "paths": [dir.path().join("data").to_string_lossy()]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    let read = async |path: &str| parsed(&call(socket, "GET", path, &[], "").await.2);
+    // Each: where it is in the configuration, its address, and a field that is not what is asked.
+    for (kind, field, asked, other) in [
+        ("storages", "max_concurrent", json!(7), "name"),
+        ("plans", "excludes", json!(["*.iso"]), "name"),
+        ("settings", "max_concurrent", json!(5), "instance_name"),
+    ] {
+        let item = async || {
+            let config = read("/api/v1/config").await;
+            let item = &config[kind];
+            if item.is_array() { item[0].clone() } else { item.clone() }
+        };
+        let before = item().await;
+        let path = match before["id"].as_str() {
+            Some(id) => format!("/api/v1/{kind}/{id}"),
+            None => format!("/api/v1/{kind}"),
+        };
+        let revision = read("/api/v1/status").await["config_rev"].clone();
+        assert!(
+            revision.is_string() && revision == read("/api/v1/config").await["rev"],
+            "{kind}"
+        );
+        let put = async |mut document: Value, change: (&str, Value)| {
+            document[change.0] = change.1;
+            let (status, _, body) = call(socket, "PUT", &path, &[], &document.to_string()).await;
+            (status, parsed(&body)["error"].clone())
+        };
+        assert_eq!(put(before.clone(), (field, asked.clone())).await.0, 200, "{kind}");
+        assert_ne!(read("/api/v1/status").await["config_rev"], revision, "{kind}");
+        // The other page still has what it read before.
+        assert_eq!(
+            put(before.clone(), (other, json!("Renamed"))).await,
+            (409, json!("changed_elsewhere")),
+            "{kind}"
+        );
+        assert_eq!(item().await[field], asked, "{kind}");
+        // Read again, it is changed, and both changes are there.
+        assert_eq!(put(item().await, (other, json!("Renamed"))).await.0, 200, "{kind}");
+        let after = item().await;
+        assert_eq!((&after[field], &after[other]), (&asked, &json!("Renamed")), "{kind}");
+        // A script that says what it wants, and not what it saw.
+        let mut document = before.clone();
+        document.as_object_mut().unwrap().remove("rev");
+        assert_eq!(put(document, (other, json!("Script"))).await.0, 200, "{kind}");
+        assert_eq!(item().await[field], before[field], "{kind}");
+    }
+}
+
+/// A plan is late when the last run it had to make was not made, not for a time of the day it
+/// had no run at: its schedule was changed after.
+#[tokio::test]
+async fn a_schedule_just_changed_is_not_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    for folder in ["repos/disk", "data"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let storage = json!({"name": "Disk", "kind": "local", "location": dir.path().join("repos/disk").to_string_lossy()});
+    let body = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await.2;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    // Every day at the time it was hours ago.
+    #[allow(clippy::cast_possible_truncation)]
+    let now = crate::history::now() as i64;
+    let daily = |hours: i64| crate::clock::local_text(now - hours * 3600, "%-M %-H * * *").unwrap();
+    let mut plan = json!({"name": "Data", "storage": storage, "path": "main", "schedule": daily(7),
+        "paths": [dir.path().join("data").to_string_lossy()]});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    assert_eq!(status, 201);
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    // Its last backup ended six hours ago: the run of seven hours ago.
+    #[allow(clippy::cast_precision_loss)]
+    let ended = (now - 6 * 3600) as f64;
+    let mut row = crate::history::OpRow {
+        kind: "backup".into(),
+        plan: Some(id.clone()),
+        repo: Some(id.clone()),
+        trigger: "schedule".into(),
+        status: "queued".into(),
+        queued: ended - 60.0,
+        ..Default::default()
+    };
+    let op = core.parts.history.add(&row).unwrap();
+    (row.status, row.ended) = ("success".into(), Some(ended));
+    core.parts.history.update(op, &row, None).unwrap();
+    let state = async || {
+        let board = parsed(&call(socket, "GET", "/api/v1/dashboard?days=1", &[], "").await.2);
+        board["plans"][0]["state"].as_str().unwrap().to_string()
+    };
+    assert_eq!(state().await, "ok");
+    // Moved to the time it was four hours ago: today's has gone by, and was never one of its runs.
+    plan["schedule"] = json!(daily(4));
+    let path = format!("/api/v1/plans/{id}");
+    assert_eq!(call(socket, "PUT", &path, &[], &plan.to_string()).await.0, 200);
+    assert_eq!(state().await, "ok");
 }

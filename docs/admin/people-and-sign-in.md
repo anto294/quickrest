@@ -137,8 +137,11 @@ OIDC_ROLES=group:admins=admin; group:ops=operator,restorer; user:anna=viewer; em
 ### Passwords and single sign-on together
 
 - **Passwords log in too** (on by default): both ways work.
-- Off: only the provider logs in. It can be turned off only from a session of the provider
-  (proof that its login works).
+- Off: only the provider logs in. It can be turned off, and stays off with other settings, only
+  for an admin who came in through the provider with that same login (proof that it works) and
+  whom the rules being saved still make an admin. To change the provider's address, client,
+  secret, scopes or certificate later, let passwords log in too, log in through the provider
+  once, then turn them off again.
 - If the provider fails: start QuickRest with `WEBUI_LOCAL_LOGIN=true` to get back in with a
   password.
 - A protected operation asks a person of the provider to sign in there again (a window opens;

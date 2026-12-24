@@ -213,7 +213,8 @@ pub(super) async fn get_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
 /// The answer of a change of single sign-on that could not be made.
 pub(super) fn sso_failed(gateway: &Gateway, err: oidc::SsoError) -> Response {
     match err {
-        oidc::SsoError::Code(code) => error(if code == "sso_from_env" { 409 } else { 400 }, code),
+        oidc::SsoError::Code(code @ ("sso_from_env" | "changed_elsewhere")) => error(409, code),
+        oidc::SsoError::Code(code) => error(400, code),
         oidc::SsoError::Io(err) => {
             (gateway.log)(&format!("ERROR: cannot save {}: {err}", oidc::OIDC_FILE));
             error(500, "save_failed")
@@ -225,8 +226,10 @@ pub(super) fn sso_failed(gateway: &Gateway, err: oidc::SsoError) -> Response {
 //   put_oidc
 // ---------------------------
 /// Set single sign-on (a protected operation). A client secret sent as null keeps the one
-/// saved. Passwords can be turned off only from a session of the provider: proof that its
-/// login works. The sessions of the provider end (its rules may have changed), but the caller's.
+/// saved. Passwords can be off only from a session of the provider, by an admin who came in with
+/// the very login being saved, and whom its rules still make one (Sso::still_in): a mistake in the
+/// address of a new provider, or in a rule, would leave no way in. The sessions of the provider
+/// end (its rules may have changed), but the caller's.
 pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Request) -> Response {
     let (who, address, request) = match admin_request(&gateway, request).await {
         Ok(found) => found,
@@ -238,6 +241,7 @@ pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
         Err(response) => return response,
     };
     let keep_secret = data.get("client_secret").is_none_or(Value::is_null);
+    let read = data.get("rev").and_then(Value::as_str).map(str::to_string);
     let mut data = Value::Object(data);
     if keep_secret {
         data["client_secret"] = json!("");
@@ -245,15 +249,17 @@ pub(super) async fn put_oidc(State(gateway): State<Arc<Gateway>>, request: Reque
     let Ok(settings) = serde_json::from_value::<oidc::Settings>(data) else {
         return error(400, "invalid_document");
     };
-    if !settings.local_login && who.kind != Kind::Sso {
-        return error(409, "sso_untested");
+    if !settings.local_login
+        && let Err(code) = gateway.sso.still_in(&who, &settings, keep_secret)
+    {
+        return error(409, code);
     }
     if let Some(refused) = last_admin(&gateway, None, Some(&settings)) {
         return refused;
     }
     let (issuer, rules, local) = (settings.issuer.clone(), settings.rules.len(), settings.local_login);
     let worker = Arc::clone(&gateway);
-    match tokio::task::spawn_blocking(move || worker.sso.save(settings, keep_secret)).await {
+    match tokio::task::spawn_blocking(move || worker.sso.save(settings, keep_secret, read.as_deref())).await {
         Ok(Ok(())) => {
             let mut ended = vec![Kind::Sso];
             if !gateway.local_login() {

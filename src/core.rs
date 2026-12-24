@@ -17,8 +17,9 @@ use crate::alerts::Notifier;
 use crate::api::{self, Parts};
 use crate::config::Roots;
 use crate::consts::{
-    CACHE_DIR, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR, RCLONE_CONFIG,
-    SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag, env_text,
+    CACHE_DIR, COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR,
+    RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag,
+    env_text,
 };
 use crate::engine::Engine;
 use crate::history::History;
@@ -36,6 +37,13 @@ use crate::vault::Vault;
 pub const MIN_RESTIC: (u32, u32) = (0, 17);
 /// The hours deletions wait when DELETE_DELAY_HOURS is set to something that is not a number.
 pub const FORCED_DELAY_FALLBACK: i64 = 24;
+/// How long after a fault a part of the core starts again (keep).
+const FAULT_WAIT: std::time::Duration = std::time::Duration::from_secs(if cfg!(test) { 0 } else { 60 });
+/// How long the stop waits for a command of the command line that still wants its answer.
+const COMMANDS_STOP: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The command line's socket as it is served: the task, its audit log and its path.
+type Commands = (tokio::task::JoinHandle<std::io::Result<()>>, Arc<api::AuditLog>, PathBuf);
 
 // ---------------------------
 //   Core
@@ -460,10 +468,21 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         // Before the scheduler: the interrupted backups take the first places.
         parts.engine.resume().await;
     }
-    let scheduled = tokio::spawn(Arc::clone(&core.scheduler).run(stop.clone()));
-    let declared = tokio::spawn(follow_declared(Arc::clone(&parts), stop.clone()));
-    let disks = tokio::spawn(Arc::clone(&parts.disks).run(Arc::clone(&parts), stop.clone()));
-    let releases = tokio::spawn(Arc::clone(&parts.updates).run(Arc::clone(&parts.logs), stop.clone()));
+    let kept = |what: &'static str| (what, Arc::clone(&logs), stop.clone());
+    let (with, until) = (Arc::clone(&core.scheduler), stop.clone());
+    let scheduled = tokio::spawn(keep(kept("the scheduler"), move || Arc::clone(&with).run(until.clone())));
+    let (with, until) = (Arc::clone(&parts), stop.clone());
+    let declared = tokio::spawn(keep(kept("the configuration as code"), move || {
+        follow_declared(Arc::clone(&with), until.clone())
+    }));
+    let (with, until) = (Arc::clone(&parts), stop.clone());
+    let disks = tokio::spawn(keep(kept("the watch of the disks"), move || {
+        Arc::clone(&with.disks).run(Arc::clone(&with), until.clone())
+    }));
+    let (with, until) = (Arc::clone(&parts), stop.clone());
+    let releases = tokio::spawn(keep(kept("the look for new releases"), move || {
+        Arc::clone(&with.updates).run(Arc::clone(&with.logs), until.clone())
+    }));
     let mut server = None;
     if let (Some(socket), Some(user), Some(gateway)) = (&core.socket, &core.user, &core.gateway) {
         let listener = UnixListener::bind(socket).map_err(|err| format!("cannot listen on {}: {err}", socket.display()))?;
@@ -472,6 +491,7 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         server = Some((tokio::spawn(api::serve(listener, router, stop.clone())), audit));
         gateway.start();
     }
+    let commands = follow_commands(&core, &stop);
     stop.cancelled().await;
     if let Some(gateway) = &core.gateway {
         gateway.stop().await;
@@ -486,10 +506,68 @@ pub async fn serve(mut core: Core, stop: CancellationToken) -> Result<(), String
         let _ = task.await;
         audit.flush();
     }
+    if let Some((task, audit, path)) = commands {
+        // A command that still waits for an answer (a search) does not hold the stop.
+        let ended = task.abort_handle();
+        if tokio::time::timeout(COMMANDS_STOP, task).await.is_err() {
+            ended.abort();
+        }
+        audit.flush();
+        let _ = std::fs::remove_file(path);
+    }
     if let Some(folder) = core.socket.as_ref().and_then(|s| s.parent()) {
         let _ = std::fs::remove_dir_all(folder);
     }
     Ok(())
+}
+
+// ---------------------------
+//   keep
+// ---------------------------
+/// Run what work makes until it ends, and again when a fault of QuickRest's own ended it: a
+/// scheduler that is gone would start no backup any more while everything else goes on, and
+/// nobody would know. what names it for the log, and stop is the core's.
+async fn keep<W>((what, logs, stop): (&str, Arc<LogBuffer>, CancellationToken), work: impl Fn() -> W)
+where
+    W: Future<Output = ()> + Send + 'static,
+{
+    while let Err(fault) = tokio::spawn(work()).await {
+        logs.add(
+            SOURCE_QUICKREST,
+            &format!("ERROR: a fault in QuickRest ended {what}, it starts again: {fault}"),
+        );
+        tokio::select! {
+            () = stop.cancelled() => return,
+            () = tokio::time::sleep(FAULT_WAIT) => {}
+        }
+    }
+}
+
+// ---------------------------
+//   follow_commands
+// ---------------------------
+/// Answer the command line (cli/) on its own socket until stop: the task, its audit log and the
+/// socket. It needs no gateway, so the commands work where the page cannot start. Where the
+/// socket cannot be made (a CONFIG_DIR on a disk that takes none) the log says so, and the
+/// service goes on without the commands.
+fn follow_commands(core: &Core, stop: &CancellationToken) -> Option<Commands> {
+    let logs = &core.parts.logs;
+    match privsep::command_socket(&core.config_dir) {
+        Ok((listener, path)) => {
+            let (router, audit) = api::command_router(Arc::clone(&core.parts), nix::unistd::geteuid().as_raw());
+            Some((tokio::spawn(api::serve(listener, router, stop.clone())), audit, path))
+        }
+        Err(err) => {
+            logs.add(
+                SOURCE_QUICKREST,
+                &format!(
+                    "No commands from the command line: cannot listen on {}: {err}",
+                    core.config_dir.join(COMMAND_SOCKET).display()
+                ),
+            );
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -497,6 +575,31 @@ mod tests {
     use super::*;
     use crate::restic::tests::fake;
     use std::os::unix::fs::PermissionsExt;
+
+    /// A part of the core that a fault ends starts again, and the log says why; one that ends by
+    /// itself does not.
+    #[tokio::test]
+    async fn a_part_that_breaks_starts_again() {
+        let logs = LogBuffer::new(100, false);
+        let runs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = Arc::clone(&runs);
+        keep(("the scheduler", Arc::clone(&logs), CancellationToken::new()), move || {
+            let run = count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async move { assert!(run >= 2, "fault {run}") }
+        })
+        .await;
+        assert_eq!(runs.load(std::sync::atomic::Ordering::SeqCst), 3);
+        let told: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
+        assert_eq!(told.len(), 2, "{told:?}");
+        assert!(
+            told[1].contains("ended the scheduler") && told[1].contains("fault 1"),
+            "{told:?}"
+        );
+        // A stop does not wait for the next start.
+        let stop = CancellationToken::new();
+        stop.cancel();
+        keep(("the scheduler", logs, stop), || async { panic!("again") }).await;
+    }
 
     /// DELETE_DELAY_HOURS: unset, a number of hours (at most MAX_DELAY_HOURS), or a typo
     /// that keeps deletions waiting FORCED_DELAY_FALLBACK hours.
@@ -566,13 +669,20 @@ mod tests {
         assert_eq!(status, 200);
         let status: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(status["protect"], true);
+        // The command line's own socket, in the configuration's folder: there while it serves.
+        let commands = config.join(COMMAND_SOCKET);
+        let (status, ..) = api::tests::call(&commands, "GET", "/api/v1/status", &[], "").await;
+        assert_eq!(status, 200);
+        let admin = [("x-quickrest-roles", "admin"), ("x-quickrest-reauth", "1")];
+        let (status, ..) = api::tests::call(&commands, "POST", "/api/v1/key/reveal", &admin, "{}").await;
+        assert_eq!(status, 403);
         stop.cancel();
         tokio::time::timeout(std::time::Duration::from_secs(20), task)
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        assert!(!socket.exists());
+        assert!(!socket.exists() && !commands.exists());
         let lines: Vec<String> = logs.since(0).into_iter().map(|l| l.text).collect();
         assert!(lines.iter().any(|l| l.contains("core started")), "{lines:?}");
         let moved = "Storage \"Rest\": the login it showed, in an address or in an option, is kept among its secrets now";

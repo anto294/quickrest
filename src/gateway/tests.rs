@@ -893,6 +893,8 @@ async fn people_and_roles() {
     let (status, _, body) = send(&app, "PUT", "/api/v1/users/anna", &reauth, &change, LAN).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(send(&app, "GET", "/api/v1/status", &as_anna, "", LAN).await.0, 401);
+    // What is not sent stays as it is: the password, and her roles below.
+    assert_eq!(send(&app, "PUT", "/api/v1/users/anna", &reauth, "{}", LAN).await.0, 200);
     let (status, headers, _) = send(
         &app,
         "POST",
@@ -941,6 +943,7 @@ async fn people_and_roles() {
         "AUDIT: Person \"anna\" added (viewer) by \"admin\"",
         "AUDIT: Login by \"anna\"",
         "AUDIT: Person \"anna\" changed: roles now operator; their sessions ended by \"admin\"",
+        "AUDIT: Person \"anna\"; their sessions ended by \"admin\"",
         "AUDIT: Person \"anna\" removed; their sessions ended by \"admin\"",
     ] {
         assert!(lines.iter().any(|l| l.starts_with(wanted)), "{wanted} in {lines:?}");
@@ -1436,8 +1439,57 @@ async fn single_sign_on() {
     let (status, _, body) = send(&app, "GET", &back, &[("cookie", bound.as_str())], "", LAN).await;
     assert_eq!(status, 200);
     assert!(body.contains("sso-done.js"));
+    // The login changed with passwords on, then passwords turned off: this session was opened with
+    // the login of before, and nobody came in with this one.
+    let mut other = settings.clone();
+    other["client_id"] = json!("another");
+    other["local_login"] = json!(true);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &other.to_string(), LAN).await;
+    assert_eq!(status, 200, "{body}");
+    other["local_login"] = json!(false);
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &other.to_string(), LAN).await;
+    assert_eq!((status, body.contains("sso_untested")), (409, true), "{body}");
     let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
     assert_eq!(status, 200, "{body}");
+
+    // The provider is the only way in now: another one, or its client or secret changed, was seen
+    // by nobody to let anyone in, and rules without an admin would leave nobody to change them.
+    for (field, value, code) in [
+        ("issuer", json!("https://id.example.com"), "sso_untested"),
+        ("client_id", json!("another"), "sso_untested"),
+        (
+            "redirect_url",
+            json!("https://other.local/login/oidc/callback"),
+            "sso_untested",
+        ),
+        ("client_secret", json!("another-secret"), "sso_untested"),
+        (
+            "ca",
+            json!(crate::certs::to_pem(&[crate::certs::tests::self_signed("id.local").0])),
+            "sso_untested",
+        ),
+        ("scopes", json!("openid"), "sso_untested"),
+        ("groups_claim", json!("teams"), "sso_no_admin"),
+        ("rules", json!([{"group": "qr-ops", "roles": ["operator"]}]), "sso_no_admin"),
+        ("rules", json!([{"group": "qr-admin", "roles": ["admin"]}]), "sso_no_admin"),
+    ] {
+        let mut wrong = settings.clone();
+        wrong["client_secret"] = Value::Null;
+        wrong[field] = value;
+        let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &wrong.to_string(), LAN).await;
+        assert_eq!((status, body.contains(code)), (409, true), "{field}: {body}");
+    }
+    settings["name"] = json!("Our people");
+    settings["client_secret"] = Value::Null;
+    // Settings read before others were saved do not bring back the rules of then.
+    settings["rev"] = json!("0011223344556677");
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+    assert_eq!((status, body.contains("changed_elsewhere")), (409, true), "{body}");
+    let (_, _, body) = send(&app, "GET", "/api/v1/oidc", &as_boss, "", LAN).await;
+    settings["rev"] = serde_json::from_str::<Value>(&body).unwrap()["settings"]["rev"].clone();
+    assert!(settings["rev"].is_string());
+    let (status, _, body) = send(&app, "PUT", "/api/v1/oidc", &as_boss, &settings.to_string(), LAN).await;
+    assert_eq!((status, body.contains("Our people")), (200, true), "{body}");
 
     // Passwords are off: the main account's session ended, and its password no longer logs in.
     assert!(!gateway.local_login());

@@ -192,7 +192,9 @@ function repoKeyDialog(repo) {
     await refresh();
   }, "", "key");
   const reveal = button(t("action.reveal_key"), async () => {
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/key/reveal", { repo: repo.id }, box.headers());
+    if (!still(answer)) return;
     if (!answer.ok) error.textContent = errorText(answer.data);
     else showKey(answer.data.key);
   }, "secondary", "eye");
@@ -278,7 +280,9 @@ function kitDownload(kit) {
 // Show the recovery kit (after the password), and confirm it was saved.
 function showRecoveryKit() {
   withReauth(t("kit.title"), t("kit.reauth"), t("action.show_kit"), async (headers) => {
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/recovery-kit", undefined, headers);
+    if (!still(answer)) return "";
     if (!answer.ok) return errorText(answer.data);
     const kit = answer.data;
     const sheet = el("div", { class: "kit-sheet" },
@@ -321,7 +325,7 @@ function showRecoveryKit() {
 // ---------------------------
 
 // The whole document of the settings with changes over those in force, so that nothing
-// falls back to its default.
+// falls back to its default, and the revision they were read at (rev).
 function settingsBody(changes) {
   const s = STATE.config.settings;
   return {
@@ -330,13 +334,27 @@ function settingsBody(changes) {
     email_user: s.email_user || "", email_from: s.email_from || "", email_to: s.email_to || [],
     state_copy_schedule: s.state_copy_schedule ?? "15 0 * * *", state_copies: s.state_copies ?? 14, ui_mode: s.ui_mode || "",
     summary_schedule: s.summary_schedule ?? SUMMARY_DEFAULT, delete_delay: s.delete_delay ?? 0,
+    rev: s.rev,
     ...changes,
   };
 }
 
-// Save settings: the whole document (settingsBody).
-async function saveSettings(changes, root, error) {
-  const answer = await api("PUT", "/api/v1/settings", settingsBody(changes));
+// Send changes of the settings: the answer. Settings changed elsewhere since this page read them
+// are read again first, once, and kept. drawn: those the form showed; when one of its own fields
+// is another now, nothing is sent: what was typed over would be lost without a word.
+async function putSettings(changes, drawn, headers = {}) {
+  const theirs = () => Object.keys(changes).some((key) => JSON.stringify(STATE.config.settings[key]) !== JSON.stringify(drawn[key]));
+  for (let again = false; ; again = true) {
+    if (theirs()) return { ok: false, status: 409, data: { error: "changed_elsewhere", problems: [] } };
+    const answer = await api("PUT", "/api/v1/settings", settingsBody(changes), headers);
+    if (again || answer.ok || answer.data.error !== "changed_elsewhere") return answer;
+    if (!(await loadConfig())) return answer;
+  }
+}
+
+// Save settings: the whole document (settingsBody). drawn: those the form showed (putSettings).
+async function saveSettings(changes, root, error, drawn = STATE.config.settings) {
+  const answer = await putSettings(changes, drawn);
   if (!answer.ok) {
     showProblems(root, answer.data, error);
     return false;
@@ -438,7 +456,7 @@ function notificationsPane(pane) {
     } else {
       changes.notify_url = url.value_();
     }
-    return saveSettings(changes, root, error);
+    return saveSettings(changes, root, error, s);
   };
   root.append(
     settingGroup("bell", t("settings.notify_where"), el("div", { class: "setting-block stack" },
@@ -518,16 +536,16 @@ function generalPane(pane) {
   const error = el("p", { class: "error", role: "alert" });
   const root = el("div", { class: "stack" });
   const concurrent = select(counts, s.max_concurrent, { onchange: async (e) => {
-    if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error)) toast(t("message.saved"), "ok");
+    if (await saveSettings({ max_concurrent: Number(e.target.value) }, root, error, s)) toast(t("message.saved"), "ok");
   } });
   const instance = textInput(s.instance_name || "", { maxlength: 60, placeholder: STATE.config.host || "" });
   const saveName = async () => {
     if (instance.value.trim() === (s.instance_name || "")) return;
-    if (await saveSettings({ instance_name: instance.value.trim() }, root, error)) toast(t("message.saved"), "ok");
+    if (await saveSettings({ instance_name: instance.value.trim() }, root, error, s)) toast(t("message.saved"), "ok");
   };
   instance.addEventListener("change", saveName);
   const mode = select([["basic", t("mode.basic")], ["advanced", t("mode.advanced")]], advancedMode() ? "advanced" : "basic", { onchange: async (e) => {
-    if (await saveSettings({ ui_mode: e.target.value }, root, error)) toast(t("message.saved"), "ok");
+    if (await saveSettings({ ui_mode: e.target.value }, root, error, s)) toast(t("message.saved"), "ok");
   } });
   const advanced = advancedMode();
   // A part of advanced mode is false in basic mode: left out.
@@ -643,7 +661,9 @@ function securityPane(pane) {
   const totpAction = auth.totp
     ? button(t("action.totp_off"), () => openDialog(t("security.totp"), confirmBox(false)), "secondary small")
     : button(t("action.totp_begin"), async () => {
+      const still = stillHere();
       const answer = await api("POST", "/api/v1/auth/totp", {});
+      if (!still(answer)) return;
       if (!answer.ok) {
         toast(errorText(answer.data), "error");
         return;
@@ -740,7 +760,9 @@ function keysPane(pane) {
     ? el("span", { class: "state ok" }, icon("check"), t("key.set"))
     : el("span", { class: "state late", text: t("key.not_set") });
   const reveal = set ? button(t("action.reveal_key"), () => withReauth(t("key.global_title"), "", t("action.reveal_key"), async (headers) => {
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/key/reveal", {}, headers);
+    if (!still(answer)) return "";
     if (!answer.ok) return errorText(answer.data);
     showKey(answer.data.key);
     return "";
@@ -789,7 +811,9 @@ function exportState(copy = null) {
   const intro = el("div", { class: "stack" }, el("p", { class: "muted", text: t("selfbackup.export_help") }), passphrase);
   withReauth(t("selfbackup.export_title"), intro, t("action.export_state"), async (headers) => {
     if (!passphrase.value()) return t("selfbackup.passphrase_differs");
+    const still = stillHere();
     const answer = await api("POST", "/api/v1/state/export", { passphrase: passphrase.value(), copy: copy && copy.name }, headers);
+    if (!still(answer)) return "";
     if (!answer.ok) return errorText(answer.data);
     openDialog(t("selfbackup.export_title"), el("div", { class: "stack" },
       banner("warning", t("selfbackup.export_keep")),
@@ -900,7 +924,7 @@ function copiesDialog(done) {
       return;
     }
     save.disabled = true;
-    const saved = await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, body, error);
+    const saved = await saveSettings({ state_copy_schedule: schedule.value(), state_copies: Number(keep.value) }, body, error, s);
     save.disabled = false;
     if (!saved) return;
     closeDialog();
@@ -1132,6 +1156,7 @@ function addPersonDialog(redraw) {
 // Change a person: roles, a new password, the second factor removed (a lost phone).
 function changePersonDialog(person, redraw) {
   const roles = rolesPicker(person.roles);
+  const shown = roles.value();
   const password = el("input", { type: "password", autocomplete: "new-password", placeholder: t("people.password_keep") });
   const totpOff = person.totp ? toggle(t("people.totp_off"), false, t("people.totp_off_help")) : null;
   const box = reauthBox();
@@ -1143,7 +1168,10 @@ function changePersonDialog(person, redraw) {
     el("p", { class: "muted small", text: t("people.sessions_end") }),
     box, error,
     el("div", { class: "actions" }, button(t("action.cancel"), closeDialog, "secondary"), button(t("action.save"), async () => {
-      const body = { roles: roles.value() };
+      // The roles only when they were changed here: those given elsewhere since this page was
+      // read, or taken away, are not brought back by a new password.
+      const chosen = roles.value();
+      const body = chosen.join() === shown.join() ? {} : { roles: chosen };
       if (password.value) body.password = password.value;
       if (totpOff && totpOff.input.checked) body.totp_off = true;
       const answer = await api("PUT", `/api/v1/users/${encodeURIComponent(person.name)}`, body, box.headers());
@@ -1429,6 +1457,8 @@ function ssoDialog(status, redraw) {
   const error = el("p", { class: "error", role: "alert" });
   const save = button(t("action.save"), async () => {
     const body = {
+      // As this dialog read them: rules changed elsewhere since do not come back.
+      rev: s.rev,
       name: name.value.trim(), issuer: issuer.value.trim(), client_id: clientId.value.trim(),
       client_secret: secret.value ? secret.value : noSecret && noSecret.input.checked ? "" : null,
       redirect_url: redirect.value.trim(), scopes: scopes.value.trim(), username_claim: userClaim.value.trim(),
@@ -1440,6 +1470,8 @@ function ssoDialog(status, redraw) {
     save.disabled = false;
     if (!answer.ok) {
       error.textContent = errorText(answer.data);
+      // What it is now, for when this is opened again.
+      if (answer.data.error === "changed_elsewhere") redraw();
       return;
     }
     closeDialog();

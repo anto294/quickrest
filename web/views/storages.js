@@ -299,6 +299,8 @@ function storageForm(kind, existing, onsaved) {
       wake_wait: Number(wakeWait.value) || 120,
       secrets: {},
     };
+    // As this form read it: a change made elsewhere since is not undone.
+    if (existing) documentToSend.rev = existing.rev;
     if (certs) documentToSend.ca_cert = certs.value();
     if (appendOnly) documentToSend.append_only = appendOnly.input.checked;
     if (maintenance) documentToSend.maintenance_location = maintenance.value.trim();
@@ -325,12 +327,15 @@ function storageForm(kind, existing, onsaved) {
     save.disabled = true;
     errorBox.textContent = "";
     const answer = await api(existing ? "PUT" : "POST", existing ? `/api/v1/storages/${existing.id}` : "/api/v1/storages", documentToSend);
-    save.disabled = false;
     if (!answer.ok) {
+      save.disabled = false;
       showProblems(root, answer.data, errorBox);
+      if (answer.data.error === "changed_elsewhere") await loadConfig();
       return;
     }
-    onsaved(answer.data);
+    // Busy until the form gives way to what comes next: pressed again while the page reads what
+    // was saved, it would make a second storage.
+    await onsaved(answer.data);
   }, "", "check");
   root.append(errorBox, el("div", { class: "actions sticky" }, button(t("action.cancel"), leavePanel, "secondary"), save));
   return root;
@@ -706,8 +711,10 @@ async function newStoragePanel() {
 }
 
 // Change a storage in the side panel.
-async function editStoragePanel(storage) {
+async function editStoragePanel(shown) {
   await loadProviders();
+  // As it is now: the page that offers this may have been drawn before it changed.
+  const storage = storageOf(shown.id) || shown;
   const kind = kindOf(storage);
   const body = el("div");
   if (fromFile("storages", storage.name)) body.append(fromFileBanner("storage"));
@@ -747,6 +754,8 @@ async function deleteStorage(storage) {
 VIEWS.storages = async (view) => {
   setHeader(t("nav.storages"), null, can("admin") ? button(t("action.add_storage"), () => go("storages/new"), "", "plus") : null);
   await loadProviders();
+  // Another page was drawn meanwhile, and the address is that page's.
+  if (!view.isConnected) return;
   const storages = STATE.config.storages;
   const sizes = (STATE.board && STATE.board.sizes) || {};
   if (!storages.length) {

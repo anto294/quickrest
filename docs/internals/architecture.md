@@ -10,13 +10,14 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 
 - **`quickrest`** starts the **core** as root. The core loads the configuration and the secrets, starts the scheduler, opens a Unix socket that only `WEBUI_USER` can open, and starts the gateway as that user. If the gateway dies it is started again after a growing delay.
 - **`quickrest gateway`** runs the **gateway**. Its middleware, in order: the client's real address (`WEBUI_TRUSTED_PROXIES`) → network filter (`WEBUI_ALLOW`) → host check (`WEBUI_HOSTS`) → security headers → HTTPS redirect (`FORCE_HTTPS`) → authentication → CSRF check. What passes is forwarded to the core, with the user of the session and their roles in headers the core trusts only from its socket; the core checks the roles against the route the request matched (`roles.rs`), and a route not listed there is for admins only.
-- **`quickrest --version`** prints the version.
+- **`quickrest status`**, **`quickrest backup PLAN`** and the other commands (`cli/`) are requests to the core that runs, on a second Unix socket (`cli.sock` in `CONFIG_DIR`) that only the user the core runs as can open. It serves the same API; the core gives every request there the roles operator and restorer, whatever its headers say. See [decisions.md](decisions.md#the-command-line-asks-the-service-on-a-socket-of-its-own).
 
 ## Modules (`src/`)
 
 | Module | Role |
 |---|---|
-| `main.rs` | Entry point: core, gateway or version |
+| `main.rs` | Entry point: core, gateway, a command |
+| `cli/` | The command line: the commands and their options (`table.rs`); what each asks, the exit codes and the wait for an operation (`mod.rs`); the answers as text (`show.rs`) |
 | `core.rs`, `privsep.rs` | Core start-up, socket, gateway process and its environment |
 | `gateway/`, `auth.rs`, `totp.rs`, `qr.rs`, `tls.rs` | Port, login, the people and their sessions, TOTP and the QR code of its setup, TLS (rustls); in `gateway/`, the filters and the router (`mod.rs`), logging in (`login.rs`), people and tokens (`people.rs`), single sign-on (`sso.rs`), four eyes (`four_eyes.rs`) |
 | `approvals.rs` | Four-eyes approval: requests for approval of protected operations, kept in the gateway's memory and bound to their body's hash |

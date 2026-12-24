@@ -4,8 +4,8 @@
 //! with an environment built from scratch, no stdin, and in a session of its own: it can
 //! never reach a terminal the core was started from (TIOCSTI into a root shell), and a hook
 //! can be stopped with its whole process group. A child dropped while it runs (a download
-//! whose browser went away) gets SIGINT, then SIGKILL after STOP_TIMEOUT_S: restic removes
-//! its lock on SIGINT.
+//! whose browser went away) gets SIGINT, then SIGKILL after STOP_TIMEOUT_S, and what it still
+//! writes is read meanwhile: restic removes its lock on SIGINT.
 //!
 //! LogBuffer keeps the last lines of every part of the core for the Logs tab, and echoes
 //! them to stdout (and to LOG_FILE, when set) from a thread of its own, so a stdout or a
@@ -14,6 +14,7 @@
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::io::Write as _;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _};
 use std::path::PathBuf;
 use std::process::ExitStatus;
@@ -217,11 +218,18 @@ impl LogBuffer {
     }
 
     /// The buffer of the core: LOG_BUFFER_LINES lines, echoed to stdout and to file, if any.
+    ///
+    /// Its lines are numbered from the milliseconds of the clock, not from 0: who follows the log
+    /// asks for what is newer than the last line it has, and the lines of a core that started
+    /// again are newer than those of the one before.
     pub fn standard(file: Option<PathBuf>) -> Arc<Self> {
-        Self::with_file(LOG_BUFFER_LINES, true, file)
+        let logs = Self::with_file(LOG_BUFFER_LINES, true, file);
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        lock(&logs.inner).1 = since.map_or(0, |since| u64::try_from(since.as_millis()).unwrap_or(0));
+        logs
     }
 
-    /// Number of the newest line, 0 before the first.
+    /// Number of the newest line; before the first, the one the numbers start after.
     pub fn last_seq(&self) -> u64 {
         lock(&self.inner).1
     }
@@ -314,9 +322,16 @@ pub fn new_session_at(command: &mut Command, low: bool) -> &mut Command {
 //   Running
 // ---------------------------
 /// A running child that is stopped when dropped: SIGINT (to its process group), then SIGKILL after STOP_TIMEOUT_S.
+///
+/// What it writes is read, and thrown away, until it has ended: who stops it reads no more, and
+/// may be gone with its ends of the pipes. A child that writes to a pipe nobody holds is killed
+/// by that (restic then leaves its lock in the repository, and the next prune or check waits for
+/// it), and one that writes to a full one may wait there until the SIGKILL.
 pub struct Running {
     /// The child, until it was waited for or handed to the reaper.
     child: Option<Child>,
+    /// The ends its output is read from, held here too.
+    pipes: Vec<OwnedFd>,
 }
 
 // ---------------------------
@@ -325,7 +340,14 @@ pub struct Running {
 impl Running {
     /// Watch a child started by new_session.
     pub fn new(child: Child) -> Self {
-        Self { child: Some(child) }
+        let stdout = child.stdout.as_ref().map(AsFd::as_fd);
+        let stderr = child.stderr.as_ref().map(AsFd::as_fd);
+        let held = |pipe: BorrowedFd<'_>| pipe.try_clone_to_owned().ok();
+        let pipes = [stdout, stderr].into_iter().flatten().filter_map(held).collect();
+        Self {
+            child: Some(child),
+            pipes,
+        }
     }
 
     /// The child.
@@ -343,7 +365,7 @@ impl Running {
     /// Stop the child (signal to its group, SIGKILL after the timeout) and wait for it.
     pub async fn stop(&mut self, signal: Signal) -> Option<ExitStatus> {
         let mut child = self.child.take()?;
-        stop_child(&mut child, signal, Duration::from_secs(STOP_TIMEOUT_S)).await
+        stop_reading(&mut child, signal, std::mem::take(&mut self.pipes)).await
     }
 }
 
@@ -357,13 +379,32 @@ impl Drop for Running {
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
+        let pipes = std::mem::take(&mut self.pipes);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             handle.spawn(async move {
-                stop_child(&mut child, Signal::SIGINT, Duration::from_secs(STOP_TIMEOUT_S)).await;
+                stop_reading(&mut child, Signal::SIGINT, pipes).await;
             });
         } else if let Some(pid) = child.id() {
             let _ = killpg(Pid::from_raw(i32::try_from(pid).unwrap_or(0)), Signal::SIGKILL);
         }
+    }
+}
+
+// ---------------------------
+//   stop_reading
+// ---------------------------
+/// stop_child within STOP_TIMEOUT_S, what the child writes meanwhile read and thrown away.
+async fn stop_reading(child: &mut Child, signal: Signal, pipes: Vec<OwnedFd>) -> Option<ExitStatus> {
+    let read = futures_util::future::join_all(pipes.into_iter().map(|pipe| async move {
+        if let Ok(mut pipe) = tokio::net::unix::pipe::Receiver::from_owned_fd(pipe) {
+            let _ = tokio::io::copy(&mut pipe, &mut tokio::io::sink()).await;
+        }
+    }));
+    let mut stopped = std::pin::pin!(stop_child(child, signal, Duration::from_secs(STOP_TIMEOUT_S)));
+    tokio::select! {
+        // A child of the child may hold the pipes for longer: its end is not waited for.
+        status = &mut stopped => status,
+        _ = read => stopped.await,
     }
 }
 
@@ -739,6 +780,43 @@ mod tests {
         assert!(read_end(&said[..], 0).await.is_empty() && read_start(&said[..], 0).await.is_empty());
     }
 
+    /// A child that is stopped ends as it wants to, however much it still writes: with its reader
+    /// gone, or there and reading no more.
+    #[tokio::test]
+    async fn a_child_that_writes_ends_well_when_stopped() {
+        // As restic, whose own process writes: printf is the shell itself. At the signal it goes on
+        // writing for a while, and then cleans up.
+        let script = r#"
+            trap 'i=0; while [ $i -lt 3000 ]; do printf %0100d 0; i=$((i+1)); done; : > "$0"; exit 130' INT
+            while :; do printf %0100d 0; done"#;
+        for gone in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let cleaned = dir.path().join("cleaned");
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", script]).arg(&cleaned);
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            let mut running = Running::new(new_session(&mut command).spawn().unwrap());
+            let mut stdout = running.child().stdout.take().unwrap();
+            assert_eq!(stdout.read(&mut [0; 100]).await.unwrap(), 100);
+            if gone {
+                drop(stdout);
+                drop(running);
+            } else {
+                let stopped = tokio::time::timeout(Duration::from_secs(10), running.stop(Signal::SIGINT));
+                assert_eq!(stopped.await.expect("in time").unwrap().code(), Some(130));
+            }
+            for _ in 0..500 {
+                if cleaned.exists() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(cleaned.exists(), "gone: {gone}");
+        }
+    }
+
     #[test]
     fn the_buffer_keeps_the_last_lines() {
         let logs = LogBuffer::new(3, false);
@@ -765,6 +843,22 @@ mod tests {
         logs.add(crate::consts::SOURCE_AUDIT, "PUT /x: 200 ");
         let got: Vec<String> = sent.try_iter().map(|line| line.text).collect();
         assert_eq!(got, vec!["PUT /x: 200"]);
+    }
+
+    /// Who follows the log of a core that starts again misses no line of the new one.
+    #[test]
+    fn the_numbers_of_the_lines_go_on_after_a_restart() {
+        let before = LogBuffer::standard(None);
+        for n in 0..5 {
+            before.add("x", &format!("line {n}"));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let after = LogBuffer::standard(None);
+        after.add("x", "started again");
+        let newer: Vec<String> = after.since(before.last_seq()).into_iter().map(|l| l.text).collect();
+        assert_eq!(newer, ["started again"]);
+        // A page reads the number as JavaScript does: whole up to 2^53.
+        assert!(after.last_seq() < 1 << 53);
     }
 
     #[test]
