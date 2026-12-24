@@ -1880,6 +1880,25 @@ for (const how of ["the button", "Enter"]) {
   });
 }
 
+test("the cursor of the login is where one starts from, and stays where it is put", async ({ page }) => {
+  /** The field with the cursor, once the page has been drawn again a few times. */
+  const cursor = () => page.evaluate(async () => {
+    for (let frame = 0; frame < 5; frame++) await new Promise((drawn) => requestAnimationFrame(drawn));
+    return document.activeElement?.getAttribute("name");
+  });
+  // Reached from another page of the same tab, as when a session ends.
+  await page.goto("/login");
+  await page.goto("/");
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("name"))).toBe("username");
+  await page.getByLabel("Password", { exact: true }).focus();
+  expect(await cursor()).toBe("password");
+  // The first setup starts from the code of the log.
+  await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
+  await page.goto("/");
+  await expect(page.getByLabel("Setup code")).toBeVisible();
+  expect(await cursor()).toBe("code");
+});
+
 test("what was typed before the page asks for the first setup is not sent", async ({ page }) => {
   /** @type {string[]} */
   const sent = [];
