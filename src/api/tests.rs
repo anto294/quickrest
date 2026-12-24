@@ -108,6 +108,17 @@ pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, de
     Core { socket, parts, stop }
 }
 
+impl Turns {
+    /// Cut a preview and a dry run after less than their time, for a test that waits for it. The
+    /// others have the whole of it: on a busy machine what they start, at the lowest priority, may
+    /// take long to begin.
+    fn shorten(&self, most: Duration) {
+        for turn in [&self.preview, &self.dry_run] {
+            turn.less.set(most).expect("once for each core");
+        }
+    }
+}
+
 /// The JSON of a body.
 fn parsed(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or(Value::Null)
@@ -1790,6 +1801,7 @@ async fn dry_run_of_a_plan() {
         (409, json!("path_outside_roots"))
     );
     // Out of time: what was counted until then; one at a time.
+    core.parts.turns.shorten(Duration::from_secs(10));
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [at("docs")]}).to_string();
     let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
@@ -2802,6 +2814,7 @@ async fn changes_do_not_need_who_asked() {
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{}/test", plans[0]), &[], "").await;
     assert_eq!(parsed(&body)["state"], "ok");
     // A dry run left halfway: the next one finds the place free.
+    core.parts.turns.shorten(Duration::from_secs(3));
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [data]}).to_string();
     let dry = "/api/v1/plans/dry-run";
@@ -3714,6 +3727,7 @@ async fn previews_and_dry_runs_take_turns() {
         let path = format!("/api/v1/plans/{}/run", plan.id);
         assert_eq!(call(&core.socket, "POST", &path, &[], "").await.0, 202);
         idle(&core).await;
+        core.parts.turns.shorten(Duration::from_secs(3));
         std::fs::write(dir.path().join("scan-slow"), "").unwrap();
         std::fs::write(dir.path().join("preview-slow"), "").unwrap();
         let preview = json!({"snapshot": "latest", "paths": plan.paths, "into": "in_place", "existing": "replace"});

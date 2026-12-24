@@ -6,10 +6,10 @@ use super::{
     ADOPT, App, Arc, AsyncReadExt, Body, Bytes, CONFIG_TAG, CancellationToken, DOWNLOAD_CHUNK, DUMP, EXIT_OK, FIND_BATCH,
     FIND_PATTERN_MAX, FIND_TIME, FORGET, FORGET_MAX, HEADER_CLIENT, HEADER_REAUTH, HEADER_USER, HashMap, HeaderMap,
     HeaderValue, IntoResponse, Json, LS_LIMIT, MAINTAIN, MAX_LOGIN_VALUE, Method, NON_ALPHANUMERIC, PIN, PIN_TAG,
-    PLAN_TAG_PREFIX, PREVIEW_TIME, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT,
-    SOURCE_QUICKREST, State, Value, append_only, blocking, clean_path, code_of, error, header, header_name, header_text,
-    history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
-    snapshot_id, submit, utf8_percent_encode,
+    PLAN_TAG_PREFIX, Parts, Path, Query, RESTORE, Response, SNAPSHOT_LIST_MAX_AGE, SOURCE_AUDIT, SOURCE_QUICKREST, State,
+    Value, append_only, blocking, clean_path, code_of, error, header, header_name, header_text, history, json, latest_filter,
+    paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error, snapshot_id, submit,
+    utf8_percent_encode,
 };
 use crate::deletions::SHORT_ID;
 use crate::restoring::{self, Request};
@@ -561,7 +561,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         Ok(target) => target,
         Err(response) => return response,
     };
-    let Ok(_one) = parts.turns.preview.try_acquire() else {
+    let Ok(_one) = parts.turns.preview.place.try_acquire() else {
         return error(409, "preview_busy");
     };
     let config = parts.store.config();
@@ -576,7 +576,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         Ok(shared) => shared,
         Err(busy) => return busy,
     };
-    let deadline = tokio::time::Instant::now() + PREVIEW_TIME;
+    let deadline = tokio::time::Instant::now() + parts.turns.preview.most();
     let mut seen = Preview::default();
     let mut partial = false;
     let mut spared_all: Vec<String> = Vec::new();
