@@ -8,6 +8,8 @@
 //! What a command prints goes through Console, which writes by escape whatever could act on the
 //! terminal: the names of files come from the backups, and who made a file chose its name.
 
+mod fields;
+mod items;
 mod show;
 mod table;
 #[cfg(test)]
@@ -24,6 +26,7 @@ use hyper::body::Incoming;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use self::fields::Kind;
 use self::show::{Names, clean, text};
 use self::table::{
     ALL, Asked, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT,
@@ -117,7 +120,12 @@ pub struct Console<'a> {
     shown: bool,
     /// Who reads out.
     reader: Reader,
+    /// Reads the standard input to its end; else why not.
+    input: Input,
 }
+
+/// What reads the standard input for a command that takes a value from there.
+type Input = fn() -> Result<String, String>;
 
 // ---------------------------
 //   Console impl
@@ -132,7 +140,25 @@ impl<'a> Console<'a> {
             screen: false,
             shown: false,
             reader: Reader::There,
+            input: || Err("there is no standard input to read".into()),
         }
+    }
+
+    /// Say what reads the standard input.
+    #[must_use]
+    pub fn reading(mut self, input: Input) -> Self {
+        self.input = input;
+        self
+    }
+
+    /// The standard input, to its end. In a thread of its own, which Ctrl+C does not wait for.
+    async fn read_input(&self) -> Result<String, String> {
+        let (input, (done, read)) = (self.input, tokio::sync::oneshot::channel());
+        std::thread::spawn(move || done.send(input()));
+        let text = read
+            .await
+            .unwrap_or_else(|_| Err("the standard input cannot be read".into()))?;
+        Ok(fields::one_text(text))
     }
 
     /// Say whether out is a terminal.
@@ -605,6 +631,14 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
             }
         }
         CONFIG_APPLY => return config_apply(asked, service, console, stop).await,
+        "plan" => return items::one(Kind::Plan, asked, service, console).await,
+        "storage" => return items::one(Kind::Storage, asked, service, console).await,
+        "add-plan" => return items::add(Kind::Plan, asked, service, console, stop).await,
+        "add-storage" => return items::add(Kind::Storage, asked, service, console, stop).await,
+        "change-plan" => return items::change(Kind::Plan, asked, service, console, stop).await,
+        "change-storage" => return items::change(Kind::Storage, asked, service, console, stop).await,
+        "delete-plan" => return items::delete(Kind::Plan, asked, service, console).await,
+        "delete-storage" => return items::delete(Kind::Storage, asked, service, console).await,
         "keep" => return keep(asked, service, console).await,
         "diff" => return diff(asked, service, console).await,
         "cat" => return cat(asked, service, console).await,

@@ -40,7 +40,7 @@ pub const VERSION: i64 = 1;
 /// The largest file read.
 const MAX_FILE: u64 = 1024 * 1024;
 /// The largest file of a secret.
-const MAX_SECRET_FILE: u64 = 64 * 1024;
+pub const MAX_SECRET_FILE: u64 = 64 * 1024;
 /// The keys of the file's top.
 const TOP_KEYS: [&str; 6] = ["version", "mode", "settings", "global_key", "storages", "plans"];
 /// The secrets among the settings.
@@ -1507,6 +1507,14 @@ mod tests {
         assert_eq!(review.storages, ["Backup disk", "Offsite NAS"]);
         assert_eq!(review.plans, ["Documents"]);
         assert!(review.steps.iter().any(|s| matches!(s, Step::GlobalKey(_))));
+        // Its plan is looked after: what a file leaves out of these is never done.
+        let plan = review.steps.iter().find_map(|step| match step {
+            Step::Plan { data, .. } => Some(data),
+            _ => None,
+        });
+        for field in ["schedule", "prune_schedule", "check_schedule"] {
+            assert!(plan.unwrap()[field].as_str().is_some_and(|cron| !cron.is_empty()), "{field}");
+        }
     }
 
     /// The export of a configuration reads back to no change, with its storages named.

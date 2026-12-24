@@ -1,9 +1,9 @@
 # Command line
 
 QuickRest is one binary: the same `quickrest` program runs the service and answers commands on
-the machine. The commands look, back up, find, restore and maintain, pause a plan and apply a
-file of [configuration as code](../admin/config-as-code.md); plans, storages, people and keys are
-managed with such a file, in the page or through the [HTTP API](api.md).
+the machine. The commands look, back up, find, restore and maintain, and manage plans and
+storages: one at a time, or from a file of [configuration as code](../admin/config-as-code.md).
+People, keys and the rest are managed in the page or through the [HTTP API](api.md).
 
 ```bash
 sudo quickrest status                 # how it goes, and what needs a look
@@ -69,6 +69,72 @@ plan that the configuration as code names is paused in the file (`enabled: false
 | `quickrest keep ID...` | keeps snapshots that wait to be deleted, by the ID `quickrest deletions` shows; `--all` keeps every one |
 | `quickrest prune PLAN` | frees the space of forgotten snapshots |
 | `quickrest unlock PLAN` | removes the locks that a run that did not end left in the repository |
+
+### Plans and storages
+
+| Command | Does |
+|---|---|
+| `quickrest plan PLAN`, `quickrest storage STORAGE` | shows its fields, a `FIELD=VALUE` a line; with `--all` also those that are as in a new one. Of the secrets, only the names |
+| `quickrest add-storage NAME FIELD=VALUE...` | makes a storage, and tests it |
+| `quickrest add-plan NAME FIELD=VALUE...` | makes a plan, and its repository |
+| `quickrest change-plan PLAN FIELD=VALUE...`, `quickrest change-storage STORAGE FIELD=VALUE...` | changes the fields written, and nothing else |
+| `quickrest delete-plan PLAN`, `quickrest delete-storage STORAGE` | says what would go and what would stay, and does it only with `--yes`. The backups stay |
+
+```bash
+sudo quickrest add-storage "Backup disk" location=/srv/backup
+sudo quickrest add-plan Documents paths=/srv/documents
+sudo quickrest change-plan Documents schedule="0 4 * * *" paths+=/srv/scans
+sudo quickrest delete-plan Documents
+```
+
+- **A new plan is as the page proposes it**, but for what is written: every night at three; 7
+  daily, 4 weekly and 12 monthly snapshots kept; its repository pruned and a restore tested every
+  week, and checked every month. It goes on the storage there is when there is only one, in a
+  folder named after the plan. The [global key](../getting-started/concepts.md#keys) must be set.
+- **The fields** have the names of the page's documents, as in the
+  [configuration as code](../admin/config-as-code.md#the-file): `quickrest plan PLAN --all` shows
+  them. One badly written is refused, with the one it may be.
+- **A list** (`paths`, `excludes`, `iexcludes`, `tags`, `replicas`) is written once for each of its
+  own: `paths=/a paths=/b`. `FIELD+=VALUE` adds one to those there are, `FIELD-=VALUE` takes one
+  away, and `FIELD=` empties it.
+- **`storage`** and **`source`** take the name of a storage, or its ID. A copy in `replicas` is
+  `STORAGE`, or `STORAGE:FOLDER` for a folder not named as the plan's.
+- **Yes or no** is written `yes` or `no`; a schedule is a cron expression, in quotes.
+- **A storage** is a folder of this machine (`location=/folder`), a REST server
+  (`location=https://...`) or one of rclone's kinds (`kind=sftp`), whose options have rclone's
+  names: `options.host=nas.example.com`.
+- Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3.
+
+**A secret is never written on the line of a command**: every user of the machine can read that
+line while the command runs, and the shell keeps it. It is refused there, also in an address
+(`https://user:password@...`), and is taken from a file or from another program:
+
+```bash
+sudo quickrest add-storage Cloud kind=b2 options.account=0012ab secrets.key=@/root/b2-key
+systemd-ask-password | sudo quickrest change-storage Cloud secrets.key=@-
+```
+
+`ca_cert` may be taken from a file too. The password of a plan's database is `db_password`, the
+address of its health check `healthcheck_url`. `secrets.key=` removes one; a file with nothing in
+it, or a program that gave nothing, is refused, so that no secret is lost for it.
+
+**An SFTP server** is trusted by its key. `options.host_keys` takes what `ssh-keyscan` prints:
+
+```bash
+ssh-keyscan nas.example.com > nas.keys
+ssh-keygen -lf nas.keys
+sudo quickrest add-storage NAS kind=sftp options.host=nas.example.com options.user=backup \
+    options.host_keys=@nas.keys secrets.pass=@/root/nas-password
+```
+
+Before the last command, compare the fingerprints that the second one prints with the
+[server's own](../guide/storages.md#sftp-the-servers-host-key). For another port, `ssh-keyscan -p 2222`
+and `options.port=2222`.
+
+What stays out: keeping fewer snapshots than a plan does now is refused, since the page asks the
+password for it; the page does it, or a file with `quickrest config apply`. A plan or a storage
+that the file of `CONFIG_AS_CODE` names is changed in that file. A storage that plans use cannot be
+deleted.
 
 ### Options of more than one command
 
@@ -145,10 +211,10 @@ use [the metrics](integrations.md) or the notifications.
 ### What a command may not do
 
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
-command. Of what an administrator manages they do two things more: pause a plan and let it run
-again, and apply a file of configuration as code. Whatever the page asks the password again for
-stays there: showing or changing keys, the recovery kit, deleting or unpinning snapshots,
-restoring over files. What a command starts, stops, changes or takes out of a backup (`cat`) is in
+command. Of what an administrator manages they do three things more: make, change and delete plans
+and storages, pause a plan and let it run again, and apply a file of configuration as code.
+Whatever the page asks the password again for stays there: showing or changing keys, the recovery
+kit, deleting or unpinning snapshots, keeping fewer of them, restoring over files. What a command starts, stops, changes or takes out of a backup (`cat`) is in
 the audit log, with the user who gave it (with `sudo`, the one who used it) and `the command line`
 for the address.
 

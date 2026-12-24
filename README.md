@@ -97,7 +97,7 @@ The pictures are of a demonstration install, with made-up names and data.
 |---|---|---|
 | **Web UI** | everyday use, from any browser (installable, mobile friendly, light and dark) | [First steps](docs/getting-started/first-steps.md) |
 | **HTTP API** | scripts, CI, monitoring: everything the page does, under `/api/v1/`, with API tokens | [HTTP API](docs/reference/api.md) |
-| **Command line** | the machine itself, as root: `quickrest status`, `backup`, `find`, `restore`, `check`, `config check`… (`quickrest --help`) | [Command line](docs/reference/cli.md) |
+| **Command line** | the machine itself, as root: `quickrest status`, `backup`, `find`, `restore`, `check`, `add-plan`, `config check`… (`quickrest --help`) | [Command line](docs/reference/cli.md) |
 
 ## How it is built
 

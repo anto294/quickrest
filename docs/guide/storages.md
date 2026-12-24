@@ -172,7 +172,8 @@ In the storage's form, under **Server's host key**:
 3. If they are the same, press **Trust it**, then save.
 
 Or **Paste as text** a line of a `known_hosts` file, of the server's `.pub` file, or what
-`ssh-keyscan` prints: several lines for several keys (16 at most).
+`ssh-keyscan` prints: several lines for several keys (16 at most). From a terminal, see the
+[command line](../reference/cli.md#plans-and-storages).
 
 The keys are kept in the storage itself (rclone's `host_keys` option, public keys only), so
 they are part of [QuickRest's state](../admin/keys-and-recovery.md#quickrests-state): the
