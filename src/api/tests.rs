@@ -3543,3 +3543,52 @@ async fn what_changed_elsewhere_is_not_undone() {
         assert_eq!(item().await[field], before[field], "{kind}");
     }
 }
+
+/// A plan is late when the last run it had to make was not made, not for a time of the day it
+/// had no run at: its schedule was changed after.
+#[tokio::test]
+async fn a_schedule_just_changed_is_not_late() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    for folder in ["repos/disk", "data"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let storage = json!({"name": "Disk", "kind": "local", "location": dir.path().join("repos/disk").to_string_lossy()});
+    let body = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await.2;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    // Every day at the time it was hours ago.
+    #[allow(clippy::cast_possible_truncation)]
+    let now = crate::history::now() as i64;
+    let daily = |hours: i64| crate::clock::local_text(now - hours * 3600, "%-M %-H * * *").unwrap();
+    let mut plan = json!({"name": "Data", "storage": storage, "path": "main", "schedule": daily(7),
+        "paths": [dir.path().join("data").to_string_lossy()]});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    assert_eq!(status, 201);
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    // Its last backup ended six hours ago: the run of seven hours ago.
+    #[allow(clippy::cast_precision_loss)]
+    let ended = (now - 6 * 3600) as f64;
+    let mut row = crate::history::OpRow {
+        kind: "backup".into(),
+        plan: Some(id.clone()),
+        repo: Some(id.clone()),
+        trigger: "schedule".into(),
+        status: "queued".into(),
+        queued: ended - 60.0,
+        ..Default::default()
+    };
+    let op = core.parts.history.add(&row).unwrap();
+    (row.status, row.ended) = ("success".into(), Some(ended));
+    core.parts.history.update(op, &row, None).unwrap();
+    let state = async || {
+        let board = parsed(&call(socket, "GET", "/api/v1/dashboard?days=1", &[], "").await.2);
+        board["plans"][0]["state"].as_str().unwrap().to_string()
+    };
+    assert_eq!(state().await, "ok");
+    // Moved to the time it was four hours ago: today's has gone by, and was never one of its runs.
+    plan["schedule"] = json!(daily(4));
+    let path = format!("/api/v1/plans/{id}");
+    assert_eq!(call(socket, "PUT", &path, &[], &plan.to_string()).await.0, 200);
+    assert_eq!(state().await, "ok");
+}

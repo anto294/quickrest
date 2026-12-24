@@ -4,8 +4,9 @@
 //! - the use of each storage over time: for each day, the sum of the last size measured of
 //!   each plan's repository on it (engine.rs measures a repository after each backup);
 //! - for each plan, its last RECENT backups (status, when) for the page's run strip;
-//! - the state of each plan: ok, late (a scheduled run is overdue), failing (its last backup
-//!   failed), never (never backed up), manual (no schedule) or off (disabled);
+//! - the state of each plan: ok, late (a scheduled run is overdue, by the schedule it had when
+//!   the run was due), failing (its last backup failed), never (never backed up), manual (no
+//!   schedule) or off (disabled);
 //! - the calendar: every scheduled run in a range of time, for every schedule, and the runs
 //!   made in one.
 //!
@@ -14,9 +15,10 @@
 use std::collections::BTreeMap;
 
 use crate::clock;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::config::Config;
+use crate::config::{Config, Plan};
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, PRUNE, VERIFY};
 use crate::history::{CANCELLED, DONE, FAILED, History, Record, SUCCESS, WARNING};
@@ -34,6 +36,71 @@ pub const RECENT: usize = 12;
 pub const LATE_GRACE: i64 = 3 * 3600;
 /// The most backups read for a summary.
 const ROWS: i64 = 50_000;
+/// The meta key, before the ID of a plan, of when its schedule was changed.
+const SINCE: &str = "since:";
+
+// ---------------------------
+//   Since
+// ---------------------------
+/// When the schedule of a plan was changed, and what the plan had to do by then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Since {
+    /// When it was changed, in seconds: no run of the schedule it has now was due before.
+    at: i64,
+    /// The last run that was overdue by then if it was not made; None for a plan that had none
+    /// to make (a new one, or without a schedule).
+    due: Option<i64>,
+}
+
+// ---------------------------
+//   Last
+// ---------------------------
+/// What the history says of a plan, for its state.
+#[derive(Debug, Clone, Default)]
+pub struct Last {
+    /// Its last ended backup.
+    pub ended: Option<Record>,
+    /// Its last good one.
+    pub good: Option<Record>,
+    /// When its schedule was changed, if it was.
+    pub changed: Option<Since>,
+}
+
+// ---------------------------
+//   schedule_changed
+// ---------------------------
+/// Keep that the schedule of a plan was changed now (blocking); before is the plan as it was,
+/// None for a new one. The runs of the time before are those of the schedule of then: without
+/// this a plan moved from 02:00 to 10:00 in the afternoon would be late until the next day.
+pub fn schedule_changed(history: &History, id: &str, before: Option<&Plan>, now: i64) -> rusqlite::Result<()> {
+    let due = match before.filter(|plan| plan.enabled) {
+        Some(plan) => last_due(&plan.schedule, changed(history, id, now)?, now - LATE_GRACE),
+        None => None,
+    };
+    history.set_meta(&format!("{SINCE}{id}"), &json!(Since { at: now, due }).to_string())
+}
+
+/// When the schedule of a plan was changed (blocking): None when it never was, or by a clock
+/// that was ahead and was set back since.
+fn changed(history: &History, id: &str, now: i64) -> rusqlite::Result<Option<Since>> {
+    let kept = history.get_meta(&format!("{SINCE}{id}"))?;
+    Ok(kept
+        .and_then(|text| serde_json::from_str::<Since>(&text).ok())
+        .filter(|since| since.at <= now))
+}
+
+// ---------------------------
+//   last_due
+// ---------------------------
+/// The last run a plan had to make at a time or before: by its schedule or, before that was
+/// changed, by the one it had then.
+fn last_due(schedule: &str, changed: Option<Since>, at: i64) -> Option<i64> {
+    let due = cron::parse(schedule).ok().and_then(|c| c.previous(at));
+    match changed {
+        Some(since) if due.is_none_or(|due| due < since.at) => since.due,
+        _ => due,
+    }
+}
 
 // ---------------------------
 //   collect
@@ -45,9 +112,14 @@ pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusql
     let backups = history.ended_since(BACKUP, since, ROWS)?;
     let mut last = BTreeMap::new();
     for plan in &config.plans {
-        let ended = history.last(BACKUP, Some(&plan.id), None, DONE)?;
-        let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?;
-        last.insert(plan.id.clone(), (ended, good));
+        // A wall clock in seconds fits an i64.
+        #[allow(clippy::cast_possible_truncation)]
+        let found = Last {
+            ended: history.last(BACKUP, Some(&plan.id), None, DONE)?,
+            good: history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?,
+            changed: changed(history, &plan.id, now as i64)?,
+        };
+        last.insert(plan.id.clone(), found);
     }
     Ok(summary(config, &backups, &last, now, days))
 }
@@ -65,15 +137,9 @@ fn day_of(stamp: f64) -> String {
 // ---------------------------
 //   summary
 // ---------------------------
-/// The dashboard over the last days, from the backups queued in them (oldest first) and,
-/// for each plan, its last ended backup and last good one.
-pub fn summary(
-    config: &Config,
-    backups: &[Record],
-    last: &BTreeMap<String, (Option<Record>, Option<Record>)>,
-    now: f64,
-    days: i64,
-) -> Value {
+/// The dashboard over the last days, from the backups queued in them (oldest first) and
+/// what the history says of each plan.
+pub fn summary(config: &Config, backups: &[Record], last: &BTreeMap<String, Last>, now: f64, days: i64) -> Value {
     let mut per_day: BTreeMap<String, BTreeMap<&str, u64>> = BTreeMap::new();
     // A timestamp in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
@@ -105,7 +171,7 @@ pub fn summary(
             .plans
             .iter()
             .map(|plan| {
-                let (ended, good) = last.get(&plan.id).cloned().unwrap_or_default();
+                let last = last.get(&plan.id).cloned().unwrap_or_default();
                 let mine: Vec<&Record> = backups.iter().filter(|b| b.row.plan.as_deref() == Some(plan.id.as_str())).collect();
                 // The worst outcome of each day, for the plan's row of squares.
                 let mut worst: BTreeMap<String, &str> = BTreeMap::new();
@@ -126,12 +192,12 @@ pub fn summary(
                 #[allow(clippy::cast_precision_loss)]
                 let objective = plan.rpo_hours as f64 * 3600.0;
                 let rpo_met = (objective > 0.0)
-                    .then(|| good.as_ref().map(|g| now - g.row.started.unwrap_or(g.row.queued) <= objective))
+                    .then(|| last.good.as_ref().map(|g| now - g.row.started.unwrap_or(g.row.queued) <= objective))
                     .flatten();
                 json!({
                     "id": plan.id,
                     "rpo_met": rpo_met,
-                    "state": plan_state(&plan.schedule, plan.enabled, ended.as_ref(), good.as_ref(), now),
+                    "state": plan_state(&plan.schedule, plan.enabled, &last, now),
                     "recent": recent,
                     "days": plan_days,
                 })
@@ -225,14 +291,14 @@ fn sizes(config: &Config, backups: &[Record], days: &[String]) -> Value {
 // ---------------------------
 /// off (disabled), failing (its last backup failed), never (never backed up), manual (no
 /// schedule), late (a scheduled run is overdue by LATE_GRACE) or ok.
-fn plan_state(schedule: &str, enabled: bool, ended: Option<&Record>, good: Option<&Record>, now: f64) -> &'static str {
+fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static str {
     if !enabled {
         return "off";
     }
-    if ended.is_some_and(|r| r.row.status == FAILED) {
+    if last.ended.as_ref().is_some_and(|r| r.row.status == FAILED) {
         return "failing";
     }
-    if ended.is_none() {
+    if last.ended.is_none() {
         return "never";
     }
     if schedule.is_empty() {
@@ -240,12 +306,22 @@ fn plan_state(schedule: &str, enabled: bool, ended: Option<&Record>, good: Optio
     }
     // A wall clock in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
-    let due = cron::parse(schedule).ok().and_then(|c| c.previous(now as i64 - LATE_GRACE));
+    let due = last_due(schedule, last.changed, now as i64 - LATE_GRACE);
     // A backup that was still running when the run was due covers it: that run would have
     // found the plan busy. So the end counts, not when the backup was queued.
     #[allow(clippy::cast_precision_loss)]
-    let late = due.is_some_and(|due| good.is_none_or(|g| g.row.ended.unwrap_or(g.row.queued) < due as f64));
-    if late { "late" } else { "ok" }
+    let late = due.is_some_and(|due| {
+        let good = last.good.as_ref();
+        good.is_none_or(|g| g.row.ended.unwrap_or(g.row.queued) < due as f64)
+    });
+    if late {
+        "late"
+    } else if last.good.is_none() {
+        // Only cancelled so far, and none was due yet.
+        "never"
+    } else {
+        "ok"
+    }
 }
 
 // ---------------------------
@@ -332,28 +408,98 @@ mod tests {
         let old = backup("p", SUCCESS, at(2030, 5, 8, 3, 0), None);
         let failed = backup("p", FAILED, at(2030, 5, 10, 3, 0), None);
         let daily = "0 3 * * *";
-        assert_eq!(plan_state(daily, false, Some(&ok), Some(&ok), now), "off");
-        assert_eq!(plan_state(daily, true, Some(&failed), Some(&old), now), "failing");
-        assert_eq!(plan_state(daily, true, None, None, now), "never");
-        assert_eq!(plan_state("", true, Some(&old), Some(&old), now), "manual");
-        assert_eq!(plan_state(daily, true, Some(&ok), Some(&ok), now), "ok");
-        assert_eq!(plan_state(daily, true, Some(&old), Some(&old), now), "late");
+        let state = |schedule: &str, enabled: bool, ended: Option<&Record>, good: Option<&Record>, now: f64| {
+            let last = Last {
+                ended: ended.cloned(),
+                good: good.cloned(),
+                changed: None,
+            };
+            plan_state(schedule, enabled, &last, now)
+        };
+        assert_eq!(state(daily, false, Some(&ok), Some(&ok), now), "off");
+        assert_eq!(state(daily, true, Some(&failed), Some(&old), now), "failing");
+        assert_eq!(state(daily, true, None, None, now), "never");
+        assert_eq!(state("", true, Some(&old), Some(&old), now), "manual");
+        assert_eq!(state(daily, true, Some(&ok), Some(&ok), now), "ok");
+        assert_eq!(state(daily, true, Some(&old), Some(&old), now), "late");
         let cancelled = backup("p", CANCELLED, at(2030, 5, 10, 3, 0), None);
-        assert_eq!(plan_state(daily, true, Some(&cancelled), None, now), "late");
+        assert_eq!(state(daily, true, Some(&cancelled), None, now), "late");
         // Due at 03:00, still within the grace at 05:00: yesterday's run is enough.
         let yesterday = backup("p", SUCCESS, at(2030, 5, 9, 3, 0), None);
         assert_eq!(
-            plan_state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 5, 0)),
+            state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 5, 0)),
             "ok"
         );
         assert_eq!(
-            plan_state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 6, 1)),
+            state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 6, 1)),
             "late"
         );
         // Queued before the run due at 03:00 and still running then: it covers it.
         let mut long = backup("p", SUCCESS, at(2030, 5, 10, 0, 4), None);
         long.row.ended = Some(at(2030, 5, 10, 7, 15));
-        assert_eq!(plan_state(daily, true, Some(&long), Some(&long), now), "ok");
+        assert_eq!(state(daily, true, Some(&long), Some(&long), now), "ok");
+    }
+
+    /// A plan whose schedule was changed owes the runs of the schedule it had then, and not the
+    /// ones the new one would have had.
+    #[tokio::test]
+    async fn a_changed_schedule_owes_what_the_one_before_did() {
+        #[allow(clippy::cast_possible_truncation)]
+        let time = |d: i8, h: i8, mi: i8| at(2030, 5, d, h, mi) as i64;
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.set_global_key("global-key-123").await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let old = plan_on(&store, dir.path(), &disk, "one", json!({"schedule": "0 3 * * *"})).await;
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        // The state with a schedule at a time, the last good backup that of 03:00 of a day.
+        let state = |schedule: &str, good: Option<i8>, (d, h, mi): (i8, i8, i8)| {
+            let good = good.map(|day| backup("p", SUCCESS, at(2030, 5, day, 3, 0), None));
+            let last = Last {
+                ended: good
+                    .clone()
+                    .or_else(|| Some(backup("p", CANCELLED, at(2030, 5, 10, 13, 0), None))),
+                good,
+                changed: changed(&history, &old.id, time(d, h, mi)).unwrap(),
+            };
+            plan_state(schedule, true, &last, at(2030, 5, d, h, mi))
+        };
+        let (eight, ten) = ("0 8 * * *", "0 10 * * *");
+        assert_eq!(state(eight, Some(10), (10, 14, 0)), "late", "not known to be changed");
+        // Moved at 14:00 to 08:00, which had gone by: its first run is the day after.
+        schedule_changed(&history, &old.id, Some(&old), time(10, 14, 0)).unwrap();
+        assert_eq!(state(eight, Some(10), (10, 14, 0)), "ok");
+        assert_eq!(state(eight, Some(10), (11, 10, 59)), "ok", "within the grace");
+        assert_eq!(state(eight, Some(10), (11, 11, 0)), "late");
+        assert_eq!(state(eight, Some(11), (11, 11, 0)), "late", "before the run of 08:00");
+        // It was late already: it still is, until it is backed up.
+        assert_eq!(state(eight, Some(8), (10, 14, 0)), "late");
+        assert_eq!(state(eight, Some(8), (11, 7, 0)), "late");
+        // Changed once more before a run of its own: the first schedule is the one that counts.
+        let mut moved = old.clone();
+        moved.schedule = eight.into();
+        schedule_changed(&history, &old.id, Some(&moved), time(10, 14, 5)).unwrap();
+        assert_eq!(state(ten, Some(10), (10, 14, 6)), "ok");
+        assert_eq!(state(ten, Some(8), (10, 14, 6)), "late");
+        assert_eq!(state(ten, Some(10), (11, 13, 0)), "late");
+        // Changed two hours after a run that may still wait for its turn: it is not overdue yet.
+        history.delete_meta_prefix(SINCE).unwrap();
+        schedule_changed(&history, &old.id, Some(&old), time(10, 5, 0)).unwrap();
+        assert_eq!(state(eight, Some(9), (10, 5, 1)), "ok");
+        assert_eq!(state(eight, Some(8), (10, 5, 1)), "late");
+        // Paused, without a schedule or new: it had none to make. Never backed up is never told as on time.
+        let (mut paused, mut manual) = (old.clone(), old.clone());
+        paused.enabled = false;
+        manual.schedule = String::new();
+        for before in [Some(&paused), Some(&manual), None] {
+            history.delete_meta_prefix(SINCE).unwrap();
+            schedule_changed(&history, &old.id, before, time(10, 14, 0)).unwrap();
+            assert_eq!(state(eight, Some(8), (10, 14, 0)), "ok", "{before:?}");
+            assert_eq!(state(eight, None, (10, 14, 0)), "never", "{before:?}");
+            assert_eq!(state(eight, None, (11, 11, 0)), "late", "{before:?}");
+            // The day before, on a clock set back since: a change yet to come is not believed.
+            assert_eq!(state(eight, Some(8), (9, 14, 0)), "late", "{before:?}");
+        }
     }
 
     #[tokio::test]
@@ -374,7 +520,12 @@ mod tests {
             backup(&first.id, CANCELLED, at(2030, 5, 10, 4, 0), None),
         ];
         let mut last = BTreeMap::new();
-        last.insert(first.id.clone(), (Some(backups[4].clone()), Some(backups[3].clone())));
+        let known = Last {
+            ended: Some(backups[4].clone()),
+            good: Some(backups[3].clone()),
+            changed: None,
+        };
+        last.insert(first.id.clone(), known);
         let found = summary(&config, &backups, &last, now, 3);
         let days = found["days"].as_array().unwrap();
         assert_eq!(days.len(), 3);

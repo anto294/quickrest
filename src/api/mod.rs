@@ -86,7 +86,7 @@ use self::metrics::get_metrics;
 #[cfg(test)]
 use self::metrics::labels;
 use self::plans::{delete_plan, plan_operation, plan_write_command, post_plan_dry_run, save_new_plan, save_plan};
-pub use self::plans::{plan_deleted, plan_saved, repo_urls};
+pub use self::plans::{plan_deleted, plan_saved};
 use self::snapshots::{
     deletions_waiting, get_deletions, get_diff, get_download, get_find, get_ls, get_restore_folders, get_snapshots,
     post_adopt_snapshots, post_forget_snapshots, post_keep_deletions, post_maintain, post_pin_snapshot, post_restore,

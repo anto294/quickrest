@@ -1,10 +1,11 @@
 //! The plans: saving, a dry run, deleting, their operations and the restic console.
 
 use super::{
-    App, Arc, BACKUP, Bytes, COMMAND, DRY_RUN, DRY_RUN_TIME, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse,
-    Json, Parts, Path, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, error, error_with,
-    json, paths, read_json, restic_error, store_error, submit, test_and_record,
+    App, Arc, BACKUP, Bytes, COMMAND, DRY_RUN, DRY_RUN_TIME, FORGET, HEADER_REAUTH, HeaderMap, ID, IntoResponse, Json, Parts,
+    Path, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
+    history, json, paths, read_json, restic_error, store_error, submit, test_and_record,
 };
+use crate::consts::SOURCE_SCHEDULER;
 
 // ---------------------------
 //   save_new_plan
@@ -99,11 +100,11 @@ pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauth
         Err(response) => return response,
     };
     let named = |name: &str| parts.declared.names("plans", name);
-    let current = id.and_then(|id| parts.store.config().plan(id).map(|p| p.name.clone()));
-    if current.as_deref().is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
+    let before = parts.store.config();
+    let current = id.and_then(|id| before.plan(id)).map(|p| p.name.as_str());
+    if current.is_some_and(named) || data.get("name").and_then(Value::as_str).is_some_and(named) {
         return error(409, "managed_by_file");
     }
-    let before = repo_urls(parts);
     let plan = match parts.store.save_plan_as(id, &data, reauthenticated).await {
         Ok(plan) => plan,
         Err(err) => return store_error(parts, err),
@@ -114,31 +115,25 @@ pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauth
 }
 
 // ---------------------------
-//   repo_urls
-// ---------------------------
-/// The address of each repository in force (ID -> URL): taken before a plan is saved, to
-/// tell its new repositories after.
-pub fn repo_urls(parts: &Parts) -> HashMap<String, String> {
-    parts
-        .store
-        .config()
-        .repos
-        .iter()
-        .map(|r| (r.id.clone(), r.url.clone()))
-        .collect()
-}
-
-// ---------------------------
 //   plan_saved
 // ---------------------------
-/// After a plan is saved (from the page or the file): its local copy dropped when it no
-/// longer needs one, its snapshots read again, and its repositories tested, a new one (or one
-/// at a new address, not in before) created when there is none. The tests' results.
-pub async fn plan_saved<S: std::hash::BuildHasher>(
-    parts: &Arc<Parts>,
-    plan: &crate::config::Plan,
-    before: &HashMap<String, String, S>,
-) -> Value {
+/// After a plan is saved (from the page or the file): a change of its schedule kept, its local
+/// copy dropped when it no longer needs one, its snapshots read again, and its repositories
+/// tested, a new one (or one at a new address, not in before) created when there is none.
+/// before is the configuration it was saved over. The tests' results.
+pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: &crate::config::Config) -> Value {
+    let old = before.plan(&plan.id);
+    if old.map(|p| &p.schedule) != Some(&plan.schedule) {
+        let (history, id, old) = (Arc::clone(&parts.history), plan.id.clone(), old.cloned());
+        // A wall clock in seconds fits an i64.
+        #[allow(clippy::cast_possible_truncation)]
+        let now = history::now() as i64;
+        let kept = blocking(move || dashboard::schedule_changed(&history, &id, old.as_ref(), now)).await;
+        if !matches!(kept, Ok(Ok(()))) {
+            // The plan may then be told as late until its next run.
+            parts.logs.add(SOURCE_SCHEDULER, "Cannot record a changed schedule");
+        }
+    }
     // A plan back to folders of this machine needs its local copy no more.
     parts.engine.tidy_copies(None).await;
     let repos: Vec<(String, String)> = parts
@@ -156,7 +151,7 @@ pub async fn plan_saved<S: std::hash::BuildHasher>(
         .await;
     // All at the same time: servers that do not answer are waited for once, not one by one.
     let tests = repos.into_iter().map(|(repo_id, url)| async move {
-        let init = before.get(&repo_id) != Some(&url);
+        let init = before.repo(&repo_id).map(|r| &r.url) != Some(&url);
         let tested = test_and_record(parts, &repo_id, init).await;
         (repo_id, tested)
     });
