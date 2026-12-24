@@ -74,6 +74,8 @@ plans:
     paths: [/srv/documents]
     excludes: ["*.tmp"]
     schedule: "0 3 * * *"
+    prune_schedule: "0 4 * * 0"
+    check_schedule: "0 5 1 * *"
     retention: {keep_daily: 7, keep_weekly: 4, keep_monthly: 12}
     rpo_hours: 26
     replicas:
@@ -86,8 +88,10 @@ plans:
 - **Plans and storages are found by name**, storages named by plans too; the IDs stay
   QuickRest's. A name changed in the file is a new plan or storage: to rename one, take it
   out of the file and reload, rename it in the page, then put it back under its new name.
-- **Each plan and storage is described whole**: a field left out takes the value a new one
-  would have, as in the page's form.
+- **Each plan and storage is described whole**: a field left out takes
+  [its default](../reference/limits.md#plans), not what the page's editor fills in. Without
+  `schedule` a plan runs only when somebody runs it; without `prune_schedule` and
+  `check_schedule` its repository is never pruned nor checked.
 - **Cron schedules go in quotes** (`"0 3 * * *"`): one starting with `*` would be read as
   an alias, and refused.
 - **Settings** not named in the file are left alone; those named can no longer be changed

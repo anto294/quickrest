@@ -1507,6 +1507,14 @@ mod tests {
         assert_eq!(review.storages, ["Backup disk", "Offsite NAS"]);
         assert_eq!(review.plans, ["Documents"]);
         assert!(review.steps.iter().any(|s| matches!(s, Step::GlobalKey(_))));
+        // Its plan is looked after: what a file leaves out of these is never done.
+        let plan = review.steps.iter().find_map(|step| match step {
+            Step::Plan { data, .. } => Some(data),
+            _ => None,
+        });
+        for field in ["schedule", "prune_schedule", "check_schedule"] {
+            assert!(plan.unwrap()[field].as_str().is_some_and(|cron| !cron.is_empty()), "{field}");
+        }
     }
 
     /// The export of a configuration reads back to no change, with its storages named.
