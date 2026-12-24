@@ -752,6 +752,19 @@ mod tests {
         ));
     }
 
+    /// The command line's socket made anew, once nobody listens on the one left behind. A program
+    /// that a test beside this one is starting has a copy of the listener, until it runs: an instant.
+    fn made_anew(config_dir: &Path) -> tokio::net::UnixListener {
+        let start = std::time::Instant::now();
+        loop {
+            match command_socket(config_dir) {
+                Ok((listener, _)) => return listener,
+                Err(why) => assert!(start.elapsed().as_secs() < 5, "{why}"),
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
     /// The command line's socket: its owner's alone, made anew over one left behind, and never
     /// over anything else or one that answers.
     #[tokio::test]
@@ -767,8 +780,7 @@ mod tests {
         );
         drop(listener);
         assert!(path.exists(), "a core that was killed leaves it");
-        let (listener, _) = command_socket(dir.path()).unwrap();
-        drop(listener);
+        drop(made_anew(dir.path()));
         fs::remove_file(&path).unwrap();
         fs::write(&path, "mine").unwrap();
         assert!(command_socket(dir.path()).is_err());
