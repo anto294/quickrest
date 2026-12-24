@@ -97,8 +97,7 @@ impl Bench {
     fn hook(&self, name: &str, text: &str) {
         let hooks = self.dir.path().join("hooks");
         std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(hooks.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::procs::tests::program(&hooks.join(name), &format!("#!/bin/sh\n{text}\n"));
     }
 
     /// Run a command: its exit code, what it printed and its errors.

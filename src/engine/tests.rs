@@ -1,4 +1,5 @@
 use super::*;
+use crate::procs::tests::program;
 use crate::rclone::tests::fake_rclone_reading;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::{local_storage, plan_on, store_in};
@@ -159,7 +160,7 @@ async fn backs_up_database_dumps() {
         ("runuser", "runuser"),
         ("docker", "docker"),
     ] {
-        std::fs::copy(fakes.join(from), bin.join(name)).unwrap();
+        program(&bin.join(name), &std::fs::read_to_string(fakes.join(from)).unwrap());
     }
     let at = |name: &str| bin.join(name).to_string_lossy().into_owned();
     engine.store.set_dump_programs(crate::dbdump::Programs {
@@ -300,7 +301,7 @@ async fn backs_up_from_snapshots() {
     std::fs::create_dir_all(&bin).unwrap();
     let fakes = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fakes");
     for name in ["zfs", "btrfs"] {
-        std::fs::copy(fakes.join(name), bin.join(name)).unwrap();
+        program(&bin.join(name), &std::fs::read_to_string(fakes.join(name)).unwrap());
     }
     std::fs::write(bin.join("zfs.json"), json!({"tank/pool": pool}).to_string()).unwrap();
     // The folder is a subvolume of its own ("data", mounted as distributions mount "@home"),
@@ -1290,15 +1291,13 @@ async fn a_restore_in_place_runs_its_hooks_and_holds_the_backups() {
     let log = dir.path().join("hooks.log");
     let script = |name: &str, body: &str| {
         let path = hooks.join(name);
-        std::fs::write(
+        program(
             &path,
-            format!(
+            &format!(
                 "#!/bin/sh\necho \"$QUICKREST_EVENT $QUICKREST_ERROR\" >> {}\n{body}\n",
                 log.display()
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
     };
     script("note.sh", "");
     script("slow.sh", "sleep 1");
@@ -1482,12 +1481,10 @@ async fn operations_use_the_key_of_their_turn() {
     let hook = dir.path().join("hooks/wait.sh");
     std::fs::set_permissions(dir.path().join("hooks"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let go = dir.path().join("go");
-    std::fs::write(
+    program(
         &hook,
-        format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display()),
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        &format!("#!/bin/sh\nwhile [ ! -e {} ]; do sleep 0.05; done\n", go.display()),
+    );
     let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
     document["hooks"]["before"] = json!("wait.sh");
     document["replicas"] = json!([{"storage": document["storage"], "path": "copy"}]);
@@ -1660,18 +1657,15 @@ async fn failures_hooks_and_replicas() {
     let hooks = dir.path().join("hooks");
     std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
     let script = hooks.join("note.sh");
-    std::fs::write(
+    program(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh\necho \"$QUICKREST_EVENT $QUICKREST_STATUS\" >> {}\necho said $QUICKREST_EVENT\n",
             dir.path().join("hooks.log").display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let failing = hooks.join("fail.sh");
-    std::fs::write(&failing, "#!/bin/sh\necho no >&2\nexit 4\n").unwrap();
-    std::fs::set_permissions(&failing, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&failing, "#!/bin/sh\necho no >&2\nexit 4\n");
     let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
     document["replicas"] = json!([{"storage": store.config().repo(&plan).unwrap().storage, "path": "copy"}]);
     document["hooks"] = json!({"before": "note.sh", "after": "note.sh", "failure": "note.sh"});
@@ -1708,8 +1702,7 @@ async fn failures_hooks_and_replicas() {
     let long = "head -c 70000 /dev/zero | tr '\\0' x";
     let script =
         format!("#!/bin/sh\nfor to in 1 2; do\n({long}; echo; sleep 0.2; echo after $to) >&$to\ndone\necho done >&2\n");
-    std::fs::write(&noisy, script).unwrap();
-    std::fs::set_permissions(&noisy, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&noisy, &script);
     document["hooks"] = json!({"before": "noisy.sh"});
     document["replicas"] = json!([]);
     store.save_plan(Some(&plan), &document).await.unwrap();
@@ -1724,8 +1717,7 @@ async fn failures_hooks_and_replicas() {
     let starts = hooks.join("starts.sh");
     let alive = dir.path().join("alive");
     let script = format!("#!/bin/sh\n(sleep 4; echo yes > {}) &\necho started\n", alive.display());
-    std::fs::write(&starts, script).unwrap();
-    std::fs::set_permissions(&starts, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&starts, &script);
     document["hooks"] = json!({"before": "starts.sh"});
     store.save_plan(Some(&plan), &document).await.unwrap();
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
@@ -1844,8 +1836,7 @@ async fn a_health_check_is_told_how_each_backup_ends() {
         ("fail.sh", "exit 4".to_string()),
         ("wait.sh", format!("while [ -e {} ]; do sleep 0.05; done", hold.display())),
     ] {
-        std::fs::write(hooks.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        program(&hooks.join(name), &format!("#!/bin/sh\n{text}\n"));
     }
     let base = {
         let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
@@ -2322,17 +2313,15 @@ async fn interrupted_backups_resume() {
     let flag = dir.path().join("hold");
     std::fs::write(&flag, "").unwrap();
     let script = hooks.join("wait.sh");
-    std::fs::write(
+    program(
         &script,
-        format!(
+        &format!(
             "#!/bin/sh
 while [ -e {} ]; do sleep 0.05; done
 ",
             flag.display()
         ),
-    )
-    .unwrap();
-    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
     document["hooks"] = json!({"before": "wait.sh"});
     store.save_plan(Some(&plan), &document).await.unwrap();

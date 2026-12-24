@@ -1559,8 +1559,7 @@ echo 'new":3}'
 echo '{"message_type":"error","error":{"message":"no way to secret-password"},"item":"/a"}'
 echo 'words with secret-password'
 "#;
-        std::fs::write(&script, said).unwrap();
-        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        crate::procs::tests::program(&script, said);
         let restic = Restic::new(&script.to_string_lossy(), BTreeMap::new(), Arc::new(|_: &str| {}));
         let mut objects = Vec::new();
         let mut texts = Vec::new();

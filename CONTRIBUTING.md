@@ -59,6 +59,10 @@ engine/build.sh
 QUICKREST_TEST_ENGINE=$PWD/target/engine/quickrest-engine cargo test real_engine
 ```
 
+The tests run beside each other in one process. A program that a test writes and runs, a hook for
+example, is written with `crate::procs::tests::program`: with `std::fs::write` it fails now and
+then with "Text file busy".
+
 The page is tested end to end in Chrome (`e2e/`, [Playwright](https://playwright.dev)): a
 QuickRest of its own with the real engine, on port 28520, where a newcomer's first steps are
 taken in basic mode (a local storage, a plan, a backup) and the file restored is read on disk:

@@ -830,7 +830,6 @@ fn in_set(inside: &[u8], c: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     /// The releases with a history in dir, asking url.
     fn updates(dir: &Path, url: &str, from_ui: bool) -> Arc<Updates> {
@@ -865,8 +864,7 @@ mod tests {
 
     /// An executable script at path.
     fn script(path: &Path, text: &str) {
-        std::fs::write(path, format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::procs::tests::program(path, &format!("#!/bin/sh\n{text}\n"));
     }
 
     #[test]

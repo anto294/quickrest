@@ -763,9 +763,52 @@ impl Daemon {
     }
 }
 
+/// Used by the tests of the other modules too.
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// Write a program for a test, that can be run at once.
+    ///
+    /// Another process writes it. A file written here stays open, for an instant, in what a test
+    /// beside this one starts at that moment, and the system runs no program that somebody may
+    /// still be writing ("Text file busy").
+    pub fn program(path: &std::path::Path, text: &str) {
+        let mut writer = std::process::Command::new("/bin/sh")
+            .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+            .arg(path)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        writer.stdin.take().unwrap().write_all(text.as_bytes()).unwrap();
+        assert!(writer.wait().unwrap().success(), "{}", path.display());
+    }
+
+    /// A program just written runs, whatever else is being started at that moment.
+    #[test]
+    fn a_program_just_written_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let run = |path: &std::path::Path| std::process::Command::new(path).status();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                        let _ = run(std::path::Path::new("/bin/true"));
+                    }
+                });
+            }
+            let ran: Vec<_> = (0..200)
+                .map(|n| {
+                    let path = dir.path().join(format!("{n}.sh"));
+                    program(&path, "#!/bin/sh\nexit 0\n");
+                    run(&path).map(|status| status.success()).map_err(|err| err.to_string())
+                })
+                .collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert_eq!(ran, vec![Ok(true); 200]);
+        });
+    }
 
     /// A pipe is read to its end whatever the limit: the start or the end of it is kept.
     #[tokio::test]
