@@ -40,6 +40,7 @@ impl Bench {
         let plan = plan_on(store, dir.path(), &disk, "main", json!({})).await.id;
         let service = Service {
             socket: dir.path().join(COMMAND_SOCKET),
+            gateway: dir.path().join(WEB_DIR).join(COMMAND_SOCKET),
             who: "root (sudo, anna)".into(),
         };
         let bench = Self {
@@ -52,6 +53,26 @@ impl Bench {
         bench.serve(nix::unistd::getuid().as_raw());
         bench.init(&bench.plan).await;
         bench
+    }
+
+    /// Start the gateway in front of the core, with some of its environment.
+    fn gateway(&self, env: &[(&str, &str)]) -> Arc<crate::gateway::Gateway> {
+        let web = self.dir.path().join(WEB_DIR);
+        std::fs::create_dir_all(&web).unwrap();
+        let mut environment: Env = env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        for (name, path) in [
+            (crate::consts::CORE_SOCKET_ENV, &self.core.socket),
+            (crate::consts::WEB_DIR_ENV, &web),
+        ] {
+            environment.insert(name.into(), path.to_string_lossy().into_owned());
+        }
+        let logs = Arc::clone(&self.core.parts.logs);
+        let log: crate::gateway::Log = Arc::new(move |text: &str| logs.add(SOURCE_GATEWAY, text));
+        let built = crate::gateway::build(&environment, &log).unwrap();
+        let listener = tokio::net::UnixListener::bind(&self.service.gateway).unwrap();
+        let router = crate::gateway::terminal_router(&built.gateway, vec![nix::unistd::getuid().as_raw()]);
+        tokio::spawn(crate::api::serve(listener, router, self.core.stop.clone()));
+        built.gateway
     }
 
     /// Serve the commands' socket to a user.
@@ -179,6 +200,7 @@ fn commands_are_read() {
 async fn help_needs_no_service() {
     let service = Service {
         socket: "/nonexistent/cli.sock".into(),
+        gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
     };
     let run = async |arguments: &[&str]| {
@@ -415,6 +437,7 @@ async fn leaving_before_an_answer() {
     let dir = tempfile::tempdir().unwrap();
     let service = Service {
         socket: dir.path().join(COMMAND_SOCKET),
+        gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
     };
     // It takes the connection, and says nothing.
@@ -738,6 +761,7 @@ async fn a_configuration_checked_by_the_service() {
     // No service, or one of a version before: main.rs checks the file by itself.
     let nobody = Service {
         socket: "/nonexistent/cli.sock".into(),
+        gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
     };
     assert!(config_check(&nobody, Path::new("x"), &json!({})).await.is_none());
@@ -2050,7 +2074,8 @@ fn made_up(dir: &Path, answers: Answers, gone_after: usize) -> (Service, Arc<std
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });
     let who = "root".to_string();
-    (Service { socket, who }, sent)
+    let gateway = "/nonexistent/web/cli.sock".into();
+    (Service { socket, gateway, who }, sent)
 }
 
 /// Change the schedule of the plan of a made up service: the exit code, what was printed, the errors.
@@ -2420,6 +2445,7 @@ async fn settings_changed_meanwhile_are_kept() {
         tokio::spawn(async move { axum::serve(listener, router).await });
         let service = Service {
             socket,
+            gateway: "/nonexistent/web/cli.sock".into(),
             who: "root".into(),
         };
         let ask = async |words: &[&str]| {
@@ -2560,4 +2586,96 @@ async fn a_dry_run_from_the_terminal() {
         "{told}"
     );
     assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
+}
+
+/// Who is locked out comes back in: a password made and shown once, or one of theirs; and no second
+/// factor. What cannot be done says where it is.
+#[tokio::test]
+async fn locked_out_and_back_in() {
+    let bench = Bench::new().await;
+    // No gateway: the service answers, that part of it does not.
+    let (code, _, err) = bench.run(&["reset-password"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("quickrest log --source gateway says why"),
+        "{err}"
+    );
+    let gateway = bench.gateway(&[]);
+    let (code, _, err) = bench.run(&["reset-password"]).await;
+    assert!(code == EXIT_FAILED && err.contains("there is no account yet"), "{err}");
+    gateway.auth.set_credentials("boss", "the old password", "").unwrap();
+
+    let told = bench.ok(&["reset-password"]).await;
+    let made = told
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("The new password of boss: ")
+        .unwrap()
+        .to_string();
+    assert_eq!((made.len(), made.split('-').count()), (23, 4), "{made}");
+    assert!(gateway.auth.check("boss", &made) && !gateway.auth.check("boss", "the old password"));
+    assert!(told.contains("shown this once") && !told.contains("second factor"), "{told}");
+    let again = bench.json(&["reset-password", "--json"]).await;
+    assert!(again["password"] != made.as_str() && gateway.auth.check("boss", again["password"].as_str().unwrap()));
+
+    std::fs::write(bench.path("mine"), "one of mine\n").unwrap();
+    let mine = format!("@{}", bench.path("mine"));
+    assert_eq!(
+        bench.ok(&["reset-password", "--password", &mine]).await,
+        "The password of boss is changed.\n"
+    );
+    assert!(gateway.auth.check("boss", "one of mine"));
+    std::fs::write(bench.path("mine"), "short").unwrap();
+    for (value, code, says) in [
+        (mine.as_str(), EXIT_FAILED, "between 8 and 256 characters"),
+        ("hunter2", EXIT_USAGE, "every user of this machine can read"),
+        ("@/dev/null", EXIT_USAGE, "there is nothing in @/dev/null"),
+        ("@/not/there", EXIT_USAGE, "cannot read /not/there"),
+    ] {
+        let (ended, out, err) = bench.run(&["reset-password", "--password", value]).await;
+        assert_eq!((ended, out.as_str()), (code, ""), "{value}: {err}");
+        assert!(err.contains(says) && !err.contains("hunter2"), "{value}: {err}");
+    }
+    assert!(gateway.auth.check("boss", "one of mine"));
+
+    let secret = gateway.auth.begin_totp("boss").unwrap();
+    let code = crate::totp::code_at(&secret, crate::totp::now() / crate::totp::STEP).unwrap();
+    gateway.auth.confirm_totp("boss", "one of mine", &code).unwrap();
+    assert!(
+        bench
+            .ok(&["reset-password"])
+            .await
+            .contains("Without the phone: quickrest reset-2fa\n")
+    );
+    assert!(
+        bench
+            .ok(&["reset-2fa"])
+            .await
+            .starts_with("The second factor of boss is removed")
+    );
+    assert!(!gateway.auth.totp_enabled("boss"));
+    assert_eq!(
+        bench.ok(&["reset-2fa"]).await,
+        "boss had no second factor: nothing changed.\n"
+    );
+    // No password is in the log.
+    let log = bench.core.parts.logs.since(0);
+    assert!(
+        !log.iter()
+            .any(|line| line.text.contains(&made) || line.text.contains("one of mine"))
+    );
+    assert!(
+        log.iter()
+            .any(|line| line.text.contains("New password of the main account set (\"boss\")"))
+    );
+
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "from outside")]);
+    let (code, _, err) = bench.run(&["reset-password"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("WEBUI_USERNAME and WEBUI_PASSWORD"),
+        "{err}"
+    );
+    let told = show::password_reset(&json!({"username": "a", "local_login": false}), None);
+    assert!(told.contains("set WEBUI_LOCAL_LOGIN=true"), "{told}");
 }

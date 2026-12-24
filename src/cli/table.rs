@@ -127,6 +127,12 @@ pub const YES: Choice = Choice {
     value: "",
     does: "do it: without it nothing is deleted, and what would go and what would stay is said",
 };
+/// --password.
+pub const PASSWORD: Choice = Choice {
+    name: "password",
+    value: "@FILE",
+    does: "take the password from this file, or with @- from another program",
+};
 /// --all of the fields.
 pub const EVERY: Choice = Choice {
     name: "all",
@@ -559,6 +565,25 @@ pub const COMMANDS: &[Command] = &[
         choices: &[&JSON],
         does: "send a test notification where the settings say",
         more: "",
+    },
+    Command {
+        name: "reset-password",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&PASSWORD, &JSON],
+        does: "locked out: give the main account a new password",
+        more: "Without --password it makes one, and shows it once. The second factor stays: reset-2fa removes it.\n\
+               Only root can do this, and it is in the audit log. For another person, an admin does it in the page.",
+    },
+    Command {
+        name: "reset-2fa",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "locked out: remove the second factor of the main account",
+        more: "For who lost the phone and the recovery codes. The password alone logs in then, until it is on again.",
     },
     // The names of two words: the others of "quickrest config" are main.rs's.
     Command {

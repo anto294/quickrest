@@ -3,7 +3,7 @@
 
 use super::people::checked_request;
 use super::{
-    Arc, Body, CLIENT_MAX_SIZE, Gateway, IntoResponse, Request, Response, State, Value, approvals, client_of, error, json,
+    Arc, Body, CLIENT_MAX_SIZE, Gateway, IntoResponse, Request, Response, State, Value, address_of, approvals, error, json,
     oidc, read_body, roles, who_of,
 };
 
@@ -155,7 +155,7 @@ pub(super) async fn post_deny(
     let Some(who) = who_of(&request) else {
         return error(401, "unauthorized");
     };
-    let address = client_of(&request).addr.to_string();
+    let address = address_of(&request);
     let note = match note_of(request.into_body()).await {
         Ok(note) => note,
         Err(response) => return response,

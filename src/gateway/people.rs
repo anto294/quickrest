@@ -5,7 +5,7 @@ use super::four_eyes::{is_admin_user, last_admin};
 use super::login::{reauthenticate, refused, save_failed};
 use super::{
     APPROVAL_REASON, Arc, AuthError, Body, CLIENT_MAX_SIZE, Gate, Gateway, HeaderMap, Identity, IntoResponse, Kind, Method,
-    Request, Response, State, StatusCode, TokenError, Value, client_of, error, field, header_text, json, read_body,
+    Proved, Request, Response, State, StatusCode, TokenError, Value, address_of, error, field, header_text, json, read_body,
     read_object, roles, who_of,
 };
 
@@ -31,11 +31,13 @@ pub(super) async fn checked_request(
     if !who.is_admin() {
         return Err(error(403, "role_forbidden"));
     }
-    let address = client_of(&request).addr.to_string();
+    let address = address_of(&request);
     if request.method() == Method::GET {
         return Ok((who, address, request));
     }
-    if let Some(refused) = reauthenticate(gateway, &who, request.headers(), &address).await {
+    if request.extensions().get::<Proved>().is_none()
+        && let Some(refused) = reauthenticate(gateway, &who, request.headers(), &address).await
+    {
         return Err(refused);
     }
     if !approval || !gateway.approvals.enabled() {

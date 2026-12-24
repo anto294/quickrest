@@ -28,13 +28,34 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
     ) else {
         return error(400, "invalid_document");
     };
+    match check_login(&gateway, &address, username, password, code).await {
+        Ok(who) => {
+            gateway.audit(&who.audit_name(), &address, "Login");
+            with_session(&gateway, who, json!({"ok": true}), secure)
+        }
+        Err(refused) => refused,
+    }
+}
+
+// ---------------------------
+//   check_login
+// ---------------------------
+/// Who these credentials are, checked for a client: counted, slowed down and logged when they are
+/// wrong. Else the answer to give.
+pub(super) async fn check_login(
+    gateway: &Gateway,
+    address: &str,
+    username: &str,
+    password: &str,
+    code: &str,
+) -> Result<Identity, Response> {
     // Single sign-on only: no password is the way in, so none is checked. Nothing is told of a
     // guess, and nobody makes the server hash passwords.
     if !gateway.local_login() {
-        return error(403, "local_login_off");
+        return Err(error(403, "local_login_off"));
     }
-    if gateway.logins.blocked(&address) {
-        return error(429, "too_many_attempts");
+    if gateway.logins.blocked(address) {
+        return Err(error(429, "too_many_attempts"));
     }
     let (auth, user, pass, code) = (
         Arc::clone(&gateway.auth),
@@ -46,7 +67,7 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
     // password must not burn the owner's current code. A right password with the second
     // factor on and no code yet asks for the code: the page shows its field only then.
     let checked = gateway
-        .password_work(&address, move || -> std::io::Result<Login> {
+        .password_work(address, move || -> std::io::Result<Login> {
             let Some(who) = auth.login(&user, &pass) else {
                 return Ok(Login::Wrong);
             };
@@ -65,39 +86,38 @@ pub(super) async fn post_login(State(gateway): State<Arc<Gateway>>, request: Req
         .await;
     let (checked, _turn) = match checked {
         Ok(done) => done,
-        Err(TooManyAttempts) => return error(429, "too_many_attempts"),
+        Err(TooManyAttempts) => return Err(error(429, "too_many_attempts")),
     };
     match checked {
-        Err(err) => save_failed(&gateway, &err),
-        Ok(Login::CodeRequired) => error(401, "code_required"),
+        Err(err) => Err(save_failed(gateway, &err)),
+        Ok(Login::CodeRequired) => Err(error(401, "code_required")),
         Ok(Login::Wrong) => {
-            gateway.failed_login(&address);
+            gateway.failed_login(address);
             // A name nobody has is not written: it may be the password, typed in the wrong
             // field, and everyone who logs in reads the log.
             let whose = gateway
                 .auth
                 .identity(username)
                 .map_or_else(|| "a username nobody has".to_string(), |who| format!("{:?}", who.name));
-            gateway.event(&address, &format!("Wrong login for {whose}"));
+            gateway.event(address, &format!("Wrong login for {whose}"));
             tokio::time::sleep(AUTH_FAILURE_DELAY).await;
-            error(401, "wrong_credentials")
+            Err(error(401, "wrong_credentials"))
         }
         Ok(Login::WrongCode(who)) => {
             gateway
-                .wrong_code(&who, &address, "Wrong code at the login, after the right password")
+                .wrong_code(&who, address, "Wrong code at the login, after the right password")
                 .await;
-            error(401, "wrong_code")
+            Err(error(401, "wrong_code"))
         }
         Ok(Login::CodeLocked(who)) => {
             gateway
-                .wrong_code(&who, &address, "A code at the login while the codes are refused")
+                .wrong_code(&who, address, "A code at the login while the codes are refused")
                 .await;
-            error(429, "code_locked")
+            Err(error(429, "code_locked"))
         }
         Ok(Login::Right(who)) => {
-            gateway.logins.succeeded(&address);
-            gateway.audit(&who.audit_name(), &address, "Login");
-            with_session(&gateway, who, json!({"ok": true}), secure)
+            gateway.logins.succeeded(address);
+            Ok(who)
         }
     }
 }

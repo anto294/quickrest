@@ -207,10 +207,14 @@ are its own, and it can be revoked alone.
 
 | Problem | Way back |
 |---|---|
-| Lost the main account's password | set `WEBUI_USERNAME` and `WEBUI_PASSWORD` in `/etc/quickrest/env` and restart: the main account then uses them |
-| Lost the main account's phone and recovery codes | start once with `WEBUI_RESET_2FA=true`: its second factor is removed; then take the line out |
+| Lost the main account's password | `sudo quickrest reset-password`: it makes a new one and shows it once |
+| Lost the main account's phone and recovery codes | `sudo quickrest reset-2fa`: its second factor is removed |
+| Neither can be used, as the service does not start | set `WEBUI_USERNAME` and `WEBUI_PASSWORD` in `/etc/quickrest/env`, or `WEBUI_RESET_2FA=true`, and restart; take the second out afterwards |
 | Another person lost theirs | an admin removes their second factor, or sets a new password |
 | The provider of single sign-on is down | `WEBUI_LOCAL_LOGIN=true`, restart, log in with a password |
 | `users.json` or `tokens.json` is broken | the page says so; nobody of that file logs in and it is never written over: fix or remove it by hand (in `web/` of the configuration folder) |
 
-All of these need root on the machine: whoever has it can do anything anyway.
+All of these need root on the machine: whoever has it can do anything anyway. The two commands end
+the sessions of the main account, forget the wrong passwords counted until then, and are in the
+[audit log](../guide/monitoring.md#audit-log) with the user who gave them. In a container:
+`docker exec quickrest quickrest reset-password`.

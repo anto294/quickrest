@@ -175,6 +175,16 @@ sudo quickrest change-settings email_to+=anna@example.com notify_on=always
   back and removing one are done in the page, with the password.
 - What stays in the page: the login, the people and their tokens, the keys, updates.
 
+### Locked out
+
+| Command | Does |
+|---|---|
+| `quickrest reset-password` | gives the main account a new password, made here and shown once, or the one of `--password @FILE` |
+| `quickrest reset-2fa` | removes the second factor of the main account, for who lost the phone and the recovery codes |
+
+More in [Locked out?](../admin/people-and-sign-in.md#locked-out). They are not for a main account
+that `WEBUI_PASSWORD` sets: it is changed there.
+
 ### Options of more than one command
 
 | Option | With | Does |

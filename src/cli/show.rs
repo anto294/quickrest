@@ -1669,3 +1669,43 @@ pub fn state_copied(made: &Value, copies: &Value) -> String {
         None => format!("Copy made: {name}\n"),
     }
 }
+
+// ---------------------------
+//   Coming back in, in words
+// ---------------------------
+/// What is said of the new password of the main account; made: the one made here, shown this once.
+pub fn password_reset(done: &Value, made: Option<&str>) -> String {
+    let name = clean(&plain(&done["username"]));
+    let mut told = match made {
+        Some(made) => format!(
+            "The new password of {name}: {made}\nIt is shown this once. Log in with it, then change it in Settings, Security.\n"
+        ),
+        None => format!("The password of {name} is changed.\n"),
+    };
+    if done["second_factor"] == true {
+        told.push_str("The code of the second factor is still asked. Without the phone: quickrest reset-2fa\n");
+    }
+    if done["local_login"] == false {
+        told.push_str(
+            "Passwords do not log in here now, only single sign-on does. To let them in, set WEBUI_LOCAL_LOGIN=true\n\
+             (in /etc/quickrest/env, or for the container) and restart QuickRest.\n",
+        );
+    }
+    told
+}
+
+/// Why the main account was not let back in.
+pub fn not_recovered(data: &Value) -> String {
+    match data["error"].as_str() {
+        Some("auth_from_env") => {
+            "the main account is set by WEBUI_USERNAME and WEBUI_PASSWORD (in /etc/quickrest/env, or for the \
+             container): change them there, then restart QuickRest"
+                .into()
+        }
+        Some("setup_required") => {
+            "there is no account yet: open the page and enter the setup code, which quickrest log --source gateway shows"
+                .into()
+        }
+        _ => error_text(data),
+    }
+}

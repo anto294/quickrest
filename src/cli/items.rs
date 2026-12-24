@@ -83,7 +83,7 @@ pub(super) async fn given(kind: Kind, words: &[String], console: &Console<'_>) -
 }
 
 /// The text of a file, without its last line break.
-fn read_file(path: &str) -> Result<String, String> {
+pub(super) fn read_file(path: &str) -> Result<String, String> {
     use std::io::Read as _;
     let mut text = String::new();
     let read = std::fs::File::open(path).and_then(|file| file.take(MAX_SECRET_FILE + 1).read_to_string(&mut text));

@@ -1776,3 +1776,216 @@ async fn four_eyes() {
         "{audit:?}"
     );
 }
+
+/// A request on the command line's socket from a user of this machine: its status and its JSON.
+async fn command(
+    router: &Router,
+    uid: Option<u32>,
+    method: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+    body: &str,
+) -> (u16, Value) {
+    let mut request = axum::http::Request::builder().method(method).uri(path);
+    for (name, value) in headers {
+        request = request.header(*name, *value);
+    }
+    let mut request = request.body(Body::from(body.to_string())).unwrap();
+    if let Some(uid) = uid {
+        let peer = axum::extract::ConnectInfo(crate::api::Peer(Some(uid)));
+        request.extensions_mut().insert(peer);
+    }
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status().as_u16();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+}
+
+/// On the command line's socket a request does what the person whose password it brings may do, and
+/// no more: the roles, the second factor, the limits and the four eyes are those of the page.
+#[tokio::test]
+async fn the_command_line_is_a_person() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, page, lines, core) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let app = terminal_router(&gateway, vec![0]);
+    let root = Some(0);
+    let admin = [(PERSON, "admin"), (REAUTH_PASSWORD, "admin-pass")];
+    let copy = "/api/v1/state/copies/state-20261211T001500Z";
+
+    // Root alone connects, and without a password only looks at who there is.
+    for stranger in [None, Some(1000)] {
+        assert_eq!(command(&app, stranger, "GET", "/api/v1/users", &admin, "").await.0, 403);
+    }
+    let (status, people) = command(&app, root, "GET", "/api/v1/users", &[], "").await;
+    assert_eq!((status, &people["owner"]["name"]), (200, &json!("admin")));
+    assert_eq!(command(&app, root, "GET", "/api/v1/tokens", &[], "").await.0, 200);
+    for (method, path) in [
+        ("POST", "/api/v1/users"),
+        ("DELETE", "/api/v1/users/anna"),
+        ("POST", "/api/v1/tokens"),
+        ("DELETE", copy),
+        ("GET", "/api/v1/config"),
+        ("POST", "/api/v1/key/reveal"),
+    ] {
+        // Whatever the request says of itself.
+        let said = [
+            (HEADER_REAUTH, "1"),
+            (HEADER_ROLES, "admin"),
+            (HEADER_USER, "admin"),
+            (REAUTH_PASSWORD, "admin-pass"),
+        ];
+        let (status, refused) = command(&app, root, method, path, &said, "{}").await;
+        assert_eq!(
+            (status, &refused["error"]),
+            (403, &json!("reauth_required")),
+            "{method} {path}"
+        );
+    }
+
+    // With a person: a protected operation gets to the core, which has no such copy.
+    let (status, answer) = command(&app, root, "DELETE", copy, &admin, "").await;
+    assert_eq!((status, &answer["error"]), (404, &json!("copy_unknown")));
+    let olga = json!({"name": "olga", "password": "olga-pass", "roles": ["operator"]}).to_string();
+    assert_eq!(command(&app, root, "POST", "/api/v1/users", &admin, &olga).await.0, 200);
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.ends_with("Person \"olga\" added (operator) by \"admin\" from \"the command line\""))
+    );
+    // Not an admin: neither here nor in the core.
+    let as_olga = [(PERSON, "olga"), (REAUTH_PASSWORD, "olga-pass")];
+    for path in ["/api/v1/tokens", "/api/v1/key/reveal"] {
+        let (status, refused) = command(&app, root, "POST", path, &as_olga, "{}").await;
+        assert_eq!((status, &refused["error"]), (403, &json!("role_forbidden")), "{path}");
+    }
+
+    // The second factor: asked, right once, and not a second time.
+    let secret = gateway.auth.begin_totp("olga").unwrap();
+    let step = totp::now() / totp::STEP;
+    let code = |at: i64| totp::code_at(&secret, at).unwrap();
+    gateway.auth.confirm_totp("olga", "olga-pass", &code(step)).unwrap();
+    let (status, refused) = command(&app, root, "GET", "/api/v1/status", &as_olga, "").await;
+    assert_eq!((status, &refused["error"]), (401, &json!("code_required")));
+    let next = code(step + 1);
+    let with_code = [as_olga[0], as_olga[1], (REAUTH_CODE, next.as_str())];
+    assert_eq!(command(&app, root, "GET", "/api/v1/status", &with_code, "").await.0, 200);
+    let (status, refused) = command(&app, root, "GET", "/api/v1/status", &with_code, "").await;
+    assert_eq!((status, &refused["error"]), (401, &json!("wrong_code")));
+
+    // Four eyes: it waits for another admin, who approves from here too, but not who asked.
+    let anna = json!({"name": "anna", "password": "anna-pass", "roles": ["admin"]}).to_string();
+    assert_eq!(command(&app, root, "POST", "/api/v1/users", &admin, &anna).await.0, 200);
+    gateway.approvals.set_enabled(true).unwrap();
+    let (status, waits) = command(&app, root, "DELETE", copy, &admin, "").await;
+    assert_eq!((status, &waits["error"]), (403, &json!("approval_pending")));
+    let approve = format!("/api/v1/approvals/{}/approve", waits["approval"]["id"].as_str().unwrap());
+    assert_eq!(
+        command(&app, root, "POST", &approve, &admin, "").await.1["error"],
+        "approval_own"
+    );
+    let as_anna = [(PERSON, "anna"), (REAUTH_PASSWORD, "anna-pass")];
+    assert_eq!(command(&app, root, "POST", &approve, &as_anna, "").await.0, 200);
+    assert_eq!(command(&app, root, "DELETE", copy, &admin, "").await.0, 404);
+
+    // Wrong passwords are counted, for the command line alone: the page still lets its people in.
+    for _ in 0..LOGIN_MAX_FAILURES {
+        gateway.logins.failed("the command line");
+    }
+    let (status, refused) = command(&app, root, "DELETE", copy, &admin, "").await;
+    assert_eq!((status, &refused["error"]), (429, &json!("too_many_attempts")));
+    let login = json!({"username": "admin", "password": "admin-pass"}).to_string();
+    assert_eq!(send(&page, "POST", "/api/v1/login", &[FETCH], &login, LAN).await.0, 200);
+    drop(core);
+}
+
+/// Root lets the main account back in: another password, or no second factor. Its sessions end and
+/// the wrong passwords are forgotten; and only on the command line's socket.
+#[tokio::test]
+async fn the_main_account_comes_back_in() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, page, lines, _core) = setup(dir.path(), &[]).await;
+    let app = terminal_router(&gateway, vec![0]);
+    let recover = async |body: Value| {
+        command(
+            &app,
+            Some(0),
+            "POST",
+            RECOVER_PATH,
+            &[(HEADER_USER, "root (sudo, anna)")],
+            &body.to_string(),
+        )
+        .await
+    };
+    let (status, refused) = recover(json!({"password": "a new password"})).await;
+    assert_eq!((status, &refused["error"]), (409, &json!("setup_required")));
+
+    gateway.auth.set_credentials("boss", "the old password", "").unwrap();
+    let session = gateway
+        .auth
+        .new_session(gateway.auth.identity("boss").unwrap(), SESSION_LIFETIME);
+    let cookie = format!("{SESSION_COOKIE}={session}");
+    // Not from the network, whoever asks.
+    let body = json!({"password": "a new password"}).to_string();
+    let (status, ..) = send(&page, "POST", RECOVER_PATH, &[FETCH, ("cookie", &cookie)], &body, LAN).await;
+    assert_eq!(status, 404);
+    assert_eq!(command(&app, Some(1000), "POST", RECOVER_PATH, &[], &body).await.0, 403);
+    assert!(gateway.auth.check("boss", "the old password") && gateway.auth.session_valid(Some(&session)));
+
+    let secret = gateway.auth.begin_totp("boss").unwrap();
+    let code = totp::code_at(&secret, totp::now() / totp::STEP).unwrap();
+    gateway.auth.confirm_totp("boss", "the old password", &code).unwrap();
+    for _ in 0..LOGIN_MAX_FAILURES {
+        gateway.logins.failed(LAN);
+    }
+    assert!(gateway.logins.blocked(LAN));
+    let (status, refused) = recover(json!({"password": "short"})).await;
+    assert_eq!((status, &refused["error"]), (400, &json!("password_too_short")));
+    let (status, done) = recover(json!({"password": "a new password"})).await;
+    assert_eq!(
+        (status, done),
+        (
+            200,
+            json!({"username": "boss", "second_factor": true, "removed": false, "local_login": true})
+        )
+    );
+    assert!(gateway.auth.check("boss", "a new password") && !gateway.auth.check("boss", "the old password"));
+    assert!(!gateway.auth.session_valid(Some(&session)) && !gateway.logins.blocked(LAN));
+    // It is kept: a gateway that starts again has it.
+    let again = AuthStore::new(&dir.path().join("web"), &Env::new());
+    assert!(again.check("boss", "a new password") && again.totp_enabled("boss"));
+
+    for removed in [true, false] {
+        let (status, done) = recover(json!({"second_factor": true})).await;
+        assert_eq!(
+            (status, done),
+            (
+                200,
+                json!({"username": "boss", "second_factor": false, "removed": removed, "local_login": true})
+            )
+        );
+    }
+    let told: Vec<String> = lines
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("main account"))
+        .cloned()
+        .collect();
+    assert_eq!(
+        told,
+        [
+            "AUDIT: New password of the main account set (\"boss\"); its sessions ended by \"root (sudo, anna)\" from \"the command line\"",
+            "AUDIT: Second factor of the main account removed (\"boss\"); its sessions ended by \"root (sudo, anna)\" from \"the command line\"",
+        ]
+        .map(|line| line.replace("AUDIT: ", AUDIT_PREFIX))
+    );
+
+    // One set in the environment is changed there.
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, ..) = setup(dir.path(), &[("WEBUI_PASSWORD", "admin-pass")]).await;
+    let app = terminal_router(&gateway, vec![0]);
+    let (status, refused) = command(&app, Some(0), "POST", RECOVER_PATH, &[], &body).await;
+    assert_eq!((status, &refused["error"]), (400, &json!("auth_from_env")));
+}

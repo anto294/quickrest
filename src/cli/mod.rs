@@ -10,6 +10,7 @@
 
 mod fields;
 mod items;
+mod people;
 mod settings;
 mod show;
 mod table;
@@ -36,8 +37,9 @@ use self::table::{
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
-    SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, env_text,
+    SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, WEB_DIR, env_text,
 };
+use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
 
 /// The folder of the configuration with the packages and the install script (CONFIG_DIR of the unit).
@@ -255,6 +257,8 @@ type Step<T> = Result<T, Halt>;
 pub struct Service {
     /// COMMAND_SOCKET.
     pub socket: PathBuf,
+    /// The gateway's, for what it alone answers (gateway/terminal.rs).
+    pub gateway: PathBuf,
     /// Who asks, for the audit log.
     pub who: String,
 }
@@ -267,13 +271,14 @@ impl Service {
     pub fn of(env: &Env) -> Self {
         Self {
             socket: config_dir(env).join(COMMAND_SOCKET),
+            gateway: config_dir(env).join(WEB_DIR).join(COMMAND_SOCKET),
             who: who(env),
         }
     }
 
     /// Send a request: the answer, its body still to be read.
     async fn open(&self, method: &str, path: &str, body: Option<&Value>) -> Step<hyper::Response<Incoming>> {
-        self.open_within(crate::gateway::CORE_TIMEOUT, method, path, body).await
+        self.open_within(gateway::CORE_TIMEOUT, method, path, body).await
     }
 
     /// open, for an answer that may take as long as limit to come.
@@ -287,17 +292,56 @@ impl Service {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .map_err(|err| Halt::Failed(self.not_there(&err)))?;
-        let request = hyper::Request::builder()
+        self.request(stream, limit, &[], method, path, body).await
+    }
+
+    /// Send a request over a connection, with some headers more.
+    async fn request(
+        &self,
+        stream: tokio::net::UnixStream,
+        limit: Duration,
+        headers: &[(&str, String)],
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Step<hyper::Response<Incoming>> {
+        let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
             .header("host", "core")
             .header("content-type", "application/json")
-            .header(HEADER_USER, crate::text::header_name(&self.who))
+            .header(HEADER_USER, crate::text::header_name(&self.who));
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let request = request
             .body(Full::new(Bytes::from(body.map(Value::to_string).unwrap_or_default())))
             .map_err(|err| broken(&err.to_string()))?;
-        crate::gateway::request_on(stream, request, limit)
-            .await
-            .map_err(|err| broken(&err))
+        gateway::request_on(stream, request, limit).await.map_err(|err| broken(&err))
+    }
+
+    /// Send a request to the gateway, for a person (none for what root needs no password for): the
+    /// status and the JSON of the answer.
+    async fn send_to_gateway(
+        &self,
+        person: Option<&Person>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Step<(u16, Value)> {
+        let Ok(stream) = tokio::net::UnixStream::connect(&self.gateway).await else {
+            // The service's own answer first: when it does not run, that is what there is to say.
+            self.ask("GET", "/api/v1/status", None).await?;
+            return Err(Halt::Failed(
+                "the part of QuickRest that checks the passwords does not answer: quickrest log --source gateway says why"
+                    .into(),
+            ));
+        };
+        let headers = person.map_or_else(Vec::new, Person::headers);
+        // It passes the request on to the core, and gives up a moment later than that.
+        let limit = gateway::CORE_TIMEOUT + Duration::from_secs(5);
+        let answer = self.request(stream, limit, &headers, method, path, body).await?;
+        Ok((answer.status().as_u16(), read_json(answer).await?))
     }
 
     /// Send a request: the status and the JSON of the answer.
@@ -324,6 +368,33 @@ impl Service {
             ),
             _ => format!("cannot reach the service on {}: {err}", self.socket.display()),
         }
+    }
+}
+
+// ---------------------------
+//   Person
+// ---------------------------
+/// Who a request to the gateway is made for, with what proves it.
+struct Person {
+    /// The name.
+    name: String,
+    /// The password.
+    password: String,
+    /// The one-time code, or a recovery one; "" for who has no second factor.
+    code: String,
+}
+
+// ---------------------------
+//   Person impl
+// ---------------------------
+impl Person {
+    /// The headers that carry them, percent-encoded: a header holds visible ASCII only.
+    fn headers(&self) -> Vec<(&'static str, String)> {
+        vec![
+            (gateway::PERSON, escaped(&self.name)),
+            (gateway::REAUTH_PASSWORD, escaped(&self.password)),
+            (gateway::REAUTH_CODE, escaped(&self.code)),
+        ]
     }
 }
 
@@ -630,6 +701,8 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::enabled(&answer));
             }
         }
+        "reset-password" => return people::reset_password(asked, service, console).await,
+        "reset-2fa" => return people::reset_second_factor(asked, service, console).await,
         "settings" => return settings::show_all(asked, service, console).await,
         "change-settings" => return settings::change(asked, service, console, stop).await,
         "test-notification" => return settings::test_notification(asked, service, console).await,
