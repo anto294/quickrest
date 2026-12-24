@@ -98,8 +98,34 @@ async fn main() -> ExitCode {
 async fn command(env: &Env, arguments: &[String], stop: &CancellationToken) -> u8 {
     let (mut out, mut err) = (std::io::stdout(), std::io::stderr());
     let (screen, live) = (out.is_terminal(), err.is_terminal());
-    let mut console = cli::Console::new(&mut out, &mut err, live).on_screen(screen);
+    let mut console = cli::Console::new(&mut out, &mut err, live)
+        .on_screen(screen)
+        .reading(standard_input);
     cli::run(arguments, &cli::Service::of(env), &mut console, stop).await
+}
+
+// ---------------------------
+//   standard_input
+// ---------------------------
+/// The standard input to its end, for a command that takes a secret from there. Not from a
+/// keyboard: what is typed would show.
+fn standard_input() -> Result<String, String> {
+    use std::io::Read as _;
+    let input = std::io::stdin();
+    if input.is_terminal() {
+        return Err(
+            "@- takes the value from another program, not from the keyboard, where it would show: \
+                    systemd-ask-password | quickrest ..."
+                .into(),
+        );
+    }
+    let mut text = String::new();
+    let most = quickrest::declared::MAX_SECRET_FILE;
+    match input.lock().take(most + 1).read_to_string(&mut text) {
+        Err(err) => Err(format!("cannot read the standard input: {err}")),
+        Ok(_) if text.len() as u64 > most => Err("what came from the standard input is too long".into()),
+        Ok(_) => Ok(text),
+    }
 }
 
 // ---------------------------

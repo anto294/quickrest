@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 
 use serde_json::Value;
 
+use super::fields::{self, Kind};
 use crate::alerts::texts;
 use crate::clock::local_text;
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
@@ -901,8 +902,27 @@ pub fn test_failure(tested: &Value) -> Option<String> {
         return Some(text("disk.away_test", &[]));
     }
     let code = tested["code"].as_str().filter(|code| !code.is_empty()).unwrap_or("unknown");
-    (tested["state"] != "ok").then(|| text_of(&format!("error.{code}"), &tested["params"]))
+    let here = TEST_HINTS.iter().find(|(of, _)| *of == code);
+    let here = here.map_or_else(String::new, |(_, hint)| format!("\n{hint}"));
+    (tested["state"] != "ok").then(|| format!("{}{here}", text_of(&format!("error.{code}"), &tested["params"])))
 }
+
+/// What follows the page's words on a test that failed, by their code: how the command line does
+/// what the page says to do there, and where to read why, when the words do not tell it.
+const TEST_HINTS: [(&str, &str); 4] = [
+    (
+        "host_key_unknown",
+        "Here: ssh-keyscan [-p PORT] HOST > FILE, compare what ssh-keygen -lf FILE says with the server's own, then\n\
+         quickrest change-storage STORAGE options.host_keys=@FILE",
+    ),
+    (
+        "cert_untrusted",
+        "Here: the server's certificate, or that of the authority that signed it, in a file, then\n\
+         quickrest change-storage STORAGE ca_cert=@FILE",
+    ),
+    ("rclone_failed", "What it said: quickrest log --source rclone"),
+    ("restic_failed", "What it said: quickrest log --source restic"),
+];
 
 // ---------------------------
 //   Report in words
@@ -1220,14 +1240,204 @@ pub fn enabled(answer: &Value) -> String {
         (false, true) => format!("{name} was not paused."),
         (false, false) => format!("{name} is paused already."),
     };
-    let then = if plan["schedule"].as_str().unwrap_or_default().is_empty() {
+    format!("{done} {}\n", runs_next(plan, &answer["next"]))
+}
+
+/// When a plan runs by itself.
+fn runs_next(plan: &Value, next: &Value) -> String {
+    if plan["schedule"].as_str().unwrap_or_default().is_empty() {
         "It has no schedule: it runs only when started.".to_string()
-    } else if on {
-        format!("Its next backup: {}.", when(&answer["next"]))
+    } else if plan["enabled"] == true && next.is_null() {
+        // A day that no calendar has, or a service that does not answer any more.
+        "When it runs next is in quickrest status.".to_string()
+    } else if plan["enabled"] == true {
+        format!("Its next backup: {}.", when(next))
     } else {
         "Its schedule does not run until quickrest resume.".to_string()
+    }
+}
+
+// ---------------------------
+//   Plans and storages in words
+// ---------------------------
+/// The name of a plan or a storage.
+pub fn name(one: &Value) -> String {
+    plain(&one["name"])
+}
+
+/// A plan or a storage with its fields, as the commands take them (all, or those that say
+/// something); then what is kept and not shown, and what is wrong in it.
+pub fn one(kind: Kind, document: &Value, names: &Names, all: bool) -> String {
+    let mut shown = String::new();
+    for line in fields::written(kind, document, names, all) {
+        let _ = writeln!(shown, "{}", clean(&line));
+    }
+    let mut kept: Vec<String> = match kind {
+        Kind::Plan => [("healthcheck_set", "healthcheck_url"), ("db_password_set", "db_password")]
+            .iter()
+            .filter(|(set, _)| document[*set] == true)
+            .map(|(_, field)| (*field).to_string())
+            .collect(),
+        Kind::Storage => list(&document["secret_set"])
+            .iter()
+            .map(|secret| format!("secrets.{}", clean(&plain(secret))))
+            .collect(),
     };
-    format!("{done} {then}\n")
+    if document["ca_cert"].as_str().is_some_and(|text| !text.is_empty()) {
+        kept.push("ca_cert".into());
+    }
+    if !kept.is_empty() {
+        let _ = writeln!(shown, "\nSet, and not shown: {}", kept.join(", "));
+    }
+    let keys = fields::fingerprints(document);
+    if !keys.is_empty() {
+        let _ = writeln!(shown, "\n{}:{}", text("hostkey.title", &[]), keys.concat());
+    }
+    for problem in list(&document["problems"]) {
+        let _ = writeln!(shown, "\n! {}", clean(&problem_text(problem)));
+    }
+    if !all {
+        let _ = writeln!(
+            shown,
+            "\nThe other fields are as in a new {}: --all shows them too.",
+            kind.word()
+        );
+    }
+    shown
+}
+
+/// What became of a plan or a storage just saved. changes: what differs in it, None for a new
+/// one; of a new plan it says where its backups go and what it keeps. tested: a storage's test.
+pub fn saved(kind: Kind, one: &Value, changes: Option<&[String]>, tested: &Value, next: &Value, names: &Names) -> String {
+    let name = clean(&name(one));
+    let mut told = String::new();
+    for change in changes.unwrap_or_default() {
+        let _ = writeln!(told, "{change}");
+    }
+    match changes {
+        Some([]) => return format!("{name} is so already: nothing changed.\n"),
+        Some(_) => {
+            let _ = write!(told, "{name} is changed.");
+        }
+        None if kind == Kind::Storage => {
+            let _ = write!(told, "{name} is made.");
+        }
+        None => {
+            let _ = write!(
+                told,
+                "{name} is made: {}. It keeps {}.",
+                place(one, names),
+                retention(&one["retention"], one["forget"] == true)
+            );
+        }
+    }
+    match kind {
+        Kind::Plan => {
+            let _ = write!(told, " {}", runs_next(one, next));
+        }
+        Kind::Storage if tested["waiting"] == "disk_absent" => {
+            let _ = write!(told, " {}", text("disk.away_test", &[]));
+        }
+        Kind::Storage if tested["state"] == "ok" => {
+            let _ = write!(told, " {}", text("storage.test_ok", &[]));
+        }
+        Kind::Storage => {}
+    }
+    told.push('\n');
+    told
+}
+
+/// Why a plan or a storage was not saved, and what to do about it from here.
+pub fn not_saved(data: &Value, names: &Names) -> String {
+    // The page asks the password for it: a command has none to give.
+    if data["error"] == "reauth_required" {
+        return "nothing was saved: this lets the retention remove snapshots that the plan keeps now. The page does \
+                it, after the password; so does a file of configuration as code: quickrest config apply"
+            .into();
+    }
+    let mut why = error_text(data);
+    let problems = list(&data["problems"]);
+    let any = |code: &str| problems.iter().any(|problem| problem["code"] == code);
+    // Which folder, and those that root opened: the page shows them where one is chosen.
+    for path in problems.iter().filter_map(|problem| problem["params"]["path"].as_str()) {
+        let _ = write!(why, "\n  {}", clean(path));
+    }
+    for (variable, roots, there) in [
+        ("BACKUP_ROOTS", "backup", any("path_outside_roots")),
+        ("REPO_ROOTS", "repo", why.contains("REPO_ROOTS")),
+    ] {
+        if there {
+            let open: Vec<String> = list(&names.config["roots"][roots]).iter().map(plain).collect();
+            let open = if open.is_empty() {
+                "not set".to_string()
+            } else {
+                clean(&open.join(":"))
+            };
+            let _ = write!(
+                why,
+                "\n{variable} is {open} (set in /etc/quickrest/env, or for the container)"
+            );
+        }
+    }
+    if any("global_key_unset") {
+        why.push_str(GLOBAL_KEY_HINT);
+    }
+    why
+}
+
+/// How to set the key of the backups, where there is none.
+const GLOBAL_KEY_HINT: &str = "\nThe backups are encrypted with it. Set it in the page (Settings, Keys), or here, once, from a\n\
+    file with global_key: in it: quickrest config apply FILE";
+
+/// What is said to who makes a plan and does not say where, with more than one storage or none.
+pub fn which_storage(names: &Names) -> String {
+    let all = names.list("storages");
+    if all.is_empty() {
+        return "there is no storage yet, for the plan to go on: quickrest add-storage makes one".into();
+    }
+    let mut why = "which storage? storage=NAME, one of:".to_string();
+    for (id, name) in all {
+        let _ = write!(why, "\n  {id}  {}", clean(&name));
+    }
+    why
+}
+
+/// The names of the plans that use a storage: for their repository, a copy, or the files to back up.
+pub fn users(storage: &str, names: &Names) -> Vec<String> {
+    let uses = |plan: &&Value| {
+        plan["storage"] == storage
+            || plan["source"] == storage
+            || list(&plan["replicas"]).iter().any(|copy| copy["storage"] == storage)
+    };
+    list(&names.config["plans"])
+        .iter()
+        .filter(uses)
+        .map(|plan| clean(&name(plan)))
+        .collect()
+}
+
+/// Where a plan, or a copy of it, has its repository.
+fn place(at: &Value, names: &Names) -> String {
+    let storage = names.name("storages", &plain(&at["storage"]));
+    format!("on {}, in {}", clean(&storage), clean(&plain(&at["path"])))
+}
+
+/// What is said of a plan whose repository is somewhere else from now on; before is the plan as
+/// it was.
+pub fn left_behind(before: &Value, names: &Names) -> String {
+    format!("The backups made until now stay {}.", place(before, names))
+}
+
+/// What stays when a plan or a storage is deleted.
+pub fn stays(kind: Kind, document: &Value, names: &Names) -> String {
+    if kind == Kind::Storage {
+        return "What is in it stays.".into();
+    }
+    let places: Vec<String> = std::iter::once(document)
+        .chain(list(&document["replicas"]))
+        .map(|at| place(at, names))
+        .collect();
+    format!("Its backups stay {}.", places.join("; "))
 }
 
 /// The changes a file of configuration as code made, one a line; "" when it was not all applied.
@@ -1245,13 +1455,20 @@ pub fn declared_failing(status: &Value) -> String {
     let mut text = String::new();
     let failing = list(&status["failing"]);
     for one in failing {
-        let why = test_failure(&one["tested"]).unwrap_or_default();
-        let _ = writeln!(text, "! {}: {why}", clean(&plain(&one["name"])));
+        text.push_str(&unusable(&plain(&one["name"]), &one["tested"]));
     }
     if failing.iter().any(|one| one["kind"] == "repo") {
-        text.push_str("Once a plan's storage can be used, this makes its repository: quickrest test PLAN --create\n");
+        text.push_str(CREATE_LATER);
     }
     text
+}
+
+/// What to do for a repository that could not be made.
+pub const CREATE_LATER: &str = "Once a plan's storage can be used, this makes its repository: quickrest test PLAN --create\n";
+
+/// A storage or a repository that cannot be used now, with the reason.
+pub fn unusable(name: &str, tested: &Value) -> String {
+    format!("! {}: {}\n", clean(name), test_failure(tested).unwrap_or_default())
 }
 
 /// What came of a file of configuration as code: whether it is in force, else why not.

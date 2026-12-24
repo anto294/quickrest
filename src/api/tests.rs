@@ -3811,3 +3811,52 @@ async fn a_download_is_in_the_audit_log() {
     expected.push(first);
     assert_eq!(audited(), expected);
 }
+
+/// What a command may do besides its roles is what is listed, by method and by route: anything
+/// else of an administrator's, there today or added tomorrow, is not.
+#[test]
+fn what_a_command_may_do() {
+    let plan = "/api/v1/plans/{plan}";
+    let may = |method: &str, template: &str, path: &str| command_may(&method.parse().unwrap(), template, path);
+    for (method, template) in [
+        ("POST", "/api/v1/plans"),
+        ("PUT", plan),
+        ("DELETE", plan),
+        ("POST", "/api/v1/storages"),
+        ("PUT", "/api/v1/storages/{storage}"),
+        ("DELETE", "/api/v1/storages/{storage}"),
+        ("POST", DECLARED_APPLY_PATH),
+        ("POST", DECLARED_CHECK_PATH),
+    ] {
+        assert!(may(method, template, template), "{method} {template}");
+        assert!(
+            !may("PATCH", template, template) && !may("GET", template, template),
+            "{template}"
+        );
+    }
+    let operation = "/api/v1/plans/{plan}/{op}";
+    for (last, allowed) in [("pause", true), ("resume", true), ("command", false), ("anything", false)] {
+        assert_eq!(
+            may("POST", operation, &format!("/api/v1/plans/abcd1234/{last}")),
+            allowed,
+            "{last}"
+        );
+    }
+    for (method, template) in [
+        ("PUT", "/api/v1/settings"),
+        ("POST", "/api/v1/plans/dry-run"),
+        ("POST", "/api/v1/plans/{plan}/command/write"),
+        ("POST", "/api/v1/storages/{storage}/repository"),
+        ("GET", "/api/v1/storages/{storage}/folders"),
+        ("POST", "/api/v1/host-keys"),
+        ("GET", "/api/v1/browse"),
+        ("POST", "/api/v1/key"),
+        ("POST", "/api/v1/state/import"),
+        ("PUT", "/api/v1/plans"),
+        ("POST", plan),
+        ("", ""),
+    ] {
+        let method = if method.is_empty() { "POST" } else { method };
+        assert!(!may(method, template, template), "{method} {template}");
+    }
+}

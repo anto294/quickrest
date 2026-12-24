@@ -121,12 +121,29 @@ pub const PREVIEW: Choice = Choice {
     value: "",
     does: "say what it would write and whether there is room, and write nothing",
 };
+/// --yes.
+pub const YES: Choice = Choice {
+    name: "yes",
+    value: "",
+    does: "do it: without it nothing is deleted, and what would go and what would stay is said",
+};
+/// --all of the fields.
+pub const EVERY: Choice = Choice {
+    name: "all",
+    value: "",
+    does: "also the fields that are as in a new one",
+};
 /// --all.
 pub const ALL: Choice = Choice {
     name: "all",
     value: "",
     does: "every one that waits",
 };
+
+/// The most words after the name of a command that takes many fields.
+const WORDS_MAX: usize = 200;
+/// The letters of the first column of the help: the commands with what they take.
+const HELP_COLUMN: usize = 22;
 
 /// Every command that talks to the service.
 pub const COMMANDS: &[Command] = &[
@@ -323,7 +340,7 @@ pub const COMMANDS: &[Command] = &[
         words: (1, 1),
         choices: &[&JSON],
         does: "reach a storage",
-        more: "STORAGE is the name of a storage, or its ID: quickrest storages lists both.",
+        more: "quickrest storages lists the storages, with their IDs.",
     },
     Command {
         name: "check",
@@ -397,6 +414,103 @@ pub const COMMANDS: &[Command] = &[
         does: "remove the locks a run that did not end left in the repository",
         more: "Only once nothing else works on that repository, from this machine or another.",
     },
+    Command {
+        name: "plan",
+        group: "Plans and storages",
+        takes: "PLAN",
+        words: (1, 1),
+        choices: &[&EVERY, &JSON],
+        does: "a plan with its fields",
+        more: "Each line is a field as quickrest change-plan takes it.",
+    },
+    Command {
+        name: "add-plan",
+        group: "",
+        takes: "NAME FIELD=VALUE...",
+        words: (2, WORDS_MAX),
+        choices: &[&JSON],
+        does: "make a plan",
+        more: "paths=FOLDER says what to back up: written once for each folder. The rest is as the page proposes it,\n\
+               each night at three on the storage there is, unless it is written:\n\
+               \n\
+               \u{20} quickrest add-plan Documents paths=/srv/documents\n\
+               \u{20} quickrest add-plan Photos paths=/srv/photos paths=/srv/raw storage='Backup disk' \\\n\
+               \u{20}     schedule='30 2 * * *' excludes='*.tmp' retention.keep_daily=14 replicas=Offsite\n\
+               \n\
+               quickrest plan PLAN --all shows the fields there are. A list (paths, excludes, tags, replicas) has one\n\
+               FIELD=VALUE for each of its own. A copy is STORAGE, or STORAGE:FOLDER.",
+    },
+    Command {
+        name: "change-plan",
+        group: "",
+        takes: "PLAN FIELD=VALUE...",
+        words: (2, WORDS_MAX),
+        choices: &[&JSON],
+        does: "change fields of a plan, and nothing else of it",
+        more: "In a list, FIELD+=VALUE adds one to those there are and FIELD-=VALUE takes one away; FIELD= empties it:\n\
+               \n\
+               \u{20} quickrest change-plan Documents schedule='0 4 * * *'\n\
+               \u{20} quickrest change-plan Documents paths+=/srv/scans excludes-='*.tmp' name=Papers\n\
+               \n\
+               quickrest plan PLAN shows its fields as they are. To keep fewer snapshots, use the page: it asks for\n\
+               the password.",
+    },
+    Command {
+        name: "delete-plan",
+        group: "",
+        takes: "PLAN",
+        words: (1, 1),
+        choices: &[&YES, &JSON],
+        does: "delete a plan; its backups stay",
+        more: "",
+    },
+    Command {
+        name: "storage",
+        group: "",
+        takes: "STORAGE",
+        words: (1, 1),
+        choices: &[&EVERY, &JSON],
+        does: "a storage with its fields",
+        more: "Each line is a field as quickrest change-storage takes it. Of its secrets, only the names.",
+    },
+    Command {
+        name: "add-storage",
+        group: "",
+        takes: "NAME FIELD=VALUE...",
+        words: (2, WORDS_MAX),
+        choices: &[&JSON],
+        does: "make a storage, and test it",
+        more: "A folder of this machine, a REST server, or one of rclone's kinds with its options:\n\
+               \n\
+               \u{20} quickrest add-storage 'Backup disk' location=/srv/backup\n\
+               \u{20} quickrest add-storage Offsite location=https://nas.example.com:8000/ \\\n\
+               \u{20}     secrets.RESTIC_REST_USERNAME=office secrets.RESTIC_REST_PASSWORD=@/root/rest-password\n\
+               \u{20} quickrest add-storage Cloud kind=b2 options.account=0012ab secrets.key=@/root/b2-key\n\
+               \u{20} quickrest add-storage NAS kind=sftp options.host=nas.example.com options.user=backup \\\n\
+               \u{20}     options.host_keys=@nas.keys secrets.pass=@/root/nas-password\n\
+               \n\
+               A secret is never written here, where every user of the machine can read it: @FILE takes it from a\n\
+               file, and @- from another program (systemd-ask-password | quickrest add-storage ...).",
+    },
+    Command {
+        name: "change-storage",
+        group: "",
+        takes: "STORAGE FIELD=VALUE...",
+        words: (2, WORDS_MAX),
+        choices: &[&JSON],
+        does: "change fields of a storage, and nothing else of it",
+        more: "quickrest storage STORAGE --all shows its fields. A secret is taken from a file (secrets.key=@FILE), and is\n\
+               removed by secrets.key= alone. One for another server is asked again: it is not sent there.",
+    },
+    Command {
+        name: "delete-storage",
+        group: "",
+        takes: "STORAGE",
+        words: (1, 1),
+        choices: &[&YES, &JSON],
+        does: "take a storage that no plan uses out of QuickRest; what is in it stays",
+        more: "",
+    },
     // Its name is of two words: the others of "quickrest config" are main.rs's.
     Command {
         name: CONFIG_APPLY,
@@ -415,7 +529,7 @@ pub const COMMANDS: &[Command] = &[
 pub const CONFIG_APPLY: &str = "config apply";
 
 /// The commands that do not talk to the service (main.rs), for the help.
-const SETUP: &[(&str, &str)] = &[
+pub const SETUP: &[(&str, &str)] = &[
     (
         "config check FILE",
         "check a file of configuration as code, and say what it would change",
@@ -542,8 +656,10 @@ pub fn command_help(command: &Command) -> String {
         text.push_str(command.more);
         text.push('\n');
     }
-    if command.takes.contains("PLAN") {
-        text.push_str("PLAN is the name of a plan, or its ID.\n");
+    for (word, one) in [("PLAN", "a plan"), ("STORAGE", "a storage")] {
+        if command.takes.contains(word) {
+            let _ = writeln!(text, "{word} is the name of {one}, or its ID.");
+        }
     }
     let rows: Vec<(String, &str)> = command
         .choices
@@ -594,17 +710,25 @@ pub fn help() -> String {
         "QuickRest {}\n\nusage: quickrest COMMAND [OPTIONS]\n       quickrest COMMAND --help\n",
         *VERSION
     );
-    let named = |command: &Command| format!("{} {}", command.name, command.takes).trim_end().to_string();
-    let width = COMMANDS.iter().map(|c| named(c).len()).max().unwrap_or(0);
+    // One longer than the column has what it does on the line under it.
+    let row = |text: &mut String, name: &str, does: &str| {
+        let under = if name.len() > HELP_COLUMN {
+            format!("\n  {:HELP_COLUMN$}", "")
+        } else {
+            String::new()
+        };
+        let _ = writeln!(text, "  {name:HELP_COLUMN$}{under}  {does}");
+    };
     for command in COMMANDS {
         if !command.group.is_empty() {
             let _ = writeln!(text, "\n{}", command.group);
         }
-        let _ = writeln!(text, "  {:width$}  {}", named(command), command.does);
+        let named = format!("{} {}", command.name, command.takes);
+        row(&mut text, named.trim_end(), command.does);
     }
     // Under the title of the last group, "Set up".
     for (name, does) in SETUP {
-        let _ = writeln!(text, "  {name:width$}  {does}");
+        row(&mut text, name, does);
     }
     text.push_str(
         "\nPLAN is the name of a plan, or its ID. The commands ask the service that runs on this machine: use\n\

@@ -1,10 +1,11 @@
 //! The commands against a core API that runs, on a fake engine.
-use super::table::usage;
+use super::table::{SETUP, usage};
 use super::*;
 use crate::api::tests::Core;
 
 use crate::store::tests::{local_storage, plan_on};
 use std::os::unix::fs::PermissionsExt as _;
+use std::sync::Arc;
 
 /// A core with a plan called Data that backs up data/ to a storage called disk, its repository
 /// made, and the command line's socket served beside it.
@@ -807,10 +808,13 @@ async fn only_the_cores_user_and_never_an_administrator() {
         (HEADER_USER, "eve"),
     ];
     let restore = json!({"snapshot": "latest", "paths": ["/a"], "into": "folder", "folder": bench.path("inplace/x")});
+    let mut fewer = serde_json::to_value(bench.core.parts.store.config().plan(&bench.plan).unwrap()).unwrap();
+    fewer["retention"]["keep_daily"] = json!(1);
     for (method, path, body, code) in [
         ("POST", "/api/v1/key/reveal", "{}".to_string(), "reauth_required"),
         ("PUT", "/api/v1/settings", "{}".to_string(), "role_forbidden"),
-        ("POST", "/api/v1/plans", "{}".to_string(), "role_forbidden"),
+        ("POST", "/api/v1/plans/dry-run", "{}".to_string(), "role_forbidden"),
+        ("GET", "/api/v1/browse?path=/", String::new(), "role_forbidden"),
         (
             "POST",
             &format!("/api/v1/plans/{}/command", bench.plan),
@@ -818,11 +822,12 @@ async fn only_the_cores_user_and_never_an_administrator() {
             "role_forbidden",
         ),
         ("POST", "/api/v1/state/export", "{}".to_string(), "reauth_required"),
+        // A plan is a command's to change, but not to keep fewer snapshots than it does.
         (
-            "DELETE",
+            "PUT",
             &format!("/api/v1/plans/{}", bench.plan),
-            String::new(),
-            "role_forbidden",
+            fewer.to_string(),
+            "reauth_required",
         ),
         (
             "POST",
@@ -1417,4 +1422,801 @@ fn a_report_in_words() {
         told.contains("only a part") && told.contains("The first 1 changes are shown."),
         "{told}"
     );
+}
+
+/// A storage and a plan are made, seen, changed and deleted from the terminal, as in the page.
+#[tokio::test]
+async fn a_storage_and_a_plan_from_the_terminal() {
+    let bench = Bench::new().await;
+    let store = &bench.core.parts.store;
+    let papers = || {
+        let config = store.config();
+        config.plans.iter().find(|p| p.name.contains("apers")).cloned()
+    };
+    std::fs::create_dir_all(bench.path("repos/second")).unwrap();
+    let location = format!("location={}", bench.path("repos/second"));
+    let out = bench.ok(&["add-storage", "Second disk", &location]).await;
+    let works = "Connected: the storage is reachable and ready for backups.\n";
+    assert_eq!(out, format!("Second disk is made. {works}"));
+
+    // Where it goes is asked when there is more than one storage; the rest is as in the page.
+    let docs = format!("paths={}", bench.path("data/docs"));
+    let (code, _, err) = bench.run(&["add-plan", "My papers (2026)", &docs]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(
+        err.contains("which storage? storage=NAME, one of:") && err.contains("  Second disk"),
+        "{err}"
+    );
+    let made = [
+        "add-plan",
+        "My papers (2026)",
+        &docs,
+        "storage=second disk",
+        "excludes=*.tmp",
+        "excludes=@eaDir",
+    ];
+    let out = bench.ok(&made).await;
+    assert!(
+        out.starts_with(
+            "My papers (2026) is made: on Second disk, in My-papers-2026. It keeps 7 daily, 4 weekly, 12 monthly. Its next \
+             backup: 2"
+        ) && out.ends_with(" 03:00.\n"),
+        "{out}"
+    );
+    let plan = papers().unwrap();
+    assert_eq!(plan.excludes, ["*.tmp", "@eaDir"]);
+    assert_eq!(
+        (plan.prune_schedule.as_str(), plan.check_subset.as_str()),
+        ("0 4 * * 0", "*/12")
+    );
+    bench.ok(&["test", "My papers (2026)"]).await;
+    let (code, _, err) = bench.run(&["add-plan", "MY PAPERS (2026)", &docs, "storage=disk"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("quickrest change-plan changes it"),
+        "{err}"
+    );
+
+    let out = bench.ok(&["plan", "my papers (2026)"]).await;
+    let first = format!(
+        "name='My papers (2026)'\nenabled=yes\n{docs}\nstorage='Second disk'\npath=My-papers-2026\nschedule='0 3 * * *'\n\
+         retention.keep_daily=7\nretention.keep_monthly=12\nretention.keep_weekly=4\n"
+    );
+    assert!(
+        out.starts_with(&first) && out.contains("\nexcludes='*.tmp'\nexcludes=@eaDir\n"),
+        "{out}"
+    );
+    assert!(
+        !out.contains("hooks.") && out.ends_with("as in a new plan: --all shows them too.\n"),
+        "{out}"
+    );
+    let out = bench.ok(&["plan", "My papers (2026)", "--all"]).await;
+    assert!(
+        out.contains("\nhooks.before=\n") && out.contains("\ntags=\n") && !out.contains("--all"),
+        "{out}"
+    );
+    assert_eq!(
+        bench.json(&["plan", "My papers (2026)", "--json"]).await["path"],
+        "My-papers-2026"
+    );
+
+    // What is written changes, and nothing else.
+    let change = [
+        "change-plan",
+        "My papers (2026)",
+        "name=Papers",
+        "schedule=",
+        "excludes-=*.tmp",
+        "retention.keep_yearly=2",
+        "replicas+=disk",
+    ];
+    assert_eq!(
+        bench.ok(&change).await,
+        "~ excludes: '*.tmp' @eaDir → @eaDir\n~ name: 'My papers (2026)' → Papers\n~ replicas: (none) → disk:My-papers-2026\n\
+         ~ retention.keep_yearly: 0 → 2\n~ schedule: '0 3 * * *' → (none)\n\
+         Papers is changed. It has no schedule: it runs only when started.\n"
+    );
+    let now = papers().unwrap();
+    let mut expected = plan.clone();
+    expected.name = "Papers".into();
+    expected.schedule = String::new();
+    expected.excludes = vec!["@eaDir".into()];
+    expected.retention.keep_yearly = 2;
+    expected.replicas.clone_from(&now.replicas);
+    assert_eq!((&now, now.replicas.len()), (&expected, 1));
+    let copy = now.replicas[0].id.clone();
+    assert_eq!(
+        bench.ok(&["change-plan", "Papers", "retries=2"]).await,
+        "Papers is so already: nothing changed.\n"
+    );
+    let answer = bench.json(&["change-plan", "Papers", "tags+=home", "--json"]).await;
+    assert_eq!(
+        (&answer["plan"]["tags"], &answer["plan"]["replicas"][0]["id"]),
+        (&json!(["home"]), &json!(copy))
+    );
+    let out = bench
+        .ok(&["change-storage", "Second disk", "max_concurrent=1", "name=Second"])
+        .await;
+    assert_eq!(
+        out,
+        format!("~ max_concurrent: 4 → 1\n~ name: 'Second disk' → Second\nSecond is changed. {works}")
+    );
+    assert!(bench.ok(&["storage", "Second"]).await.contains("\nmax_concurrent=1\n"));
+
+    // Moved to another place: the backups made until then are said to stay.
+    let out = bench.ok(&["change-plan", "Papers", "path=moved"]).await;
+    let left = "The backups made until now stay on Second, in My-papers-2026.";
+    assert!(
+        out.starts_with(&format!("~ path: My-papers-2026 → moved\n{left}\nPapers is changed.")),
+        "{out}"
+    );
+    bench.ok(&["change-plan", "Papers", "path=My-papers-2026"]).await;
+
+    // Deleted only when it is said twice; and what stays is said.
+    let (code, out, err) = bench.run(&["delete-storage", "Second", "--yes"]).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(err.contains("which cannot be deleted: Papers\n"), "{err}");
+    let stays = "Its backups stay on Second, in My-papers-2026; on disk, in My-papers-2026.";
+    let (code, out, err) = bench.run(&["delete-plan", "papers"]).await;
+    assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+    assert!(
+        err.contains(stays) && err.ends_with("quickrest delete-plan papers --yes\n"),
+        "{err}"
+    );
+    assert!(papers().is_some());
+    assert_eq!(
+        bench.ok(&["delete-plan", "papers", "--yes"]).await,
+        format!("Papers deleted. {stays}\n")
+    );
+    assert!(papers().is_none() && Path::new(&bench.path("repos/second/My-papers-2026")).exists());
+    let (code, ..) = bench.run(&["delete-storage", "Second"]).await;
+    assert_eq!((code, store.config().storages.len()), (EXIT_USAGE, 2));
+    assert_eq!(bench.json(&["delete-storage", "Second", "--yes", "--json"]).await["ok"], true);
+    assert_eq!(store.config().storages.len(), 1);
+    // Each is in the audit log, as every change.
+    let audit = bench.audit();
+    for made in ["POST /api/v1/plans by", "PUT /api/v1/storages/", "DELETE /api/v1/plans/"] {
+        let by = "by \"root (sudo, anna)\" from \"the command line\": 20";
+        assert!(
+            audit.iter().any(|l| l.starts_with(made) && l.contains(by)),
+            "{made}: {audit:?}"
+        );
+    }
+}
+
+/// Every line that plan --all and storage --all print can be given back to a command, by a real
+/// shell, and is what it was.
+#[tokio::test]
+async fn what_is_shown_can_be_written_back() {
+    let bench = Bench::new().await;
+    bench.hook("dump", "true");
+    bench
+        .change(
+            json!({"name": "It's \"odd\" $HOME", "excludes": ["*.iso", "a b", "'q'", "#x", "-y"], "tags": ["one", "two"],
+            "schedule": "*/5 * * * *", "hooks": {"before": "dump"}, "retention": {"keep_last": 3, "keep_within": "1y2m"},
+            "check_subset": "5%", "enabled": false, "replicas": [{"storage": bench.disk, "path": "copy of it"}]}),
+        )
+        .await;
+    let store = &bench.core.parts.store;
+    for (show, change, name, kind) in [
+        ("plan", "change-plan", bench.plan.as_str(), "plans"),
+        ("storage", "change-storage", bench.disk.as_str(), "storages"),
+    ] {
+        let before = store.public()[kind].clone();
+        let shown = bench.ok(&[show, name, "--all"]).await;
+        let words = shown
+            .lines()
+            .take_while(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let shell = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\n' {words}")])
+            .output()
+            .unwrap();
+        let read = String::from_utf8(shell.stdout).unwrap();
+        // The key of a repository is another command's.
+        let mut back = vec![change, name];
+        back.extend(read.lines().filter(|line| !line.starts_with("own_key")));
+        assert!(back.len() > 15, "{shown}");
+        assert!(
+            bench.ok(&back).await.ends_with(" is so already: nothing changed.\n"),
+            "{shown}"
+        );
+        assert_eq!(store.public()[kind], before);
+    }
+}
+
+/// A secret comes from a file or from another program, and is never told; it stays with its server.
+#[tokio::test]
+async fn secrets_of_a_storage_from_the_terminal() {
+    let bench = Bench::new().await;
+    let store = &bench.core.parts.store;
+    // Ports that refuse: made and changed all the same, with what is wrong said.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = port.local_addr().unwrap();
+    std::fs::write(bench.path("password"), "hunter2\n").unwrap();
+    let kept = || {
+        let config = store.config();
+        let nas = config.storages.iter().find(|s| s.name == "NAS").unwrap();
+        store.vault().storage_secrets(&nas.id, &nas.secret_names)
+    };
+    let location = format!("location=http://{address}/");
+    let password = format!("secrets.RESTIC_REST_PASSWORD=@{}", bench.path("password"));
+    let made = ["add-storage", "NAS", &location, "secrets.RESTIC_REST_USERNAME=me", &password];
+    let (code, out, err) = bench.run(&made).await;
+    let refused = format!(
+        "! NAS: {}\n",
+        text("error.storage_refused", &[("address", address.to_string())])
+    );
+    assert_eq!(
+        (code, out, err.as_str()),
+        (EXIT_WARNING, format!("NAS is made.\n{refused}"), "")
+    );
+    assert_eq!(
+        (
+            kept()["RESTIC_REST_USERNAME"].as_str(),
+            kept()["RESTIC_REST_PASSWORD"].as_str()
+        ),
+        ("me", "hunter2")
+    );
+
+    // Another field changes: they are kept. From another program: the other one is.
+    assert_eq!(bench.run(&["change-storage", "NAS", "connections=3"]).await.0, EXIT_WARNING);
+    assert_eq!(kept()["RESTIC_REST_PASSWORD"], "hunter2");
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut console = Console::new(&mut out, &mut err, false).reading(|| Ok("from a program\n".into()));
+    let words = ["change-storage", "NAS", "secrets.RESTIC_REST_PASSWORD=@-"].map(String::from);
+    let code = run(&words, &bench.service, &mut console, &CancellationToken::new()).await;
+    let out = String::from_utf8(out).unwrap();
+    assert_eq!(code, EXIT_WARNING, "{out}");
+    assert_eq!(
+        out,
+        format!("~ secrets.RESTIC_REST_PASSWORD: changed\nNAS is changed.\n{refused}")
+    );
+    assert_eq!(
+        (
+            kept()["RESTIC_REST_USERNAME"].as_str(),
+            kept()["RESTIC_REST_PASSWORD"].as_str()
+        ),
+        ("me", "from a program")
+    );
+
+    let shown = bench.ok(&["storage", "NAS", "--all"]).await;
+    let json = bench.ok(&["storage", "NAS", "--json"]).await;
+    assert!(
+        shown.contains("Set, and not shown: secrets.RESTIC_REST_PASSWORD, secrets.RESTIC_REST_USERNAME\n"),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("from a program") && !json.contains("from a program"),
+        "{shown}{json}"
+    );
+
+    // The user alone is changed too: it is not one of the fields that are shown.
+    let (code, out, _) = bench
+        .run(&["change-storage", "NAS", "secrets.RESTIC_REST_USERNAME=you"])
+        .await;
+    assert_eq!(
+        (code, out),
+        (
+            EXIT_WARNING,
+            format!("~ secrets.RESTIC_REST_USERNAME: changed\nNAS is changed.\n{refused}")
+        )
+    );
+    assert_eq!(
+        (
+            kept()["RESTIC_REST_USERNAME"].as_str(),
+            kept()["RESTIC_REST_PASSWORD"].as_str()
+        ),
+        ("you", "from a program")
+    );
+
+    // The standard input is one: not for two fields. And a secret is not a whole book.
+    std::fs::write(bench.path("book"), "x".repeat(65_537)).unwrap();
+    let book = format!("secrets.RESTIC_REST_PASSWORD=@{}", bench.path("book"));
+    for (fields, says) in [
+        (
+            ["secrets.RESTIC_REST_PASSWORD=@-", "ca_cert=@-"],
+            "ca_cert: the standard input can be read once",
+        ),
+        ([book.as_str(), "ca_cert="], "book is too large"),
+    ] {
+        let words = ["change-storage", "NAS", fields[0], fields[1]].map(String::from);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut console = Console::new(&mut out, &mut err, false).reading(|| Ok("once\n".into()));
+        let code = run(&words, &bench.service, &mut console, &CancellationToken::new()).await;
+        assert_eq!((code, out.is_empty()), (EXIT_USAGE, true));
+        let err = String::from_utf8(err).unwrap();
+        assert!(err.contains(says), "{err}");
+    }
+    assert_eq!(kept()["RESTIC_REST_PASSWORD"], "from a program");
+
+    // Not sent to another server; nor asked from a keyboard, nor twice, nor from nowhere.
+    let (code, _, err) = bench.run(&["change-storage", "NAS", "location=http://127.0.0.2:1/"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("secrets.RESTIC_REST_PASSWORD: "), "{err}");
+    for (words, says) in [
+        (
+            &["change-storage", "NAS", "secrets.RESTIC_REST_PASSWORD=@/not/there"][..],
+            "cannot read /not/there",
+        ),
+        (
+            &["change-storage", "NAS", "secrets.RESTIC_REST_PASSWORD=@-"],
+            "there is no standard input",
+        ),
+        (
+            &["change-storage", "NAS", "secrets.RESTIC_REST_PASSWORD=hunter2"],
+            "every user of this machine",
+        ),
+        (
+            &["add-storage", "X", "location=https://a:b@nas.example/"],
+            "has a password in its address",
+        ),
+        (
+            &["add-storage", "X", "name=Y", "kind=local"],
+            "the name of the new storage is the first word",
+        ),
+    ] {
+        let (code, out, err) = bench.run(words).await;
+        assert_eq!((code, out.as_str()), (EXIT_USAGE, ""), "{words:?}");
+        assert!(err.contains(says), "{words:?}: {err}");
+    }
+    let (code, _, err) = bench.run(&["add-storage", "X", "connections=1"]).await;
+    assert!(code == EXIT_FAILED && err.contains("where is it? location="), "{err}");
+    let (code, out, _) = bench.run(&["change-storage", "NAS", "secrets.RESTIC_REST_PASSWORD="]).await;
+    assert_eq!(code, EXIT_WARNING);
+    assert!(out.starts_with("~ secrets.RESTIC_REST_PASSWORD: removed\n"), "{out}");
+    assert!(!kept().contains_key("RESTIC_REST_PASSWORD") && kept().contains_key("RESTIC_REST_USERNAME"));
+    let log = bench.core.parts.logs.since(0);
+    assert!(
+        !log.iter()
+            .any(|l| l.text.contains("hunter2") || l.text.contains("from a program"))
+    );
+}
+
+/// What is said to do for a server that is not trusted yet is done as it is said, with what
+/// ssh-keyscan prints: its keys are kept, and told by the fingerprints a person compares.
+#[tokio::test]
+async fn the_keys_of_a_server_from_the_terminal() {
+    let bench = Bench::new().await;
+    let kept = || {
+        let config = bench.core.parts.store.config();
+        let nas = config.storages.iter().find(|s| s.name == "NAS").unwrap();
+        nas.options.get("host_keys").cloned().unwrap_or_default()
+    };
+    bench
+        .run(&[
+            "add-storage",
+            "NAS",
+            "kind=sftp",
+            "options.host=nas.example",
+            "options.user=me",
+        ])
+        .await;
+    assert_eq!(kept(), "");
+
+    let keys = ["ssh-rsa", "ssh-ed25519"].map(crate::hostkeys::tests::sample);
+    let lines: Vec<String> = keys
+        .iter()
+        .map(|key| {
+            let key = crate::hostkeys::to_option(std::slice::from_ref(key));
+            format!("# nas.example:22 SSH-2.0-OpenSSH_10.0\nnas.example {key}\n")
+        })
+        .collect();
+    std::fs::write(bench.path("nas.keys"), lines.concat()).unwrap();
+    let said = show::test_failure(&json!({"state": "failed", "code": "host_key_unknown"})).unwrap();
+    assert!(said.contains("ssh-keyscan [-p PORT] HOST > FILE"), "{said}");
+    let command = said.lines().last().unwrap().strip_prefix("quickrest ").unwrap();
+    let words: Vec<String> = command
+        .split(' ')
+        .map(|word| word.replace("STORAGE", "NAS").replace("FILE", &bench.path("nas.keys")))
+        .collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    let (_, out, err) = bench.run(&words).await;
+    assert_eq!((kept(), err.as_str()), (crate::hostkeys::to_option(&keys), ""));
+    let fingerprints: Vec<String> = keys
+        .iter()
+        .map(|key| format!("    {} {}\n", key.kind, crate::hostkeys::fingerprint(&key.blob)))
+        .collect();
+    let told = format!("~ options.host_keys: changed to\n{}NAS is changed.", fingerprints.concat());
+    assert!(out.starts_with(&told), "{out}");
+    let shown = bench.ok(&["storage", "NAS"]).await;
+    assert!(
+        shown.contains(&format!("\nServer's host key:\n{}", fingerprints.concat())),
+        "{shown}"
+    );
+
+    // A server that did not answer leaves an empty file: the keys stay. Taken away on purpose, they go.
+    std::fs::write(bench.path("nas.keys"), "").unwrap();
+    let (code, out, err) = bench.run(&words).await;
+    assert_eq!((code, out.as_str()), (EXIT_USAGE, ""));
+    assert!(
+        err.contains("there is nothing in ") && err.contains("options.host_keys=\n"),
+        "{err}"
+    );
+    assert_eq!(kept(), crate::hostkeys::to_option(&keys));
+    let (_, out, _) = bench.run(&["change-storage", "NAS", "options.host_keys="]).await;
+    assert!(out.starts_with("~ options.host_keys: removed\nNAS is changed."), "{out}");
+    assert_eq!(kept(), "");
+}
+
+/// What a command may not change, and what it says to who tries.
+#[tokio::test]
+async fn a_plan_a_command_may_not_change() {
+    let bench = Bench::with(Some("own.yaml")).await;
+    let plan = || bench.core.parts.store.config().plan(&bench.plan).unwrap().clone();
+    let before = plan();
+    std::fs::write(bench.path("key"), "another key\n").unwrap();
+    let key = format!("password=@{}", bench.path("key"));
+    for (words, code, says) in [
+        (
+            &["change-plan", "Data", "retention.keep_daily=1"][..],
+            EXIT_FAILED,
+            "nothing was saved: this lets the retention",
+        ),
+        (
+            &["change-plan", "Data", "paths+=/etc"],
+            EXIT_FAILED,
+            "\n  /etc\nBACKUP_ROOTS is /",
+        ),
+        (
+            &["change-plan", "Data", "storage=Tape"],
+            EXIT_FAILED,
+            "storage: there is no storage \"Tape\"",
+        ),
+        (&["change-plan", "Data", "schedule=at night"], EXIT_FAILED, "schedule: "),
+        (&["change-plan", "Data"], EXIT_USAGE, "usage: quickrest change-plan"),
+        (&["change-plan", "Data", "shedule=x"], EXIT_USAGE, "is it schedule?"),
+        (&["change-plan", "Data", &key], EXIT_USAGE, "is changed in the page"),
+        (
+            &["change-plan", "Other", "retries=1"],
+            EXIT_FAILED,
+            "there is no plan \"Other\"",
+        ),
+        (
+            &["delete-storage", "disk", "--yes"],
+            EXIT_FAILED,
+            "which cannot be deleted: Data",
+        ),
+        (&["add-storage", "X", "location=/etc"], EXIT_FAILED, "\nREPO_ROOTS is /"),
+    ] {
+        let (ended, out, err) = bench.run(words).await;
+        assert_eq!((ended, out.as_str()), (code, ""), "{words:?}: {err}");
+        assert!(err.contains(says), "{words:?}: {err}");
+    }
+    assert_eq!(plan(), before);
+    // The file of configuration as code has the last word on what it names.
+    let data = bench.path("data");
+    let text = format!("plans:\n  - name: Data\n    storage: disk\n    path: main\n    paths: [{data}]\n    forget: false\n");
+    bench.configuration("own.yaml", &text, true);
+    bench.ok(&["config", "apply"]).await;
+    for words in [&["change-plan", "Data", "retries=1"][..], &["delete-plan", "Data", "--yes"]] {
+        let (code, _, err) = bench.run(words).await;
+        assert!(
+            code == EXIT_FAILED && err.contains("The file of configuration as code sets this"),
+            "{err}"
+        );
+    }
+    assert_eq!(plan().retries, 2);
+}
+
+/// A storage is used by a plan for its repository, for a copy, or for the files it backs up; and
+/// what failed is told but for what waits for its disk.
+#[test]
+fn who_uses_a_storage_and_what_failed() {
+    let plan = |name: &str, storage: &str, source: &str, copy: &str| json!({"name": name, "storage": storage, "source": source, "replicas": [{"storage": copy, "path": "x"}]});
+    let names = Names {
+        config: json!({"plans": [plan("One", "a", "", "b"), plan("Two", "b", "c", "b"), plan("Three", "b", "", "a")]}),
+    };
+    for (storage, plans) in [
+        ("a", vec!["One", "Three"]),
+        ("b", vec!["One", "Two", "Three"]),
+        ("c", vec!["Two"]),
+        ("d", vec![]),
+    ] {
+        assert_eq!(show::users(storage, &names), plans, "{storage}");
+    }
+    let (ok, bad, away) = (
+        json!({"state": "ok"}),
+        json!({"state": "failed"}),
+        json!({"state": "failed", "waiting": "disk_absent"}),
+    );
+    let answer = json!({"tested": {"r1": ok, "r2": bad, "r3": away}});
+    assert_eq!(items::failing(Kind::Plan, &answer), [("r2".to_string(), &bad)]);
+    for (tested, failed) in [(&ok, 0), (&bad, 1), (&away, 0), (&Value::Null, 0)] {
+        assert_eq!(items::failing(Kind::Storage, &json!({"tested": tested})).len(), failed);
+    }
+    // The page's words, then what is done from here, or where the program's own words are.
+    for (code, here) in [
+        ("storage_auth", ""),
+        ("host_key_unknown", "options.host_keys=@FILE"),
+        ("cert_untrusted", "ca_cert=@FILE"),
+        ("rclone_failed", "quickrest log --source rclone"),
+        ("restic_failed", "quickrest log --source restic"),
+    ] {
+        let told = show::test_failure(&json!({"state": "failed", "code": code})).unwrap();
+        let words = text(&format!("error.{code}"), &[]);
+        let more = told.strip_prefix(&words).unwrap_or_else(|| panic!("{told}"));
+        assert_eq!(more.is_empty(), here.is_empty(), "{told}");
+        assert!(more.ends_with(here), "{told}");
+    }
+}
+
+/// Where the backups have no key yet, making a plan says how to set one.
+#[tokio::test]
+async fn a_plan_needs_the_key_of_the_backups() {
+    let names = Names {
+        config: json!({"roots": {"backup": [], "repo": []}}),
+    };
+    let refused = |code: &str, field: &str| json!({"error": "invalid_config", "problems": [{"field": field, "code": code, "params": {}}]});
+    let told = show::not_saved(&refused("global_key_unset", "own_key"), &names);
+    assert!(
+        told.contains("No global encryption key") && told.ends_with("quickrest config apply FILE"),
+        "{told}"
+    );
+    let told = show::not_saved(&refused("path_outside_roots", "paths"), &names);
+    assert!(told.contains("\nBACKUP_ROOTS is not set (set in "), "{told}");
+}
+
+/// A new plan of the terminal is that of the page: what is written in one place is in the other.
+#[tokio::test]
+async fn a_new_plan_is_the_pages() {
+    let bench = Bench::new().await;
+    let page = include_str!("../../web/views/editor.js");
+    let page = &page[page.find("function newPlanDocument()").unwrap()..];
+    let page = &page[..page.find("\n}\n").unwrap()];
+    let docs = format!("paths={}", bench.path("data/docs"));
+    let made = bench.json(&["add-plan", "New", &docs, "--json"]).await["plan"].clone();
+    let mut compared = 0;
+    for line in page.lines() {
+        let Some((name, value)) = line.trim().trim_end_matches(',').split_once(": ") else {
+            continue;
+        };
+        // Those that are a value alone: not the storage, the name and the like.
+        if let Ok(value) = serde_json::from_str::<Value>(value)
+            && !["name", "path", "paths"].contains(&name)
+        {
+            assert_eq!(made[name], value, "{name}");
+            compared += 1;
+        }
+    }
+    assert!(compared > 20, "{compared} fields of the page were read");
+    let kept = &made["retention"];
+    assert_eq!(
+        (&kept["keep_daily"], &kept["keep_weekly"], &kept["keep_monthly"]),
+        (&json!(7), &json!(4), &json!(12))
+    );
+}
+
+/// How a made up service answers a save, by its number: the status, None for never.
+type Answers = fn(usize) -> Option<u16>;
+
+/// A service made up for a test, on a socket of its own: a plan "Docs", which somebody else
+/// changes after the first request to save it; the documents it is sent.
+fn made_up(dir: &Path, answers: Answers, gone_after: usize) -> (Service, Arc<std::sync::Mutex<Vec<Value>>>) {
+    use axum::Json;
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::routing::{get, put};
+    type Seen = State<Arc<std::sync::Mutex<Vec<Value>>>>;
+    let sent: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    // It answers no question once it has been sent gone_after documents.
+    let there = move |sent: &Seen| {
+        if sent.lock().unwrap().len() < gone_after {
+            StatusCode::OK
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    };
+    let config = move |sent: Seen| async move {
+        let changed = !sent.lock().unwrap().is_empty();
+        let plan = json!({"id": "abcd1234", "name": "Docs", "rev": if changed { "two" } else { "one" }, "schedule": "0 3 * * *",
+            "excludes": if changed { json!(["*.iso"]) } else { json!([]) }, "enabled": true});
+        (there(&sent), Json(json!({"plans": [plan], "storages": [], "repos": []})))
+    };
+    let status = move |sent: Seen| async move { (there(&sent), Json(json!({"plans": []}))) };
+    let save = move |sent: Seen, Json(body): Json<Value>| async move {
+        let turn = {
+            let mut sent = sent.lock().unwrap();
+            sent.push(body.clone());
+            sent.len()
+        };
+        match answers(turn) {
+            Some(200) => (StatusCode::OK, Json(json!({"plan": body, "tested": {}}))),
+            Some(_) => (StatusCode::CONFLICT, Json(json!({"error": "changed_elsewhere"}))),
+            None => std::future::pending().await,
+        }
+    };
+    let router = axum::Router::new()
+        .route("/api/v1/config", get(config))
+        .route("/api/v1/status", get(status))
+        .route("/api/v1/plans/abcd1234", put(save))
+        .with_state(Arc::clone(&sent));
+    let socket = dir.join("made-up.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    let who = "root".to_string();
+    (Service { socket, who }, sent)
+}
+
+/// Change the schedule of the plan of a made up service: the exit code, what was printed, the errors.
+async fn reschedule(service: &Service, stop: &CancellationToken) -> (u8, String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let words = ["change-plan", "Docs", "schedule=0 4 * * *"].map(String::from);
+    let code = run(&words, service, &mut Console::new(&mut out, &mut err, false), stop).await;
+    (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+}
+
+/// A plan changed by somebody else in the instant between the two requests of a command: what was
+/// written holds for the plan as it is by then, and the other change stays.
+#[tokio::test]
+async fn a_change_made_meanwhile_is_kept() {
+    let answers: [(Answers, u8); 2] = [
+        (|turn| Some(if turn == 1 { 409 } else { 200 }), EXIT_OK),
+        (|_| Some(409), EXIT_FAILED),
+    ];
+    for (answers, code) in answers {
+        let dir = tempfile::tempdir().unwrap();
+        let (service, sent) = made_up(dir.path(), answers, 9);
+        let (ended, out, err) = reschedule(&service, &CancellationToken::new()).await;
+        assert_eq!(ended, code, "{out}{err}");
+        let sent = sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!((&sent[0]["rev"], &sent[1]["rev"]), (&json!("one"), &json!("two")));
+        assert_eq!(
+            (&sent[1]["excludes"], &sent[1]["schedule"]),
+            (&json!(["*.iso"]), &json!("0 4 * * *"))
+        );
+        if code == EXIT_OK {
+            assert!(
+                out.starts_with("~ schedule: '0 3 * * *' → '0 4 * * *'\nDocs is changed."),
+                "{out}"
+            );
+        } else {
+            assert!(err.contains("Changed elsewhere"), "{err}");
+        }
+    }
+}
+
+/// What was saved is told as saved, also when the service is gone right after (an update); and
+/// Ctrl+C while it saves says that it goes on.
+#[tokio::test]
+async fn a_save_is_told_as_it_went() {
+    let dir = tempfile::tempdir().unwrap();
+    let (service, _) = made_up(dir.path(), |_| Some(200), 1);
+    let (code, out, err) = reschedule(&service, &CancellationToken::new()).await;
+    assert_eq!((code, err.as_str()), (EXIT_OK, ""));
+    assert!(
+        out.ends_with("Docs is changed. When it runs next is in quickrest status.\n"),
+        "{out}"
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let (service, sent) = made_up(dir.path(), |_| None, 9);
+    let stop = CancellationToken::new();
+    let leave = async {
+        while sent.lock().unwrap().is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        stop.cancel();
+    };
+    let ((code, out, err), ()) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::join!(reschedule(&service, &stop), leave)
+    })
+    .await
+    .expect("it leaves");
+    assert_eq!((code, out.as_str()), (EXIT_LEFT, ""));
+    assert!(err.starts_with("The service goes on with it."), "{err}");
+}
+
+/// The commands on plans and storages in the documentation and in the help are written as they
+/// are taken: read by a shell, with fields that are there.
+#[test]
+fn the_documented_commands_are_taken() {
+    // What any file of an example holds: a text, which a server's keys are too.
+    let key = crate::hostkeys::to_option(&[crate::hostkeys::tests::sample("ssh-ed25519")]);
+    // The storages they name.
+    let storages = ["Backup disk", "Offsite", "Cloud", "NAS"].map(|name| {
+        let document = json!({"name": name, "kind": "local", "location": "/srv"});
+        let id = format!("{:x<8}", name.to_lowercase().replace(' ', ""));
+        crate::config::storage_from_json(&document, &id[..8], None).unwrap()
+    });
+    let names = Names {
+        config: json!({"storages": storages}),
+    };
+    let mut texts = vec![include_str!("../../docs/reference/cli.md").to_string()];
+    texts.extend(COMMANDS.iter().map(command_help));
+    let mut seen = std::collections::BTreeSet::new();
+    for line in texts.concat().replace("\\\n", " ").lines() {
+        // A line of an example, not of a sentence: it starts with the command, or ends with it after a pipe.
+        let line = line.trim();
+        let Some(words) = ["sudo quickrest ", "quickrest ", "systemd-ask-password | sudo quickrest "]
+            .iter()
+            .find_map(|start| line.strip_prefix(start))
+        else {
+            continue;
+        };
+        let name = words.split(' ').next().unwrap_or_default();
+        let Some((verb, one)) = name.split_once('-').filter(|(_, one)| ["plan", "storage"].contains(one)) else {
+            continue;
+        };
+        if !line.contains('=') && verb != "delete" || line.contains("FIELD") || line.contains("...") {
+            continue;
+        }
+        let shell = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("printf '%s\\n' {words}")])
+            .output()
+            .unwrap();
+        let words: Vec<String> = String::from_utf8(shell.stdout).unwrap().lines().map(String::from).collect();
+        let asked = Asked::read(&words).unwrap_or_else(|why| panic!("{line}: {why}"));
+        let kind = if one == "plan" { Kind::Plan } else { Kind::Storage };
+        if verb != "delete" {
+            let given = fields::read(kind, &asked.words[1..], &mut |_| Ok(key.clone()));
+            let given = given.unwrap_or_else(|why| panic!("{line}: {why}"));
+            let mut document = match (kind, verb) {
+                (Kind::Plan, _) => {
+                    json!({"name": asked.word(0), "storage": storages[0].id, "path": "x", "paths": ["/x"], "excludes": ["*.tmp"]})
+                }
+                (Kind::Storage, "add") => json!({"name": asked.word(0)}),
+                (Kind::Storage, _) => json!({"name": asked.word(0), "kind": "rclone", "rclone_type": "b2"}),
+            };
+            // What they make is what the service takes, checked as it checks a save.
+            fields::apply(kind, &mut document, &given, &names).unwrap_or_else(|why| panic!("{line}: {why}"));
+            let problems = match kind {
+                Kind::Plan => crate::config::plan_from_json(&document, "bbbbbbbb", None, &storages, &[], None).err(),
+                Kind::Storage => crate::config::storage_from_json(&document, "aaaaaaaa", None).err(),
+            };
+            assert_eq!(problems, None, "{line}");
+        }
+        seen.insert(name.to_string());
+    }
+    assert!(
+        ["add-plan", "add-storage", "change-plan", "change-storage", "delete-plan"]
+            .iter()
+            .all(|name| seen.contains(*name)),
+        "{seen:?}"
+    );
+}
+
+/// The commands that the program names in what it says are its own, with options they have.
+#[test]
+fn the_commands_it_names_are_its_own() {
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("show.rs"),
+        include_str!("items.rs"),
+        include_str!("fields.rs"),
+        include_str!("table.rs"),
+        include_str!("../declared.rs"),
+        include_str!("../main.rs"),
+    ];
+    let setup = SETUP.iter().map(|(takes, _)| takes.trim_end_matches(" FILE"));
+    let mut names: Vec<&str> = COMMANDS.iter().map(|command| command.name).collect();
+    names.extend(setup.chain(["help"]));
+    let mut seen = std::collections::BTreeSet::new();
+    let code = |line: &&str| !line.trim_start().starts_with("//");
+    for line in sources.concat().lines().filter(code) {
+        for said in line.split("quickrest ").skip(1) {
+            // "sudo quickrest ..." and "quickrest alone, without a command" name none of them.
+            if !said.starts_with(|c: char| c.is_ascii_lowercase()) || said.starts_with("alone, ") {
+                continue;
+            }
+            // "change-{one}" is both change-plan and change-storage.
+            let said = &said.replace("{one}", "plan");
+            let ends = |rest: &str| !rest.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '-');
+            let named = |name: &&&str| said.strip_prefix(**name).is_some_and(ends);
+            let name = names.iter().find(named).unwrap_or_else(|| panic!("{line}"));
+            let choices = COMMANDS
+                .iter()
+                .find(|one| one.name == *name)
+                .map_or(&[][..], |one| one.choices);
+            // Its options: those before the sentence goes on with something else.
+            let sentence = said.split([':', '.', ',', '\\', '"']).next().unwrap_or_default();
+            for option in sentence.split(' ').filter_map(|word| word.strip_prefix("--")) {
+                assert!(choices.iter().any(|choice| choice.name == option), "{line}");
+            }
+            seen.insert(*name);
+        }
+    }
+    assert!(seen.len() > 12, "{seen:?}");
 }
