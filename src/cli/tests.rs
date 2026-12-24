@@ -24,8 +24,14 @@ struct Bench {
 impl Bench {
     /// Build it.
     async fn new() -> Self {
+        Self::with(None).await
+    }
+
+    /// Build it with the configuration as code in a file of its folder.
+    async fn with(declared: Option<&str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let core = crate::api::tests::start(dir.path(), None, false).await;
+        let declared = declared.map(|name| dir.path().join(name));
+        let core = crate::api::tests::start_with(dir.path(), None, false, declared).await;
         std::fs::create_dir_all(dir.path().join("data/docs")).unwrap();
         std::fs::write(dir.path().join("data/docs/a.txt"), "hello").unwrap();
         let store = &core.parts.store;
@@ -78,12 +84,20 @@ impl Bench {
         store.save_plan(Some(&self.plan), &document).await.unwrap();
     }
 
+    /// Write a file of configuration as code, that its owner alone reads or, with open, everyone.
+    fn configuration(&self, name: &str, text: &str, open: bool) -> String {
+        let file = self.dir.path().join(name);
+        std::fs::write(&file, format!("version: 1\n{text}")).unwrap();
+        let mode = if open { 0o644 } else { 0o600 };
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(mode)).unwrap();
+        file.to_string_lossy().into_owned()
+    }
+
     /// Write a hook.
     fn hook(&self, name: &str, text: &str) {
         let hooks = self.dir.path().join("hooks");
         std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(hooks.join(name), format!("#!/bin/sh\n{text}\n")).unwrap();
-        std::fs::set_permissions(hooks.join(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::procs::tests::program(&hooks.join(name), &format!("#!/bin/sh\n{text}\n"));
     }
 
     /// Run a command: its exit code, what it printed and its errors.
@@ -481,6 +495,307 @@ async fn a_wait_outlives_a_restart() {
     );
 }
 
+/// A plan is paused and let run again, and nothing else of it changes.
+#[tokio::test]
+async fn a_plan_paused_and_resumed() {
+    let bench = Bench::new().await;
+    bench.change(json!({"schedule": "0 3 * * *"})).await;
+    let plan = || bench.core.parts.store.config().plan(&bench.plan).unwrap().clone();
+    let before = plan();
+    let waits = "Its schedule does not run until quickrest resume.\n";
+    assert_eq!(bench.ok(&["pause", "Data"]).await, format!("Data paused. {waits}"));
+    assert_eq!(
+        plan(),
+        crate::config::Plan {
+            enabled: false,
+            ..before.clone()
+        }
+    );
+    let written = std::fs::read_to_string(bench.path("config.json")).unwrap();
+    assert!(written.contains("\"enabled\": false"), "kept for the next start: {written}");
+    assert_eq!(
+        bench.ok(&["pause", &bench.plan]).await,
+        format!("Data is paused already. {waits}")
+    );
+    assert!(bench.ok(&["plans"]).await.contains("Paused"));
+    let next = async || bench.json(&["status", "--json"]).await["plans"][0]["next"].clone();
+    assert_eq!(next().await, Value::Null);
+
+    let resumed = bench.ok(&["resume", "data"]).await;
+    assert!(
+        resumed.starts_with("Data resumed. Its next backup: 2") && resumed.ends_with(" 03:00.\n"),
+        "{resumed}"
+    );
+    assert_eq!(plan(), before);
+    assert!(next().await.as_f64().unwrap() > crate::history::now());
+    let answer = bench.json(&["resume", "Data", "--json"]).await;
+    assert_eq!(
+        (&answer["changed"], &answer["plan"]["enabled"]),
+        (&json!(false), &json!(true))
+    );
+    assert!(answer["next"].as_f64().unwrap() > crate::history::now());
+    assert!(bench.ok(&["resume", "Data"]).await.starts_with("Data was not paused. "));
+
+    bench.change(json!({"schedule": ""})).await;
+    assert_eq!(
+        bench.ok(&["pause", "Data"]).await,
+        "Data paused. It has no schedule: it runs only when started.\n"
+    );
+    let (code, _, err) = bench.run(&["pause", "Other"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("there is no plan \"Other\""), "{err}");
+    // Who did it is in the audit log.
+    let line = format!(
+        "POST /api/v1/plans/{}/pause by \"root (sudo, anna)\" from \"the command line\": 200",
+        bench.plan
+    );
+    let audit = bench.core.parts.logs.since(0);
+    assert!(
+        audit.iter().any(|l| l.source == SOURCE_AUDIT && l.text.contains(&line)),
+        "{line}"
+    );
+}
+
+/// A file of configuration as code that the service does not name is applied once: all of it or
+/// nothing, and nothing in it becomes the file's own.
+#[tokio::test]
+async fn a_configuration_applied_once() {
+    let bench = Bench::new().await;
+    let data = bench.path("data");
+    let plans = |schedule: &str| {
+        format!(
+            "plans:\n  - name: Docs\n    storage: disk\n    path: docs\n    paths: [{data}]\n    schedule: \"{schedule}\"\n"
+        )
+    };
+    let docs = || {
+        let config = bench.core.parts.store.config();
+        config.plans.iter().find(|p| p.name == "Docs").map(|p| p.schedule.clone())
+    };
+    let (code, out, err) = bench.run(&["config", "apply"]).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(err.contains("CONFIG_AS_CODE names no file"), "{err}");
+    let (code, _, err) = bench.run(&["config", "apply", "a", "b"]).await;
+    assert_eq!(
+        (code, err.as_str()),
+        (EXIT_USAGE, "usage: quickrest config apply [--json] [FILE]\n")
+    );
+
+    let file = bench.configuration("conf.yaml", &plans("0 3 * * *"), true);
+    let out = bench.ok(&["config", "apply", &file]).await;
+    assert!(
+        out.starts_with("+ plan Docs") && out.ends_with("conf.yaml is applied.\n"),
+        "{out}"
+    );
+    assert_eq!(docs().as_deref(), Some("0 3 * * *"));
+    assert!(
+        bench
+            .ok(&["config", "apply", &file])
+            .await
+            .ends_with("is in force already: nothing changed.\n")
+    );
+    // It is still the page's to change.
+    assert_eq!(bench.core.parts.declared.status(), Value::Null);
+    bench.ok(&["pause", "Docs"]).await;
+
+    // One thing wrong: nothing is applied, and what would have changed is not told as done.
+    bench.configuration("conf.yaml", &format!("colour: blue\n{}", plans("0 4 * * *")), true);
+    let (code, out, err) = bench.run(&["config", "apply", &file]).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    assert!(
+        err.contains("was refused: nothing in it was applied.\ncolour: not a part of the file"),
+        "{err}"
+    );
+    assert_eq!(docs().as_deref(), Some("0 3 * * *"));
+
+    // A secret written in it asks for a file that nobody else reads.
+    let secret = format!(
+        "settings:\n  notify_url: https://ntfy.example/backups\n{}",
+        plans("0 4 * * *")
+    );
+    bench.configuration("conf.yaml", &secret, true);
+    let (code, _, err) = bench.run(&["config", "apply", &file]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("may be read by others"), "{err}");
+    assert_eq!(bench.core.parts.store.vault().notify_url(), "");
+    bench.configuration("conf.yaml", &secret, false);
+    let status = bench.json(&["config", "apply", &file, "--json"]).await;
+    assert_eq!(status["state"], "applied", "{status}");
+    assert!(!status.to_string().contains("ntfy.example"), "a secret is not told: {status}");
+    assert_eq!(bench.core.parts.store.vault().notify_url(), "https://ntfy.example/backups");
+
+    // Larger than any request of the page may be.
+    let excludes: String = (0..400)
+        .map(|n| format!("      - /{n:0>900}\n"))
+        .fold(String::new(), |all, one| all + &one);
+    let large = format!("{}    excludes:\n{excludes}", plans("0 4 * * *"));
+    assert!(large.len() > crate::api::MAX_BODY);
+    bench.configuration("conf.yaml", &large, true);
+    bench.ok(&["config", "apply", &file]).await;
+
+    // The exit code is the same in JSON.
+    let nowhere = "storages:\n  - name: New\n    kind: local\n    location: /nowhere/at/all\n";
+    bench.configuration("conf.yaml", nowhere, true);
+    let (code, out, _) = bench.run(&["config", "apply", "--json", &file]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["state"], "refused", "{out}");
+    let (code, _, err) = bench.run(&["config", "apply", &bench.path("none.yaml")]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("none.yaml"), "{err}");
+}
+
+/// What a file sets up and cannot be used now is applied, and told at once as the page tells it.
+#[tokio::test]
+async fn a_configuration_whose_storage_does_not_answer() {
+    let bench = Bench::new().await;
+    // A port that refuses; and a restic that goes on trying it.
+    let port = tokio::net::TcpSocket::new_v4().unwrap();
+    port.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let address = port.local_addr().unwrap();
+    std::fs::write(bench.path("cat-slow"), "40").unwrap();
+    let storage = |name: &str| format!("storages:\n  - name: {name}\n    kind: rest\n    location: http://{address}/\n");
+    let plan = format!(
+        "plans:\n  - name: Far\n    storage: Off\n    path: far\n    paths: [{}]\n",
+        bench.path("data")
+    );
+    let refused = text("error.storage_refused", &[("address", address.to_string())]);
+
+    let file = bench.configuration("conf.yaml", &format!("{}{plan}", storage("Off")), true);
+    let (code, out, err) = bench.run(&["config", "apply", &file]).await;
+    assert_eq!((code, err.as_str()), (EXIT_WARNING, ""), "{out}");
+    let expected = format!(
+        "+ storage Off (rest)\n+ plan Far\n! Off: {refused}\n! Far: {refused}\n\
+         Once a plan's storage can be used, this makes its repository: quickrest test PLAN --create\n\
+         {file} is applied.\n"
+    );
+    assert_eq!(out, expected);
+    // It is in force: applied again, there is nothing to do nor to tell.
+    let again = bench.json(&["config", "apply", &file, "--json"]).await;
+    assert_eq!((&again["state"], &again["failing"]), (&json!("unchanged"), &json!([])));
+
+    bench.configuration("conf.yaml", &storage("Another"), true);
+    let (code, out, _) = bench.run(&["config", "apply", &file, "--json"]).await;
+    let status: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!((code, &status["state"]), (EXIT_WARNING, &json!("applied")), "{out}");
+    let failing = &status["failing"][0];
+    assert_eq!(
+        (&failing["kind"], &failing["name"]),
+        (&json!("storage"), &json!("Another")),
+        "{out}"
+    );
+    assert_eq!(failing["tested"]["code"], "storage_refused", "{out}");
+    assert!(!show::declared_failing(&status).contains("--create"), "no repository to make");
+}
+
+/// A file is checked by the service, which knows what a command does not: the secrets it has and
+/// the folders it may read. Nothing is applied, nor told in the log as if it were.
+#[tokio::test]
+async fn a_configuration_checked_by_the_service() {
+    let bench = Bench::new().await;
+    let check = async |text: &str, open: bool| {
+        let file = PathBuf::from(bench.configuration("conf.yaml", text, open));
+        let document = crate::declared::read_file(&file).unwrap();
+        config_check(&bench.service, &file, &document).await.unwrap()
+    };
+    let none: [&str; 0] = [];
+    let url = "settings:\n  notify_url: https://ntfy.example/backups\n";
+    let (changes, problems) = check(url, false).await;
+    assert_eq!(
+        (changes, problems),
+        (vec!["~ settings: notify_url: changed".to_string()], vec![])
+    );
+    assert_eq!(bench.core.parts.store.vault().notify_url(), "");
+    let told = bench.core.parts.logs.since(0);
+    assert!(!told.iter().any(|l| l.text.contains("Configuration as code")), "{told:?}");
+    let (_, problems) = check(url, true).await;
+    assert!(
+        problems.len() == 1 && problems[0].contains("may be read by others"),
+        "{problems:?}"
+    );
+    bench.configuration("conf.yaml", url, false);
+    bench.ok(&["config", "apply", &bench.path("conf.yaml")]).await;
+    let (changes, problems) = check(url, false).await;
+    assert_eq!(
+        (changes.as_slice(), problems.as_slice()),
+        (&none.map(String::from)[..], &none.map(String::from)[..])
+    );
+    let outside = "plans:\n  - name: Docs\n    storage: disk\n    path: docs\n    paths: [/not/allowed]\n";
+    let (_, problems) = check(outside, true).await;
+    assert!(
+        problems.len() == 1 && problems[0].contains("plans[Docs].paths"),
+        "{problems:?}"
+    );
+    // How the service calls each.
+    let declared = &bench.core.parts.declared;
+    let state = |text: &str| {
+        let document = crate::declared::parse(&format!("version: 1\n{text}")).unwrap();
+        declared.check(&bench.core.parts, "x", &document, None)["state"].clone()
+    };
+    let named = |name: &str| format!("settings:\n  instance_name: {name}\n");
+    assert_eq!(state(&named("Office")), "changes");
+    assert_eq!(state("settings:\n  notify_on: failure\n"), "unchanged");
+    assert_eq!(state(outside), "refused");
+    // No service, or one of a version before: main.rs checks the file by itself.
+    let nobody = Service {
+        socket: "/nonexistent/cli.sock".into(),
+        who: "root".into(),
+    };
+    assert!(config_check(&nobody, Path::new("x"), &json!({})).await.is_none());
+}
+
+/// The file the service takes its configuration from is read by the service, named or not; and
+/// no other one is applied over it.
+#[tokio::test]
+async fn the_services_configuration_applied_now() {
+    let bench = Bench::with(Some("own.yaml")).await;
+    let text = |name: &str| format!("settings:\n  instance_name: {name}\n");
+    let name = || bench.core.parts.store.config().settings.instance_name.clone();
+    let (code, _, err) = bench.run(&["config", "apply"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("own.yaml is missing"), "{err}");
+    let own = bench.configuration("own.yaml", &text("One"), true);
+    assert!(bench.ok(&["config", "apply"]).await.ends_with("own.yaml is applied.\n"));
+    assert_eq!(name(), "One");
+    // Named by another way there: the same file.
+    bench.configuration("own.yaml", &text("Two"), true);
+    std::os::unix::fs::symlink(&own, bench.path("link.yaml")).unwrap();
+    bench.ok(&["config", "apply", &bench.path("link.yaml")]).await;
+    assert_eq!(name(), "Two");
+    let status = bench.core.parts.declared.status();
+    assert_eq!((&status["state"], &status["why"]), (&json!("applied"), &json!("command")));
+    // What it names is its own from the moment it starts being applied, however long that takes;
+    // and who asked for it may leave: the service goes on with it.
+    std::fs::write(bench.path("cat-slow"), "1").unwrap();
+    let data = bench.path("data");
+    let plans = format!("plans:\n  - name: Docs\n    storage: disk\n    path: docs\n    paths: [{data}]\n");
+    bench.configuration("own.yaml", &format!("{}{plans}", text("Two")), true);
+    let declared = &bench.core.parts.declared;
+    let stop = CancellationToken::new();
+    let goes_on = async {
+        while declared.status()["state"] != "applying" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(declared.names("plans", "Docs"));
+        stop.cancel();
+        while declared.status()["state"] == "applying" {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    let asked = bench.run_until(&["config", "apply"], &stop);
+    let (left, ()) = tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(asked, goes_on) })
+        .await
+        .expect("it is applied to the end");
+    assert_eq!((left.0, left.1.as_str()), (EXIT_LEFT, ""));
+    assert!(left.2.contains("The service goes on with it"), "{}", left.2);
+    let status = declared.status();
+    assert_eq!(status["state"], "applied", "{status}");
+    assert!(bench.core.parts.store.config().plans.iter().any(|p| p.name == "Docs"));
+    let other = bench.configuration("other.yaml", &text("Three"), true);
+    let (code, _, err) = bench.run(&["config", "apply", &other]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains(&format!("The configuration comes from {own}")), "{err}");
+    assert_eq!(name(), "Two");
+}
+
 /// Another user than the core's is refused, and so is what a command may not do.
 #[tokio::test]
 async fn only_the_cores_user_and_never_an_administrator() {
@@ -495,6 +810,13 @@ async fn only_the_cores_user_and_never_an_administrator() {
     for (method, path, body, code) in [
         ("POST", "/api/v1/key/reveal", "{}".to_string(), "reauth_required"),
         ("PUT", "/api/v1/settings", "{}".to_string(), "role_forbidden"),
+        ("POST", "/api/v1/plans", "{}".to_string(), "role_forbidden"),
+        (
+            "POST",
+            &format!("/api/v1/plans/{}/command", bench.plan),
+            "{}".to_string(),
+            "role_forbidden",
+        ),
         ("POST", "/api/v1/state/export", "{}".to_string(), "reauth_required"),
         (
             "DELETE",
@@ -938,8 +1260,16 @@ async fn a_storage_and_a_repository_tested() {
         assert_eq!(code, EXIT_FAILED);
         assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["state"], "failed");
     }
-    // A repository that went missing is not made again by a test.
+    // A repository that went missing is not made again by a test, unless it is asked for.
     assert!(!Path::new(&place).exists());
+    std::fs::create_dir(&place).unwrap();
+    let (code, _, err) = bench.run(&["test", "Data"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("There is no repository at this address"), "{err}");
+    bench.ok(&["test", "Data", "--create"]).await;
+    bench.ok(&["test", "Data"]).await;
+    let (code, ..) = bench.run(&["test-storage", "disk", "--create"]).await;
+    assert_eq!(code, EXIT_USAGE);
     // On a disk that is away nothing was tested, whatever the last test said.
     let away = json!({"state": "ok", "code": "", "waiting": "disk_absent"});
     assert!(show::test_failure(&away).unwrap().contains("not plugged in"));

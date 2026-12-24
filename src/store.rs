@@ -1121,6 +1121,25 @@ impl Store {
         Ok(plan)
     }
 
+    /// Pause a plan, or let its schedule run again: the plan, and whether that changed it.
+    ///
+    /// Nothing else of it is looked at: one that could not be saved any more (its hook is gone,
+    /// its folder is no longer in BACKUP_ROOTS) fails every night, and is the one to pause.
+    pub async fn set_enabled(&self, id: &str, enabled: bool) -> Result<(Plan, bool), StoreError> {
+        let _guard = self.save_lock.lock().await;
+        let mut next = (*self.config()).clone();
+        let Some(plan) = next.plans.iter_mut().find(|p| p.id == id) else {
+            return Err(StoreError::not_found());
+        };
+        let changed = plan.enabled != enabled;
+        plan.enabled = enabled;
+        let plan = plan.clone();
+        if changed {
+            self.save(next, Change::default(), None).await?;
+        }
+        Ok((plan, changed))
+    }
+
     /// Remove a plan; its snapshots stay in its repositories, and so do their own keys in the vault.
     pub async fn delete_plan(&self, id: &str) -> Result<(), StoreError> {
         let _guard = self.save_lock.lock().await;

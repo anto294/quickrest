@@ -128,6 +128,9 @@ async function prepare(form, error) {
 document.addEventListener("DOMContentLoaded", () => {
   const form = document.getElementById("login");
   const error = document.getElementById("login-error");
+  // Here and not with autofocus: WebKit puts that into effect a moment after the page is ready,
+  // and takes the cursor from the field it is in by then.
+  form.username.focus();
   document.getElementById("code-swap").addEventListener("click", () => swapCode(form));
   let known = false;
   const prepared = prepare(form, error).then((asked) => {

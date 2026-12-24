@@ -1,9 +1,9 @@
 //! The plans: saving, a dry run, deleting, their operations and the restic console.
 
 use super::{
-    App, Arc, BACKUP, Bytes, COMMAND, DRY_RUN, DRY_RUN_TIME, FORGET, HEADER_REAUTH, HeaderMap, ID, IntoResponse, Json, Parts,
-    Path, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
-    history, json, paths, read_json, restic_error, store_error, submit, test_and_record,
+    App, Arc, BACKUP, Bytes, COMMAND, DRY_RUN_TIME, FORGET, HEADER_REAUTH, HeaderMap, ID, IntoResponse, Json, Parts, Path,
+    Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
+    history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
 };
 use crate::consts::SOURCE_SCHEDULER;
 
@@ -49,7 +49,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         }
         Err(response) => return response,
     };
-    let Ok(_one) = DRY_RUN.try_acquire() else {
+    let Ok(_one) = parts.turns.dry_run.try_acquire() else {
         return error(409, "dry_run_busy");
     };
     let mut args = sources.filter_args();
@@ -198,14 +198,15 @@ pub async fn plan_deleted(parts: &Arc<Parts>, id: &str) -> Result<(), StoreError
 //   plan_operation
 // ---------------------------
 /// Run a plan's backup now, its retention alone, or a command of the restic console
-/// ({args: [words], repo: one of the plan's repositories, its main one when left out}).
-/// A console command that changes the repository is refused here: it goes to
-/// plan_write_command, behind the password.
+/// ({args: [words], repo: one of the plan's repositories, its main one when left out}); or
+/// pause it, and let its schedule run again (set_enabled). A console command that changes the
+/// repository is refused here: it goes to plan_write_command, behind the password.
 pub(super) async fn plan_operation(State(app): State<App>, Path((id, op)): Path<(String, String)>, body: Bytes) -> Response {
     let kind = match op.as_str() {
         "run" => BACKUP,
         "forget" => FORGET,
         "command" => return console_command(&app, &id, &body, false).await,
+        "pause" | "resume" => return set_enabled(&app.parts, &id, op == "resume").await,
         _ => return error(404, "not_found"),
     };
     let config = app.parts.store.config();
@@ -216,6 +217,26 @@ pub(super) async fn plan_operation(State(app): State<App>, Path((id, op)): Path<
         return error(409, "storage_append_only");
     }
     submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
+}
+
+// ---------------------------
+//   set_enabled
+// ---------------------------
+/// Pause a plan, or let its schedule run again, whatever else is wrong with it
+/// (Store::set_enabled): {plan, changed, next: when its schedule runs it, null for never}.
+async fn set_enabled(parts: &Arc<Parts>, id: &str, enabled: bool) -> Response {
+    if let Some(plan) = parts.store.config().plan(id)
+        && parts.declared.names("plans", &plan.name)
+    {
+        return error(409, "managed_by_file");
+    }
+    match parts.store.set_enabled(id, enabled).await {
+        Ok((plan, changed)) => {
+            let next = next_run(&plan, history::now());
+            Json(json!({"plan": plan, "changed": changed, "next": next})).into_response()
+        }
+        Err(err) => store_error(parts, err),
+    }
 }
 
 // ---------------------------

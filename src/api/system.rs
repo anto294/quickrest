@@ -3,8 +3,8 @@
 //! calendar and the folders that may be backed up.
 
 use super::{
-    App, Arc, HashMap, History, IntoResponse, Json, MAX_STAMP, Query, Response, SOURCE_QUICKREST, State, StatusCode, VERSION,
-    Value, blocking, browse, checks_now, cron, dashboard, error, header, history, json, query,
+    App, Arc, Bytes, HashMap, History, IntoResponse, Json, MAX_STAMP, Query, Response, SOURCE_QUICKREST, State, StatusCode,
+    VERSION, Value, blocking, browse, checks_now, cron, dashboard, error, error_with, header, history, json, query, read_json,
 };
 
 // ---------------------------
@@ -221,6 +221,56 @@ pub(super) async fn get_declared_export(State(app): State<App>) -> Response {
     let config = app.parts.store.config();
     let text = crate::declared::export(&config, &config.settings.instance_name);
     ([(header::CONTENT_TYPE, "application/yaml; charset=utf-8")], text).into_response()
+}
+
+// ---------------------------
+//   post_declared_apply
+// ---------------------------
+/// Apply the configuration as code now, for the command line alone (command_router): the file
+/// CONFIG_AS_CODE names, read again; or, where it names none, once the document of another
+/// ({file, document, open}: Declared::once). The status of the reading (Declared::status).
+///
+/// declared_elsewhere: a document was given, and the configuration comes from another file.
+/// declared_unset: none was, and CONFIG_AS_CODE names no file.
+pub(super) async fn post_declared_apply(State(app): State<App>, body: Bytes) -> Response {
+    let given = match read_json(&body) {
+        Ok(given) => given,
+        Err(response) => return response,
+    };
+    let parts = &app.parts;
+    let status = match (&parts.declared.path, given.get("document")) {
+        (Some(_), None) => parts.declared.run(parts, "command").await,
+        (None, Some(document)) => {
+            let (file, open) = declared_file(&given);
+            parts.declared.once(parts, &file, document, open).await
+        }
+        (Some(path), Some(_)) => {
+            let problem = json!([{"field": "", "code": "declared_elsewhere", "params": {"file": path}}]);
+            return error_with(409, "declared_elsewhere", &problem);
+        }
+        (None, None) => return error(409, "declared_unset"),
+    };
+    Json(status).into_response()
+}
+
+// ---------------------------
+//   post_declared_check
+// ---------------------------
+/// What the document of a file of configuration as code would change ({file, document, open}:
+/// Declared::check), for the command line alone.
+pub(super) async fn post_declared_check(State(app): State<App>, body: Bytes) -> Response {
+    let given = match read_json(&body) {
+        Ok(given) => given,
+        Err(response) => return response,
+    };
+    let (file, open) = declared_file(&given);
+    Json(app.parts.declared.check(&app.parts, &file, &given["document"], open)).into_response()
+}
+
+/// Of the file a command read: where it is, and what is wrong when others may read it.
+fn declared_file(given: &Value) -> (String, Option<String>) {
+    let text = |key: &str| given[key].as_str().map(str::to_string);
+    (text("file").unwrap_or_default(), text("open"))
 }
 
 // ---------------------------

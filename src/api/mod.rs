@@ -108,11 +108,17 @@ use self::storages::{
 use self::system::storage_space;
 use self::system::{
     disk_space, get_browse, get_calendar, get_calendar_past, get_cron, get_dashboard, get_declared_export, get_disks,
-    get_report, get_system, post_update_check, post_update_install,
+    get_report, get_system, post_declared_apply, post_declared_check, post_update_check, post_update_install,
 };
 
-/// What a command may do (command_router).
+/// What a command may do (command_router), besides command_may.
 const COMMAND_ROLES: &str = "operator,restorer";
+/// Where the command line has the configuration as code applied: on its own socket alone.
+pub const DECLARED_APPLY_PATH: &str = "/api/v1/declared/apply";
+/// Where it has a file of configuration as code checked: there too.
+pub const DECLARED_CHECK_PATH: &str = "/api/v1/declared/check";
+/// The largest body of both: a file of declared::MAX_FILE bytes, as JSON.
+const DECLARED_MAX_BODY: usize = 4 * 1024 * 1024;
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
 /// The ID of a repository, remote or plan in a path.
@@ -144,8 +150,6 @@ const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 100 
 const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{repo}/restore/preview"];
 /// How long the preview of a restore may take in all, like a search (FIND_TIME).
 const PREVIEW_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
-/// One preview of a restore at a time: it reads the files in place to compare them.
-static PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// Removing more operations than this at once is refused.
 pub const OPERATIONS_REMOVE_MAX: usize = 500;
 /// The IDs named one by one in the audit line of a removal; the rest are counted.
@@ -157,8 +161,6 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a dry run of a plan may count, under the gateway's own limit (CORE_TIMEOUT):
 /// what it counted until then is given, marked as cut.
 const DRY_RUN_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
-/// One dry run at a time: it walks whole folders as root.
-static DRY_RUN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// The hosts, the folders and the patterns of a repository about to be imported that are told, at most.
 const PROBE_NAMES: usize = 50;
 /// The largest request body.
@@ -207,6 +209,33 @@ pub struct Parts {
     pub declared: Arc<crate::declared::Declared>,
     /// The disks plugged in when needed.
     pub disks: Arc<crate::disks::Watch>,
+    /// The turns of what goes one at a time.
+    pub turns: Turns,
+}
+
+// ---------------------------
+//   Turns
+// ---------------------------
+/// What only looks, for long, goes one at a time (STOP_WITH_CLIENT): whose turn it is.
+#[derive(Debug)]
+pub struct Turns {
+    /// The preview of a restore: it reads the files in place to compare them.
+    preview: tokio::sync::Semaphore,
+    /// The dry run of a plan: it walks whole folders as root.
+    dry_run: tokio::sync::Semaphore,
+}
+
+// ---------------------------
+//   Turns Default
+// ---------------------------
+impl Default for Turns {
+    /// Every turn is free.
+    fn default() -> Self {
+        Self {
+            preview: tokio::sync::Semaphore::new(1),
+            dry_run: tokio::sync::Semaphore::new(1),
+        }
+    }
 }
 
 // ---------------------------
@@ -401,7 +430,8 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
             header_text(request.headers(), HEADER_CLIENT),
         ));
     };
-    if !roles::allows(&caller.roles, roles::need(request.method(), &template, &path)) {
+    let need = roles::need(request.method(), &template, &path);
+    if !(roles::allows(&caller.roles, need) || (app.commands && command_may(&template, &path))) {
         refused("role_forbidden");
         return error(403, "role_forbidden");
     }
@@ -471,6 +501,18 @@ fn as_command(headers: &mut HeaderMap) {
     }
     headers.insert(HEADER_ROLES, HeaderValue::from_static(COMMAND_ROLES));
     headers.insert(HEADER_CLIENT, HeaderValue::from_static(COMMAND_CLIENT));
+}
+
+// ---------------------------
+//   command_may
+// ---------------------------
+/// Whether a command may make a request that its roles do not allow (an administrator's): pause
+/// a plan and let it run again, and check and apply the configuration as code. One by one, so
+/// that a command does what quickrest has a word for, and no more.
+fn command_may(template: &str, path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or_default();
+    [DECLARED_APPLY_PATH, DECLARED_CHECK_PATH].contains(&template)
+        || (template == "/api/v1/plans/{plan}/{op}" && matches!(last, "pause" | "resume"))
 }
 
 // ---------------------------
@@ -563,7 +605,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         audit: Arc::clone(&audit),
         commands,
     };
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/config", get(get_config))
@@ -629,7 +671,16 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/system", get(get_system))
         .route("/api/v1/update/check", post(post_update_check))
         .route("/api/v1/update/install", post(post_update_install))
-        .route("/metrics", get(get_metrics))
+        .route("/metrics", get(get_metrics));
+    // Never the gateway's: a secret of the document is read from the file it names, as root, and
+    // an administrator of the page may not have any file of the machine read.
+    if commands {
+        let whole = || DefaultBodyLimit::max(DECLARED_MAX_BODY);
+        router = router
+            .route(DECLARED_APPLY_PATH, post(post_declared_apply).layer(whole()))
+            .route(DECLARED_CHECK_PATH, post(post_declared_check).layer(whole()));
+    }
+    let router = router
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))
@@ -676,11 +727,7 @@ async fn get_status(State(app): State<App>) -> Response {
             .map(|plan| {
                 let last = history.last(BACKUP, Some(&plan.id), None, DONE).ok().flatten();
                 let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING]).ok().flatten();
-                // A wall clock in seconds fits an i64.
-                #[allow(clippy::cast_possible_truncation)]
-                let next = (plan.enabled && !plan.schedule.is_empty())
-                    .then(|| cron::parse(&plan.schedule).ok().and_then(|c| c.next(now as i64)))
-                    .flatten();
+                let next = next_run(plan, now);
                 let verified = history
                     .get_meta(&format!("verified:{}", plan.id))
                     .ok()
@@ -714,6 +761,15 @@ async fn get_status(State(app): State<App>) -> Response {
         "disks": parts.disks.status(&parts.store.config()),
     }))
     .into_response()
+}
+
+/// When the schedule of a plan runs it next, None for a plan that is paused or has none.
+fn next_run(plan: &crate::config::Plan, now: f64) -> Option<i64> {
+    // A wall clock in seconds fits an i64.
+    #[allow(clippy::cast_possible_truncation)]
+    let now = now as i64;
+    let schedule = Some(&plan.schedule).filter(|schedule| plan.enabled && !schedule.is_empty())?;
+    cron::parse(schedule).ok()?.next(now)
 }
 
 /// The checks made at the start that still hold: a configuration mended since (an import,

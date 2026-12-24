@@ -4,6 +4,18 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+### Added
+
+- `quickrest pause PLAN` and `quickrest resume PLAN` stop a plan's schedule and let it run again, from a terminal or a script. So does the API: `POST /api/v1/plans/{plan}/pause` and `/resume`.
+- `quickrest config apply` has the service apply the configuration as code now, waits for the end and says what came of it, a storage that does not answer included: `systemctl reload quickrest` says nothing, also when the file is refused. Where `CONFIG_AS_CODE` names no file, `quickrest config apply FILE` applies one once, to make or change plans and storages from a terminal; the page may change them after. See [Command line](docs/reference/cli.md#quickrest-config-apply-file).
+- `quickrest test PLAN --create` makes the repository of a plan when there is none there, as the button of the page does: one whose server was off when the plan was made, for example.
+
+### Fixed
+
+- `quickrest config check` refused every file with a systemd credential in it (`{credential: name}`), which only the service can read: a deployment with Ansible that checks the file first could never go on. It now asks the service that runs, which also compares the secrets and checks the folders.
+- A plan that could not be saved any more, because its hook was gone or its folder no longer in `BACKUP_ROOTS`, could not be paused either: it went on failing every night, and **Pause** answered with what was wrong with it.
+- In WebKit, the engine of Safari, the cursor of the login page went back to **Username** a moment after the page was ready, when it was reached from another page of the same tab. The first setup started from the username and not from its code, and a program that filled the form in at that moment wrote the password into the username's field. The page now puts the cursor in its place at once, and leaves it where it is put.
+
 ## [0.3.12] - 2026-12-24
 
 ### Security

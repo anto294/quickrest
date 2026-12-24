@@ -158,7 +158,7 @@ pub fn summary(config: &Config, backups: &[Record], last: &BTreeMap<String, Last
         }
     }
     #[allow(clippy::cast_precision_loss)]
-    let rate = (counted > 0).then(|| good as f64 / counted as f64);
+    let rate = (counted > 0).then_some(good as f64 / counted as f64);
     json!({
         "days": per_day
             .iter()

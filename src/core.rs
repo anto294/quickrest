@@ -245,6 +245,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
             },
         )),
         disks,
+        turns: crate::api::Turns::default(),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);
@@ -315,7 +316,9 @@ async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            Some(()) = async { hangups.as_mut()?.recv().await } => parts.declared.run(&parts, "reload").await,
+            Some(()) = async { hangups.as_mut()?.recv().await } => {
+                parts.declared.run(&parts, "reload").await;
+            }
         }
     }
 }

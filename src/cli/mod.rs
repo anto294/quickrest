@@ -26,9 +26,10 @@ use tokio_util::sync::CancellationToken;
 
 use self::show::{Names, clean, text};
 use self::table::{
-    ALL, Asked, COMMANDS, COPY, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE,
-    TO, ZIP, command_help, help, setup_help, usage,
+    ALL, Asked, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT,
+    PREVIEW, SNAPSHOT, SOURCE, TO, ZIP, command_help, help, setup_help, usage,
 };
+use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
     SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, env_text,
@@ -53,6 +54,9 @@ const POLL: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 })
 const LOST_FOR: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
 /// How long the body of an answer may take.
 const BODY_TIME: Duration = Duration::from_secs(120);
+/// How long the configuration as code may take to be applied: each storage and each repository it
+/// changes is tested, one plan after the other.
+const APPLY_TIME: Duration = Duration::from_secs(3600);
 /// The operations listed unless --limit says otherwise.
 const OPERATIONS: u32 = 20;
 /// The most operations the core gives at once.
@@ -242,6 +246,17 @@ impl Service {
 
     /// Send a request: the answer, its body still to be read.
     async fn open(&self, method: &str, path: &str, body: Option<&Value>) -> Step<hyper::Response<Incoming>> {
+        self.open_within(crate::gateway::CORE_TIMEOUT, method, path, body).await
+    }
+
+    /// open, for an answer that may take as long as limit to come.
+    async fn open_within(
+        &self,
+        limit: Duration,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Step<hyper::Response<Incoming>> {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .map_err(|err| Halt::Failed(self.not_there(&err)))?;
@@ -253,7 +268,9 @@ impl Service {
             .header(HEADER_USER, crate::text::header_name(&self.who))
             .body(Full::new(Bytes::from(body.map(Value::to_string).unwrap_or_default())))
             .map_err(|err| broken(&err.to_string()))?;
-        crate::gateway::request_on(stream, request).await.map_err(|err| broken(&err))
+        crate::gateway::request_on(stream, request, limit)
+            .await
+            .map_err(|err| broken(&err))
     }
 
     /// Send a request: the status and the JSON of the answer.
@@ -350,6 +367,17 @@ fn who(env: &Env) -> String {
 // ---------------------------
 /// Run a command: its exit code.
 pub async fn run(arguments: &[String], service: &Service, console: &mut Console<'_>, stop: &CancellationToken) -> u8 {
+    // The one command here with a name of two words.
+    let joined: Vec<String>;
+    let arguments = match arguments {
+        [first, second, rest @ ..] if format!("{first} {second}") == CONFIG_APPLY => {
+            joined = std::iter::once(CONFIG_APPLY.to_string())
+                .chain(rest.iter().cloned())
+                .collect();
+            joined.as_slice()
+        }
+        _ => arguments,
+    };
     let first = arguments.first().map_or("", String::as_str);
     let asks_help = |argument: &String| argument == "--help" || argument == "-h";
     if asks_help(&first.to_string()) || (first == "help" && arguments.len() == 1) {
@@ -566,6 +594,17 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::deletions(&waiting, &names));
             }
         }
+        "pause" | "resume" => {
+            let id = plan(&names(service).await?, asked.word(0))?;
+            let path = format!("/api/v1/plans/{id}/{}", asked.command.name);
+            let answer = service.ask("POST", &path, None).await?;
+            if json {
+                console.say_json(&answer);
+            } else {
+                console.say(&show::enabled(&answer));
+            }
+        }
+        CONFIG_APPLY => return config_apply(asked, service, console, stop).await,
         "keep" => return keep(asked, service, console).await,
         "diff" => return diff(asked, service, console).await,
         "cat" => return cat(asked, service, console).await,
@@ -591,6 +630,86 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         }
     }
     Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   config_check
+// ---------------------------
+/// What the service says of a file of configuration as code (`quickrest config check`, main.rs):
+/// the changes it would make, and its problems. None when no service answers here, or one that
+/// does not know the question (of a version before).
+pub async fn config_check(service: &Service, file: &Path, document: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let body = declared_body(file, document);
+    let (200, status) = service.send("POST", DECLARED_CHECK_PATH, Some(&body)).await.ok()? else {
+        return None;
+    };
+    let texts = |key: &str| {
+        let lines = status[key].as_array()?.iter();
+        Some(lines.filter_map(Value::as_str).map(clean).collect())
+    };
+    Some((texts("changes")?, texts("problems")?))
+}
+
+/// What the service is told of a file of configuration as code read here.
+fn declared_body(file: &Path, document: &Value) -> Value {
+    json!({
+        "file": file.to_string_lossy(),
+        "document": document,
+        "open": crate::declared::open_to_others(file),
+    })
+}
+
+// ---------------------------
+//   config_apply
+// ---------------------------
+/// Have the configuration as code applied: the file the service takes it from, or once another
+/// one, which is read here (the service may not see it: its /tmp is its own) and sent. A failure
+/// unless all of it is in force at the end; a warning when something of it cannot be used now.
+async fn config_apply(asked: &Asked, service: &Service, console: &mut Console<'_>, stop: &CancellationToken) -> Step<u8> {
+    let mut body = json!({});
+    if !asked.words.is_empty() {
+        let status = service.ask("GET", "/api/v1/status", None).await?;
+        let own = status["declared"]["file"].as_str().map(std::fs::canonicalize);
+        let file = std::path::absolute(asked.word(0)).map_err(|err| Halt::Failed(format!("{}: {err}", asked.word(0))))?;
+        // The service's own file, named all the same, is read by the service.
+        if !matches!((own, std::fs::canonicalize(&file)), (Some(Ok(own)), Ok(this)) if own == this) {
+            let document = crate::declared::read_file(&file).map_err(Halt::Failed)?;
+            body = declared_body(&file, &document);
+        }
+    }
+    console.progress("Applying...");
+    let applied = tokio::select! {
+        biased;
+        answer = service.open_within(APPLY_TIME, "POST", DECLARED_APPLY_PATH, Some(&body)) => answer?,
+        () = stop.cancelled() => {
+            console.note("The service goes on with it. What came of it: quickrest log");
+            return Err(Halt::Left);
+        }
+    };
+    let went_well = applied.status().is_success();
+    let status = read_json(applied).await?;
+    if !went_well {
+        return Err(Halt::Failed(show::error_text(&status)));
+    }
+    let in_force = matches!(status["state"].as_str(), Some("applied" | "unchanged"));
+    let failing = show::declared_failing(&status);
+    let code = match (in_force, failing.is_empty()) {
+        (false, _) => EXIT_FAILED,
+        (true, true) => EXIT_OK,
+        (true, false) => EXIT_WARNING,
+    };
+    if asked.has(&JSON) {
+        console.say_json(&status);
+        return Ok(code);
+    }
+    console.say(&show::declared_changes(&status));
+    console.say(&failing);
+    let told = show::declared(&status);
+    if !in_force {
+        return Err(Halt::Failed(told));
+    }
+    console.say(&format!("{told}\n"));
+    Ok(code)
 }
 
 // ---------------------------
@@ -711,7 +830,8 @@ async fn cat(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Ste
 // ---------------------------
 //   test
 // ---------------------------
-/// Test a storage, or the repository of a plan: a failure when it cannot be used now.
+/// Test a storage, or the repository of a plan (--create: made when there is none there): a
+/// failure when it cannot be used now.
 async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let names = names(service).await?;
     let (path, name, fine) = if asked.command.name == "test-storage" {
@@ -724,7 +844,8 @@ async fn test(asked: &Asked, service: &Service, console: &mut Console<'_>) -> St
         (format!("/api/v1/repos/{repo}/test"), name, "tested.ok")
     };
     console.progress("Testing...");
-    let tested = service.ask("POST", &path, None).await?;
+    let create = asked.has(&CREATE).then(|| json!({"create": true}));
+    let tested = service.ask("POST", &path, create.as_ref()).await?;
     let why = show::test_failure(&tested);
     if asked.has(&JSON) {
         console.say_json(&tested);

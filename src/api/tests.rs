@@ -98,6 +98,7 @@ pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, de
         started: history::now(),
         declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
         disks,
+        turns: Turns::default(),
     });
     let socket = dir.join("core.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -3591,4 +3592,151 @@ async fn a_schedule_just_changed_is_not_late() {
     let path = format!("/api/v1/plans/{id}");
     assert_eq!(call(socket, "PUT", &path, &[], &plan.to_string()).await.0, 200);
     assert_eq!(state().await, "ok");
+}
+
+/// A plan is paused by an administrator alone, whatever else is wrong with it; and not one that
+/// the configuration as code names.
+#[tokio::test]
+async fn pausing_is_for_administrators() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("own.yaml");
+    let core = start_with(dir.path(), None, false, Some(file.clone())).await;
+    let mode = |path: &FsPath, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let hook = dir.path().join("hooks/dump");
+    std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+    mode(&hook, 0o755);
+    mode(&dir.path().join("hooks"), 0o755);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let hooks = json!({"schedule": "0 3 * * *", "hooks": {"before": "dump"}});
+    let plan = crate::store::tests::plan_on(&core.parts.store, dir.path(), &disk, "main", hooks).await;
+    let ask = async |op: &str, role: &str| {
+        let path = format!("/api/v1/plans/{}/{op}", plan.id);
+        let (status, _, body) = call(&core.socket, "POST", &path, &[(HEADER_ROLES, role)], "").await;
+        (status, parsed(&body))
+    };
+    let now = || core.parts.store.config().plan(&plan.id).unwrap().clone();
+    for role in ["viewer", "operator", "restorer", "operator,restorer"] {
+        let (status, body) = ask("pause", role).await;
+        assert_eq!((status, &body["error"]), (403, &json!("role_forbidden")), "{role}");
+    }
+    assert_eq!(now(), plan);
+    // One that could not be saved any more, its hook gone, is the one to pause.
+    std::fs::remove_file(&hook).unwrap();
+    let path = format!("/api/v1/plans/{}", plan.id);
+    let paused = json!({"enabled": false, "name": "Data", "storage": disk, "path": "main", "paths": plan.paths, "hooks": {"before": "dump"}});
+    assert_eq!(call(&core.socket, "PUT", &path, &[], &paused.to_string()).await.0, 400);
+    assert_eq!(now(), plan);
+    let (status, body) = ask("pause", "admin").await;
+    assert_eq!((status, &body["changed"], &body["next"]), (200, &json!(true), &Value::Null));
+    assert_eq!(
+        now(),
+        crate::config::Plan {
+            enabled: false,
+            ..plan.clone()
+        },
+        "nothing else of it"
+    );
+    let (status, body) = ask("resume", "admin").await;
+    assert_eq!(
+        (status, &body["changed"], &body["plan"]["enabled"]),
+        (200, &json!(true), &json!(true))
+    );
+    assert!(body["next"].as_f64().unwrap() > crate::history::now());
+    assert_eq!(now(), plan);
+    let (status, body) = ask("resume", "admin").await;
+    assert_eq!((status, &body["changed"]), (200, &json!(false)));
+    let nobody = "/api/v1/plans/zzzz9999/pause";
+    assert_eq!(call(&core.socket, "POST", nobody, &[], "").await.0, 404);
+
+    let data = dir.path().join("data");
+    let text = format!(
+        "version: 1\nplans:\n  - name: Data\n    storage: disk\n    path: main\n    paths: [{}]\n",
+        data.display()
+    );
+    std::fs::write(&file, text).unwrap();
+    mode(&file, 0o600);
+    core.parts.declared.run(&core.parts, "test").await;
+    assert!(core.parts.declared.names("plans", "Data"), "{}", core.parts.declared.status());
+    let (status, body) = ask("pause", "admin").await;
+    assert_eq!((status, &body["error"]), (409, &json!("managed_by_file")));
+    assert!(now().enabled);
+}
+
+/// The file that applies a configuration, or has one checked, is asked for on the commands'
+/// socket only: not even an administrator of the page has a file of the machine read.
+#[tokio::test]
+async fn a_file_is_applied_for_commands_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, "https://ntfy.example/x").unwrap();
+    let body = json!({"file": "x", "document": {"version": 1, "settings": {"notify_url": {"file": secret}}}});
+    for path in [DECLARED_APPLY_PATH, DECLARED_CHECK_PATH] {
+        let (status, _, answer) = call(&core.socket, "POST", path, &[(HEADER_ROLES, "admin")], &body.to_string()).await;
+        assert_eq!((status, &parsed(&answer)["error"]), (404, &json!("not_found")), "{path}");
+    }
+    assert_eq!(core.parts.store.vault().notify_url(), "");
+}
+
+/// One preview and one dry run at a time, in each core. Another core in the same process, as
+/// that of a test beside this one, has turns of its own.
+#[tokio::test]
+async fn previews_and_dry_runs_take_turns() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let mut asked = Vec::new();
+    for dir in &dirs {
+        let core = start(dir.path(), None, false).await;
+        std::fs::write(dir.path().join("data/a.txt"), "hello").unwrap();
+        let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+        let plan = crate::store::tests::plan_on(&core.parts.store, dir.path(), &disk, "main", json!({})).await;
+        assert_eq!(test_and_record(&core.parts, &plan.id, true).await["state"], "ok");
+        let path = format!("/api/v1/plans/{}/run", plan.id);
+        assert_eq!(call(&core.socket, "POST", &path, &[], "").await.0, 202);
+        idle(&core).await;
+        std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+        std::fs::write(dir.path().join("preview-slow"), "").unwrap();
+        let preview = json!({"snapshot": "latest", "paths": plan.paths, "into": "in_place", "existing": "replace"});
+        asked.push((
+            core,
+            [
+                (
+                    "/api/v1/plans/dry-run".to_string(),
+                    json!({"paths": plan.paths}).to_string(),
+                    "dry_run_busy",
+                ),
+                (
+                    format!("/api/v1/repos/{}/restore/preview", plan.id),
+                    preview.to_string(),
+                    "preview_busy",
+                ),
+            ],
+        ));
+    }
+    let (one, other) = (&asked[0], &asked[1]);
+    let each = one
+        .1
+        .iter()
+        .zip(&other.1)
+        .map(async |((path, body, busy), (theirs, their_body, _))| {
+            let first = call(&one.0.socket, "POST", path, &[], body);
+            let while_it_runs = async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let elsewhere = call(&other.0.socket, "POST", theirs, &[], their_body);
+                tokio::join!(call(&one.0.socket, "POST", path, &[], body), elsewhere)
+            };
+            let (first, (second, elsewhere)) = tokio::join!(first, while_it_runs);
+            assert_eq!((second.0, &parsed(&second.2)["error"]), (409, &json!(busy)));
+            for (status, _, body) in [first, elsewhere] {
+                assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+            }
+        });
+    futures_util::future::join_all(each).await;
+    // Their turns over, the next ones have them.
+    for name in ["scan-slow", "preview-slow"] {
+        std::fs::remove_file(dirs[0].path().join(name)).unwrap();
+    }
+    for (path, body, _) in &one.1 {
+        assert_eq!(call(&one.0.socket, "POST", path, &[], body).await.0, 200, "{path}");
+    }
 }

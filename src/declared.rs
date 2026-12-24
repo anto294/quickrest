@@ -1,6 +1,7 @@
 //! Configuration as code: the settings, storages and plans declared in a YAML file
-//! (CONFIG_AS_CODE), applied when the core starts and at each reload (SIGHUP: `systemctl
-//! reload quickrest`).
+//! (CONFIG_AS_CODE), applied when the core starts, at each reload (SIGHUP: `systemctl reload
+//! quickrest`) and when asked for (`quickrest config apply`, which also applies once a file
+//! that CONFIG_AS_CODE does not name).
 //!
 //! The file says what the page's documents say, with the page's own field names: a storage
 //! or a plan is named, never given an ID, and a plan names its storages. Each item goes
@@ -31,7 +32,7 @@ use yaml_rust2::{Yaml, YamlLoader};
 use crate::api::Parts;
 use crate::config::{self, Config, Problem, Roots};
 use crate::consts::{SOURCE_AUDIT, SOURCE_QUICKREST};
-use crate::store::StoreError;
+use crate::store::{StoreError, TESTED_FAILED};
 use crate::vault::Vault;
 
 /// The version of the file's layout.
@@ -144,14 +145,14 @@ fn check_file(path: &Path, what: &str, private: bool) -> Result<(), String> {
 }
 
 // ---------------------------
-//   exposed
+//   open_to_others
 // ---------------------------
-/// The problem of a file with a secret written in it (review found one) that others may
-/// read. Asked by the core before it applies the file and by `config check`, so both refuse
-/// the same files.
+/// The problem of a file that others may read, when a secret is written in it (Review::literal);
+/// None for one that is its owner's alone. Asked before the file is applied and by `config
+/// check`, so both refuse the same files.
 #[must_use]
-pub fn exposed(path: &Path, review: &Review) -> Option<String> {
-    review.literal.then(|| check_file(path, "the file", true).err()).flatten()
+pub fn open_to_others(path: &Path) -> Option<String> {
+    check_file(path, "the file", true).err()
 }
 
 // ---------------------------
@@ -199,7 +200,12 @@ impl Secrets {
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
                     match (&self.credentials, valid) {
                         (Some(dir), true) => dir.join(name),
-                        (None, true) => return Err(format!("{field}: the service has no systemd credentials")),
+                        (None, true) => {
+                            return Err(format!(
+                                "{field}: no systemd credential can be read: the service needs LoadCredential= (or \
+                                 LoadCredentialEncrypted=), and quickrest config check needs the service running"
+                            ));
+                        }
                         _ => return Err(wrong()),
                     }
                 }
@@ -498,7 +504,7 @@ pub fn review(document: &Value, secrets: &Secrets, config: &Config, vault: Optio
             .push(format!("{key}: not a part of the file ({})", TOP_KEYS.join(", ")));
     }
     if top.get("version").and_then(Value::as_i64) != Some(VERSION) {
-        review.problems.push(format!("version: {VERSION}"));
+        review.problems.push(format!("version: it must be there, and be {VERSION}"));
     }
     review.exclusive = match top.get("mode").and_then(Value::as_str) {
         None | Some("merge") => false,
@@ -885,8 +891,9 @@ pub(crate) fn store_text(at: &str, err: &StoreError) -> String {
 //   apply
 // ---------------------------
 /// Make the review's changes, in order, through the page's own saves (and their tests): the
-/// first that fails stops the others, with its reason.
-pub async fn apply(parts: &Arc<Parts>, review: &Review) -> Result<(), String> {
+/// first that fails stops the others, with its reason. failing gets each storage and each
+/// repository saved that cannot be used now (failed_test), which stops nothing.
+pub async fn apply(parts: &Arc<Parts>, review: &Review, failing: &mut Vec<Value>) -> Result<(), String> {
     for step in &review.steps {
         match step {
             Step::Settings(data) => {
@@ -910,7 +917,8 @@ pub async fn apply(parts: &Arc<Parts>, review: &Review) -> Result<(), String> {
                     parts.store.save_storage(id.as_deref(), data).await.map_err(|err| {
                         store_text(&format!("storages[{}]", data["name"].as_str().unwrap_or_default()), &err)
                     })?;
-                crate::api::storage_saved(parts, &storage).await;
+                let tested = crate::api::storage_saved(parts, &storage).await;
+                failing.extend(failed_test("storage", &storage.id, &storage.name, &tested));
             }
             Step::Plan { id, data } => {
                 let name = data["name"].as_str().unwrap_or_default().to_string();
@@ -933,7 +941,11 @@ pub async fn apply(parts: &Arc<Parts>, review: &Review) -> Result<(), String> {
                     .save_plan(id.as_deref(), &with_ids)
                     .await
                     .map_err(|err| store_text(&at, &err))?;
-                crate::api::plan_saved(parts, &plan, &config).await;
+                let tests = crate::api::plan_saved(parts, &plan, &config).await;
+                // Those of the other plans were not tested: null.
+                for repo in &parts.store.config().repos {
+                    failing.extend(failed_test("repo", &repo.id, &repo.name, &tests[&repo.id]));
+                }
             }
             Step::DeletePlan(id) => {
                 crate::api::plan_deleted(parts, id)
@@ -952,6 +964,14 @@ pub async fn apply(parts: &Arc<Parts>, review: &Review) -> Result<(), String> {
     Ok(())
 }
 
+/// What is told of a storage or a repository (kind, id, name) that cannot be used now, by its
+/// test: {kind, id, name, tested}. None when it can, when it was not tested, and for one on a
+/// disk that is not plugged in, which is tested when it is.
+fn failed_test(kind: &str, id: &str, name: &str, tested: &Value) -> Option<Value> {
+    (tested["state"] == TESTED_FAILED && tested["waiting"].is_null())
+        .then(|| json!({"kind": kind, "id": id, "name": name, "tested": tested}))
+}
+
 // ---------------------------
 //   Declared
 // ---------------------------
@@ -966,6 +986,21 @@ pub struct Declared {
     status: RwLock<Value>,
     /// One reading at a time.
     running: tokio::sync::Mutex<()>,
+}
+
+// ---------------------------
+//   reading
+// ---------------------------
+/// The status of a reading that starts now, of the file shown so, for why.
+fn reading(file: &str, why: &str) -> Value {
+    json!({"file": file, "at": crate::history::now(), "why": why, "changes": [], "problems": [], "failing": []})
+}
+
+/// The status of a reading that has nothing to be compared with: the configuration is broken.
+fn refused_broken(mut status: Value) -> Value {
+    status["state"] = json!("refused");
+    status["problems"] = json!(["the configuration in force cannot be read: fix it first"]);
+    status
 }
 
 // ---------------------------
@@ -986,8 +1021,8 @@ impl Declared {
     }
 
     /// The status of the last reading: null without a file; else {file, state (pending,
-    /// applied, unchanged, refused, failed, missing), at, changes, problems, exclusive,
-    /// settings, storages, plans}.
+    /// applied, unchanged, refused, failed, missing), at, changes, problems, failing (what was
+    /// saved and cannot be used now: failed_test), exclusive, settings, storages, plans}.
     pub fn status(&self) -> Value {
         self.status.read().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
     }
@@ -1007,15 +1042,14 @@ impl Declared {
             .unwrap_or_default()
     }
 
-    /// Read the file, review it and apply it, for why (start, reload); logged and audited.
-    pub async fn run(&self, parts: &Arc<Parts>, why: &str) {
+    /// Read the file, review it and apply it, for why (start, reload, command); logged and
+    /// audited. Its status, null without a file.
+    pub async fn run(&self, parts: &Arc<Parts>, why: &str) -> Value {
         let Some(path) = self.path.clone() else {
-            return;
+            return Value::Null;
         };
         let _one = self.running.lock().await;
-        let log = |text: &str| parts.logs.add(SOURCE_QUICKREST, text);
-        let shown = path.display().to_string();
-        let mut status = json!({"file": shown, "at": crate::history::now(), "why": why, "changes": [], "problems": []});
+        let mut status = reading(&path.display().to_string(), why);
         // What the file named stays its own until a reading of it says otherwise.
         let before = self.status();
         for kind in ["settings", "storages", "plans"] {
@@ -1025,34 +1059,77 @@ impl Declared {
             let path = path.clone();
             tokio::task::spawn_blocking(move || read_file(&path)).await
         };
-        let document = match read {
-            Ok(Ok(document)) => document,
-            Ok(Err(err)) => {
-                let missing = !path.exists();
-                status["state"] = json!(if missing { "missing" } else { "refused" });
-                status["problems"] = json!([err]);
-                log(&format!("ERROR: Configuration as code: {shown} not applied: {err}"));
-                self.set(status);
-                return;
+        match read {
+            Ok(Ok(document)) => {
+                let open = open_to_others(&path);
+                status = self.make(parts, status, &document, open, true).await;
             }
-            Err(_) => return,
-        };
-        if parts.store.broken().is_some() {
-            status["state"] = json!("refused");
-            status["problems"] = json!(["the configuration in force cannot be read: fix it first"]);
-            self.set(status);
-            return;
+            Ok(Err(err)) => {
+                status["state"] = json!(if path.exists() { "refused" } else { "missing" });
+                status["problems"] = json!([err]);
+                parts.logs.add(
+                    SOURCE_QUICKREST,
+                    &format!("ERROR: Configuration as code: {} not applied: {err}", path.display()),
+                );
+            }
+            Err(_) => return self.status(),
         }
-        let config = parts.store.config();
-        let vault = parts.store.vault();
-        let mut review = review(&document, &self.secrets, &config, Some(&vault), Some(&parts.store.roots));
-        review.problems.extend(exposed(&path, &review));
+        self.set(status.clone());
+        status
+    }
+
+    /// Apply the document of a file once (`quickrest config apply FILE`), where CONFIG_AS_CODE
+    /// names none: its status. Nothing in it becomes the file's own: the page may change it
+    /// after. open: what is wrong when others may read the file, and it holds a secret.
+    pub async fn once(&self, parts: &Arc<Parts>, file: &str, document: &Value, open: Option<String>) -> Value {
+        let _one = self.running.lock().await;
+        self.make(parts, reading(file, "command"), document, open, false).await
+    }
+
+    /// What the document of a file would change now, and what is wrong with it (`quickrest
+    /// config check`): the status of a reading whose state is changes, unchanged or refused.
+    /// Nothing is applied, logged or kept. open: as in once.
+    pub fn check(&self, parts: &Arc<Parts>, file: &str, document: &Value, open: Option<String>) -> Value {
+        let mut status = reading(file, "check");
+        if parts.store.broken().is_some() {
+            return refused_broken(status);
+        }
+        let review = self.review(parts, &mut status, document, open);
+        status["state"] = json!(match (review.problems.is_empty(), review.steps.is_empty()) {
+            (false, _) => "refused",
+            (true, true) => "unchanged",
+            (true, false) => "changes",
+        });
+        status
+    }
+
+    /// Review a document against what is in force, with the service's own secrets, credentials
+    /// and folders: what it names, what it would change and its problems go in status.
+    fn review(&self, parts: &Arc<Parts>, status: &mut Value, document: &Value, open: Option<String>) -> Review {
+        let (config, vault) = (parts.store.config(), parts.store.vault());
+        let mut review = review(document, &self.secrets, &config, Some(&vault), Some(&parts.store.roots));
+        if review.literal {
+            review.problems.extend(open);
+        }
         status["exclusive"] = json!(review.exclusive);
         status["settings"] = json!(review.settings);
         status["storages"] = json!(review.storages);
         status["plans"] = json!(review.plans);
         status["changes"] = json!(review.changes);
         status["problems"] = json!(review.problems);
+        review
+    }
+
+    /// Review a document and apply it: status, with what came of it. own: the page may not
+    /// change what it names from now on, even if a step fails.
+    async fn make(&self, parts: &Arc<Parts>, mut status: Value, document: &Value, open: Option<String>, own: bool) -> Value {
+        let log = |text: &str| parts.logs.add(SOURCE_QUICKREST, text);
+        let shown = status["file"].as_str().unwrap_or_default().to_string();
+        let why = status["why"].as_str().unwrap_or_default().to_string();
+        if parts.store.broken().is_some() {
+            return refused_broken(status);
+        }
+        let review = self.review(parts, &mut status, document, open);
         if !review.problems.is_empty() {
             status["state"] = json!("refused");
             for problem in &review.problems {
@@ -1063,23 +1140,25 @@ impl Declared {
                 review.problems.len(),
                 if review.problems.len() == 1 { "" } else { "s" }
             ));
-            self.set(status);
-            return;
+            return status;
         }
         if review.steps.is_empty() {
             status["state"] = json!("unchanged");
             log(&format!("Configuration as code: {shown} is in force"));
-            self.set(status);
-            return;
+            return status;
         }
-        // The page may not change what the file names from now on, even if a step fails.
-        let mut applying = status.clone();
-        applying["state"] = json!("applying");
-        self.set(applying);
+        if own {
+            let mut applying = status.clone();
+            applying["state"] = json!("applying");
+            self.set(applying);
+        }
         for change in &review.changes {
             log(&format!("Configuration as code: {change}"));
         }
-        match apply(parts, &review).await {
+        let mut failing = Vec::new();
+        let applied = apply(parts, &review, &mut failing).await;
+        status["failing"] = json!(failing);
+        match applied {
             Ok(()) => {
                 status["state"] = json!("applied");
                 parts.logs.add(
@@ -1101,7 +1180,7 @@ impl Declared {
                 );
             }
         }
-        self.set(status);
+        status
     }
 
     /// Keep the status of a reading.
@@ -1310,6 +1389,18 @@ mod tests {
 
     /// YAML is read as JSON; aliases, two documents and keys that are not texts are refused.
     #[test]
+    fn what_cannot_be_used_is_told() {
+        let told = |tested: Value| failed_test("repo", "abcd1234", "Docs", &tested).is_some();
+        assert!(told(json!({"state": "failed", "code": "repo_missing"})));
+        assert!(!told(json!({"state": "ok", "code": ""})));
+        assert!(!told(Value::Null), "it was not tested");
+        // On a disk that is not plugged in, whatever its last test said.
+        assert!(!told(
+            json!({"state": "failed", "code": "repo_missing", "waiting": "disk_absent"})
+        ));
+    }
+
+    #[test]
     fn parses_yaml() {
         let value = parse("version: 1\nlist: [a, 2, 1.5, true, null]\nmap: {x: \"0 3 * * *\"}\n").unwrap();
         assert_eq!(
@@ -1334,13 +1425,9 @@ mod tests {
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         assert!(check_file(&file, "x", false).is_ok());
         assert!(check_file(&file, "x", true).unwrap_err().contains("read by others"));
-        // A file others may read is a problem only with a secret written in it.
-        let mut review = Review::default();
-        assert_eq!(exposed(&file, &review), None);
-        review.literal = true;
-        assert!(exposed(&file, &review).unwrap().contains("read by others"));
+        assert!(open_to_others(&file).unwrap().contains("read by others"));
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert_eq!(exposed(&file, &review), None);
+        assert_eq!(open_to_others(&file), None);
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
         let secrets = Secrets {
             credentials: Some(dir.path().to_path_buf()),
@@ -1377,7 +1464,7 @@ mod tests {
             Secrets::default()
                 .value(&json!({"credential": "f"}), "s", &mut literal)
                 .unwrap_err()
-                .contains("no systemd credentials")
+                .contains("no systemd credential can be read")
         );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(
@@ -1486,7 +1573,7 @@ mod tests {
         let text = problems(&wrong);
         for expected in [
             "colour: not a part",
-            "version: 1",
+            "version: it must be there, and be 1",
             "mode: merge or exclusive",
             "storages[Disk].id: QuickRest's own",
             "storages[Disk].colour: not a field",

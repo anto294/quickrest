@@ -1353,7 +1353,7 @@ test("a page left open does not undo what was changed elsewhere", async ({ page 
   await openPlan(page);
   const was = plan(await (await page.request.get("/api/v1/config")).json());
   try {
-    // One click that sends the whole plan: only what it is for changes.
+    // One click on a plan that is another now: only what it is for changes.
     let now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso"], schedule: "15 5 * * *" });
     await page.getByRole("button", { name: "More", exact: true }).first().click();
     await page.getByRole("menuitem", { name: "Pause" }).click();
@@ -1391,6 +1391,51 @@ test("a page left open does not undo what was changed elsewhere", async ({ page 
   } finally {
     await changeElsewhere(page, ofPlan, plan, { name: was.name, enabled: was.enabled, excludes: was.excludes, schedule: was.schedule });
     await changeElsewhere(page, () => "/api/v1/settings", settings, { instance_name: "", notify_on: "failure", summary_schedule: "0 8 * * 1" });
+  }
+});
+
+test("a plan is paused and resumed with nothing else of it sent, alone or among the chosen ones", async ({ page }) => {
+  // The checkboxes of the plans are of advanced mode; the server saves nothing.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+  });
+  await logIn(page);
+  await openPlan(page);
+  const plan = async () => {
+    const { rev, ...fields } = (await (await page.request.get("/api/v1/config")).json()).plans.find((p) => p.name === "Documents");
+    return fields;
+  };
+  const was = await plan();
+  const sent = [];
+  page.on("request", (request) => {
+    if (request.method() !== "GET") sent.push([request.method(), new URL(request.url()).pathname, request.postDataJSON() || {}]);
+  });
+  const paused = page.getByText("This plan is paused");
+  const toasts = page.locator("#toasts");
+  try {
+    // From its menu, and back from the notice on its page.
+    await page.getByRole("button", { name: "More", exact: true }).first().click();
+    await page.getByRole("menuitem", { name: "Pause", exact: true }).click();
+    await expect(toasts).toContainText("Documents paused.");
+    await expect(paused).toBeVisible();
+    expect(await plan()).toEqual({ ...was, enabled: false });
+    await page.getByRole("button", { name: "Resume", exact: true }).click();
+    await expect(toasts).toContainText("Documents resumed.");
+    await expect(paused).toBeHidden();
+    expect(await plan()).toEqual(was);
+    // Among the chosen ones, in the list.
+    await page.goto("/#/plans");
+    const bar = page.getByRole("toolbar", { name: "The chosen plans" });
+    for (const [action, said, enabled] of [["Pause", "One plan paused.", false], ["Resume", "One plan resumed.", true]]) {
+      await page.getByRole("checkbox", { name: "Choose Documents" }).check();
+      await bar.getByRole("button", { name: action, exact: true }).click();
+      await expect(toasts).toContainText(said);
+      await expect(bar).toBeHidden();
+      expect(await plan()).toEqual({ ...was, enabled });
+    }
+    expect(sent).toEqual(["pause", "resume", "pause", "resume"].map((action) => ["POST", `/api/v1/plans/${was.id}/${action}`, {}]));
+  } finally {
+    await page.request.post(`/api/v1/plans/${was.id}/${was.enabled ? "resume" : "pause"}`, { headers: { "X-Requested-With": "fetch" } });
   }
 });
 
@@ -1834,6 +1879,25 @@ for (const how of ["the button", "Enter"]) {
     expect(opened.map((address) => new URL(address).search)).toEqual(["", ""]);
   });
 }
+
+test("the cursor of the login is where one starts from, and stays where it is put", async ({ page }) => {
+  /** The field with the cursor, once the page has been drawn again a few times. */
+  const cursor = () => page.evaluate(async () => {
+    for (let frame = 0; frame < 5; frame++) await new Promise((drawn) => requestAnimationFrame(drawn));
+    return document.activeElement?.getAttribute("name");
+  });
+  // Reached from another page of the same tab, as when a session ends.
+  await page.goto("/login");
+  await page.goto("/");
+  expect(await page.evaluate(() => document.activeElement?.getAttribute("name"))).toBe("username");
+  await page.getByLabel("Password", { exact: true }).focus();
+  expect(await cursor()).toBe("password");
+  // The first setup starts from the code of the log.
+  await page.route("**/api/v1/auth", (route) => route.fulfill({ json: { enabled: false } }));
+  await page.goto("/");
+  await expect(page.getByLabel("Setup code")).toBeVisible();
+  expect(await cursor()).toBe("code");
+});
 
 test("what was typed before the page asks for the first setup is not sent", async ({ page }) => {
   /** @type {string[]} */

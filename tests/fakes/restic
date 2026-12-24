@@ -517,6 +517,9 @@ def main():
             sys.exit(1)
         overwrite = opts.get("overwrite", ["always"])[0]
         dry = "dry-run" in opts
+        # With a file preview-slow in FAKE_RESTIC_STATE one that writes nothing hangs.
+        if dry and (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "preview-slow").exists():
+            time.sleep(60)
         wanted = lambda inner: not includes or any(pattern_matches(i, inner, False) for i in includes)
         left_out = lambda inner: any(pattern_matches(e, inner, any_case) for e, any_case in excludes)
         tell = lambda action, item, size: dry and out({"message_type": "verbose_status", "action": action, "item": item, "size": size})
