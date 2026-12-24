@@ -1080,6 +1080,31 @@ test("what changes under a dialog is drawn once the dialog is closed", async ({ 
   await expect(rows).toHaveCount(1);
 });
 
+test("how an operation ended is told under the bell, and to a screen reader", async ({ page }) => {
+  // The status, as the core gives it, has only what is under way: one that ends is no longer in it.
+  const elsewhere = await operationElsewhere(page);
+  const ended = [];
+  await page.route("**/api/v1/operations?*", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    if (Array.isArray(json)) json.unshift(...ended);
+    return route.fulfill({ response, json });
+  });
+  await logIn(page);
+  await page.goto("/#/plans");
+  const messages = page.locator("#messages");
+  elsewhere.running = true;
+  await twoStatuses(page);
+  await expect(messages.locator("li")).toHaveCount(0);
+  ended.push({ id: 999999, kind: "check", plan: null, repo: "other", status: "failed", queued: 1, started: 1, ended: 2, summary: null, error: "damaged", error_code: null });
+  elsewhere.running = false;
+  await expect(messages).toContainText("Check · other: Failed");
+  await expect(page.locator("[aria-live=polite]").filter({ hasText: "Check · other: Failed" })).toBeAttached();
+  // Told once.
+  await twoStatuses(page);
+  await expect(messages.locator("li")).toHaveCount(1);
+});
+
 test("a menu shows over the page's messages, and stays until it is closed", async ({ page }) => {
   const elsewhere = await operationElsewhere(page);
   await logIn(page);
