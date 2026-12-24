@@ -2058,6 +2058,52 @@ test("the dots of a retention stay over its line, not on the words under it", as
   expect(highest).toBeGreaterThanOrEqual(top - 1);
 });
 
+/** The rows of the screen's last lines, inside the side panel, with something else than its background. */
+async function underTheButtons(page) {
+  const panel = await page.locator("#panel").boundingBox();
+  const { height } = page.viewportSize();
+  const shot = await page.screenshot({ clip: { x: panel.x + 2, y: height - 4, width: panel.width - 4, height: 4 } });
+  return page.evaluate(async (data) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
+    const pen = canvas.getContext("2d");
+    pen.drawImage(image, 0, 0);
+    const { data: colors } = pen.getImageData(0, 0, canvas.width, canvas.height);
+    const rows = [];
+    for (let row = 0; row < canvas.height; row += 1) {
+      for (let at = 1; at < canvas.width; at += 1) {
+        const here = (row * canvas.width + at) * 4;
+        if ([0, 1, 2].some((c) => Math.abs(colors[here + c] - colors[c]) > 24)) {
+          rows.push(row);
+          break;
+        }
+      }
+    }
+    return rows;
+  }, shot.toString("base64"));
+}
+
+test("nothing of a panel shows under its buttons, wherever it is scrolled", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.locator("article.storage").first().getByRole("button", { name: "Edit" }).click();
+  const body = page.locator("#panel-body");
+  await expect(body.locator(".actions.sticky")).toBeVisible();
+  // As long as it takes to scroll, with words on every line.
+  await body.evaluate((node) => {
+    const words = Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) });
+    node.querySelector(".actions.sticky").parentElement.prepend(words);
+  });
+  // The panel has slid in.
+  await expect.poll(() => page.locator("#panel").evaluate((node) => getComputedStyle(node).transform)).toBe("none");
+  for (const top of [0, 7, 13, 24, 31, 101]) {
+    await body.evaluate((node, y) => node.scrollTo(0, y), top);
+    expect(await underTheButtons(page), `scrolled by ${top}`).toEqual([]);
+  }
+});
+
 test("a schedule is said in words only when they are true", async ({ page }) => {
   await logIn(page);
   const said = await page.evaluate((list) => list.map((cron) => describeSchedule(cron)), ["*/15 * * * *", "*/2 * * * *", "*/45 * * * *", "*/7 8-18 * * *", "0 */6 * * *", "0 */5 * * *"]);
