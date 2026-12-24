@@ -4,6 +4,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ## [Unreleased]
 
+## [0.3.12] - 2026-12-24
+
 ### Security
 
 - **The password of a login could end up in the page's address.** Pressing **Log in** or Enter in the moment before the login page had heard from the server which login it has, on a slow line or on a busy machine, made the browser send the form by itself: the address became `/login?username=…&password=…` and the login page came back empty, without a word. Such an address stays in the browser's history, and in the log of a reverse proxy if there is one; QuickRest does not write it in its own. The login now waits for the server and goes on, and the browser is told never to send a form by itself. It was so in every version. If the login page ever came back empty when you logged in, look for `password=` in that log and in the browser's history, delete it there and change the password.
@@ -562,7 +564,8 @@ First release, under heavy development: its first real installations are its tes
 - A plan's `check_subset` can be `*/m`: each check reads the next of m slices of the data, so all of it is verified over m checks.
 - restic and rclone are no longer looked up on the host: `quickrest-engine`, built from their pinned sources (`engine/`), runs both. `ENGINE_BIN` replaces `RESTIC_BIN` and `RCLONE_BIN`; the core refuses an engine another user could change.
 
-[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.11...HEAD
+[Unreleased]: https://github.com/anto294/quickrest/compare/v0.3.12...HEAD
+[0.3.12]: https://github.com/anto294/quickrest/compare/v0.3.11...v0.3.12
 [0.3.11]: https://github.com/anto294/quickrest/compare/v0.3.10...v0.3.11
 [0.3.10]: https://github.com/anto294/quickrest/compare/v0.3.9...v0.3.10
 [0.3.9]: https://github.com/anto294/quickrest/compare/v0.3.8...v0.3.9

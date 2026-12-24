@@ -79,10 +79,10 @@ releases once a day.
 
 ## Going back
 
-- **The install script:** name the older release: `sudo sh get.sh v0.3.10`.
-- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.10`).
+- **The install script:** name the older release: `sudo sh get.sh v0.3.11`.
+- **Container:** pin the older tag (`ghcr.io/anto294/quickrest:0.3.11`).
 - **Package files:** install the older release's file, for example
-  `sudo apt install ./quickrest_0.3.10-1_amd64.deb`.
+  `sudo apt install ./quickrest_0.3.11-1_amd64.deb`.
 - **APT repository:** it keeps the latest release only, so install the older release's file as
   above, then hold it, or the next `apt upgrade` brings the newer one back:
   `sudo apt-mark hold quickrest`. To get updates again: `sudo apt-mark unhold quickrest`.
