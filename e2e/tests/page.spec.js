@@ -142,6 +142,16 @@ function outline(page) {
   ])));
 }
 
+/** Leave a form half written for another page, as a person does: the page asks first, and goes
+ * there once its question is answered. */
+async function leaveHalfWritten(page, address) {
+  await page.goto(address);
+  const question = page.getByRole("dialog", { name: "Discard the changes?" });
+  await question.getByRole("button", { name: "Discard" }).click();
+  await expect(question).toBeHidden();
+  await expect(page).toHaveURL(new RegExp(`${address}$`));
+}
+
 /** Open the page of the plan the "flow" tests made. */
 async function openPlan(page) {
   await page.goto("/#/plans");
@@ -2217,8 +2227,7 @@ test("a count that is no longer waited for is given up, and one can be stopped",
   await again.click();
   await expect.poll(() => asked).toBe(3);
   // Another page: nobody waits for it.
-  await page.evaluate(() => formSaved(document.querySelector("#view [data-dirty]")));
-  await page.goto("/#/plans");
+  await leaveHalfWritten(page, "/#/plans");
   await expect.poll(() => given).toEqual([["/srv/a"], ["/srv/b"], ["/srv/c"]]);
   // Opening a plan to change it counts nothing by itself.
   await openPlan(page);
@@ -2227,6 +2236,42 @@ test("a count that is no longer waited for is given up, and one can be stopped",
   await expect(page.locator("#panel").getByRole("button", { name: "Count what a backup would take" })).toBeVisible();
   await page.waitForTimeout(1800);
   expect(asked).toBe(3);
+});
+
+test("a plan just saved is left without a question, whatever comes in meanwhile", async ({ page }) => {
+  // The server answers in the core's place, that the plan of the test was saved.
+  let count = () => {};
+  const counted = new Promise((resolve) => (count = resolve));
+  let asked = 0;
+  let saved = false;
+  await page.route("**/api/v1/config", async (route) => {
+    // The new configuration comes after the count of the folders.
+    if (saved) {
+      count();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    return route.continue();
+  });
+  await page.route("**/api/v1/plans/dry-run", async (route) => {
+    asked += 1;
+    await counted;
+    return route.fulfill({ json: { files: 1, dirs: 1, others: 0, bytes: 1, missing: [], errors: 0, unreadable: [], truncated: false, folders: [{ path: "/srv/photos", files: 1, bytes: 1, apart: [] }] } });
+  });
+  await logIn(page);
+  const plan = await page.evaluate(() => STATE.config.plans[0]);
+  await page.route("**/api/v1/plans", (route) => {
+    saved = true;
+    return route.fulfill({ status: 201, json: { plan, tested: {} } });
+  });
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await page.getByLabel("What to back up").fill("/srv/photos");
+  await expect.poll(() => asked).toBe(1);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`#/plans/${plan.id}$`));
+  await expect(page.getByRole("dialog", { name: "Discard the changes?" })).toHaveCount(0);
 });
 
 test("a new plan asked for on a storage goes to that storage", async ({ page }) => {
@@ -2286,7 +2331,11 @@ test("every part of the plan editor stays in the screen, in the page and in the 
     await openList(editor);
     expect(await outside(editor), `the list, ${where}`).toEqual([]);
     expect(await overflows(page), `the list, ${where}`).toEqual([]);
-    if (where === "page") await page.evaluate(() => formSaved(document.querySelector("#view .plan-editor")));
+    if (where === "page") {
+      await openPart(editor, "What");
+      await editor.getByLabel("What to back up").fill("/etc");
+      await leaveHalfWritten(page, "/#/plans");
+    }
   }
 });
 
@@ -2351,7 +2400,7 @@ test("every word of the plan editor reads on what is behind it, and of what chan
     await openPart(view, name);
     await words("#view", name);
   }
-  await page.evaluate(() => formSaved(document.querySelector("#view .plan-editor")));
+  await leaveHalfWritten(page, "/#/plans");
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const panel = page.locator("#panel");
@@ -2726,7 +2775,7 @@ test("the saved password of the email, and a plan's health check, can be removed
   expect(sent.map((body) => body.email_password)).toEqual([null, ""]);
   expect(await overflows(page)).toEqual([]);
   // Left unsaved, it is asked about.
-  await page.evaluate(() => formSaved(document.querySelector("#view [data-dirty]")));
+  await leaveHalfWritten(page, "/#/plans");
   sent.length = 0;
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();

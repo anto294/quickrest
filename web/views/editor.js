@@ -245,6 +245,9 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   let open = asked ? section : parts[0][0];
   // Once a save was tried, a part that misses something is marked, not only empty.
   let tried = false;
+  // Once it went well, nothing is left to lose: what comes later (a count, an answer) does not
+  // mark the plan as changed again, or leaving would ask what to do of the changes.
+  let saved = false;
   let due = 0;
   const start = JSON.stringify(draft);
 
@@ -325,6 +328,7 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   // Everything that follows the draft: the name proposed, the count, the list, and whether
   // there is something to lose.
   const redraw = () => {
+    if (saved) return;
     if (ctx.fresh && !draft.named && document.activeElement !== nameInput) {
       const name = proposedName(draft);
       if (name !== draft.name) {
@@ -433,7 +437,10 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     for (const other of savers) other.disabled = true;
     const answer = await save(reviewed);
     for (const other of savers) other.disabled = false;
-    if (answer && answer.ok) await done(answer.data.plan, run);
+    if (answer && answer.ok) {
+      saved = true;
+      await done(answer.data.plan, run);
+    }
     return answer;
   };
   const saver = (label, run, cls, iconName) => {
