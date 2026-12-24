@@ -779,6 +779,10 @@ async fn get_status(State(app): State<App>) -> Response {
     let config = parts.store.config();
     let history = Arc::clone(&parts.history);
     let now = history::now();
+    // Before the history is read: a backup that ends meanwhile is still told as running, and the
+    // next time as ended, with the plan's last backup. The other way round it could be told as
+    // ended with the backup before: a page draws the plan at that end, and would go on showing it.
+    let operations = parts.engine.status();
     // Everything that reads a file or the history waits off the event loop: a copy of the
     // history (VACUUM INTO) can hold the database for seconds.
     let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());
@@ -807,7 +811,7 @@ async fn get_status(State(app): State<App>) -> Response {
     };
     Json(json!({
         "version": *VERSION,
-        "operations": parts.engine.status(),
+        "operations": operations,
         "plans": plans,
         "config_rev": revision,
         "checks": checks_now(&parts),

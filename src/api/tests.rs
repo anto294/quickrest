@@ -3548,6 +3548,46 @@ async fn an_end_is_told_once_it_is_written() {
     idle(&core).await;
 }
 
+/// The status that no longer tells a backup as running tells it as the plan's last one: a page
+/// draws the plan when it sees the end, and would go on showing the backup before.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_backup_that_ends_is_the_last_one_in_the_same_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk");
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let storage = json!({"name": "Disk", "kind": "local", "location": location.to_string_lossy()});
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &storage.to_string()).await;
+    let storage = parsed(&body)["storage"]["id"].clone();
+    let plan =
+        json!({"name": "Data", "storage": storage, "path": "main", "paths": [dir.path().join("data").to_string_lossy()]});
+    assert_eq!(call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await.0, 201);
+    let plan = core.parts.store.config().plans[0].id.clone();
+    for _ in 0..8 {
+        let (status, _, body) = call(socket, "POST", &format!("/api/v1/plans/{plan}/run"), &[], "").await;
+        assert_eq!(status, 202, "{}", parsed(&body));
+        let id = parsed(&body)["id"].clone();
+        // Many pages ask at once, without a pause, until it is over.
+        let asking = (0..12).map(|_| {
+            let (socket, id) = (socket.clone(), id.clone());
+            tokio::spawn(async move {
+                loop {
+                    let told = parsed(&call(&socket, "GET", "/api/v1/status", &[], "").await.2);
+                    let running = told["operations"].as_array().unwrap().iter().any(|op| op["id"] == id);
+                    if !running {
+                        return told["plans"][0]["last"]["id"].clone();
+                    }
+                }
+            })
+        });
+        for page in futures_util::future::join_all(asking).await {
+            assert_eq!(page.unwrap(), id, "it ended, and the plan's last backup is another one");
+        }
+    }
+}
+
 /// A document read before something was changed elsewhere is refused, so that the change is not
 /// undone without a word; one that does not say what it read is written over whatever is there.
 #[tokio::test]
