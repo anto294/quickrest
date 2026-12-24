@@ -150,8 +150,6 @@ const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 100 
 const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{repo}/restore/preview"];
 /// How long the preview of a restore may take in all, like a search (FIND_TIME).
 const PREVIEW_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
-/// One preview of a restore at a time: it reads the files in place to compare them.
-static PREVIEW: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// Removing more operations than this at once is refused.
 pub const OPERATIONS_REMOVE_MAX: usize = 500;
 /// The IDs named one by one in the audit line of a removal; the rest are counted.
@@ -163,8 +161,6 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a dry run of a plan may count, under the gateway's own limit (CORE_TIMEOUT):
 /// what it counted until then is given, marked as cut.
 const DRY_RUN_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
-/// One dry run at a time: it walks whole folders as root.
-static DRY_RUN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// The hosts, the folders and the patterns of a repository about to be imported that are told, at most.
 const PROBE_NAMES: usize = 50;
 /// The largest request body.
@@ -213,6 +209,33 @@ pub struct Parts {
     pub declared: Arc<crate::declared::Declared>,
     /// The disks plugged in when needed.
     pub disks: Arc<crate::disks::Watch>,
+    /// The turns of what goes one at a time.
+    pub turns: Turns,
+}
+
+// ---------------------------
+//   Turns
+// ---------------------------
+/// What only looks, for long, goes one at a time (STOP_WITH_CLIENT): whose turn it is.
+#[derive(Debug)]
+pub struct Turns {
+    /// The preview of a restore: it reads the files in place to compare them.
+    preview: tokio::sync::Semaphore,
+    /// The dry run of a plan: it walks whole folders as root.
+    dry_run: tokio::sync::Semaphore,
+}
+
+// ---------------------------
+//   Turns Default
+// ---------------------------
+impl Default for Turns {
+    /// Every turn is free.
+    fn default() -> Self {
+        Self {
+            preview: tokio::sync::Semaphore::new(1),
+            dry_run: tokio::sync::Semaphore::new(1),
+        }
+    }
 }
 
 // ---------------------------

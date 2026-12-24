@@ -245,6 +245,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
             },
         )),
         disks,
+        turns: crate::api::Turns::default(),
     });
 
     let mut user = privsep::web_user(env_text(env, "WEBUI_USER"), &log);

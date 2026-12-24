@@ -98,6 +98,7 @@ pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, de
         started: history::now(),
         declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
         disks,
+        turns: Turns::default(),
     });
     let socket = dir.join("core.sock");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -3676,4 +3677,66 @@ async fn a_file_is_applied_for_commands_alone() {
         assert_eq!((status, &parsed(&answer)["error"]), (404, &json!("not_found")), "{path}");
     }
     assert_eq!(core.parts.store.vault().notify_url(), "");
+}
+
+/// One preview and one dry run at a time, in each core. Another core in the same process, as
+/// that of a test beside this one, has turns of its own.
+#[tokio::test]
+async fn previews_and_dry_runs_take_turns() {
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let mut asked = Vec::new();
+    for dir in &dirs {
+        let core = start(dir.path(), None, false).await;
+        std::fs::write(dir.path().join("data/a.txt"), "hello").unwrap();
+        let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+        let plan = crate::store::tests::plan_on(&core.parts.store, dir.path(), &disk, "main", json!({})).await;
+        assert_eq!(test_and_record(&core.parts, &plan.id, true).await["state"], "ok");
+        let path = format!("/api/v1/plans/{}/run", plan.id);
+        assert_eq!(call(&core.socket, "POST", &path, &[], "").await.0, 202);
+        idle(&core).await;
+        std::fs::write(dir.path().join("scan-slow"), "").unwrap();
+        std::fs::write(dir.path().join("preview-slow"), "").unwrap();
+        let preview = json!({"snapshot": "latest", "paths": plan.paths, "into": "in_place", "existing": "replace"});
+        asked.push((
+            core,
+            [
+                (
+                    "/api/v1/plans/dry-run".to_string(),
+                    json!({"paths": plan.paths}).to_string(),
+                    "dry_run_busy",
+                ),
+                (
+                    format!("/api/v1/repos/{}/restore/preview", plan.id),
+                    preview.to_string(),
+                    "preview_busy",
+                ),
+            ],
+        ));
+    }
+    let (one, other) = (&asked[0], &asked[1]);
+    let each = one
+        .1
+        .iter()
+        .zip(&other.1)
+        .map(async |((path, body, busy), (theirs, their_body, _))| {
+            let first = call(&one.0.socket, "POST", path, &[], body);
+            let while_it_runs = async {
+                tokio::time::sleep(Duration::from_millis(700)).await;
+                let elsewhere = call(&other.0.socket, "POST", theirs, &[], their_body);
+                tokio::join!(call(&one.0.socket, "POST", path, &[], body), elsewhere)
+            };
+            let (first, (second, elsewhere)) = tokio::join!(first, while_it_runs);
+            assert_eq!((second.0, &parsed(&second.2)["error"]), (409, &json!(busy)));
+            for (status, _, body) in [first, elsewhere] {
+                assert_eq!(status, 200, "{path}: {}", String::from_utf8_lossy(&body));
+            }
+        });
+    futures_util::future::join_all(each).await;
+    // Their turns over, the next ones have them.
+    for name in ["scan-slow", "preview-slow"] {
+        std::fs::remove_file(dirs[0].path().join(name)).unwrap();
+    }
+    for (path, body, _) in &one.1 {
+        assert_eq!(call(&one.0.socket, "POST", path, &[], body).await.0, 200, "{path}");
+    }
 }
