@@ -200,7 +200,12 @@ impl Secrets {
                         && name.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c));
                     match (&self.credentials, valid) {
                         (Some(dir), true) => dir.join(name),
-                        (None, true) => return Err(format!("{field}: the service has no systemd credentials")),
+                        (None, true) => {
+                            return Err(format!(
+                                "{field}: no systemd credential can be read: the service needs LoadCredential= (or \
+                                 LoadCredentialEncrypted=), and quickrest config check needs the service running"
+                            ));
+                        }
                         _ => return Err(wrong()),
                     }
                 }
@@ -1081,6 +1086,23 @@ impl Declared {
         self.make(parts, reading(file, "command"), document, open, false).await
     }
 
+    /// What the document of a file would change now, and what is wrong with it (`quickrest
+    /// config check`): the status of a reading whose state is changes, unchanged or refused.
+    /// Nothing is applied, logged or kept. open: as in once.
+    pub fn check(&self, parts: &Arc<Parts>, file: &str, document: &Value, open: Option<String>) -> Value {
+        let mut status = reading(file, "check");
+        if parts.store.broken().is_some() {
+            return refused_broken(status);
+        }
+        let review = self.review(parts, &mut status, document, open);
+        status["state"] = json!(match (review.problems.is_empty(), review.steps.is_empty()) {
+            (false, _) => "refused",
+            (true, true) => "unchanged",
+            (true, false) => "changes",
+        });
+        status
+    }
+
     /// Review a document against what is in force, with the service's own secrets, credentials
     /// and folders: what it names, what it would change and its problems go in status.
     fn review(&self, parts: &Arc<Parts>, status: &mut Value, document: &Value, open: Option<String>) -> Review {
@@ -1442,7 +1464,7 @@ mod tests {
             Secrets::default()
                 .value(&json!({"credential": "f"}), "s", &mut literal)
                 .unwrap_err()
-                .contains("no systemd credentials")
+                .contains("no systemd credential can be read")
         );
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o666)).unwrap();
         assert!(

@@ -29,7 +29,7 @@ use self::table::{
     ALL, Asked, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT,
     PREVIEW, SNAPSHOT, SOURCE, TO, ZIP, command_help, help, setup_help, usage,
 };
-use crate::api::DECLARED_APPLY_PATH;
+use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
     SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, env_text,
@@ -633,8 +633,23 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
 }
 
 // ---------------------------
-//   config_apply
+//   config_check
 // ---------------------------
+/// What the service says of a file of configuration as code (`quickrest config check`, main.rs):
+/// the changes it would make, and its problems. None when no service answers here, or one that
+/// does not know the question (of a version before).
+pub async fn config_check(service: &Service, file: &Path, document: &Value) -> Option<(Vec<String>, Vec<String>)> {
+    let body = declared_body(file, document);
+    let (200, status) = service.send("POST", DECLARED_CHECK_PATH, Some(&body)).await.ok()? else {
+        return None;
+    };
+    let texts = |key: &str| {
+        let lines = status[key].as_array()?.iter();
+        Some(lines.filter_map(Value::as_str).map(clean).collect())
+    };
+    Some((texts("changes")?, texts("problems")?))
+}
+
 /// What the service is told of a file of configuration as code read here.
 fn declared_body(file: &Path, document: &Value) -> Value {
     json!({
@@ -644,6 +659,9 @@ fn declared_body(file: &Path, document: &Value) -> Value {
     })
 }
 
+// ---------------------------
+//   config_apply
+// ---------------------------
 /// Have the configuration as code applied: the file the service takes it from, or once another
 /// one, which is read here (the service may not see it: its /tmp is its own) and sent. A failure
 /// unless all of it is in force at the end; a warning when something of it cannot be used now.

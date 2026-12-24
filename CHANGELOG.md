@@ -12,6 +12,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Fixed
 
+- `quickrest config check` refused every file with a systemd credential in it (`{credential: name}`), which only the service can read: a deployment with Ansible that checks the file first could never go on. It now asks the service that runs, which also compares the secrets and checks the folders.
 - A plan that could not be saved any more, because its hook was gone or its folder no longer in `BACKUP_ROOTS`, could not be paused either: it went on failing every night, and **Pause** answered with what was wrong with it.
 
 ## [0.3.12] - 2026-12-24

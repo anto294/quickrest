@@ -163,8 +163,9 @@ who gave it (with `sudo`, the one who used it) and `the command line` for the ad
 | `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed in a terminal, with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
 | `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 
-All but `config apply` need no service that runs. They exit with 0 when they succeeded and 1
-otherwise, with the reason on standard error (`quickrest: …`).
+All but `config apply` do without a service that runs, though `config check` says more with it.
+They exit with 0 when they succeeded and 1 otherwise, with the reason on standard error
+(`quickrest: …`).
 
 ## quickrest config apply [FILE]
 
@@ -196,14 +197,16 @@ sudo quickrest config apply ./new-plans.yaml   # once, where it names none
 sudo quickrest config check /etc/quickrest/quickrest.yaml
 ```
 
-- Reads the file as the core would: its ownership and mode, YAML limits, every field, every
-  secret it names (`{credential: …}` is read from `$CREDENTIALS_DIRECTORY` when set). A file
-  with a secret written in it that others may read is a problem here too (`chmod 600`).
-- Compares it with the configuration in force (`config.json` in `CONFIG_DIR`; when unset,
-  `/var/lib/quickrest` if a configuration is there) and prints each change, one per line, or
-  `FILE: no change`. Secrets are not compared: they are the core's.
-- The folders are checked against `BACKUP_ROOTS` only when it is set in this environment;
-  otherwise a line says they were not (the service checks them when it applies the file).
+- Asks the service that runs, which reviews the file as it does before it applies one: its
+  ownership and mode, YAML limits, every field, the folders against `BACKUP_ROOTS`, every secret
+  it names (`{file: …}`, `{credential: …}`). A file with a secret written in it that others may
+  read is a problem here too (`chmod 600`).
+- Prints each change to the configuration in force, one per line, or `FILE: no change`. Of a
+  secret it says that it changes, never what it is.
+- With no service running, the file is compared with `config.json` in `CONFIG_DIR` (when unset,
+  `/var/lib/quickrest` if a configuration is there): secrets are not compared, a line says that
+  the folders were not checked, and a `{credential: …}` is a problem, since only the service can
+  read it.
 - On any problem: each one on standard error, `quickrest: FILE: N problems`, exit code 1.
 
 This is what Ansible's `validate:` uses, so a broken file never replaces the one in force.
@@ -219,8 +222,8 @@ Writes every plan and storage with every field and its value, and every secret a
 an export never holds one). The same is in the page: **Settings → General → Configuration as
 code → Download as YAML**.
 
-Both `config` commands read the configuration from `CONFIG_DIR`: run them as root, or as the
-user the core runs as.
+It reads the configuration from `CONFIG_DIR`, with the service running or not. Run it, as the
+other `config` commands, as root or as the user the core runs as.
 
 ## systemd
 

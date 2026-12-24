@@ -3662,8 +3662,8 @@ async fn pausing_is_for_administrators() {
     assert!(now().enabled);
 }
 
-/// A configuration is applied when the commands' socket asks for it, and no other: not even an
-/// administrator of the page has a file of the machine read.
+/// The file that applies a configuration, or has one checked, is asked for on the commands'
+/// socket only: not even an administrator of the page has a file of the machine read.
 #[tokio::test]
 async fn a_file_is_applied_for_commands_alone() {
     let dir = tempfile::tempdir().unwrap();
@@ -3671,8 +3671,9 @@ async fn a_file_is_applied_for_commands_alone() {
     let secret = dir.path().join("secret");
     std::fs::write(&secret, "https://ntfy.example/x").unwrap();
     let body = json!({"file": "x", "document": {"version": 1, "settings": {"notify_url": {"file": secret}}}});
-    let admin = [(HEADER_ROLES, "admin")];
-    let (status, _, answer) = call(&core.socket, "POST", DECLARED_APPLY_PATH, &admin, &body.to_string()).await;
-    assert_eq!((status, &parsed(&answer)["error"]), (404, &json!("not_found")));
+    for path in [DECLARED_APPLY_PATH, DECLARED_CHECK_PATH] {
+        let (status, _, answer) = call(&core.socket, "POST", path, &[(HEADER_ROLES, "admin")], &body.to_string()).await;
+        assert_eq!((status, &parsed(&answer)["error"]), (404, &json!("not_found")), "{path}");
+    }
     assert_eq!(core.parts.store.vault().notify_url(), "");
 }

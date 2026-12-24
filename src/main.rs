@@ -74,7 +74,7 @@ async fn main() -> ExitCode {
             let kind = quickrest::updates::install_kind(std::path::Path::new("/"), &program);
             quickrest::updates::run_update(&env, kind, &quickrest::updates::Programs::system()).await
         }
-        ["config", "check", file] => config_check(&env, file),
+        ["config", "check", file] => config_check(&env, file).await,
         ["config", "export"] => config_export(&env),
         ["--version"] => {
             println!("quickrest {}", *VERSION);
@@ -124,41 +124,63 @@ fn config_in_force(env: &Env) -> Result<quickrest::config::Config, String> {
 //   config_check
 // ---------------------------
 /// Check a file of configuration as code, and say what it would change in the configuration
-/// in force (its secrets are not compared: they are the core's). Fails on a problem, so that
-/// Ansible's template refuses the file (validate: quickrest config check %s).
-fn config_check(env: &Env, file: &str) -> Result<(), String> {
-    let document = quickrest::declared::read_file(std::path::Path::new(file))?;
+/// in force. Fails on a problem, so that Ansible's template refuses the file (validate:
+/// quickrest config check %s).
+///
+/// The service that runs is asked, as it alone knows its secrets, its systemd credentials and
+/// its folders. With none here the file is compared with config.json, and what was not checked
+/// is said.
+async fn config_check(env: &Env, file: &str) -> Result<(), String> {
+    let path = std::path::Path::new(file);
+    let document = quickrest::declared::read_file(path)?;
+    let (mut told, problems) = match cli::config_check(&cli::Service::of(env), path, &document).await {
+        Some(answer) => answer,
+        None => config_check_alone(env, path, &document)?,
+    };
+    if told.is_empty() && problems.is_empty() {
+        told.push(format!("{file}: no change"));
+    }
+    told.push(String::new());
+    print_all(&told.join("\n"))?;
+    if problems.is_empty() {
+        return Ok(());
+    }
+    for problem in &problems {
+        eprintln!("{problem}");
+    }
+    let many = if problems.len() == 1 { "" } else { "s" };
+    Err(format!("{file}: {} problem{many}", problems.len()))
+}
+
+/// config_check without the service: the changes, with what was not checked, and the problems.
+fn config_check_alone(
+    env: &Env,
+    path: &std::path::Path,
+    document: &serde_json::Value,
+) -> Result<(Vec<String>, Vec<String>), String> {
     let config = config_in_force(env)?;
     // The roots are the service's: checked here only when they are in this environment.
     let roots = (!env_text(env, "BACKUP_ROOTS").is_empty()).then(|| quickrest::config::Roots::from_env(env));
     let secrets = quickrest::declared::Secrets {
         credentials: env.get("CREDENTIALS_DIRECTORY").filter(|d| !d.is_empty()).map(Into::into),
     };
-    let mut review = quickrest::declared::review(&document, &secrets, &config, None, roots.as_ref());
+    let mut review = quickrest::declared::review(document, &secrets, &config, None, roots.as_ref());
     // As the core: a secret written in a file that others may read is a problem.
     if review.literal {
-        review
-            .problems
-            .extend(quickrest::declared::open_to_others(std::path::Path::new(file)));
+        review.problems.extend(quickrest::declared::open_to_others(path));
     }
-    let mut told = review.changes.clone();
-    if review.changes.is_empty() && review.problems.is_empty() {
-        told.push(format!("{file}: no change"));
+    let mut told = review.changes;
+    if told.is_empty() && review.problems.is_empty() {
+        told.push(format!("{}: no change", path.display()));
     }
     if roots.is_none() {
         told.push(
-            "(the folders were not checked against BACKUP_ROOTS: the service checks them when it applies the file)".into(),
+            "(the folders were not checked against BACKUP_ROOTS: the service does not run here, and checks them when it \
+             applies the file)"
+                .into(),
         );
     }
-    told.push(String::new());
-    print_all(&told.join("\n"))?;
-    if review.problems.is_empty() {
-        return Ok(());
-    }
-    for problem in &review.problems {
-        eprintln!("{problem}");
-    }
-    Err(format!("{file}: {} problems", review.problems.len()))
+    Ok((told, review.problems))
 }
 
 // ---------------------------

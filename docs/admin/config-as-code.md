@@ -199,8 +199,9 @@ homelab box and a fleet of offices.
 | `quickrest config check FILE` | prints what the file would change in the configuration in force; exits with an error on any problem |
 | `quickrest config export` | prints the configuration in force as such a file (no secret) |
 
-Run them as root, or as the user the core runs as. `apply` needs the service running; the others
-read the configuration from `CONFIG_DIR` (`/var/lib/quickrest` for the package). More in
+Run them as root, or as the user the core runs as. `apply` needs the service running; `check`
+asks it when it runs, as it alone can read its systemd credentials; `export` reads the
+configuration from `CONFIG_DIR` (`/var/lib/quickrest` for the package). More in
 [Command line](../reference/cli.md#quickrest-config-apply-file).
 
 **Once, without `CONFIG_AS_CODE`.** To make some plans from a terminal, or bring those of another

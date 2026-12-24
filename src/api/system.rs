@@ -253,6 +253,20 @@ pub(super) async fn post_declared_apply(State(app): State<App>, body: Bytes) -> 
     Json(status).into_response()
 }
 
+// ---------------------------
+//   post_declared_check
+// ---------------------------
+/// What the document of a file of configuration as code would change ({file, document, open}:
+/// Declared::check), for the command line alone.
+pub(super) async fn post_declared_check(State(app): State<App>, body: Bytes) -> Response {
+    let given = match read_json(&body) {
+        Ok(given) => given,
+        Err(response) => return response,
+    };
+    let (file, open) = declared_file(&given);
+    Json(app.parts.declared.check(&app.parts, &file, &given["document"], open)).into_response()
+}
+
 /// Of the file a command read: where it is, and what is wrong when others may read it.
 fn declared_file(given: &Value) -> (String, Option<String>) {
     let text = |key: &str| given[key].as_str().map(str::to_string);

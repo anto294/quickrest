@@ -687,6 +687,62 @@ async fn a_configuration_whose_storage_does_not_answer() {
     assert!(!show::declared_failing(&status).contains("--create"), "no repository to make");
 }
 
+/// A file is checked by the service, which knows what a command does not: the secrets it has and
+/// the folders it may read. Nothing is applied, nor told in the log as if it were.
+#[tokio::test]
+async fn a_configuration_checked_by_the_service() {
+    let bench = Bench::new().await;
+    let check = async |text: &str, open: bool| {
+        let file = PathBuf::from(bench.configuration("conf.yaml", text, open));
+        let document = crate::declared::read_file(&file).unwrap();
+        config_check(&bench.service, &file, &document).await.unwrap()
+    };
+    let none: [&str; 0] = [];
+    let url = "settings:\n  notify_url: https://ntfy.example/backups\n";
+    let (changes, problems) = check(url, false).await;
+    assert_eq!(
+        (changes, problems),
+        (vec!["~ settings: notify_url: changed".to_string()], vec![])
+    );
+    assert_eq!(bench.core.parts.store.vault().notify_url(), "");
+    let told = bench.core.parts.logs.since(0);
+    assert!(!told.iter().any(|l| l.text.contains("Configuration as code")), "{told:?}");
+    let (_, problems) = check(url, true).await;
+    assert!(
+        problems.len() == 1 && problems[0].contains("may be read by others"),
+        "{problems:?}"
+    );
+    bench.configuration("conf.yaml", url, false);
+    bench.ok(&["config", "apply", &bench.path("conf.yaml")]).await;
+    let (changes, problems) = check(url, false).await;
+    assert_eq!(
+        (changes.as_slice(), problems.as_slice()),
+        (&none.map(String::from)[..], &none.map(String::from)[..])
+    );
+    let outside = "plans:\n  - name: Docs\n    storage: disk\n    path: docs\n    paths: [/not/allowed]\n";
+    let (_, problems) = check(outside, true).await;
+    assert!(
+        problems.len() == 1 && problems[0].contains("plans[Docs].paths"),
+        "{problems:?}"
+    );
+    // How the service calls each.
+    let declared = &bench.core.parts.declared;
+    let state = |text: &str| {
+        let document = crate::declared::parse(&format!("version: 1\n{text}")).unwrap();
+        declared.check(&bench.core.parts, "x", &document, None)["state"].clone()
+    };
+    let named = |name: &str| format!("settings:\n  instance_name: {name}\n");
+    assert_eq!(state(&named("Office")), "changes");
+    assert_eq!(state("settings:\n  notify_on: failure\n"), "unchanged");
+    assert_eq!(state(outside), "refused");
+    // No service, or one of a version before: main.rs checks the file by itself.
+    let nobody = Service {
+        socket: "/nonexistent/cli.sock".into(),
+        who: "root".into(),
+    };
+    assert!(config_check(&nobody, Path::new("x"), &json!({})).await.is_none());
+}
+
 /// The file the service takes its configuration from is read by the service, named or not; and
 /// no other one is applied over it.
 #[tokio::test]
