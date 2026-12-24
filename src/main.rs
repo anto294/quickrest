@@ -136,8 +136,11 @@ fn config_check(env: &Env, file: &str) -> Result<(), String> {
     };
     let mut review = quickrest::declared::review(&document, &secrets, &config, None, roots.as_ref());
     // As the core: a secret written in a file that others may read is a problem.
-    let exposed = quickrest::declared::exposed(std::path::Path::new(file), &review);
-    review.problems.extend(exposed);
+    if review.literal {
+        review
+            .problems
+            .extend(quickrest::declared::open_to_others(std::path::Path::new(file)));
+    }
     let mut told = review.changes.clone();
     if review.changes.is_empty() && review.problems.is_empty() {
         told.push(format!("{file}: no change"));

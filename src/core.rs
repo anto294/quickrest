@@ -315,7 +315,9 @@ async fn follow_declared(parts: Arc<Parts>, stop: CancellationToken) {
     loop {
         tokio::select! {
             () = stop.cancelled() => return,
-            Some(()) = async { hangups.as_mut()?.recv().await } => parts.declared.run(&parts, "reload").await,
+            Some(()) = async { hangups.as_mut()?.recv().await } => {
+                parts.declared.run(&parts, "reload").await;
+            }
         }
     }
 }

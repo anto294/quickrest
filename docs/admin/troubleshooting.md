@@ -97,9 +97,9 @@ Other common cases:
 | State in Settings → General | Fix |
 |---|---|
 | Refused: nothing in it was applied | the dashboard and the log list each problem; `sudo quickrest config check FILE` shows them too |
-| Applied in part | some changes failed when applied (a storage that did not answer): the log says which |
+| Applied in part | a change could not be saved (a full disk, something changed in the page at that moment) and those after it were not made: the log says which, and `sudo quickrest config apply` tries again |
 | File missing | the file named by `CONFIG_AS_CODE` is not there |
-| "The file of configuration as code sets this" | change it in the file, then `systemctl reload quickrest` |
+| "The file of configuration as code sets this" | change it in the file, then `sudo quickrest config apply` |
 
 A file or secret file that is not root's, or that others may write, is refused. See
 [Configuration as code](config-as-code.md).

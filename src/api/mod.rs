@@ -108,11 +108,15 @@ use self::storages::{
 use self::system::storage_space;
 use self::system::{
     disk_space, get_browse, get_calendar, get_calendar_past, get_cron, get_dashboard, get_declared_export, get_disks,
-    get_report, get_system, post_update_check, post_update_install,
+    get_report, get_system, post_declared_apply, post_update_check, post_update_install,
 };
 
 /// What a command may do (command_router), besides command_may.
 const COMMAND_ROLES: &str = "operator,restorer";
+/// Where the command line has the configuration as code applied: on its own socket alone.
+pub const DECLARED_APPLY_PATH: &str = "/api/v1/declared/apply";
+/// The largest body there: a file of declared::MAX_FILE bytes, as JSON.
+const DECLARED_MAX_BODY: usize = 4 * 1024 * 1024;
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
 /// The ID of a repository, remote or plan in a path.
@@ -478,11 +482,11 @@ fn as_command(headers: &mut HeaderMap) {
 //   command_may
 // ---------------------------
 /// Whether a command may make a request that its roles do not allow (an administrator's): pause
-/// a plan and let it run again. One by one, so that a command does what quickrest has a word
-/// for, and no more.
+/// a plan and let it run again, and apply the configuration as code. One by one, so that a
+/// command does what quickrest has a word for, and no more.
 fn command_may(template: &str, path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or_default();
-    template == "/api/v1/plans/{plan}/{op}" && matches!(last, "pause" | "resume")
+    template == DECLARED_APPLY_PATH || (template == "/api/v1/plans/{plan}/{op}" && matches!(last, "pause" | "resume"))
 }
 
 // ---------------------------
@@ -575,7 +579,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         audit: Arc::clone(&audit),
         commands,
     };
-    let router = Router::new()
+    let mut router = Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .route("/api/v1/status", get(get_status))
         .route("/api/v1/config", get(get_config))
@@ -641,7 +645,14 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/system", get(get_system))
         .route("/api/v1/update/check", post(post_update_check))
         .route("/api/v1/update/install", post(post_update_install))
-        .route("/metrics", get(get_metrics))
+        .route("/metrics", get(get_metrics));
+    // Never the gateway's: a secret of the document is read from the file it names, as root, and
+    // an administrator of the page may not have any file of the machine read.
+    if commands {
+        let whole = DefaultBodyLimit::max(DECLARED_MAX_BODY);
+        router = router.route(DECLARED_APPLY_PATH, post(post_declared_apply).layer(whole));
+    }
+    let router = router
         .fallback(|| async { error(404, "not_found") })
         .layer(middleware::from_fn_with_state(app.clone(), guard))
         .layer(DefaultBodyLimit::max(MAX_BODY))

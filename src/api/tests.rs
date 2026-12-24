@@ -3661,3 +3661,18 @@ async fn pausing_is_for_administrators() {
     assert_eq!((status, &body["error"]), (409, &json!("managed_by_file")));
     assert!(now().enabled);
 }
+
+/// A configuration is applied when the commands' socket asks for it, and no other: not even an
+/// administrator of the page has a file of the machine read.
+#[tokio::test]
+async fn a_file_is_applied_for_commands_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let secret = dir.path().join("secret");
+    std::fs::write(&secret, "https://ntfy.example/x").unwrap();
+    let body = json!({"file": "x", "document": {"version": 1, "settings": {"notify_url": {"file": secret}}}});
+    let admin = [(HEADER_ROLES, "admin")];
+    let (status, _, answer) = call(&core.socket, "POST", DECLARED_APPLY_PATH, &admin, &body.to_string()).await;
+    assert_eq!((status, &parsed(&answer)["error"]), (404, &json!("not_found")));
+    assert_eq!(core.parts.store.vault().notify_url(), "");
+}

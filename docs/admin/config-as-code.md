@@ -26,11 +26,12 @@ is still made and changed from the page.
 
    ```sh
    sudo quickrest config check /etc/quickrest/quickrest.yaml   # what it would change
-   sudo systemctl reload quickrest                             # apply it
+   sudo quickrest config apply                                 # apply it, and say how it went
    ```
 
-   `reload` sends the core a SIGHUP: nothing restarts and no backup is interrupted. In a
-   container: `docker kill -s HUP quickrest`.
+   Nothing restarts and no backup is interrupted. `sudo systemctl reload quickrest` applies it
+   too, without saying how it went. In a container: `docker exec quickrest quickrest config
+   apply`.
 
 The file is read at each start and each reload. **It is reviewed whole first: if anything in
 it is wrong, nothing is applied**, the page and the dashboard say why, and the log has each
@@ -120,8 +121,9 @@ it, that they may read. A secret file is refused if others may write it.
 
 ## Ansible
 
-A role that writes the file, checks it on the machine before putting it in place, and
-reloads QuickRest only when it changed:
+A role that writes the file, checks it on the machine before putting it in place, and applies it
+only when it changed. The play fails when the file is not all in force, or when a storage or a
+repository it sets up cannot be used:
 
 ```yaml
 # roles/quickrest/tasks/main.yml
@@ -151,7 +153,7 @@ reloads QuickRest only when it changed:
     mode: "0600"
   loop: "{{ quickrest_secrets | dict2items }}"
   no_log: true
-  notify: reload quickrest
+  notify: apply the configuration of quickrest
 
 - name: The configuration as code
   ansible.builtin.template:
@@ -161,7 +163,7 @@ reloads QuickRest only when it changed:
     group: root
     mode: "0600"
     validate: quickrest config check %s
-  notify: reload quickrest
+  notify: apply the configuration of quickrest
 
 # roles/quickrest/handlers/main.yml
 - name: restart quickrest
@@ -169,10 +171,15 @@ reloads QuickRest only when it changed:
     name: quickrest
     state: restarted
 
-- name: reload quickrest
-  ansible.builtin.systemd_service:
-    name: quickrest
-    state: reloaded
+# Tried again when it fails: just after a restart the service may not answer yet. 3 says that
+# the file is applied, and that a storage or a repository cannot be used: the output names it.
+- name: apply the configuration of quickrest
+  ansible.builtin.command: quickrest config apply
+  register: applied
+  retries: 3
+  delay: 5
+  until: applied.rc != 1
+  changed_when: "'is applied' in applied.stdout"
 ```
 
 `quickrest config check` reads the file as the core would and prints what it would change;
@@ -187,8 +194,15 @@ homelab box and a fleet of offices.
 
 | Command | Does |
 |---|---|
+| `quickrest config apply` | has the service apply the file now, prints what changed and what cannot be used, and exits with an error unless all of it is in force |
+| `quickrest config apply FILE` | applies a file once, on an install without `CONFIG_AS_CODE`: nothing in it stays the file's own |
 | `quickrest config check FILE` | prints what the file would change in the configuration in force; exits with an error on any problem |
 | `quickrest config export` | prints the configuration in force as such a file (no secret) |
 
-Both read the configuration from `CONFIG_DIR` (`/var/lib/quickrest` for the package): run them
-as root, or as the user the core runs as.
+Run them as root, or as the user the core runs as. `apply` needs the service running; the others
+read the configuration from `CONFIG_DIR` (`/var/lib/quickrest` for the package). More in
+[Command line](../reference/cli.md#quickrest-config-apply-file).
+
+**Once, without `CONFIG_AS_CODE`.** To make some plans from a terminal, or bring those of another
+machine, a file does not need to stay in force: `sudo quickrest config apply FILE` makes its
+changes as if they came from the page, where everything can still be changed after.

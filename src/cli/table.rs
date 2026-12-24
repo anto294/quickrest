@@ -397,7 +397,22 @@ pub const COMMANDS: &[Command] = &[
         does: "remove the locks a run that did not end left in the repository",
         more: "Only once nothing else works on that repository, from this machine or another.",
     },
+    // Its name is of two words: the others of "quickrest config" are main.rs's.
+    Command {
+        name: CONFIG_APPLY,
+        group: "Set up",
+        takes: "[FILE]",
+        words: (0, 1),
+        choices: &[&JSON],
+        does: "apply the configuration as code now, and say what came of it",
+        more: "Without FILE it is the file CONFIG_AS_CODE names, as at each start and reload. Where it names none,\n\
+               FILE is applied once: nothing in it stays the file's own, and the page may change it after. To see\n\
+               first what it would change: quickrest config check FILE.",
+    },
 ];
+
+/// The name of the command that applies the configuration as code.
+pub const CONFIG_APPLY: &str = "config apply";
 
 /// The commands that do not talk to the service (main.rs), for the help.
 const SETUP: &[(&str, &str)] = &[
@@ -542,11 +557,18 @@ pub fn command_help(command: &Command) -> String {
     text
 }
 
-/// The usage of a command of SETUP, "" for another.
+/// The usage of the commands of SETUP that start with a word, and of those of COMMANDS with a
+/// name of two words that do; "" for another word.
 pub fn setup_help(name: &str) -> String {
     let mut text = String::new();
     for (takes, does) in SETUP.iter().filter(|(takes, _)| takes.split(' ').next() == Some(name)) {
         let _ = writeln!(text, "usage: quickrest {takes}\n  {}", sentence(does));
+    }
+    for command in COMMANDS
+        .iter()
+        .filter(|c| c.name.split_once(' ').is_some_and(|(first, _)| first == name))
+    {
+        let _ = writeln!(text, "{}\n  {}", usage(command), sentence(command.does));
     }
     text
 }
@@ -580,7 +602,7 @@ pub fn help() -> String {
         }
         let _ = writeln!(text, "  {:width$}  {}", named(command), command.does);
     }
-    text.push_str("\nSet up\n");
+    // Under the title of the last group, "Set up".
     for (name, does) in SETUP {
         let _ = writeln!(text, "  {name:width$}  {does}");
     }

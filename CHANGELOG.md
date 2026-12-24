@@ -7,6 +7,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 ### Added
 
 - `quickrest pause PLAN` and `quickrest resume PLAN` stop a plan's schedule and let it run again, from a terminal or a script. So does the API: `POST /api/v1/plans/{plan}/pause` and `/resume`.
+- `quickrest config apply` has the service apply the configuration as code now, waits for the end and says what came of it, a storage that does not answer included: `systemctl reload quickrest` says nothing, also when the file is refused. Where `CONFIG_AS_CODE` names no file, `quickrest config apply FILE` applies one once, to make or change plans and storages from a terminal; the page may change them after. See [Command line](docs/reference/cli.md#quickrest-config-apply-file).
 - `quickrest test PLAN --create` makes the repository of a plan when there is none there, as the button of the page does: one whose server was off when the plan was made, for example.
 
 ### Fixed

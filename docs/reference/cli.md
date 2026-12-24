@@ -1,9 +1,9 @@
 # Command line
 
 QuickRest is one binary: the same `quickrest` program runs the service and answers commands on
-the machine. The commands look, back up, find, restore and maintain, and pause a plan; plans,
-storages, people and keys are managed in the page, through the [HTTP API](api.md) or with
-[configuration as code](../admin/config-as-code.md).
+the machine. The commands look, back up, find, restore and maintain, pause a plan and apply a
+file of [configuration as code](../admin/config-as-code.md); plans, storages, people and keys are
+managed with such a file, in the page or through the [HTTP API](api.md).
 
 ```bash
 sudo quickrest status                 # how it goes, and what needs a look
@@ -130,7 +130,7 @@ service, an update for example.
 | 0 | done |
 | 1 | it failed, was cancelled, interrupted or refused, the service does not answer, or the answer could not be written; the reason is on standard error |
 | 2 | the command is not written as it should be: nothing was asked |
-| 3 | done, with a warning (files that could not be read, a copy that failed) |
+| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer) |
 | 130 | Ctrl+C: the command left, what it started goes on |
 
 In a script that must not go on without a backup, with or without warnings:
@@ -145,16 +145,17 @@ use [the metrics](integrations.md) or the notifications.
 ### What a command may not do
 
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
-command. Of what an administrator manages they do one thing more: pause a plan and let it run
-again. Whatever the page asks the password again for stays there: showing or changing keys, the
-recovery kit, deleting or unpinning snapshots, restoring over files. What a command starts, stops
-or changes is in the audit log, with the user who gave it (with `sudo`, the one who used it) and
-`the command line` for the address.
+command. Of what an administrator manages they do two things more: pause a plan and let it run
+again, and apply a file of configuration as code. Whatever the page asks the password again for
+stays there: showing or changing keys, the recovery kit, deleting or unpinning snapshots,
+restoring over files. What a command starts, stops or changes is in the audit log, with the user
+who gave it (with `sudo`, the one who used it) and `the command line` for the address.
 
 ## Set up and update
 
 | Command | Run by | Does |
 |---|---|---|
+| `quickrest config apply [FILE]` | you, as root | has the service apply the configuration as code now, and says what came of it |
 | `quickrest config check FILE` | you, as root | checks a file of [configuration as code](../admin/config-as-code.md) and prints what it would change |
 | `quickrest config export` | you, as root | prints the configuration in force as such a file, without any secret |
 | `quickrest update` | `quickrest-update.service` | installs the newest release from the package repository (apt, dnf or pacman), when the page asked for it ([details](../admin/updates.md#from-the-page)) |
@@ -162,8 +163,32 @@ or changes is in the audit log, with the user who gave it (with `sudo`, the one 
 | `quickrest` | systemd, as root | runs the **core**: loads the configuration and secrets, starts the scheduler and the gateway, serves until SIGTERM or SIGINT. Typed in a terminal, with no `CONFIG_DIR` set and no `/config` folder, it prints the help instead |
 | `quickrest gateway` | the core, as `WEBUI_USER` | runs the **gateway** (the port, HTTPS, the login). Started by the core with the environment it needs; not meant to be run by hand |
 
-These need no service that runs, and exit with 0 when they succeeded and 1 otherwise, with the
-reason on standard error (`quickrest: …`).
+All but `config apply` need no service that runs. They exit with 0 when they succeeded and 1
+otherwise, with the reason on standard error (`quickrest: …`).
+
+## quickrest config apply [FILE]
+
+```bash
+sudo quickrest config apply                    # the file CONFIG_AS_CODE names
+sudo quickrest config apply ./new-plans.yaml   # once, where it names none
+```
+
+- **Without FILE** the service reads again the file `CONFIG_AS_CODE` names and applies it, as at
+  each start and at `systemctl reload quickrest`, which says nothing of how it went. This waits
+  for the end, prints each change and says whether the file is in force.
+- **With FILE**, where `CONFIG_AS_CODE` names none, that file is applied once: a way to make or
+  change plans and storages from a terminal. Nothing in it stays the file's own: the page may
+  change it after. Where `CONFIG_AS_CODE` names a file, another one is refused.
+- The file is reviewed whole first: one thing wrong, and nothing is applied. It is checked as
+  `config check` does (its owner, its mode, every field), and with the secrets and the folders of
+  the service too. `{file: /path}` and `{credential: name}` are read by the service.
+- Each storage and plan it saves is tested, and its repository made, as when the page saves them.
+  One that cannot be used now (a server that is off, a wrong password) stops nothing: it is named,
+  with the reason. Once it is solved, `quickrest test PLAN --create` makes the repository.
+- The exit code is 0 when all of it is in force at the end, 3 when it is and a test failed, 1
+  otherwise. `--json` prints the service's answer: `state` (`applied`, `unchanged`, `refused`,
+  `failed`, `missing`), `changes`, `problems` and `failing` (the tests that failed).
+- Ctrl+C leaves the service going on with it.
 
 ## quickrest config check FILE
 
@@ -202,7 +227,7 @@ user the core runs as.
 | Command | Does |
 |---|---|
 | `systemctl restart quickrest` | restart: needed after changing `/etc/quickrest/env`; running backups are interrupted and resumed |
-| `systemctl reload quickrest` | sends the core SIGHUP: reads the configuration as code file again; nothing restarts |
+| `systemctl reload quickrest` | sends the core SIGHUP: reads the configuration as code file again; nothing restarts. `quickrest config apply` does the same and says how it went |
 | `journalctl -u quickrest` | the log |
 | `systemctl edit quickrest` | a drop-in (filesystem snapshots, sealed secrets) |
 | `/opt/quickrest/libexec/first-start` (the packages: `/usr/libexec/quickrest/first-start`) | prints the address and, on a first start, the setup code |

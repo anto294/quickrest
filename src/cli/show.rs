@@ -1230,6 +1230,53 @@ pub fn enabled(answer: &Value) -> String {
     format!("{done} {then}\n")
 }
 
+/// The changes a file of configuration as code made, one a line; "" when it was not all applied.
+pub fn declared_changes(status: &Value) -> String {
+    let mut text = String::new();
+    for change in list(&status["changes"]).iter().filter(|_| status["state"] == "applied") {
+        let _ = writeln!(text, "{}", clean(&plain(change)));
+    }
+    text
+}
+
+/// The storages and repositories of a file just applied that cannot be used now, one a line with
+/// the reason; "" for none. What to do for a repository that could not be made is said after them.
+pub fn declared_failing(status: &Value) -> String {
+    let mut text = String::new();
+    let failing = list(&status["failing"]);
+    for one in failing {
+        let why = test_failure(&one["tested"]).unwrap_or_default();
+        let _ = writeln!(text, "! {}: {why}", clean(&plain(&one["name"])));
+    }
+    if failing.iter().any(|one| one["kind"] == "repo") {
+        text.push_str("Once a plan's storage can be used, this makes its repository: quickrest test PLAN --create\n");
+    }
+    text
+}
+
+/// What came of a file of configuration as code: whether it is in force, else why not.
+pub fn declared(status: &Value) -> String {
+    let file = clean(status["file"].as_str().unwrap_or_default());
+    let state = status["state"].as_str().unwrap_or_default();
+    let why = |key: &str| {
+        let problems = list(&status["problems"]).iter().map(|problem| clean(&plain(problem)));
+        std::iter::once(text(key, &[("file", file.clone())]))
+            .chain(problems)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    match state {
+        "applied" => format!("{file} is applied."),
+        "unchanged" => format!("{file} is in force already: nothing changed."),
+        "missing" => why("declared.dashboard_missing"),
+        "failed" => format!(
+            "{}\nWhat is left of it: quickrest config check",
+            why("declared.dashboard_failed")
+        ),
+        _ => why("declared.dashboard_refused"),
+    }
+}
+
 /// What a restore into a new folder would write, and whether there is room.
 pub fn preview(seen: &Value) -> String {
     let changes = list(&seen["changes"]);
