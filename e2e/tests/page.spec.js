@@ -1425,41 +1425,46 @@ test("a new password from a page left open does not bring back the roles of then
 });
 
 test("single sign-on changed elsewhere is not written over, and shows when it is opened again", async ({ page }) => {
-  const headers = { "X-Requested-With": "fetch", "X-Reauth-Password": "e2e-password-123" };
+  // The server's part, which its own tests try: what was read before the last change is refused.
+  // The one here may have single sign-on from the environment, and then nobody changes it.
   const rule = (group) => ({ group, user: "", email: "", roles: ["admin"] });
-  const settings = {
-    name: "Provider", issuer: "https://id.example.com", client_id: "quickrest", client_secret: null,
-    redirect_url: "https://nas.example.com/login/oidc/callback", scopes: "openid profile", username_claim: "preferred_username",
-    groups_claim: "groups", rules: [rule("everyone")], ca: "", local_login: true,
-  };
+  const server = { turn: 1, settings: {
+    name: "Provider", issuer: "https://id.example.com", client_id: "quickrest", redirect_url: "https://nas.example.com/login/oidc/callback",
+    scopes: "openid profile", username_claim: "preferred_username", groups_claim: "groups", rules: [rule("everyone")], ca: "", local_login: true,
+  } };
+  await page.route("**/api/v1/oidc", async (route) => {
+    if (route.request().method() === "PUT") {
+      const { rev, ...asked } = route.request().postDataJSON();
+      if (rev !== `turn ${server.turn}`) return route.fulfill({ status: 409, json: { error: "changed_elsewhere" } });
+      Object.assign(server, { turn: server.turn + 1, settings: asked });
+      return route.fulfill({ json: { ok: true } });
+    }
+    const response = await route.fetch();
+    const settings = { ...server.settings, client_secret: null, secret_set: false, rev: `turn ${server.turn}` };
+    return route.fulfill({ response, json: { ...(await response.json()), from_env: false, problem: "", settings } });
+  });
   await logIn(page);
-  expect((await page.request.put("/api/v1/oidc", { headers, data: settings })).status()).toBe(200);
-  try {
-    await page.goto("/#/settings/access");
-    const change = page.locator(".setting-group").filter({ hasText: "https://id.example.com" }).getByRole("button", { name: "Change", exact: true });
-    await expect(change).toBeVisible();
-    // Another admin gives the Admin role to fewer people.
-    expect((await page.request.put("/api/v1/oidc", { headers, data: { ...settings, rules: [rule("admins")] } })).status()).toBe(200);
-    await change.click();
-    const dialog = page.locator("#dialog");
+  await page.goto("/#/settings/access");
+  const change = page.locator(".setting-group").filter({ hasText: "https://id.example.com" }).getByRole("button", { name: "Change", exact: true });
+  await expect(change).toBeVisible();
+  // Another admin gives the Admin role to fewer people.
+  Object.assign(server, { turn: 2, settings: { ...server.settings, rules: [rule("admins")] } });
+  await change.click();
+  const dialog = page.locator("#dialog");
+  const rename = async () => {
     await dialog.getByLabel("Name on the login page").fill("Our people");
     await dialog.getByLabel("Current password").fill("e2e-password-123");
     await dialog.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(dialog.getByRole("alert").filter({ hasText: "Changed elsewhere" })).toBeVisible();
-    const now = async () => (await (await page.request.get("/api/v1/oidc")).json()).settings;
-    expect((await now()).rules).toEqual([rule("admins")]);
-    // Opened again, it is as the other one left it, and it can be saved.
-    await dialog.getByRole("button", { name: "Cancel" }).click();
-    await change.click();
-    await dialog.getByLabel("Name on the login page").fill("Our people");
-    await dialog.getByLabel("Current password").fill("e2e-password-123");
-    await dialog.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(dialog).toBeHidden();
-    const saved = await now();
-    expect([saved.name, saved.rules]).toEqual(["Our people", [rule("admins")]]);
-  } finally {
-    await page.request.delete("/api/v1/oidc", { headers });
-  }
+  };
+  await rename();
+  await expect(dialog.getByRole("alert").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+  expect(server.settings.rules).toEqual([rule("admins")]);
+  // Opened again, it is as the other one left it, and it can be saved.
+  await dialog.getByRole("button", { name: "Cancel" }).click();
+  await change.click();
+  await rename();
+  await expect(dialog).toBeHidden();
+  expect([server.settings.name, server.settings.rules]).toEqual(["Our people", [rule("admins")]]);
 });
 
 test("a change made elsewhere shows by itself", async ({ page }) => {

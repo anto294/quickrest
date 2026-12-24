@@ -81,7 +81,9 @@ background.
 With a Keycloak running the realm of `e2e/keycloak/realm.json` (CI starts one),
 `E2E_KEYCLOAK=http://localhost:8080 npx playwright test` also signs in through it: an admin, a
 viewer whom the core refuses a change, and someone no rule names, who is refused. Without it
-those tests are skipped.
+those tests are skipped. With it, single sign-on is set by the environment for the whole run, as
+on CI, and nobody changes it from the page: a test of the page that needs its settings answers
+in the server's place.
 
 The fuzz targets of the parsers of untrusted text are in `fuzz/` (`cargo +nightly fuzz run
 <target>`). CI runs all of this, and more (CodeQL, cargo-deny, the packages, the
