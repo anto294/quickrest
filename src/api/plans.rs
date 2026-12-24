@@ -24,6 +24,10 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// others, bytes}], missing: the folders that are not there, errors, unreadable: [{item,
 /// error}], truncated}.
 ///
+/// apart ({name: [pattern, ...]}) leaves nothing out: each folder then also says how much of it
+/// the patterns of each name match (apart: [{names, files, bytes}], a file in one of them only),
+/// so that the page can tell what leaving some of them out would save, without counting again.
+///
 /// The engine counts with restic's own scanner and the filters of the backup, without
 /// reading a file. One at a time (dry_run_busy), at the lowest priority, for DRY_RUN_TIME
 /// at most.
@@ -35,6 +39,10 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
     };
     let sources = match crate::config::sources_from_json(&data, &parts.store.roots) {
         Ok(sources) => sources,
+        Err(problems) => return error_with(400, "invalid_config", &serde_json::to_value(problems).unwrap_or_default()),
+    };
+    let apart = match crate::config::apart_from_json(&data) {
+        Ok(apart) => apart,
         Err(problems) => return error_with(400, "invalid_config", &serde_json::to_value(problems).unwrap_or_default()),
     };
     let (wanted, roots) = (sources.paths.clone(), parts.store.roots.backup.clone());
@@ -53,6 +61,11 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         return error(409, "dry_run_busy");
     };
     let mut args = sources.filter_args();
+    args.extend(
+        apart
+            .iter()
+            .flat_map(|(name, patterns)| patterns.iter().map(move |p| format!("--apart={name}={p}"))),
+    );
     args.push("--".into());
     args.extend(present.iter().cloned());
     let scan = match parts.restic.scan(&args, parts.turns.dry_run.most()).await {

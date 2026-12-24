@@ -1761,6 +1761,23 @@ async fn dry_run_of_a_plan() {
         (parsed(&body)["files"].clone(), parsed(&body)["bytes"].clone()),
         (json!(2), json!(12))
     );
+    // Groups of patterns counted apart leave nothing out: each folder says how much they match, a
+    // file that two of them match in the count of the two alone.
+    let draft = json!({"paths": [at("docs"), at("photos")], "apart": {"caches": ["cache"], "temporary": ["*.tmp", "*.jpg"]}});
+    let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+    let found = parsed(&body);
+    assert_eq!(
+        (status, found["files"].clone(), found["bytes"].clone()),
+        (200, json!(3), json!(15))
+    );
+    assert_eq!(
+        found["folders"][0]["apart"],
+        json!([{"names": ["caches", "temporary"], "files": 1, "bytes": 3}])
+    );
+    assert_eq!(
+        found["folders"][1]["apart"],
+        json!([{"names": ["temporary"], "files": 1, "bytes": 7}])
+    );
     // Nothing was saved and no operation was started.
     assert!(core.parts.store.config().plans.is_empty());
     let (_, _, body) = call(socket, "GET", "/api/v1/operations", &[], "").await;
@@ -1779,6 +1796,10 @@ async fn dry_run_of_a_plan() {
         (json!({}), "required"),
         (json!({"paths": ["/etc"]}), "path_outside_roots"),
         (json!({"paths": [at("docs")], "excludes": [""]}), "pattern_invalid"),
+        (
+            json!({"paths": [at("docs")], "apart": {"caches": ["!cache"]}}),
+            "pattern_invalid",
+        ),
         (json!({"database": {"kind": "postgres"}}), "dry_run_folders_only"),
     ] {
         let (status, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
