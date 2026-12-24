@@ -3802,6 +3802,61 @@ button.outline-row:hover {
   }
 }
 
+/* What changes in a plan: the name of each, what goes and what comes, what follows from it. */
+.changes {
+  display: flex;
+  flex-direction: column;
+}
+
+.changes > li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.changes > li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.changes p {
+  margin: 0;
+}
+
+.change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.1rem 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.change > * {
+  min-width: 0;
+}
+
+.change del {
+  color: var(--muted);
+}
+
+.change ins {
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.change .icon {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  color: var(--muted);
+}
+
+.changes-link {
+  align-self: flex-start;
+}
+
 /* How much the folders chosen are: a line each, then all of them. */
 .folder-count {
   display: flex;

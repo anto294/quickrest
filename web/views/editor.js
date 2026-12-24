@@ -267,6 +267,8 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     // When the snapshots of a saved plan were made (a promise), for what a retention does to them.
     times: isNew ? null : snapshotTimes(draft.id),
   };
+  let times = null;
+  if (ctx.times) ctx.times.then((read) => (times = read));
   ctx.count = folderCount(draft, ctx.fresh, () => {
     nodes.what.counted();
     redraw();
@@ -333,6 +335,9 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     ctx.count.update();
     nodes.retention.redraw();
     drawRows();
+    const count = isNew ? 0 : planChanges(was, draft, times).length;
+    changes.hidden = !count;
+    changes.textContent = t("changes.see", { count, n: number(count) });
     const holder = isNew ? node : document.getElementById("panel");
     if (JSON.stringify(draft) === start) delete holder.dataset.dirty;
     else holder.dataset.dirty = "1";
@@ -389,8 +394,9 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     partCard.classList.toggle("last", next.hidden);
   };
 
-  // Save: once everything needed is there. The answer, or null when nothing was sent.
-  const save = async () => {
+  // Save: once everything needed is there. reviewed: the changes were just shown. The answer,
+  // or null when nothing was sent.
+  const save = async (reviewed) => {
     tried = true;
     say("");
     redraw();
@@ -406,6 +412,9 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
       say(t("error.step_incomplete"));
       return null;
     }
+    // What takes something away is shown first; for fewer snapshots the password is asked.
+    const said = was && !reviewed ? planChanges(was, draft, times) : [];
+    if (said.some((change) => change.warn && !change.asked) && !(await reviewChanges(was.name, said))) return null;
     const answer = await savePlan(draft, was ? was.id : null, node, say);
     if (!answer.ok) {
       // The part with the first problem, the core's words kept: opening a part clears them.
@@ -420,9 +429,9 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   };
   // One save at a time, whichever button asked for it.
   const savers = [];
-  const finish = async (run) => {
+  const finish = async (run, reviewed = false) => {
     for (const other of savers) other.disabled = true;
-    const answer = await save();
+    const answer = await save(reviewed);
     for (const other of savers) other.disabled = false;
     if (answer && answer.ok) await done(answer.data.plan, run);
     return answer;
@@ -432,6 +441,10 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     savers.push(made);
     return made;
   };
+  // How many changes there are to save, and what they are.
+  const changes = button("", async () => {
+    if (await reviewChanges(was.name, planChanges(was, draft, times))) await finish(false, true);
+  }, "link small changes-link");
   const buttons = isNew
     ? [saver(t("action.save"), false, "secondary", ""), saver(t("action.save_and_run"), true, "", "play")]
     : [button(t("action.cancel"), leave, "secondary"), saver(t("action.save"), false, "", "check")];
@@ -443,6 +456,7 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     list,
     ctx.fresh ? el("p", { class: "muted small", text: t("plan.outline_help") }) : null,
     advancedMode() ? null : el("p", { class: "muted small", text: t("mode.more_in_advanced") }),
+    changes,
     errors[0],
     el("div", { class: "actions editor-foot" }, ...buttons));
   const partCard = el("section", { class: "card plan-part", tabindex: "-1" },

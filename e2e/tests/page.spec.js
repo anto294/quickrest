@@ -2299,7 +2299,7 @@ function faintWords(page, root) {
   }, root);
 }
 
-test("every word of the plan editor reads on what is behind it", async ({ page }) => {
+test("every word of the plan editor reads on what is behind it, and of what changes in a plan", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.settings.ui_mode = "advanced";
     config.roots.backup = ["/home", "/srv"];
@@ -2335,6 +2335,10 @@ test("every word of the plan editor reads on what is behind it", async ({ page }
   await openList(panel);
   await expect(panel.locator(".outline-row .badge:not([hidden])")).toHaveText("Changed");
   await words("#panel", "a part changed");
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator("#dialog .changes")).toBeVisible();
+  await expect.poll(() => page.locator("#dialog").evaluate((node) => getComputedStyle(node).opacity)).toBe("1");
+  await words("#dialog", "what changes");
 });
 
 test("a part that basic mode leaves out is asked for: the list says where it is", async ({ page }) => {
@@ -2380,6 +2384,114 @@ test("the folded parts of a plan say what is set in them", async ({ page }) => {
   await expect(folded("Tags")).toHaveText("TagsLabels added to every snapshot of this plan.");
   await openPart(panel, "What");
   await expect(folded("Filters")).toHaveText("Filters2 patterns left out · nothing larger than 2G");
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("what a change to a plan leaves behind is said before it is saved", async ({ page }) => {
+  // The server answers in the core's place: nothing is saved.
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+    Object.assign(config.plans[0], { paths: ["/srv/docs", "/srv/old"] });
+  });
+  await page.route(/\/api\/v1\/plans\/[a-z0-9]{8}$/, (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  const dialog = page.locator("#dialog");
+  const save = panel.getByRole("button", { name: "Save", exact: true });
+  // Nothing taken away: saved at once.
+  await openList(panel);
+  await panel.locator('[data-field="name"] input').fill("Papers");
+  await expect(panel.getByRole("button", { name: "One change to save" })).toBeVisible();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(1);
+  // To another storage, with a folder less: said, and nothing sent until it is confirmed.
+  await openPart(panel, "Where");
+  await panel.getByLabel("Storage", { exact: true }).first().selectOption("nasnasna");
+  await openPart(panel, "What");
+  await panel.getByLabel("What to back up").fill("/srv/docs\n/srv/new");
+  await openList(panel);
+  await expect.poll(() => outline(page)).toMatchObject({ What: "Changed | /srv/docs, /srv/new", Where: /^Changed \| NAS \/ Documents/, When: "Every day at 03:00 AM" });
+  await save.click();
+  await expect(dialog.getByRole("heading", { name: "3 changes to Documents" })).toBeVisible();
+  const lines = dialog.locator(".changes > li");
+  await expect(lines).toHaveCount(3);
+  await expect(lines.nth(0)).toHaveText("NameDocumentsPapers");
+  await expect(lines.nth(1)).toHaveText("What to back up/srv/old/srv/newThe snapshots that hold it keep it. New ones will not have it.");
+  await expect(lines.nth(2)).toContainText("The snapshots made so far stay in Local folder / Documents, and this plan no longer shows or cleans them.");
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("button", { name: "Keep editing" }).click();
+  await expect(dialog).toBeHidden();
+  expect(sent).toHaveLength(1);
+  // Looked at from the list, and saved from there: not asked twice.
+  await panel.getByRole("button", { name: "3 changes to save" }).click();
+  await dialog.getByRole("button", { name: "Save the changes" }).click();
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(dialog).toBeHidden();
+  expect(sent[1]).toMatchObject({ name: "Papers", storage: "nasnasna", paths: ["/srv/docs", "/srv/new"] });
+});
+
+test("every field of a plan that changes is told, and a secret only that it does", async ({ page }) => {
+  await logIn(page);
+  await expect.poll(() => page.evaluate(() => Boolean(STATE.config))).toBe(true);
+  const { silent, words, off } = await page.evaluate(() => {
+    const plan = JSON.parse(JSON.stringify(STATE.config.plans[0]));
+    // Another value of every field, whatever its kind is: one added to the plan and forgotten in
+    // the words would go unsaid here.
+    const other = (value) => (typeof value === "boolean" ? !value : typeof value === "number" ? value + 1 : typeof value === "string" ? `${value}x` : value);
+    const special = {
+      compression: "max", check_subset: "10%", schedule: "", prune_schedule: "", check_schedule: "", verify_schedule: "", source: "abcd1234",
+      paths: ["/srv/other"], excludes: ["*.iso"], iexcludes: ["*.ISO"], tags: ["x"], database: { kind: "mysql", name: "shop" },
+      retention: { ...plan.retention, keep_daily: 1 }, hooks: { ...plan.hooks, before: "dump.sh" }, replicas: [{ storage: plan.storage, path: "copy" }],
+    };
+    const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "declared"];
+    const silent = Object.keys(plan).filter((name) => !outside.includes(name) && !(name === "source_path"))
+      .filter((name) => !planChanges(plan, { ...plan, [name]: special[name] ?? other(plan[name]) }).length);
+    const secret = planChanges({ ...plan, healthcheck_set: true }, { ...plan, healthcheck_url: "https://hc.example/ping/very-secret", db_password: "very-secret" });
+    const off = planChanges(plan, { ...plan, enabled: false, verify_schedule: "", check_schedule: "", prune_schedule: "" }).map((change) => [change.name, Boolean(change.warn), Boolean(change.means)]);
+    return { silent, words: JSON.stringify(secret), off };
+  });
+  expect(silent).toEqual([]);
+  expect(words).not.toContain("very-secret");
+  expect(words).toContain("The one saved");
+  expect(off).toEqual([["Run on schedule", true, true], ["Prune", false, true], ["Check", true, true], ["Restore test", true, true]]);
+  // The snapshots a shorter retention takes, as restic counts them; none of a move, or of no change.
+  const fewer = await page.evaluate(() => {
+    const times = Array.from({ length: 40 }, (_, n) => new Date(Date.UTC(2026, 11, 20, 12) - n * 86_400_000));
+    const plan = { ...STATE.config.plans[0], forget: true };
+    const to = (more) => (planChanges(plan, { ...plan, ...more }, times).find((change) => change.name === "Retention") || {}).means || "";
+    const last = { keep_last: 5, keep_hourly: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0, keep_within: "" };
+    return [to({ retention: last }), to({ retention: last, path: "elsewhere" }), to({ retention: last, forget: false })];
+  });
+  expect(fewer).toEqual(["35 of the 40 snapshots there are go after the next backup.", "", ""]);
+});
+
+test("who approves a change to a plan reads what changes in it", async ({ page }) => {
+  const config = await (async () => {
+    await logIn(page);
+    return (await page.request.get("/api/v1/config")).json();
+  })();
+  const plan = config.plans[0];
+  const asked = { asked_by: "bob", asked_at: 1, status: "pending", mine: false, body_size: 9, body_sha256: "00", reason: "", decided_by: "", note: "" };
+  await answerWith(page, "/api/v1/approvals", (answer) => {
+    answer.enabled = true;
+    answer.approvals = [
+      { ...plan, retention: { ...plan.retention, keep_monthly: 3 }, tags: ["bob"] },
+      { ...plan, excludes: 7, replicas: "none", hooks: null },
+    ].map((body, i) => ({ id: `a${i}`, method: "PUT", path: `/api/v1/plans/${plan.id}`, body, ...asked }));
+  });
+  await page.goto("/#/approvals");
+  const cards = page.locator(".approval-card");
+  await expect(cards).toHaveCount(2);
+  await expect(cards.nth(0).locator(".changes > li")).toHaveText([/^Retention7 daily · 4 weekly · 12 monthly7 daily · 4 weekly · 3 monthly/, "Tagsbob"]);
+  // One that is not written as a plan is: what is sent, whole, as before.
+  await expect(cards.nth(1).locator(".changes")).toHaveCount(0);
+  await expect(cards.nth(1).getByText("What is sent")).toBeVisible();
   expect(await overflows(page)).toEqual([]);
 });
 

@@ -54,7 +54,21 @@ missing, the part that needs it opens and says what.
 ## Change a plan
 
 **Edit** on the plan's page opens the same editor in a side panel, and **Change** beside a fact
-opens it at that part. The parts you changed are marked.
+opens it at that part. The parts you changed are marked, and **N changes to save**, over the
+buttons, lists them all: what goes, what comes.
+
+**Save** saves at once what takes nothing away. What does is shown first, with what comes of it,
+and waits for **Save the changes**:
+
+- **another storage, or another folder in it**: the snapshots made so far stay where they are, and
+  the plan no longer shows or cleans them. The next backup starts from zero in the new place,
+  unless you brought the repository there yourself: then the plan goes on with it;
+- **folders no longer backed up**, or another source: the snapshots that hold them keep them, new
+  ones will not have them;
+- **a copy** taken away, or moved to another folder;
+- **no more backups, checks or restore tests by themselves**: a schedule turned off.
+
+A retention that keeps fewer snapshots says how many go, and asks for the password.
 
 ## What: the sources
 
