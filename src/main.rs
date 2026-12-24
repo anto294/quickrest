@@ -100,8 +100,11 @@ async fn command(env: &Env, arguments: &[String], stop: &CancellationToken) -> u
     let (screen, live) = (out.is_terminal(), err.is_terminal());
     let mut console = cli::Console::new(&mut out, &mut err, live)
         .on_screen(screen)
-        .reading(standard_input);
-    cli::run(arguments, &cli::Service::of(env), &mut console, stop).await
+        .reading(standard_input)
+        .asking(cli::keyboard::secret);
+    let code = cli::run(arguments, &cli::Service::of(env), &mut console, stop).await;
+    cli::keyboard::restore();
+    code
 }
 
 // ---------------------------

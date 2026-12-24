@@ -149,7 +149,7 @@ const KEY_ANSWER: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 100 
 /// away, and leave their place to the next. Every other one is finished (guard).
 const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{repo}/restore/preview"];
 /// How long the preview of a restore may take in all, like a search (FIND_TIME).
-const PREVIEW_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 90 });
+const PREVIEW_TIME: Duration = Duration::from_secs(90);
 /// Removing more operations than this at once is refused.
 pub const OPERATIONS_REMOVE_MAX: usize = 500;
 /// The IDs named one by one in the audit line of a removal; the rest are counted.
@@ -160,7 +160,7 @@ pub const FORGET_MAX: usize = 200;
 pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a dry run of a plan may count, under the gateway's own limit (CORE_TIMEOUT):
 /// what it counted until then is given, marked as cut.
-const DRY_RUN_TIME: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
+const DRY_RUN_TIME: Duration = Duration::from_secs(60);
 /// The hosts, the folders and the patterns of a repository about to be imported that are told, at most.
 const PROBE_NAMES: usize = 50;
 /// The largest request body.
@@ -220,9 +220,48 @@ pub struct Parts {
 #[derive(Debug)]
 pub struct Turns {
     /// The preview of a restore: it reads the files in place to compare them.
-    preview: tokio::sync::Semaphore,
+    preview: Turn,
     /// The dry run of a plan: it walks whole folders as root.
-    dry_run: tokio::sync::Semaphore,
+    dry_run: Turn,
+}
+
+// ---------------------------
+//   Turn
+// ---------------------------
+/// The place of one that looks, and how long it may keep it.
+#[derive(Debug)]
+struct Turn {
+    /// Taken while one looks.
+    place: tokio::sync::Semaphore,
+    /// How long at most.
+    most: Duration,
+    /// Less than that, for a test that waits for the end of it.
+    #[cfg(test)]
+    less: std::sync::OnceLock<Duration>,
+}
+
+// ---------------------------
+//   Turn impl
+// ---------------------------
+impl Turn {
+    /// A free place, for so long at most.
+    fn new(most: Duration) -> Self {
+        Self {
+            place: tokio::sync::Semaphore::new(1),
+            most,
+            #[cfg(test)]
+            less: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// How long one may take.
+    fn most(&self) -> Duration {
+        #[cfg(test)]
+        if let Some(less) = self.less.get() {
+            return *less;
+        }
+        self.most
+    }
 }
 
 // ---------------------------
@@ -232,8 +271,8 @@ impl Default for Turns {
     /// Every turn is free.
     fn default() -> Self {
         Self {
-            preview: tokio::sync::Semaphore::new(1),
-            dry_run: tokio::sync::Semaphore::new(1),
+            preview: Turn::new(PREVIEW_TIME),
+            dry_run: Turn::new(DRY_RUN_TIME),
         }
     }
 }
@@ -508,8 +547,10 @@ fn as_command(headers: &mut HeaderMap) {
 // ---------------------------
 /// Whether a command may make a request that its roles do not allow (an administrator's): make,
 /// change and delete plans and storages, pause a plan and let it run again, count what a backup
-/// would hold, change the settings, send a test notification, list and make the copies of the
-/// state, and check and apply the configuration as code. One by one, so that a command does what
+/// would hold, run a command of restic's that only reads, look into a storage and at a repository
+/// there, change the settings, send a test notification, list and make the copies of the state,
+/// note that the recovery kit was put away, look for an update, take operations out of the
+/// history, and check and apply the configuration as code. One by one, so that a command does what
 /// quickrest has a word for, and no more. What the page asks the password for is refused all the same: a command has none.
 fn command_may(method: &Method, template: &str, path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or_default();
@@ -522,12 +563,16 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | "/api/v1/storages"
             | "/api/v1/plans/dry-run"
             | "/api/v1/notify/test"
-            | "/api/v1/state/copies",
+            | "/api/v1/state/copies"
+            | "/api/v1/recovery-kit/saved"
+            | "/api/v1/storages/{storage}/repository"
+            | "/api/v1/operations/remove"
+            | "/api/v1/update/check",
         )
-        | ("GET", "/api/v1/state/copies")
+        | ("GET", "/api/v1/state/copies" | "/api/v1/storages/{storage}/folders")
         | ("PUT", "/api/v1/settings")
         | ("PUT" | "DELETE", "/api/v1/plans/{plan}" | "/api/v1/storages/{storage}") => true,
-        ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume"),
+        ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume" | "command"),
         _ => false,
     }
 }

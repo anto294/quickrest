@@ -27,7 +27,7 @@ hyper-util = { version = "0.1.22", features = ["tokio"] }
 tower = { version = "0.5.3", default-features = false, features = ["util"] }
 ipnet = "2.12.3"
 jiff = "1.1.1"
-nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "hostname", "mount", "sched"] }
+nix = { version = "0.32.0", features = ["signal", "user", "process", "fs", "hostname", "mount", "sched", "term"] }
 percent-encoding = "2.3.2"
 qrcodegen = "1.8.0"
 rcgen = { version = "0.14.12", default-features = false, features = ["aws_lc_rs", "pem"] }

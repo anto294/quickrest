@@ -10,6 +10,10 @@
 
 mod fields;
 mod items;
+pub mod keyboard;
+mod people;
+mod person;
+mod protected;
 mod settings;
 mod show;
 mod table;
@@ -28,16 +32,18 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::fields::Kind;
+use self::person::Person;
 use self::show::{Names, clean, text};
 use self::table::{
-    ALL, Asked, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT,
-    PREVIEW, SNAPSHOT, SOURCE, TO, ZIP, command_help, help, setup_help, usage,
+    ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
+    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, YES, ZIP, command_help, help, setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
     COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, Env, HEADER_USER, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_GATEWAY,
-    SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, env_text,
+    SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SOURCE_SCHEDULER, WEB_DIR, env_text,
 };
+use crate::gateway;
 use crate::history::{DONE, SUCCESS, WARNING};
 
 /// The folder of the configuration with the packages and the install script (CONFIG_DIR of the unit).
@@ -123,10 +129,14 @@ pub struct Console<'a> {
     reader: Reader,
     /// Reads the standard input to its end; else why not.
     input: Input,
+    /// Asks for a password where a person can answer; else why it cannot.
+    secret: Secret,
 }
 
 /// What reads the standard input for a command that takes a value from there.
 type Input = fn() -> Result<String, String>;
+/// What asks a question on the terminal, and does not show the answer (keyboard.rs).
+type Secret = fn(&str) -> Result<String, String>;
 
 // ---------------------------
 //   Console impl
@@ -142,7 +152,23 @@ impl<'a> Console<'a> {
             shown: false,
             reader: Reader::There,
             input: || Err("there is no standard input to read".into()),
+            secret: |_| Err("there is no terminal to ask it on".into()),
         }
+    }
+
+    /// Say what asks for a password.
+    #[must_use]
+    pub fn asking(mut self, secret: Secret) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    /// Ask for a password. In a thread of its own, which Ctrl+C does not wait for.
+    async fn ask(&mut self, question: String) -> Result<String, String> {
+        self.wipe();
+        let (secret, (done, read)) = (self.secret, tokio::sync::oneshot::channel());
+        std::thread::spawn(move || done.send(secret(&question)));
+        read.await.unwrap_or_else(|_| Err("it cannot be asked".into()))
     }
 
     /// Say what reads the standard input.
@@ -255,6 +281,8 @@ type Step<T> = Result<T, Halt>;
 pub struct Service {
     /// COMMAND_SOCKET.
     pub socket: PathBuf,
+    /// The gateway's, for what it alone answers (gateway/terminal.rs).
+    pub gateway: PathBuf,
     /// Who asks, for the audit log.
     pub who: String,
 }
@@ -267,13 +295,14 @@ impl Service {
     pub fn of(env: &Env) -> Self {
         Self {
             socket: config_dir(env).join(COMMAND_SOCKET),
+            gateway: config_dir(env).join(WEB_DIR).join(COMMAND_SOCKET),
             who: who(env),
         }
     }
 
     /// Send a request: the answer, its body still to be read.
     async fn open(&self, method: &str, path: &str, body: Option<&Value>) -> Step<hyper::Response<Incoming>> {
-        self.open_within(crate::gateway::CORE_TIMEOUT, method, path, body).await
+        self.open_within(gateway::CORE_TIMEOUT, method, path, body).await
     }
 
     /// open, for an answer that may take as long as limit to come.
@@ -287,17 +316,57 @@ impl Service {
         let stream = tokio::net::UnixStream::connect(&self.socket)
             .await
             .map_err(|err| Halt::Failed(self.not_there(&err)))?;
-        let request = hyper::Request::builder()
+        self.request(stream, limit, &[], method, path, body).await
+    }
+
+    /// Send a request over a connection, with some headers more.
+    async fn request(
+        &self,
+        stream: tokio::net::UnixStream,
+        limit: Duration,
+        headers: &[(&str, String)],
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Step<hyper::Response<Incoming>> {
+        let mut request = hyper::Request::builder()
             .method(method)
             .uri(path)
             .header("host", "core")
             .header("content-type", "application/json")
-            .header(HEADER_USER, crate::text::header_name(&self.who))
+            .header(HEADER_USER, crate::text::header_name(&self.who));
+        for (name, value) in headers {
+            request = request.header(*name, value);
+        }
+        let request = request
             .body(Full::new(Bytes::from(body.map(Value::to_string).unwrap_or_default())))
             .map_err(|err| broken(&err.to_string()))?;
-        crate::gateway::request_on(stream, request, limit)
-            .await
-            .map_err(|err| broken(&err))
+        gateway::request_on(stream, request, limit).await.map_err(|err| broken(&err))
+    }
+
+    /// Send a request to the gateway, for a person (none for what root needs no password for): the
+    /// status and the JSON of the answer.
+    async fn send_to_gateway(
+        &self,
+        person: Option<&Person>,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Step<(u16, Value)> {
+        let Ok(stream) = tokio::net::UnixStream::connect(&self.gateway).await else {
+            // The service's own answer first: when it does not run, that is what there is to say.
+            self.ask("GET", "/api/v1/status", None).await?;
+            return Err(Halt::Failed(
+                "nothing was done: the part of QuickRest that checks the passwords does not answer: quickrest log --source gateway \
+                 says why"
+                    .into(),
+            ));
+        };
+        let headers = person.map_or_else(Vec::new, Person::headers);
+        // It passes the request on to the core, and gives up a moment later than that.
+        let limit = gateway::CORE_TIMEOUT + Duration::from_secs(5);
+        let answer = self.request(stream, limit, &headers, method, path, body).await?;
+        Ok((answer.status().as_u16(), read_json(answer).await?))
     }
 
     /// Send a request: the status and the JSON of the answer.
@@ -630,6 +699,21 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::enabled(&answer));
             }
         }
+        "people" => return people::people(asked, service, console).await,
+        "add-person" => return people::add_person(asked, service, console).await,
+        "change-person" => return people::change_person(asked, service, console).await,
+        "delete-person" => return people::delete_person(asked, service, console).await,
+        "tokens" => return people::tokens(asked, service, console).await,
+        "add-token" => return people::add_token(asked, service, console).await,
+        "delete-token" => return people::delete_token(asked, service, console).await,
+        "approvals" => return people::approvals(asked, service, console).await,
+        "approve" | "deny" => return people::decide(asked, service, console).await,
+        "folders" => return items::folders(asked, service, console).await,
+        "repository" => return items::repository(asked, service, console).await,
+        "check-update" => return settings::check_update(asked, service, console).await,
+        "delete-operations" => return delete_operations(asked, service, console).await,
+        "reset-password" => return people::reset_password(asked, service, console).await,
+        "reset-2fa" => return people::reset_second_factor(asked, service, console).await,
         "settings" => return settings::show_all(asked, service, console).await,
         "change-settings" => return settings::change(asked, service, console, stop).await,
         "test-notification" => return settings::test_notification(asked, service, console).await,
@@ -649,13 +733,36 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "diff" => return diff(asked, service, console).await,
         "cat" => return cat(asked, service, console).await,
         "test" | "test-storage" => return test(asked, service, console).await,
-        "pin" => {
+        "pin" | "unpin" => {
             let names = names(service).await?;
             let (_, repo) = place(&names, asked)?;
-            let path = format!("/api/v1/repos/{repo}/snapshots/pin");
+            let path = format!("/api/v1/repos/{repo}/snapshots/{}", asked.command.name);
             let body = json!({"snapshot": asked.word(1)});
             return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
         }
+        "delete-snapshots" => {
+            let names = names(service).await?;
+            let (_, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots/forget");
+            let body = json!({"snapshots": asked.words[1..]});
+            return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
+        }
+        "adopt" => {
+            let names = names(service).await?;
+            let (_, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots/adopt");
+            return operate(asked, service, console, stop, &names, &path, None).await;
+        }
+        "maintain" => return protected::maintain(asked, service, console, stop).await,
+        "restic" => return protected::restic(asked, service, console, stop).await,
+        "key" => return protected::key(asked, service, console).await,
+        "change-key" => return protected::change_key(asked, service, console).await,
+        "recovery-kit" => return protected::recovery_kit(asked, service, console).await,
+        "config seal" => return protected::seal(asked, service, console).await,
+        "config import" => return protected::import(asked, service, console).await,
+        "config restore" => return protected::restore_copy(asked, service, console).await,
+        "config delete-copy" => return protected::delete_copy(asked, service, console).await,
+        "install-update" => return protected::install_update(asked, service, console).await,
         "restore" => return restore(asked, service, console, stop).await,
         name => {
             let names = names(service).await?;
@@ -952,6 +1059,12 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    if asked.has(&IN_PLACE) {
+        return protected::restore_in_place(asked, service, console, stop, &names, &repo).await;
+    }
+    if let Some(choice) = [&EXISTING, &BACKUP_FIRST].into_iter().find(|choice| asked.has(choice)) {
+        return Err(Halt::Usage(format!("--{} goes with --in-place", choice.name)));
+    }
     let Some(first) = roots.first() else {
         return Err(Halt::Failed(text("error.restore_roots_unset", &[])));
     };
@@ -975,16 +1088,50 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
     }
     let path = format!("/api/v1/repos/{repo}/restore");
     if asked.has(&PREVIEW) {
-        console.progress(&text("restore.previewing", &[]));
-        let seen = service.ask("POST", &format!("{path}/preview"), Some(&body)).await?;
-        if asked.has(&JSON) {
-            console.say_json(&seen);
-        } else {
-            console.say(&show::preview(&seen));
-        }
-        return Ok(EXIT_OK);
+        return preview(asked, service, console, &path, &body).await;
     }
     operate(asked, service, console, stop, &names, &path, Some(&body)).await
+}
+
+/// Say what a restore would write, and write nothing.
+async fn preview(asked: &Asked, service: &Service, console: &mut Console<'_>, path: &str, body: &Value) -> Step<u8> {
+    console.progress(&text("restore.previewing", &[]));
+    let seen = service.ask("POST", &format!("{path}/preview"), Some(body)).await?;
+    if asked.has(&JSON) {
+        console.say_json(&seen);
+    } else {
+        console.say(&show::preview(&seen));
+    }
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   delete_operations
+// ---------------------------
+/// Take operations that ended out of the history: with --yes, else say what goes and what stays.
+async fn delete_operations(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let ids = asked
+        .words
+        .iter()
+        .map(|word| operation_id(word))
+        .collect::<Step<Vec<i64>>>()?;
+    if !asked.has(&YES) {
+        return Err(Halt::Usage(format!(
+            "this takes them out of the history, with their logs. The backups stay.\nTo do it: quickrest delete-operations {} --yes",
+            asked.words.join(" ")
+        )));
+    }
+    let answer = service
+        .ask("POST", "/api/v1/operations/remove", Some(&json!({"ids": ids})))
+        .await?;
+    let removed = answer["removed"].as_array().map_or(0, Vec::len);
+    if asked.has(&JSON) {
+        console.say_json(&answer);
+    } else {
+        console.say(&format!("Taken out of the history: {removed} of {}\n", ids.len()));
+    }
+    // One that runs, or that is not there, stays as it is.
+    Ok(if removed == ids.len() { EXIT_OK } else { EXIT_FAILED })
 }
 
 // ---------------------------
@@ -1001,8 +1148,17 @@ async fn operate(
     body: Option<&Value>,
 ) -> Step<u8> {
     let json = asked.has(&JSON);
-    let queued = match service.send("POST", path, body).await? {
+    let queued = match person::send(asked, service, console, protected::why(asked), "POST", path, body).await? {
         (202, op) => op,
+        // Snapshots whose deletion waits: nothing runs yet.
+        (200, data) if data["delayed"].is_number() => {
+            if json {
+                console.say_json(&data);
+            } else {
+                console.say(&show::delayed(&data));
+            }
+            return Ok(EXIT_OK);
+        }
         (_, data) => {
             let mut why = show::error_text(&data);
             // Told, not waited for: it may have started before what this one was asked for.
@@ -1028,6 +1184,9 @@ async fn operate(
     let status = op["status"].as_str().unwrap_or_default();
     if json {
         console.say_json(&op);
+    } else if status == SUCCESS && asked.command.name == "restic" {
+        // What restic said is the answer.
+        console.say(&show::said(&op));
     } else if status == SUCCESS || status == WARNING {
         console.say(&show::outcome(&op, names));
     } else {

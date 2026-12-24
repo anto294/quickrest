@@ -108,6 +108,17 @@ pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, de
     Core { socket, parts, stop }
 }
 
+impl Turns {
+    /// Cut a preview and a dry run after less than their time, for a test that waits for it. The
+    /// others have the whole of it: on a busy machine what they start, at the lowest priority, may
+    /// take long to begin.
+    fn shorten(&self, most: Duration) {
+        for turn in [&self.preview, &self.dry_run] {
+            turn.less.set(most).expect("once for each core");
+        }
+    }
+}
+
 /// The JSON of a body.
 fn parsed(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or(Value::Null)
@@ -1790,6 +1801,7 @@ async fn dry_run_of_a_plan() {
         (409, json!("path_outside_roots"))
     );
     // Out of time: what was counted until then; one at a time.
+    core.parts.turns.shorten(Duration::from_secs(10));
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [at("docs")]}).to_string();
     let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
@@ -2802,6 +2814,7 @@ async fn changes_do_not_need_who_asked() {
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{}/test", plans[0]), &[], "").await;
     assert_eq!(parsed(&body)["state"], "ok");
     // A dry run left halfway: the next one finds the place free.
+    core.parts.turns.shorten(Duration::from_secs(3));
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [data]}).to_string();
     let dry = "/api/v1/plans/dry-run";
@@ -3714,6 +3727,7 @@ async fn previews_and_dry_runs_take_turns() {
         let path = format!("/api/v1/plans/{}/run", plan.id);
         assert_eq!(call(&core.socket, "POST", &path, &[], "").await.0, 202);
         idle(&core).await;
+        core.parts.turns.shorten(Duration::from_secs(3));
         std::fs::write(dir.path().join("scan-slow"), "").unwrap();
         std::fs::write(dir.path().join("preview-slow"), "").unwrap();
         let preview = json!({"snapshot": "latest", "paths": plan.paths, "into": "in_place", "existing": "replace"});
@@ -3850,6 +3864,10 @@ fn what_a_command_may_do() {
         ("POST", "/api/v1/plans/dry-run"),
         ("POST", "/api/v1/notify/test"),
         ("PUT", "/api/v1/settings"),
+        ("POST", "/api/v1/recovery-kit/saved"),
+        ("POST", "/api/v1/storages/{storage}/repository"),
+        ("POST", "/api/v1/operations/remove"),
+        ("POST", "/api/v1/update/check"),
     ] {
         assert!(may(method, template, template), "{method} {template}");
         assert!(
@@ -3857,10 +3875,18 @@ fn what_a_command_may_do() {
             "{template}"
         );
     }
+    let folders = "/api/v1/storages/{storage}/folders";
+    assert!(may("GET", folders, folders) && !may("POST", folders, folders));
     let copies = "/api/v1/state/copies";
     assert!(may("GET", copies, copies) && may("POST", copies, copies) && !may("DELETE", copies, copies));
     let operation = "/api/v1/plans/{plan}/{op}";
-    for (last, allowed) in [("pause", true), ("resume", true), ("command", false), ("anything", false)] {
+    for (last, allowed) in [
+        ("pause", true),
+        ("resume", true),
+        ("command", true),
+        ("run", false),
+        ("anything", false),
+    ] {
         assert_eq!(
             may("POST", operation, &format!("/api/v1/plans/abcd1234/{last}")),
             allowed,
@@ -3874,9 +3900,8 @@ fn what_a_command_may_do() {
         ("DELETE", "/api/v1/state/copies/{name}"),
         ("POST", "/api/v1/state/export"),
         ("POST", "/api/v1/update/install"),
-        ("POST", "/api/v1/storages/{storage}/repository"),
-        ("GET", "/api/v1/storages/{storage}/folders"),
         ("POST", "/api/v1/host-keys"),
+        ("POST", "/api/v1/recovery-kit"),
         ("GET", "/api/v1/browse"),
         ("POST", "/api/v1/key"),
         ("POST", "/api/v1/state/import"),

@@ -40,6 +40,7 @@ impl Bench {
         let plan = plan_on(store, dir.path(), &disk, "main", json!({})).await.id;
         let service = Service {
             socket: dir.path().join(COMMAND_SOCKET),
+            gateway: dir.path().join(WEB_DIR).join(COMMAND_SOCKET),
             who: "root (sudo, anna)".into(),
         };
         let bench = Self {
@@ -52,6 +53,26 @@ impl Bench {
         bench.serve(nix::unistd::getuid().as_raw());
         bench.init(&bench.plan).await;
         bench
+    }
+
+    /// Start the gateway in front of the core, with some of its environment.
+    fn gateway(&self, env: &[(&str, &str)]) -> Arc<crate::gateway::Gateway> {
+        let web = self.dir.path().join(WEB_DIR);
+        std::fs::create_dir_all(&web).unwrap();
+        let mut environment: Env = env.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect();
+        for (name, path) in [
+            (crate::consts::CORE_SOCKET_ENV, &self.core.socket),
+            (crate::consts::WEB_DIR_ENV, &web),
+        ] {
+            environment.insert(name.into(), path.to_string_lossy().into_owned());
+        }
+        let logs = Arc::clone(&self.core.parts.logs);
+        let log: crate::gateway::Log = Arc::new(move |text: &str| logs.add(SOURCE_GATEWAY, text));
+        let built = crate::gateway::build(&environment, &log).unwrap();
+        let listener = tokio::net::UnixListener::bind(&self.service.gateway).unwrap();
+        let router = crate::gateway::terminal_router(&built.gateway, vec![nix::unistd::getuid().as_raw()]);
+        tokio::spawn(crate::api::serve(listener, router, self.core.stop.clone()));
+        built.gateway
     }
 
     /// Serve the commands' socket to a user.
@@ -179,6 +200,7 @@ fn commands_are_read() {
 async fn help_needs_no_service() {
     let service = Service {
         socket: "/nonexistent/cli.sock".into(),
+        gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
     };
     let run = async |arguments: &[&str]| {
@@ -415,6 +437,7 @@ async fn leaving_before_an_answer() {
     let dir = tempfile::tempdir().unwrap();
     let service = Service {
         socket: dir.path().join(COMMAND_SOCKET),
+        gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
     };
     // It takes the connection, and says nothing.
@@ -738,6 +761,7 @@ async fn a_configuration_checked_by_the_service() {
     // No service, or one of a version before: main.rs checks the file by itself.
     let nobody = Service {
         socket: "/nonexistent/cli.sock".into(),
+        gateway: "/nonexistent/web/cli.sock".into(),
         who: "root".into(),
     };
     assert!(config_check(&nobody, Path::new("x"), &json!({})).await.is_none());
@@ -829,12 +853,6 @@ async fn only_the_cores_user_and_never_an_administrator() {
         ),
         ("POST", "/api/v1/update/install", "{}".to_string(), "reauth_required"),
         ("GET", "/api/v1/browse?path=/", String::new(), "role_forbidden"),
-        (
-            "POST",
-            &format!("/api/v1/plans/{}/command", bench.plan),
-            "{}".to_string(),
-            "role_forbidden",
-        ),
         ("POST", "/api/v1/state/export", "{}".to_string(), "reauth_required"),
         // A plan is a command's to change, but not to keep fewer snapshots than it does.
         (
@@ -1858,6 +1876,7 @@ async fn the_keys_of_a_server_from_the_terminal() {
 #[tokio::test]
 async fn a_plan_a_command_may_not_change() {
     let bench = Bench::with(Some("own.yaml")).await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
     let plan = || bench.core.parts.store.config().plan(&bench.plan).unwrap().clone();
     let before = plan();
     std::fs::write(bench.path("key"), "another key\n").unwrap();
@@ -1866,7 +1885,7 @@ async fn a_plan_a_command_may_not_change() {
         (
             &["change-plan", "Data", "retention.keep_daily=1"][..],
             EXIT_FAILED,
-            "nothing was saved: this lets the retention",
+            "This lets the retention remove snapshots that the plan keeps now.\nquickrest: nothing was done: it needs the password",
         ),
         (
             &["change-plan", "Data", "paths+=/etc"],
@@ -2050,7 +2069,8 @@ fn made_up(dir: &Path, answers: Answers, gone_after: usize) -> (Service, Arc<std
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     tokio::spawn(async move { axum::serve(listener, router).await });
     let who = "root".to_string();
-    (Service { socket, who }, sent)
+    let gateway = "/nonexistent/web/cli.sock".into();
+    (Service { socket, gateway, who }, sent)
 }
 
 /// Change the schedule of the plan of a made up service: the exit code, what was printed, the errors.
@@ -2220,6 +2240,9 @@ fn the_commands_it_names_are_its_own() {
         include_str!("show.rs"),
         include_str!("items.rs"),
         include_str!("settings.rs"),
+        include_str!("people.rs"),
+        include_str!("person.rs"),
+        include_str!("protected.rs"),
         include_str!("fields.rs"),
         include_str!("table.rs"),
         include_str!("../declared.rs"),
@@ -2247,7 +2270,9 @@ fn the_commands_it_names_are_its_own() {
                 .map_or(&[][..], |one| one.choices);
             // Its options: those before the sentence goes on with something else.
             let sentence = said.split([':', '.', ',', '\\', '"']).next().unwrap_or_default();
-            for option in sentence.split(' ').filter_map(|word| word.strip_prefix("--")) {
+            // What follows the plan of "restic" is restic's.
+            let options = sentence.split(' ').filter(|_| *name != "restic");
+            for option in options.filter_map(|word| word.strip_prefix("--")) {
                 assert!(choices.iter().any(|choice| choice.name == option), "{line}");
             }
             seen.insert(*name);
@@ -2260,6 +2285,7 @@ fn the_commands_it_names_are_its_own() {
 #[tokio::test]
 async fn the_settings_from_the_terminal() {
     let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
     let store = &bench.core.parts.store;
     let shown = bench.ok(&["settings"]).await;
     for line in [
@@ -2351,7 +2377,7 @@ async fn the_settings_from_the_terminal() {
         (
             &["change-settings", "delete_delay=1"][..],
             EXIT_FAILED,
-            "nothing was saved: with a shorter delete_delay",
+            "With a shorter delete_delay, snapshots are deleted",
         ),
         (
             &["change-settings", "notify_on=maybe"],
@@ -2420,6 +2446,7 @@ async fn settings_changed_meanwhile_are_kept() {
         tokio::spawn(async move { axum::serve(listener, router).await });
         let service = Service {
             socket,
+            gateway: "/nonexistent/web/cli.sock".into(),
             who: "root".into(),
         };
         let ask = async |words: &[&str]| {
@@ -2560,4 +2587,726 @@ async fn a_dry_run_from_the_terminal() {
         "{told}"
     );
     assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
+}
+
+/// Who is locked out comes back in: a password made and shown once, or one of theirs; and no second
+/// factor. What cannot be done says where it is.
+#[tokio::test]
+async fn locked_out_and_back_in() {
+    let bench = Bench::new().await;
+    // No gateway: the service answers, that part of it does not.
+    let (code, _, err) = bench.run(&["reset-password"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("quickrest log --source gateway says why"),
+        "{err}"
+    );
+    let gateway = bench.gateway(&[]);
+    let (code, _, err) = bench.run(&["reset-password"]).await;
+    assert!(code == EXIT_FAILED && err.contains("there is no account yet"), "{err}");
+    gateway.auth.set_credentials("boss", "the old password", "").unwrap();
+
+    let told = bench.ok(&["reset-password"]).await;
+    let made = told
+        .lines()
+        .next()
+        .unwrap()
+        .strip_prefix("The new password of boss: ")
+        .unwrap()
+        .to_string();
+    assert_eq!((made.len(), made.split('-').count()), (23, 4), "{made}");
+    assert!(gateway.auth.check("boss", &made) && !gateway.auth.check("boss", "the old password"));
+    assert!(told.contains("shown this once") && !told.contains("second factor"), "{told}");
+    let again = bench.json(&["reset-password", "--json"]).await;
+    assert!(again["password"] != made.as_str() && gateway.auth.check("boss", again["password"].as_str().unwrap()));
+
+    std::fs::write(bench.path("mine"), "one of mine\n").unwrap();
+    let mine = format!("@{}", bench.path("mine"));
+    assert_eq!(
+        bench.ok(&["reset-password", "--password", &mine]).await,
+        "The password of boss is changed.\n"
+    );
+    assert!(gateway.auth.check("boss", "one of mine"));
+    std::fs::write(bench.path("mine"), "short").unwrap();
+    for (value, code, says) in [
+        (mine.as_str(), EXIT_FAILED, "between 8 and 256 characters"),
+        ("hunter2", EXIT_USAGE, "every user of this machine can read"),
+        ("@/dev/null", EXIT_USAGE, "there is nothing in @/dev/null"),
+        ("@/not/there", EXIT_USAGE, "cannot read /not/there"),
+    ] {
+        let (ended, out, err) = bench.run(&["reset-password", "--password", value]).await;
+        assert_eq!((ended, out.as_str()), (code, ""), "{value}: {err}");
+        assert!(err.contains(says) && !err.contains("hunter2"), "{value}: {err}");
+    }
+    assert!(gateway.auth.check("boss", "one of mine"));
+
+    let secret = gateway.auth.begin_totp("boss").unwrap();
+    let code = crate::totp::code_at(&secret, crate::totp::now() / crate::totp::STEP).unwrap();
+    gateway.auth.confirm_totp("boss", "one of mine", &code).unwrap();
+    assert!(
+        bench
+            .ok(&["reset-password"])
+            .await
+            .contains("Without the phone: quickrest reset-2fa\n")
+    );
+    assert!(
+        bench
+            .ok(&["reset-2fa"])
+            .await
+            .starts_with("The second factor of boss is removed")
+    );
+    assert!(!gateway.auth.totp_enabled("boss"));
+    assert_eq!(
+        bench.ok(&["reset-2fa"]).await,
+        "boss had no second factor: nothing changed.\n"
+    );
+    // No password is in the log.
+    let log = bench.core.parts.logs.since(0);
+    assert!(
+        !log.iter()
+            .any(|line| line.text.contains(&made) || line.text.contains("one of mine"))
+    );
+    assert!(
+        log.iter()
+            .any(|line| line.text.contains("New password of the main account set (\"boss\")"))
+    );
+
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "from outside")]);
+    let (code, _, err) = bench.run(&["reset-password"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("WEBUI_USERNAME and WEBUI_PASSWORD"),
+        "{err}"
+    );
+    let told = show::password_reset(&json!({"username": "a", "local_login": false}), None);
+    assert!(told.contains("set WEBUI_LOCAL_LOGIN=true"), "{told}");
+}
+
+impl Bench {
+    /// A file of its folder with a text: "@" and its path, as an option takes it.
+    fn file(&self, name: &str, text: &str) -> String {
+        std::fs::write(self.path(name), text).unwrap();
+        format!("@{}", self.path(name))
+    }
+
+    /// Run a command where a person answers what it asks: also what it asked, a line each.
+    async fn run_with(&self, arguments: &[&str], answer: fn(&str) -> Result<String, String>) -> (u8, String, String) {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let mut console = Console::new(&mut out, &mut err, false).asking(answer);
+        let code = run(&arguments, &self.service, &mut console, &CancellationToken::new()).await;
+        (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+    }
+}
+
+/// What the page asks the password for is done with the password of a person who may, asked on the
+/// terminal or taken from a file; and not with a wrong one, another person's, or none.
+#[tokio::test]
+async fn what_needs_a_password() {
+    let bench = Bench::new().await;
+    let gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    gateway
+        .auth
+        .add_user("olga", "olga-pass", &["operator".into()], "admin")
+        .unwrap();
+    gateway
+        .auth
+        .add_user("anna", "anna-pass", &["admin".into()], "admin")
+        .unwrap();
+    let kept = || {
+        bench
+            .core
+            .parts
+            .store
+            .config()
+            .plan(&bench.plan)
+            .unwrap()
+            .retention
+            .keep_daily
+    };
+    let (right, wrong) = (bench.file("right", "admin-pass\n"), bench.file("wrong", "a wrong one"));
+    let (olga, anna) = (bench.file("olga", "olga-pass"), bench.file("anna", "anna-pass"));
+    let before = kept();
+    let fewer = |days: i64| format!("retention.keep_daily={days}");
+
+    for (options, code, says) in [
+        (
+            &["--password", wrong.as_str()][..],
+            EXIT_FAILED,
+            "Wrong username or password.",
+        ),
+        (&["--as", "olga", "--password", &olga], EXIT_FAILED, "role"),
+        (
+            &["--as", "bob", "--password", &right],
+            EXIT_FAILED,
+            "there is nobody named \"bob\"",
+        ),
+        (
+            &["--password", "admin-pass"],
+            EXIT_USAGE,
+            "every user of this machine can read",
+        ),
+        (
+            &[],
+            EXIT_FAILED,
+            "there is no terminal to ask it on. In a script: --password @FILE",
+        ),
+    ] {
+        let few = fewer(1);
+        let words = [&["change-plan", "Data", &few], options].concat();
+        let (ended, out, err) = bench.run(&words).await;
+        assert_eq!((ended, out.as_str(), kept()), (code, "", before), "{options:?}: {err}");
+        assert!(err.contains(says), "{options:?}: {err}");
+    }
+    let out = bench.ok(&["change-plan", "Data", &fewer(3), "--password", &right]).await;
+    assert!(out.starts_with("~ retention.keep_daily: ") && kept() == 3, "{out}");
+    let (code, out, err) = bench
+        .run_with(
+            &["change-plan", "Data", &fewer(2), "--as", "anna"],
+            |question| match question {
+                "Password of anna: " => Ok("anna-pass".into()),
+                other => Err(format!("asked {other:?}")),
+            },
+        )
+        .await;
+    assert_eq!((code, kept()), (EXIT_OK, 2), "{out}{err}");
+    assert_eq!(err, "This lets the retention remove snapshots that the plan keeps now.\n");
+    bench.ok(&["change-settings", "delete_delay=48"]).await;
+    bench.ok(&["change-settings", "delete_delay=0", "--password", &right]).await;
+    assert_eq!(bench.core.parts.store.config().settings.delete_delay, 0);
+
+    // The second factor of who does it: asked too, or given; and nothing done without it.
+    let secret = gateway.auth.begin_totp("anna").unwrap();
+    let code_now = |later: i64| crate::totp::code_at(&secret, crate::totp::now() / crate::totp::STEP + later).unwrap();
+    let recovery = gateway.auth.confirm_totp("anna", "anna-pass", &code_now(0)).unwrap();
+    let as_anna = ["--as", "anna", "--password", &anna];
+    let few = fewer(1);
+    let (code, _, err) = bench.run(&[&["change-plan", "Data", &few], &as_anna[..]].concat()).await;
+    assert!(code == EXIT_FAILED && err.contains("no terminal") && kept() == 2, "{err}");
+    let (code, _, err) = bench
+        .run_with(&[&["change-plan", "Data", &few], &as_anna[..]].concat(), |question| {
+            assert_eq!(question, "One-time code, or a recovery code: ");
+            Ok("000000".into())
+        })
+        .await;
+    assert!(code == EXIT_FAILED && err.contains("Wrong code.") && kept() == 2, "{err}");
+    bench
+        .ok(&[&["change-plan", "Data", &few], &as_anna[..], &["--code", &recovery[0]]].concat())
+        .await;
+    assert_eq!(kept(), 1);
+
+    // Four eyes: it waits for another admin, and is done once approved.
+    gateway.approvals.set_enabled(true).unwrap();
+    let words = ["key", "--password", &right];
+    let (code, out, err) = bench.run(&words).await;
+    assert_eq!((code, out.as_str()), (EXIT_FAILED, ""));
+    let asked = gateway.approvals.list(&gateway.auth.identity("anna").unwrap());
+    let id = asked[0]["id"].as_str().unwrap();
+    assert!(
+        err.contains(&format!("Waiting for another admin's approval. It is request {id}.")),
+        "{err}"
+    );
+    gateway
+        .approvals
+        .approve(id, &gateway.auth.identity("anna").unwrap(), "")
+        .unwrap();
+    assert_eq!(
+        bench.ok(&words).await.trim(),
+        bench.core.parts.store.vault().global_password()
+    );
+
+    // No password is in the log, and who did it is.
+    let log = bench.core.parts.logs.since(0);
+    assert!(
+        !log.iter()
+            .any(|line| line.text.contains("-pass") || line.text.contains(&recovery[0]))
+    );
+    let audited = |text: &str| log.iter().any(|line| line.text.contains(text));
+    assert!(audited("by \"anna\" from \"the command line\": 200") && audited("by \"admin\" from \"the command line\": 200"));
+}
+
+/// Snapshots deleted and unpinned, files put back where they were, and restic's own commands.
+#[tokio::test]
+async fn snapshots_and_files_with_a_password() {
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    let with = ["--password", password.as_str()];
+    bench.ok(&["backup", "Data"]).await;
+    std::fs::write(bench.path("data/docs/b.txt"), "more").unwrap();
+    bench.ok(&["backup", "Data"]).await;
+    let ids = async || -> Vec<String> {
+        let all = bench.json(&["snapshots", "Data", "--json"]).await;
+        all["snapshots"]
+            .as_array()
+            .unwrap_or(all.as_array().unwrap_or(&Vec::new()))
+            .iter()
+            .map(|one| one["id"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let all = ids().await;
+    assert_eq!(all.len(), 2, "{all:?}");
+    let (code, _, err) = bench.run(&["delete-snapshots", "Data", &all[0]]).await;
+    assert!(
+        code == EXIT_FAILED && err.starts_with("This deletes snapshots") && ids().await.len() == 2,
+        "{err}"
+    );
+    bench.ok(&[&["delete-snapshots", "Data", &all[0]], &with[..]].concat()).await;
+    assert_eq!(ids().await.len(), 1);
+    // With a delay it waits, and says until when.
+    bench.ok(&["change-settings", "delete_delay=24"]).await;
+    let left = ids().await;
+    let told = bench.ok(&[&["delete-snapshots", "Data", &left[0]], &with[..]].concat()).await;
+    assert!(
+        told.starts_with("1 will be deleted after ") && ids().await.len() == 1,
+        "{told}"
+    );
+
+    bench.ok(&["pin", "Data", &left[0]]).await;
+    let pinned = ids().await;
+    let (code, _, err) = bench.run(&["unpin", "Data", &pinned[0]]).await;
+    assert!(code == EXIT_FAILED && err.starts_with("Once unpinned, "), "{err}");
+    bench.ok(&[&["unpin", "Data", &pinned[0]], &with[..]].concat()).await;
+
+    // Where the files were: seen first without a password, written with it.
+    let file = bench.path("data/docs/a.txt");
+    for (words, says) in [
+        (
+            &["restore", "Data", &file, "--existing", "replace"][..],
+            "--existing goes with --in-place",
+        ),
+        (
+            &["restore", "Data", &file, "--in-place", "--existing", "all"],
+            "--existing is one of: keep, newer, replace, rollback",
+        ),
+        (
+            &["restore", "Data", &file, "--in-place", "--to", "x"],
+            "--to is for a new folder",
+        ),
+    ] {
+        let (code, _, err) = bench.run(words).await;
+        assert!(code == EXIT_USAGE && err.contains(says), "{words:?}: {err}");
+    }
+
+    // restic's options are restic's; what changes the repository asks.
+    let said = bench.ok(&["restic", "Data", "snapshots", "--json"]).await;
+    assert!(!said.contains("$ restic") && !said.contains("Started"), "{said}");
+    let last = ids().await;
+    let (code, _, err) = bench.run(&["restic", "Data", "tag", "--add", "important", &last[0]]).await;
+    assert!(
+        code == EXIT_FAILED && err.starts_with("This command changes the repository."),
+        "{err}"
+    );
+    bench
+        .ok(&[&["restic"], &with[..], &["Data", "tag", "--add=important", &last[0]]].concat())
+        .await;
+    let tagged = bench.ok(&["restic", "Data", "snapshots", "--json"]).await;
+    assert!(tagged.contains("important"), "{tagged}");
+    let (code, _, err) = bench.run(&["restic", "Data", "self-update"]).await;
+    assert!(code == EXIT_FAILED && !err.contains("password"), "{err}");
+
+    for (words, says) in [
+        (&["maintain", "Data", "login.user=x"][..], "append"),
+        (
+            &["maintain", "Data", "login.password=hunter2"],
+            "every user of this machine can read",
+        ),
+        (&["maintain", "Data", "user=x"], "is not login.NAME=VALUE"),
+        (&["install-update"], "UPDATE_FROM_UI"),
+    ] {
+        let (code, _, err) = bench.run(&[words, &with[..]].concat()).await;
+        assert!(
+            code != EXIT_OK && err.contains(says) && !err.contains("hunter2"),
+            "{words:?}: {err}"
+        );
+    }
+}
+
+/// The keys, the recovery kit and the state of QuickRest, each written in a file its owner alone reads.
+#[tokio::test]
+async fn keys_and_state_with_a_password() {
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    let with = ["--password", password.as_str()];
+    let ask = async |words: &[&str]| bench.run(&[words, &with[..]].concat()).await;
+    let store = &bench.core.parts.store;
+    let own = |path: &str| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+    let global = store.vault().global_password().to_string();
+    assert_eq!(ask(&["key"]).await, (EXIT_OK, format!("{global}\n"), String::new()));
+    assert_eq!(ask(&["key", "Data"]).await.1, format!("{global}\n"));
+    let (code, _, err) = ask(&["change-key", "Data"]).await;
+    assert!(
+        code == EXIT_USAGE && err.ends_with("To do it: quickrest change-key Data --yes, with the other options as they are\n"),
+        "{err}"
+    );
+    let new = bench.file("new", "a key of its own, long");
+    let (code, out, err) = ask(&["change-key", "Data", "--new", &new, "--yes"]).await;
+    assert_eq!(code, EXIT_OK, "{out}{err}");
+    assert!(
+        out.contains("  Data: changed\nSave the recovery kit, which holds it: ") && !out.contains("a key of its own"),
+        "{out}"
+    );
+    assert_eq!(ask(&["key", "Data"]).await.1, "a key of its own, long\n");
+    let (code, out, _) = ask(&["change-key", "Data", "--global", "--yes"]).await;
+    assert!(code == EXIT_OK && !store.config().repo(&bench.plan).unwrap().own_key, "{out}");
+    for (words, says) in [
+        (&["change-key", "--global", "--yes"][..], "--global goes with a plan"),
+        (&["key", "--copy", "x"], "--copy goes with a plan"),
+    ] {
+        let (code, _, err) = ask(words).await;
+        assert!(code == EXIT_USAGE && err.contains(says), "{err}");
+    }
+
+    let kit = bench.path("kit.json");
+    let (code, out, err) = ask(&["recovery-kit", &kit]).await;
+    assert_eq!((code, own(&kit)), (EXIT_OK, 0o600), "{err}");
+    assert!(
+        std::fs::read_to_string(&kit).unwrap().contains(&global) && !out.contains(&global),
+        "{out}"
+    );
+    let (code, _, err) = ask(&["recovery-kit", &kit]).await;
+    assert!(code == EXIT_USAGE && err.contains("is there already"), "{err}");
+    let saved = async || bench.json(&["status", "--json"]).await["recovery_kit"].clone();
+    let before = saved().await;
+    assert_eq!(
+        bench.ok(&["recovery-kit", "--saved", &kit]).await,
+        "Recovery kit marked as saved.\n"
+    );
+    assert_ne!(saved().await, before);
+    let (code, _, err) = bench.run(&["recovery-kit", "--saved", &bench.path("password")]).await;
+    assert!(code == EXIT_FAILED && err.contains("is not a recovery kit"), "{err}");
+
+    // The first key changes nothing that is there: made without a second word, and shown once.
+    let other = Bench::new().await;
+    let _other_gateway = other.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    other.ok(&["delete-plan", "Data", "--yes"]).await;
+    other.core.parts.store.set_global_key("").await.unwrap();
+    let docs = format!("paths={}", other.path("data/docs"));
+    let (code, _, err) = other.run(&["add-plan", "New", &docs]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("To make one: quickrest change-key."),
+        "{err}"
+    );
+    let made = other.ok(&["change-key", "--password", &password]).await;
+    let key = made.lines().next().unwrap().strip_prefix("The new key: ").unwrap();
+    assert_eq!(other.core.parts.store.vault().global_password(), key);
+    other.ok(&["add-plan", "New", &docs]).await;
+    let (code, _, err) = other.run(&["change-key", "--password", &password]).await;
+    assert!(code == EXIT_USAGE && err.contains("re-keys every repository"), "{err}");
+    assert_eq!(other.core.parts.store.vault().global_password(), key);
+
+    // The state: sealed in a file and brought in again, and from a copy.
+    let sealed = bench.path("state.json");
+    let phrase = bench.file("phrase", "a long passphrase");
+    let (code, _, err) = ask(&["config", "seal", &sealed, "--passphrase", &phrase]).await;
+    assert_eq!((code, own(&sealed)), (EXIT_OK, 0o600), "{err}");
+    assert!(!std::fs::read_to_string(&sealed).unwrap().contains(&global));
+    bench.ok(&["config", "copy"]).await;
+    let copy = store.copies().list()[0]["name"].as_str().unwrap().to_string();
+    let name = || store.config().settings.instance_name.clone();
+    bench.ok(&["change-settings", "instance_name=After"]).await;
+    let (code, _, err) = ask(&["config", "import", &sealed, "--passphrase", &new]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("does not open the file") && name() == "After",
+        "{err}"
+    );
+    let (code, out, err) = ask(&["config", "import", &sealed, "--passphrase", &phrase]).await;
+    assert_eq!((code, name().as_str()), (EXIT_OK, ""), "{out}{err}");
+    assert!(
+        out.starts_with("Done: 1 plan, 1 storage. The state from before is in the copy state-"),
+        "{out}"
+    );
+    bench.ok(&["change-settings", "instance_name=After"]).await;
+    let (code, _, err) = ask(&["config", "restore", &copy]).await;
+    assert_eq!((code, name().as_str()), (EXIT_OK, ""), "{err}");
+    assert_eq!(
+        ask(&["config", "delete-copy", &copy]).await.1,
+        format!("{copy} is deleted.\n")
+    );
+    assert!(!store.copies().list().iter().any(|one| one["name"] == copy.as_str()));
+    for (bad, says) in [
+        ("../secrets", "is not the name of a copy"),
+        ("state-/../x", "is not the name of a copy"),
+        ("x", "is not the name of a copy"),
+        (&copy, "no longer exists"),
+    ] {
+        let (code, _, err) = ask(&["config", "delete-copy", bad]).await;
+        assert!(code == EXIT_FAILED && err.contains(says), "{bad}: {err}");
+    }
+    // A file made by somebody else after it was looked for is not written over, nor followed.
+    let (there, link) = (bench.path("there"), bench.path("link"));
+    std::fs::write(&there, "mine").unwrap();
+    std::os::unix::fs::symlink(bench.path("elsewhere"), &link).unwrap();
+    for path in [&there, &link] {
+        assert!(protected::write_new(path, "every key").is_err(), "{path}");
+    }
+    assert_eq!(std::fs::read_to_string(&there).unwrap(), "mine");
+    assert!(!std::path::Path::new(&bench.path("elsewhere")).exists());
+
+    // The passphrase of a new file is asked twice.
+    let (code, _, err) = bench
+        .run_with(&["config", "seal", &bench.path("other.json")], |question| match question {
+            "Passphrase of the file: " => Ok("a long passphrase".into()),
+            "Again: " => Ok("another passphrase".into()),
+            other => Err(other.into()),
+        })
+        .await;
+    assert!(code == EXIT_FAILED && err.contains("The two passphrases differ."), "{err}");
+    assert!(!std::path::Path::new(&bench.path("other.json")).exists());
+}
+
+/// People and tokens seen without a password, made and changed with one: as the page does.
+#[tokio::test]
+async fn people_and_tokens_from_the_terminal() {
+    let bench = Bench::new().await;
+    let gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    let ask = async |words: &[&str]| bench.run(&[words, &["--password", &password]].concat()).await;
+    let auth = &gateway.auth;
+    assert_eq!(
+        bench.ok(&["people"]).await,
+        "NAME   ROLES                 2FA  ADDED\nadmin  admin (main account)  no   -\n"
+    );
+
+    // Without a password nobody comes in.
+    let (code, _, err) = bench.run(&["add-person", "olga", "roles=operator"]).await;
+    assert!(
+        code == EXIT_FAILED && err.starts_with("This lets a person in.\n") && auth.users().is_empty(),
+        "{err}"
+    );
+    let (code, out, err) = ask(&["add-person", "olga", "roles=operator,restorer"]).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let made = out.lines().nth(1).unwrap().strip_prefix("Their password: ").unwrap();
+    assert!(out.starts_with("olga can log in now.\n") && auth.check("olga", made), "{out}");
+    let own = bench.file("own", "one of hers");
+    let from_file = format!("password={own}");
+    assert_eq!(
+        ask(&["add-person", "anna", "roles=admin", &from_file]).await.1,
+        "anna can log in now.\n"
+    );
+    assert!(auth.check("anna", "one of hers"));
+    let shown = bench.ok(&["people"]).await;
+    assert!(
+        shown.contains("\nolga   operator, restorer    no   ") && !shown.contains("one of hers"),
+        "{shown}"
+    );
+
+    let (code, out, _) = ask(&["change-person", "olga", "roles=viewer", "--new-password"]).await;
+    let new = out.lines().nth(1).unwrap().strip_prefix("Their password: ").unwrap();
+    assert!(
+        code == EXIT_OK && auth.check("olga", new) && !auth.check("olga", made),
+        "{out}"
+    );
+    assert_eq!(auth.identity("olga").unwrap().roles, ["viewer"]);
+    let secret = auth.begin_totp("olga").unwrap();
+    let step = crate::totp::now() / crate::totp::STEP;
+    auth.confirm_totp("olga", new, &crate::totp::code_at(&secret, step).unwrap())
+        .unwrap();
+    assert_eq!(ask(&["change-person", "olga", "second_factor=no"]).await.0, EXIT_OK);
+    assert!(!auth.totp_enabled("olga") && auth.check("olga", new));
+    for (words, code, says) in [
+        (
+            &["add-person", "x", "roles=boss"][..],
+            EXIT_USAGE,
+            "\"boss\" is no role: viewer, operator, restorer, admin",
+        ),
+        (&["add-person", "x", "password=hunter2"], EXIT_USAGE, "what may x do?"),
+        (
+            &["add-person", "x", "roles=viewer", "password=hunter2"],
+            EXIT_USAGE,
+            "every user of this machine can read",
+        ),
+        (
+            &["add-person", "x", "role=viewer"],
+            EXIT_USAGE,
+            "\"role=viewer\" is not one of: roles=..., password=...",
+        ),
+        (&["add-person", "olga", "roles=viewer"], EXIT_FAILED, "That name is taken."),
+        (&["change-person", "olga"], EXIT_USAGE, "usage: quickrest change-person"),
+        (
+            &["change-person", "olga", "second_factor=yes"],
+            EXIT_USAGE,
+            "they turn it on themselves",
+        ),
+        (&["change-person", "bob", "roles=viewer"], EXIT_FAILED, "Not found."),
+        (&["delete-person", "bob"], EXIT_FAILED, "Not found."),
+        (
+            &["add-token", "ci", "roles=viewer", "days=soon"],
+            EXIT_USAGE,
+            "days is a number, or never",
+        ),
+        (
+            &["add-token", "ci", "roles=viewer", "plans=Other"],
+            EXIT_FAILED,
+            "there is no plan \"Other\"",
+        ),
+        (&["delete-token", "ci"], EXIT_FAILED, "there is no token \"ci\""),
+    ] {
+        let (ended, _, err) = ask(words).await;
+        assert!(
+            ended == code && err.contains(says) && !err.contains("hunter2"),
+            "{words:?}: {err}"
+        );
+    }
+    assert_eq!(ask(&["delete-person", "olga"]).await.1, "olga was removed.\n");
+    assert!(auth.identity("olga").is_none());
+
+    assert_eq!(bench.ok(&["tokens"]).await, "There are no tokens.\n");
+    let (code, out, err) = ask(&["add-token", "ci", "roles=operator", "plans=Data"]).await;
+    assert_eq!(code, EXIT_OK, "{err}");
+    let token = out.lines().next().unwrap();
+    let who = gateway.tokens.check(&format!("Bearer {token}")).unwrap();
+    assert_eq!(
+        (who.roles, who.plans),
+        (vec!["operator".to_string()], Some(vec![bench.plan.clone()]))
+    );
+    assert!(
+        out.contains("It ends in 90 days. To revoke it: quickrest delete-token "),
+        "{out}"
+    );
+    let (_, day, _) = ask(&["add-token", "day1", "roles=viewer", "days=1"]).await;
+    assert!(day.contains("It ends in 1 day. "), "{day}");
+    let (_, forever, _) = ask(&["add-token", "ci", "roles=viewer", "days=never"]).await;
+    assert!(forever.contains("It never ends."), "{forever}");
+    let listed = bench.ok(&["tokens"]).await;
+    assert!(
+        listed.contains("  ci    operator  Data        20") && listed.contains("  ci    viewer    Every plan  Never "),
+        "{listed}"
+    );
+    assert!(!listed.contains(token), "{listed}");
+    let (code, _, err) = ask(&["delete-token", "ci"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("more than one token is named \"ci\""),
+        "{err}"
+    );
+    let id = &token["qrt_".len()..][..8];
+    assert_eq!(ask(&["delete-token", id]).await.1, "ci is revoked: it no longer logs in.\n");
+    assert!(gateway.tokens.check(&format!("Bearer {token}")).is_none());
+
+    // Four eyes, decided from here by who did not ask.
+    assert!(bench.ok(&["approvals"]).await.starts_with("Four eyes are off"));
+    gateway.approvals.set_enabled(true).unwrap();
+    assert_eq!(bench.ok(&["approvals"]).await, "Nothing waits for an approval.\n");
+    let (code, _, err) = ask(&["delete-token", "ci"]).await;
+    let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
+    assert_eq!(code, EXIT_FAILED);
+    let listed = bench.ok(&["approvals"]).await;
+    assert!(
+        listed.contains(request) && listed.contains("  admin  pending  DELETE /api/v1/tokens/"),
+        "{listed}"
+    );
+    let (code, _, err) = ask(&["approve", request]).await;
+    assert!(code == EXIT_FAILED && err.contains("not who asked"), "{err}");
+    let told = bench.ok(&["approve", request, "--as", "anna", "--password", &own]).await;
+    assert!(
+        told.starts_with("Approved: DELETE /api/v1/tokens/") && told.ends_with("admin can do it now, once, within an hour.\n"),
+        "{told}"
+    );
+    assert_eq!(ask(&["delete-token", "ci"]).await.0, EXIT_OK);
+    // What was approved is what is done: a password made here would be another one each time.
+    for words in [
+        &["add-person", "eve", "roles=viewer"][..],
+        &["change-person", "anna", "--new-password"],
+    ] {
+        let (code, _, err) = ask(words).await;
+        assert!(
+            code == EXIT_FAILED && err.contains("with four eyes on") && err.contains("password=@FILE"),
+            "{err}"
+        );
+    }
+    let words = [
+        "add-person",
+        "eve",
+        "roles=viewer",
+        &from_file,
+        "--reason",
+        "She starts on Monday",
+    ];
+    let (_, _, err) = ask(&words).await;
+    let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
+    let listed = bench.ok(&["approvals"]).await;
+    assert!(
+        listed.contains("POST /api/v1/users") && listed.contains("  She starts on Monday\n"),
+        "{listed}"
+    );
+    bench.ok(&["approve", request, "--as", "anna", "--password", &own]).await;
+    assert_eq!(ask(&words).await.1, "eve can log in now.\n");
+
+    let (_, _, err) = ask(&["key"]).await;
+    let request = err.split("It is request ").nth(1).unwrap().split('.').next().unwrap();
+    let told = bench
+        .ok(&["deny", request, "--note", "not today", "--as", "anna", "--password", &own])
+        .await;
+    assert_eq!(told, "Denied: POST /api/v1/key/reveal, asked by admin.\n");
+    let (code, _, err) = ask(&["approve", "../users"]).await;
+    assert!(code == EXIT_FAILED && err.contains("is not a request"), "{err}");
+}
+
+/// A storage looked into, a repository that is there made a plan's, the history cleared, an update
+/// looked for.
+#[tokio::test]
+async fn the_small_ones_from_the_terminal() {
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    bench.ok(&["backup", "Data"]).await;
+    let top = bench.ok(&["folders", "disk"]).await;
+    assert!(top.contains("main/\n"), "{top}");
+    assert!(
+        bench
+            .ok(&["folders", "disk", "main"])
+            .await
+            .contains("This folder is a restic repository")
+    );
+
+    // The plan goes, its repository stays: another plan is made of it, as is said.
+    let key = bench.file("key", bench.core.parts.store.vault().global_password());
+    let (code, _, err) = bench.run(&["repository", "disk", "main", "--key", &key]).await;
+    assert!(code == EXIT_FAILED && err.contains("path: "), "{err}");
+    bench.ok(&["delete-plan", "Data", "--yes"]).await;
+    let (code, _, err) = bench.run(&["repository", "disk", "main"]).await;
+    assert!(code == EXIT_FAILED && err.contains("In a script: --key @FILE"), "{err}");
+    let seen = bench.ok(&["repository", "disk", "main", "--key", &key]).await;
+    let command = seen.lines().last().unwrap().trim().strip_prefix("quickrest ").unwrap();
+    let command = command.replace("NAME", "Again").replace("@FILE", &key);
+    let words: Vec<&str> = command.split(' ').collect();
+    let made = bench.ok(&words).await;
+    assert!(made.starts_with("Again is made: on disk, in main."), "{made}");
+    assert!(bench.ok(&["snapshots", "Again"]).await.lines().count() > 1);
+    let (code, _, err) = bench.run(&["adopt", "Again"]).await;
+    assert!(
+        code == EXIT_FAILED && err.starts_with("The retention of the plan will count"),
+        "{err}"
+    );
+    bench.ok(&["adopt", "Again", "--password", &password]).await;
+
+    let ended = async || bench.json(&["operations", "--json"]).await.as_array().unwrap().len();
+    let all = ended().await;
+    let (code, _, err) = bench.run(&["delete-operations", "1"]).await;
+    assert!(
+        code == EXIT_USAGE && err.ends_with("quickrest delete-operations 1 --yes\n") && ended().await == all,
+        "{err}"
+    );
+    assert_eq!(
+        bench.ok(&["delete-operations", "#1", "--yes"]).await,
+        "Taken out of the history: 1 of 1\n"
+    );
+    assert_eq!(bench.run(&["delete-operations", "1", "--yes"]).await.0, EXIT_FAILED);
+    assert_eq!(ended().await, all - 1);
+
+    let (code, _, err) = bench.run(&["check-update"]).await;
+    assert_eq!(
+        (code, err.as_str()),
+        (EXIT_FAILED, "quickrest: Cannot reach the release server.\n")
+    );
+    let found = json!({"current": "0.3.12", "newer": true, "can_install": true, "latest": {"version": "0.3.13"}});
+    assert_eq!(
+        show::update(&found),
+        "QuickRest 0.3.13 is out; 0.3.12 runs here.\nTo install it: quickrest install-update\n"
+    );
+    assert_eq!(
+        show::update(&json!({"current": "0.3.12", "newer": false})),
+        "QuickRest 0.3.12 is the latest release.\n"
+    );
 }

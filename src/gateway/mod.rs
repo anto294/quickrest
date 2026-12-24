@@ -66,6 +66,7 @@ mod four_eyes;
 mod login;
 mod people;
 mod sso;
+mod terminal;
 #[cfg(test)]
 mod tests;
 
@@ -77,6 +78,8 @@ use self::login::{
 };
 use self::people::{approval_gate, delete_token, delete_user, get_tokens, get_users, post_token, post_user, put_user};
 use self::sso::{delete_oidc, get_oidc, post_oidc_test, put_oidc, sso_callback, sso_start};
+pub use self::terminal::{PERSON, RECOVER_PATH, terminal_router};
+use self::terminal::{Proved, Terminal};
 
 /// The header a change of the page carries ("fetch"): a page of another site cannot send it without a preflight.
 pub const CSRF_HEADER: &str = "x-requested-with";
@@ -401,6 +404,14 @@ impl LoginLimiter {
             }
         }
         table.entry(key.to_string()).or_default().push(now);
+    }
+
+    /// Forget every failure: root has just let the owner back in (terminal::post_recover).
+    pub fn forget(&self) {
+        let mut state = lock(&self.state);
+        state.failures.clear();
+        state.networks.clear();
+        state.global.clear();
     }
 
     /// Forget the failures of address after a right password; not those of its /64, which may hold a guesser.
@@ -1007,6 +1018,15 @@ fn client_of(request: &Request) -> ClientInfo {
     })
 }
 
+/// What the limits, the log and the audit call the client of a request: its address, or the
+/// command line's name (terminal.rs).
+fn address_of(request: &Request) -> String {
+    if request.extensions().get::<Terminal>().is_some() {
+        return crate::consts::COMMAND_CLIENT.into();
+    }
+    client_of(request).addr.to_string()
+}
+
 /// Whether the browser reached the web UI over HTTPS, directly or through a reverse proxy (X-Forwarded-Proto).
 ///
 /// Trusting the proxy's header only decides whether the session cookie is marked Secure
@@ -1201,7 +1221,7 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, mut request: Reques
     }
     let authorization = header_text(request.headers(), "authorization").to_string();
     if authorization.starts_with(&format!("Bearer {}", crate::tokens::PREFIX)) {
-        let address = client_of(&request).addr.to_string();
+        let address = address_of(&request);
         if gateway.logins.blocked(&address) {
             return error(429, "too_many_attempts");
         }
@@ -1226,7 +1246,7 @@ async fn authentication(State(gateway): State<Arc<Gateway>>, mut request: Reques
         return next.run(request).await;
     }
     if authorization.starts_with("Basic ") && gateway.local_login() {
-        let address = client_of(&request).addr.to_string();
+        let address = address_of(&request);
         if gateway.logins.blocked(&address) {
             return error(429, "too_many_attempts");
         }
@@ -1489,7 +1509,7 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         // Four eyes are the gateway's: a browser never reaches the core's notice.
         return error(404, "not_found");
     }
-    let address = client_of(&request).addr.to_string();
+    let address = address_of(&request);
     let Some(who) = who_of(&request) else {
         return error(401, "unauthorized");
     };
@@ -1516,10 +1536,13 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
     // The key paths always need the password again; any other request may bring it (a
     // plan's change that removes more snapshots, which the core asks it for), or say that
     // the person signed in at the provider again.
-    let protected =
-        REAUTH_PATHS.is_match(&path) || head.headers.contains_key(REAUTH_PASSWORD) || head.headers.contains_key(REAUTH_SSO);
+    let proved = head.extensions.get::<Proved>().is_some();
+    let protected = proved
+        || REAUTH_PATHS.is_match(&path)
+        || head.headers.contains_key(REAUTH_PASSWORD)
+        || head.headers.contains_key(REAUTH_SSO);
     if protected {
-        if let Some(refused) = reauthenticate(&gateway, &who, &head.headers, &address).await {
+        if !proved && let Some(refused) = reauthenticate(&gateway, &who, &head.headers, &address).await {
             return refused;
         }
         outgoing = outgoing.header(HEADER_REAUTH, "1");
@@ -1846,6 +1869,23 @@ async fn follow_parent(parent: u32, log: Log, stop: tokio_util::sync::Cancellati
 // ---------------------------
 //   run
 // ---------------------------
+/// Answer the command line on a socket in the gateway's folder until stop (terminal.rs): root, and
+/// the gateway's own user, whose files these are. Where it cannot be made the log says so, and the
+/// page goes on without it.
+fn follow_terminal(env: &Env, gateway: &Arc<Gateway>, log: &Log, stop: &tokio_util::sync::CancellationToken) {
+    let folder = PathBuf::from(env_text(env, WEB_DIR_ENV));
+    match crate::privsep::command_socket(&folder) {
+        Ok((listener, _)) => {
+            let router = terminal_router(gateway, vec![0, nix::unistd::geteuid().as_raw()]);
+            tokio::spawn(crate::api::serve(listener, router, stop.clone()));
+        }
+        Err(err) => log(&format!(
+            "The commands that ask for a password do not work: cannot listen in {}: {err}",
+            folder.display()
+        )),
+    }
+}
+
 /// Run the gateway as started by the core until stop: the socket of the core and the web folder come in env.
 pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken) -> Result<(), String> {
     let built = build(env, log)?;
@@ -1857,6 +1897,7 @@ pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken
     let listener = tokio::net::TcpListener::bind((built.host.as_str(), built.port))
         .await
         .map_err(|err| format!("cannot listen on {}:{}: {err}", built.host, built.port))?;
+    follow_terminal(env, &built.gateway, log, &stop);
     let admitting = Arc::clone(&built.gateway);
     let admit: crate::tls::Admit = Arc::new(move |addr| admitting.admit_connection(addr));
     crate::tls::serve(listener, built.tls, admit, router(&built.gateway), stop).await;

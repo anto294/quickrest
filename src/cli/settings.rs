@@ -51,7 +51,7 @@ pub(super) async fn change(asked: &Asked, service: &Service, console: &mut Conso
         let (status, answer) = if nothing {
             (200, before.clone())
         } else {
-            items::save(service, "PUT", SETTINGS_PATH, &document, "Saving...", console, stop).await?
+            items::save(asked, service, "PUT", SETTINGS_PATH, &document, "Saving...", console, stop).await?
         };
         if status == 200 {
             if asked.has(&JSON) {
@@ -110,5 +110,20 @@ pub(super) async fn copy(asked: &Asked, service: &Service, console: &mut Console
     // It is made, whatever becomes of the question of where.
     let copies = service.ask("GET", COPIES_PATH, None).await.unwrap_or(Value::Null);
     console.say(&show::state_copied(&made, &copies));
+    Ok(EXIT_OK)
+}
+
+// ---------------------------
+//   check_update
+// ---------------------------
+/// Ask for the latest release now.
+pub(super) async fn check_update(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    console.progress("Asking...");
+    let found = service.ask("POST", "/api/v1/update/check", None).await?;
+    if asked.has(&JSON) {
+        console.say_json(&found);
+    } else {
+        console.say(&show::update(&found));
+    }
     Ok(EXIT_OK)
 }

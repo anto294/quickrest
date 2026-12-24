@@ -1048,6 +1048,31 @@ impl AuthStore {
         Ok(Vec::new())
     }
 
+    /// Give the main account another password, for root on this machine when the old one is lost
+    /// (gateway/terminal.rs). Blocking (scrypt, a write); the caller ends the sessions after.
+    pub fn recover_password(&self, password: &str) -> Result<(), AuthError> {
+        if self.source() == SOURCE_ENV {
+            return Err(AuthError::Code("auth_from_env"));
+        }
+        if !password_ok(password) {
+            return Err(AuthError::Code("password_too_short"));
+        }
+        let (salt, hash) = new_hash(password);
+        let mut accounts = lock(&self.accounts);
+        let Some(username) = accounts.file.as_ref().map(|file| file.username.clone()) else {
+            return Err(AuthError::Code("setup_required"));
+        };
+        let data = AuthFile {
+            username,
+            salt,
+            hash,
+            log_n: NEW_LOG_N,
+        };
+        storage::write_atomic(&self.path, &serde_json::to_vec(&data).unwrap_or_default())?;
+        accounts.file = Some(data);
+        Ok(())
+    }
+
     /// Change the password of a person of users.json, who knows the current one. Blocking.
     pub fn set_password(&self, name: &str, current: &str, password: &str) -> Result<(), AuthError> {
         if !self.check(name, current) {

@@ -1,9 +1,9 @@
 //! The plans: saving, a dry run, deleting, their operations and the restic console.
 
 use super::{
-    App, Arc, BACKUP, Bytes, COMMAND, DRY_RUN_TIME, FORGET, HEADER_REAUTH, HeaderMap, ID, IntoResponse, Json, Parts, Path,
-    Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
-    history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
+    App, Arc, BACKUP, Bytes, COMMAND, FORGET, HEADER_REAUTH, HeaderMap, ID, IntoResponse, Json, Parts, Path, Response,
+    SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with, history, json,
+    next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
 };
 use crate::consts::SOURCE_SCHEDULER;
 
@@ -49,13 +49,13 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         }
         Err(response) => return response,
     };
-    let Ok(_one) = parts.turns.dry_run.try_acquire() else {
+    let Ok(_one) = parts.turns.dry_run.place.try_acquire() else {
         return error(409, "dry_run_busy");
     };
     let mut args = sources.filter_args();
     args.push("--".into());
     args.extend(present.iter().cloned());
-    let scan = match parts.restic.scan(&args, DRY_RUN_TIME).await {
+    let scan = match parts.restic.scan(&args, parts.turns.dry_run.most()).await {
         Ok(scan) => scan,
         Err(err) => return restic_error(&err.code, &err.text),
     };

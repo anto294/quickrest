@@ -517,6 +517,16 @@ pub fn outcome(op: &Value, names: &Names) -> String {
     shown
 }
 
+/// What a command of restic's said: the log of its operation, after the line with the command.
+pub fn said(op: &Value) -> String {
+    let log: Vec<String> = list(&op["log"]).iter().map(|line| clean(&plain(line))).collect();
+    let from = log
+        .iter()
+        .position(|line| line.starts_with("$ restic "))
+        .map_or(0, |at| at + 1);
+    log[from..].iter().fold(String::new(), |said, line| said + line + "\n")
+}
+
 /// The last lines of an operation's log, and how to read the rest.
 pub fn log_tail(op: &Value, most: usize) -> String {
     let log = list(&op["log"]);
@@ -1363,12 +1373,6 @@ pub fn saved(kind: Kind, one: &Value, changes: Option<&[String]>, tested: &Value
 
 /// Why a plan or a storage was not saved, and what to do about it from here.
 pub fn not_saved(data: &Value, names: &Names) -> String {
-    // The page asks the password for it: a command has none to give.
-    if data["error"] == "reauth_required" {
-        return "nothing was saved: this lets the retention remove snapshots that the plan keeps now. The page does \
-                it, after the password; so does a file of configuration as code: quickrest config apply"
-            .into();
-    }
     let mut why = error_text(data);
     let problems = list(&data["problems"]);
     let any = |code: &str| problems.iter().any(|problem| problem["code"] == code);
@@ -1414,18 +1418,12 @@ pub fn settings_saved(changes: &[String], sending: bool) -> String {
 
 /// Why the settings were not saved, and what to do about it from here.
 pub fn settings_not_saved(data: &Value) -> String {
-    // The page asks the password for it: a command has none to give.
-    if data["error"] == "reauth_required" {
-        return "nothing was saved: with a shorter delete_delay, snapshots are deleted with less time to keep them. The \
-                page does it, after the password; so does a file of configuration as code: quickrest config apply"
-            .into();
-    }
     error_text(data)
 }
 
 /// How to set the key of the backups, where there is none.
-const GLOBAL_KEY_HINT: &str = "\nThe backups are encrypted with it. Set it in the page (Settings, Keys), or here, once, from a\n\
-    file with global_key: in it: quickrest config apply FILE";
+const GLOBAL_KEY_HINT: &str = "\nThe backups are encrypted with it. To make one: quickrest change-key. To give yours, without a password,\n\
+    a file with global_key: in it: quickrest config apply FILE";
 
 /// What is said to who makes a plan and does not say where, with more than one storage or none.
 pub fn which_storage(names: &Names) -> String {
@@ -1532,12 +1530,18 @@ pub fn declared(status: &Value) -> String {
     }
 }
 
-/// What a restore into a new folder would write, and whether there is room.
+/// What a restore would write, and whether there is room: "~" before what it replaces, "-" before
+/// what it deletes.
 pub fn preview(seen: &Value) -> String {
     let changes = list(&seen["changes"]);
     let mut shown = String::new();
     for change in changes.iter().take(PREVIEW_SHOWN) {
-        let _ = writeln!(shown, "  {}", clean(&plain(&change["path"])));
+        let sign = match change["action"].as_str() {
+            Some("replace") => '~',
+            Some("delete") => '-',
+            _ => ' ',
+        };
+        let _ = writeln!(shown, "{sign} {}", clean(&plain(&change["path"])));
     }
     if seen["truncated"] == true || changes.len() > PREVIEW_SHOWN {
         let most = changes.len().min(PREVIEW_SHOWN).to_string();
@@ -1546,8 +1550,12 @@ pub fn preview(seen: &Value) -> String {
     if seen["partial"] == true {
         let _ = writeln!(shown, "{}", text("restore.preview_partial", &[]));
     }
+    for folder in list(&seen["spared"]) {
+        let _ = writeln!(shown, "! {} {}", clean(&plain(folder)), text("restore.preview_spared", &[]));
+    }
     // The folders above them are made too, and counted.
-    let files = seen["add"].as_u64().unwrap_or(0);
+    let count = |key: &str| seen[key].as_u64().unwrap_or(0);
+    let files = count("add") + count("replace") + count("delete");
     if files == 0 && seen["partial"] != true {
         let _ = writeln!(shown, "{}", text("restore.preview_nothing", &[]));
         return shown;
@@ -1559,6 +1567,11 @@ pub fn preview(seen: &Value) -> String {
         _ => "restore.preview_space",
     };
     let room = text(key, &[("size", size(bytes)), ("free", size(free))]);
+    if count("replace") + count("delete") > 0 {
+        let of = |key: &str| format!("{}: {}", text(&format!("restore.preview_{key}"), &[]), count(key));
+        let _ = writeln!(shown, "{}. {room}", ["add", "replace", "delete", "same"].map(of).join(", "));
+        return shown;
+    }
     let _ = writeln!(shown, "Files and folders: {files}. {room}");
     shown
 }
@@ -1668,4 +1681,309 @@ pub fn state_copied(made: &Value, copies: &Value) -> String {
         Some(dir) => format!("Copy made: {name}, in {}\n", clean(dir)),
         None => format!("Copy made: {name}\n"),
     }
+}
+
+// ---------------------------
+//   Coming back in, in words
+// ---------------------------
+/// What is said of the new password of the main account; made: the one made here, shown this once.
+pub fn password_reset(done: &Value, made: Option<&str>) -> String {
+    let name = clean(&plain(&done["username"]));
+    let mut told = match made {
+        Some(made) => format!(
+            "The new password of {name}: {made}\nIt is shown this once. Log in with it, then change it in Settings, Security.\n"
+        ),
+        None => format!("The password of {name} is changed.\n"),
+    };
+    if done["second_factor"] == true {
+        told.push_str("The code of the second factor is still asked. Without the phone: quickrest reset-2fa\n");
+    }
+    if done["local_login"] == false {
+        told.push_str(
+            "Passwords do not log in here now, only single sign-on does. To let them in, set WEBUI_LOCAL_LOGIN=true\n\
+             (in /etc/quickrest/env, or for the container) and restart QuickRest.\n",
+        );
+    }
+    told
+}
+
+/// Why the main account was not let back in.
+pub fn not_recovered(data: &Value) -> String {
+    match data["error"].as_str() {
+        Some("auth_from_env") => {
+            "the main account is set by WEBUI_USERNAME and WEBUI_PASSWORD (in /etc/quickrest/env, or for the \
+             container): change them there, then restart QuickRest"
+                .into()
+        }
+        Some("setup_required") => {
+            "there is no account yet: open the page and enter the setup code, which quickrest log --source gateway shows"
+                .into()
+        }
+        _ => error_text(data),
+    }
+}
+
+// ---------------------------
+//   What needed a password, in words
+// ---------------------------
+/// Why a person was not let through: wrong, not an admin, or waiting for another one.
+pub fn not_let_through(data: &Value) -> String {
+    let why = error_text(data);
+    if data["error"] != "approval_pending" {
+        return why;
+    }
+    format!(
+        "{why} It is request {}. Once it is approved, give the same command again within an hour.",
+        clean(&plain(&data["approval"]["id"]))
+    )
+}
+
+/// Snapshots whose deletion waits.
+pub fn delayed(data: &Value) -> String {
+    match data["delayed"].as_u64() {
+        Some(0) => "They wait to be deleted already: quickrest deletions\n".into(),
+        Some(count) => format!(
+            "{count} will be deleted after {}. To keep them until then: quickrest keep. Those that wait: quickrest deletions\n",
+            when(&data["due"])
+        ),
+        None => String::new(),
+    }
+}
+
+/// What a change of keys does, and the line that does it. words: the plan, as it was written.
+pub fn key_change(repo: Option<&str>, names: &Names, words: &[String]) -> String {
+    let (what, plan) = match repo {
+        Some(repo) => (
+            format!(
+                "this changes the key of the repository {:?}.",
+                clean(&names.name("repos", repo))
+            ),
+            words
+                .first()
+                .map(|word| format!(" {}", fields::quoted(word)))
+                .unwrap_or_default(),
+        ),
+        None => (text("key.change_danger", &[]), String::new()),
+    };
+    format!("{what}\nTo do it: quickrest change-key{plan} --yes, with the other options as they are")
+}
+
+/// What became of a change of keys: the new one when it was made, and each repository.
+pub fn key_changed(report: &Value, names: &Names) -> String {
+    if report["running"] == true {
+        return "It takes long, and goes on: quickrest operations shows when it ends. Then save the recovery kit again.\n"
+            .into();
+    }
+    let mut told = String::new();
+    if let Some(key) = report["key"].as_str() {
+        let _ = writeln!(told, "The new key: {}\n{}", clean(key), text("key.keep_it", &[]));
+    }
+    for one in list(&report["repos"]) {
+        let name = clean(&names.name("repos", &plain(&one["repo"])));
+        let code = one["code"].as_str().unwrap_or_default();
+        let why = |code: &str| text(&format!("error.{code}"), &[]);
+        let _ = match (one["ok"] == true, code) {
+            (true, "") => writeln!(told, "  {name}: changed"),
+            (true, code) => writeln!(told, "! {name}: {}", why(code)),
+            (false, code) => writeln!(told, "! {name}: it keeps the key it had. {}", why(code)),
+        };
+    }
+    told.push_str("Save the recovery kit, which holds it: quickrest recovery-kit FILE\n");
+    told
+}
+
+/// What came back with a state brought in.
+pub fn brought_back(done: &Value) -> String {
+    let count = |key: &str| text(&format!("count.{key}"), &[("count", plain(&done[key]))]);
+    let params = [
+        ("plans", count("plans")),
+        ("storages", count("storages")),
+        ("before", clean(&plain(&done["before"]))),
+    ];
+    let key = if done["before"].is_string() {
+        "selfbackup.brought_back"
+    } else {
+        "selfbackup.brought_back_broken"
+    };
+    format!("{}\n", text(key, &params))
+}
+
+// ---------------------------
+//   People and tokens in words
+// ---------------------------
+/// The roles of a list, as they are written.
+fn roles(of: &Value) -> String {
+    list(of).iter().map(plain).collect::<Vec<_>>().join(", ")
+}
+
+/// Who logs in.
+pub fn people(found: &Value) -> String {
+    let yes = |on: &Value| if *on == true { "yes" } else { "no" }.to_string();
+    let owner = &found["owner"];
+    let mut rows = vec![vec![
+        plain(&owner["name"]),
+        "admin (main account)".into(),
+        yes(&owner["totp"]),
+        NOTHING.into(),
+    ]];
+    rows.extend(list(&found["users"]).iter().map(|one| {
+        vec![
+            plain(&one["name"]),
+            roles(&one["roles"]),
+            yes(&one["totp"]),
+            when(&one["created"]),
+        ]
+    }));
+    let mut shown = table(&["NAME", "ROLES", "2FA", "ADDED"], &rows);
+    if found["broken"] == true {
+        let _ = writeln!(shown, "\n! {}", text("people.broken", &[]));
+    }
+    if found["local_login"] == false {
+        let _ = writeln!(shown, "\n! {}", text("error.local_login_off", &[]));
+    }
+    shown
+}
+
+/// The API tokens.
+pub fn tokens(found: &Value, names: &Names) -> String {
+    let rows: Vec<Vec<String>> = list(&found["tokens"])
+        .iter()
+        .map(|one| {
+            let plans = match one["plans"].as_array() {
+                Some(plans) => plans
+                    .iter()
+                    .map(|plan| names.plan_name(&plain(plan)))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                None => text("token.every_plan", &[]),
+            };
+            let ends = match (one["expired"] == true, one["expires"].is_null()) {
+                (true, _) => text("token.expired", &[]),
+                (false, true) => text("token.days_never", &[]),
+                (false, false) => when(&one["expires"]),
+            };
+            let used = if one["last_used"].is_null() {
+                text("token.never_used", &[])
+            } else {
+                when(&one["last_used"])
+            };
+            vec![
+                plain(&one["id"]),
+                plain(&one["name"]),
+                roles(&one["roles"]),
+                plans,
+                ends,
+                used,
+            ]
+        })
+        .collect();
+    let mut shown = if rows.is_empty() {
+        "There are no tokens.\n".to_string()
+    } else {
+        table(&["ID", "NAME", "ROLES", "PLANS", "ENDS", "LAST USED"], &rows)
+    };
+    if found["broken"] == true {
+        let _ = writeln!(shown, "\n! {}", text("token.broken", &[]));
+    }
+    shown
+}
+
+/// The requests for approval.
+pub fn approvals(found: &Value) -> String {
+    if found["enabled"] != true {
+        return "Four eyes are off: what needs the password of an admin needs no second one.\n".into();
+    }
+    let rows: Vec<Vec<String>> = list(&found["approvals"])
+        .iter()
+        .map(|one| {
+            let what = format!("{} {}", plain(&one["method"]), plain(&one["path"]));
+            vec![
+                plain(&one["id"]),
+                when(&one["asked_at"]),
+                plain(&one["asked_by"]),
+                plain(&one["status"]),
+                what,
+                plain(&one["reason"]),
+            ]
+        })
+        .collect();
+    if rows.is_empty() {
+        return "Nothing waits for an approval.\n".into();
+    }
+    table(&["ID", "ASKED", "BY", "STATUS", "WHAT", "WHY"], &rows)
+}
+
+/// A request just decided.
+pub fn decided(done: &Value) -> String {
+    let (method, path) = (clean(&plain(&done["method"])), clean(&plain(&done["path"])));
+    let by = clean(&plain(&done["asked_by"]));
+    match done["status"].as_str() {
+        Some("approved") => format!("Approved: {method} {path}. {by} can do it now, once, within an hour.\n"),
+        Some("denied") => format!("Denied: {method} {path}, asked by {by}.\n"),
+        _ => format!("Withdrawn: {method} {path}.\n"),
+    }
+}
+
+// ---------------------------
+//   A storage from the inside, in words
+// ---------------------------
+/// The folders of a storage.
+pub fn folders(found: &Value) -> String {
+    let mut shown = String::new();
+    for name in list(&found["folders"]) {
+        let _ = writeln!(shown, "{}/", clean(&plain(name)));
+    }
+    if found["repo"] == true {
+        shown.push_str("This folder is a restic repository: quickrest repository looks at it.\n");
+    } else if shown.is_empty() {
+        shown.push_str("There is no folder here.\n");
+    }
+    if found["truncated"] == true {
+        shown.push_str("There are more: only the first are shown.\n");
+    }
+    shown
+}
+
+/// What a repository holds, and the command that makes a plan of it.
+pub fn repository(found: &Value, storage: &str, path: &str) -> String {
+    let many = |key: &str| list(&found[key]).iter().map(plain).collect::<Vec<_>>();
+    let mut pairs = vec![("Snapshots".to_string(), plain(&found["snapshots"]))];
+    if found["snapshots"] != 0 {
+        pairs.push(("From".into(), when_text(&found["first"])));
+        pairs.push(("To".into(), when_text(&found["last"])));
+    }
+    for (title, key) in [("Made on", "hosts"), ("Folders", "paths"), ("Left out", "excludes")] {
+        if !many(key).is_empty() {
+            pairs.push((title.into(), many(key).join("\n")));
+        }
+    }
+    let mut words = vec![format!("storage={storage}"), format!("path={path}")];
+    words.extend(many("paths").iter().map(|one| format!("paths={one}")));
+    words.extend(many("excludes").iter().map(|one| format!("excludes={one}")));
+    let words: Vec<String> = words.iter().map(|word| clean(&fields::quoted(word))).collect();
+    let mut shown = facts(&pairs);
+    if found["config"] == true {
+        shown.push_str("It holds a configuration of QuickRest too: the page brings it back (Settings, Backup).\n");
+    }
+    let _ = writeln!(
+        shown,
+        "To make a plan of it, with its snapshots as they are:\n  quickrest add-plan NAME {} own_key=yes password=@FILE",
+        words.join(" ")
+    );
+    shown
+}
+
+/// Whether there is a newer release.
+pub fn update(found: &Value) -> String {
+    let current = clean(&plain(&found["current"]));
+    if found["newer"] != true {
+        return format!("QuickRest {current} is the latest release.\n");
+    }
+    let latest = clean(&plain(&found["latest"]["version"]));
+    let how = if found["can_install"] == true {
+        "To install it: quickrest install-update\n"
+    } else {
+        "How to install it: https://docs.drsprojects.app/quickrest/updates/\n"
+    };
+    format!("QuickRest {latest} is out; {current} runs here.\n{how}")
 }
