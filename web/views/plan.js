@@ -599,6 +599,7 @@ async function planPage(view, id, tab) {
       declaredPlan || !can("admin") ? null : plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
       plan.forget && !appendOnlyRepo(plan.id) ? [t("action.forget_now"), "history", () => queue(`/api/v1/plans/${plan.id}/forget`)] : null,
       advancedMode() && can("admin") ? [t("console.open"), "logs", () => resticConsole(plan)] : null,
+      can("admin") ? [t("action.duplicate"), "copy", () => duplicatePlan(plan)] : null,
       declaredPlan || !can("admin") ? null : [t("action.delete"), "trash", async () => {
         if (await deletePlan(plan)) go("plans");
       }, "danger"],

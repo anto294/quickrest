@@ -2240,6 +2240,87 @@ test("a count that is no longer waited for is given up, and one can be stopped",
   expect(asked).toBe(3);
 });
 
+test("a plan is duplicated with its choices, and without what is its own", async ({ page }) => {
+  // A plan with something in every field, paused, inside a folder of its storage and of its copy.
+  let original = null;
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.hooks = ["dump.sh"];
+    config.roots.backup.push("/home");
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+    config.plans.push({ ...config.plans[0], id: "otherpla", name: "documents 2", path: "other" });
+    original = Object.assign(config.plans[0], {
+      path: "family/Documents", own_key: true, compression: "max", pack_size: 64, excludes: ["*.iso"], iexcludes: ["*.bak"], exclude_caches: false, one_file_system: true, exclude_larger_than: "2G", tags: ["family"],
+      schedule: "15 4 * * 1", run_missed: false, resume: false, low_priority: true, start_delay: 15, rpo_hours: 48, retention: { ...config.plans[0].retention, keep_daily: 9, keep_yearly: 4 },
+      prune_schedule: "", prune_budget: 7, check_schedule: "0 6 2 * *", check_subset: "10%", verify_schedule: "", hooks: { before: "dump.sh", after: "", failure: "dump.sh", restore_before: "", restore_after: "" },
+      retries: 5, retry_delay: 30, enabled: false, healthcheck_set: true, problems: [{ field: "paths", code: "required" }],
+      replicas: [{ id: "copyone1", storage: "nasnasna", path: "copies/of/Documents", own_key: true }, { id: "copytwo2", storage: "nasnasna", path: "elsewhere", own_key: false }],
+    });
+    original = JSON.parse(JSON.stringify(original));
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "More", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
+  const view = page.locator("#view");
+  await expect(page.getByRole("heading", { name: "New plan", level: 1 })).toBeVisible();
+  await expect(view.locator(".plan-editor > .banner")).toHaveText("A new plan with the choices of Documents: change what differs, then save it. The snapshots of Documents stay with it, and this one starts from its first backup. It gets a key of its own, a new one. It has no address for outside monitoring: two plans would answer for one check.");
+  // The first number that is free, whatever the case; the folders beside the plan's own.
+  const name = page.locator('[data-field="name"] input');
+  await expect(name).toHaveValue("Documents 3");
+  await expect.poll(async () => (await outline(page)).Where).toBe("Local folder / family/Documents-3 | Copied to NAS, NAS");
+  // It is no plan that starts from nothing: no template takes its schedule away.
+  await expect(view.getByRole("group", { name: "Start from" })).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  // The folders follow the name until they are written.
+  await openList(view);
+  await name.fill("Papers");
+  await openPart(view, "Where");
+  const folders = view.getByLabel("Folder in the storage");
+  await expect(folders.nth(0)).toHaveValue("family/Papers");
+  await expect(folders.nth(1)).toHaveValue("copies/of/Papers");
+  await expect(folders.nth(2)).toHaveValue("Papers");
+  await folders.nth(1).fill("copies/mine");
+  await openList(view);
+  await name.fill("Old papers");
+  await openPart(view, "Where");
+  await expect(folders.nth(0)).toHaveValue("family/Old-papers");
+  await expect(folders.nth(1)).toHaveValue("copies/mine");
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  const [plan] = sent;
+  expect(plan.password).toMatch(/^[A-Za-z0-9]{32}$/);
+  expect(plan.replicas).toEqual([{ storage: "nasnasna", path: "copies/mine", own_key: true, password: expect.stringMatching(/^[A-Za-z0-9]{32}$/) }, { storage: "nasnasna", path: "Old-papers", own_key: false }]);
+  expect(plan.replicas[0].password).not.toBe(plan.password);
+  expect(plan).toMatchObject({ name: "Old papers", path: "family/Old-papers", enabled: true });
+  // Every other field as the plan has it, and none that only the page knows of.
+  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "name", "path", "password", "replicas", "enabled"];
+  const rest = (document) => Object.fromEntries(Object.entries(document).filter(([field]) => !own.includes(field)));
+  expect(rest(plan)).toEqual(rest(original));
+  const fields = await page.evaluate(() => Object.keys(newPlanDocument()));
+  expect(Object.keys(plan).filter((field) => !fields.includes(field))).toEqual(["password"]);
+
+  // Asked for once: a new plan starts from nothing again. From the list of the plans too.
+  await leaveHalfWritten(page, "/#/plans");
+  await page.goto("/#/plans/new");
+  await expect(name).toHaveValue("");
+  await expect(view.locator(".plan-editor > .banner")).toHaveCount(0);
+  await expect(view.getByRole("group", { name: "Start from" })).toBeVisible();
+  await page.goto("/#/plans");
+  const row = view.locator(".plan-row", { hasText: "documents 2" });
+  await row.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
+  await expect(name).toHaveValue("documents 3");
+});
+
 test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });

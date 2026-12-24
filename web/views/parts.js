@@ -310,7 +310,7 @@ function whatPart(draft, ctx) {
       } }, t(`plan.preset_${key}`), size ? el("span", { class: "chip-size", text: bytes(size) }) : null);
     }));
   };
-  const templates = ctx.fresh && PLAN_TEMPLATES.some(([, , values]) => values.paths.some(allowedPath)) ? templateChips(draft, () => {
+  const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some(([, , values]) => values.paths.some(allowedPath)) ? templateChips(draft, () => {
     synced();
     ctx.remake("when", "retention");
   }) : null;

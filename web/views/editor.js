@@ -94,6 +94,25 @@ function importedDocument(found) {
   return draft;
 }
 
+// A new plan's document with the choices of another plan. What is of that one alone stays with
+// it: its snapshots and its keys (a key of its own is a new one here), the address that its
+// monitoring watches, the password of its database, which the page never reads. Its folders are
+// beside the other's, by the new name: like (not sent) is the plan, within the folder over them.
+function duplicateDocument(plan) {
+  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set"];
+  const draft = Object.fromEntries(Object.entries(structuredClone(plan)).filter(([name]) => !own.includes(name)));
+  draft.name = nextName(plan.name);
+  draft.enabled = true;
+  draft.replicas = plan.replicas.map(({ storage, path, own_key }) => ({ storage, path, own_key }));
+  for (const place of [draft, ...draft.replicas]) {
+    Object.defineProperty(place, "within", { value: place.path.replace(/[^/]*$/, ""), enumerable: false });
+    place.path = folderByName(place, draft.name);
+    if (place.own_key) place.password = randomKey();
+  }
+  Object.defineProperty(draft, "like", { value: plan, enumerable: false });
+  return draft;
+}
+
 // The longest name of a plan.
 const PLAN_NAME_MAX = 80;
 
@@ -129,10 +148,21 @@ function proposedName(draft) {
     else name = second ? t("plan.name_and", { name: capital(first), other: second }) : capital(first);
   }
   name = name.slice(0, PLAN_NAME_MAX - 4).trim();
-  const taken = (text) => STATE.config.plans.some((plan) => plan.name.toLowerCase() === text.toLowerCase());
-  let free = name;
-  for (let n = 2; name && taken(free); n += 1) free = `${name} ${n}`;
-  return free;
+  return name && nameTaken(name) ? nextName(name) : name;
+}
+
+// Whether a plan has this name.
+function nameTaken(name) {
+  return STATE.config.plans.some((plan) => plan.name.toLowerCase() === name.toLowerCase());
+}
+
+// The first free name after this one: "Documents 2" after "Documents", then "Documents 3".
+function nextName(name) {
+  const [, base, last] = name.match(/^(.*\S) (\d{1,2})$/) || [null, name, "1"];
+  const start = base.slice(0, PLAN_NAME_MAX - 4).trim();
+  let n = Number(last) + 1;
+  while (nameTaken(`${start} ${n}`)) n += 1;
+  return `${start} ${n}`;
 }
 
 // A random key for a repository: 32 letters and digits from the browser's random source.
@@ -145,6 +175,12 @@ function randomKey() {
 // A plan's name made into a path inside a storage.
 function pathOfName(name) {
   return name.normalize("NFKD").replace(/[^\p{L}\p{N} _.-]/gu, "").trim().replace(/\s+/g, "-").replace(/^[.-]+/, "").slice(0, 60);
+}
+
+// The folder of a plan's repository, or of a copy of it, by the plan's name: inside the one that
+// a duplicate keeps to.
+function folderByName(place, name) {
+  return `${place.within || ""}${pathOfName(name)}`;
 }
 
 // ---------------------------
@@ -292,7 +328,7 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
     draft.name = name;
     if (!ctx.fresh) return;
     for (const place of [draft, ...draft.replicas]) {
-      if (!place.path || place.path === pathOfName(before)) place.path = pathOfName(name);
+      if (!place.path || place.path === folderByName(place, before)) place.path = folderByName(place, name);
     }
     nodes.where.placed();
   };
@@ -502,18 +538,34 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
 //   New plan
 // ---------------------------
 
-// The page of a new plan: from nothing, or from what the import page found.
+// A new plan with the choices of another one, to change what differs.
+function duplicatePlan(plan) {
+  STATE.planLike = plan.id;
+  go("plans/new");
+}
+
+// What a duplicate starts from, and what it does not take from its plan.
+function duplicateNotice(plan) {
+  return banner("info", [
+    t("duplicate.notice", { name: plan.name }),
+    plan.own_key || plan.replicas.some((replica) => replica.own_key) ? t("duplicate.new_key") : null,
+    plan.healthcheck_set ? t("duplicate.no_healthcheck") : null,
+    plan.db_password_set ? t("duplicate.no_db_password") : null,
+  ].filter(Boolean).join(" "));
+}
+
+// The page of a new plan: from nothing, from another plan, or from what the import page found.
 async function planEditorPage(view) {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
-  // What the import page found, or the storage a new plan was asked for on, is used once:
-  // going back to a new plan starts empty.
+  // What the import page found, the plan to make another one like, or the storage a new plan
+  // was asked for on, is used once: going back to a new plan starts empty.
   const { imported, planStorage } = STATE;
-  STATE.imported = null;
-  STATE.planStorage = "";
-  const draft = imported ? draftOf(importedDocument(imported)) : draftOf(newPlanDocument(planStorage), false);
+  const like = planOf(STATE.planLike);
+  Object.assign(STATE, { imported: null, planStorage: "", planLike: "" });
+  const draft = imported ? draftOf(importedDocument(imported)) : like ? draftOf(duplicateDocument(like)) : draftOf(newPlanDocument(planStorage), false);
   // Leaving it half written is asked about first.
   const page = guardForm(planEditor(draft, null, {
-    notice: imported ? banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) })) : null,
+    notice: imported ? banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) })) : like ? duplicateNotice(like) : null,
     done: async (plan, run) => {
       formSaved(page);
       await refresh();

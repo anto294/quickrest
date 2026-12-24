@@ -7,9 +7,10 @@
 //   Shared state
 // ---------------------------
 
-// What the views share: the configuration, the status, the dashboard, the route; imported and
-// planStorage are what the next new plan is made from (a repository found, a storage).
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, places: new Map(), timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), imported: null, planStorage: "", messages: [] };
+// What the views share: the configuration, the status, the dashboard, the route; imported,
+// planStorage and planLike are what the next new plan is made from (a repository found, a
+// storage, another plan).
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, places: new Map(), timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), imported: null, planStorage: "", planLike: "", messages: [] };
 // The views: route name -> render(view).
 const VIEWS = {};
 

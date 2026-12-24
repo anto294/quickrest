@@ -70,6 +70,21 @@ and waits for **Save the changes**:
 
 A retention that keeps fewer snapshots says how many go, and asks for the password.
 
+## Duplicate a plan
+
+**More → Duplicate**, on the plan's page or in its row of the list, opens a new plan with the
+choices of that one: change what differs, the folders for example, and save it. Its name has a
+number after it (`Documents 2`), and its folder in the storage is beside the other's; so are those
+of its copies.
+
+What is of the other plan alone stays with it: its snapshots (the new one starts from its first
+backup), a key of its own (the new plan gets a new one), the
+[address for outside monitoring](#outside-monitoring) and the password of a database, which the page
+never reads and asks for again. A duplicate of a paused plan is not paused.
+
+A plan that comes from [configuration as code](../admin/config-as-code.md) can be duplicated too:
+the new one is made in the page, and is not in the file.
+
 ## What: the sources
 
 **Back up from** one of three kinds:
@@ -292,6 +307,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Test a restore now | operator | a restore test |
 | Check now, Prune now, Measure now, Unlock | operator | that operation on a repository |
 | Pause / Resume | admin | turns the schedule off or on |
+| Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
 | Edit, Delete | admin | deleting the plan leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |
