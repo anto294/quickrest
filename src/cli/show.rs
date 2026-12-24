@@ -1422,8 +1422,8 @@ pub fn settings_not_saved(data: &Value) -> String {
 }
 
 /// How to set the key of the backups, where there is none.
-const GLOBAL_KEY_HINT: &str = "\nThe backups are encrypted with it. Set it in the page (Settings, Keys), or here, once, from a\n\
-    file with global_key: in it: quickrest config apply FILE";
+const GLOBAL_KEY_HINT: &str = "\nThe backups are encrypted with it. To make one: quickrest change-key. To give yours, without a password,\n\
+    a file with global_key: in it: quickrest config apply FILE";
 
 /// What is said to who makes a plan and does not say where, with more than one storage or none.
 pub fn which_storage(names: &Names) -> String {
@@ -1788,7 +1788,7 @@ pub fn key_changed(report: &Value, names: &Names) -> String {
             (false, code) => writeln!(told, "! {name}: it keeps the key it had. {}", why(code)),
         };
     }
-    told.push_str("Save the recovery kit again: quickrest recovery-kit FILE\n");
+    told.push_str("Save the recovery kit, which holds it: quickrest recovery-kit FILE\n");
     told
 }
 

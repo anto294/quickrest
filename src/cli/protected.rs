@@ -200,11 +200,18 @@ pub(super) async fn change_key(asked: &Asked, service: &Service, console: &mut C
         ),
         None => ("/api/v1/key".to_string(), json!({"new": given, "confirm": CHANGE_PHRASE})),
     };
-    if !asked.has(&YES) {
+    // The first one changes nothing that is there.
+    let first = repo.is_none() && names.config["settings"]["global_key_set"] != true;
+    if !first && !asked.has(&YES) {
         return Err(Halt::Usage(show::key_change(repo.as_deref(), &names, &asked.words)));
     }
     console.progress("Changing the key...");
-    let report = person::ask_for(asked, service, console, why(asked), "POST", &path, Some(&body)).await?;
+    let why = if first {
+        "This makes the key that the backups are encrypted with."
+    } else {
+        why(asked)
+    };
+    let report = person::ask_for(asked, service, console, why, "POST", &path, Some(&body)).await?;
     let failed = report["repos"]
         .as_array()
         .is_some_and(|all| all.iter().any(|one| one["ok"] != true));

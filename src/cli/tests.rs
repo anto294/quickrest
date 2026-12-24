@@ -2944,7 +2944,7 @@ async fn keys_and_state_with_a_password() {
     let (code, out, err) = ask(&["change-key", "Data", "--new", &new, "--yes"]).await;
     assert_eq!(code, EXIT_OK, "{out}{err}");
     assert!(
-        out.contains("  Data: changed\nSave the recovery kit again") && !out.contains("a key of its own"),
+        out.contains("  Data: changed\nSave the recovery kit, which holds it: ") && !out.contains("a key of its own"),
         "{out}"
     );
     assert_eq!(ask(&["key", "Data"]).await.1, "a key of its own, long\n");
@@ -2976,6 +2976,25 @@ async fn keys_and_state_with_a_password() {
     assert_ne!(saved().await, before);
     let (code, _, err) = bench.run(&["recovery-kit", "--saved", &bench.path("password")]).await;
     assert!(code == EXIT_FAILED && err.contains("is not a recovery kit"), "{err}");
+
+    // The first key changes nothing that is there: made without a second word, and shown once.
+    let other = Bench::new().await;
+    let _other_gateway = other.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    other.ok(&["delete-plan", "Data", "--yes"]).await;
+    other.core.parts.store.set_global_key("").await.unwrap();
+    let docs = format!("paths={}", other.path("data/docs"));
+    let (code, _, err) = other.run(&["add-plan", "New", &docs]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("To make one: quickrest change-key."),
+        "{err}"
+    );
+    let made = other.ok(&["change-key", "--password", &password]).await;
+    let key = made.lines().next().unwrap().strip_prefix("The new key: ").unwrap();
+    assert_eq!(other.core.parts.store.vault().global_password(), key);
+    other.ok(&["add-plan", "New", &docs]).await;
+    let (code, _, err) = other.run(&["change-key", "--password", &password]).await;
+    assert!(code == EXIT_USAGE && err.contains("re-keys every repository"), "{err}");
+    assert_eq!(other.core.parts.store.vault().global_password(), key);
 
     // The state: sealed in a file and brought in again, and from a copy.
     let sealed = bench.path("state.json");
