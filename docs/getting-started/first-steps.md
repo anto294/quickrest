@@ -73,16 +73,19 @@ Details, grades of each kind and limits: [Storages](../guide/storages.md).
 
 ## 6. Make a plan
 
-**Plans → New plan.** Start from a template (Home folders, Server settings, Services and
-apps, Docker volumes) or a blank plan, then go through the steps:
+**Plans → New plan.** The list says what the plan does, a line for each part; the part that is
+open is beside it (on a phone, one or the other). **Next** goes through them:
 
-1. **What**: folders and files, inside `BACKUP_ROOTS`. **Count what a backup would take**
-   shows the files and size before saving.
+1. **What**: folders and files, inside `BACKUP_ROOTS`, or start from a template (Home folders,
+   Server settings, Services and apps, Docker volumes). The page counts what a backup would take,
+   and says how much of it are caches, downloaded packages and the like: a click leaves them out.
 2. **Where**: the storage and the folder that will hold the plan's repository.
 3. **When**: for example every day at 02:00.
 4. **Retention**: a preset (Standard: 7 daily, 4 weekly, 12 monthly) and a timeline of what
    stays.
-5. **Summary**: read the sentence that says what the plan does, then **Save and back up now**.
+
+Only the first two are needed: the others start from good defaults. Read the list, then **Save
+and back up now**.
 
 Everything else (maintenance, retries, hooks, filters, copies to a second storage): see
 [Plans](../guide/plans.md).

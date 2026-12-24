@@ -2,8 +2,8 @@
 
 // The plans: one row each, with its state, what it backs up and where, its schedule, its
 // last and next run, the strip of its last runs and its size; actions to run it now, pause
-// it, edit or delete it. #/plans/new opens the editor in steps, #/plans/import the import of
-// a repository that is already there, #/plans/<id> the plan's page.
+// it, edit or delete it. #/plans/new opens the editor of a new one, #/plans/import the import
+// of a repository that is already there, #/plans/<id> the plan's page.
 
 // ---------------------------
 //   Pieces

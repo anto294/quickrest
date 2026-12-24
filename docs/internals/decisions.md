@@ -443,7 +443,17 @@ Words in a state's color take that color with a fifth of the text's in it (`--ok
 
 A state is never told by color alone: a failed square is striped and a warning dotted, a chip and a status have words, so a color-blind eye or a gray print reads them the same. The browser's tab says what one would come back for, a backup running (its percent) or how many plans fail, in its title and with a red dot on the icon, drawn in the page as an image of data, so a server need not serve it. The search remembers the last pages opened in the browser's own storage, names and addresses only, never a secret nor the result of a request; it is the browser's, not the server's, and goes with it. The same holds for compact rows and for the first steps set aside: a preference of one browser, not of the account. The page asked for before a login waits there, for the provider's round trip, only as an address of this site (`#/...`); anything else is dropped, so a login never leads elsewhere.
 
-Guidance shows only while it helps: the first steps go once done, and a part of the settings says in one line what it holds. What an action will do is said before it is done: a plan in one sentence at the end of the steps of a new one (before, it would say mostly defaults not chosen yet) and above the editor of a saved one, the snapshots a retention would remove while it is changed.
+Guidance shows only while it helps: the first steps go once done, and a part of the settings says in one line what it holds. What an action will do is said before it is done: what each part of a plan is, in the list beside its editor; the snapshots a retention would remove, while it is changed.
+
+## The plan editor is a list of parts, not steps
+
+A new plan was made in steps, with a summary at the end. Steps guide who starts, but they hide: on a phone they were numbers without a name, what the other steps held could be read only at the end, and whoever wanted the defaults had to go through all of them. A saved plan had the same sections as tabs, which did not say what was set in them either.
+
+The editor is now the list of the parts, each with what it is, and one part open beside it. The list is the summary, from the first moment; it is also where one goes from a part to another, and a part that misses something is marked in it. A new plan can be saved as soon as it says what to back up and where. The guidance stays: **Next** goes from part to part, and stops at one that misses something. A new plan and a saved one have the same editor, in the page or in the side panel; how it is laid out depends on the room it has (a container query), not on the screen: with little of it, it is the list or a part.
+
+A template used to make the document again, and what had been typed before choosing it, the name first of all, was lost. It is now a choice like the others: it adds its folders and patterns, and a second click takes away what it added. Its schedule and retention are proposed only while nobody has chosen others. The name is not asked: it follows what is backed up until somebody writes one.
+
+The folders of a new plan are counted by themselves, because whoever has just chosen them is about to back them up. Those of a saved plan are not: opening it to change its schedule must not walk a disk that sleeps, or a share that answers slowly. A count that nobody waits for any more (another page, other folders) is given up, and the server stops it.
 
 ## The page installs as an app, with no service worker
 
@@ -487,7 +497,7 @@ A repository at the top of its storage cannot be imported as it is: a plan's rep
 
 ## Dry run of a plan: restic's own scanner, in the engine
 
-Before a plan is saved, its What step can count what a backup would take: the files and their size in each folder, less what the filters leave out. The count has to be the backup's own, or it misleads: restic's patterns (`**`, a leading `!`, a leading `/`), `CACHEDIR.TAG`, the other filesystems and the size limit are too many rules to write a second time in Rust and keep in step with every restic release. A real `restic backup --dry-run` is exact but needs a repository, which a plan that is not saved does not have, and reads every file to tell what is new, which takes as long as a backup.
+Before a plan is saved, the editor counts what a backup would take: the files and their size in each folder, less what the filters leave out. The count has to be the backup's own, or it misleads: restic's patterns (`**`, a leading `!`, a leading `/`), `CACHEDIR.TAG`, the other filesystems and the size limit are too many rules to write a second time in Rust and keep in step with every restic release. A real `restic backup --dry-run` is exact but needs a repository, which a plan that is not saved does not have, and reads every file to tell what is new, which takes as long as a backup.
 
 So the engine has a third program besides restic and rclone, `quickrest-engine scan`: it reads the filter options with the code of `restic backup` itself and walks the folders with restic's scanner, the one that fills the progress bar of a backup. It opens no repository and reads no file, only names and sizes. The core gives the scan and the backup their filters from the same function, so the two cannot differ.
 

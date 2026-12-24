@@ -44,7 +44,7 @@ or in [docs/](docs/README.md). The copy of each release is kept at
 - **Storages**: local folders, USB disks, REST servers and every rclone backend (SFTP, S3, B2,
   Azure, Google Cloud Storage, Swift, WebDAV, SMB, cloud drives…), set up with a guided flow.
   A **green dot** marks what was tested successfully. → [Storages](docs/guide/storages.md)
-- **Plans** in clear steps, each with **its own restic repository**: what, where, when, how long
+- **Plans** at a glance, each with **its own restic repository**: what, where, when, how long
   to keep, with interactive schedules, visual retention, maintenance, and copies to other
   storages (3-2-1). → [Plans](docs/guide/plans.md), [Schedules and retention](docs/guide/schedules-and-retention.md)
 - **Back up anything**: folders of this machine, a folder of a cloud or a server (downloaded,
@@ -80,8 +80,8 @@ What is planned next is in the [roadmap](docs/project/roadmap.md).
     <td width="50%"><img src="img/screenshots/providers.png" alt="Adding a storage: the kinds to choose from, the most used first, with a search"><br><sub><b>Storages, guided</b>: a disk, a NAS, a server or one of rclone's 50+ providers, tested before it is saved.</sub></td>
   </tr>
   <tr>
-    <td><img src="img/screenshots/schedule.png" alt="The schedule of a new plan: every day at 03:00, with the next times it will run"><br><sub><b>Schedules you can read</b>: the next runs are shown as you choose; a cron expression only if you want one.</sub></td>
-    <td><img src="img/screenshots/retention.png" alt="The retention of a new plan: ready-made choices and a drawing of the snapshots that are kept over a year"><br><sub><b>Retention you can see</b>: which snapshots stay, drawn over time.</sub></td>
+    <td><img src="img/screenshots/schedule.png" alt="The editor of a new plan: the list of its parts, each with what it is, and beside it the schedule, every day at 03:00, with the next times it will run"><br><sub><b>Schedules you can read</b>: the next runs are shown as you choose; a cron expression only if you want one.</sub></td>
+    <td><img src="img/screenshots/retention.png" alt="The retention of a new plan, beside the list of its parts: ready-made choices and a drawing of the snapshots that are kept over a year"><br><sub><b>Retention you can see</b>: which snapshots stay, drawn over time.</sub></td>
   </tr>
   <tr>
     <td><img src="img/screenshots/restore.png" alt="The files of a snapshot, two of them chosen, to restore into a new folder, a folder chosen or where they were, to put back or to download"><br><sub><b>Browse and restore</b>: into a new folder, a folder you choose or back where the files were; or as a download.</sub></td>

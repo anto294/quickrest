@@ -83,10 +83,11 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `schedule.js` | The schedule picker and schedules in words |
 | `retention.js` | Retention presets, the simulation of what is kept, the timeline |
 | `sources.js` | The tree of folders and files a plan backs up, with its excludes |
+| `count.js` | What a backup of the folders being chosen would take, and how much of it are caches and the like |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |
 | `palette.js` | The search (Ctrl+K): every page, plan and storage, and the common actions |
-| `views/*.js` | One file per page: dashboard, plans, plan, editor, storages, activity, report, settings; and the lists of what waits: approvals, deletions |
+| `views/*.js` | One file per page: dashboard, plans, plan, editor (with `parts.js`, the parts of a plan in it), storages, activity, report, settings; and the lists of what waits: approvals, deletions |
 | `app.js` | Routes (`#/plans/<id>`), the sidebar, polling |
 | `login.js`, `https.js`, `sso-done.js` | Pages of their own: the login and the first setup, the move to HTTPS (`FORCE_HTTPS`), the end of a sign-in again at the provider |
 

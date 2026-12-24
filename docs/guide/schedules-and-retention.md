@@ -121,7 +121,7 @@ Counts go up to 100,000. A retention that is on must keep something (at least on
 
 ### What it would do
 
-The retention step draws a **timeline** of the snapshots kept per month with a daily backup,
+The **Retention** part of the editor draws a **timeline** of the snapshots kept per month with a daily backup,
 says how many stay and how old the oldest is, and, for an existing plan, what it would do to
 the snapshots there now: "N of M stay, K removed".
 

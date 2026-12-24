@@ -17,8 +17,14 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - People and tokens from the terminal: `quickrest people`, `add-person`, `change-person`, `delete-person`, `tokens`, `add-token`, `delete-token`, and with four eyes on `approvals`, `approve` and `deny`. A password or a token made there is shown once.
 - `quickrest folders` looks into a storage, `quickrest repository` at a repository that is there already, and says how to make a plan of it; `quickrest adopt` makes its snapshots the plan's. `quickrest check-update` asks for the latest release, `quickrest delete-operations` clears the history.
 - `POST /api/v1/plans/dry-run` can say how much some patterns match without leaving them out (`apart`), for each combination of the groups it is given: what leaving out any of them would save, in one count. See [API](docs/reference/api.md#plans).
+- A new plan says by itself how much its folders are, and how much of it are caches, downloaded packages, trash and the like: each click on what to leave out says at once what is left. It took a button at the bottom of the page.
 - `quickrest test PLAN --create` makes the repository of a plan when there is none there, as the button of the page does: one whose server was off when the plan was made, for example.
 - A file or a folder downloaded from a backup is written in the audit log: who took it, from where, which snapshot and which path. It is so in the page, through the API and with `quickrest cat`; until now a download left no trace. Everyone who can log in reads the log, and so the names of those files. See [Audit log](docs/guide/monitoring.md#audit-log).
+
+### Changed
+
+- **The plan editor is the list of the plan's parts, each with what it is now, and one part open beside it**, in place of the steps of a new plan and of the tabs of a saved one. A new plan can be saved as soon as it says what to back up and where: the rest starts from good defaults, and **Next** still leads through the parts. On a phone the folders to back up are on the first screen (they came after a screen and a half of other choices), and the whole plan fits in one. See [Plans](docs/guide/plans.md#create-a-plan).
+- The name of a new plan is proposed from what it backs up, until one is written. A template (**Start from**) adds its folders and what it leaves out to what is there, a second click takes them away, and more than one can be chosen.
 
 ### Fixed
 
@@ -26,7 +32,11 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A plan that could not be saved any more, because its hook was gone or its folder no longer in `BACKUP_ROOTS`, could not be paused either: it went on failing every night, and **Pause** answered with what was wrong with it.
 - In WebKit, the engine of Safari, the cursor of the login page went back to **Username** a moment after the page was ready, when it was reached from another page of the same tab. The first setup started from the username and not from its code, and a program that filled the form in at that moment wrote the password into the username's field. The page now puts the cursor in its place at once, and leaves it where it is put.
 - The page of the documentation on [configuration as code](docs/admin/config-as-code.md) said that a field left out of the file is as in the page's form. The schedules are not: without `schedule` a plan runs only when somebody runs it, and without `prune_schedule` and `check_schedule` its repository is never pruned nor checked. The example there left these two out. `quickrest config export` shows what each plan of yours has.
+- The name typed for a new plan, and the folders, were lost when a template was chosen after them.
+- In the editor of a plan, the folded parts of **Advanced** and the filters did not say that something was set in them: tags, commands, outside monitoring were found only by opening each one.
+- **New plan on it**, after a storage is added, made a plan on the first storage of the list, not on that one.
 - The count of what a backup would take counted twice the files of a folder that is inside another one of the plan, in the page and with `quickrest dry-run`.
+- A folder that is not allowed, or an exclusion that is not valid, is named in its error: with many of them in the list, one had to guess.
 - In the drawing of a retention, the dots of the snapshots kept ran under its line, over the dates.
 - In Chrome, the words of a side panel showed for a line under its buttons, at the foot of the screen.
 

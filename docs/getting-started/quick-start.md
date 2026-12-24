@@ -56,9 +56,9 @@ Only to try: choose **Local folder**, with `/srv/quickrest/repositories`.
 
 ## 5. Make a plan, and the first backup
 
-**Plans → New plan → Home folders** (or another of the templates, if your files are elsewhere),
-then **Next** until the end: the defaults are good. **Save and back up now** makes the first
-backup. From now on it runs by itself every night.
+**Plans → New plan → Home folders** (or, if your files are elsewhere, write their folders in
+**What to back up**). The page counts how much they are, and the rest starts from good defaults:
+**Save and back up now** makes the first backup. From now on it runs by itself every night.
 
 ## 6. Save the recovery kit
 

@@ -7,8 +7,9 @@
 //   Shared state
 // ---------------------------
 
-// What the views share: the configuration, the status, the dashboard, the route.
-const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, places: new Map(), timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), messages: [] };
+// What the views share: the configuration, the status, the dashboard, the route; imported and
+// planStorage are what the next new plan is made from (a repository found, a storage).
+const STATE = { config: null, status: null, auth: null, board: null, providers: null, brands: null, route: { name: "dashboard", id: "", tab: "" }, places: new Map(), timer: 0, stale: false, planFilter: { text: "", state: "", storage: "", tag: "", sort: "name" }, planChosen: new Set(), imported: null, planStorage: "", messages: [] };
 // The views: route name -> render(view).
 const VIEWS = {};
 
@@ -298,9 +299,10 @@ function percent(fraction) {
 // another admin's approval (approvals.js): then it is sent again once approved, and this
 // is its answer, marked as waited for. What proved the person the first time may be over by
 // then (a one-time code is used, a sign-in at the provider is no longer fresh): the wait asks
-// for it again and gives the new headers to send.
-async function api(method, path, body, headers = {}) {
-  const answer = await apiOnce(method, path, body, headers);
+// for it again and gives the new headers to send. signal (of an AbortController) gives the
+// request up: it then ends as one without an answer.
+async function api(method, path, body, headers = {}, signal = null) {
+  const answer = await apiOnce(method, path, body, headers, signal);
   if (answer.status === 403 && answer.data.error === "approval_pending" && answer.data.approval && typeof waitForApproval === "function") {
     const late = await waitForApproval(answer.data.approval, (fresh = {}) => apiOnce(method, path, body, { ...headers, ...fresh }), headers);
     return { ...late, waited: true };
@@ -312,8 +314,8 @@ async function api(method, path, body, headers = {}) {
 const NO_ANSWER = Object.freeze({ ok: false, status: 0, data: Object.freeze({ error: "network", problems: [] }) });
 
 // Call the API once: { ok, status, data }. A 401 means the session is over (sessionOver()).
-async function apiOnce(method, path, body, headers = {}) {
-  const options = { method, headers: { "X-Requested-With": "fetch", ...headers } };
+async function apiOnce(method, path, body, headers = {}, signal = null) {
+  const options = { method, signal, headers: { "X-Requested-With": "fetch", ...headers } };
   if (body !== undefined) {
     options.headers["Content-Type"] = "application/json";
     options.body = JSON.stringify(body);
@@ -545,9 +547,11 @@ function confirmDialog(title, text, confirmLabel, danger = false) {
   });
 }
 
-// Open the side panel with a title and a body; onclose runs when it closes.
-function openPanel(title, body, onclose) {
+// Open the side panel with a title and a body; onclose runs when it closes. wide: with room for
+// two columns, where the screen has it.
+function openPanel(title, body, onclose, wide = false) {
   const panel = document.getElementById("panel");
+  panel.classList.toggle("wide", wide);
   document.getElementById("panel-title").textContent = title;
   clear(document.getElementById("panel-body")).append(body);
   panel.onclose = onclose || null;
@@ -847,6 +851,14 @@ function segmented(values, value, onchange) {
   return box;
 }
 
+// The error of a field in words, with the folder or the pattern it is about: a list has many.
+function fieldError(problem) {
+  const params = problem.params || {};
+  const words = t(`error.${problem.code}`, params);
+  const about = params.path || params.pattern;
+  return about && !words.includes(about) ? `${words} (${about})` : words;
+}
+
 // Show the problems of an answer next to the fields named by data-field, the rest in box.
 function showProblems(root, data, box) {
   for (const node of root.querySelectorAll(".field-error")) node.textContent = "";
@@ -854,7 +866,7 @@ function showProblems(root, data, box) {
   for (const problem of data.problems || []) {
     const target = root.querySelector(`[data-field="${CSS.escape(problem.field)}"] .field-error`);
     if (target) {
-      target.textContent = t(`error.${problem.code}`, problem.params || {});
+      target.textContent = fieldError(problem);
       // A folded part with a problem in it opens, and so does a maintenance task's.
       for (let d = target.closest("details"); d; d = d.parentElement.closest("details")) d.open = true;
       const task = target.closest(".task-body");
@@ -871,6 +883,23 @@ function more(title, help, ...children) {
   return el("details", { class: "more" },
     el("summary", {}, el("span", { class: "more-title", text: title }), help ? el("span", { class: "muted small", text: help }) : null),
     el("div", { class: "stack" }, ...children));
+}
+
+// A folded part that says what is set in it, in the place of what it is for: closed, nobody
+// has to open it to know. now() gives the words, "" when nothing is set; redraw() writes them
+// again after a change made elsewhere.
+function moreSet(title, help, now, ...children) {
+  const node = more(title, help, ...children);
+  const line = node.querySelector(".more-title").nextElementSibling;
+  node.redraw = () => {
+    const words = now();
+    line.textContent = words || help;
+    line.classList.toggle("muted", !words);
+    line.classList.toggle("more-now", Boolean(words));
+  };
+  for (const kind of ["input", "change", "click"]) node.addEventListener(kind, () => requestAnimationFrame(node.redraw));
+  node.redraw();
+  return node;
 }
 
 // A field wrapper marked with the name of the document's field its problems come for.

@@ -34,14 +34,23 @@ test("a backup made in the page is restored from it", async ({ page }) => {
   await expect(added.getByRole("status")).toContainText("Connected");
   await added.getByRole("button", { name: "Done" }).click();
 
-  // A plan of the folder to back up, saved and run at once.
+  // A plan of the folder to back up: its name is proposed, and what a backup would take counted.
   await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  await folders.fill(path.join(root, "data", "docs"));
+  await expect(page.getByLabel("Name")).toHaveValue("Docs");
+  await expect(page.locator(".folder-count")).toContainText("A backup would take1 file, 31 B");
   await page.getByLabel("Name").fill("Documents");
-  await page.getByLabel("What to back up").fill(path.join(root, "data", "docs"));
-  await page.getByRole("button", { name: "Next" }).click();
+  await page.getByRole("button", { name: "Next: Where" }).click();
   await expect(page.getByRole("heading", { name: "Where", level: 2 })).toBeVisible();
+  await expect(page.getByLabel("Folder in the storage")).toHaveValue("Documents");
 
-  // No global key yet: set in the step itself, generated, without losing the plan written.
+  // No global key yet: the list says so, and a plan saved without one comes back here. It is set
+  // in the part itself, generated, without losing the plan written.
+  const plan = page.getByRole("region", { name: "The plan" });
+  await expect(plan.getByRole("button", { name: /^Where.*The encryption key is not set yet/s })).toBeVisible();
+  await page.getByRole("button", { name: "Next: When" }).click();
+  await expect(page.locator('[data-field="own_key"] .field-error')).toHaveText("No global encryption key is set.");
   await page.getByRole("button", { name: "Set the key" }).click();
   const keyDialog = page.getByRole("dialog");
   await keyDialog.getByLabel("Current password").fill("e2e-password-123");
@@ -51,12 +60,15 @@ test("a backup made in the page is restored from it", async ({ page }) => {
   await expect(shown.locator("input.key-shown")).not.toBeEmpty();
   await shown.getByRole("button", { name: "Close" }).last().click();
   await expect(page.getByRole("button", { name: "Set the key" })).toHaveCount(0);
+  await expect(plan.getByRole("button", { name: /^Where.*No copy elsewhere/s })).toBeVisible();
 
-  for (const step of ["When", "Retention", "Summary"]) {
-    await page.getByRole("button", { name: "Next" }).click();
-    await expect(page.getByRole("heading", { name: step, level: 2 })).toBeVisible();
+  for (const part of ["When", "Retention"]) {
+    await page.getByRole("button", { name: `Next: ${part}` }).click();
+    await expect(page.getByRole("heading", { name: part, level: 2 })).toBeVisible();
   }
-  await expect(page.getByText(/back up .*docs to Local folder/)).toBeVisible();
+  // The list says all of it; basic mode stops there.
+  await expect(page.getByRole("button", { name: /^Next/ })).toHaveCount(0);
+  for (const line of [/^What.*data\/docs.*1 file/s, /^Where.*Local folder \/ Documents/s, /^When.*Every day/s, /^Retention.*7 daily/s]) await expect(plan.getByRole("button", { name: line })).toBeVisible();
   await page.getByRole("button", { name: "Save and back up now" }).click();
 
   // The plan's page: the backup ends well and its snapshot is listed.

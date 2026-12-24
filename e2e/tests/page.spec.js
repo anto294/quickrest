@@ -120,6 +120,28 @@ function placeholders(page) {
   return page.evaluate(() => document.body.innerText.match(/\{[a-z_]+\}/g) || []);
 }
 
+/** The list of the parts of the plan editor, which a phone shows in place of the one that is open. */
+async function openList(editor) {
+  await expect(editor.locator(".editor-grid")).toBeVisible();
+  const back = editor.getByRole("button", { name: "The plan", exact: true });
+  if (await back.isVisible()) await back.click();
+}
+
+/** Open a part of the plan editor from the list of them. */
+async function openPart(editor, name) {
+  await openList(editor);
+  await editor.getByRole("button", { name: new RegExp(`^${name}\\b`) }).click();
+  await expect(editor.getByRole("heading", { name, level: 2, exact: true })).toBeVisible();
+}
+
+/** What the list of the plan editor says of its parts: { What: "…", Where: "…" }. */
+function outline(page) {
+  return page.locator(".outline-row").evaluateAll((rows) => Object.fromEntries(rows.map((row) => [
+    row.querySelector(".outline-name").firstChild.textContent,
+    [...row.querySelectorAll(".outline-now, small:not([hidden]), .badge:not([hidden])")].map((node) => node.textContent).join(" | ").replace(/\s/g, " "),
+  ])));
+}
+
 /** Open the page of the plan the "flow" tests made. */
 async function openPlan(page) {
   await page.goto("/#/plans");
@@ -275,7 +297,7 @@ test("a repository that answers at an address with many folders gets no warning"
   await page.getByText("Documents", { exact: true }).first().click();
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const editor = page.locator("#panel");
-  await editor.getByRole("tab", { name: "Where" }).click();
+  await openPart(editor, "Where");
   const folder = editor.getByLabel("Folder in the storage").first();
   await expect(folder).toHaveValue("home/docs");
   await expect(notice).toHaveCount(0);
@@ -1392,7 +1414,7 @@ test("a page left open does not undo what was changed elsewhere", async ({ page 
     now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso", "*.img"] });
     await panel.locator('[data-field="name"] input').fill("Documents of the old page");
     await panel.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(panel.locator(".error").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+    await expect(panel.getByRole("alert").filter({ hasText: "Changed elsewhere" })).toBeVisible();
     expect(await now()).toMatchObject({ name: "Documents", excludes: ["*.iso", "*.img"] });
     await panel.getByRole("button", { name: "Close" }).click();
     await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
@@ -1670,8 +1692,8 @@ test("a session that ends while something is written keeps it, and goes on after
   });
   await logIn(page);
   await page.goto("/#/plans/new");
-  const name = page.locator('[data-field="name"] input');
-  await name.fill("Half written");
+  const folders = page.getByLabel("What to back up");
+  await folders.fill("/srv/half-written");
   await page.context().clearCookies();
   const band = page.getByText(/^Your session is over/);
   await expect(band).toBeVisible();
@@ -1683,7 +1705,7 @@ test("a session that ends while something is written keeps it, and goes on after
   await page.request.post("/api/v1/login", { headers: { "X-Requested-With": "fetch" }, data: { username: "e2e", password: "e2e-password-123" } });
   await expect(page.locator("#toasts").getByText("You are logged in again")).toBeVisible();
   await expect(band).toHaveCount(0);
-  await expect(name).toHaveValue("Half written");
+  await expect(folders).toHaveValue("/srv/half-written");
   expect(asked).toBe(0);
   // With nothing written, the login comes by itself, as before.
   await page.evaluate(() => {
@@ -1799,32 +1821,42 @@ test("a request approved and not run yet can still be withdrawn, and its wait en
   await expect(dialog.getByRole("alert").filter({ hasText: "withdrawn" })).toBeVisible();
 });
 
-test("a new plan refused once still says what a step misses", async ({ page }) => {
+test("a new plan refused once still says what a part misses", async ({ page }) => {
   await page.route("**/api/v1/plans", (route) => (route.request().method() === "POST"
-    ? route.fulfill({ status: 400, json: { error: "invalid_document", problems: [{ field: "name", code: "required", params: {} }] } })
+    ? route.fulfill({ status: 400, json: { error: "invalid_config", problems: [{ field: "path", code: "repo_path_invalid", params: {} }] } })
     : route.fallback()));
   await logIn(page);
   await page.goto("/#/plans/new");
-  const name = page.locator('[data-field="name"] input');
-  await name.fill("Refused");
-  await page.locator('[data-field="paths"] textarea').fill("/srv/e2e");
-  const next = page.getByRole("button", { name: "Next" });
-  const save = page.getByRole("button", { name: "Save", exact: true });
+  const view = page.locator("#view");
+  const folders = page.getByLabel("What to back up");
+  const place = page.getByLabel("Folder in the storage");
   const missing = page.getByRole("alert").filter({ hasText: "Fill in what is marked before going on." });
-  await next.click();
-  await page.locator('[data-field="path"] input').fill("refused");
-  while (!(await save.isVisible())) await next.click();
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  // Saved with nothing in it: the part that misses something opens, and says it by the field.
+  await openList(view);
   await save.click();
-  // Back on the step of the problem; what is missing there is said again at the next try.
-  await expect(name).toBeVisible();
-  await name.fill("");
-  await next.click();
+  await expect(folders).toBeVisible();
   await expect(missing).toBeVisible();
-  await name.fill("Refused");
-  await next.click();
-  await page.locator('[data-field="path"] input').fill("");
-  await next.click();
+  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Tick at least one folder or file.");
+  await folders.fill(path.join(root, "data", "docs"));
+  await page.getByRole("button", { name: "Next: Where" }).click();
+  await expect(missing).toHaveCount(0);
+  await expect(place).toHaveValue("Docs");
+  await openList(view);
+  await save.click();
+  // Refused by the core: the part of the problem, with its words; what is missing there is said
+  // again at the next try.
+  await expect(place).toBeVisible();
+  await expect(page.locator('[data-field="path"] .field-error')).not.toBeEmpty();
+  await place.fill("");
+  await page.getByRole("button", { name: "Next: When" }).click();
   await expect(missing).toBeVisible();
+  await expect(place).toBeVisible();
+  await openList(view);
+  await save.click();
+  await expect(missing).toBeVisible();
+  await expect(place).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
 });
 
 test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {
@@ -2014,6 +2046,343 @@ test("one snapshot that waits to be deleted is not told as many", async ({ page 
   await expect(page.locator('[data-field="delete_delay"] option:checked')).toHaveText("1 day");
 });
 
+test("a new plan is saved as soon as it says what to back up, and nothing written is lost to a template", async ({ page }) => {
+  // The templates' folders are allowed here, and the server saves nothing.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/home", "/etc", "/srv", path.join(root, "data")];
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const folders = page.getByLabel("What to back up");
+  const name = page.locator('[data-field="name"] input');
+  const start = view.getByRole("group", { name: "Start from" });
+  await expect(folders).toBeVisible();
+  // The folders come first: no scrolling to them, on a phone either.
+  expect((await folders.boundingBox()).y).toBeLessThan(400);
+  expect(await outline(page)).toMatchObject({ What: "Choose what to back up", When: "Every day at 03:00 AM", Advanced: "The defaults" });
+  await folders.fill("/srv/photos");
+  await expect(name).toHaveValue("Photos");
+  // A template beside what is written, then another; each one goes as it came.
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/srv/photos\n/home");
+  await expect(name).toHaveValue("Photos and home");
+  await expect.poll(() => outline(page)).toMatchObject({ What: "/srv/photos, /home | 4 exclusions", Where: "Local folder / Photos-and-home | No copy elsewhere", When: "Every day at 02:00 AM" });
+  await start.getByRole("button", { name: "Server settings" }).click();
+  await expect(folders).toHaveValue("/srv/photos\n/home\n/etc");
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/srv/photos\n/etc");
+  await expect.poll(() => outline(page)).toMatchObject({ What: "/srv/photos, /etc", When: "Every day at 02:30 AM", Retention: "7 daily · 4 weekly · 12 monthly · 3 yearly" });
+  // One that this machine may not back up says why, and changes nothing.
+  await start.getByRole("button", { name: "Docker volumes" }).click({ force: true });
+  await expect(view.getByText("Docker volumes: Needs /var/lib/docker/volumes in BACKUP_ROOTS.")).toBeVisible();
+  await expect(folders).toHaveValue("/srv/photos\n/etc");
+  // A name, a schedule somebody chose: no template touches them any more. Emptied to write
+  // another one, the name stays empty; left empty, it is proposed again.
+  await openList(view);
+  await name.fill("");
+  await page.waitForTimeout(200);
+  await expect(name).toHaveValue("");
+  await name.press("Tab");
+  await expect(name).toHaveValue("Photos and etc");
+  await name.fill("The family archive");
+  await openPart(view, "When");
+  await view.getByRole("radio", { name: "Every week" }).click();
+  await openPart(view, "What");
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(name).toHaveValue("The family archive");
+  await expect.poll(() => outline(page)).toMatchObject({ Where: "Local folder / The-family-archive | No copy elsewhere", When: /^Every Monday/ });
+  expect(await overflows(page)).toEqual([]);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ name: "The family archive", path: "The-family-archive", paths: ["/srv/photos", "/etc", "/home"], schedule: "0 3 * * 1", retention: { keep_yearly: 0 } });
+  expect(Object.keys(sent[0]).filter((key) => ["named", "proposed", "brought", "from_storage"].includes(key))).toEqual([]);
+});
+
+test("the folders chosen are counted once, and each click on what is left out says what is left", async ({ page }) => {
+  const asked = [];
+  let answer = null;
+  await page.route("**/api/v1/plans/dry-run", (route) => {
+    asked.push(route.request().postDataJSON());
+    return route.fulfill(answer);
+  });
+  const GIB = 1024 ** 3;
+  const folder = (at, files, size, apart = []) => ({ path: at, files, dirs: 1, others: 0, bytes: size * GIB, apart: apart.map(([names, n, big]) => ({ names, files: n, bytes: big * GIB })) });
+  // A cache inside downloaded packages is of both: leaving out one of them takes it away, both once.
+  answer = { json: { files: 110, dirs: 2, others: 0, bytes: 30 * GIB, missing: ["/srv/gone"], errors: 0, unreadable: [], truncated: false,
+    folders: [folder("/srv/a", 100, 20, [[["caches"], 10, 4], [["caches", "packages"], 5, 2], [["packages"], 20, 6]]), folder("/srv/b", 10, 10)] } };
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  const box = page.locator(".folder-count");
+  await expect(folders).toBeVisible();
+  await expect(box).toBeHidden();
+  await folders.fill("/srv/a\n/srv/b\n/srv/gone");
+  await expect(box).toContainText("Counting the files…");
+  await expect(box.locator(".total")).toHaveText("A backup would take110 files, 30 GiB");
+  await expect(box.locator(".count-row")).toHaveText(["/srv/a100 files, 20 GiB", "/srv/b10 files, 10 GiB", /^A backup would take/]);
+  await expect(box.locator(".banner")).toContainText("/srv/gone");
+  const chip = (name) => page.getByRole("button", { name, exact: false }).and(page.locator(".chip"));
+  await expect(chip("Caches")).toHaveText("Caches6 GiB");
+  await expect(chip("Downloaded packages")).toHaveText("Downloaded packages8 GiB");
+  await expect(chip("Trash")).toHaveText("Trash");
+  // Each click only sums again: nothing more is asked.
+  await chip("Caches").click();
+  await expect(box.locator(".total")).toHaveText("A backup would take95 files, 24 GiB");
+  await chip("Downloaded packages").click();
+  await expect(box.locator(".total")).toHaveText("A backup would take75 files, 18 GiB");
+  await chip("Caches").click();
+  await expect(box.locator(".total")).toHaveText("A backup would take85 files, 22 GiB");
+  await expect.poll(async () => (await outline(page)).What).toBe("/srv/a, /srv/b and 1 more | 85 files, 22 GiB · 6 exclusions");
+  await page.waitForTimeout(1500);
+  expect(asked).toHaveLength(1);
+  expect(asked[0]).toMatchObject({ paths: ["/srv/a", "/srv/b", "/srv/gone"], excludes: [] });
+  expect(Object.keys(asked[0].apart)).toEqual(["caches", "packages", "trash", "temporary", "desktop"]);
+  expect(await overflows(page)).toEqual([]);
+  // A pattern of one's own changes the question; one that takes others back wants all of them.
+  await page.locator("summary", { hasText: "Filters" }).click();
+  const patterns = page.getByLabel("Leave out, by pattern", { exact: true });
+  await patterns.fill(`${await patterns.inputValue()}\n*.iso`);
+  await expect.poll(() => asked.length).toBe(2);
+  expect(asked[1]).toMatchObject({ excludes: ["*.iso"] });
+  await patterns.fill(`${await patterns.inputValue()}\n!keep.iso`);
+  await expect.poll(() => asked.length).toBe(3);
+  expect(asked[2].excludes).toHaveLength(8);
+  expect(asked[2].apart).toBeUndefined();
+  // What is wrong with a folder is said under the folders, and which one it is.
+  answer = { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } };
+  await folders.fill("/srv/a\n/opt/x");
+  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(box).toBeHidden();
+});
+
+test("a count that is no longer waited for is given up, and one can be stopped", async ({ page }) => {
+  // The server never answers: what is given up shows as a request that failed.
+  const given = [];
+  let asked = 0;
+  page.on("requestfailed", (request) => request.url().endsWith("/dry-run") && given.push(request.postDataJSON().paths));
+  await page.route("**/api/v1/plans/dry-run", () => {
+    asked += 1;
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  const box = page.locator(".folder-count");
+  await folders.fill("/srv/a");
+  await expect.poll(() => asked).toBe(1);
+  await folders.fill("/srv/b");
+  await expect.poll(() => given).toEqual([["/srv/a"]]);
+  await expect.poll(() => asked).toBe(2);
+  // Stopped by hand: it waits to be asked for.
+  await box.getByRole("button", { name: "Stop" }).click();
+  await expect.poll(() => given).toEqual([["/srv/a"], ["/srv/b"]]);
+  const again = box.getByRole("button", { name: "Count what a backup would take" });
+  await folders.fill("/srv/c");
+  await page.waitForTimeout(1800);
+  expect(asked).toBe(2);
+  await again.click();
+  await expect.poll(() => asked).toBe(3);
+  // Another page: nobody waits for it.
+  await page.evaluate(() => formSaved(document.querySelector("#view [data-dirty]")));
+  await page.goto("/#/plans");
+  await expect.poll(() => given).toEqual([["/srv/a"], ["/srv/b"], ["/srv/c"]]);
+  // Opening a plan to change it counts nothing by itself.
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  await openPart(page.locator("#panel"), "What");
+  await expect(page.locator("#panel").getByRole("button", { name: "Count what a backup would take" })).toBeVisible();
+  await page.waitForTimeout(1800);
+  expect(asked).toBe(3);
+});
+
+test("a new plan asked for on a storage goes to that storage", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "secondst", name: "The second one" });
+  });
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.evaluate(() => openPanel("New storage", savedStep({ storage: STATE.config.storages[1], tested: { state: "ok" } })));
+  await page.locator("#panel").getByRole("button", { name: "New plan on it" }).click();
+  await expect.poll(async () => (await outline(page)).Where).toContain("The second one / ");
+  // Once: the next one starts from the first storage, as ever.
+  await page.goto("/#/plans");
+  await page.goto("/#/plans/new");
+  await expect.poll(async () => (await outline(page)).Where).toContain("Local folder / ");
+});
+
+test("every part of the plan editor stays in the screen, in the page and in the panel", async ({ page }) => {
+  // All of it shown: every option, a long folder, two copies, the kinds of source.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.hooks = ["a-program-with-a-rather-long-name-to-run-before-the-backup.sh"];
+    config.roots.backup = ["/home", "/etc", LONG_ROOT];
+    config.storages.push({ ...config.storages[0], id: "cloudsto", name: "A cloud with a long name of its own", kind: "rclone", rclone_type: "s3" });
+    const copy = { storage: "cloudsto", path: "a/folder/with/a/rather/long/path/in/the/storage" };
+    Object.assign(config.plans[0], { paths: [LONG_ROOT, "/etc"], replicas: [{ id: "copyone1", ...copy }, { id: "copytwo2", ...copy }], tags: ["family"], hooks: { ...config.plans[0].hooks, before: config.hooks[0] } });
+  });
+  /** What sticks out of the editor on either side, but for what scrolls or is cut on purpose. */
+  const outside = (editor) => editor.evaluate((node) => [...node.querySelectorAll(".plan-outline, .plan-outline *, .plan-part, .plan-part *")].filter((one) => {
+    const [at, box] = [one.getBoundingClientRect(), one.closest(".plan-outline, .plan-part").getBoundingClientRect()];
+    return at.width && one.checkVisibility() && !one.closest(".visually-hidden, .toggle input, .timeline-strip") && (at.left < box.left - 5 || at.right > box.right + 5);
+  }).map((one) => `${one.tagName}.${one.className} of ${one.closest(".plan-part") ? "a part" : "the list"}`));
+  await logIn(page);
+  const { width, height } = page.viewportSize();
+  for (const where of ["page", "panel"]) {
+    if (where === "page") {
+      await page.goto("/#/plans/new");
+    } else {
+      await openPlan(page);
+      await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    }
+    const editor = page.locator(where === "page" ? "#view" : "#panel");
+    // The narrowest phone, or a window made smaller, besides the size of this project.
+    for (const wide of width < 640 ? [320, width] : [820, 1024, width]) {
+      await page.setViewportSize({ width: wide, height });
+      for (const name of ["What", "Where", "When", "Retention", "Maintenance", "Advanced"]) {
+        await openPart(editor, name);
+        expect(await overflows(page), `${name}, ${where}, ${wide}`).toEqual([]);
+        expect(await outside(editor), `${name}, ${where}, ${wide}`).toEqual([]);
+      }
+    }
+    await openPart(editor, "What");
+    for (const source of ["A storage", "A database", "This machine"]) {
+      await editor.getByRole("radio", { name: source, exact: true }).click();
+      expect(await outside(editor), `${source}, ${where}`).toEqual([]);
+    }
+    await openList(editor);
+    expect(await outside(editor), `the list, ${where}`).toEqual([]);
+    expect(await overflows(page), `the list, ${where}`).toEqual([]);
+    if (where === "page") await page.evaluate(() => formSaved(document.querySelector("#view .plan-editor")));
+  }
+});
+
+/** The words under root that stand out too little from what is behind them: less than 4.5 to 1. */
+function faintWords(page, root) {
+  return page.evaluate((selector) => {
+    const pen = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    const color = (css) => {
+      pen.clearRect(0, 0, 1, 1);
+      pen.fillStyle = css;
+      pen.fillRect(0, 0, 1, 1);
+      return [...pen.getImageData(0, 0, 1, 1).data];
+    };
+    const light = (rgb) => {
+      const [r, g, b] = rgb.map((value) => (value / 255 <= 0.03928 ? value / 255 / 12.92 : ((value / 255 + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const faint = [];
+    const box = document.querySelector(selector);
+    const words = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    while (words.nextNode()) {
+      const text = words.currentNode.textContent.trim();
+      const node = words.currentNode.parentElement;
+      if (!text || !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || node.closest(":disabled, [aria-disabled=true]")) continue;
+      let behind = node;
+      while (behind.parentElement && color(getComputedStyle(behind).backgroundColor)[3] < 255) behind = behind.parentElement;
+      const ground = color(getComputedStyle(behind).backgroundColor);
+      let whole = 1;
+      for (let up = node; up !== box; up = up.parentElement) whole *= Number(getComputedStyle(up).opacity);
+      const ink = color(getComputedStyle(node).color).map((value, i) => value * whole + ground[i] * (1 - whole));
+      const [high, low] = [light(ink.slice(0, 3)), light(ground.slice(0, 3))].sort((a, b) => b - a);
+      if ((high + 0.05) / (low + 0.05) < 4.5) faint.push(`${text.slice(0, 40)}: ${((high + 0.05) / (low + 0.05)).toFixed(2)}`);
+    }
+    return faint;
+  }, root);
+}
+
+test("every word of the plan editor reads on what is behind it", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/home", "/srv"];
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 9, bytes: 9e9, missing: ["/srv/gone"], errors: 0, unreadable: [], truncated: true,
+    folders: [{ path: "/home", files: 9, bytes: 9e9, apart: [{ names: ["caches"], files: 2, bytes: 5e9 }, { names: ["trash"], files: 2, bytes: 1e9 }] }] } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const words = async (root, when) => expect(await faintWords(page, root), when).toEqual([]);
+  // Nothing chosen, then saved so, then chosen and counted, with something left out.
+  await openList(view);
+  await words("#view", "nothing chosen");
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await words("#view", "what is missing");
+  await view.getByRole("button", { name: "Home folders" }).click();
+  await expect(view.locator(".folder-count .total")).toBeVisible();
+  await view.locator(".chip", { hasText: "Caches" }).click();
+  await expect(view.locator(".chip.on", { hasText: "Caches" })).toBeVisible();
+  // A button changes color in a moment: once it has.
+  await page.waitForTimeout(400);
+  for (const name of ["What", "Where", "When", "Retention", "Maintenance", "Advanced"]) {
+    await openPart(view, name);
+    await words("#view", name);
+  }
+  await page.evaluate(() => formSaved(document.querySelector("#view .plan-editor")));
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "Where");
+  await panel.getByLabel("Storage", { exact: true }).first().selectOption("nasnasna");
+  await openList(panel);
+  await expect(panel.locator(".outline-row .badge:not([hidden])")).toHaveText("Changed");
+  await words("#panel", "a part changed");
+});
+
+test("a part that basic mode leaves out is asked for: the list says where it is", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "basic";
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.evaluate(() => editPlanPanel(STATE.config.plans[0], "checks"));
+  const panel = page.locator("#panel");
+  await expect(panel.getByRole("button", { name: /^What/ })).toBeVisible();
+  await expect(panel.getByRole("button", { name: /^Maintenance/ })).toHaveCount(0);
+  await expect(panel.getByText("Maintenance, retries, hooks, tags and the rarer filters are in advanced mode")).toBeVisible();
+  // One that it has opens at once.
+  await page.evaluate(() => editPlanPanel(STATE.config.plans[0], "when"));
+  await expect(panel.getByRole("heading", { name: "When", level: 2 })).toBeVisible();
+  await expect(panel.getByRole("radio", { name: "Every day", exact: true })).toBeVisible();
+});
+
+test("the folded parts of a plan say what is set in them", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.hooks = ["dump.sh"];
+    Object.assign(config.plans[0], { tags: ["family", "yearly"], healthcheck_set: true, hooks: { ...config.plans[0].hooks, before: "dump.sh" }, excludes: ["*.iso", "**/.cache"], exclude_larger_than: "2G", pack_size: 0 });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await expect.poll(async () => (await outline(page)).Advanced).toBe("Outside monitoring, Commands before and after, Tags");
+  await openPart(panel, "Advanced");
+  const folded = (title) => panel.locator("summary", { hasText: title });
+  await expect(folded("Tags")).toHaveText("Tagsfamily, yearly");
+  await expect(folded("Outside monitoring")).toHaveText("Outside monitoringOn");
+  await expect(folded("Commands before and after")).toHaveText("Commands before and afterBefore the backup: dump.sh");
+  // Nothing set: what it is for. It follows what is chosen in it.
+  await expect(folded("Repository")).toHaveText("RepositoryHow restic writes the repository on the storage.");
+  await folded("Repository").click();
+  await panel.getByLabel("Pack size").selectOption("64");
+  await expect(folded("Repository")).toHaveText("Repositorypacks of 64 MiB");
+  await folded("Tags").click();
+  await panel.getByLabel("Tags", { exact: true }).fill("");
+  await expect(folded("Tags")).toHaveText("TagsLabels added to every snapshot of this plan.");
+  await openPart(panel, "What");
+  await expect(folded("Filters")).toHaveText("Filters2 patterns left out · nothing larger than 2G");
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
   // 40 daily snapshots; how many stay is what the engine itself answers for these policies
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
@@ -2026,7 +2395,7 @@ test("the retention says what restic would do to the snapshots there are", async
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const panel = page.locator("#panel");
-  await panel.getByRole("tab", { name: "Retention" }).click();
+  await openPart(panel, "Retention");
   const field = (name) => panel.locator(`[data-field="retention.${name}"] input`);
   const policies = [
     [{ keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, 12],
@@ -2225,7 +2594,7 @@ test("the saved password of the email, and a plan's health check, can be removed
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const editor = page.getByRole("dialog", { name: "Edit Documents" });
-  await editor.getByRole("tab", { name: "Advanced", exact: true }).click();
+  await openPart(editor, "Advanced");
   await editor.locator("summary", { hasText: "Outside monitoring" }).click();
   const health = editor.locator('[data-field="healthcheck_url"]');
   await health.getByRole("button", { name: "Remove the one saved" }).click();
@@ -2268,15 +2637,20 @@ test("the keyboard stays where it was: on the choice just made, and on what open
   await expect(editor).toBeHidden();
   await expect(edit).toBeFocused();
   await page.keyboard.press("Enter");
-  // Each is drawn again when it is used: a tab, what a schedule is made of, a day of the week.
-  const tab = (name) => editor.getByRole("tab", { name, exact: true });
+  // A part opened from the list has the keyboard: the next key goes into it.
+  const part = editor.getByRole("button", { name: /^When\b/ });
+  await part.focus();
+  await page.keyboard.press("Space");
+  await expect(editor.locator(".plan-part")).toBeFocused();
+  await expect(editor.getByRole("heading", { name: "When", level: 2 })).toBeVisible();
+  // Each is drawn again when it is used: what a schedule is made of, a day of the week.
   const kind = (name) => editor.getByRole("radio", { name, exact: true }).first();
   const tuesday = editor.getByRole("button", { name: "Tue", exact: true }).first();
-  for (const choice of [tab("When"), kind("Every month"), kind("Every week"), tuesday, kind("Every day")]) {
+  for (const choice of [kind("Every month"), kind("Every week"), tuesday, kind("Every day")]) {
     await choice.focus();
     await page.keyboard.press("Space");
     await expect(choice).toBeFocused();
-    expect(await choice.evaluate((node) => node.ariaSelected ?? node.ariaChecked ?? node.ariaPressed)).toBe("true");
+    expect(await choice.evaluate((node) => node.ariaChecked ?? node.ariaPressed)).toBe("true");
   }
   // The keys go on moving a list drawn again at each step (Safari opens its menu instead).
   const hour = editor.getByLabel("Hour", { exact: true }).first();
