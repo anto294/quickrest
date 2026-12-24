@@ -166,7 +166,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 |---|---|---|
 | `POST /api/v1/plans` | A | create a plan |
 | `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay) |
-| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
+| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
 | `POST /api/v1/plans/{plan}/forget` | O | apply the retention now |
 | `POST /api/v1/plans/{plan}/pause`, `POST …/resume` | A | pause it, let its schedule run again, whatever else is wrong with it: `{plan, changed, next}`, `next` when its schedule runs it (null for never) |

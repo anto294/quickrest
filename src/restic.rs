@@ -345,6 +345,9 @@ pub struct Counted {
     pub others: u64,
     /// The size of the files.
     pub bytes: u64,
+    /// The folder of the plan that this one is in, and that holds its files already, if any.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub inside: String,
     /// What of them the groups of patterns match, where the scan was given some.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub apart: Vec<Apart>,
@@ -1065,6 +1068,7 @@ impl Restic {
                         dirs: number("dirs"),
                         others: number("others"),
                         bytes: number("bytes"),
+                        inside: String::new(),
                         apart: data
                             .get("apart")
                             .and_then(|lines| serde_json::from_value(lines.clone()).ok())

@@ -1778,6 +1778,20 @@ async fn dry_run_of_a_plan() {
         found["folders"][1]["apart"],
         json!([{"names": ["temporary"], "files": 1, "bytes": 7}])
     );
+    // A folder inside another one, whichever comes first, is backed up once: so is it counted.
+    // One whose name only begins the same is another.
+    std::fs::create_dir_all(data.join("docs-old")).unwrap();
+    std::fs::write(data.join("docs-old/d.txt"), "1").unwrap();
+    let draft = json!({"paths": [at("docs/cache"), at("docs"), at("docs-old")]});
+    let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+    let found = parsed(&body);
+    assert_eq!(
+        (found["files"].clone(), found["bytes"].clone()),
+        (json!(3), json!(9)),
+        "{found}"
+    );
+    let inside: Vec<&Value> = found["folders"].as_array().unwrap().iter().map(|f| &f["inside"]).collect();
+    assert_eq!(inside, [&json!(at("docs")), &Value::Null, &Value::Null]);
     // Nothing was saved and no operation was started.
     assert!(core.parts.store.config().plans.is_empty());
     let (_, _, body) = call(socket, "GET", "/api/v1/operations", &[], "").await;

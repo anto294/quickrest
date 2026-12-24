@@ -22,7 +22,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// and filters alone are read (checked as a saved plan's are), nothing is saved and no
 /// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
 /// others, bytes}], missing: the folders that are not there, errors, unreadable: [{item,
-/// error}], truncated}.
+/// error}], truncated}. A folder that is in another one of the plan says so (inside) and is not
+/// counted twice in the total.
 ///
 /// apart ({name: [pattern, ...]}) leaves nothing out: each folder then also says how much of it
 /// the patterns of each name match (apart: [{names, files, bytes}], a file in one of them only),
@@ -68,11 +69,19 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
     );
     args.push("--".into());
     args.extend(present.iter().cloned());
-    let scan = match parts.restic.scan(&args, parts.turns.dry_run.most()).await {
+    let mut scan = match parts.restic.scan(&args, parts.turns.dry_run.most()).await {
         Ok(scan) => scan,
         Err(err) => return restic_error(&err.code, &err.text),
     };
-    let total = |of: fn(&crate::restic::Counted) -> u64| scan.folders.iter().map(of).sum::<u64>();
+    // A folder inside another one of the plan is in the count of that one already.
+    for index in 0..scan.folders.len() {
+        let here = std::path::Path::new(&scan.folders[index].path);
+        let outer = scan.folders.iter().map(|other| &other.path);
+        let inside = outer.filter(|other| **other != scan.folders[index].path && here.starts_with(other));
+        scan.folders[index].inside = inside.min_by_key(|other| other.len()).cloned().unwrap_or_default();
+    }
+    let outermost = || scan.folders.iter().filter(|folder| folder.inside.is_empty());
+    let total = |of: fn(&crate::restic::Counted) -> u64| outermost().map(of).sum::<u64>();
     let missing: Vec<&String> = sources.paths.iter().filter(|p| !present.contains(p)).collect();
     Json(json!({
         "files": total(|c| c.files),
