@@ -189,7 +189,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/ls?snapshot=&path=` | R | list a folder of a snapshot (404 `path_missing` when the snapshot does not hold the path, 400 `path_not_folder` when it is a file) |
 | `GET /api/v1/repos/{repo}/find?pattern=` | R | find files across snapshots |
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
-| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar` |
+| `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log |
 | `POST /api/v1/repos/{repo}/restore` | R, P when it writes over files | restore `paths` (1–100) of `snapshot`. `into`: `"new"` (the default; with `root`, `name`), `"folder"` (with `folder`, inside `RESTORE_INPLACE_ROOTS`) or `"in_place"`. `existing`: `keep` (the default), `newer`, `replace`, or `rollback` (in place only). `full_paths` (default `true`): `false` restores entries of one folder by name. In place: `backup_first`, and `keep_current` for one file |
 | `POST /api/v1/repos/{repo}/restore/preview` | R | what that restore would do, nothing written: `{"add", "replace", "delete", "same", "bytes", "free", "changes": [{"action", "path"}], "truncated", "partial", "spared"}`; `spared` lists the folders a rollback keeps though the snapshot does not hold them, since they hold files the plan leaves out (the operation's summary has the same list). One at a time (`409 preview_busy`), 90 seconds at most |
 | `GET /api/v1/restore/folders?path=` | R | the folders inside one of `RESTORE_INPLACE_ROOTS` (without `path`: the roots) |

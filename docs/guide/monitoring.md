@@ -67,7 +67,7 @@ advanced mode **Export CSV** saves every operation the filters let through, on a
 | Hooks | hook programs' output |
 | Notifications | notifications sent or failed |
 | Web server | the gateway: logins, refusals |
-| Audit: changes made | every change: who, what, from where |
+| Audit: who did what | every change, and every download from a backup: who, what, from where |
 
 **Activity → Calendar**: every scheduled run of the month, and the runs already made, as far
 back as the history goes. A day with many shows the failed ones first.
@@ -172,9 +172,19 @@ token reads `/metrics` and nothing else. The list of metrics and an alert exampl
 ## Audit log
 
 Every change (plans, storages, settings, keys, people, tokens, approvals), every login (good
-or not), every request refused by role, and every protected operation is written to the audit
-log with who, what and from which address. Read it in **Activity → Log**, source "Audit:
-changes made", or in the journal.
+or not), every request refused by role, every protected operation, and every file or folder
+downloaded from a backup is written to the audit log with who, what and from which address.
+Read it in **Activity → Log**, source "Audit: who did what", or in the journal.
+
+A download is written like this, as soon as its first bytes go, so one stopped halfway is there
+too. Opening folders and searching are not written: they show names, not contents.
+
+```text
+Download from snapshot 3fa9c1d2 of Documents by "anna" from "192.0.2.20": "/srv/documents/contract.pdf"
+```
+
+Everyone who can log in reads the log, viewers too: they see the names of the files that were
+downloaded, as they see those of a restore over files.
 
 To keep it outside this machine (a SIEM), set `AUDIT_SYSLOG`: every audit line is also sent
 to a syslog server in RFC 5424, over `udp://host:514`, `tcp://host:601` or

@@ -1209,6 +1209,10 @@ async fn a_file_to_standard_output() {
     let mut out = Vec::new();
     assert_eq!(cat(&["cat", "Data", &raw], &mut out, false).await, (EXIT_OK, String::new()));
     assert!(out == content);
+    // What is taken out of a backup is in the audit log, with the person who gave the command.
+    let taken =
+        format!("Download from the newest snapshot of Data by \"root (sudo, anna)\" from \"the command line\": {raw:?}");
+    assert!(bench.audit().contains(&taken), "{:?}", bench.audit());
     let mut out = Vec::new();
     let (code, err) = cat(&["cat", "Data", &raw], &mut out, true).await;
     assert!(code == EXIT_USAGE && out.is_empty() && err.contains("> FILE"), "{err}");
