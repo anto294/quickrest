@@ -103,7 +103,8 @@ and JSON exports carry the same figures (`GET /api/v1/report?days=N` too).
 
 **Notify**: on **Failures and warnings** (default), **Every operation**, or **Never**.
 **Send a test** checks the address, and says why when nothing could be sent. The address is kept
-with the secrets, never shown again.
+with the secrets, never shown again. From a terminal: `quickrest change-settings` and
+[`quickrest test-notification`](../reference/cli.md#settings-notifications-copies).
 
 Notification addresses may not be loopback, link-local, multicast or `0.0.0.0` addresses: a
 service on the same machine is reached by its LAN address or name, not `localhost`.

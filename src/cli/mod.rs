@@ -10,6 +10,7 @@
 
 mod fields;
 mod items;
+mod settings;
 mod show;
 mod table;
 #[cfg(test)]
@@ -393,16 +394,15 @@ fn who(env: &Env) -> String {
 // ---------------------------
 /// Run a command: its exit code.
 pub async fn run(arguments: &[String], service: &Service, console: &mut Console<'_>, stop: &CancellationToken) -> u8 {
-    // The one command here with a name of two words.
+    // A command with a name of two words ("config apply").
     let joined: Vec<String>;
-    let arguments = match arguments {
-        [first, second, rest @ ..] if format!("{first} {second}") == CONFIG_APPLY => {
-            joined = std::iter::once(CONFIG_APPLY.to_string())
-                .chain(rest.iter().cloned())
-                .collect();
+    let two = arguments.get(..2).map(|words| words.join(" "));
+    let arguments = match two.filter(|two| COMMANDS.iter().any(|command| command.name == two)) {
+        Some(name) => {
+            joined = std::iter::once(name).chain(arguments[2..].iter().cloned()).collect();
             joined.as_slice()
         }
-        _ => arguments,
+        None => arguments,
     };
     let first = arguments.first().map_or("", String::as_str);
     let asks_help = |argument: &String| argument == "--help" || argument == "-h";
@@ -630,6 +630,12 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::enabled(&answer));
             }
         }
+        "settings" => return settings::show_all(asked, service, console).await,
+        "change-settings" => return settings::change(asked, service, console, stop).await,
+        "test-notification" => return settings::test_notification(asked, service, console).await,
+        "config copies" => return settings::copies(asked, service, console).await,
+        "config copy" => return settings::copy(asked, service, console).await,
+        "dry-run" => return items::dry_run(asked, service, console).await,
         CONFIG_APPLY => return config_apply(asked, service, console, stop).await,
         "plan" => return items::one(Kind::Plan, asked, service, console).await,
         "storage" => return items::one(Kind::Storage, asked, service, console).await,

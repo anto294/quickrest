@@ -507,13 +507,25 @@ fn as_command(headers: &mut HeaderMap) {
 //   command_may
 // ---------------------------
 /// Whether a command may make a request that its roles do not allow (an administrator's): make,
-/// change and delete plans and storages, pause a plan and let it run again, and check and apply
-/// the configuration as code. One by one, so that a command does what quickrest has a word for,
-/// and no more. What the page asks the password for is refused all the same: a command has none.
+/// change and delete plans and storages, pause a plan and let it run again, count what a backup
+/// would hold, change the settings, send a test notification, list and make the copies of the
+/// state, and check and apply the configuration as code. One by one, so that a command does what
+/// quickrest has a word for, and no more. What the page asks the password for is refused all the same: a command has none.
 fn command_may(method: &Method, template: &str, path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or_default();
     match (method.as_str(), template) {
-        ("POST", DECLARED_APPLY_PATH | DECLARED_CHECK_PATH | "/api/v1/plans" | "/api/v1/storages")
+        (
+            "POST",
+            DECLARED_APPLY_PATH
+            | DECLARED_CHECK_PATH
+            | "/api/v1/plans"
+            | "/api/v1/storages"
+            | "/api/v1/plans/dry-run"
+            | "/api/v1/notify/test"
+            | "/api/v1/state/copies",
+        )
+        | ("GET", "/api/v1/state/copies")
+        | ("PUT", "/api/v1/settings")
         | ("PUT" | "DELETE", "/api/v1/plans/{plan}" | "/api/v1/storages/{storage}") => true,
         ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume"),
         _ => false,

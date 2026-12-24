@@ -36,12 +36,24 @@ The commands ask the service that runs on the machine, so they need it running, 
 | Command | Does |
 |---|---|
 | `quickrest backup PLAN` | backs up a plan now |
+| `quickrest dry-run PLAN [FIELD=VALUE...]` | counts what a backup would hold, without reading a file or saving anything |
 | `quickrest cancel ID` | stops an operation that is queued or runs |
 | `quickrest pause PLAN` | stops a plan's schedule, until `quickrest resume`. What runs now goes on, and `quickrest backup` still backs the plan up |
 | `quickrest resume PLAN` | lets the schedule of a paused plan run again, and says when it does |
 
 `pause` and `resume` do nothing, and exit with 0, for a plan that is paused already or was not. A
 plan that the configuration as code names is paused in the file (`enabled: false`).
+
+`dry-run` counts for a minute at most. With [fields](#plans-and-storages) written after the plan,
+it counts as if the plan had them, to try a folder or an exclusion before it is saved:
+
+```bash
+sudo quickrest dry-run Documents excludes+='*.iso'
+```
+
+It takes those that change what a backup holds: `paths`, `excludes`, `iexcludes`, `exclude_caches`,
+`exclude_larger_than`, `one_file_system`. The exit code is 3 when a folder is not there, when
+something cannot be read, and when the count was cut.
 
 ### Find and restore
 
@@ -136,6 +148,33 @@ password for it; the page does it, or a file with `quickrest config apply`. A pl
 that the file of `CONFIG_AS_CODE` names is changed in that file. A storage that plans use cannot be
 deleted.
 
+### Settings, notifications, copies
+
+| Command | Does |
+|---|---|
+| `quickrest settings` | shows the settings, a `FIELD=VALUE` a line. Of the secrets, only the names |
+| `quickrest change-settings FIELD=VALUE...` | changes the settings written, and nothing else |
+| `quickrest test-notification` | sends a test notification where the settings say; when it cannot, says why |
+| `quickrest config copies` | the [copies of QuickRest's own state](../admin/keys-and-recovery.md#copies-on-this-machine) on this machine |
+| `quickrest config copy` | makes one now: the configuration, the keys and the history |
+
+```bash
+sudo quickrest change-settings notify_format=ntfy notify_url=@/root/ntfy-address
+sudo quickrest test-notification
+sudo quickrest change-settings email_to+=anna@example.com notify_on=always
+```
+
+- **The fields** are written as [those of a plan](#plans-and-storages), and have the names of the
+  [configuration as code](../admin/config-as-code.md#the-file).
+- **`notify_url`** and **`email_password`** are secrets: `@FILE` or `@-`, never on the line of the
+  command. The address is the one of [the service](../guide/monitoring.md#notifications); for
+  Telegram, `https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT>`.
+- **`delete_delay`**, the hours a deletion waits, can be made longer. To make it shorter the page
+  asks the password; a file with `quickrest config apply` does it too.
+- A copy holds the keys: it stays in QuickRest's folder, where only root reads it. Bringing one
+  back and removing one are done in the page, with the password.
+- What stays in the page: the login, the people and their tokens, the keys, updates.
+
 ### Options of more than one command
 
 | Option | With | Does |
@@ -211,12 +250,17 @@ use [the metrics](integrations.md) or the notifications.
 ### What a command may not do
 
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
-command. Of what an administrator manages they do three things more: make, change and delete plans
-and storages, pause a plan and let it run again, and apply a file of configuration as code.
+command. Of what an administrator manages they do some things more, one by one: make, change and
+delete plans and storages, pause a plan and let it run again, count what a backup would hold,
+change the settings, send a test notification, make a copy of QuickRest's state, and apply a file
+of configuration as code.
+
 Whatever the page asks the password again for stays there: showing or changing keys, the recovery
-kit, deleting or unpinning snapshots, keeping fewer of them, restoring over files. What a command starts, stops, changes or takes out of a backup (`cat`) is in
-the audit log, with the user who gave it (with `sudo`, the one who used it) and `the command line`
-for the address.
+kit, deleting or unpinning snapshots, keeping fewer of them or for less time once they wait to be
+deleted, restoring over files, bringing back a copy of the state, installing an update.
+
+What a command starts, stops, changes or takes out of a backup (`cat`) is in the audit log, with
+the user who gave it (with `sudo`, the one who used it) and `the command line` for the address.
 
 ## Set up and update
 

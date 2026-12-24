@@ -808,12 +808,26 @@ async fn only_the_cores_user_and_never_an_administrator() {
         (HEADER_USER, "eve"),
     ];
     let restore = json!({"snapshot": "latest", "paths": ["/a"], "into": "folder", "folder": bench.path("inplace/x")});
+    let store = &bench.core.parts.store;
+    store.save_settings(&json!({"delete_delay": 48})).await.unwrap();
     let mut fewer = serde_json::to_value(bench.core.parts.store.config().plan(&bench.plan).unwrap()).unwrap();
     fewer["retention"]["keep_daily"] = json!(1);
     for (method, path, body, code) in [
         ("POST", "/api/v1/key/reveal", "{}".to_string(), "reauth_required"),
-        ("PUT", "/api/v1/settings", "{}".to_string(), "role_forbidden"),
-        ("POST", "/api/v1/plans/dry-run", "{}".to_string(), "role_forbidden"),
+        // The settings are a command's to change, but not to leave less time to keep a snapshot.
+        (
+            "PUT",
+            "/api/v1/settings",
+            json!({"delete_delay": 1}).to_string(),
+            "reauth_required",
+        ),
+        (
+            "POST",
+            "/api/v1/state/copies/state-20261211T001500Z/restore",
+            "{}".to_string(),
+            "reauth_required",
+        ),
+        ("POST", "/api/v1/update/install", "{}".to_string(), "reauth_required"),
         ("GET", "/api/v1/browse?path=/", String::new(), "role_forbidden"),
         (
             "POST",
@@ -2137,9 +2151,15 @@ fn the_documented_commands_are_taken() {
             continue;
         };
         let name = words.split(' ').next().unwrap_or_default();
-        let Some((verb, one)) = name.split_once('-').filter(|(_, one)| ["plan", "storage"].contains(one)) else {
-            continue;
+        // A dry run takes the fields of a plan, as change-plan does.
+        let (verb, one) = if name == "dry-run" {
+            ("dry", "plan")
+        } else {
+            name.split_once('-').unwrap_or_default()
         };
+        if !["plan", "storage", "settings"].contains(&one) {
+            continue;
+        }
         if !line.contains('=') && verb != "delete" || line.contains("FIELD") || line.contains("...") {
             continue;
         }
@@ -2149,9 +2169,13 @@ fn the_documented_commands_are_taken() {
             .unwrap();
         let words: Vec<String> = String::from_utf8(shell.stdout).unwrap().lines().map(String::from).collect();
         let asked = Asked::read(&words).unwrap_or_else(|why| panic!("{line}: {why}"));
-        let kind = if one == "plan" { Kind::Plan } else { Kind::Storage };
+        let (kind, from) = match one {
+            "plan" => (Kind::Plan, 1),
+            "storage" => (Kind::Storage, 1),
+            _ => (Kind::Settings, 0),
+        };
         if verb != "delete" {
-            let given = fields::read(kind, &asked.words[1..], &mut |_| Ok(key.clone()));
+            let given = fields::read(kind, &asked.words[from..], &mut |_| Ok(key.clone()));
             let given = given.unwrap_or_else(|why| panic!("{line}: {why}"));
             let mut document = match (kind, verb) {
                 (Kind::Plan, _) => {
@@ -2159,21 +2183,31 @@ fn the_documented_commands_are_taken() {
                 }
                 (Kind::Storage, "add") => json!({"name": asked.word(0)}),
                 (Kind::Storage, _) => json!({"name": asked.word(0), "kind": "rclone", "rclone_type": "b2"}),
+                (Kind::Settings, _) => serde_json::to_value(crate::config::Settings::default()).unwrap(),
             };
             // What they make is what the service takes, checked as it checks a save.
             fields::apply(kind, &mut document, &given, &names).unwrap_or_else(|why| panic!("{line}: {why}"));
             let problems = match kind {
                 Kind::Plan => crate::config::plan_from_json(&document, "bbbbbbbb", None, &storages, &[], None).err(),
                 Kind::Storage => crate::config::storage_from_json(&document, "aaaaaaaa", None).err(),
+                Kind::Settings => crate::config::settings_from_json(&document).err(),
             };
             assert_eq!(problems, None, "{line}");
         }
         seen.insert(name.to_string());
     }
     assert!(
-        ["add-plan", "add-storage", "change-plan", "change-storage", "delete-plan"]
-            .iter()
-            .all(|name| seen.contains(*name)),
+        [
+            "add-plan",
+            "add-storage",
+            "change-plan",
+            "change-storage",
+            "delete-plan",
+            "change-settings",
+            "dry-run"
+        ]
+        .iter()
+        .all(|name| seen.contains(*name)),
         "{seen:?}"
     );
 }
@@ -2185,6 +2219,7 @@ fn the_commands_it_names_are_its_own() {
         include_str!("mod.rs"),
         include_str!("show.rs"),
         include_str!("items.rs"),
+        include_str!("settings.rs"),
         include_str!("fields.rs"),
         include_str!("table.rs"),
         include_str!("../declared.rs"),
@@ -2219,4 +2254,310 @@ fn the_commands_it_names_are_its_own() {
         }
     }
     assert!(seen.len() > 12, "{seen:?}");
+}
+
+/// The settings seen and changed from the terminal: what is written changes, and nothing else.
+#[tokio::test]
+async fn the_settings_from_the_terminal() {
+    let bench = Bench::new().await;
+    let store = &bench.core.parts.store;
+    let shown = bench.ok(&["settings"]).await;
+    for line in [
+        "instance_name=\n",
+        "notify_on=failure\n",
+        "state_copies=14\n",
+        "summary_schedule='0 8 * * 1'\n",
+    ] {
+        assert!(shown.contains(line), "{shown}");
+    }
+    assert!(
+        !shown.contains("Set, and not shown") && !shown.contains("global_key"),
+        "{shown}"
+    );
+
+    // What is shown is what is taken: written back whole, it changes nothing.
+    let mut words = vec!["change-settings".to_string()];
+    let shell = std::process::Command::new("/bin/sh")
+        .args([
+            "-c",
+            &format!("printf '%s\\n' {}", shown.lines().collect::<Vec<_>>().join(" ")),
+        ])
+        .output()
+        .unwrap();
+    words.extend(String::from_utf8(shell.stdout).unwrap().lines().map(String::from));
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    assert!(words.len() > 15, "{words:?}");
+    let before = store.config().settings.clone();
+    assert_eq!(bench.ok(&words).await, "The settings are so already: nothing changed.\n");
+    assert_eq!(store.config().settings, before);
+
+    std::fs::write(bench.path("address"), "https://ntfy.example/hunter2\n").unwrap();
+    let address = format!("notify_url=@{}", bench.path("address"));
+    let changed = bench
+        .ok(&[
+            "change-settings",
+            "instance_name=Office",
+            "email_to=a@b.example",
+            "email_to=c@d.example",
+            &address,
+        ])
+        .await;
+    assert_eq!(
+        changed,
+        "~ email_to: (none) → a@b.example c@d.example\n~ instance_name: (none) → Office\n~ notify_url: changed\n\
+         The settings are changed. To try the notifications: quickrest test-notification\n"
+    );
+    assert_eq!(store.vault().notify_url(), "https://ntfy.example/hunter2");
+    let changed = bench
+        .ok(&["change-settings", "email_to-=a@b.example", "state_copies=3"])
+        .await;
+    assert!(
+        changed.contains("~ state_copies: 14 → 3\nThe settings are changed."),
+        "{changed}"
+    );
+    let changed = bench.ok(&["change-settings", "max_concurrent=2"]).await;
+    assert_eq!(changed, "~ max_concurrent: 4 → 2\nThe settings are changed.\n");
+    // The rest is as it was, the address too; and it is told as set, never shown.
+    let now = store.config().settings.clone();
+    let expected = crate::config::Settings {
+        instance_name: "Office".into(),
+        email_to: vec!["c@d.example".into()],
+        state_copies: 3,
+        max_concurrent: 2,
+        ..before
+    };
+    assert_eq!(now, expected);
+    assert_eq!(store.vault().notify_url(), "https://ntfy.example/hunter2");
+    let shown = bench.ok(&["settings"]).await;
+    assert!(shown.contains("\nSet, and not shown: notify_url\n"), "{shown}");
+    let json = bench.json(&["settings", "--json"]).await;
+    assert_eq!(
+        (&json["instance_name"], &json["notify_set"]),
+        (&json!("Office"), &json!(true))
+    );
+
+    // The address alone is a change too, though it is not one of the fields that are shown.
+    std::fs::write(bench.path("address"), "https://ntfy.example/hunter2-again").unwrap();
+    let changed = bench.ok(&["change-settings", &address]).await;
+    assert!(
+        changed.starts_with("~ notify_url: changed\nThe settings are changed."),
+        "{changed}"
+    );
+    assert_eq!(store.vault().notify_url(), "https://ntfy.example/hunter2-again");
+
+    // More time to keep a snapshot is theirs to give; less is the page's, which asks the password.
+    bench.ok(&["change-settings", "delete_delay=48"]).await;
+    for (words, code, says) in [
+        (
+            &["change-settings", "delete_delay=1"][..],
+            EXIT_FAILED,
+            "nothing was saved: with a shorter delete_delay",
+        ),
+        (
+            &["change-settings", "notify_on=maybe"],
+            EXIT_FAILED,
+            "It is one of: failure, always, never.",
+        ),
+        (
+            &["change-settings", "notify_url=https://ntfy.example/x"],
+            EXIT_USAGE,
+            "every user of this machine",
+        ),
+        (&["change-settings", "copies=1"], EXIT_USAGE, "is it state_copies?"),
+        (&["change-settings"], EXIT_USAGE, "usage: quickrest change-settings"),
+        (&["settings", "Office"], EXIT_USAGE, "usage: quickrest settings"),
+        // The same help for a plan.
+        (
+            &["change-plan", "Data", "compression=high"],
+            EXIT_FAILED,
+            "It is one of: auto, off, max.",
+        ),
+    ] {
+        let (ended, out, err) = bench.run(words).await;
+        assert_eq!((ended, out.as_str()), (code, ""), "{words:?}: {err}");
+        assert!(err.contains(says), "{words:?}: {err}");
+    }
+    assert_eq!(store.config().settings, crate::config::Settings { delete_delay: 48, ..now });
+    // A file does it, as is said: it is root's word.
+    let file = bench.configuration("less.yaml", "settings:\n  delete_delay: 1\n", true);
+    bench.ok(&["config", "apply", &file]).await;
+    assert_eq!(store.config().settings.delete_delay, 1);
+    let log = bench.core.parts.logs.since(0);
+    assert!(!log.iter().any(|line| line.text.contains("hunter2")));
+}
+
+/// Settings changed by somebody else between the two requests of a command keep both changes. And
+/// a test notification that was sent is told as sent.
+#[tokio::test]
+async fn settings_changed_meanwhile_are_kept() {
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::routing::{get, post, put};
+    for (always, code) in [(false, EXIT_OK), (true, EXIT_FAILED)] {
+        let sent: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let (seen, saved) = (Arc::clone(&sent), Arc::clone(&sent));
+        let config = move || async move {
+            let theirs = if seen.lock().unwrap().is_empty() { 4 } else { 9 };
+            Json(
+                json!({"settings": {"rev": theirs.to_string(), "max_concurrent": theirs, "instance_name": "", "notify_set": true}}),
+            )
+        };
+        let save = move |Json(body): Json<Value>| async move {
+            let mut sent = saved.lock().unwrap();
+            sent.push(body.clone());
+            if always || sent.len() == 1 {
+                return (StatusCode::CONFLICT, Json(json!({"error": "changed_elsewhere"})));
+            }
+            (StatusCode::OK, Json(body))
+        };
+        let router = axum::Router::new()
+            .route("/api/v1/config", get(config))
+            .route("/api/v1/settings", put(save))
+            .route("/api/v1/notify/test", post(|| async { Json(json!({"ok": true})) }));
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("made-up.sock");
+        let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let service = Service {
+            socket,
+            who: "root".into(),
+        };
+        let ask = async |words: &[&str]| {
+            let words: Vec<String> = words.iter().map(ToString::to_string).collect();
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let mut console = Console::new(&mut out, &mut err, false);
+            let code = run(&words, &service, &mut console, &CancellationToken::new()).await;
+            (code, String::from_utf8(out).unwrap(), String::from_utf8(err).unwrap())
+        };
+        let (ended, out, err) = ask(&["change-settings", "instance_name=Office"]).await;
+        assert_eq!(ended, code, "{out}{err}");
+        assert_eq!(err.contains("Changed elsewhere"), always, "{err}");
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                json!({"rev": "4", "max_concurrent": 4, "instance_name": "Office"}),
+                json!({"rev": "9", "max_concurrent": 9, "instance_name": "Office"})
+            ]
+        );
+        assert_eq!(
+            ask(&["test-notification"]).await,
+            (EXIT_OK, "Test notification sent.\n".into(), String::new())
+        );
+    }
+}
+
+/// A test notification that cannot be sent says why, and the copies of the state are made and listed.
+#[tokio::test]
+async fn a_notification_and_a_copy_from_the_terminal() {
+    let bench = Bench::new().await;
+    let (code, out, err) = bench.run(&["test-notification"]).await;
+    assert_eq!(
+        (code, out.as_str(), err.as_str()),
+        (EXIT_FAILED, "", "quickrest: No notification address is set.\n")
+    );
+    let settings = json!({"notify_format": "json", "notify_url": "https://name.invalid/hunter2"});
+    bench.core.parts.store.save_settings(&settings).await.unwrap();
+    let (code, _, err) = bench.run(&["test-notification"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(
+        err.starts_with("quickrest: The notification could not be sent. (name.invalid: ") && !err.contains("hunter2"),
+        "{err}"
+    );
+
+    assert_eq!(bench.ok(&["config", "copies"]).await, "No copy yet.\n");
+    let made = bench.ok(&["config", "copy"]).await;
+    let copies = bench.core.parts.store.copies();
+    let name = copies.list()[0]["name"].as_str().unwrap().to_string();
+    assert_eq!(made, format!("Copy made: {name}, in {}\n", copies.dir().display()));
+    let listed = bench.ok(&["config", "copies"]).await;
+    assert!(
+        listed.starts_with("NAME ") && listed.contains(&format!("\n{name}  ")),
+        "{listed}"
+    );
+    assert!(listed.contains("  Manual  1 plan, 1 storage, history  "), "{listed}");
+    assert!(
+        listed.ends_with(&format!("\n\nKept in {}\n", copies.dir().display())),
+        "{listed}"
+    );
+    // One that cannot be read says so, in its line.
+    std::fs::write(copies.dir().join(format!("{name}.json")), "{").unwrap();
+    let listed = bench.ok(&["config", "copies"]).await;
+    let error = copies.list()[0]["error"].as_str().unwrap().to_string();
+    assert!(listed.contains(&text(&format!("error.{error}"), &[])), "{listed}");
+    // The name alone is no command: it says which there are.
+    let (code, _, err) = bench.run(&["config"]).await;
+    assert!(
+        code == EXIT_USAGE && err.contains("usage: quickrest config copies") && err.contains("quickrest config apply"),
+        "{err}"
+    );
+}
+
+/// What a backup would hold is counted, as the plan is or with other folders and filters, and
+/// nothing is saved.
+#[tokio::test]
+async fn a_dry_run_from_the_terminal() {
+    let bench = Bench::new().await;
+    std::fs::write(bench.path("data/docs/b.iso"), "12345678").unwrap();
+    let before = bench.core.parts.store.config().plans.clone();
+    assert_eq!(bench.ok(&["dry-run", "Data"]).await, "A backup of Data: 2 files, 13 B\n");
+    let docs = bench.path("data/docs");
+    let (code, out, _) = bench
+        .run(&[
+            "dry-run",
+            "data",
+            "excludes+=*.iso",
+            &format!("paths={docs}"),
+            &format!("paths={docs}/gone"),
+        ])
+        .await;
+    assert_eq!(code, EXIT_WARNING);
+    assert_eq!(
+        out,
+        format!(
+            "A backup of Data: 1 file, 5 B\n! Not there now, a backup would leave them out: {docs}/gone\nNothing was saved. \
+             To keep it so: quickrest change-plan data 'excludes+=*.iso' paths={docs} paths={docs}/gone\n"
+        )
+    );
+    let photos = bench.path("data/photos");
+    std::fs::create_dir(&photos).unwrap();
+    let out = bench
+        .ok(&["dry-run", "Data", &format!("paths={docs}"), &format!("paths={photos}")])
+        .await;
+    assert!(
+        out.contains(&format!("  {docs}: ")) && out.contains(&format!("  {photos}: ")),
+        "{out}"
+    );
+    let json = bench.json(&["dry-run", "Data", "--json"]).await;
+    assert_eq!((&json["files"], &json["truncated"]), (&json!(2), &json!(false)));
+    for (words, code, says) in [
+        (
+            &["dry-run", "Data", "schedule=0 4 * * *"][..],
+            EXIT_USAGE,
+            "schedule does not change what a backup holds",
+        ),
+        (&["dry-run", "Data", "paths=/etc"], EXIT_FAILED, "\nBACKUP_ROOTS is /"),
+        (
+            &["dry-run", "Data", "excludes-=*.txt"],
+            EXIT_FAILED,
+            "excludes does not have \"*.txt\"",
+        ),
+        (&["dry-run", "Other"], EXIT_FAILED, "there is no plan \"Other\""),
+        (&["dry-run"], EXIT_USAGE, "usage: quickrest dry-run"),
+    ] {
+        let (ended, out, err) = bench.run(words).await;
+        assert_eq!((ended, out.as_str()), (code, ""), "{words:?}: {err}");
+        assert!(err.contains(says), "{words:?}: {err}");
+    }
+    assert_eq!(bench.core.parts.store.config().plans, before);
+
+    // Cut after its time, and what cannot be read: in words.
+    let counted = json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": true, "errors": 2,
+        "unreadable": [{"item": "/a\u{1b}b", "error": "permission denied"}]});
+    let told = show::dry_run("Data", &counted, None);
+    assert!(
+        told.starts_with("A backup of Data: At least 1 file, 5 B\n! The count was stopped")
+            && told.contains("\n! 2 items cannot be read"),
+        "{told}"
+    );
+    assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
 }
