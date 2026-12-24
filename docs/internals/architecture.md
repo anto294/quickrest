@@ -85,6 +85,7 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `retention.js` | Retention presets, the simulation of what is kept, the timeline |
 | `sources.js` | The tree of folders and files a plan backs up, with its excludes |
 | `count.js` | What a backup of the folders being chosen would take, and how much of it are caches and the like |
+| `places.js` | The storages to choose one from for a plan, what each shares with the files, the marks of the 3-2-1 rule, and what to warn of |
 | `changes.js` | What changes in a plan before it is saved, in words, with what comes of it |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |

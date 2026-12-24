@@ -77,7 +77,7 @@ function countTotal(data, chosen) {
 // answer comes, onproblems(answer) with one that says what is wrong with a field.
 //
 // update() follows the draft; size(preset) is how much of the folders a preset matches, in
-// bytes (null: not known); total() what a backup would take, in words ("": not known).
+// bytes (null: not known); bytes() what a backup would take (0: not known), total() in words.
 function folderCount(draft, auto, onchange, onproblems) {
   const node = el("div", { class: "folder-count", "aria-live": "polite" });
   // The answer there is and what it was asked for ("": nothing to count, null: not looked at
@@ -197,6 +197,7 @@ function folderCount(draft, auto, onchange, onproblems) {
       const parts = known().folders.filter((folder) => !folder.inside).flatMap((folder) => folder.apart || []);
       return parts.filter((part) => part.names.includes(preset)).reduce((n, part) => n + part.bytes, 0);
     },
+    bytes: () => (known() && countable() ? countTotal(known(), presetsOf(draft)).bytes : 0),
     total: () => {
       if (!known() || !countable()) return "";
       const total = countTotal(known(), presetsOf(draft));

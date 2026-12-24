@@ -921,6 +921,21 @@ function dot(tested) {
   return el("span", { class: `dot ${state}${tested && justNow(tested.at) ? " fresh" : ""}`, title, role: "img", "aria-label": title });
 }
 
+// The share of a disk used above which it is a warning, and an error.
+const DISK_WARN = 0.8;
+const DISK_BAD = 0.92;
+
+// The bar of how much of a disk is used, by its total and free bytes, and its tone: "ok", "warn"
+// or "bad". label: what it is of.
+function usedBar(total, free, label) {
+  const used = total ? (total - free) / total : 0;
+  const percent = Math.round(used * 100);
+  const tone = used >= DISK_BAD ? "bad" : used >= DISK_WARN ? "warn" : "ok";
+  const fill = el("i", { class: tone });
+  fill.style.width = `${percent}%`;
+  return { bar: el("span", { class: "meter", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(percent), "aria-label": label }, fill), tone };
+}
+
 // The values watched for a change, by key: the value shown last.
 const WATCHED = new Map();
 

@@ -79,7 +79,9 @@ open is beside it (on a phone, one or the other). **Next** goes through them:
 1. **What**: folders and files, inside `BACKUP_ROOTS`, or start from a template (Home folders,
    Server settings, Services and apps, Docker volumes). The page counts what a backup would take,
    and says how much of it are caches, downloaded packages and the like: a click leaves them out.
-2. **Where**: the storage and the folder that will hold the plan's repository.
+2. **Where**: the storage and the folder that will hold the plan's repository. The page
+   [says](../guide/plans.md#a-backup-on-the-disk-of-its-files) when the storage is on the disk of
+   the files: what breaks it takes both.
 3. **When**: for example every day at 02:00.
 4. **Retention**: a preset (Standard: 7 daily, 4 weekly, 12 monthly) and a timeline of what
    stays.

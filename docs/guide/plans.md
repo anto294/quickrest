@@ -135,7 +135,11 @@ since it walks whole folders as root. From a terminal:
 
 ## Where: storage, folder, key
 
-- **Storage**: where the repository goes. A storage must exist first.
+- **Storage**: where the repository goes. A storage must exist first. Each one says what helps to
+  choose: whether it works, how much is free in it when it can tell, whether it is off this
+  machine, whether its disk is plugged in, whether it is
+  [append-only](storages.md#append-only-storages-ransomware-protection). With more than eight,
+  **Find a storage** finds one by its name or its kind.
 - **Folder in the storage**: the folder that holds the plan's own repository, for example
   `documents`. If a repository is already there, it is used when the key opens it (see
   [Import](#import-an-existing-repository)). On a REST server the page warns when the
@@ -145,6 +149,34 @@ since it walks whole folders as root. From a terminal:
 
 If no global key is set yet, the editor says so and offers **Set the key** in place, or a key
 of the plan's own.
+
+When what was [counted](#dry-run-how-much-it-is) is more than what is free in the storage, the page
+says that it may not fit: for a new plan, and for one that moves to another storage.
+
+### A backup on the disk of its files
+
+A disk that breaks takes all it holds, and a backup on it goes with the files. The page marks the
+storages that would be lost together with them:
+
+| Mark | The storage is |
+|---|---|
+| Same disk as the files | on the disk that holds the folders, in the same partition or in another one |
+| Same disks as the files | on the same group of disks: a RAID, a ZFS pool, a btrfs of several disks |
+| Same server as the files | on the server that the folders are a share of (NFS, SMB, SSHFS) |
+| Same storage as the files | the one [the files come from](#a-folder-of-a-storage) |
+
+It says **some of the files** when only some of the folders are there, and which. While no other
+storage of the plan is elsewhere, a warning under the storages and in the list of the parts says
+what would be lost. It never stops you: a backup there still gives back a file deleted by mistake.
+[A copy](#copies-3-2-1) to a storage elsewhere is enough for the warning to go.
+
+QuickRest follows partitions, RAID, LVM, encrypted disks, btrfs and ZFS down to the disks under
+them, and knows a [USB disk](storages.md#usb-disks) also while it is unplugged. It says nothing when
+it cannot tell: folders joined in one (mergerfs), a server that runs on this very machine, two
+groups that have only some of their disks in common, the files of a database.
+
+**No mark means that nothing in common was found, not that the two are apart for sure**: in a
+virtual machine two disks may be files on the same one, and QuickRest does not see under them.
 
 ## When
 
@@ -234,6 +266,17 @@ copies). Each copy is a repository of its own, with the global key or a key of i
 plan's retention applies to each copy too, and pinned snapshots stay pinned in them. When the
 retention of the plan's own repository fails, the copies are made all the same; the operation
 then ends as failed, with the retention's error.
+
+Over the copies, three marks fill as you choose:
+
+| Mark | Is there when |
+|---|---|
+| 3 copies | the plan writes to two storages at least: the files are one of the three |
+| 2 different disks | every folder has a backup on [other disks than its own](#a-backup-on-the-disk-of-its-files); a question mark means that QuickRest cannot tell |
+| 1 off this machine | one of the storages, or the files themselves, are in a cloud, on a server that is not this machine itself, or in a folder that is a share of such a server |
+
+A NAS in the same room is off this machine, and a fire takes both: the best last copy is in another
+place.
 
 A copy to a USB disk that is away waits for the next time the disk is plugged in.
 

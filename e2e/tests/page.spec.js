@@ -127,11 +127,14 @@ async function openList(editor) {
   if (await back.isVisible()) await back.click();
 }
 
-/** Open a part of the plan editor from the list of them. */
+/** Open a part of the plan editor from the list of them. A page that has just come fades in, and
+ * a click on it in that moment is lost: it is made again, as a person does. */
 async function openPart(editor, name) {
   await openList(editor);
-  await editor.getByRole("button", { name: new RegExp(`^${name}\\b`) }).click();
-  await expect(editor.getByRole("heading", { name, level: 2, exact: true })).toBeVisible();
+  await expect(async () => {
+    await editor.getByRole("button", { name: new RegExp(`^${name}\\b`) }).click({ timeout: 5000 });
+    await expect(editor.getByRole("heading", { name, level: 2, exact: true })).toBeVisible({ timeout: 2000 });
+  }).toPass();
 }
 
 /** What the list of the plan editor says of its parts: { What: "…", Where: "…" }. */
@@ -284,8 +287,7 @@ test("a REST server's address with too many folders is said where the plan is wr
   await folder.fill("home/docs");
   await expect(notice).toBeVisible();
   // A local folder may be as deep as one likes.
-  const storage = editor.getByLabel("Storage", { exact: true }).first();
-  await storage.selectOption(await storage.locator("option", { hasText: "Local folder" }).getAttribute("value"));
+  await editor.getByRole("radio", { name: "Local folder", exact: true }).check();
   await expect(notice).toBeHidden();
 });
 
@@ -2289,6 +2291,284 @@ test("a new plan asked for on a storage goes to that storage", async ({ page }) 
   await expect.poll(async () => (await outline(page)).Where).toContain("Local folder / ");
 });
 
+/** Three storages to choose from, as the server would tell them: the disk of the test, a NAS, a
+ * small disk that is plugged in when needed, and those that more(config) adds; and what each
+ * shares with the files, as told(body) says by the name of the storage. What is asked is kept in
+ * the list returned. */
+async function threeStorages(page, told, more = () => {}) {
+  const GIB = 1024 ** 3;
+  const asked = [];
+  let ids = {};
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/srv"];
+    const [one] = config.storages;
+    config.storages = [
+      { ...one, name: "Backup disk", offsite: false },
+      { ...one, id: "nasnasna", name: "NAS", kind: "rest", location: "https://nas.example.com/", offsite: true, append_only: true, tested: { state: "failed", at: 1, code: "storage_auth" } },
+      { ...one, id: "usbusbus", name: "Disk in the drawer", disk_uuid: "1234-ABCD", offsite: false },
+    ];
+    more(config);
+    ids = Object.fromEntries(config.storages.map((storage) => [storage.name, storage.id]));
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.disks = { usbusbus: { present: false, since: 1, running: [], fstab: true } };
+  });
+  await answerWith(page, "/api/v1/dashboard*", (board) => {
+    const [own] = Object.keys(board.sizes);
+    board.space = { usbusbus: { total: 100 * GIB, free: 5 * GIB, at: 1 }, [own]: { total: 100 * GIB, free: 60 * GIB, at: 1 } };
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 10, dirs: 1, others: 0, bytes: 20 * GIB, missing: [], errors: 0, unreadable: [], truncated: false, folders: [{ path: "/srv/docs", files: 10, bytes: 20 * GIB, apart: [] }] } }));
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    const answer = await told(body);
+    if (!answer) return route.fulfill({ status: 500, json: { error: "internal_error" } });
+    const storages = Object.fromEntries(Object.entries(ids).map(([name, id]) => {
+      const [same = "unknown", folders = [], unknown = []] = answer[name] || [];
+      return [id, { same, folders, unknown }];
+    }));
+    return route.fulfill({ json: { offsite: Boolean(answer.offsite), storages } });
+  });
+  return asked;
+}
+
+test("a storage is chosen by what is told of it, and a backup that would be lost with its files is said", async ({ page }) => {
+  const asked = await threeStorages(page, () => ({ "Backup disk": ["disk", ["/srv/docs"]], NAS: ["none"], "Disk in the drawer": ["unknown"] }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const lost = view.getByText("The files and the backup are on the same disk: if it breaks, both are lost.");
+  const marks = view.locator(".rule-mark");
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await expect.poll(async () => (await outline(page)).Where).toBe("Backup disk / Docs | Same disk as the files | No copy elsewhere");
+  await openPart(view, "Where");
+  const row = (name) => view.locator(".storage-option", { has: page.getByRole("radio", { name, exact: true }) });
+  await expect(view.getByRole("radiogroup", { name: "Storage" }).getByRole("radio")).toHaveCount(3);
+  await expect(row("Backup disk")).toHaveText("Backup diskWorksLocal folder · on this machineSame disk as the files60 GiB free of 100 GiB");
+  await expect(row("NAS")).toHaveText("NASFailsREST server · off this machineAppend-only");
+  await expect(row("Disk in the drawer")).toHaveText("Disk in the drawerWorksUSB disk · on this machineNot plugged in5 GiB free of 100 GiB");
+  await expect(row("Backup disk").getByRole("radio")).toBeChecked();
+  // Read aloud: why it fails too.
+  await expect(row("NAS").getByRole("radio")).toHaveAccessibleDescription(/^Connection failed .* Fails REST server · off this machine Append-only$/);
+  await expect(lost).toBeVisible();
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Missing:2 different disks", "Missing:1 off this machine"]);
+  expect(await overflows(page)).toEqual([]);
+
+  // A copy elsewhere: the backup outlives the disk, and the rule is kept. What the storage
+  // shares with the files stays said beside it, and where the copy is chosen too.
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  await expect(lost).toBeHidden();
+  await expect(marks).toHaveText(["Done:3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  await expect(row("Backup disk")).toContainText("Same disk as the files");
+  await expect.poll(async () => (await outline(page)).Where).toBe("Backup disk / Docs | Copied to NAS");
+  const copy = view.locator(".replica").getByLabel("Storage", { exact: true });
+  await expect(copy.locator("option:checked")).toContainText("NAS");
+  await copy.selectOption({ index: 0 });
+  await expect(lost).toBeVisible();
+  await expect(view.locator(".replica ~ .warning:not([hidden])")).toHaveText("Same disk as the files.");
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Missing:2 different disks", "Missing:1 off this machine"]);
+  await view.locator(".replica").getByRole("button", { name: "Remove" }).click();
+
+  // The one elsewhere, then one whose disk nobody knows, and too small: said, and never refused.
+  await row("NAS").click();
+  await expect(lost).toBeHidden();
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  await row("Disk in the drawer").click();
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Not known:2 different disks", "Missing:1 off this machine"]);
+  await expect(view.getByText("The files are 20 GiB and Disk in the drawer has 5 GiB free: they may not fit, even compressed.")).toBeVisible();
+  await expect.poll(async () => (await outline(page)).Where).toBe("Disk in the drawer / Docs | It may not fit | No copy elsewhere");
+  expect(await overflows(page)).toEqual([]);
+  // The folders were asked about once: choosing asks nothing.
+  expect(asked).toEqual([{ paths: ["/srv/docs"] }]);
+});
+
+test("what a storage shares with the files follows the folders, and nothing is said when nobody can tell", async ({ page }) => {
+  let hold = null;
+  let failures = 1;
+  const asked = await threeStorages(page, async (body) => {
+    if (body.source) return { offsite: true, Cloud: ["storage"], NAS: ["none"], "Backup disk": ["none"] };
+    if (body.paths.includes("/srv/slow")) await hold;
+    if (body.paths.includes("/srv/broken") && failures > 0) {
+      failures -= 1;
+      return null;
+    }
+    const gone = body.paths.filter((path) => path === "/srv/gone");
+    const none = gone.length ? "unknown" : "none";
+    return { "Backup disk": body.paths.includes("/srv/docs") ? ["disks", ["/srv/docs"], gone] : [none, [], gone], NAS: body.paths.includes("/srv/nas") ? ["server", ["/srv/nas"], gone] : [none, [], gone] };
+  }, (config) => {
+    config.storages.push({ ...config.storages[0], id: "cloudsto", name: "Cloud", kind: "rclone", rclone_type: "drive", offsite: true });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const folders = page.getByLabel("What to back up");
+  const where = () => outline(page).then((now) => now.Where);
+  // Two folders, one of them there: which one is said.
+  await folders.fill("/srv/docs\n/srv/nas");
+  await expect.poll(where).toBe("Backup disk / Docs-and-nas | Same disks as some of the files | No copy elsewhere");
+  await openPart(view, "Where");
+  await expect(view.getByText("/srv/docs and the backup are on the same disks: if they are lost, so is the backup.")).toBeVisible();
+  // Each of the two storages has something in common with a folder: neither folder with both.
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  await expect(view.locator(".banner.warning")).toBeHidden();
+  await expect(view.locator(".replica ~ .warning:not([hidden])")).toHaveText("Same server as some of the files.");
+  await expect.poll(where).toBe("Backup disk / Docs-and-nas | Copied to NAS");
+  await expect(view.locator(".rule-mark")).toHaveText(["Done:3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  await view.locator(".replica").getByRole("button", { name: "Remove" }).click();
+  // One of which nobody can tell: it says nothing of the other, that has its backup elsewhere.
+  await openPart(view, "What");
+  await folders.fill("/srv/docs\n/srv/gone");
+  await openPart(view, "Where");
+  await view.getByRole("radio", { name: "NAS", exact: true }).check();
+  await expect(view.locator(".rule-mark").nth(1)).toHaveText("Not known:2 different disks");
+  await expect(view.locator(".banner.warning")).toBeHidden();
+  await view.getByRole("radio", { name: "Backup disk", exact: true }).check();
+  await expect(view.locator(".rule-mark").nth(1)).toHaveText("Missing:2 different disks");
+  await expect(view.getByText("/srv/docs and the backup are on the same disks")).toBeVisible();
+  asked.length = 0;
+  // An answer that comes late, for folders that are others by then, is not taken.
+  await openPart(view, "What");
+  let release = () => {};
+  hold = new Promise((resolve) => (release = resolve));
+  await folders.fill("/srv/docs\n/srv/slow");
+  await expect.poll(() => asked.length).toBe(1);
+  await folders.fill("/srv/photos");
+  await expect.poll(() => asked.length).toBe(2);
+  await expect.poll(where).toBe("Backup disk / Photos | No copy elsewhere");
+  release();
+  await page.waitForTimeout(400);
+  expect(await where()).toBe("Backup disk / Photos | No copy elsewhere");
+  // Written without a pause, it is asked once. An answer that fails is asked again at the next
+  // change, whatever that is, and once it came no more.
+  await folders.fill("");
+  await folders.pressSequentially("/srv/broken", { delay: 20 });
+  await expect.poll(() => asked.length).toBe(3);
+  expect(asked[2]).toEqual({ paths: ["/srv/broken"] });
+  await openPart(view, "Where");
+  await expect.poll(() => asked.length).toBe(4);
+  await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Missing:1 off this machine"]);
+  await page.waitForTimeout(700);
+  expect(asked).toHaveLength(4);
+  // A database of this machine is apart from what is off it, whichever disks it is on.
+  await openPart(view, "What");
+  await view.getByRole("radio", { name: "A database", exact: true }).click();
+  await openPart(view, "Where");
+  await view.getByRole("radio", { name: "NAS", exact: true }).check();
+  await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  // The files of a storage: their copy on this machine is away from them.
+  await openPart(view, "What");
+  await view.getByRole("radio", { name: "A storage", exact: true }).click();
+  await expect.poll(() => asked.at(-1)).toEqual({ source: "cloudsto" });
+  await openPart(view, "Where");
+  await view.getByRole("radio", { name: "Cloud", exact: true }).check();
+  await expect.poll(where).toContain("Same storage as the files");
+  await expect(view.getByText("The files and the backup are in the same storage: if it is lost, both are.")).toBeVisible();
+  await expect(view.locator(".storage-option", { hasText: "Cloud" })).toHaveText("CloudWorksGoogle Drive · off this machineSame storage as the files");
+  await view.getByRole("radio", { name: "Backup disk", exact: true }).check();
+  await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+});
+
+test("a saved plan may not fit only where it goes to, and so its copies", async ({ page }) => {
+  // On the small disk since ever, and copied there too: what it holds is there already.
+  await threeStorages(page, () => ({ "Backup disk": ["none"], NAS: ["none"], "Disk in the drawer": ["none"] }), (config) => {
+    Object.assign(config.plans[0], { storage: "usbusbus", replicas: [{ id: "copyone1", storage: "usbusbus", path: "copy", own_key: false }] });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "What");
+  await panel.getByRole("button", { name: "Count what a backup would take" }).click();
+  await expect(panel.locator(".folder-count .total")).toBeVisible();
+  await openPart(panel, "Where");
+  const tight = panel.getByText(/they may not fit/);
+  await expect(panel.locator(".rule-mark").nth(1)).toHaveText("Done:2 different disks");
+  await expect(tight).toHaveCount(0);
+  expect((await outline(page)).Where).toBe("Disk in the drawer / Documents | Copied to Disk in the drawer");
+  // A copy that starts there comes whole, as a plan that moves there.
+  await panel.getByRole("button", { name: "Add a copy" }).click();
+  await expect(tight).toHaveCount(0);
+  await panel.locator(".replica").nth(1).getByLabel("Storage", { exact: true }).selectOption("usbusbus");
+  await expect(tight).toHaveCount(1);
+  await panel.locator(".replica").nth(1).getByRole("button", { name: "Remove" }).click();
+  await panel.getByRole("radio", { name: "Backup disk", exact: true }).check();
+  await expect(tight).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("the plan of this test is on the disk of its files, and the service says so", async ({ page }) => {
+  // Nothing is made up here: its folder and its storage are in the same folder of this machine.
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await expect.poll(async () => (await outline(page)).Where).toMatch(/^Local folder \/ Documents \| Same disks? as the files \| No copy elsewhere$/);
+  await openPart(panel, "Where");
+  await expect(panel.locator(".banner.warning", { hasText: /The files and the backup are on the same disk/ })).toBeVisible();
+  // To know it is no change to the plan.
+  await expect(panel.locator(".changes-link")).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("an answer that comes once a plan's editor is closed does not touch the next one", async ({ page }) => {
+  let asked = 0;
+  let release = () => {};
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    asked += 1;
+    if (asked === 1) await held;
+    await route.fulfill({ json: { offsite: false, storages: {} } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const panel = page.locator("#panel");
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  await edit.click();
+  await expect.poll(() => asked).toBe(1);
+  await openList(panel);
+  await panel.locator('[data-field="name"] input').fill("Papers");
+  await expect(panel).toHaveAttribute("data-dirty", "1");
+  await page.evaluate(() => closePanel());
+  await expect(panel).toBeHidden();
+  // Opened again, nothing changed in it: closing it has nothing to ask about.
+  await edit.click();
+  await expect.poll(() => asked).toBe(2);
+  release();
+  await page.waitForTimeout(300);
+  await expect(panel).not.toHaveAttribute("data-dirty");
+});
+
+test("among many storages one is found by its name or its kind", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages[0].name = "Attic";
+    for (let i = 1; i <= 20; i += 1) config.storages.push({ ...config.storages[0], id: `site${String(i).padStart(4, "0")}`, name: `Site ${i}`, kind: i % 2 ? "rest" : "local", location: "https://nas.example.com/", offsite: Boolean(i % 2) });
+    config.plans[0].storage = "site0018";
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "Where");
+  const list = panel.getByRole("radiogroup", { name: "Storage" });
+  const shown = () => list.locator(".storage-option:visible strong").allTextContents();
+  // Of many, the one chosen is in sight.
+  await expect(list.getByRole("radio", { name: "Site 18", exact: true })).toBeChecked();
+  await expect(list.getByRole("radio", { name: "Site 18", exact: true })).toBeInViewport();
+  expect((await list.boundingBox()).height).toBeLessThan(450);
+  const search = panel.getByRole("searchbox", { name: "Find a storage" });
+  await search.fill("SITE 2");
+  await expect.poll(shown).toEqual(["Site 2", "Site 20"]);
+  await search.fill("rest server");
+  expect(await shown()).toHaveLength(10);
+  await search.fill("nowhere");
+  await expect(panel.getByText("No storage has that name.")).toBeVisible();
+  await search.fill("attic");
+  await list.getByRole("radio", { name: "Attic", exact: true }).check();
+  await expect.poll(async () => (await outline(page)).Where).toContain("Changed | Attic / Documents");
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("every part of the plan editor stays in the screen, in the page and in the panel", async ({ page }) => {
   // All of it shown: every option, a long folder, two copies, the kinds of source.
   await answerWith(page, "/api/v1/config", (config) => {
@@ -2381,6 +2661,14 @@ test("every word of the plan editor reads on what is behind it, and of what chan
   });
   await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 9, bytes: 9e9, missing: ["/srv/gone"], errors: 0, unreadable: [], truncated: true,
     folders: [{ path: "/home", files: 9, bytes: 9e9, apart: [{ names: ["caches"], files: 2, bytes: 5e9 }, { names: ["trash"], files: 2, bytes: 1e9 }] }] } }));
+  // The storage would be lost with the files, and is too small for them.
+  await answerWith(page, "/api/v1/dashboard*", (board) => {
+    board.space = Object.fromEntries(Object.keys(board.sizes).map((id) => [id, { total: 1e10, free: 1e9, at: 1 }]));
+  });
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    const { storages } = await page.evaluate(() => ({ storages: STATE.config.storages.map((storage) => storage.id) }));
+    return route.fulfill({ json: { offsite: false, storages: Object.fromEntries(storages.map((id) => [id, { same: "disk", folders: ["/home"], unknown: [] }])) } });
+  });
   await logIn(page);
   await page.goto("/#/plans/new");
   const view = page.locator("#view");
@@ -2394,18 +2682,23 @@ test("every word of the plan editor reads on what is behind it, and of what chan
   await expect(view.locator(".folder-count .total")).toBeVisible();
   await view.locator(".chip", { hasText: "Caches" }).click();
   await expect(view.locator(".chip.on", { hasText: "Caches" })).toBeVisible();
+  await expect.poll(async () => (await outline(page)).Where).toContain("Same disk as the files");
   // A button changes color in a moment: once it has.
   await page.waitForTimeout(400);
   for (const name of ["What", "Where", "When", "Retention", "Maintenance", "Advanced"]) {
     await openPart(view, name);
+    if (name === "Where") await expect(view.getByText(/they may not fit/)).toBeVisible();
     await words("#view", name);
   }
+  // On a phone the list, with what it warns of, is another screen.
+  await openList(view);
+  await words("#view", "a part warned of");
   await leaveHalfWritten(page, "/#/plans");
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const panel = page.locator("#panel");
   await openPart(panel, "Where");
-  await panel.getByLabel("Storage", { exact: true }).first().selectOption("nasnasna");
+  await panel.getByRole("radio", { name: "NAS", exact: true }).check();
   await openList(panel);
   await expect(panel.locator(".outline-row .badge:not([hidden])")).toHaveText("Changed");
   await words("#panel", "a part changed");
@@ -2486,7 +2779,7 @@ test("what a change to a plan leaves behind is said before it is saved", async (
   await expect.poll(() => sent.length).toBe(1);
   // To another storage, with a folder less: said, and nothing sent until it is confirmed.
   await openPart(panel, "Where");
-  await panel.getByLabel("Storage", { exact: true }).first().selectOption("nasnasna");
+  await panel.getByRole("radio", { name: "NAS", exact: true }).check();
   await openPart(panel, "What");
   await panel.getByLabel("What to back up").fill("/srv/docs\n/srv/new");
   await openList(panel);

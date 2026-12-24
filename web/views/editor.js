@@ -256,26 +256,34 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   const errors = [0, 1].map(() => el("p", { class: "error", role: "alert" }));
   const say = (text) => errors.forEach((box) => (box.textContent = text));
 
+  // Drawn again for what comes a moment later: not once the editor is closed, when the panel
+  // may be another plan's.
+  const answered = () => node.isConnected && redraw();
+
   const ctx = {
     isNew,
-    // A plan that starts from nothing: neither saved nor imported.
+    // A plan that starts here: neither saved nor imported.
     fresh: isNew && !draft.imported,
     // The draft was changed where the editor does not hear it: in a dialog.
     changed: () => {
       cancelAnimationFrame(due);
-      due = requestAnimationFrame(() => redraw());
+      due = requestAnimationFrame(answered);
     },
     // Parts to make again from the draft, which another part changed.
     remake: (...keys) => keys.forEach(make),
     // When the snapshots of a saved plan were made (a promise), for what a retention does to them.
     times: isNew ? null : snapshotTimes(draft.id),
+    // Whether the backups are to come to the storage whole: those of a plan that starts, or
+    // that goes to another one.
+    arrives: () => (isNew ? !draft.imported : draft.storage !== was.storage),
   };
   let times = null;
   if (ctx.times) ctx.times.then((read) => (times = read));
   ctx.count = folderCount(draft, ctx.fresh, () => {
     nodes.what.counted();
-    redraw();
+    answered();
   }, (answer) => nodes.what.refused(answer));
+  ctx.ground = filesGround(draft, answered);
 
   // The name, over all the parts: until somebody writes one, it follows what is backed up; and
   // the folder in the storage follows it, until that is written too.
@@ -298,25 +306,29 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   const list = el("ul", { class: "outline-rows" });
   for (const [key, label] of parts) {
     const text = el("strong", { class: "outline-now" });
+    const warn = el("small", { class: "warning" });
     const note = el("small", { class: "muted" });
     const changed = isNew ? null : el("span", { class: "badge info", text: t("plan.part_changed"), hidden: true });
     rows[key] = el("button", { type: "button", class: "outline-row", onclick: () => show(key) },
       el("span", { class: "outline-mark", "aria-hidden": "true" }),
-      el("span", { class: "outline-text" }, el("span", { class: "outline-name" }, t(label), changed), text, note),
+      el("span", { class: "outline-text" }, el("span", { class: "outline-name" }, t(label), changed), text, warn, note),
       icon("chevron"));
-    Object.assign(rows[key], { text, note, changed });
+    Object.assign(rows[key], { text, warn, note, changed });
     list.append(el("li", {}, rows[key]));
   }
   const drawRows = () => {
     const changed = isNew ? new Set() : changedParts(draft, was);
     for (const [key, , , now] of parts) {
       const row = rows[key];
-      const { text, note } = now(draft, ctx.count);
+      const { text, note, warn = "" } = now(draft, ctx);
       // The folder in the storage comes with the name, and that with what to back up.
       const missing = partProblems(key, draft).some((problem) => problem.field !== "path" || Boolean(draft.name));
       row.text.textContent = text;
       row.note.textContent = note;
       row.note.hidden = !note;
+      row.warn.textContent = warn;
+      row.warn.hidden = !warn;
+      row.classList.toggle("warned", Boolean(warn) && !missing);
       row.classList.toggle("todo", missing);
       row.classList.toggle("missing", missing && tried);
       if (row.changed) row.changed.hidden = !changed.has(key);
@@ -337,6 +349,8 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
       }
     }
     ctx.count.update();
+    ctx.ground.update();
+    nodes.where.redraw();
     nodes.retention.redraw();
     drawRows();
     const count = isNew ? 0 : planChanges(was, draft, times).length;

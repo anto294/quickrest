@@ -457,6 +457,18 @@ A change that takes something away (a repository left behind, a folder no longer
 
 The folders of a new plan are counted by themselves, because whoever has just chosen them is about to back them up. Those of a saved plan are not: opening it to change its schedule must not walk a disk that sleeps, or a share that answers slowly. A count that nobody waits for any more (another page, other folders) is given up, and the server stops it.
 
+## A backup on the disk of its files: said, never refused, and never taken for safe
+
+A backup on the disk of its own files is lost with them, and nothing said so: such a plan was as green as the others. The editor says it while the storage is being chosen, when choosing another one costs nothing. It does not refuse: the second disk may come later, and a backup on the same disk still gives back a file deleted by mistake. The warning goes as soon as one storage of the plan is elsewhere; what the others share with the files stays marked beside them.
+
+What a folder stands on is read from the mounts, from sysfs (partitions, RAID, LVM, encrypted disks, the devices of a btrfs) and from udev's database (the members of a ZFS pool, by their label): the service's sandbox leaves them readable, and so does a container, but for the last. No program is run (`lsblk`, `zpool`), no device opened, no folder read: a disk that sleeps goes on sleeping. A disk plugged in when needed is known by its UUID, mounted or not; one that is away is apart from all that is here. Two places are on the same disks when the sets of their disks are the same. Sets that have only some in common are not judged: a mirror survives the loss of one disk, a volume over two does not, and to tell them apart one has to know every kind of array. A share names its server, and two names are compared by their addresses: the one time that the DNS is asked. A server that is this very machine may keep its files on any disk of it, and two clouds may be one account.
+
+So there is a third answer, *nobody can tell*, and the page gives it as such: no mark on the storage, a question mark in the 3-2-1 rule. Nor is "nothing in common" a proof that two places are apart, since two disks of a virtual machine may be files on the same one: the guide says so.
+
+The page asks half a second after the folders stay as they are, for a saved plan too: unlike the count of the files, it reads nothing of them. A folder on a share, or on an automount that waits, is told by its path and by fstab: to look into it would wait for a NAS that is off, or mount a disk each time a plan is opened. Elsewhere the links in the paths are followed. One of them may still lead into a share that does not answer: one look at a time, for five seconds, holds one thread at most, and nothing is told meanwhile.
+
+*Off this machine* is one notion for the page, the configuration and the compliance report: a cloud, a server that is not this very machine, a folder that is a share of one. The report took every folder for a disk of this machine, a NAS mounted there included, and every server for another machine, one on `localhost` included.
+
 ## The page installs as an app, with no service worker
 
 The page has a manifest and icons, so a browser can install it as an app and a phone can add it to its home screen. The PNG icons are drawn from `web/logo.svg` by `e2e/icons.js`. An icon "any" is the logo as it is; the maskable one keeps the drawing inside the circle that Android always shows, whatever shape it cuts; the iPhone's fills its square, since an iPhone makes black what is transparent. They are reachable without a login, as the manifest is: a browser or a phone asks for them without the login's cookie.
