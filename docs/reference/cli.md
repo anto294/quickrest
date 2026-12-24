@@ -1,8 +1,8 @@
 # Command line
 
 QuickRest is one binary: the same `quickrest` program runs the service and answers commands on
-the machine. The commands look, back up, find, restore and maintain; plans, storages, people and
-keys are managed in the page, through the [HTTP API](api.md) or with
+the machine. The commands look, back up, find, restore and maintain, and pause a plan; plans,
+storages, people and keys are managed in the page, through the [HTTP API](api.md) or with
 [configuration as code](../admin/config-as-code.md).
 
 ```bash
@@ -37,6 +37,11 @@ The commands ask the service that runs on the machine, so they need it running, 
 |---|---|
 | `quickrest backup PLAN` | backs up a plan now |
 | `quickrest cancel ID` | stops an operation that is queued or runs |
+| `quickrest pause PLAN` | stops a plan's schedule, until `quickrest resume`. What runs now goes on, and `quickrest backup` still backs the plan up |
+| `quickrest resume PLAN` | lets the schedule of a paused plan run again, and says when it does |
+
+`pause` and `resume` do nothing, and exit with 0, for a plan that is paused already or was not. A
+plan that the configuration as code names is paused in the file (`enabled: false`).
 
 ### Find and restore
 
@@ -140,10 +145,11 @@ use [the metrics](integrations.md) or the notifications.
 ### What a command may not do
 
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
-command. Whatever the page asks the password again for stays there: showing or changing keys,
-the recovery kit, deleting or unpinning snapshots, restoring over files. So does what an
-administrator manages. What a command starts or stops is in the audit log, with the user who gave it (with `sudo`, the one who
-used it) and `the command line` for the address.
+command. Of what an administrator manages they do one thing more: pause a plan and let it run
+again. Whatever the page asks the password again for stays there: showing or changing keys, the
+recovery kit, deleting or unpinning snapshots, restoring over files. What a command starts, stops
+or changes is in the audit log, with the user who gave it (with `sudo`, the one who used it) and
+`the command line` for the address.
 
 ## Set up and update
 

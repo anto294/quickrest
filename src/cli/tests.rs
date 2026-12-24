@@ -481,6 +481,67 @@ async fn a_wait_outlives_a_restart() {
     );
 }
 
+/// A plan is paused and let run again, and nothing else of it changes.
+#[tokio::test]
+async fn a_plan_paused_and_resumed() {
+    let bench = Bench::new().await;
+    bench.change(json!({"schedule": "0 3 * * *"})).await;
+    let plan = || bench.core.parts.store.config().plan(&bench.plan).unwrap().clone();
+    let before = plan();
+    let waits = "Its schedule does not run until quickrest resume.\n";
+    assert_eq!(bench.ok(&["pause", "Data"]).await, format!("Data paused. {waits}"));
+    assert_eq!(
+        plan(),
+        crate::config::Plan {
+            enabled: false,
+            ..before.clone()
+        }
+    );
+    let written = std::fs::read_to_string(bench.path("config.json")).unwrap();
+    assert!(written.contains("\"enabled\": false"), "kept for the next start: {written}");
+    assert_eq!(
+        bench.ok(&["pause", &bench.plan]).await,
+        format!("Data is paused already. {waits}")
+    );
+    assert!(bench.ok(&["plans"]).await.contains("Paused"));
+    let next = async || bench.json(&["status", "--json"]).await["plans"][0]["next"].clone();
+    assert_eq!(next().await, Value::Null);
+
+    let resumed = bench.ok(&["resume", "data"]).await;
+    assert!(
+        resumed.starts_with("Data resumed. Its next backup: 2") && resumed.ends_with(" 03:00.\n"),
+        "{resumed}"
+    );
+    assert_eq!(plan(), before);
+    assert!(next().await.as_f64().unwrap() > crate::history::now());
+    let answer = bench.json(&["resume", "Data", "--json"]).await;
+    assert_eq!(
+        (&answer["changed"], &answer["plan"]["enabled"]),
+        (&json!(false), &json!(true))
+    );
+    assert!(answer["next"].as_f64().unwrap() > crate::history::now());
+    assert!(bench.ok(&["resume", "Data"]).await.starts_with("Data was not paused. "));
+
+    bench.change(json!({"schedule": ""})).await;
+    assert_eq!(
+        bench.ok(&["pause", "Data"]).await,
+        "Data paused. It has no schedule: it runs only when started.\n"
+    );
+    let (code, _, err) = bench.run(&["pause", "Other"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("there is no plan \"Other\""), "{err}");
+    // Who did it is in the audit log.
+    let line = format!(
+        "POST /api/v1/plans/{}/pause by \"root (sudo, anna)\" from \"the command line\": 200",
+        bench.plan
+    );
+    let audit = bench.core.parts.logs.since(0);
+    assert!(
+        audit.iter().any(|l| l.source == SOURCE_AUDIT && l.text.contains(&line)),
+        "{line}"
+    );
+}
+
 /// Another user than the core's is refused, and so is what a command may not do.
 #[tokio::test]
 async fn only_the_cores_user_and_never_an_administrator() {
@@ -495,6 +556,13 @@ async fn only_the_cores_user_and_never_an_administrator() {
     for (method, path, body, code) in [
         ("POST", "/api/v1/key/reveal", "{}".to_string(), "reauth_required"),
         ("PUT", "/api/v1/settings", "{}".to_string(), "role_forbidden"),
+        ("POST", "/api/v1/plans", "{}".to_string(), "role_forbidden"),
+        (
+            "POST",
+            &format!("/api/v1/plans/{}/command", bench.plan),
+            "{}".to_string(),
+            "role_forbidden",
+        ),
         ("POST", "/api/v1/state/export", "{}".to_string(), "reauth_required"),
         (
             "DELETE",

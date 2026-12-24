@@ -111,7 +111,7 @@ use self::system::{
     get_report, get_system, post_update_check, post_update_install,
 };
 
-/// What a command may do (command_router).
+/// What a command may do (command_router), besides command_may.
 const COMMAND_ROLES: &str = "operator,restorer";
 /// The paths that need HEADER_REAUTH.
 static REAUTH_PATHS: LazyLock<Regex> = LazyLock::new(|| Regex::new(REAUTH_PATTERN).expect("valid"));
@@ -401,7 +401,8 @@ async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<Peer>, req
             header_text(request.headers(), HEADER_CLIENT),
         ));
     };
-    if !roles::allows(&caller.roles, roles::need(request.method(), &template, &path)) {
+    let need = roles::need(request.method(), &template, &path);
+    if !(roles::allows(&caller.roles, need) || (app.commands && command_may(&template, &path))) {
         refused("role_forbidden");
         return error(403, "role_forbidden");
     }
@@ -471,6 +472,17 @@ fn as_command(headers: &mut HeaderMap) {
     }
     headers.insert(HEADER_ROLES, HeaderValue::from_static(COMMAND_ROLES));
     headers.insert(HEADER_CLIENT, HeaderValue::from_static(COMMAND_CLIENT));
+}
+
+// ---------------------------
+//   command_may
+// ---------------------------
+/// Whether a command may make a request that its roles do not allow (an administrator's): pause
+/// a plan and let it run again. One by one, so that a command does what quickrest has a word
+/// for, and no more.
+fn command_may(template: &str, path: &str) -> bool {
+    let last = path.rsplit('/').next().unwrap_or_default();
+    template == "/api/v1/plans/{plan}/{op}" && matches!(last, "pause" | "resume")
 }
 
 // ---------------------------

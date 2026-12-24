@@ -566,6 +566,16 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 console.say(&show::deletions(&waiting, &names));
             }
         }
+        "pause" | "resume" => {
+            let id = plan(&names(service).await?, asked.word(0))?;
+            let path = format!("/api/v1/plans/{id}/{}", asked.command.name);
+            let answer = service.ask("POST", &path, None).await?;
+            if json {
+                console.say_json(&answer);
+            } else {
+                console.say(&show::enabled(&answer));
+            }
+        }
         "keep" => return keep(asked, service, console).await,
         "diff" => return diff(asked, service, console).await,
         "cat" => return cat(asked, service, console).await,

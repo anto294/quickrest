@@ -1209,6 +1209,27 @@ pub fn diff(diff: &Value, snapshots: &Value, from: &str, to: &str) -> String {
     shown
 }
 
+/// What became of a plan that was paused or resumed ({plan, changed, next}), and when it runs next.
+pub fn enabled(answer: &Value) -> String {
+    let plan = &answer["plan"];
+    let name = clean(plan["name"].as_str().unwrap_or_default());
+    let on = plan["enabled"] == true;
+    let done = match (answer["changed"] == true, on) {
+        (true, true) => text("plan.resumed", &[("name", name)]),
+        (true, false) => text("plan.paused", &[("name", name)]),
+        (false, true) => format!("{name} was not paused."),
+        (false, false) => format!("{name} is paused already."),
+    };
+    let then = if plan["schedule"].as_str().unwrap_or_default().is_empty() {
+        "It has no schedule: it runs only when started.".to_string()
+    } else if on {
+        format!("Its next backup: {}.", when(&answer["next"]))
+    } else {
+        "Its schedule does not run until quickrest resume.".to_string()
+    };
+    format!("{done} {then}\n")
+}
+
 /// What a restore into a new folder would write, and whether there is room.
 pub fn preview(seen: &Value) -> String {
     let changes = list(&seen["changes"]);

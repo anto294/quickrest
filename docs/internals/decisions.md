@@ -573,6 +573,10 @@ What the service is told is how the operation ended, whatever ended it: a hook a
 
 **The roles are the socket's, not the caller's.** The core believes the headers of the gateway, which has checked a login. On this socket nobody has: the core drops the headers that give a role, a password just checked or an approval, and puts the roles operator and restorer. Root can read `secrets.json` anyway, so this does not hold root back. It keeps a mistake in a script from deleting snapshots or showing a key, and it keeps four eyes true: the second person is asked by the gateway, and a command that could do what they approve would be the way around them. The name of who asked is taken as told (`SUDO_USER`), for the audit log only.
 
+**Of what an administrator does, one thing at a time.** Pausing a plan before a maintenance is what a script on the machine needs of the rest. The socket was not given the administrator's role for it: that would open to a mistake every change of the page, now and with each new one. The service has a list of what a command may do besides its roles, and only what is in the list goes through.
+
+Pausing has a route of its own, that flips one flag, for the page too. Saving the whole plan checked all of it again, so a plan whose hook was gone or whose folder was no longer allowed could not be paused: it failed every night, and the one thing to do was refused.
+
 **A backup that runs already is refused, not joined.** Waiting for it would be friendlier, and wrong: `dump-something && quickrest backup PLAN` would get a "done" from a backup that read the folder before the dump was there. The number of the one that runs is told instead, with exit code 1.
 
 **Restores only into a new folder.** Over files, the page shows first what would change and asks the password; a command has neither.
