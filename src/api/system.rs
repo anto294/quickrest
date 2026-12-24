@@ -289,7 +289,9 @@ pub(super) async fn get_report(State(app): State<App>, Query(query): Query<HashM
     };
     let config = app.parts.store.config();
     let history = Arc::clone(&app.parts.history);
-    match blocking(move || crate::rpo::report(&config, &history, history::now(), days)).await {
+    let disks = Arc::clone(&app.parts.disks);
+    let look = move || crate::rpo::report(&config, &history, &|storage| disks.offsite(storage), history::now(), days);
+    match blocking(look).await {
         Ok(Ok(report)) => Json(report).into_response(),
         _ => error(500, "internal_error"),
     }

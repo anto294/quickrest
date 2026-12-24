@@ -28,6 +28,7 @@ use crate::api::Parts;
 use crate::config::{Config, Storage};
 use crate::consts::SOURCE_QUICKREST;
 use crate::engine::{BACKUP, SubmitError};
+use crate::ground::{self, Ground};
 
 /// How often the disks are looked at.
 const POLL: Duration = Duration::from_secs(5);
@@ -82,6 +83,8 @@ pub struct Paths {
     pub mountinfo: PathBuf,
     /// /etc/fstab.
     pub fstab: PathBuf,
+    /// /sys/fs/btrfs.
+    pub btrfs: PathBuf,
 }
 
 // ---------------------------
@@ -95,6 +98,7 @@ impl Paths {
             udev: PathBuf::from("/run/udev/data"),
             mountinfo: PathBuf::from("/proc/self/mountinfo"),
             fstab: PathBuf::from("/etc/fstab"),
+            btrfs: PathBuf::from("/sys/fs/btrfs"),
         }
     }
 }
@@ -151,7 +155,7 @@ pub fn uuid_valid(text: &str) -> bool {
 //   decode
 // ---------------------------
 /// A value of udev's *_ENC properties, its \xNN escapes decoded.
-fn decode(text: &str) -> String {
+pub fn decode(text: &str) -> String {
     let mut bytes = Vec::with_capacity(text.len());
     let raw = text.as_bytes();
     let mut i = 0;
@@ -174,7 +178,7 @@ fn decode(text: &str) -> String {
 //   properties
 // ---------------------------
 /// The properties (E: lines) of a device in udev's database.
-fn properties(text: &str) -> HashMap<String, String> {
+pub fn properties(text: &str) -> HashMap<String, String> {
     text.lines()
         .filter_map(|line| line.strip_prefix("E:")?.split_once('='))
         .map(|(key, value)| (key.to_string(), value.to_string()))
@@ -185,7 +189,7 @@ fn properties(text: &str) -> HashMap<String, String> {
 //   unescape
 // ---------------------------
 /// A path of mountinfo or fstab, its octal escapes (\040 for a space) decoded.
-fn unescape(text: &str) -> String {
+pub fn unescape(text: &str) -> String {
     let mut out = Vec::with_capacity(text.len());
     let raw = text.as_bytes();
     let mut i = 0;
@@ -231,7 +235,7 @@ pub fn mounts(text: &str) -> Vec<Mount> {
 //   read
 // ---------------------------
 /// A small file of the system as text, "" when it cannot be read.
-fn read(path: &Path) -> String {
+pub fn read(path: &Path) -> String {
     crate::storage::read_small(path, 1024 * 1024)
         .ok()
         .flatten()
@@ -468,6 +472,27 @@ impl Watch {
     /// Whether a filesystem (not an automount waiting) is mounted at folder.
     pub fn mounted(&self, folder: &str) -> bool {
         mounted(&self.paths, folder)
+    }
+
+    /// What folder stands on.
+    pub fn ground(&self, folder: &str) -> Ground {
+        ground::of_folder(&self.paths, Path::new(folder))
+    }
+
+    /// What a storage stands on.
+    pub fn ground_of(&self, storage: &Storage) -> Ground {
+        ground::of_storage(&self.paths, storage)
+    }
+
+    /// Whether the path of a folder alone tells what it stands on: looking into it would wait
+    /// for a server that is off, or mount a disk.
+    pub fn told_by_path(&self, folder: &str) -> bool {
+        ground::told_by_path(&self.paths, Path::new(folder))
+    }
+
+    /// Whether a storage is off this machine. Neither its folder nor the network is looked at.
+    pub fn offsite(&self, storage: &Storage) -> bool {
+        ground::offsite(&self.paths, storage)
     }
 
     /// Whether the storage can be reached: always, unless it is on a disk that is not plugged in.
@@ -731,6 +756,7 @@ pub mod tests {
             udev: root.join("udev"),
             mountinfo: root.join("mountinfo"),
             fstab: root.join("fstab"),
+            btrfs: root.join("btrfs"),
         }
     }
 

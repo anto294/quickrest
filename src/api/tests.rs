@@ -3548,6 +3548,191 @@ async fn an_end_is_told_once_it_is_written() {
     idle(&core).await;
 }
 
+/// What the files of a plan being written have in common with each storage is told, with the
+/// folders that make it so, and what nobody can tell; asked by an admin only. The storages that
+/// are off this machine are told by the configuration and by the report.
+#[tokio::test]
+async fn a_storage_on_the_disk_of_the_files_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let place = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    for name in [
+        "data/docs",
+        "data/photos",
+        "data/nas",
+        "repos/near",
+        "repos/far",
+        "repos/usb",
+        "repos/nas",
+    ] {
+        std::fs::create_dir_all(dir.path().join(name)).unwrap();
+    }
+    // Two disks, and a share of a server: what the mounts of the machine say.
+    let disks = crate::disks::tests::paths_in(dir.path());
+    crate::disks::tests::plug_in(&disks, "sda", 0, &[]);
+    crate::disks::tests::plug_in(&disks, "sdb", 16, &[]);
+    let line = |number: &str, point: &str, fs: &str, source: &str| format!("30 1 {number} / {point} rw - {fs} {source} rw\n");
+    let mounts = [
+        line("8:0", "/", "ext4", "/dev/sda"),
+        line("8:16", &place("data/photos"), "ext4", "/dev/sdb"),
+        line("8:16", &place("repos/far"), "ext4", "/dev/sdb"),
+        line("0:60", &place("data/nas"), "nfs4", "192.0.2.10:/export"),
+        line("0:61", &place("repos/nas"), "nfs4", "192.0.2.10:/backup"),
+    ];
+    std::fs::write(&disks.mountinfo, mounts.concat()).unwrap();
+    let mut ids = std::collections::BTreeMap::new();
+    for (name, document) in [
+        ("near", json!({"kind": "local", "location": place("repos/near")})),
+        ("far", json!({"kind": "local", "location": place("repos/far")})),
+        (
+            "usb",
+            json!({"kind": "local", "location": place("repos/usb"), "disk_uuid": "1234-ABCD"}),
+        ),
+        ("share", json!({"kind": "local", "location": place("repos/nas")})),
+        (
+            "nas",
+            json!({"kind": "rclone", "rclone_type": "sftp", "options": {"host": "192.0.2.10", "user": "me"}}),
+        ),
+        (
+            "other",
+            json!({"kind": "rclone", "rclone_type": "sftp", "options": {"host": "192.0.2.20", "user": "me"}}),
+        ),
+        ("mine", json!({"kind": "rest", "location": "http://127.0.0.1:1/"})),
+    ] {
+        let mut document = document;
+        document["name"] = json!(name);
+        let (status, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document.to_string()).await;
+        assert_eq!(status, 201, "{}", parsed(&body));
+        ids.insert(name, parsed(&body)["storage"]["id"].as_str().unwrap().to_string());
+    }
+    // What is told of each storage ("near: disk docs"), those with nothing in common left out;
+    // and whether the files are off this machine.
+    let ask = async |body: Value| {
+        let (status, _, body) = call(socket, "POST", "/api/v1/plans/same-disk", &[], &body.to_string()).await;
+        let told = parsed(&body);
+        assert_eq!(
+            (status, told["storages"].as_object().unwrap().len()),
+            (200, ids.len()),
+            "{told}"
+        );
+        let mut said = Vec::new();
+        for (name, id) in &ids {
+            let one = &told["storages"][id];
+            let mut words = vec![format!("{name}:"), one["same"].as_str().unwrap().to_string()];
+            for (list, mark) in [("folders", ""), ("unknown", "?")] {
+                for folder in one[list].as_array().unwrap() {
+                    words.push(format!("{mark}{}", folder.as_str().unwrap().rsplit('/').next().unwrap()));
+                }
+            }
+            if words[1] != "none" {
+                said.push(words.join(" "));
+            }
+        }
+        (said.join(", "), told["offsite"].as_bool().unwrap())
+    };
+    let [docs, photos, nas] = ["data/docs", "data/photos", "data/nas"].map(place);
+    // Of a server that is this very machine nobody can tell; a disk that is away is apart.
+    let said = async |body: Value, words: &str, offsite: bool| {
+        assert_eq!(ask(body.clone()).await, (words.to_string(), offsite), "{body}");
+    };
+    said(json!({"paths": [docs]}), "mine: unknown ?docs, near: disk docs", false).await;
+    said(
+        json!({"paths": [docs, photos, format!("{docs}/")]}),
+        "far: disk photos, mine: unknown ?docs ?photos, near: disk docs",
+        false,
+    )
+    .await;
+    said(json!({"paths": [nas]}), "nas: server nas, share: server nas", true).await;
+    said(
+        json!({"paths": [nas, docs]}),
+        "mine: unknown ?docs, nas: server nas, near: disk docs, share: server nas",
+        false,
+    )
+    .await;
+    // A link is where it leads to.
+    std::os::unix::fs::symlink(&photos, place("data/album")).unwrap();
+    said(
+        json!({"paths": [place("data/album")]}),
+        "far: disk album, mine: unknown ?album",
+        false,
+    )
+    .await;
+    // The files of a storage: that one, and what it stands on.
+    said(json!({"source": ids["nas"]}), "nas: storage, share: server", true).await;
+    said(json!({"source": ids["near"]}), "mine: unknown, near: storage", false).await;
+    // None at all, or none written as a path: nobody can tell of any storage. So it is of a
+    // folder that is not there, or is or leads outside the roots, and of nothing else beside it.
+    let of_all = |mark: &str| {
+        let each: Vec<String> = ids.keys().map(|name| format!("{name}: unknown{mark}")).collect();
+        each.join(", ")
+    };
+    for odd in [
+        json!({}),
+        json!({"paths": null, "source": "nobody"}),
+        json!({"paths": "x", "source": 7}),
+        json!({"paths": [7, "", "relative", format!("{docs}/../photos")]}),
+    ] {
+        said(odd, &of_all(""), false).await;
+    }
+    std::os::unix::fs::symlink(place("repos/far"), place("data/out")).unwrap();
+    for (path, mark) in [
+        (place("data/gone"), " ?gone"),
+        (place("data/out"), " ?out"),
+        ("/etc".into(), " ?etc"),
+        (place("repos/near"), " ?near"),
+    ] {
+        said(json!({"paths": [path]}), &of_all(mark), false).await;
+    }
+    said(
+        json!({"paths": [place("data/gone"), docs]}),
+        "far: unknown ?gone, mine: unknown ?gone ?docs, nas: unknown ?gone, near: disk docs ?gone, other: unknown ?gone, \
+         share: unknown ?gone, usb: unknown ?gone",
+        false,
+    )
+    .await;
+    // Plugged in, the disk is one as the others, mounted or not.
+    crate::disks::tests::plug_in(&disks, "sdb", 16, &[("ID_FS_UUID", "1234-abcd")]);
+    said(
+        json!({"paths": [photos]}),
+        "far: disk photos, mine: unknown ?photos, usb: disk photos",
+        false,
+    )
+    .await;
+    // While another look goes on nothing is told; and who is no admin does not ask.
+    let taken = core.parts.turns.ground.place.try_acquire().unwrap();
+    let body = json!({"paths": [docs]}).to_string();
+    let (status, _, told) = call(socket, "POST", "/api/v1/plans/same-disk", &[], &body).await;
+    assert_eq!((status, parsed(&told)), (200, json!({"offsite": false, "storages": {}})));
+    drop(taken);
+    for roles in ["viewer", "operator", "restorer"] {
+        let headers = [(HEADER_ROLES, roles)];
+        assert_eq!(call(socket, "POST", "/api/v1/plans/same-disk", &headers, &body).await.0, 403);
+    }
+    // Off this machine: a server, and a folder that is a share of one; not this machine's own.
+    let told = parsed(&call(socket, "GET", "/api/v1/config", &[], "").await.2);
+    let mut off: Vec<&str> = Vec::new();
+    for storage in told["storages"].as_array().unwrap() {
+        if storage["offsite"].as_bool().unwrap() {
+            off.push(storage["name"].as_str().unwrap());
+        }
+    }
+    off.sort_unstable();
+    assert_eq!(off, ["nas", "other", "share"]);
+    // The report tells the copies of a plan by the same rule.
+    let plan = json!({"name": "Docs", "storage": ids["near"], "path": "docs", "paths": [docs], "schedule": "",
+        "replicas": [{"storage": ids["share"], "path": "docs"}, {"storage": ids["mine"], "path": "docs"}]});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    assert_eq!(status, 201, "{}", parsed(&body));
+    let report = parsed(&call(socket, "GET", "/api/v1/report", &[], "").await.2);
+    let mut copies: Vec<String> = Vec::new();
+    for copy in report["plans"][0]["copies"].as_array().unwrap() {
+        copies.push(format!("{} {}", copy["storage"].as_str().unwrap(), copy["offsite"]));
+    }
+    copies.sort_unstable();
+    assert_eq!(copies, ["mine false", "near false", "share true"]);
+}
+
 /// The status that no longer tells a backup as running tells it as the plan's last one: a page
 /// draws the plan when it sees the end, and would go on showing the backup before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

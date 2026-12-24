@@ -50,6 +50,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
 | `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
 | `disks.rs` | Disks plugged in when needed: the disks read from sysfs and udev's database, the line of /etc/fstab, whether a storage's disk is there, and the watch that backs up on a plug and says when to unplug |
+| `ground.rs` | What a folder or a storage stands on (the disks under its filesystem, a server, a cloud), read from the mounts, sysfs and udev's database: what would be lost together with the files, and what is off this machine |
 | `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |

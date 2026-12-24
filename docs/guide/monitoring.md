@@ -78,8 +78,9 @@ back as the history goes. A day with many shows the failed ones first.
 [recovery point objective](../getting-started/concepts.md#recovery-point-objective-rpo):
 
 - per plan: its objective, the time within it (as a percentage), the breaches and the longest
-  gap, the last backup, backups and failures, restore tests, checks, copies (and how many are
-  off this machine), retention;
+  gap, the last backup, backups and failures, restore tests, checks, copies (and how many are off
+  this machine: in a cloud, on a server that is not this machine itself, in a folder that is a share
+  of one), retention;
 - in all: plans with an objective, those within it now, the average time within;
 - the encryption used.
 

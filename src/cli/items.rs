@@ -12,12 +12,13 @@ use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, 
 use crate::declared::MAX_SECRET_FILE;
 
 /// What the API adds to a plan or a storage it gives: how it is, not what it is.
-const STATE: [&str; 8] = [
+const STATE: [&str; 9] = [
     "problems",
     "tested",
     "secret_set",
     "ca_certs",
     "host_key_list",
+    "offsite",
     "plans",
     "healthcheck_set",
     "db_password_set",

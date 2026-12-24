@@ -1,11 +1,16 @@
 //! The plans: saving, a dry run, deleting, their operations and the restic console.
 
 use super::{
-    App, Arc, BACKUP, Bytes, COMMAND, FORGET, HEADER_REAUTH, HeaderMap, ID, IntoResponse, Json, Parts, Path, Response,
-    SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with, history, json,
-    next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
+    App, Arc, BACKUP, Bytes, COMMAND, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse, Json, Parts, Path,
+    Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
+    history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
 };
+use crate::config::{clean_path, within};
 use crate::consts::SOURCE_SCHEDULER;
+use crate::ground::{self, Ground, Shared};
+
+/// The folders of a plan whose disks are looked for, at most: those a plan may have.
+const GROUND_FOLDERS: usize = 100;
 
 // ---------------------------
 //   save_new_plan
@@ -95,6 +100,101 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "truncated": scan.truncated,
     }))
     .into_response()
+}
+
+// ---------------------------
+//   post_plan_same_disk
+// ---------------------------
+/// What the files of a plan still being written, its folders (paths) or those of the storage it
+/// backs up (source), have in common with each storage, and would take both away: {offsite:
+/// whether all the files are off this machine, storages: {id: {same, folders, unknown}}}. same is a
+/// ground::Shared, the greatest of all the files; folders are those of paths that share something,
+/// unknown those of which nobody can tell. The others share nothing.
+///
+/// Nothing of the folders is read: the links in their paths are followed and, for files that are
+/// on a server, the DNS asked. One look at a time, for GROUND_TIME at most: a link into a share
+/// that does not answer holds up nobody else, and nothing is told of any storage then.
+pub(super) async fn post_plan_same_disk(State(app): State<App>, body: Bytes) -> Response {
+    let data = match read_json(&body) {
+        Ok(data) => data,
+        Err(response) => return response,
+    };
+    let source = data.get("source").and_then(Value::as_str).unwrap_or_default().to_string();
+    let given = data.get("paths").and_then(Value::as_array);
+    let mut folders: Vec<String> = Vec::new();
+    for path in given.into_iter().flatten().take(GROUND_FOLDERS) {
+        folders.extend(path.as_str().and_then(clean_path).filter(|path| !folders.contains(path)));
+    }
+    let parts = Arc::clone(&app.parts);
+    let most = parts.turns.ground.most();
+    let looked = blocking(move || {
+        let _one = parts.turns.ground.place.try_acquire().ok()?;
+        Some(same_disk(&parts, &source, folders))
+    });
+    let told = tokio::time::timeout(most, looked).await;
+    let told = told.ok().and_then(Result::ok).flatten();
+    Json(told.unwrap_or_else(|| json!({"offsite": false, "storages": {}}))).into_response()
+}
+
+/// The answer of post_plan_same_disk (blocking).
+fn same_disk(parts: &Parts, source: &str, folders: Vec<String>) -> Value {
+    let config = parts.store.config();
+    // The folders of the document with what each stands on, when it is there and may be backed
+    // up; those of a storage have no name here.
+    let roots = &parts.store.roots.backup;
+    let there = |folder: &str| {
+        within(folder, roots)
+            && (parts.disks.told_by_path(folder) || paths::real_within(folder, roots) && std::path::Path::new(folder).exists())
+    };
+    let files: Vec<(Option<String>, Ground)> = match config.storage(source) {
+        Some(storage) => vec![(None, parts.disks.ground_of(storage))],
+        None => folders
+            .into_iter()
+            .map(|folder| {
+                let ground = if there(&folder) {
+                    parts.disks.ground(&folder)
+                } else {
+                    Ground::Unknown
+                };
+                (Some(folder), ground)
+            })
+            .collect(),
+    };
+    // Each name of a server is asked of the DNS once.
+    let known = std::cell::RefCell::new(HashMap::new());
+    let addresses = |host: &str| {
+        let mut known = known.borrow_mut();
+        known
+            .entry(host.to_string())
+            .or_insert_with(|| ground::addresses(host))
+            .clone()
+    };
+    let mut storages = serde_json::Map::new();
+    for storage in &config.storages {
+        let ground = parts.disks.ground_of(storage);
+        // Without files to look at, nobody can tell.
+        let mut same = if files.is_empty() { Shared::Unknown } else { Shared::None };
+        let (mut named, mut unknown): (Vec<&String>, Vec<&String>) = (Vec::new(), Vec::new());
+        for (folder, files) in &files {
+            let shared = if storage.id == source {
+                Shared::Storage
+            } else {
+                files.shared(&ground, &addresses)
+            };
+            same = same.max(shared);
+            match shared {
+                Shared::None => {}
+                Shared::Unknown => unknown.extend(folder),
+                _ => named.extend(folder),
+            }
+        }
+        storages.insert(
+            storage.id.clone(),
+            json!({"same": same, "folders": named, "unknown": unknown}),
+        );
+    }
+    let offsite = !files.is_empty() && files.iter().all(|(_, ground)| ground.offsite());
+    json!({"offsite": offsite, "storages": storages})
 }
 
 // ---------------------------

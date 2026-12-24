@@ -748,6 +748,29 @@ impl Storage {
         .filter(|(host, port)| !host.is_empty() && *port > 0)
     }
 
+    /// The server it is on, by the name or the address it is reached at: a REST server's, or the
+    /// one an rclone storage was given (SFTP, WebDAV, an S3 of one's own); "" when what it was
+    /// given names none. None for a cloud, that rclone finds by itself, and for a folder.
+    pub fn server(&self) -> Option<String> {
+        if let Some((host, _)) = self.wake_address() {
+            return Some(host);
+        }
+        let given = match self.kind.as_str() {
+            "rest" => &self.location,
+            "rclone" => ["endpoint", "url", "host", "api_url"]
+                .iter()
+                .find_map(|name| self.options.get(*name).filter(|value| !value.is_empty()))?,
+            _ => return None,
+        };
+        // An address, or a name with or without its port.
+        let address = if given.contains("://") {
+            given.clone()
+        } else {
+            format!("https://{given}")
+        };
+        Some(crate::reach::host_and_port(&address).map_or_else(String::new, |(host, _)| host))
+    }
+
     /// What restic is given as the repository at path (clean) inside this storage.
     pub fn repo_url(&self, path: &str) -> String {
         match self.kind.as_str() {
@@ -3150,6 +3173,21 @@ mod tests {
         assert_eq!(dav.wake_address(), Some(("dav.lan".to_string(), 8443)));
         let s3 = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}})).unwrap();
         assert_eq!(s3.wake_address(), None);
+        // The server a storage is on: of an S3 of one's own too, "" when it cannot be read.
+        assert_eq!((v6.server(), sftp.server()), (Some("fd00::2".into()), Some("nas.lan".into())));
+        assert_eq!((s3.server(), dav.server()), (None, Some("dav.lan".into())));
+        for (endpoint, server) in [
+            ("http://nas.lan:9000", "nas.lan"),
+            ("nas.lan:9000", "nas.lan"),
+            ("s3.example.com", "s3.example.com"),
+            ("[fd00::3]:9000", "fd00::3"),
+            ("a b", ""),
+        ] {
+            let mine = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "Minio", "endpoint": endpoint}})).unwrap();
+            assert_eq!(mine.server().as_deref(), Some(server), "{endpoint}");
+        }
+        let folder = make(json!({"name": "F", "kind": "local", "location": "/srv/backup"})).unwrap();
+        assert_eq!(folder.server(), None);
         // Only a server can refuse deletions.
         assert!(
             make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": true}))
