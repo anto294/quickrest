@@ -463,7 +463,7 @@ function wherePart(draft, ctx) {
   const marks = ruleMarks(draft, ctx.ground);
   const replicasBox = el("div", { class: "stack" });
   // Each copy as it is drawn: under it, what its storage shares with the files, and whether it
-  // may not fit.
+  // may not fit; place() shows its folder again.
   let replicaLines = [];
   const drawReplicas = () => {
     clear(replicasBox);
@@ -491,7 +491,10 @@ function wherePart(draft, ctx) {
           drawReplicas();
         }, "ghost")), replicaDepth.node);
       const note = el("p", { class: "warning small", role: "status" });
-      replicaLines.push({ replica, note });
+      replicaLines.push({ replica, note, place: () => {
+        replicaPath.value = replica.path;
+        replicaDepth.draw();
+      } });
       replicasBox.append(note);
     });
     replicasBox.append(el("div", { class: "actions start" }, button(t("action.add_replica"), () => {
@@ -529,10 +532,11 @@ function wherePart(draft, ctx) {
     el("p", { class: "muted small", text: t("plan.replicas_help") }),
     marks,
     replicasBox);
-  // The folder follows the name of a new plan, until it is written.
+  // The folders follow the name of a new plan, until they are written.
   node.placed = () => {
     pathInput.value = draft.path;
     depth.draw();
+    for (const line of replicaLines) line.place();
   };
   // What is known of the files, their size and the storages chosen: each time the draft or an
   // answer of the service changes.

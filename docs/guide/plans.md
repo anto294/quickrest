@@ -28,7 +28,7 @@ through the parts one by one with **Next**.
 In basic mode the advanced options stay as they are: in a new plan, the defaults listed below.
 
 **Name**, over the list, is proposed from what you back up, and the folder in the storage follows
-it, until you write your own.
+it, as those of the copies do, until you write your own.
 
 **Start from**, under the folders, adds the folders of a template and what it leaves out; a second
 click takes them away. Take more than one, if you like: what you wrote stays. As long as you have

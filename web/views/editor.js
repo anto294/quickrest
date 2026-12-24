@@ -286,12 +286,14 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   ctx.ground = filesGround(draft, answered);
 
   // The name, over all the parts: until somebody writes one, it follows what is backed up; and
-  // the folder in the storage follows it, until that is written too.
+  // the folders in the storages follow it, until they are written too.
   const setName = (name) => {
-    const folder = pathOfName(draft.name);
+    const before = draft.name;
     draft.name = name;
-    if (!ctx.fresh || (draft.path && draft.path !== folder)) return;
-    draft.path = pathOfName(name);
+    if (!ctx.fresh) return;
+    for (const place of [draft, ...draft.replicas]) {
+      if (!place.path || place.path === pathOfName(before)) place.path = pathOfName(name);
+    }
     nodes.where.placed();
   };
   const nameInput = textInput(draft.name, { required: true, maxlength: PLAN_NAME_MAX, autocomplete: "off", oninput: () => {

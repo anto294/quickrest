@@ -2240,6 +2240,25 @@ test("a count that is no longer waited for is given up, and one can be stopped",
   expect(asked).toBe(3);
 });
 
+test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await page.getByLabel("What to back up").fill("/srv/photos");
+  await openPart(view, "Where");
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  const folders = view.getByLabel("Folder in the storage");
+  await expect(folders.nth(1)).toHaveValue("Photos");
+  await openList(view);
+  await page.locator('[data-field="name"] input').fill("Family photos");
+  await openPart(view, "Where");
+  await expect(folders.nth(0)).toHaveValue("Family-photos");
+  await expect(folders.nth(1)).toHaveValue("Family-photos");
+});
+
 test("a plan just saved is left without a question, whatever comes in meanwhile", async ({ page }) => {
   // The server answers in the core's place, that the plan of the test was saved.
   let count = () => {};
