@@ -2043,6 +2043,21 @@ test("the retention says what restic would do to the snapshots there are", async
   }
 });
 
+test("the dots of a retention stay over its line, not on the words under it", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  await page.evaluate(() => editPlanPanel(STATE.config.plans[0], "retention"));
+  const timeline = page.locator("#panel .timeline");
+  await expect(timeline.locator("i").first()).toBeVisible();
+  const { line, lowest, highest, top } = await timeline.evaluate((box) => {
+    const places = [...box.querySelectorAll("i, b")].map((dot) => dot.getBoundingClientRect());
+    const strip = box.querySelector(".timeline-strip").getBoundingClientRect();
+    return { line: strip.bottom, top: strip.top, lowest: Math.max(...places.map((at) => at.bottom)), highest: Math.min(...places.map((at) => at.top)) };
+  });
+  expect(lowest).toBeLessThan(line);
+  expect(highest).toBeGreaterThanOrEqual(top - 1);
+});
+
 test("a schedule is said in words only when they are true", async ({ page }) => {
   await logIn(page);
   const said = await page.evaluate((list) => list.map((cron) => describeSchedule(cron)), ["*/15 * * * *", "*/2 * * * *", "*/45 * * * *", "*/7 8-18 * * *", "0 */6 * * *", "0 */5 * * *"]);

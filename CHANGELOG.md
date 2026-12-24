@@ -25,6 +25,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A plan that could not be saved any more, because its hook was gone or its folder no longer in `BACKUP_ROOTS`, could not be paused either: it went on failing every night, and **Pause** answered with what was wrong with it.
 - In WebKit, the engine of Safari, the cursor of the login page went back to **Username** a moment after the page was ready, when it was reached from another page of the same tab. The first setup started from the username and not from its code, and a program that filled the form in at that moment wrote the password into the username's field. The page now puts the cursor in its place at once, and leaves it where it is put.
 - The page of the documentation on [configuration as code](docs/admin/config-as-code.md) said that a field left out of the file is as in the page's form. The schedules are not: without `schedule` a plan runs only when somebody runs it, and without `prune_schedule` and `check_schedule` its repository is never pruned nor checked. The example there left these two out. `quickrest config export` shows what each plan of yours has.
+- In the drawing of a retention, the dots of the snapshots kept ran under its line, over the dates.
 
 ## [0.3.12] - 2026-12-24
 

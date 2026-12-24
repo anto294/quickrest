@@ -2270,13 +2270,16 @@ details > summary {
   margin-top: 0.8rem;
 }
 
+/* As tall as the tallest month: eight dots and how many more there are. */
 .timeline-strip {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
   gap: 2px;
   align-items: end;
-  height: 72px;
+  align-content: end;
+  height: 82px;
+  padding-bottom: 3px;
   border-bottom: 1px solid var(--border);
 }
 
