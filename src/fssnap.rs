@@ -61,6 +61,9 @@ const SUBVOLUME_INODE: u64 = 256;
 const TOOL_TIMEOUT: Duration = Duration::from_secs(120);
 /// The most of a command's error output kept.
 const ERROR_LIMIT: usize = 16 * 1024;
+/// The longest answer of a command. A longer one is an error: a list of subvolumes cut short
+/// would leave folders out of the backup without a word.
+const OUTPUT_LIMIT: usize = 16 * 1024 * 1024;
 /// The PATH zfs and btrfs run with.
 const TOOL_PATH: &str = "/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -537,13 +540,16 @@ async fn run_tool(program: &str, args: &[&str]) -> Result<String, SnapError> {
     let stderr = child.stderr.take().expect("piped");
     let work = async {
         let (out, err) = tokio::join!(
-            crate::procs::read_start(stdout, ERROR_LIMIT * 64),
+            crate::procs::read_start(stdout, OUTPUT_LIMIT + 1),
             crate::procs::read_end(stderr, ERROR_LIMIT)
         );
         (child.wait().await, out, err)
     };
     let line = format!("{program} {}", args.join(" "));
     match tokio::time::timeout(TOOL_TIMEOUT, work).await {
+        Ok((Ok(status), out, _)) if status.success() && out.len() > OUTPUT_LIMIT => {
+            Err(SnapError::new("snapshot_failed", format!("{line}: its answer is too long")))
+        }
         Ok((Ok(status), out, _)) if status.success() => Ok(String::from_utf8_lossy(&out).into_owned()),
         Ok((_, _, err)) => {
             let text = String::from_utf8_lossy(&err);
@@ -1404,6 +1410,10 @@ bad line
         let err = run_tool("/bin/sh", &["-c", "echo oops >&2; exit 2"]).await.unwrap_err();
         assert!(err.text.ends_with(": oops"), "{}", err.text);
         assert_eq!(run_tool("/bin/sh", &["-c", "echo fine"]).await.unwrap(), "fine\n");
+        // More than is read: an error, never a list cut short.
+        let endless = "head -c 20000000 /dev/zero";
+        let err = run_tool("/bin/sh", &["-c", endless]).await.unwrap_err();
+        assert!(err.text.contains("too long"), "{}", err.text);
         let tools = Tools {
             mountinfo: PathBuf::from("/nonexistent"),
             ..Tools::default()
