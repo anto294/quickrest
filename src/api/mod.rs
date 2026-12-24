@@ -676,11 +676,7 @@ async fn get_status(State(app): State<App>) -> Response {
             .map(|plan| {
                 let last = history.last(BACKUP, Some(&plan.id), None, DONE).ok().flatten();
                 let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING]).ok().flatten();
-                // A wall clock in seconds fits an i64.
-                #[allow(clippy::cast_possible_truncation)]
-                let next = (plan.enabled && !plan.schedule.is_empty())
-                    .then(|| cron::parse(&plan.schedule).ok().and_then(|c| c.next(now as i64)))
-                    .flatten();
+                let next = next_run(plan, now);
                 let verified = history
                     .get_meta(&format!("verified:{}", plan.id))
                     .ok()
@@ -714,6 +710,15 @@ async fn get_status(State(app): State<App>) -> Response {
         "disks": parts.disks.status(&parts.store.config()),
     }))
     .into_response()
+}
+
+/// When the schedule of a plan runs it next, None for a plan that is paused or has none.
+fn next_run(plan: &crate::config::Plan, now: f64) -> Option<i64> {
+    // A wall clock in seconds fits an i64.
+    #[allow(clippy::cast_possible_truncation)]
+    let now = now as i64;
+    let schedule = Some(&plan.schedule).filter(|schedule| plan.enabled && !schedule.is_empty())?;
+    cron::parse(schedule).ok()?.next(now)
 }
 
 /// The checks made at the start that still hold: a configuration mended since (an import,

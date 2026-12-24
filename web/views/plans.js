@@ -33,20 +33,14 @@ function stateChip(id) {
   return el("span", { class: `state ${state}${running ? " busy" : ""}`, title: running ? t("status.running") : null, text: t(`plan_state.${state}`) });
 }
 
-// Change some fields of a plan (change) and nothing else: the answer. The whole plan is sent, as
-// this page read it; one changed elsewhere since is read again first, once, so that nothing of
-// that is undone.
-async function changePlan(id, change) {
-  for (let again = false; ; again = true) {
-    const answer = await api("PUT", `/api/v1/plans/${id}`, { ...planOf(id), ...change });
-    if (again || answer.ok || answer.data.error !== "changed_elsewhere") return answer;
-    if (!(await loadConfig()) || !planOf(id)) return answer;
-  }
+// Pause a plan or let its schedule run again, and change nothing else of it: the answer.
+function pausePlan(id, enabled) {
+  return api("POST", `/api/v1/plans/${id}/${enabled ? "resume" : "pause"}`);
 }
 
-// Pause or resume a plan's schedule: save it with enabled flipped.
+// Pause or resume a plan, and say so.
 async function setEnabled(plan, enabled) {
-  const answer = await changePlan(plan.id, { enabled });
+  const answer = await pausePlan(plan.id, enabled);
   if (!answer.ok) {
     toast(errorText(answer.data), "error");
     return;
@@ -301,8 +295,8 @@ function chosenBar(redraw) {
     el("strong", { text: t("plan.chosen", { count }) }),
     can("run") ? button(t("action.run_now"), () => onChosen((p) => api("POST", `/api/v1/plans/${p.id}/run`), "plan.chosen_queued"), "secondary small", "play") : null,
     can("run") ? button(t("action.verify_now"), () => onChosen((p) => api("POST", `/api/v1/repos/${p.id}/verify`), "plan.chosen_tested"), "secondary small", "restore") : null,
-    can("admin") ? button(t("action.pause"), () => onChosen((p) => changePlan(p.id, { enabled: false }), "plan.chosen_paused"), "secondary small", "pause") : null,
-    can("admin") ? button(t("action.resume"), () => onChosen((p) => changePlan(p.id, { enabled: true }), "plan.chosen_resumed"), "secondary small", "play") : null,
+    can("admin") ? button(t("action.pause"), () => onChosen((p) => pausePlan(p.id, false), "plan.chosen_paused"), "secondary small", "pause") : null,
+    can("admin") ? button(t("action.resume"), () => onChosen((p) => pausePlan(p.id, true), "plan.chosen_resumed"), "secondary small", "play") : null,
     el("span", { class: "spacer" }),
     button(t("action.choose_none"), () => {
       STATE.planChosen.clear();

@@ -169,6 +169,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
 | `POST /api/v1/plans/{plan}/forget` | O | apply the retention now |
+| `POST /api/v1/plans/{plan}/pause`, `POST …/resume` | A | pause it, let its schedule run again, whatever else is wrong with it: `{plan, changed, next}`, `next` when its schedule runs it (null for never) |
 | `POST /api/v1/plans/{plan}/command` | A | a read-only command of the restic console (`{"args": [...], "repo": "…"}`) |
 | `POST /api/v1/plans/{plan}/command/write` | A, P | a console command that changes the repository |
 

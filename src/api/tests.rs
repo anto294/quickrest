@@ -3592,3 +3592,72 @@ async fn a_schedule_just_changed_is_not_late() {
     assert_eq!(call(socket, "PUT", &path, &[], &plan.to_string()).await.0, 200);
     assert_eq!(state().await, "ok");
 }
+
+/// A plan is paused by an administrator alone, whatever else is wrong with it; and not one that
+/// the configuration as code names.
+#[tokio::test]
+async fn pausing_is_for_administrators() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("own.yaml");
+    let core = start_with(dir.path(), None, false, Some(file.clone())).await;
+    let mode = |path: &FsPath, mode| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    let hook = dir.path().join("hooks/dump");
+    std::fs::write(&hook, "#!/bin/sh\n").unwrap();
+    mode(&hook, 0o755);
+    mode(&dir.path().join("hooks"), 0o755);
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let hooks = json!({"schedule": "0 3 * * *", "hooks": {"before": "dump"}});
+    let plan = crate::store::tests::plan_on(&core.parts.store, dir.path(), &disk, "main", hooks).await;
+    let ask = async |op: &str, role: &str| {
+        let path = format!("/api/v1/plans/{}/{op}", plan.id);
+        let (status, _, body) = call(&core.socket, "POST", &path, &[(HEADER_ROLES, role)], "").await;
+        (status, parsed(&body))
+    };
+    let now = || core.parts.store.config().plan(&plan.id).unwrap().clone();
+    for role in ["viewer", "operator", "restorer", "operator,restorer"] {
+        let (status, body) = ask("pause", role).await;
+        assert_eq!((status, &body["error"]), (403, &json!("role_forbidden")), "{role}");
+    }
+    assert_eq!(now(), plan);
+    // One that could not be saved any more, its hook gone, is the one to pause.
+    std::fs::remove_file(&hook).unwrap();
+    let path = format!("/api/v1/plans/{}", plan.id);
+    let paused = json!({"enabled": false, "name": "Data", "storage": disk, "path": "main", "paths": plan.paths, "hooks": {"before": "dump"}});
+    assert_eq!(call(&core.socket, "PUT", &path, &[], &paused.to_string()).await.0, 400);
+    assert_eq!(now(), plan);
+    let (status, body) = ask("pause", "admin").await;
+    assert_eq!((status, &body["changed"], &body["next"]), (200, &json!(true), &Value::Null));
+    assert_eq!(
+        now(),
+        crate::config::Plan {
+            enabled: false,
+            ..plan.clone()
+        },
+        "nothing else of it"
+    );
+    let (status, body) = ask("resume", "admin").await;
+    assert_eq!(
+        (status, &body["changed"], &body["plan"]["enabled"]),
+        (200, &json!(true), &json!(true))
+    );
+    assert!(body["next"].as_f64().unwrap() > crate::history::now());
+    assert_eq!(now(), plan);
+    let (status, body) = ask("resume", "admin").await;
+    assert_eq!((status, &body["changed"]), (200, &json!(false)));
+    let nobody = "/api/v1/plans/zzzz9999/pause";
+    assert_eq!(call(&core.socket, "POST", nobody, &[], "").await.0, 404);
+
+    let data = dir.path().join("data");
+    let text = format!(
+        "version: 1\nplans:\n  - name: Data\n    storage: disk\n    path: main\n    paths: [{}]\n",
+        data.display()
+    );
+    std::fs::write(&file, text).unwrap();
+    mode(&file, 0o600);
+    core.parts.declared.run(&core.parts, "test").await;
+    assert!(core.parts.declared.names("plans", "Data"), "{}", core.parts.declared.status());
+    let (status, body) = ask("pause", "admin").await;
+    assert_eq!((status, &body["error"]), (409, &json!("managed_by_file")));
+    assert!(now().enabled);
+}
