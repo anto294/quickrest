@@ -10,7 +10,10 @@
 
 mod fields;
 mod items;
+pub mod keyboard;
 mod people;
+mod person;
+mod protected;
 mod settings;
 mod show;
 mod table;
@@ -29,10 +32,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use self::fields::Kind;
+use self::person::Person;
 use self::show::{Names, clean, text};
 use self::table::{
-    ALL, Asked, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, FOLLOW, JSON, LIMIT, LINES, NO_WAIT,
-    PREVIEW, SNAPSHOT, SOURCE, TO, ZIP, command_help, help, setup_help, usage,
+    ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
+    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, ZIP, command_help, help, setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
@@ -125,10 +129,14 @@ pub struct Console<'a> {
     reader: Reader,
     /// Reads the standard input to its end; else why not.
     input: Input,
+    /// Asks for a password where a person can answer; else why it cannot.
+    secret: Secret,
 }
 
 /// What reads the standard input for a command that takes a value from there.
 type Input = fn() -> Result<String, String>;
+/// What asks a question on the terminal, and does not show the answer (keyboard.rs).
+type Secret = fn(&str) -> Result<String, String>;
 
 // ---------------------------
 //   Console impl
@@ -144,7 +152,23 @@ impl<'a> Console<'a> {
             shown: false,
             reader: Reader::There,
             input: || Err("there is no standard input to read".into()),
+            secret: |_| Err("there is no terminal to ask it on".into()),
         }
+    }
+
+    /// Say what asks for a password.
+    #[must_use]
+    pub fn asking(mut self, secret: Secret) -> Self {
+        self.secret = secret;
+        self
+    }
+
+    /// Ask for a password. In a thread of its own, which Ctrl+C does not wait for.
+    async fn ask(&mut self, question: String) -> Result<String, String> {
+        self.wipe();
+        let (secret, (done, read)) = (self.secret, tokio::sync::oneshot::channel());
+        std::thread::spawn(move || done.send(secret(&question)));
+        read.await.unwrap_or_else(|_| Err("it cannot be asked".into()))
     }
 
     /// Say what reads the standard input.
@@ -333,7 +357,8 @@ impl Service {
             // The service's own answer first: when it does not run, that is what there is to say.
             self.ask("GET", "/api/v1/status", None).await?;
             return Err(Halt::Failed(
-                "the part of QuickRest that checks the passwords does not answer: quickrest log --source gateway says why"
+                "nothing was done: the part of QuickRest that checks the passwords does not answer: quickrest log --source gateway \
+                 says why"
                     .into(),
             ));
         };
@@ -368,33 +393,6 @@ impl Service {
             ),
             _ => format!("cannot reach the service on {}: {err}", self.socket.display()),
         }
-    }
-}
-
-// ---------------------------
-//   Person
-// ---------------------------
-/// Who a request to the gateway is made for, with what proves it.
-struct Person {
-    /// The name.
-    name: String,
-    /// The password.
-    password: String,
-    /// The one-time code, or a recovery one; "" for who has no second factor.
-    code: String,
-}
-
-// ---------------------------
-//   Person impl
-// ---------------------------
-impl Person {
-    /// The headers that carry them, percent-encoded: a header holds visible ASCII only.
-    fn headers(&self) -> Vec<(&'static str, String)> {
-        vec![
-            (gateway::PERSON, escaped(&self.name)),
-            (gateway::REAUTH_PASSWORD, escaped(&self.password)),
-            (gateway::REAUTH_CODE, escaped(&self.code)),
-        ]
     }
 }
 
@@ -722,13 +720,30 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "diff" => return diff(asked, service, console).await,
         "cat" => return cat(asked, service, console).await,
         "test" | "test-storage" => return test(asked, service, console).await,
-        "pin" => {
+        "pin" | "unpin" => {
             let names = names(service).await?;
             let (_, repo) = place(&names, asked)?;
-            let path = format!("/api/v1/repos/{repo}/snapshots/pin");
+            let path = format!("/api/v1/repos/{repo}/snapshots/{}", asked.command.name);
             let body = json!({"snapshot": asked.word(1)});
             return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
         }
+        "delete-snapshots" => {
+            let names = names(service).await?;
+            let (_, repo) = place(&names, asked)?;
+            let path = format!("/api/v1/repos/{repo}/snapshots/forget");
+            let body = json!({"snapshots": asked.words[1..]});
+            return operate(asked, service, console, stop, &names, &path, Some(&body)).await;
+        }
+        "maintain" => return protected::maintain(asked, service, console, stop).await,
+        "restic" => return protected::restic(asked, service, console, stop).await,
+        "key" => return protected::key(asked, service, console).await,
+        "change-key" => return protected::change_key(asked, service, console).await,
+        "recovery-kit" => return protected::recovery_kit(asked, service, console).await,
+        "config seal" => return protected::seal(asked, service, console).await,
+        "config import" => return protected::import(asked, service, console).await,
+        "config restore" => return protected::restore_copy(asked, service, console).await,
+        "config delete-copy" => return protected::delete_copy(asked, service, console).await,
+        "install-update" => return protected::install_update(asked, service, console).await,
         "restore" => return restore(asked, service, console, stop).await,
         name => {
             let names = names(service).await?;
@@ -1025,6 +1040,12 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         .flatten()
         .filter_map(Value::as_str)
         .collect();
+    if asked.has(&IN_PLACE) {
+        return protected::restore_in_place(asked, service, console, stop, &names, &repo).await;
+    }
+    if let Some(choice) = [&EXISTING, &BACKUP_FIRST].into_iter().find(|choice| asked.has(choice)) {
+        return Err(Halt::Usage(format!("--{} goes with --in-place", choice.name)));
+    }
     let Some(first) = roots.first() else {
         return Err(Halt::Failed(text("error.restore_roots_unset", &[])));
     };
@@ -1048,16 +1069,21 @@ async fn restore(asked: &Asked, service: &Service, console: &mut Console<'_>, st
     }
     let path = format!("/api/v1/repos/{repo}/restore");
     if asked.has(&PREVIEW) {
-        console.progress(&text("restore.previewing", &[]));
-        let seen = service.ask("POST", &format!("{path}/preview"), Some(&body)).await?;
-        if asked.has(&JSON) {
-            console.say_json(&seen);
-        } else {
-            console.say(&show::preview(&seen));
-        }
-        return Ok(EXIT_OK);
+        return preview(asked, service, console, &path, &body).await;
     }
     operate(asked, service, console, stop, &names, &path, Some(&body)).await
+}
+
+/// Say what a restore would write, and write nothing.
+async fn preview(asked: &Asked, service: &Service, console: &mut Console<'_>, path: &str, body: &Value) -> Step<u8> {
+    console.progress(&text("restore.previewing", &[]));
+    let seen = service.ask("POST", &format!("{path}/preview"), Some(body)).await?;
+    if asked.has(&JSON) {
+        console.say_json(&seen);
+    } else {
+        console.say(&show::preview(&seen));
+    }
+    Ok(EXIT_OK)
 }
 
 // ---------------------------
@@ -1074,8 +1100,17 @@ async fn operate(
     body: Option<&Value>,
 ) -> Step<u8> {
     let json = asked.has(&JSON);
-    let queued = match service.send("POST", path, body).await? {
+    let queued = match person::send(asked, service, console, protected::why(asked), "POST", path, body).await? {
         (202, op) => op,
+        // Snapshots whose deletion waits: nothing runs yet.
+        (200, data) if data["delayed"].is_number() => {
+            if json {
+                console.say_json(&data);
+            } else {
+                console.say(&show::delayed(&data));
+            }
+            return Ok(EXIT_OK);
+        }
         (_, data) => {
             let mut why = show::error_text(&data);
             // Told, not waited for: it may have started before what this one was asked for.
@@ -1101,6 +1136,9 @@ async fn operate(
     let status = op["status"].as_str().unwrap_or_default();
     if json {
         console.say_json(&op);
+    } else if status == SUCCESS && asked.command.name == "restic" {
+        // What restic said is the answer.
+        console.say(&show::said(&op));
     } else if status == SUCCESS || status == WARNING {
         console.say(&show::outcome(&op, names));
     } else {

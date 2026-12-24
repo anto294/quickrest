@@ -143,10 +143,9 @@ Before the last command, compare the fingerprints that the second one prints wit
 [server's own](../guide/storages.md#sftp-the-servers-host-key). For another port, `ssh-keyscan -p 2222`
 and `options.port=2222`.
 
-What stays out: keeping fewer snapshots than a plan does now is refused, since the page asks the
-password for it; the page does it, or a file with `quickrest config apply`. A plan or a storage
-that the file of `CONFIG_AS_CODE` names is changed in that file. A storage that plans use cannot be
-deleted.
+Keeping fewer snapshots than a plan does now asks for [the password](#with-the-password-of-an-admin),
+as the page does. A plan or a storage that the file of `CONFIG_AS_CODE` names is changed in that
+file. A storage that plans use cannot be deleted.
 
 ### Settings, notifications, copies
 
@@ -169,11 +168,39 @@ sudo quickrest change-settings email_to+=anna@example.com notify_on=always
 - **`notify_url`** and **`email_password`** are secrets: `@FILE` or `@-`, never on the line of the
   command. The address is the one of [the service](../guide/monitoring.md#notifications); for
   Telegram, `https://api.telegram.org/bot<TOKEN>/sendMessage?chat_id=<CHAT>`.
-- **`delete_delay`**, the hours a deletion waits, can be made longer. To make it shorter the page
-  asks the password; a file with `quickrest config apply` does it too.
-- A copy holds the keys: it stays in QuickRest's folder, where only root reads it. Bringing one
-  back and removing one are done in the page, with the password.
-- What stays in the page: the login, the people and their tokens, the keys, updates.
+- **`delete_delay`**, the hours a deletion waits: to make it shorter it asks for
+  [the password](#with-the-password-of-an-admin), as the page does.
+- A copy holds the keys: it stays in QuickRest's folder, where only root reads it.
+
+### With the password of an admin
+
+What the page asks the password again for, a command asks too, on the terminal:
+
+| Command | Does |
+|---|---|
+| `quickrest delete-snapshots PLAN SNAPSHOT...` | deletes snapshots; with a delay before a deletion, they wait first |
+| `quickrest unpin PLAN SNAPSHOT` | lets the retention remove a pinned snapshot again |
+| `quickrest restore PLAN PATH... --in-place` | puts files back where they were, inside [`RESTORE_INPLACE_ROOTS`](../guide/restore.md); `--existing` says what to do with a file that is there (`keep` unless set, `newer`, `replace`, `rollback`), `--backup-first` backs the plan up before. `--preview` asks nothing |
+| `quickrest restic PLAN COMMAND...` | a command of restic, as the console of the page takes it; one that only reads asks nothing |
+| `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete |
+| `quickrest key [PLAN]` | shows the global key, or that of a plan's repository |
+| `quickrest change-key [PLAN] --yes` | changes the global key; for a plan, gives its repository a key of its own, or with `--global` the global one. Without `--yes` it says what it does |
+| `quickrest recovery-kit FILE` | writes the [recovery kit](../admin/keys-and-recovery.md) in a new file. Once it is away from this machine, `--saved FILE` says so |
+| `quickrest config restore NAME` | goes back to a copy of the state (`--history`: with its history) |
+| `quickrest config delete-copy NAME` | deletes a copy |
+| `quickrest config seal FILE` | writes the whole state in a new file, sealed with a passphrase, for another install |
+| `quickrest config import FILE` | brings in the state of such a file |
+| `quickrest install-update` | installs the newest release, as **Update now** does |
+
+- **Who**: the main account, or the person of `--as NAME`. It counts as theirs: their roles, their
+  second factor, the limit of wrong passwords, their name in the audit log. With
+  [four eyes](../admin/safeguards.md) on, it waits for another admin: once they approve it, give
+  the same command again within an hour.
+- **In a script**, `--password @FILE` takes the password from a file, `--password @-` from another
+  program. A person with a second factor needs `--code` too, so make one without for a script, and
+  with no more roles than it needs.
+- Where only single sign-on logs in, there is no password to give: it is done in the page.
+- A file is written new, readable by its owner alone; one that is there is never written over.
 
 ### Locked out
 
@@ -262,12 +289,12 @@ use [the metrics](integrations.md) or the notifications.
 The commands have the roles **operator** and **restorer**, decided by the service and not by the
 command. Of what an administrator manages they do some things more, one by one: make, change and
 delete plans and storages, pause a plan and let it run again, count what a backup would hold,
-change the settings, send a test notification, make a copy of QuickRest's state, and apply a file
-of configuration as code.
+change the settings, send a test notification, make a copy of QuickRest's state, look into a
+storage, look for an update, clear the history, and apply a file of configuration as code.
 
-Whatever the page asks the password again for stays there: showing or changing keys, the recovery
-kit, deleting or unpinning snapshots, keeping fewer of them or for less time once they wait to be
-deleted, restoring over files, bringing back a copy of the state, installing an update.
+Whatever the page asks the password again for is refused to a command by itself. It is done for a
+person who gives their password, and only as far as that person may:
+[With the password of an admin](#with-the-password-of-an-admin).
 
 What a command starts, stops, changes or takes out of a backup (`cat`) is in the audit log, with
 the user who gave it (with `sudo`, the one who used it) and `the command line` for the address.

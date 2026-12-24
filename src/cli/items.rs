@@ -7,8 +7,8 @@ use tokio_util::sync::CancellationToken;
 
 use super::fields::{self, Given, Kind};
 use super::show::{self, Names, clean};
-use super::table::{Asked, EVERY, JSON, YES};
-use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, item, names};
+use super::table::{Asked, EVERY, JSON, PASSWORD, YES};
+use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, item, names, person, protected};
 use crate::declared::MAX_SECRET_FILE;
 
 /// What the API adds to a plan or a storage it gives: how it is, not what it is.
@@ -135,7 +135,7 @@ pub(super) async fn add(
         return Err(Halt::Failed(missing));
     }
     let path = format!("/api/v1/{}", kind.list());
-    match save(service, "POST", &path, &document, SAVING, console, stop).await? {
+    match save(asked, service, "POST", &path, &document, SAVING, console, stop).await? {
         (201, answer) => saved(kind, None, &answer, names, asked, service, console).await,
         (_, data) => Err(Halt::Failed(show::not_saved(&data, &names))),
     }
@@ -226,7 +226,7 @@ pub(super) async fn change(
             (200, json!({kind.word(): before}))
         } else {
             let path = format!("/api/v1/{}/{id}", kind.list());
-            save(service, "PUT", &path, &document, SAVING, console, stop).await?
+            save(asked, service, "PUT", &path, &document, SAVING, console, stop).await?
         };
         if status == 200 {
             // What it is now, as the service keeps it.
@@ -261,7 +261,9 @@ fn kept_secrets(storage: &Value) -> Value {
 // ---------------------------
 /// Send a document to be saved, and a plan or a storage tested, which takes as long as a server
 /// that does not answer. Ctrl+C leaves it to the service, which goes on with what it has begun.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn save(
+    asked: &Asked,
     service: &Service,
     method: &str,
     path: &str,
@@ -271,14 +273,27 @@ pub(super) async fn save(
     stop: &CancellationToken,
 ) -> Step<(u16, Value)> {
     console.progress(doing);
+    let (status, data) = tokio::select! {
+        biased;
+        answer = service.send(method, path, Some(document)) => answer?,
+        () = stop.cancelled() => return Err(left(console)),
+    };
+    if data["error"] != "reauth_required" || !asked.takes(&PASSWORD) {
+        return Ok((status, data));
+    }
+    let person = person::ask(asked, service, console, protected::why(asked)).await?;
+    console.progress(doing);
     tokio::select! {
         biased;
-        answer = service.send(method, path, Some(document)) => answer,
-        () = stop.cancelled() => {
-            console.note("The service goes on with it. What came of it: quickrest log --source audit");
-            Err(Halt::Left)
-        }
+        answer = person::send_for(&person, service, method, path, Some(document)) => answer,
+        () = stop.cancelled() => Err(left(console)),
     }
+}
+
+/// Ctrl+C while it saves.
+fn left(console: &mut Console<'_>) -> Halt {
+    console.note("The service goes on with it. What came of it: quickrest log --source audit");
+    Halt::Left
 }
 
 // ---------------------------

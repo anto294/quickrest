@@ -131,7 +131,91 @@ pub const YES: Choice = Choice {
 pub const PASSWORD: Choice = Choice {
     name: "password",
     value: "@FILE",
-    does: "take the password from this file, or with @- from another program",
+    does: "take the password from this file, or with @- from another program (default: ask it)",
+};
+/// --as.
+pub const AS: Choice = Choice {
+    name: "as",
+    value: "NAME",
+    does: "the person who gives the password (default: the main account)",
+};
+/// --code.
+pub const CODE: Choice = Choice {
+    name: "code",
+    value: "CODE",
+    does: "the one-time code of that person, or a recovery code",
+};
+/// --in-place.
+pub const IN_PLACE: Choice = Choice {
+    name: "in-place",
+    value: "",
+    does: "put the files back where they were (inside RESTORE_INPLACE_ROOTS)",
+};
+/// --existing.
+pub const EXISTING: Choice = Choice {
+    name: "existing",
+    value: "KIND",
+    does: "a file that is there: keep it (default), newer, replace, or rollback",
+};
+/// --backup-first.
+pub const BACKUP_FIRST: Choice = Choice {
+    name: "backup-first",
+    value: "",
+    does: "with --in-place, back the plan up before",
+};
+/// --new.
+pub const NEW: Choice = Choice {
+    name: "new",
+    value: "@FILE",
+    does: "the new key, from this file (default: one made now, and shown once)",
+};
+/// --global.
+pub const GLOBAL: Choice = Choice {
+    name: "global",
+    value: "",
+    does: "give the repository of the plan the global key again",
+};
+/// --saved.
+pub const SAVED: Choice = Choice {
+    name: "saved",
+    value: "",
+    does: "the kit of this file was put away: stop asking for it",
+};
+/// --passphrase.
+pub const PASSPHRASE: Choice = Choice {
+    name: "passphrase",
+    value: "@FILE",
+    does: "take the passphrase of the file from here (default: ask it)",
+};
+/// --copy.
+pub const FROM: Choice = Choice {
+    name: "copy",
+    value: "NAME",
+    does: "the state of this copy, not that of now",
+};
+/// --history.
+pub const HISTORY: Choice = Choice {
+    name: "history",
+    value: "",
+    does: "bring back the history of the copy too",
+};
+/// --address.
+pub const ADDRESS: Choice = Choice {
+    name: "address",
+    value: "URL",
+    does: "the address where a login may delete (default: the storage's maintenance address)",
+};
+/// --no-retention.
+pub const NO_RETENTION: Choice = Choice {
+    name: "no-retention",
+    value: "",
+    does: "leave the snapshots, and prune only",
+};
+/// --no-prune.
+pub const NO_PRUNE: Choice = Choice {
+    name: "no-prune",
+    value: "",
+    does: "apply the retention, and do not prune",
 };
 /// --all of the fields.
 pub const EVERY: Choice = Choice {
@@ -330,7 +414,20 @@ pub const COMMANDS: &[Command] = &[
         group: "",
         takes: "PLAN PATH...",
         words: (2, 101),
-        choices: &[&SNAPSHOT, &TO, &COPY, &PREVIEW, &NO_WAIT, &JSON],
+        choices: &[
+            &SNAPSHOT,
+            &TO,
+            &COPY,
+            &PREVIEW,
+            &NO_WAIT,
+            &JSON,
+            &IN_PLACE,
+            &EXISTING,
+            &BACKUP_FIRST,
+            &AS,
+            &PASSWORD,
+            &CODE,
+        ],
         does: "restore files or folders into a new folder",
         more: "It never writes over a file: the new folder is made inside one of RESTORE_ROOTS, and what is\n\
                restored keeps its whole path in it. To put files back where they were, use the page.",
@@ -465,15 +562,15 @@ pub const COMMANDS: &[Command] = &[
         group: "",
         takes: "PLAN FIELD=VALUE...",
         words: (2, WORDS_MAX),
-        choices: &[&JSON],
+        choices: &[&JSON, &AS, &PASSWORD, &CODE],
         does: "change fields of a plan, and nothing else of it",
         more: "In a list, FIELD+=VALUE adds one to those there are and FIELD-=VALUE takes one away; FIELD= empties it:\n\
                \n\
                \u{20} quickrest change-plan Documents schedule='0 4 * * *'\n\
                \u{20} quickrest change-plan Documents paths+=/srv/scans excludes-='*.tmp' name=Papers\n\
                \n\
-               quickrest plan PLAN shows its fields as they are. To keep fewer snapshots, use the page: it asks for\n\
-               the password.",
+               quickrest plan PLAN shows its fields as they are. To keep fewer snapshots it asks for the password of\n\
+               an admin, as the page does.",
     },
     Command {
         name: "delete-plan",
@@ -532,6 +629,93 @@ pub const COMMANDS: &[Command] = &[
         more: "",
     },
     Command {
+        name: "delete-snapshots",
+        group: "With the password of an admin",
+        takes: "PLAN SNAPSHOT...",
+        words: (2, WORDS_MAX),
+        choices: &[&COPY, &NO_WAIT, &JSON, &AS, &PASSWORD, &CODE],
+        does: "delete snapshots of a plan",
+        more: "What only they hold is lost. With a delay before a deletion they wait first: quickrest deletions.",
+    },
+    Command {
+        name: "unpin",
+        group: "",
+        takes: "PLAN SNAPSHOT",
+        words: (2, 2),
+        choices: &[&COPY, &NO_WAIT, &JSON, &AS, &PASSWORD, &CODE],
+        does: "let the retention remove a pinned snapshot again",
+        more: "",
+    },
+    Command {
+        name: "restic",
+        group: "",
+        takes: "PLAN COMMAND...",
+        words: (2, WORDS_MAX),
+        choices: &[&COPY, &NO_WAIT, &JSON, &AS, &PASSWORD, &CODE],
+        does: "a command of restic on the repository of a plan, as the console of the page",
+        more: "What follows PLAN is restic's, options too. Only what changes the repository asks for the password:\n\
+               \n\
+               \u{20} quickrest restic Documents snapshots --tag important\n\
+               \u{20} quickrest restic Documents tag --add important 1a2b3c4d",
+    },
+    Command {
+        name: "maintain",
+        group: "",
+        takes: "PLAN [login.NAME=VALUE...]",
+        words: (1, WORDS_MAX),
+        choices: &[
+            &ADDRESS,
+            &NO_RETENTION,
+            &NO_PRUNE,
+            &COPY,
+            &NO_WAIT,
+            &JSON,
+            &AS,
+            &PASSWORD,
+            &CODE,
+        ],
+        does: "the retention and a prune on a storage that refuses deletions",
+        more: "With a login that may delete, used now and never kept:\n\
+               \n\
+               \u{20} quickrest maintain Documents login.user=cleaner login.password=@/root/cleaner",
+    },
+    Command {
+        name: "key",
+        group: "",
+        takes: "[PLAN]",
+        words: (0, 1),
+        choices: &[&COPY, &JSON, &AS, &PASSWORD, &CODE],
+        does: "show the key of the backups, or that of a plan",
+        more: "",
+    },
+    Command {
+        name: "change-key",
+        group: "",
+        takes: "[PLAN]",
+        words: (0, 1),
+        choices: &[&YES, &NEW, &GLOBAL, &COPY, &JSON, &AS, &PASSWORD, &CODE],
+        does: "change the global key, or give a plan one of its own",
+        more: "Save the recovery kit again after.",
+    },
+    Command {
+        name: "recovery-kit",
+        group: "",
+        takes: "FILE",
+        words: (1, 1),
+        choices: &[&SAVED, &JSON, &AS, &PASSWORD, &CODE],
+        does: "write the recovery kit in a new file: every key, repository and storage",
+        more: "Keep it away from this machine, then tell with --saved FILE that it is.",
+    },
+    Command {
+        name: "install-update",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON, &AS, &PASSWORD, &CODE],
+        does: "install the newest release, as Update now of the page",
+        more: "",
+    },
+    Command {
         name: "settings",
         group: "Set up",
         takes: "",
@@ -545,7 +729,7 @@ pub const COMMANDS: &[Command] = &[
         group: "",
         takes: "FIELD=VALUE...",
         words: (1, WORDS_MAX),
-        choices: &[&JSON],
+        choices: &[&JSON, &AS, &PASSWORD, &CODE],
         does: "change settings, and nothing else of them",
         more: "Where the notifications go, and when; the name of the install; the operations at once; the copies of\n\
                QuickRest's own state:\n\
@@ -555,7 +739,7 @@ pub const COMMANDS: &[Command] = &[
                \u{20} quickrest change-settings state_copy_schedule='15 0 * * *' state_copies=30\n\
                \n\
                notify_url and email_password are secrets: @FILE takes them from a file, @- from another program. A\n\
-               shorter delete_delay is the page's to set: it asks for the password.",
+               shorter delete_delay asks for the password of an admin, as the page does.",
     },
     Command {
         name: "test-notification",
@@ -593,7 +777,7 @@ pub const COMMANDS: &[Command] = &[
         words: (0, 0),
         choices: &[&JSON],
         does: "the copies of QuickRest's own state on this machine",
-        more: "To bring one back, or to remove one, use the page: it asks for the password.",
+        more: "quickrest config restore brings one back, quickrest config delete-copy removes one.",
     },
     Command {
         name: "config copy",
@@ -604,6 +788,42 @@ pub const COMMANDS: &[Command] = &[
         does: "make one now: the configuration, the keys and the history",
         more: "It stays on this machine, where root alone reads it, until it is removed in the page. For a place away\n\
                from here there is the export of the page, encrypted with a passphrase.",
+    },
+    Command {
+        name: "config restore",
+        group: "",
+        takes: "NAME",
+        words: (1, 1),
+        choices: &[&HISTORY, &JSON, &AS, &PASSWORD, &CODE],
+        does: "go back to a copy of the state: it asks for the password",
+        more: "A copy of the present state is made first, so it can be undone.",
+    },
+    Command {
+        name: "config delete-copy",
+        group: "",
+        takes: "NAME",
+        words: (1, 1),
+        choices: &[&AS, &PASSWORD, &CODE],
+        does: "delete a copy of the state: it asks for the password",
+        more: "",
+    },
+    Command {
+        name: "config seal",
+        group: "",
+        takes: "FILE",
+        words: (1, 1),
+        choices: &[&PASSPHRASE, &FROM, &AS, &PASSWORD, &CODE],
+        does: "the whole state in a new file, sealed with a passphrase: it asks for the password",
+        more: "To move to another install, or to keep the state away from this machine.",
+    },
+    Command {
+        name: "config import",
+        group: "",
+        takes: "FILE",
+        words: (1, 1),
+        choices: &[&PASSPHRASE, &JSON, &AS, &PASSWORD, &CODE],
+        does: "bring in the state of a sealed file: it asks for the password",
+        more: "Every plan, storage, setting and key is replaced. A copy of the present state is made first.",
     },
     Command {
         name: CONFIG_APPLY,
@@ -666,7 +886,9 @@ impl Asked {
         let mut rest = arguments.iter().skip(1);
         let mut only_words = false;
         while let Some(argument) = rest.next() {
-            if only_words || !argument.starts_with('-') || argument == "-" {
+            // After the plan, the options are restic's.
+            let restics = name == "restic" && !asked.words.is_empty();
+            if only_words || restics || !argument.starts_with('-') || argument == "-" {
                 asked.words.push(argument.clone());
                 continue;
             }

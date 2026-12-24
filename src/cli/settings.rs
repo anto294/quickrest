@@ -51,7 +51,7 @@ pub(super) async fn change(asked: &Asked, service: &Service, console: &mut Conso
         let (status, answer) = if nothing {
             (200, before.clone())
         } else {
-            items::save(service, "PUT", SETTINGS_PATH, &document, "Saving...", console, stop).await?
+            items::save(asked, service, "PUT", SETTINGS_PATH, &document, "Saving...", console, stop).await?
         };
         if status == 200 {
             if asked.has(&JSON) {

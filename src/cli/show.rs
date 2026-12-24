@@ -517,6 +517,16 @@ pub fn outcome(op: &Value, names: &Names) -> String {
     shown
 }
 
+/// What a command of restic's said: the log of its operation, after the line with the command.
+pub fn said(op: &Value) -> String {
+    let log: Vec<String> = list(&op["log"]).iter().map(|line| clean(&plain(line))).collect();
+    let from = log
+        .iter()
+        .position(|line| line.starts_with("$ restic "))
+        .map_or(0, |at| at + 1);
+    log[from..].iter().fold(String::new(), |said, line| said + line + "\n")
+}
+
 /// The last lines of an operation's log, and how to read the rest.
 pub fn log_tail(op: &Value, most: usize) -> String {
     let log = list(&op["log"]);
@@ -1363,12 +1373,6 @@ pub fn saved(kind: Kind, one: &Value, changes: Option<&[String]>, tested: &Value
 
 /// Why a plan or a storage was not saved, and what to do about it from here.
 pub fn not_saved(data: &Value, names: &Names) -> String {
-    // The page asks the password for it: a command has none to give.
-    if data["error"] == "reauth_required" {
-        return "nothing was saved: this lets the retention remove snapshots that the plan keeps now. The page does \
-                it, after the password; so does a file of configuration as code: quickrest config apply"
-            .into();
-    }
     let mut why = error_text(data);
     let problems = list(&data["problems"]);
     let any = |code: &str| problems.iter().any(|problem| problem["code"] == code);
@@ -1414,12 +1418,6 @@ pub fn settings_saved(changes: &[String], sending: bool) -> String {
 
 /// Why the settings were not saved, and what to do about it from here.
 pub fn settings_not_saved(data: &Value) -> String {
-    // The page asks the password for it: a command has none to give.
-    if data["error"] == "reauth_required" {
-        return "nothing was saved: with a shorter delete_delay, snapshots are deleted with less time to keep them. The \
-                page does it, after the password; so does a file of configuration as code: quickrest config apply"
-            .into();
-    }
     error_text(data)
 }
 
@@ -1532,12 +1530,18 @@ pub fn declared(status: &Value) -> String {
     }
 }
 
-/// What a restore into a new folder would write, and whether there is room.
+/// What a restore would write, and whether there is room: "~" before what it replaces, "-" before
+/// what it deletes.
 pub fn preview(seen: &Value) -> String {
     let changes = list(&seen["changes"]);
     let mut shown = String::new();
     for change in changes.iter().take(PREVIEW_SHOWN) {
-        let _ = writeln!(shown, "  {}", clean(&plain(&change["path"])));
+        let sign = match change["action"].as_str() {
+            Some("replace") => '~',
+            Some("delete") => '-',
+            _ => ' ',
+        };
+        let _ = writeln!(shown, "{sign} {}", clean(&plain(&change["path"])));
     }
     if seen["truncated"] == true || changes.len() > PREVIEW_SHOWN {
         let most = changes.len().min(PREVIEW_SHOWN).to_string();
@@ -1546,8 +1550,12 @@ pub fn preview(seen: &Value) -> String {
     if seen["partial"] == true {
         let _ = writeln!(shown, "{}", text("restore.preview_partial", &[]));
     }
+    for folder in list(&seen["spared"]) {
+        let _ = writeln!(shown, "! {} {}", clean(&plain(folder)), text("restore.preview_spared", &[]));
+    }
     // The folders above them are made too, and counted.
-    let files = seen["add"].as_u64().unwrap_or(0);
+    let count = |key: &str| seen[key].as_u64().unwrap_or(0);
+    let files = count("add") + count("replace") + count("delete");
     if files == 0 && seen["partial"] != true {
         let _ = writeln!(shown, "{}", text("restore.preview_nothing", &[]));
         return shown;
@@ -1559,6 +1567,11 @@ pub fn preview(seen: &Value) -> String {
         _ => "restore.preview_space",
     };
     let room = text(key, &[("size", size(bytes)), ("free", size(free))]);
+    if count("replace") + count("delete") > 0 {
+        let of = |key: &str| format!("{}: {}", text(&format!("restore.preview_{key}"), &[]), count(key));
+        let _ = writeln!(shown, "{}. {room}", ["add", "replace", "delete", "same"].map(of).join(", "));
+        return shown;
+    }
     let _ = writeln!(shown, "Files and folders: {files}. {room}");
     shown
 }
@@ -1708,4 +1721,89 @@ pub fn not_recovered(data: &Value) -> String {
         }
         _ => error_text(data),
     }
+}
+
+// ---------------------------
+//   What needed a password, in words
+// ---------------------------
+/// Why a person was not let through: wrong, not an admin, or waiting for another one.
+pub fn not_let_through(data: &Value) -> String {
+    let why = error_text(data);
+    if data["error"] != "approval_pending" {
+        return why;
+    }
+    format!(
+        "{why} It is request {}. Once it is approved, give the same command again within an hour.",
+        clean(&plain(&data["approval"]["id"]))
+    )
+}
+
+/// Snapshots whose deletion waits.
+pub fn delayed(data: &Value) -> String {
+    match data["delayed"].as_u64() {
+        Some(0) => "They wait to be deleted already: quickrest deletions\n".into(),
+        Some(count) => format!(
+            "{count} will be deleted after {}. To keep them until then: quickrest keep. Those that wait: quickrest deletions\n",
+            when(&data["due"])
+        ),
+        None => String::new(),
+    }
+}
+
+/// What a change of keys does, and the line that does it. words: the plan, as it was written.
+pub fn key_change(repo: Option<&str>, names: &Names, words: &[String]) -> String {
+    let (what, plan) = match repo {
+        Some(repo) => (
+            format!(
+                "this changes the key of the repository {:?}.",
+                clean(&names.name("repos", repo))
+            ),
+            words
+                .first()
+                .map(|word| format!(" {}", fields::quoted(word)))
+                .unwrap_or_default(),
+        ),
+        None => (text("key.change_danger", &[]), String::new()),
+    };
+    format!("{what}\nTo do it: quickrest change-key{plan} --yes, with the other options as they are")
+}
+
+/// What became of a change of keys: the new one when it was made, and each repository.
+pub fn key_changed(report: &Value, names: &Names) -> String {
+    if report["running"] == true {
+        return "It takes long, and goes on: quickrest operations shows when it ends. Then save the recovery kit again.\n"
+            .into();
+    }
+    let mut told = String::new();
+    if let Some(key) = report["key"].as_str() {
+        let _ = writeln!(told, "The new key: {}\n{}", clean(key), text("key.keep_it", &[]));
+    }
+    for one in list(&report["repos"]) {
+        let name = clean(&names.name("repos", &plain(&one["repo"])));
+        let code = one["code"].as_str().unwrap_or_default();
+        let why = |code: &str| text(&format!("error.{code}"), &[]);
+        let _ = match (one["ok"] == true, code) {
+            (true, "") => writeln!(told, "  {name}: changed"),
+            (true, code) => writeln!(told, "! {name}: {}", why(code)),
+            (false, code) => writeln!(told, "! {name}: it keeps the key it had. {}", why(code)),
+        };
+    }
+    told.push_str("Save the recovery kit again: quickrest recovery-kit FILE\n");
+    told
+}
+
+/// What came back with a state brought in.
+pub fn brought_back(done: &Value) -> String {
+    let count = |key: &str| text(&format!("count.{key}"), &[("count", plain(&done[key]))]);
+    let params = [
+        ("plans", count("plans")),
+        ("storages", count("storages")),
+        ("before", clean(&plain(&done["before"]))),
+    ];
+    let key = if done["before"].is_string() {
+        "selfbackup.brought_back"
+    } else {
+        "selfbackup.brought_back_broken"
+    };
+    format!("{}\n", text(key, &params))
 }

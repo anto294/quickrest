@@ -3850,6 +3850,10 @@ fn what_a_command_may_do() {
         ("POST", "/api/v1/plans/dry-run"),
         ("POST", "/api/v1/notify/test"),
         ("PUT", "/api/v1/settings"),
+        ("POST", "/api/v1/recovery-kit/saved"),
+        ("POST", "/api/v1/storages/{storage}/repository"),
+        ("POST", "/api/v1/operations/remove"),
+        ("POST", "/api/v1/update/check"),
     ] {
         assert!(may(method, template, template), "{method} {template}");
         assert!(
@@ -3857,10 +3861,18 @@ fn what_a_command_may_do() {
             "{template}"
         );
     }
+    let folders = "/api/v1/storages/{storage}/folders";
+    assert!(may("GET", folders, folders) && !may("POST", folders, folders));
     let copies = "/api/v1/state/copies";
     assert!(may("GET", copies, copies) && may("POST", copies, copies) && !may("DELETE", copies, copies));
     let operation = "/api/v1/plans/{plan}/{op}";
-    for (last, allowed) in [("pause", true), ("resume", true), ("command", false), ("anything", false)] {
+    for (last, allowed) in [
+        ("pause", true),
+        ("resume", true),
+        ("command", true),
+        ("run", false),
+        ("anything", false),
+    ] {
         assert_eq!(
             may("POST", operation, &format!("/api/v1/plans/abcd1234/{last}")),
             allowed,
@@ -3874,9 +3886,8 @@ fn what_a_command_may_do() {
         ("DELETE", "/api/v1/state/copies/{name}"),
         ("POST", "/api/v1/state/export"),
         ("POST", "/api/v1/update/install"),
-        ("POST", "/api/v1/storages/{storage}/repository"),
-        ("GET", "/api/v1/storages/{storage}/folders"),
         ("POST", "/api/v1/host-keys"),
+        ("POST", "/api/v1/recovery-kit"),
         ("GET", "/api/v1/browse"),
         ("POST", "/api/v1/key"),
         ("POST", "/api/v1/state/import"),
