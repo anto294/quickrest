@@ -3181,6 +3181,32 @@ test("the page of a plan says why its last backup ended with a warning", async (
   await expect(said).toHaveCount(0);
 });
 
+test("the dashboard is not green when a backup ended with a warning", async ({ page }) => {
+  const last = { id: 1, kind: "backup", status: "warning", error_code: "replica_failed", error: "the server is off", ended: Math.floor(Date.now() / 1000) - 7200 };
+  let state = "warned";
+  await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { last, last_good: last }));
+  await answerWith(page, "/api/v1/dashboard?*", (board) => board.plans.forEach((plan) => (plan.state = state)));
+  await logIn(page);
+  const hero = page.locator(".hero");
+  await expect(hero.getByRole("heading")).toHaveText("A backup ended with a warning");
+  await expect(hero).toHaveClass(/ warn( |$)/);
+  await expect(hero.locator(".hero-plans li").first()).toContainText(/^Documents.* · 2 hours ago$/);
+  // It was made on time all the same.
+  await expect(hero.locator(".hero-line")).toContainText(/(\d+) of \1 plans on time/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".hero-plans")).toEqual([]);
+  // In the list of the plans too, where it can be asked for.
+  await page.goto("/#/plans");
+  const chip = page.locator("#view .state.warned").first();
+  await expect(chip).toHaveText("Warning");
+  expect(await faintWords(page, "#view .state.warned")).toEqual([]);
+  await expect(page.getByLabel("Filter by state").locator("option", { hasText: "Warning" })).toHaveCount(1);
+  state = "ok";
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
+});
+
 test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
   // The volumes are on a disk of their own; one folder of a saved plan is a link, another leads elsewhere.
   await someContainers(page, (told) => {

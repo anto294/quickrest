@@ -531,6 +531,10 @@ async fn the_retention_waits_for_a_folder_that_is_gone() {
         let waits = told["log"].to_string().contains("Retention not applied");
         let forgot = told["summary"]["forgot"].as_u64();
         assert_eq!(waits, forgot.is_none(), "{told}");
+        // One that is not to go back to: the last good one is another.
+        assert_eq!(told["summary"]["lacks"] == true, waits, "{told}");
+        let good = engine.history.last_good(BACKUP, &plan).unwrap().unwrap();
+        assert_eq!(json!(good.id) == told["id"], !waits, "{told}");
         let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
         (text("error_code"), forgot, text("error"))
     };

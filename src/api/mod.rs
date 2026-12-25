@@ -804,7 +804,7 @@ async fn get_status(State(app): State<App>) -> Response {
             .iter()
             .map(|plan| {
                 let last = history.last(BACKUP, Some(&plan.id), None, DONE).ok().flatten();
-                let good = history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING]).ok().flatten();
+                let good = history.last_good(BACKUP, &plan.id).ok().flatten();
                 let next = next_run(plan, now);
                 let verified = history
                     .get_meta(&format!("verified:{}", plan.id))

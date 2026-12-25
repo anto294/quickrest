@@ -9,8 +9,8 @@ check pings, metrics, the audit log.
 The first page. From top to bottom:
 
 - **The headline**: "Everything is protected", or what is wrong first (a backup failing, a
-  plan late or paused, a plan with no backup yet), with "N of M plans on time" and how many
-  were restored in a test lately.
+  plan late, one with no backup yet, one whose last backup ended with a warning, one paused), with
+  "N of M plans on time" and how many were restored in a test lately.
 - **Needs attention**: problems to act on (a storage full soon, a plan out of its objective,
   snapshots waiting to be deleted, approvals waiting, a newer release, a configuration as code
   refused).
@@ -84,7 +84,9 @@ back as the history goes. A day with many shows the failed ones first.
 - in all: plans with an objective, those within it now, the average time within;
 - the encryption used.
 
-A recovery point is the start of a backup that went well (with or without warnings). Plans
+A recovery point is the start of a backup that went well, with or without warnings. One that
+[lacks something that older ones have](plans.md#when-a-disk-is-not-mounted), a disk that was not mounted
+for example, is not a recovery point, and is counted with the failures. Plans
 paused or never backed up are not measured. **Print** it or save it as PDF for an audit; CSV
 and JSON exports carry the same figures (`GET /api/v1/report?days=N` too).
 
@@ -121,7 +123,7 @@ What is notified:
 | A request waits for an admin's approval (four eyes) | yes |
 | A USB disk's backups are done: it can be unplugged | no, yes if some failed |
 | No operation can start, because the history cannot be written (the disk of the configuration is full) | yes, once |
-| The summary of the week | yes when a plan needs a look |
+| The summary of the week, with the plans that need a look | yes when one is failing, late or without a backup |
 
 A notification that cannot be sent (the network is down, the service does not answer) is tried
 again for a day, after 1, 5, 15 and 30 minutes and then every hour, and says that it is late. It
@@ -138,7 +140,7 @@ Name), to tell several installs apart. The payload of each service is in
 
 On Mondays at 08:00 by default (**Summary of the week**, any schedule, or off): how the last 7
 days went, the number of backups and how many went well, and the plans that need a look (last
-backup failed, late, never backed up). Sent unless notifications are set to Never.
+backup failed or ended with a warning, late, never backed up). Sent unless notifications are set to Never.
 
 ## Health check pings
 

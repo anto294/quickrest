@@ -117,6 +117,7 @@ check scheduled at the same time as the plan's backup moves after it.
 | State | Meaning |
 |---|---|
 | On time | The last backup went well and the next is scheduled |
+| Warning | The last backup ended with a warning: a copy that failed, a file that could not be read, a disk that is not mounted. The plan's page says which |
 | Late | No backup since its last scheduled run |
 | Failing | The last backup failed |
 | Never run | No backup yet |
@@ -125,7 +126,8 @@ check scheduled at the same time as the plan's backup moves after it.
 
 ## Recovery point objective (RPO)
 
-The most hours of changes a plan may lose: when its newest good backup is older than this,
+The most hours of changes a plan may lose: when its newest good backup is older than this (one that
+[lacks something that older ones have](../guide/plans.md#when-a-disk-is-not-mounted) is not a good one),
 the plan is **out of its objective**, a notification goes out, and the
 [compliance report](../guide/monitoring.md#compliance-report) counts the breach.
 

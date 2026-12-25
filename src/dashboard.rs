@@ -5,8 +5,8 @@
 //!   each plan's repository on it (engine.rs measures a repository after each backup);
 //! - for each plan, its last RECENT backups (status, when) for the page's run strip;
 //! - the state of each plan: ok, late (a scheduled run is overdue, by the schedule it had when
-//!   the run was due), failing (its last backup failed), never (never backed up), manual (no
-//!   schedule) or off (disabled);
+//!   the run was due), failing (its last backup failed), warned (it ended with a warning), never
+//!   (never backed up), manual (no schedule) or off (disabled);
 //! - the calendar: every scheduled run in a range of time, for every schedule, and the runs
 //!   made in one.
 //!
@@ -60,7 +60,9 @@ pub struct Since {
 pub struct Last {
     /// Its last ended backup.
     pub ended: Option<Record>,
-    /// Its last good one.
+    /// Its last one that made a snapshot.
+    pub made: Option<Record>,
+    /// Its last good one (History::last_good).
     pub good: Option<Record>,
     /// When its schedule was changed, if it was.
     pub changed: Option<Since>,
@@ -116,7 +118,8 @@ pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusql
         #[allow(clippy::cast_possible_truncation)]
         let found = Last {
             ended: history.last(BACKUP, Some(&plan.id), None, DONE)?,
-            good: history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?,
+            made: history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?,
+            good: history.last_good(BACKUP, &plan.id)?,
             changed: changed(history, &plan.id, now as i64)?,
         };
         last.insert(plan.id.clone(), found);
@@ -154,7 +157,7 @@ pub fn summary(config: &Config, backups: &[Record], last: &BTreeMap<String, Last
         }
         if status != CANCELLED {
             counted += 1;
-            good += u64::from(status == SUCCESS || status == WARNING);
+            good += u64::from(backup.row.good());
         }
     }
     #[allow(clippy::cast_precision_loss)]
@@ -289,8 +292,9 @@ fn sizes(config: &Config, backups: &[Record], days: &[String]) -> Value {
 // ---------------------------
 //   plan_state
 // ---------------------------
-/// off (disabled), failing (its last backup failed), never (never backed up), manual (no
-/// schedule), late (a scheduled run is overdue by LATE_GRACE) or ok.
+/// off (disabled), failing (its last backup failed), never (never backed up), late (a scheduled
+/// run is overdue by LATE_GRACE), warned (its last backup ended with a warning), manual (no
+/// schedule) or ok.
 fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static str {
     if !enabled {
         return "off";
@@ -301,8 +305,9 @@ fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static 
     if last.ended.is_none() {
         return "never";
     }
+    let warned = last.ended.as_ref().is_some_and(|r| r.row.status == WARNING);
     if schedule.is_empty() {
-        return "manual";
+        return if warned { "warned" } else { "manual" };
     }
     // A wall clock in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
@@ -311,14 +316,16 @@ fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static 
     // found the plan busy. So the end counts, not when the backup was queued.
     #[allow(clippy::cast_precision_loss)]
     let late = due.is_some_and(|due| {
-        let good = last.good.as_ref();
-        good.is_none_or(|g| g.row.ended.unwrap_or(g.row.queued) < due as f64)
+        let made = last.made.as_ref();
+        made.is_none_or(|m| m.row.ended.unwrap_or(m.row.queued) < due as f64)
     });
     if late {
         "late"
-    } else if last.good.is_none() {
+    } else if last.made.is_none() {
         // Only cancelled so far, and none was due yet.
         "never"
+    } else if warned {
+        "warned"
     } else {
         "ok"
     }
@@ -411,6 +418,7 @@ mod tests {
         let state = |schedule: &str, enabled: bool, ended: Option<&Record>, good: Option<&Record>, now: f64| {
             let last = Last {
                 ended: ended.cloned(),
+                made: good.cloned(),
                 good: good.cloned(),
                 changed: None,
             };
@@ -422,6 +430,21 @@ mod tests {
         assert_eq!(state("", true, Some(&old), Some(&old), now), "manual");
         assert_eq!(state(daily, true, Some(&ok), Some(&ok), now), "ok");
         assert_eq!(state(daily, true, Some(&old), Some(&old), now), "late");
+        // With a warning, on time or without a schedule; one that is overdue is late first.
+        let warned = backup("p", WARNING, at(2030, 5, 10, 3, 0), None);
+        assert_eq!(state(daily, true, Some(&warned), Some(&warned), now), "warned");
+        assert_eq!(state("", true, Some(&warned), Some(&warned), now), "warned");
+        assert_eq!(state(daily, false, Some(&warned), Some(&warned), now), "off");
+        let before = backup("p", WARNING, at(2030, 5, 8, 3, 0), None);
+        assert_eq!(state(daily, true, Some(&before), Some(&before), now), "late");
+        // One made on time that is not to go back to (it lacks a disk) is on time.
+        let last = Last {
+            ended: Some(warned.clone()),
+            made: Some(warned),
+            good: Some(before),
+            changed: None,
+        };
+        assert_eq!(plan_state(daily, true, &last, now), "warned");
         let cancelled = backup("p", CANCELLED, at(2030, 5, 10, 3, 0), None);
         assert_eq!(state(daily, true, Some(&cancelled), None, now), "late");
         // Due at 03:00, still within the grace at 05:00: yesterday's run is enough.
@@ -459,6 +482,7 @@ mod tests {
                 ended: good
                     .clone()
                     .or_else(|| Some(backup("p", CANCELLED, at(2030, 5, 10, 13, 0), None))),
+                made: good.clone(),
                 good,
                 changed: changed(&history, &old.id, time(d, h, mi)).unwrap(),
             };
@@ -522,6 +546,7 @@ mod tests {
         let mut last = BTreeMap::new();
         let known = Last {
             ended: Some(backups[4].clone()),
+            made: Some(backups[3].clone()),
             good: Some(backups[3].clone()),
             changed: None,
         };
@@ -540,6 +565,25 @@ mod tests {
         assert_eq!(found["plans"][0]["recent"].as_array().unwrap().len(), 4);
         assert_eq!(found["plans"][0]["recent"][3]["status"], CANCELLED);
         assert_eq!(found["plans"][1]["state"], "never");
+        // One that lacks something is no good one, for the rate nor for the objective of its plan.
+        let mut lacking = backups.clone();
+        lacking[3].row.status = WARNING.into();
+        lacking[3].row.summary = Some(json!({"lacks": true}));
+        let mut config = Config::clone(&config);
+        config.plans[0].rpo_hours = 24;
+        let rate = |backups: &[Record], good: usize| {
+            let known = Last {
+                ended: Some(backups[3].clone()),
+                made: Some(backups[3].clone()),
+                good: Some(backups[good].clone()),
+                changed: None,
+            };
+            let last = BTreeMap::from([(first.id.clone(), known)]);
+            let found = summary(&config, backups, &last, now, 3);
+            (found["success_rate"].as_f64().unwrap(), found["plans"][0]["rpo_met"].clone())
+        };
+        assert_eq!(rate(&backups, 3), (0.75, json!(true)));
+        assert_eq!(rate(&lacking, 0), (0.5, json!(false)));
         // A day shows the worst of its backups; one with none is null.
         assert_eq!(found["plans"][0]["days"], json!(["success", "failed", "success"]));
         assert_eq!(found["plans"][1]["days"], json!([null, "warning", null]));

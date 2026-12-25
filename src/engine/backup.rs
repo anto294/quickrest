@@ -13,6 +13,7 @@ use super::{
     history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
+use crate::history::LACKS;
 use crate::restic::FileError;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
@@ -471,9 +472,14 @@ impl Engine {
         if !read || !missing.is_empty() {
             op.warn(INCOMPLETE, &incomplete(&missing, &unread));
         }
-        let gone = !missing.is_empty() && plan.forget;
+        let gone = !missing.is_empty();
         let waits = lack.is_some() || gone && self.older_have(op, plan, target, &missing, &present).await;
         lock(&op.state).holds_old = waits;
+        if waits {
+            op.summary(|summary| {
+                summary.insert(LACKS.into(), json!(true));
+            });
+        }
         if let Some(looked) = &looked {
             let whole = read && missing.is_empty();
             let stood = looked.leaves(files, lack.as_ref(), whole, waits);

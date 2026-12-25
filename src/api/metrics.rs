@@ -90,7 +90,7 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
                 };
                 status.push((tags.clone(), value));
             }
-            if let Ok(Some(good)) = parts.history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING]) {
+            if let Ok(Some(good)) = parts.history.last_good(BACKUP, &plan.id) {
                 ok.push((tags.clone(), good.row.ended.unwrap_or(0.0)));
                 if let (Some(started), Some(ended)) = (good.row.started, good.row.ended) {
                     duration.push((tags.clone(), ended - started));

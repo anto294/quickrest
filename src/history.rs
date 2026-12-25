@@ -34,6 +34,9 @@ pub const RUNNING: &str = "running";
 pub const SUCCESS: &str = "success";
 /// Done, with something missing (unreadable files, a replica).
 pub const WARNING: &str = "warning";
+/// In the summary of a backup that ended so, true when it lacks something that the older ones have: a
+/// disk that is not mounted, all of its files. There is a snapshot, and it is not a good one.
+pub const LACKS: &str = "lacks";
 /// Not done.
 pub const FAILED: &str = "failed";
 /// Stopped by the user.
@@ -69,6 +72,8 @@ CREATE INDEX IF NOT EXISTS operations_plan ON operations (plan, id);
 CREATE INDEX IF NOT EXISTS operations_repo ON operations (repo, id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 ";
+/// The backups to go back to: a success, or a warning that lacks nothing the older ones have (LACKS).
+const GOOD: &str = "(status = 'success' OR status = 'warning' AND instr(COALESCE(summary, ''), '\"lacks\":true') = 0)";
 /// The columns of a row, without the log.
 const COLUMNS: &str =
     "id, kind, plan, repo, trigger, status, queued, started, ended, attempt, summary, error, error_code, progress";
@@ -111,6 +116,17 @@ pub struct OpRow {
     pub error: Option<String>,
     /// Why it failed, for the page.
     pub error_code: Option<String>,
+}
+
+// ---------------------------
+//   OpRow impl
+// ---------------------------
+impl OpRow {
+    /// Whether a backup is one to go back to (GOOD).
+    pub fn good(&self) -> bool {
+        let lacks = || self.summary.as_ref().is_some_and(|summary| summary[LACKS] == true);
+        self.status == SUCCESS || self.status == WARNING && !lacks()
+    }
 }
 
 // ---------------------------
@@ -372,36 +388,35 @@ impl History {
         rows.collect()
     }
 
-    /// The recovery points of a plan: when each of its good backups (success or warning)
-    /// started, oldest first, from the last one queued before since on.
+    /// The recovery points of a plan: when each of its good backups (GOOD) started, oldest first,
+    /// from the last one queued before since on.
     pub fn recovery_points(&self, kind: &str, plan: &str, since: f64) -> rusqlite::Result<Vec<f64>> {
         let db = self.db();
-        let mut statement = db.prepare(
+        let mut statement = db.prepare(&format!(
             "SELECT COALESCE(started, queued) FROM operations
-             WHERE kind = ?1 AND plan = ?2 AND status IN (?3, ?4)
-               AND (queued >= ?5 OR id = (SELECT MAX(id) FROM operations
-                    WHERE kind = ?1 AND plan = ?2 AND status IN (?3, ?4) AND queued < ?5))
-             ORDER BY id",
-        )?;
-        let rows = statement.query_map(params![kind, plan, SUCCESS, WARNING, since], |row| row.get(0))?;
+             WHERE kind = ?1 AND plan = ?2 AND {GOOD}
+               AND (queued >= ?3 OR id = (SELECT MAX(id) FROM operations
+                    WHERE kind = ?1 AND plan = ?2 AND {GOOD} AND queued < ?3))
+             ORDER BY id"
+        ))?;
+        let rows = statement.query_map(params![kind, plan, since], |row| row.get(0))?;
         rows.collect()
     }
 
     /// How the operations of kind on repos queued since ended: (good, failed), the good ones
-    /// a success or a warning.
+    /// a success or a warning, but for a backup that is not one to go back to (GOOD).
     pub fn outcomes_since(&self, kind: &str, repos: &[String], since: f64) -> rusqlite::Result<(u64, u64)> {
         if repos.is_empty() {
             return Ok((0, 0));
         }
         let marks = vec!["?"; repos.len()].join(", ");
         let sql = format!(
-            "SELECT COALESCE(SUM(status IN (?, ?)), 0), COALESCE(SUM(status = ?), 0) FROM operations
+            "SELECT COALESCE(SUM({GOOD}), 0), COALESCE(SUM(status IN (?, ?) AND NOT {GOOD}), 0) FROM operations
              WHERE kind = ? AND queued >= ? AND repo IN ({marks})"
         );
         let mut values: Vec<rusqlite::types::Value> = vec![
-            SUCCESS.to_string().into(),
-            WARNING.to_string().into(),
             FAILED.to_string().into(),
+            WARNING.to_string().into(),
             kind.to_string().into(),
             since.into(),
         ];
@@ -453,6 +468,13 @@ impl History {
         }
         sql.push_str(" ORDER BY id DESC LIMIT 1");
         self.db().query_row(&sql, params_from_iter(values), record).optional()
+    }
+
+    /// The newest good backup of a plan (GOOD).
+    pub fn last_good(&self, kind: &str, plan: &str) -> rusqlite::Result<Option<Record>> {
+        let sql =
+            format!("SELECT {COLUMNS} FROM operations WHERE kind = ?1 AND plan = ?2 AND {GOOD} ORDER BY id DESC LIMIT 1");
+        self.db().query_row(&sql, params![kind, plan], record).optional()
     }
 
     /// A meta value.
@@ -635,6 +657,34 @@ mod tests {
         let reopened = History::open(&dir.path().join("h.db")).unwrap();
         assert_eq!(reopened.get(second).unwrap().unwrap().row.status, INTERRUPTED);
         assert!(reopened.get(second).unwrap().unwrap().log.unwrap().is_empty());
+    }
+
+    /// A backup that lacks what the older ones have is there, and is not one to go back to: not the last
+    /// good one, no recovery point, and among those that went wrong.
+    #[test]
+    fn a_backup_that_lacks_something_is_not_a_good_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        let add = |status: &str, at: f64, summary: Option<Value>| {
+            let mut one = row("backup", "p1", status);
+            (one.queued, one.started, one.ended, one.summary) = (at, Some(at + 1.0), Some(at + 2.0), summary);
+            assert_eq!(one.good(), status != FAILED && one.summary != Some(json!({"lacks": true})));
+            let id = history.add(&one).unwrap();
+            history.update(id, &one, None).unwrap();
+            id
+        };
+        assert!(history.last_good("backup", "p1").unwrap().is_none());
+        add(SUCCESS, 100.0, None);
+        let read = add(WARNING, 200.0, Some(json!({"file_errors": 1, "note": "\"lacks\":true"})));
+        add(WARNING, 300.0, Some(json!({"lacks": true})));
+        add(FAILED, 400.0, None);
+        assert_eq!(history.last_good("backup", "p1").unwrap().unwrap().id, read);
+        assert!(history.last_good("backup", "p2").unwrap().is_none());
+        assert!(history.last_good("check", "p1").unwrap().is_none());
+        assert_eq!(history.recovery_points("backup", "p1", 0.0).unwrap(), [101.0, 201.0]);
+        // The last one before a time is the last good one.
+        assert_eq!(history.recovery_points("backup", "p1", 350.0).unwrap(), [201.0]);
+        assert_eq!(history.outcomes_since("backup", &["r1".to_string()], 0.0).unwrap(), (2, 2));
     }
 
     #[test]

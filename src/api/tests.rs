@@ -615,6 +615,37 @@ async fn repositories_plans_and_operations() {
         "{metrics}"
     );
     assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
+    // A backup that lacks something is the last one, with a warning, and not the last good one.
+    let good = status["plans"][0]["last_good"].clone();
+    let mut lacking = crate::history::OpRow {
+        kind: BACKUP.into(),
+        plan: Some(plan.clone()),
+        repo: Some(id.clone()),
+        trigger: "schedule".into(),
+        status: "running".into(),
+        queued: history::now(),
+        ..Default::default()
+    };
+    let made = core.parts.history.add(&lacking).unwrap();
+    (lacking.status, lacking.ended, lacking.summary) =
+        (WARNING.into(), Some(history::now() + 5000.0), Some(json!({"lacks": true})));
+    core.parts.history.update(made, &lacking, None).unwrap();
+    let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+    assert_eq!(
+        (&status["plans"][0]["last"]["id"], &status["plans"][0]["last_good"]),
+        (&json!(made), &good)
+    );
+    let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+    let ended = format!("quickrest_backup_last_success_timestamp_seconds{{plan=\"Data\",id=\"{plan}\"}} ");
+    let said = metrics.lines().find_map(|line| line.strip_prefix(&ended)).unwrap();
+    assert!(
+        (said.parse::<f64>().unwrap() - good["ended"].as_f64().unwrap()).abs() < 1.0,
+        "{metrics}"
+    );
+    assert!(metrics.contains(&format!("quickrest_backup_last_status{{plan=\"Data\",id=\"{plan}\"}} 1")));
+    let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
+    assert_eq!(board["plans"][0]["state"], "warned");
+    core.parts.history.remove(&[made]).unwrap();
     // Snapshots, listing, download, restore.
     let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
     let listed = parsed(&body);

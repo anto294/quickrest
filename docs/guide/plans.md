@@ -320,7 +320,10 @@ reads `/etc/fstab`:
   emptied by a mistake, or by an exclusion that takes all;
 - in each of these cases the retention removes nothing, not even with **Apply the retention now** or in
   a [maintenance with a login](storages.md#append-only-storages-ransomware-protection). For a folder that
-  is not there, it waits as long as an older backup has it.
+  is not there, it waits as long as an older backup has it;
+- and such a backup is not the last good one: not on the plan's page, nor for its
+  [recovery point objective](../getting-started/concepts.md#recovery-point-objective-rpo), the report and
+  the metrics.
 
 When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
 few, or none, because you want it so, open the plan and save it; from a terminal, any change of it

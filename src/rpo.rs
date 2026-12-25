@@ -2,8 +2,9 @@
 //!
 //! A plan's objective (rpo_hours) is the most changes it may lose: at any moment, its newest
 //! good backup must have started at most that long ago. A backup's recovery point is when it
-//! started (its snapshot holds the files as they were then), and a warning counts: its
-//! snapshot is there. Measured over a period, from the history:
+//! started (its snapshot holds the files as they were then), and a warning counts, as its
+//! snapshot is there, unless it lacks something that the older ones have (history::LACKS).
+//! Measured over a period, from the history:
 //!
 //! - the share of the time the plan was within its objective, from its first recovery point
 //!   (before it, a new plan has nothing to lose yet);
