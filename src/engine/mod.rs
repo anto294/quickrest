@@ -316,6 +316,8 @@ pub enum SubmitError {
 struct OpState {
     /// The row history.db keeps.
     row: OpRow,
+    /// Whether it ends with a warning (warn), when it does not fail.
+    warned: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -459,10 +461,11 @@ impl Operation {
         }
     }
 
-    /// End with a warning (the first reason is kept).
+    /// End with a warning (the first reason is kept). Until then it runs: a backup still has its
+    /// retention and its copies to make.
     fn warn(&self, code: &str, text: &str) {
         let mut state = lock(&self.state);
-        state.row.status = WARNING.to_string();
+        state.warned = true;
         state.row.error_code.get_or_insert_with(|| code.to_string());
         state.row.error.get_or_insert_with(|| text.to_string());
     }
@@ -863,6 +866,7 @@ impl Engine {
             params: Mutex::new(params),
             state: Mutex::new(OpState {
                 row,
+                warned: false,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -1061,8 +1065,7 @@ impl Engine {
         {
             let mut state = lock(&op.state);
             match &result {
-                Ok(()) if state.row.status != WARNING => state.row.status = SUCCESS.to_string(),
-                Ok(()) => {}
+                Ok(()) => state.row.status = if state.warned { WARNING } else { SUCCESS }.to_string(),
                 Err(OpError::Cancelled) => {
                     state.row.status = CANCELLED.to_string();
                     state.row.error_code = Some("cancelled".into());

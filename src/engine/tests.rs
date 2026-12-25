@@ -1678,6 +1678,30 @@ async fn failures_hooks_and_replicas() {
         std::fs::read_to_string(dir.path().join("hooks.log")).unwrap(),
         "before running\nafter warning\n"
     );
+    // Until its last hook ended it was under way, warning or not: who waits for it still does, and
+    // another one is not refused after it was told as over.
+    let (waits, go) = (hooks.join("waits.sh"), dir.path().join("go"));
+    let script = format!(
+        "#!/bin/sh\necho waiting\nwhile [ ! -e {} ]; do sleep 0.05; done\n",
+        go.display()
+    );
+    program(&waits, &script);
+    document["hooks"] = json!({"after": "waits.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    while !op.with_log()["log"].to_string().contains("[waits.sh] waiting") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (RUNNING, Some("replica_failed"))
+    );
+    std::fs::write(&go, "").unwrap();
+    op.finished().await;
+    assert_eq!(op.status(), WARNING);
     // Now the replica exists: the copy works.
     let replica_target = store.target(&replica, None).unwrap();
     engine

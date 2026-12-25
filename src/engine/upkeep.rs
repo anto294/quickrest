@@ -919,7 +919,11 @@ impl Engine {
         let (status, snapshot) = {
             let state = lock(&op.state);
             (
-                state.row.status.clone(),
+                if state.warned {
+                    WARNING.into()
+                } else {
+                    state.row.status.clone()
+                },
                 state
                     .summary
                     .get("snapshot_id")
@@ -1015,10 +1019,14 @@ impl Engine {
     /// Tell the health check of a backup's plan how it ended: a warning, a cancel and a
     /// backup that could not start are failures too.
     pub(super) async fn ping_end(&self, op: &Operation, result: &OpResult<()>) {
-        let (event, reason) = match result {
-            Err(err) => ("fail", err.text().to_string()),
-            Ok(()) if op.status() == WARNING => ("fail", lock(&op.state).row.error.clone().unwrap_or_default()),
-            Ok(()) => ("success", String::new()),
+        let warned = {
+            let state = lock(&op.state);
+            state.warned.then(|| state.row.error.clone().unwrap_or_default())
+        };
+        let (event, reason) = match (result, warned) {
+            (Err(err), _) => ("fail", err.text().to_string()),
+            (Ok(()), Some(reason)) => ("fail", reason),
+            (Ok(()), None) => ("success", String::new()),
         };
         self.ping(op, event, &reason).await;
     }
