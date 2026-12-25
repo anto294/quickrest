@@ -115,6 +115,22 @@ async function twoStatuses(page) {
   for (let turn = 0; turn < 2; turn += 1) await page.waitForResponse("**/api/v1/status");
 }
 
+/** Hold the pages that come next, as a machine with much to do does: count() says how many wait,
+ * release() draws them, and those after them as they come. */
+async function holdPages(page) {
+  await page.evaluate(() => {
+    const held = Object.assign(window, { held: [] }).held;
+    document.startViewTransition = (draw) => held.push(draw);
+  });
+  return {
+    count: () => page.evaluate(() => /** @type {any} */ (window).held.length),
+    release: () => page.evaluate(() => {
+      document.startViewTransition = undefined;
+      return Promise.all(/** @type {any} */ (window).held.splice(0).map((draw) => draw()));
+    }),
+  };
+}
+
 /** The names of values left in the texts of the page ("{address}"): their value was not given. */
 function placeholders(page) {
   return page.evaluate(() => document.body.innerText.match(/\{[a-z_]+\}/g) || []);
@@ -2355,6 +2371,43 @@ test("a plan is duplicated with its choices, and without what is its own", async
   await row.getByRole("button", { name: "More", exact: true }).click();
   await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
   await expect(name).toHaveValue("documents 3");
+});
+
+test("changes given up are not asked about again while the next page is still to come", async ({ page }) => {
+  // What shares a disk with the files is told once the plan was given up, and the next page is
+  // drawn when the test says so: on a machine with much to do both take their time.
+  let tell = () => {};
+  const told = new Promise((resolve) => (tell = () => resolve(null)));
+  let asked = 0;
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    asked += 1;
+    await told;
+    return route.fulfill({ json: { offsite: false, storages: {} } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await openPart(view, "What");
+  await view.getByLabel("What to back up").fill("/home");
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  const pages = await holdPages(page);
+  await leaveHalfWritten(page, "/#/plans");
+  await expect.poll(pages.count).toBe(1);
+  const answer = page.waitForResponse("**/api/v1/plans/same-disk");
+  tell();
+  await answer;
+  // The editor that was given up hears the answer, in the frame after it.
+  await page.evaluate(() => new Promise((heard) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(heard)), 50)));
+  await expect(view.locator(".plan-editor")).toHaveCount(1);
+  await page.goto("/#/plans/new");
+  await expect.poll(pages.count).toBe(2);
+  await pages.release();
+  await expect(view.getByLabel("What to back up")).toHaveValue("");
+  await expect(page.locator("#dialog")).toBeHidden();
+  // What is written in this one is asked about as ever.
+  await openPart(view, "What");
+  await view.getByLabel("What to back up").fill("/home");
+  await leaveHalfWritten(page, "/#/plans");
 });
 
 test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
