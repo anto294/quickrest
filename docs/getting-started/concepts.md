@@ -100,7 +100,7 @@ in the history (Activity):
 | Retention (forget) | Removes the snapshots the retention does not keep (the files stay until a prune) |
 | Prune | Frees the space of removed snapshots; locks the repository |
 | Check | Proves the repository is sound; may read a slice of the data each time |
-| Restore test | Restores a few random files of the newest snapshot aside and compares them with the source |
+| Restore test | Reads a few random files of the newest snapshot back and compares them with the source |
 | Restore | Writes files of a snapshot into a new folder or, where root allows it, into a folder chosen or back where they were |
 | Size | Measures the repository |
 | Unlock | Removes the locks of runs that did not end, without waiting for the 30 minutes after which they go by themselves |
@@ -117,6 +117,7 @@ check scheduled at the same time as the plan's backup moves after it.
 | State | Meaning |
 |---|---|
 | On time | The last backup went well and the next is scheduled |
+| Warning | The last backup ended with a warning: a copy that failed, a file that could not be read, a disk that is not mounted. The plan's page says which |
 | Late | No backup since its last scheduled run |
 | Failing | The last backup failed |
 | Never run | No backup yet |
@@ -125,7 +126,8 @@ check scheduled at the same time as the plan's backup moves after it.
 
 ## Recovery point objective (RPO)
 
-The most hours of changes a plan may lose: when its newest good backup is older than this,
+The most hours of changes a plan may lose: when its newest good backup is older than this (one that
+[lacks something that older ones have](../guide/plans.md#when-a-disk-is-not-mounted) is not a good one),
 the plan is **out of its objective**, a notification goes out, and the
 [compliance report](../guide/monitoring.md#compliance-report) counts the breach.
 

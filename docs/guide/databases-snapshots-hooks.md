@@ -199,3 +199,10 @@ Choose `cloud` before the backup, after a backup and after a failure: the last o
 when the backup fails or is cancelled. They are down for as long as the backup runs, and the
 first one is the longest: make it once without the hook. A database that is stopped makes no dump,
 so its plan runs at another hour.
+
+**A volume with a disk or a share of its own** (`driver_opts` with a `device` in `compose.yaml`: NFS,
+SMB, a partition) is mounted only while a container that has it runs. Stopped, its folder is there and
+is empty: it is not backed up so, and the backup [says it](plans.md#when-a-disk-is-not-mounted). With
+`docker pause` and `docker unpause` in the place of `docker stop` and `docker start` the containers
+stand still and keep their volumes. One that is another folder of the machine (`o: bind`) is backed up
+from that folder, and needs nothing.

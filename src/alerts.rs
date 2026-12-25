@@ -124,8 +124,8 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
 //   summary_text
 // ---------------------------
 /// The summary of a week from the dashboard's summary of 7 days: the backups and how many
-/// went well, then the plans that need a look (failing, late, never backed up), each with
-/// why; and whether one does (sent as urgent).
+/// went well, then the plans that need a look (failing, late, never backed up, or with a warning),
+/// each with why; and whether one is worse than a warning (sent as urgent).
 pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &str) -> (String, bool) {
     let table = texts(language);
     let text = |key: &str| table.get(key).cloned().unwrap_or_else(|| key.to_string());
@@ -139,21 +139,21 @@ pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &
             .replace("{count}", &backups.to_string())
             .replace("{rate}", &rate),
     ];
-    let mut bad = Vec::new();
+    let (mut bad, mut urgent) = (Vec::new(), false);
     for plan in board.get("plans").and_then(Value::as_array).into_iter().flatten() {
         let state = plan.get("state").and_then(Value::as_str).unwrap_or_default();
-        if matches!(state, "failing" | "late" | "never") {
+        if matches!(state, "failing" | "late" | "never" | "warned") {
+            urgent |= state != "warned";
             let id = plan.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = names.get(id).map_or(id, String::as_str);
             bad.push(format!("- {name}: {}", text(&format!("notify.summary_{state}"))));
         }
     }
-    let urgent = !bad.is_empty();
-    if urgent {
+    if bad.is_empty() {
+        lines.push(text("notify.summary_fine"));
+    } else {
         lines.push(counted(&table, "notify.summary_look", bad.len() as u64).replace("{count}", &bad.len().to_string()));
         lines.extend(bad);
-    } else {
-        lines.push(text("notify.summary_fine"));
     }
     (lines.join("\n"), urgent)
 }
@@ -708,6 +708,13 @@ mod tests {
                 "- Docs: its last backup failed",
                 "- b: no backup since its last scheduled run"
             ]
+        );
+        // One with a warning alone is said, and is not urgent.
+        let warned = json!({"backups": 7, "success_rate": 1.0, "plans": [{"id": "a", "state": "warned"}]});
+        let (text, urgent) = summary_text(&warned, &names, "en");
+        assert!(
+            text.ends_with("1 plan needs a look:\n- Docs: its last backup ended with a warning") && !urgent,
+            "{text}"
         );
         let one = json!({"plans": [{"id": "a", "state": "never"}]});
         assert!(

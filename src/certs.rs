@@ -27,7 +27,7 @@ pub const MAX_PEM: usize = 64 * 1024;
 /// The most certificates a storage keeps.
 pub const MAX_CERTS: usize = 10;
 /// The folder of the files, in the configuration folder.
-const CERTS_DIR: &str = "certs";
+pub const CERTS_DIR: &str = "certs";
 /// How long the TLS handshake that takes or checks a server's certificate may take, once
 /// connected (the connection has the limit of reach::connect).
 const TIMEOUT: Duration = Duration::from_secs(10);

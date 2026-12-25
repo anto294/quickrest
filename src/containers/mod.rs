@@ -48,6 +48,8 @@ const MAX_CONTAINERS: usize = 1000;
 const MAX_FOLDERS: usize = 100;
 /// The letters of an image's name shown at most.
 const IMAGE_SHOWN: usize = 120;
+/// The links followed from one folder of the machine to another, at most.
+const LINKS: usize = 8;
 /// The letters of an ID that Docker and Podman show.
 const SHORT_ID: usize = 12;
 
@@ -317,17 +319,21 @@ pub enum Holds {
 /// A folder, or a file, of the machine that a container has.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Folder {
-    /// Where it is for this service: what a plan backs up. When this service cannot see it, where
-    /// it is on the machine.
+    /// Where it is for this service, its links followed: what a plan backs up. When this service
+    /// cannot see it, where it is on the machine.
     pub path: String,
+    /// Where the filesystem it is on begins, going up from it: a plan that stays on one
+    /// (one_file_system) gets to it from there on alone.
+    pub filesystem: String,
     /// The volume it is, by its name, "" for one that has none; null for a folder of the machine.
     pub volume: Option<String>,
     /// Where the container has it, "" for what the container was made from.
     pub inside: String,
     /// What it is.
     pub holds: Holds,
-    /// Why a plan cannot back it up, "" when it can: outside (of BACKUP_ROOTS), missing, unseen
-    /// (this service runs in a container that was not given it).
+    /// Why a plan cannot back it up, "" when it can: outside (of BACKUP_ROOTS), missing, away (a
+    /// disk or a share that is mounted only while the container runs, and is not now), unseen (this
+    /// service runs in a container that was not given it).
     pub problem: &'static str,
 }
 
@@ -396,6 +402,21 @@ pub struct Told {
     pub runtimes: BTreeMap<&'static str, Runtime>,
     /// Those of a project together, the others last; by daemon, then by name.
     pub containers: Vec<Container>,
+    /// Where the folders of the plans are, of those that are not where they are written: with a
+    /// link in their path, where it leads; "" for one that is a link itself, which restic saves
+    /// alone.
+    pub leads: BTreeMap<String, String>,
+}
+
+// ---------------------------
+//   Told impl
+// ---------------------------
+impl Told {
+    /// Where a folder of a plan really is; None for one that is a link.
+    fn real<'a>(&'a self, written: &'a str) -> Option<&'a str> {
+        let real = self.leads.get(written).map_or(written, String::as_str);
+        Some(real).filter(|real| !real.is_empty())
+    }
 }
 
 // ---------------------------
@@ -406,8 +427,8 @@ pub struct Told {
 pub struct Gap {
     /// The container, as a plan names it; for gone and silent, what the plan names.
     pub container: String,
-    /// folder (it keeps data there), dump (it runs a database), gone (there is no such container
-    /// any more), silent (its daemon did not tell).
+    /// folder (it keeps data there), away (there too, and nothing is mounted there now), dump (it
+    /// runs a database), gone (there is no such container any more), silent (its daemon did not tell).
     pub code: &'static str,
     /// The folder; the kind of the database; what the daemon said.
     pub what: String,
@@ -423,6 +444,9 @@ impl Gap {
         let (runtime, what) = (runtime_name(runtime), &self.what);
         match (self.code, name.strip_suffix("/*")) {
             ("folder", _) => format!("{name} keeps data in {what}, and no plan backs it up"),
+            ("away", _) => {
+                format!("{name} keeps data in {what}, which is mounted only while it runs, and is not now")
+            }
             ("dump", _) => {
                 format!("{name} runs a database ({}), and no plan makes its dump", database_name(what))
             }
@@ -447,6 +471,45 @@ struct Mounted {
     inside: String,
     /// Whether the container may only read it.
     read_only: bool,
+    /// Whether it is mounted on the machine only while a container that has it runs.
+    passing: bool,
+}
+
+/// What a volume made with options of its own is (docker volume create --opt, driver_opts in
+/// compose.yaml): its daemon mounts it at its place when a container that has it starts, and takes
+/// it away when that stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kept {
+    /// A folder of the machine, that is always there.
+    Folder(String),
+    /// A disk, a share, or what a driver that is not the daemon's own brings.
+    Passing,
+    /// Memory, which is nowhere to back up.
+    Memory,
+}
+
+// ---------------------------
+//   Kept impl
+// ---------------------------
+impl Kept {
+    /// What each of the volumes a daemon tells is, by its place on the machine: those with nothing
+    /// of their own are not there.
+    fn of(told: &Value) -> BTreeMap<String, Self> {
+        let volumes = told["Volumes"].as_array().into_iter().flatten();
+        let read = |volume: &Value| {
+            let option = |name: &str| volume["Options"][name].as_str().unwrap_or_default();
+            let binds = option("o").split(',').any(|word| ["bind", "rbind"].contains(&word));
+            let own = volume["Driver"].as_str() == Some("local");
+            let kept = match option("type") {
+                "tmpfs" | "ramfs" => Self::Memory,
+                _ if binds => clean_path(option("device")).map_or(Self::Passing, Self::Folder),
+                _ if !own || !option("device").is_empty() => Self::Passing,
+                _ => return None,
+            };
+            Some((clean_path(volume["Mountpoint"].as_str()?)?, kept))
+        };
+        volumes.filter_map(read).collect()
+    }
 }
 
 /// A container as its daemon tells it.
@@ -460,6 +523,8 @@ struct Raw {
     recipe: Vec<String>,
     /// Where it keeps the files of its database, inside; more than one may be.
     keeps: Vec<String>,
+    /// The service of a swarm it is a task of, "" for none.
+    service: String,
 }
 
 // ---------------------------
@@ -477,17 +542,21 @@ impl Raw {
         }
         let id = text(&told["Id"]);
         let label = |name: &str| told["Labels"][name].as_str().unwrap_or_default();
+        // The containers of a service of a swarm have other names after each update: its own stays.
         let projects = [
             "com.docker.compose.project",
             "io.podman.compose.project",
             "com.docker.stack.namespace",
+            "com.docker.swarm.service.name",
         ];
         let project = projects.iter().map(|name| label(name)).find(|name| NAMED.is_match(name));
         let folder = label("com.docker.compose.project.working_dir");
         let listed = |name: &str| label(name).split(',').map(str::to_string).collect::<Vec<_>>();
         let mut recipe = listed("com.docker.compose.project.config_files");
         recipe.extend(listed("com.docker.compose.project.environment_file"));
-        recipe.push(format!("{folder}/.env"));
+        if !folder.is_empty() {
+            recipe.push(format!("{folder}/.env"));
+        }
         // Docker gives them in no order, another one each time: the volumes first, that have a name.
         let mounts = told["Mounts"].as_array().into_iter().flatten().take(MAX_FOLDERS);
         let mut mounts: Vec<Mounted> = mounts.filter_map(Mounted::read).collect();
@@ -509,7 +578,21 @@ impl Raw {
             mounts,
             recipe: recipe.iter().filter_map(|path| clean_path(path)).collect(),
             keeps: Vec::new(),
+            service: label("com.docker.swarm.service.name").to_string(),
         })
+    }
+
+    /// Note of its volumes what they are, of those with options of their own.
+    fn place(&mut self, kept: &BTreeMap<String, Kept>) {
+        self.mounts.retain_mut(|mount| {
+            match kept.get(&mount.source).filter(|_| mount.volume.is_some()) {
+                Some(Kept::Memory) => return false,
+                Some(Kept::Folder(folder)) => mount.source.clone_from(folder),
+                Some(Kept::Passing) => mount.passing = true,
+                None => {}
+            }
+            true
+        });
     }
 
     /// The kind of the database it seems to run, "" for none: by its image, or by where it keeps
@@ -587,6 +670,7 @@ impl Mounted {
             source: clean_path(told["Source"].as_str()?)?,
             inside: clean_path(told["Destination"].as_str()?)?,
             read_only: told["RW"].as_bool() == Some(false),
+            passing: false,
         })
     }
 }
@@ -651,6 +735,7 @@ impl Containers {
                 inside: self.here != Here::Machine,
                 runtimes: RUNTIMES.into_iter().map(silent).collect(),
                 containers: Vec::new(),
+                leads: BTreeMap::new(),
             }
         })
     }
@@ -673,12 +758,14 @@ impl Containers {
             self.ask(&sockets, "podman"),
         );
         let (disks, roots, here) = (Arc::clone(&self.disks), self.store.roots.backup.clone(), self.here.clone());
+        let config = self.store.config();
         let looked = tokio::task::spawn_blocking(move || {
             let _turn = turn;
             let mut told = Told {
                 inside: here != Here::Machine,
                 runtimes: BTreeMap::new(),
                 containers: Vec::new(),
+                leads: leads(&config, &disks),
             };
             for (runtime, answer) in RUNTIMES.into_iter().zip([docker, podman]) {
                 let state = match answer {
@@ -735,6 +822,21 @@ impl Containers {
             .take(MAX_CONTAINERS)
             .filter_map(|told| Raw::read(runtime, told))
             .collect();
+        // Of a service of a swarm the tasks that came before are kept too, stopped.
+        let running: Vec<String> = raws
+            .iter()
+            .filter(|raw| raw.told.state == "running")
+            .map(|raw| raw.service.clone())
+            .collect();
+        raws.retain(|raw| raw.service.is_empty() || raw.told.state == "running" || !running.contains(&raw.service));
+        if raws.iter().flat_map(|raw| &raw.mounts).any(|mount| mount.volume.is_some()) {
+            // A daemon that does not tell them has told where they are all the same.
+            let volumes = daemon::ask(socket, Method::GET, "/volumes", None).await;
+            let kept = Kept::of(&volumes.map(|(_, volumes)| volumes).unwrap_or_default());
+            for raw in &mut raws {
+                raw.place(&kept);
+            }
+        }
         let databases = raws.iter_mut().filter_map(|raw| {
             let kind = raw.seems();
             (!kind.is_empty()).then_some((raw, kind))
@@ -748,6 +850,56 @@ impl Containers {
         futures_util::stream::iter(databases).for_each_concurrent(AT_ONCE, ask).await;
         Ok(raws)
     }
+}
+
+// ---------------------------
+//   leads
+// ---------------------------
+/// Told::leads, of the plans of config. Of what is on a share its path is taken as it is.
+fn leads(config: &Config, disks: &Watch) -> BTreeMap<String, String> {
+    let written = config.plans.iter().flat_map(|plan| &plan.paths);
+    let here = written.filter(|path| !disks.told_by_path(path));
+    here.filter_map(|path| {
+        let real = if is_link(path) { String::new() } else { real_path(path) };
+        (real != *path).then(|| (path.clone(), real))
+    })
+    .collect()
+}
+
+/// Whether a path is a link itself.
+fn is_link(path: &str) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
+}
+
+/// Where a path that is not there would be, when a link on its way leads to an absolute path.
+fn led_away(path: &str) -> Option<String> {
+    if std::fs::metadata(path).is_ok() {
+        return None;
+    }
+    // From the top: what comes after a link is behind it.
+    let mut parts: Vec<&Path> = Path::new(path).ancestors().collect();
+    parts.reverse();
+    let link = parts.into_iter().find(|part| part.to_str().is_some_and(is_link))?;
+    let target = std::fs::read_link(link).ok().filter(|target| target.is_absolute())?;
+    let whole = target.join(Path::new(path).strip_prefix(link).ok()?);
+    clean_path(whole.to_str()?)
+}
+
+/// A path with its links followed.
+fn real_path(path: &str) -> String {
+    realpath(Path::new(path)).to_string_lossy().into_owned()
+}
+
+/// What path is called when from, which it is or is in, is called to; None when it is not there.
+fn moved(path: &str, from: &str, to: &str) -> Option<String> {
+    let rest = Path::new(path).strip_prefix(from).ok()?;
+    // Joined to nothing, a slash would be left at its end.
+    let whole = if rest.as_os_str().is_empty() {
+        PathBuf::from(to)
+    } else {
+        Path::new(to).join(rest)
+    };
+    whole.to_str().map(str::to_string)
 }
 
 // ---------------------------
@@ -768,6 +920,8 @@ impl Runtime {
 // ---------------------------
 /// The machine as this service sees it, for the folders of its containers.
 struct Machine<'a> {
+    /// Whether this service runs in a container.
+    inside: bool,
     /// Its own container, when it runs in one: None when it does and nobody can tell which.
     given: Option<Vec<(String, String)>>,
     /// Its own ID, "" on the machine.
@@ -796,6 +950,7 @@ impl<'a> Machine<'a> {
             }),
         };
         Self {
+            inside: *here != Here::Machine,
             given,
             own,
             roots,
@@ -803,18 +958,24 @@ impl<'a> Machine<'a> {
         }
     }
 
+    /// Where a path of the machine is for this service, and what it is on the machine: another one
+    /// when a link in a folder given to a container leads out of it, as the machine has it.
+    fn found(&self, path: &str) -> (Option<String>, String) {
+        let mut path = path.to_string();
+        for _ in 0..LINKS {
+            let seen = self.seen(&path);
+            let away = seen.as_deref().filter(|_| self.inside).and_then(led_away);
+            let Some(target) = away else { return (seen, path) };
+            path = target;
+        }
+        (self.seen(&path), path)
+    }
+
     /// Where a path of the machine is for this service.
     fn seen(&self, path: &str) -> Option<String> {
         let given = self.given.as_ref()?.iter().filter(|(source, _)| within(path, &[source]));
         let (source, inside) = given.max_by_key(|(source, _)| source.len())?;
-        let rest = Path::new(path).strip_prefix(source).ok()?;
-        // Joined to nothing, a slash would be left at its end.
-        let whole = if rest.as_os_str().is_empty() {
-            PathBuf::from(inside)
-        } else {
-            Path::new(inside).join(rest)
-        };
-        whole.to_str().map(str::to_string)
+        moved(path, source, inside)
     }
 
     /// The containers with their folders; its own is not one to back up from here.
@@ -833,12 +994,13 @@ impl<'a> Machine<'a> {
                 // it is not looked for.
                 let there = |path: &String| !self.disks.told_by_path(path) && Path::new(path).is_file();
                 for path in &raw.recipe {
-                    let Some(path) = self.seen(path).filter(there) else {
+                    let Some(path) = self.seen(path).filter(there).map(|path| real_path(&path)) else {
                         continue;
                     };
                     if !folders.iter().any(|known| known.path == path) {
                         folders.push(Folder {
                             problem: self.problem(&path),
+                            filesystem: self.disks.filesystem(&path),
                             path,
                             volume: None,
                             inside: String::new(),
@@ -853,7 +1015,7 @@ impl<'a> Machine<'a> {
 
     /// A mount of a container as a folder to back up, or not.
     fn folder(&self, mount: &Mounted, raw: &Raw) -> Folder {
-        let seen = self.seen(&mount.source);
+        let (seen, source) = self.found(&mount.source);
         // What nobody can look into without waiting is a folder: only those are shared or mounted.
         let by_path = seen.as_deref().is_some_and(|path| self.disks.told_by_path(path));
         let there = seen.as_deref().filter(|_| !by_path).map(std::fs::metadata);
@@ -861,9 +1023,8 @@ impl<'a> Machine<'a> {
             .as_ref()
             .is_none_or(|found| found.as_ref().is_ok_and(|found| found.is_dir() || found.is_file()));
         let missing = matches!(there, Some(Err(_)));
-        let of_the_machine = OF_THE_MACHINE.contains(&mount.source.as_str())
-            || within(&mount.source, &TREES_OF_THE_MACHINE)
-            || (!is_data && !missing);
+        let of_the_machine =
+            OF_THE_MACHINE.contains(&source.as_str()) || within(&source, &TREES_OF_THE_MACHINE) || (!is_data && !missing);
         // Where the image keeps its database; or all it may write, when none of it is there.
         let of_the_database = |mount: &Mounted| {
             let related = |at: &String| within(&mount.inside, &[at]) || within(at, &[&mount.inside]);
@@ -877,23 +1038,27 @@ impl<'a> Machine<'a> {
         } else {
             Holds::Data
         };
-        // restic saves a link as a link: what it leads to is what the container has.
-        let leads = |path: &str| std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink());
+        // restic saves a link as a link, also one halfway: where it leads is what the container has.
         let path = match &seen {
-            Some(path) if !by_path && holds != Holds::Machine && leads(path) => {
-                realpath(Path::new(path)).to_string_lossy().into_owned()
-            }
+            Some(path) if !by_path && holds != Holds::Machine => real_path(path),
             Some(path) => path.clone(),
-            None => mount.source.clone(),
+            None => source,
         };
         let problem = if seen.is_none() {
             "unseen"
+        } else if mount.passing && !self.disks.mounted(&path) {
+            "away"
         } else if missing {
             "missing"
         } else {
             self.problem(&path)
         };
         Folder {
+            filesystem: if problem.is_empty() || problem == "outside" {
+                self.disks.filesystem(&path)
+            } else {
+                "/".into()
+            },
             path,
             volume: mount.volume.clone(),
             inside: mount.inside.clone(),
@@ -990,14 +1155,27 @@ pub fn pattern_of(path: &str) -> String {
 }
 
 /// Whether a plan leaves path out by name, or something it is in.
-fn left_out(plan: &Plan, path: &str) -> bool {
+pub fn left_out(plan: &Plan, path: &str) -> bool {
     let named = |pattern: &String| exact_path(pattern).is_some_and(|folder| within(path, &[folder]));
     plan.excludes.iter().any(named)
 }
 
-/// Whether a plan backs path up.
-pub fn backs_up(plan: &Plan, path: &str) -> bool {
-    within(path, &plan.paths) && !left_out(plan, path)
+/// Whether a plan leaves a folder out by name: the one it is told with, or the one it has in a
+/// folder of the plan that is written with a link in it.
+fn leaves_out(plan: &Plan, folder: &Folder, told: &Told) -> bool {
+    let named = |written: &String| moved(&folder.path, told.real(written)?, written);
+    left_out(plan, &folder.path) || plan.paths.iter().filter_map(named).any(|name| left_out(plan, &name))
+}
+
+/// Whether a plan backs a folder up: it is in one of the plan's, where restic gets to it. It
+/// follows no link, and a plan that stays on one filesystem gets to no other.
+pub fn backs_up(plan: &Plan, folder: &Folder, told: &Told) -> bool {
+    let holds = |written: &String| {
+        told.real(written).is_some_and(|real| {
+            within(&folder.path, &[real]) && (!plan.one_file_system || within(real, &[&folder.filesystem]))
+        })
+    };
+    plan.paths.iter().any(holds) && !leaves_out(plan, folder, told)
 }
 
 /// Whether a plan makes the dump of the database of a container, named there by its name or by the
@@ -1045,19 +1223,22 @@ pub fn uncovered(plan: &Plan, config: &Config, told: &Told) -> Vec<Gap> {
         }
         for one in found {
             let known = |folder: &Folder| {
-                left_out(plan, &folder.path) || config.plans.iter().any(|other| backs_up(other, &folder.path))
+                leaves_out(plan, folder, told) || config.plans.iter().any(|other| backs_up(other, folder, told))
             };
             let of = |code, what: &str| Gap {
                 container: format!("{}:{}", one.runtime, one.name),
                 code,
                 what: what.to_string(),
             };
-            let data = one
-                .folders
-                .iter()
-                .filter(|folder| folder.holds == Holds::Data && folder.problem != "missing");
-            for folder in data.filter(|folder| !known(folder)) {
-                add(of("folder", &folder.path));
+            for folder in one.folders.iter().filter(|folder| folder.holds == Holds::Data) {
+                match folder.problem {
+                    "missing" => {}
+                    // Whoever has the folder has nothing of it.
+                    "away" if leaves_out(plan, folder, told) => {}
+                    "away" => add(of("away", &folder.path)),
+                    _ if known(folder) => {}
+                    _ => add(of("folder", &folder.path)),
+                }
             }
             let Some(database) = &one.database else { continue };
             let files: Vec<&Folder> = one.folders.iter().filter(|folder| folder.holds == Holds::Database).collect();
@@ -1075,7 +1256,7 @@ pub fn uncovered(plan: &Plan, config: &Config, told: &Told) -> Vec<Gap> {
 // ---------------------------
 /// What is told of the containers, for the page and the command line: {inside, runtimes, containers: each
 /// with the plans that back up each folder (plans) and that dump its database (plans too),
-/// uncovered: {plan: what uncovered gives}, for the plans made for some}.
+/// uncovered: {plan: what uncovered gives}, for the plans made for some, leads: Told::leads}.
 pub fn document(told: &Told, config: &Config) -> Value {
     let plans_that = |does: &dyn Fn(&Plan) -> bool| {
         let plans = config.plans.iter().filter(|plan| does(plan));
@@ -1084,7 +1265,7 @@ pub fn document(told: &Told, config: &Config) -> Value {
     let containers = told.containers.iter().map(|one| {
         let mut value = json!(one);
         for (folder, shown) in one.folders.iter().zip(value["folders"].as_array_mut().into_iter().flatten()) {
-            shown["plans"] = plans_that(&|plan| backs_up(plan, &folder.path));
+            shown["plans"] = plans_that(&|plan| backs_up(plan, folder, told));
         }
         if one.database.is_some() {
             value["database"]["plans"] = plans_that(&|plan| dumps(plan, one));
@@ -1098,6 +1279,7 @@ pub fn document(told: &Told, config: &Config) -> Value {
         "runtimes": told.runtimes,
         "containers": containers.collect::<Vec<_>>(),
         "uncovered": gaps.collect::<serde_json::Map<_, _>>(),
+        "leads": told.leads,
     })
 }
 
@@ -1240,9 +1422,124 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fake.paths(),
-            ["/containers/json?all=1"],
+            ["/containers/json?all=1", "/volumes"],
             "nothing more is asked where there is no database"
         );
+    }
+
+    /// A volume made with options of its own: a folder of the machine, which is what a plan backs up;
+    /// a disk or a share, mounted only while a container that has it runs; memory, which is nowhere.
+    #[tokio::test]
+    async fn volumes_with_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+        let of = |name: &str| at(&format!("volumes/{name}/_data"));
+        for name in ["plain", "bound", "odd", "disk", "memory", "plugin"] {
+            std::fs::create_dir_all(of(name)).unwrap();
+        }
+        std::fs::create_dir_all(at("app")).unwrap();
+        let names = ["plain", "bound", "odd", "disk", "memory", "plugin"];
+        let sources: Vec<String> = names.iter().map(|name| of(name)).collect();
+        let inside: Vec<String> = names.iter().map(|name| format!("/{name}")).collect();
+        let mounts: Vec<_> = (0..names.len())
+            .map(|n| ("volume", names[n], sources[n].as_str(), inside[n].as_str(), true))
+            .collect();
+        let volume = |name: &str, driver: &str, options: Value| json!({"Name": name, "Driver": driver, "Mountpoint": of(name), "Options": options, "Scope": "local"});
+        let fake = Fake::start(dir.path(), "docker.sock", json!([told('a', "app", "nginx", "", &mounts)]));
+        fake.set(|answers| {
+            answers.volumes = json!([
+                volume("plain", "local", Value::Null),
+                volume("bound", "local", json!({"type": "none", "o": "rw,bind", "device": at("app")})),
+                volume("odd", "local", json!({"type": "none", "o": "bind", "device": "app"})),
+                volume("disk", "local", json!({"type": "ext4", "device": "/dev/sdz1"})),
+                volume("memory", "local", json!({"type": "tmpfs", "device": "tmpfs", "o": "size=10m"})),
+                volume("plugin", "rclone:latest", json!({})),
+                {"Name": 7}, null
+            ]);
+        });
+        let looker = containers(&store, dir.path(), &fake, Here::Machine);
+        let base = format!("{}/data/", dir.path().display());
+        let look = looker.look().await;
+        assert_eq!(
+            folders(&look, "app", &base),
+            [
+                ("app", Some("bound"), Holds::Data, ""),
+                ("volumes/disk/_data", Some("disk"), Holds::Data, "away"),
+                ("volumes/odd/_data", Some("odd"), Holds::Data, "away"),
+                ("volumes/plain/_data", Some("plain"), Holds::Data, ""),
+                ("volumes/plugin/_data", Some("plugin"), Holds::Data, "away"),
+            ]
+        );
+        // Though a plan has the folder: there is nothing in it now.
+        let plan = json!({"paths": [at("volumes"), at("app")], "containers": ["docker:app"], "excludes": [of("odd")]});
+        let plan = plan_on(&store, dir.path(), &disk, "app", plan).await;
+        let gaps = uncovered(&plan, &store.config(), &look);
+        let gone = |name: &str| {
+            format!(
+                "app keeps data in {}, which is mounted only while it runs, and is not now",
+                of(name)
+            )
+        };
+        assert_eq!(gaps.iter().map(Gap::text).collect::<Vec<_>>(), [gone("disk"), gone("plugin")]);
+        // While it runs they are there.
+        let paths = crate::disks::tests::paths_in(dir.path());
+        let line = |name: &str| format!("40 1 8:1 / {} rw - ext4 /dev/sdz1 rw\n", of(name));
+        std::fs::write(&paths.mountinfo, [line("disk"), line("plugin")].concat()).unwrap();
+        let look = looker.look().await;
+        assert_eq!(uncovered(&plan, &store.config(), &look), []);
+    }
+
+    /// The tasks of a swarm: those of a service on its own are a project by its name, which stays when
+    /// the names of its containers change; the stopped ones that came before are not told.
+    #[tokio::test]
+    async fn the_tasks_of_a_swarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let task = |last: char, name: &str, service: &str, stack: &str, state: &str| {
+            let mut one = told(last, name, "nginx", "", &[]);
+            one["Labels"] = json!({"com.docker.swarm.task.id": name, "com.docker.swarm.service.name": service});
+            if !stack.is_empty() {
+                one["Labels"]["com.docker.stack.namespace"] = json!(stack);
+            }
+            one["State"] = json!(state);
+            one
+        };
+        let list = json!([
+            task('a', "web.1.old", "web", "", "exited"),
+            task('b', "web.1.new", "web", "", "running"),
+            task('c', "shop_app.1.old", "shop_app", "shop", "exited"),
+            task('d', "shop_app.1.new", "shop_app", "shop", "running"),
+            task('e', "job.1.done", "job", "", "exited"),
+            told('f', "wiki", "wiki", "", &[]),
+        ]);
+        let fake = Fake::start(dir.path(), "docker.sock", list);
+        let look = containers(&store, dir.path(), &fake, Here::Machine).look().await;
+        let named: Vec<_> = look
+            .containers
+            .iter()
+            .map(|one| (one.project.as_str(), one.name.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("job", "job.1.done"),
+                ("shop", "shop_app.1.new"),
+                ("web", "web.1.new"),
+                ("", "wiki"),
+            ]
+        );
+    }
+
+    /// Only what was made with compose has files it was made from.
+    #[test]
+    fn made_from_nothing() {
+        let raw = Raw::read("docker", &told('a', "wiki", "wiki", "", &[])).unwrap();
+        assert_eq!(raw.recipe, Vec::<String>::new());
+        let mut own = told('a', "wiki", "wiki", "cloud", &[]);
+        own["Labels"]["com.docker.compose.project.working_dir"] = json!("/srv/cloud");
+        assert_eq!(Raw::read("docker", &own).unwrap().recipe, ["/srv/cloud/.env"]);
     }
 
     /// The kind of database that an image seems to be, with nothing told of where it keeps it.
@@ -1597,6 +1894,149 @@ pub(crate) mod tests {
             folders(&look, "app", &base),
             [("nas/films", None, Holds::Data, ""), ("gone", None, Holds::Data, "missing"),]
         );
+    }
+
+    /// What a container keeps behind a link of a plan's folder is not in its backups: restic saves
+    /// the link. It is told where it is, and so are the folders that a plan names through one.
+    #[tokio::test]
+    async fn a_folder_behind_a_link_is_told_where_it_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+        let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("disk/apps/shop/html")).unwrap();
+        std::fs::create_dir_all(at("home")).unwrap();
+        std::os::unix::fs::symlink(at("disk/apps"), at("home/apps")).unwrap();
+        // As docker compose tells it, started from a folder reached through the link.
+        let html = at("home/apps/shop/html");
+        let list = json!([told('a', "shop", "nginx", "", &[("bind", "", &html, "/html", true)])]);
+        let fake = Fake::start(dir.path(), "docker.sock", list);
+        let looker = containers(&store, dir.path(), &fake, Here::Machine);
+        let real = at("disk/apps/shop/html");
+        for (n, (paths, excludes, covered)) in [
+            (json!([at("home")]), json!([]), false),
+            (json!([at("home/apps")]), json!([]), false),
+            (json!([at("disk")]), json!([]), true),
+            (json!([html]), json!([]), true),
+            (json!([at("home/apps/shop")]), json!([]), true),
+            (json!([at("home"), real]), json!([]), true),
+            // Left out as the plan names it, or as it is told.
+            (json!([at("home/apps/shop")]), json!([html]), false),
+            (json!([at("disk")]), json!([real]), false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let document =
+                json!({"name": format!("P{n}"), "paths": paths, "excludes": excludes, "containers": ["docker:shop"]});
+            let plan = plan_on(&store, dir.path(), &disk, &format!("p{n}"), document).await;
+            let told = document_of(&looker, &store).await;
+            let folder = &told["containers"][0]["folders"][0];
+            assert_eq!(folder["path"], real);
+            assert_eq!(folder["plans"], if covered { json!([plan.id]) } else { json!([]) }, "{paths}");
+            // What is left out by name is not told again.
+            let gaps = told["uncovered"][&plan.id].as_array().unwrap().len();
+            assert_eq!(gaps, usize::from(!covered && excludes == json!([])), "{paths} {excludes}");
+            store.delete_plan(&plan.id).await.unwrap();
+        }
+    }
+
+    /// In a container a link in a folder it was given leads to where the machine has it: that may be
+    /// in another folder it was given, or in none.
+    #[tokio::test]
+    async fn a_link_seen_from_a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("apps")).unwrap();
+        std::fs::create_dir_all(at("more/wiki/html")).unwrap();
+        for (to, link) in [
+            ("/machine/disk", "apps/away"),
+            ("/machine/more/wiki", "apps/wiki"),
+            ("gone", "apps/broken"),
+        ] {
+            std::os::unix::fs::symlink(to, at(link)).unwrap();
+        }
+        let own = told(
+            'a',
+            "quickrest",
+            "quickrest",
+            "",
+            &[
+                ("bind", "", "/machine/apps", &at("apps"), false),
+                ("bind", "", "/machine/more", &at("more"), false),
+            ],
+        );
+        let app = told(
+            'b',
+            "app",
+            "nginx",
+            "",
+            &[
+                ("bind", "", "/machine/apps/away/films", "/films", true),
+                ("bind", "", "/machine/apps/wiki/html", "/html", true),
+                ("bind", "", "/machine/apps/broken", "/broken", true),
+            ],
+        );
+        let fake = Fake::start(dir.path(), "docker.sock", json!([own, app]));
+        let looker = containers(&store, dir.path(), &fake, Here::Container(Some(id('a'))));
+        let look = looker.look().await;
+        let base = format!("{}/data/", dir.path().display());
+        assert_eq!(
+            folders(&look, "app", &base),
+            [
+                ("apps/broken", None, Holds::Data, "missing"),
+                ("/machine/disk/films", None, Holds::Data, "unseen"),
+                ("more/wiki/html", None, Holds::Data, ""),
+            ]
+        );
+        let plan = json!({"paths": [at("apps"), at("more")], "containers": ["docker:app"]});
+        let plan = plan_on(&store, dir.path(), &disk, "app", plan).await;
+        let gaps: Vec<String> = uncovered(&plan, &store.config(), &look).iter().map(Gap::text).collect();
+        assert_eq!(gaps, ["app keeps data in /machine/disk/films, and no plan backs it up"]);
+    }
+
+    /// A plan that stays on one filesystem gets to a folder on another one only from there.
+    #[tokio::test]
+    async fn a_folder_on_another_disk_is_one_of_its_own() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+        let folder = Folder {
+            path: at("disk/films"),
+            filesystem: at("disk"),
+            volume: None,
+            inside: "/films".into(),
+            holds: Holds::Data,
+            problem: "",
+        };
+        let told = Told {
+            inside: false,
+            runtimes: BTreeMap::new(),
+            containers: Vec::new(),
+            leads: BTreeMap::new(),
+        };
+        let data = dir.path().join("data").to_string_lossy().into_owned();
+        for (n, (paths, one, whole)) in [
+            (vec![data.clone()], false, true),
+            (vec![at("disk")], true, true),
+            (vec![at("disk/films")], true, true),
+            (vec![data.clone(), at("disk")], true, true),
+            (vec![at("disk/films/new")], false, false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for stays in [false, true] {
+                let document = json!({"name": format!("P{n}{stays}"), "paths": paths, "one_file_system": stays});
+                let plan = plan_on(&store, dir.path(), &disk, &format!("p{n}{stays}"), document).await;
+                let has = if stays { one } else { whole };
+                assert_eq!(backs_up(&plan, &folder, &told), has, "{paths:?}, on one: {stays}");
+            }
+        }
     }
 
     #[test]

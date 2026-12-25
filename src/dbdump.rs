@@ -347,11 +347,16 @@ type Fed = Result<(u64, ChildStdin), (DumpError, ChildStdin)>;
 
 /// Run the dump and write what it gives into stdin (restic's): the bytes written. stdin is
 /// closed (restic then saves the snapshot) only when the dump exited well; on any failure it
-/// is left open and the error returned, for the caller to stop restic first.
+/// is left open and the error returned, for the caller to stop restic first. One that gave
+/// nothing failed, whatever it exited with: of a database without tables there is a header.
 pub async fn feed(dump: &Dump, stdin: ChildStdin) -> Fed {
-    match dump {
+    let fed = match dump {
         Dump::Program(command) => feed_program(command, stdin).await,
         Dump::Asked(exec) => feed_asked(exec, stdin).await,
+    };
+    match fed {
+        Ok((0, stdin)) => Err((DumpError::new("dump_failed", "the dump is empty"), stdin)),
+        fed => fed,
     }
 }
 
@@ -731,6 +736,10 @@ pub(crate) mod tests {
             let (stdin, _read, _cat) = pipe();
             assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, error);
         }
+        // One that ended well with nothing given.
+        fake.set(|answers| (answers.output, answers.code) = (Vec::new(), 0));
+        let (stdin, _read, _cat) = pipe();
+        assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, "the dump is empty");
         // One that warns more than is kept: its last words all the same.
         let noise = "WARNING: skipped\n".repeat(4000).into_bytes();
         fake.set(|answers| {
@@ -799,6 +808,10 @@ pub(crate) mod tests {
         let (stdin, _read, _cat) = pipe();
         let (err, _stdin) = feed(&shell("exit 3"), stdin).await.unwrap_err();
         assert_eq!(err.text, "the dump exited with code 3");
+        // One that says all went well, and gave nothing.
+        let (stdin, _read, _cat) = pipe();
+        let (err, _stdin) = feed(&shell("echo 'nothing to do' >&2"), stdin).await.unwrap_err();
+        assert_eq!((err.code, err.text.as_str()), ("dump_failed", "the dump is empty"));
         // A dump that writes all and never ends is stopped, and failed.
         let (stdin, _read, _cat) = pipe();
         let soon = Duration::from_secs(10);

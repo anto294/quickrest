@@ -423,21 +423,66 @@ async function render() {
   return undefined;
 }
 
+// How long at most the place of a page drawn again is held: a repository may take long to read.
+const PLACE_HELD_MS = 15000;
+// Lets go of the place held now, if one is.
+let letGoOfPlace = () => {};
+
+// A page is about to be drawn again in box, because an operation started or ended, or something
+// changed elsewhere: what one reads stays where it is. For a moment the page is empty, shorter
+// than where one has scrolled to, and the browser would go to its top: it is kept as tall as it
+// was until all of it is there. A table that scrolls in a box of its own goes back to its place.
+// What it gives is called once the view was drawn: what is still being read has its gray bars.
+function holdPlace(box) {
+  const tall = box.offsetHeight;
+  const tables = () => [...box.querySelectorAll(".table-scroll.long")];
+  const tops = tables().map((table) => table.scrollTop);
+  letGoOfPlace();
+  let drawnWhole = false;
+  let placed = 0;
+  const look = () => {
+    for (const table of tables().slice(placed)) {
+      table.scrollTop = tops[placed] || 0;
+      placed += 1;
+    }
+    if (drawnWhole && !box.querySelector(".skeleton")) letGo();
+  };
+  const watch = new MutationObserver(look);
+  const letGo = () => {
+    watch.disconnect();
+    clearTimeout(timer);
+    box.style.minHeight = "";
+    letGoOfPlace = () => {};
+  };
+  const timer = setTimeout(letGo, PLACE_HELD_MS);
+  letGoOfPlace = letGo;
+  box.style.minHeight = `${tall}px`;
+  watch.observe(box, { childList: true, subtree: true });
+  return () => {
+    drawnWhole = true;
+    if (letGoOfPlace === letGo) look();
+  };
+}
+
 // Draw the view of the route, in a box of its own inside the view: a view still reading
 // from the API when the next page is drawn then writes into a box no longer in the page.
 async function draw() {
   // What was held back shows now.
   STATE.stale = false;
   STATE.route = parseRoute();
-  // Another page: the lists start again from their first rows.
-  if (STATE.placesOf !== pageOf(location.hash)) {
+  const box = document.getElementById("view");
+  let whole = () => {};
+  if (STATE.placesOf === pageOf(location.hash)) whole = holdPlace(box);
+  else {
+    // Another page: the lists start again from their first rows.
+    letGoOfPlace();
     STATE.placesOf = pageOf(location.hash);
     STATE.places.clear();
   }
   drawNav();
   closeNav();
   const view = el("div", { class: "view-page" });
-  clear(document.getElementById("view")).append(view);
+  clear(box).append(view);
   clear(document.getElementById("banners"));
   if (!STATE.config) {
     // It could not be read: said, and read again with the status (follow()).
@@ -449,6 +494,7 @@ async function draw() {
   await VIEWS[STATE.route.name](view);
   // Another page was drawn meanwhile: what follows is that page's to do.
   if (!view.isConnected) return;
+  whole();
   markChanges(view);
   // A view may name its page more closely than its title (a part of the settings).
   rememberPage(location.hash || "#/", STATE.pageLabel || document.getElementById("title").textContent);
@@ -690,7 +736,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   pageAfterLogin();
   await loadI18n();
   applyIcons(document);
-  for (const [id, label] of [["menu", "nav.menu"], ["search-button", "palette.button"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
+  for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
     const node = document.getElementById(id);
     node.title = t(label);
     node.setAttribute("aria-label", t(label));

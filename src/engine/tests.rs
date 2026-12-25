@@ -144,6 +144,35 @@ async fn wakes_the_storage_of_a_replica() {
     assert!(!log.contains("Waking disk"), "{log}");
 }
 
+/// A folder of a plan that is a link: restic saves the link, and nothing of what it leads to. The
+/// backup says so with a warning, unless the plan has that too.
+#[tokio::test]
+async fn a_folder_that_is_a_link_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(at("disk/films")).unwrap();
+    std::os::unix::fs::symlink(at("disk/films"), at("films")).unwrap();
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([at("docs"), at("films")]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let told = op.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("paths_are_links")),
+        "{told}"
+    );
+    let words = format!("{} is a link to {}, which is not backed up", at("films"), at("disk/films"));
+    assert_eq!(told["error"], words);
+    assert!(told["log"].to_string().contains(&words), "{told}");
+    assert!(told["summary"]["snapshot_id"].is_string(), "backed up all the same: {told}");
+    document["paths"] = json!([at("films"), at("disk")]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "what it leads to is in the plan: {:?}", op.with_log());
+}
+
 /// A plan made for some containers ends its backup with a warning when they keep something that no
 /// plan backs up, and says what; the backup is made all the same. One made for none asks nobody.
 #[tokio::test]
@@ -201,6 +230,610 @@ async fn looks_after_the_containers_of_a_plan() {
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
     assert!(!fake.socket.exists());
+}
+
+/// The lines of a mountinfo: the root of the machine, and these (folder, kind, source).
+fn mounted_now(mounts: &[(&str, &str, &str)]) -> String {
+    let line = |(folder, kind, source): &(&str, &str, &str)| format!("40 1 8:1 / {folder} rw - {kind} {source} rw\n");
+    let root = ("/", "ext4", "/dev/sda1");
+    std::iter::once(&root).chain(mounts).map(line).collect()
+}
+
+/// A folder whose disk is not mounted is there, and empty: backed up so, it would take the place of
+/// the good backups. It is left out, and the retention waits; with nothing else to back up there is
+/// no backup at all. Not so for a folder that was emptied, nor for one that has another disk now.
+#[tokio::test]
+async fn a_disk_that_is_not_mounted_makes_no_empty_backup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let (mountinfo, fstab) = (paths.mountinfo.clone(), paths.fstab.clone());
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let fill = |name: &str, files: usize| {
+        let _ = std::fs::remove_dir_all(at(name));
+        std::fs::create_dir_all(at(name)).unwrap();
+        for n in 0..files {
+            std::fs::write(at(&format!("{name}/f{n}")), "x").unwrap();
+        }
+    };
+    let mount = |mounts: &[(&str, &str, &str)]| std::fs::write(&mountinfo, mounted_now(mounts)).unwrap();
+    let store = Arc::clone(&engine.store);
+    let change = async |paths: Value, more: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = paths;
+        document.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let code = told["error_code"].as_str().unwrap_or_default().to_string();
+        (told["status"].as_str().unwrap().to_string(), code, told)
+    };
+    let (nas, share) = (at("nas"), "nas.lan:/films");
+    fill("nas", 40);
+    mount(&[(&nas, "nfs4", share)]);
+    change(json!([nas]), json!({"retries": 0})).await;
+    assert_eq!(backup().await.0, SUCCESS);
+
+    // Not mounted that night: nothing is backed up, nothing is removed.
+    fill("nas", 0);
+    mount(&[]);
+    let (status, code, told) = backup().await;
+    assert_eq!((status.as_str(), code.as_str()), (FAILED, "paths_unmounted"), "{told}");
+    let words = format!("{nas} is empty, and {share} is not mounted there, as it was at the last good backup");
+    assert_eq!(told["error"], words);
+    assert!(told["summary"]["snapshot_id"].is_null(), "{told}");
+    // Nor the night after: what is remembered is the last good one.
+    assert_eq!(backup().await.1, "paths_unmounted");
+
+    // Beside another folder, which is backed up; the retention waits.
+    change(json!([at("docs"), nas]), json!({})).await;
+    let (status, code, told) = backup().await;
+    assert_eq!((status.as_str(), code.as_str()), (WARNING, "part_unmounted"), "{told}");
+    let log = told["log"].to_string();
+    assert!(log.contains(&words) && log.contains("Retention not applied"), "{told}");
+    assert!(
+        told["summary"]["snapshot_id"].is_string() && told["summary"]["forgot"].is_null(),
+        "{told}"
+    );
+    // Back again.
+    fill("nas", 41);
+    mount(&[(&nas, "nfs4", share)]);
+    let (status, _, told) = backup().await;
+    assert_eq!(status, SUCCESS, "{told}");
+    assert!(told["summary"]["forgot"].is_u64(), "the retention goes on: {told}");
+
+    // Emptied by hand, with its disk there: that is what it is now. And its disk may go: nothing of
+    // it is lost.
+    fill("nas", 0);
+    assert_eq!(backup().await.0, SUCCESS);
+    mount(&[]);
+    assert_eq!(backup().await.0, SUCCESS);
+    mount(&[(&nas, "nfs4", share)]);
+    // On a disk inside a folder of the plan.
+    fill("nas", 40);
+    change(json!([base]), json!({})).await;
+    assert_eq!(backup().await.0, SUCCESS);
+    fill("nas", 0);
+    mount(&[]);
+    let (status, code, told) = backup().await;
+    assert_eq!((status.as_str(), code.as_str()), (WARNING, "part_unmounted"), "{told}");
+    // Left out by name, or no longer there: nobody is told.
+    change(json!([base]), json!({"excludes": [nas]})).await;
+    assert_eq!(backup().await.0, SUCCESS);
+
+    // The first time, as fstab says; not of a disk that is mounted when needed, or may be away.
+    change(json!([nas]), json!({"excludes": []})).await;
+    for option in ["noauto", "nofail"] {
+        std::fs::write(&fstab, format!("# disks\nUUID=aa-bb {nas} ext4 defaults,{option} 0 2\n")).unwrap();
+        assert_eq!(backup().await.1, "no_files", "{option}");
+    }
+    std::fs::write(&fstab, format!("UUID=aa-bb {nas} ext4 defaults 0 2\n")).unwrap();
+    let (_, code, told) = backup().await;
+    assert_eq!(code, "paths_unmounted", "{told}");
+    assert_eq!(
+        told["error"],
+        format!("{nas} is empty, and UUID=aa-bb is not mounted there, as fstab wants it")
+    );
+    // Mounted, and empty: so it is.
+    mount(&[(&nas, "ext4", "/dev/sdq1")]);
+    assert_eq!(backup().await.1, "no_files");
+}
+
+/// A disk that is not mounted, with something in its folder all the same: written meanwhile, or an
+/// older copy that was under it, as many files as they are. It is told, and the older backups stay.
+/// Another disk at the same point is only another disk, unless it has far fewer files.
+#[tokio::test]
+async fn what_is_under_a_disk_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let docs = std::fs::canonicalize(dir.path().join("data/docs")).unwrap();
+    let docs = docs.to_string_lossy().into_owned();
+    let on = |source: &str| std::fs::write(&mountinfo, mounted_now(&[(&docs, "ext4", source)])).unwrap();
+    let fill = |files: usize| {
+        std::fs::remove_dir_all(&docs).unwrap();
+        std::fs::create_dir(&docs).unwrap();
+        for n in 0..files {
+            std::fs::write(format!("{docs}/f{n}"), "x").unwrap();
+        }
+    };
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        (told["error_code"].as_str().unwrap_or_default().to_string(), told)
+    };
+    on("/dev/sdb1");
+    fill(40);
+    assert_eq!(backup().await.0, "");
+    on("/dev/sdc1");
+    fill(30);
+    assert_eq!(backup().await.0, "", "another disk, with what it had");
+    on("/dev/sdd1");
+    fill(3);
+    let (code, told) = backup().await;
+    assert_eq!(code, "other_disk", "{told}");
+    let words = format!("{docs} is on another disk than at the last good backup, and there are 3 files where there were 30");
+    assert_eq!(told["error"], words);
+    // Not mounted: as many files as before, but from under it.
+    std::fs::write(&mountinfo, mounted_now(&[])).unwrap();
+    fill(30);
+    for _ in 0..2 {
+        let (code, told) = backup().await;
+        assert_eq!(code, "other_disk", "{told}");
+        assert!(told["log"].to_string().contains("Retention not applied"), "{told}");
+        assert!(told["summary"]["snapshot_id"].is_string(), "{told}");
+        let words = format!("{docs} is not empty, and /dev/sdc1 is not mounted there, as it was at the last good backup");
+        assert_eq!(told["error"], words);
+    }
+    // Saved again by somebody, it is as it is now; and a disk of its own then is no matter.
+    engine.accept_stands(&plan).await;
+    assert_eq!(backup().await.0, "");
+    on("/dev/sde1");
+    assert_eq!(backup().await.0, "");
+    // In a container the point is always there: with a share in the place of a disk, or the other way.
+    on("nas.lan:/docs");
+    assert_eq!(backup().await.0, "other_disk");
+}
+
+/// A plan that had files and has none, on the same disk: emptied by a mistake, or by an exclusion that
+/// takes all. It is told, and the older backups stay, until somebody saves the plan so.
+#[tokio::test]
+async fn a_plan_left_without_files_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let file = dir.path().join("data/docs/a.txt");
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        (told["error_code"].as_str().unwrap_or_default().to_string(), told)
+    };
+    // One that never had any is as it is.
+    std::fs::remove_file(&file).unwrap();
+    assert_eq!(backup().await.0, "");
+    std::fs::write(&file, "hello").unwrap();
+    assert_eq!(backup().await.0, "");
+    std::fs::remove_file(&file).unwrap();
+    for _ in 0..2 {
+        let (code, told) = backup().await;
+        assert_eq!((code.as_str(), &told["status"]), ("no_files", &json!(WARNING)), "{told}");
+        assert_eq!(
+            told["error"],
+            "there is no file to back up, where there was 1 at the last good backup"
+        );
+        assert!(told["log"].to_string().contains("Retention not applied"), "{told}");
+    }
+    engine.accept_stands(&plan).await;
+    assert_eq!(backup().await.0, "");
+    // One that was not whole takes nothing away from what the next is compared with.
+    let stood = || engine.history.get_meta(&format!("stood:{plan}")).unwrap().unwrap();
+    for text in ["hello", "more"] {
+        std::fs::write(dir.path().join(format!("data/docs/{text}.txt")), text).unwrap();
+    }
+    assert_eq!(backup().await.0, "");
+    assert!(stood().contains("\"files\":2"), "{}", stood());
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([dir.path().join("data/docs"), dir.path().join("data/gone")]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    std::fs::remove_file(dir.path().join("data/docs/more.txt")).unwrap();
+    assert_eq!(backup().await.0, "backup_incomplete");
+    assert!(stood().contains("\"files\":2"), "{}", stood());
+}
+
+/// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with
+/// the reason, which says too which folders of the plan are not there. Not for root, who reads them all.
+#[tokio::test]
+async fn what_cannot_be_read_is_named() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir(docs.join("inner")).unwrap();
+    let closed = |name: &str, mode: u32| {
+        std::fs::set_permissions(docs.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    closed("a.txt", 0);
+    let backup = async || run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    let told = backup().await;
+    let file = format!("Cannot read {}: permission denied", docs.join("a.txt").display());
+    assert_eq!(
+        (
+            &told["status"],
+            &told["error_code"],
+            &told["error"],
+            &told["summary"]["file_errors"]
+        ),
+        (&json!(WARNING), &json!("backup_incomplete"), &json!(file), &json!(1))
+    );
+    // With a folder of the plan that is not there, and a folder that cannot be read.
+    closed("inner", 0);
+    let gone: Vec<String> = (0..7)
+        .map(|n| format!("{}/gone{n}", dir.path().join("data").display()))
+        .collect();
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([vec![docs.to_string_lossy().into_owned()], gone.clone()].concat());
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let told = backup().await;
+    closed("inner", 0o755);
+    let words = format!("Missing: {} (and 2 more). {file} (and 1 more)", gone[..5].join(", "));
+    assert_eq!(told["error"], words, "{told}");
+    assert_eq!(
+        (&told["summary"]["file_errors"], &told["summary"]["missing_paths"]),
+        (&json!(2), &json!(7))
+    );
+    let log: Vec<&str> = told["log"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let folder = format!("Cannot read {}: permission denied", docs.join("inner").display());
+    for line in [&file, &folder] {
+        assert_eq!(log.iter().filter(|said| *said == line).count(), 1, "{line}: {log:?}");
+    }
+    assert!(log.iter().all(|line| !line.starts_with('{')), "{log:?}");
+    // Of many the first ones are named, and the others counted.
+    closed("a.txt", 0o644);
+    for n in 0..60 {
+        std::fs::write(docs.join(format!("f{n}")), "x").unwrap();
+        closed(&format!("f{n}"), 0);
+    }
+    let told = backup().await;
+    let log: Vec<&str> = told["log"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(log.iter().filter(|line| line.starts_with("Cannot read /")).count(), 50);
+    assert!(log.contains(&"Cannot read 10 more"), "{log:?}");
+    assert_eq!(told["summary"]["file_errors"], 60);
+}
+
+/// A folder of a plan that is not there any more, as one inside a disk that is not mounted: the
+/// others are backed up, with a warning, and the retention waits as long as an older backup has it.
+/// One that no backup ever had holds nothing.
+#[tokio::test]
+async fn the_retention_waits_for_a_folder_that_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+    let fill = |name: &str| {
+        std::fs::create_dir_all(at(name)).unwrap();
+        std::fs::write(format!("{}/a.txt", at(name)), "x").unwrap();
+    };
+    let store = Arc::clone(&engine.store);
+    let change = async |paths: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = paths;
+        document["retries"] = json!(0);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    // The code, the snapshots removed (None: the retention waited) and the reason.
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let waits = told["log"].to_string().contains("Retention not applied");
+        let forgot = told["summary"]["forgot"].as_u64();
+        assert_eq!(waits, forgot.is_none(), "{told}");
+        // One that is not to go back to: the last good one is another.
+        assert_eq!(told["summary"]["lacks"] == true, waits, "{told}");
+        let good = engine.history.last_good(BACKUP, &plan).unwrap().unwrap();
+        assert_eq!(json!(good.id) == told["id"], !waits, "{told}");
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), forgot, text("error"))
+    };
+    let incomplete =
+        |forgot: Option<u64>, name: &str| ("backup_incomplete".to_string(), forgot, format!("Missing: {}", at(name)));
+    let fine = |forgot: u64| (String::new(), Some(forgot), String::new());
+    fill("nas/photos");
+    change(json!([at("docs"), at("nas/photos"), at("never")])).await;
+    for forgot in [0, 0, 1] {
+        assert_eq!(backup().await, incomplete(Some(forgot), "never"), "no backup ever had it");
+    }
+    change(json!([at("docs"), at("nas/photos")])).await;
+    assert_eq!(backup().await, fine(1));
+    std::fs::remove_dir_all(at("nas")).unwrap();
+    for _ in 0..4 {
+        assert_eq!(backup().await, incomplete(None, "nas/photos"));
+    }
+    let snapshots = async || {
+        let target = engine.repo(&repo).unwrap().1;
+        let of_plan = format!("--tag={}", store.config().plan(&plan).unwrap().tag());
+        let listed = engine
+            .restic
+            .json(&target, &["snapshots", &of_plan], &CancellationToken::new())
+            .await
+            .unwrap();
+        let listed = listed.as_array().unwrap().clone();
+        let photos = json!(at("nas/photos"));
+        let with = |one: &&Value| one["paths"].as_array().unwrap().contains(&photos);
+        (listed.len(), listed.iter().filter(with).count())
+    };
+    // Not even for who asks for it, or for what a failed backup leaves.
+    let retention = async || {
+        let op = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+        op.error_code().unwrap_or_default()
+    };
+    assert!(engine.retention_waits(&plan).await);
+    assert_eq!(retention().await, "retention_waits");
+    assert_eq!(snapshots().await, (6, 2), "the two that have it are still there");
+    // Back again: the retention goes on by itself.
+    fill("nas/photos");
+    assert_eq!(backup().await, fine(5));
+    assert!(!engine.retention_waits(&plan).await);
+    assert_eq!(retention().await, "");
+    // One inside a folder that the plan had, and one over a folder that it had: either is had.
+    std::fs::remove_dir_all(at("nas")).unwrap();
+    for (paths, waits) in [("nas", true), ("nas/photos/2025", true), ("nas2", false)] {
+        change(json!([at("docs"), at(paths)])).await;
+        assert_eq!(backup().await.1.is_none(), waits, "{paths}");
+    }
+    // Inside another folder of the plan, which every backup has: only by its own name.
+    fill("docs/inner");
+    change(json!([at("docs"), at("docs/never")])).await;
+    assert!(backup().await.1.is_some());
+    change(json!([at("docs"), at("docs/inner")])).await;
+    assert_eq!(backup().await.0, "");
+    std::fs::remove_dir_all(at("docs/inner")).unwrap();
+    assert!(backup().await.1.is_none());
+    // Out of the plan, it goes with the backups that had it.
+    change(json!([at("docs")])).await;
+    assert!(backup().await.1.is_some());
+}
+
+/// A folder that could be read at the last good backup, and cannot now: a disk pulled out without being
+/// unmounted, whose point is still there. It is told, and the retention waits. So it does when some
+/// files cannot be read and fewer than half of them are left, until somebody saves the plan so. Not
+/// for root, who reads them all.
+#[tokio::test]
+async fn the_retention_waits_for_what_cannot_be_read() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let fill = |name: &str, files: usize| {
+        let _ = std::fs::remove_dir_all(at(name));
+        std::fs::create_dir_all(at(name)).unwrap();
+        for n in 0..files {
+            std::fs::write(at(&format!("{name}/f{n}")), "x").unwrap();
+        }
+    };
+    let mode = |name: &str, mode: u32| std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    let usb = at("usb");
+    let mounted = |is: bool| {
+        let mounts = [(usb.as_str(), "ext4", "/dev/sdq1")];
+        std::fs::write(&mountinfo, mounted_now(if is { &mounts } else { &[] })).unwrap();
+    };
+    let store = Arc::clone(&engine.store);
+    let change = async |paths: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = paths;
+        document["retries"] = json!(0);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        engine.accept_stands(&plan).await;
+    };
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let waits = told["log"].to_string().contains("Retention not applied");
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), waits, text("error"))
+    };
+    let told = |code: &str, waits: bool, words: &str| (code.to_string(), waits, words.to_string());
+    let cannot = |name: &str| format!("Cannot read {}: permission denied", at(name));
+    mounted(true);
+    fill("docs", 20);
+    fill("usb", 20);
+    // Never read until now: nothing is known of it.
+    change(json!([at("docs"), usb])).await;
+    mode("usb", 0);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("usb")));
+    // Unless it is the disk that fails: the older ones may have it, though nothing says so.
+    let words = format!("{usb} cannot be read any more");
+    std::fs::write(dir.path().join("disk-fails"), "").unwrap();
+    assert_eq!(backup().await, told("backup_incomplete", true, &words));
+    std::fs::remove_file(dir.path().join("disk-fails")).unwrap();
+    // Read once, it is waited for; another file that cannot be read is no matter.
+    mode("usb", 0o755);
+    mode("docs/f1", 0);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("docs/f1")));
+    mode("usb", 0);
+    for _ in 0..2 {
+        assert_eq!(backup().await, told("backup_incomplete", true, &words));
+        // To save the plan as it is does not put it right.
+        engine.accept_stands(&plan).await;
+    }
+    mode("usb", 0o755);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("docs/f1")));
+    // Of a plan that no backup has whole, the disk that is not mounted is told all the same, and
+    // before what is so every night.
+    fill("usb", 0);
+    mounted(false);
+    let words = format!("{usb} is empty, and /dev/sdq1 is not mounted there, as it was at the last good backup");
+    assert_eq!(backup().await, told("part_unmounted", true, &words));
+    fill("usb", 20);
+    mounted(true);
+    assert!(!backup().await.1);
+    // Fewer than half of the files, and some that cannot be read: a disk that fails.
+    fill("docs", 0);
+    fill("usb", 5);
+    assert_eq!(
+        backup().await,
+        told("", false, ""),
+        "5 of 39 are left, and all are read: somebody deleted them"
+    );
+    fill("docs", 20);
+    fill("usb", 20);
+    assert_eq!(backup().await.0, "");
+    fill("docs", 1);
+    fill("usb", 9);
+    mode("docs/f0", 0);
+    let words = "there are 9 files where there were 40 at the last good backup, and not all could be read";
+    for _ in 0..2 {
+        assert_eq!(backup().await, told("backup_incomplete", true, words));
+    }
+    // Saved so by somebody, it is so; the disk is still known.
+    assert!(engine.retention_waits(&plan).await);
+    engine.accept_stands(&plan).await;
+    assert!(!engine.retention_waits(&plan).await);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("docs/f0")));
+    fill("usb", 0);
+    mounted(false);
+    assert_eq!(backup().await.0, "part_unmounted");
+    engine.accept_stands(&plan).await;
+    assert_eq!(backup().await.0, "part_unmounted", "a save does not mount it");
+}
+
+/// What is taken as it is, when a plan is saved after a warning, is what the warning was of: another
+/// disk of the same plan, which goes the night after, is known all the same.
+#[tokio::test]
+async fn a_save_accepts_only_what_was_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let (one, other) = (at("one"), at("other"));
+    let mount = |points: &[&str]| {
+        let mounts: Vec<_> = points.iter().map(|point| (*point, "nfs4", "nas:/share")).collect();
+        std::fs::write(&mountinfo, mounted_now(&mounts)).unwrap();
+    };
+    for folder in [&one, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(format!("{folder}/a.txt"), "x").unwrap();
+    }
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([one, other]);
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), text("error"))
+    };
+    mount(&[&one, &other]);
+    assert_eq!(backup().await.0, "");
+    // The first one has something under it: told, and taken as it is.
+    mount(&[&other]);
+    let (code, words) = backup().await;
+    assert_eq!(code, "other_disk");
+    assert!(
+        words.starts_with(&format!("{one} is not empty")) && !words.contains(&other),
+        "{words}"
+    );
+    engine.accept_stands(&plan).await;
+    // The other one goes.
+    std::fs::remove_file(format!("{other}/a.txt")).unwrap();
+    mount(&[]);
+    let (code, words) = backup().await;
+    assert_eq!(code, "part_unmounted", "{words}");
+    assert!(
+        words.starts_with(&format!("{other} is empty")) && !words.contains(&one),
+        "{words}"
+    );
+    // With nothing else, there is no backup; and a save after that forgets nothing.
+    std::fs::remove_file(format!("{one}/a.txt")).unwrap();
+    mount(&[&one]);
+    std::fs::write(format!("{one}/b.txt"), "x").unwrap();
+    assert_eq!(backup().await.0, "part_unmounted");
+    std::fs::remove_file(format!("{one}/b.txt")).unwrap();
+    mount(&[]);
+    for _ in 0..2 {
+        assert_eq!(backup().await.0, "part_unmounted", "the first one was emptied by somebody");
+        engine.accept_stands(&plan).await;
+    }
+    // One folder alone: told as another disk, then empty, and the backup is not made. To save the plan
+    // after that accepts nothing, not what was told the night before.
+    document["paths"] = json!([other]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    mount(&[&other]);
+    std::fs::write(format!("{other}/a.txt"), "x").unwrap();
+    assert_eq!(backup().await.0, "");
+    mount(&[]);
+    assert_eq!(backup().await.0, "other_disk");
+    std::fs::remove_file(format!("{other}/a.txt")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(backup().await.0, "paths_unmounted");
+        engine.accept_stands(&plan).await;
+        assert!(engine.retention_waits(&plan).await, "nothing is as it was yet");
+    }
+}
+
+/// A hook that stops containers takes away the volumes that are mounted only while they run: the
+/// folder is there, and empty. It is not backed up so; what the hook mounts, and memory, are no matter.
+#[tokio::test]
+async fn what_a_hook_unmounts_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let docs = std::fs::canonicalize(dir.path().join("data/docs")).unwrap();
+    let at = |name: &str| docs.join(name).to_string_lossy().into_owned();
+    for name in ["films", "music", "shm", "stays", "more"] {
+        std::fs::create_dir_all(at(name)).unwrap();
+        std::fs::write(at(&format!("{name}/a.txt")), "x").unwrap();
+    }
+    let (films, music, shm, stays, more) = (at("films"), at("music"), at("shm"), at("stays"), at("more"));
+    let after = dir.path().join("after");
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = format!(
+        "#!/bin/sh\nrm -f {films}/* {music}/* {shm}/*\ncp {} {}\n",
+        after.display(),
+        mountinfo.display()
+    );
+    program(&hooks.join("down.sh"), &text);
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"before": "down.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let kept = ("/dev/sdd1", stays.as_str());
+    let before = [
+        (films.as_str(), "ext4", "/dev/sdz1"),
+        (music.as_str(), "nfs4", "nas.lan:/music"),
+        (shm.as_str(), "tmpfs", "tmpfs"),
+        (kept.1, "ext4", kept.0),
+    ];
+    std::fs::write(&mountinfo, mounted_now(&before)).unwrap();
+    std::fs::write(&after, mounted_now(&[(kept.1, "ext4", kept.0), (&more, "ext4", "/dev/sde1")])).unwrap();
+    let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("part_unmounted")),
+        "{told}"
+    );
+    let gone =
+        |folder: &str, what: &str| format!("{folder} is empty, and {what} is not mounted there, as it was before the command");
+    assert_eq!(
+        told["error"],
+        [gone(&films, "/dev/sdz1"), gone(&music, "nas.lan:/music")].join("; ")
+    );
+    std::fs::write(&mountinfo, mounted_now(&[(kept.1, "ext4", kept.0)])).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
 }
 
 /// The dump of a database asked of the daemon of its container, where there is no program for it.
@@ -1243,6 +1876,40 @@ async fn restores_into_a_new_folder() {
     assert_eq!(pattern.error_code().as_deref(), Some("restore_nothing"));
 }
 
+/// A restore that cannot write a file says which one and why, in its log and in its reason, in words.
+/// Not for root, who writes it.
+#[tokio::test]
+async fn what_cannot_be_restored_is_named() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    let names = ["a.txt", "b.txt", "c.txt"];
+    for name in names {
+        std::fs::write(docs.join(name), "x").unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let mode = |mode: u32| std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(mode)).unwrap();
+    for name in names {
+        std::fs::remove_file(docs.join(name)).unwrap();
+    }
+    mode(0o555);
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    mode(0o755);
+    assert_eq!(told["status"], FAILED, "{told}");
+    // Of the first one, and how many more: the last lines of restic are of what came of it.
+    let reason = told["error"].as_str().unwrap();
+    let there = format!(": open {}/", docs.display());
+    assert!(reason.starts_with("Cannot restore /") && reason.contains(&there), "{reason}");
+    assert!(reason.ends_with(".txt: permission denied (and 2 more)"), "{reason}");
+    let log = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    let said = log.filter(|line| line.starts_with("Cannot restore /") && line.ends_with(".txt: permission denied"));
+    assert_eq!(said.count(), 3, "{told}");
+}
+
 #[tokio::test]
 async fn restores_over_the_files_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -2073,11 +2740,30 @@ async fn retries_and_cancels() {
     document["retries"] = json!(1);
     document["retry_delay"] = json!(1);
     store.save_plan(Some(&plan), &document).await.unwrap();
-    // Missing sources: no retry, a failure.
-    std::fs::remove_dir_all(dir.path().join("data/docs")).unwrap();
+    // No folder is there: a failure that names them, tried again, as a disk may come back.
     std::fs::remove_dir_all(dir.path().join("data")).unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    let missing = format!("Missing: {}", dir.path().join("data").display());
+    let again = format!("Failed ({missing}); trying again in 1 min");
+    for _ in 0..500 {
+        if op.with_log()["log"].to_string().contains(&again) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(op.with_log()["log"].to_string().contains(&again), "{}", op.with_log());
+    assert!(engine.cancel(op.id).await);
+    op.finished().await;
+    document["retries"] = json!(0);
+    store.save_plan(Some(&plan), &document).await.unwrap();
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.error_code().as_deref(), Some("paths_missing"));
+    assert_eq!(op.with_log()["error"], missing);
+    document["retries"] = json!(1);
+    store.save_plan(Some(&plan), &document).await.unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
     // A failing restic is retried after a minute: cancel it while it waits.
     let locked = engine.repo_lock(&repo);
@@ -2368,14 +3054,23 @@ async fn maintains_append_only_storages() {
     )
     .await;
     assert_eq!(op.status(), crate::history::FAILED);
-    let op = run(
-        &engine,
-        MAINTAIN,
-        &repo.id,
-        None,
-        maintain(json!({"user": "admin", "password": "secret-typed"})),
-    )
-    .await;
+    let admin = maintain(json!({"user": "admin", "password": "secret-typed"}));
+    // While the retention waits, the prune alone.
+    let kept = format!("stood:{}", plan.id);
+    engine
+        .history
+        .set_meta(&kept, &json!({"files": 9, "on": {}, "waits": true}).to_string())
+        .unwrap();
+    let op = run(&engine, MAINTAIN, &repo.id, None, admin.clone()).await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (WARNING, Some("retention_waits"))
+    );
+    let told = op.with_log();
+    assert!(told["summary"]["forgot"].is_null(), "{told}");
+    assert!(told["log"].to_string().contains("prune done"), "{told}");
+    engine.history.delete_meta(&kept).unwrap();
+    let op = run(&engine, MAINTAIN, &repo.id, None, admin).await;
     assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
     assert_eq!(op.row().summary.unwrap()["forgot"], json!(1));
     let log = op.with_log()["log"].to_string();
@@ -2634,6 +3329,74 @@ async fn restore_tests_read_back_and_compare() {
     assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"), "{:?}", op.with_log());
 }
 
+/// Of a large file the start is read back, and compared: a plan of films or of the disks of virtual
+/// machines is tested like any other. A snapshot without files proves nothing, and says so.
+#[tokio::test]
+async fn restore_tests_of_large_files_and_of_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::remove_file(docs.join("a.txt")).unwrap();
+    let verified = || engine.history.get_meta(&format!("verified:{repo}")).unwrap();
+    let verify = async || run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let op = verify().await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (FAILED, Some("restore_test_empty"))
+    );
+    assert!(verified().is_none(), "nothing was tested");
+    // One over the limit alone, that changes after its start: what is read back is the start.
+    let film = docs.join("film.mkv");
+    let mut bytes: Vec<u8> = (0..150_000u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&film, &bytes).unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    // Stopped there: the rest of the file does not come, which may be all of a disk.
+    let hangs = dir.path().join("dump-hangs");
+    std::fs::write(&hangs, "").unwrap();
+    let op = tokio::time::timeout(Duration::from_secs(30), verify())
+        .await
+        .expect("stopped");
+    std::fs::remove_file(&hangs).unwrap();
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let summary = op.row().summary.unwrap();
+    assert_eq!((&summary["files"], &summary["compared"]), (&json!(1), &json!(1)));
+    let log = op.with_log()["log"].to_string();
+    assert!(
+        log.contains("Restore test: 1 file read back (of 1 over 0 MiB, the first 0), 1 compared with the source"),
+        "{log}"
+    );
+    assert!(verified().unwrap().contains("\"files\":1"));
+    let stored = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join(film.strip_prefix("/").unwrap()))
+        .find(|p| p.exists())
+        .unwrap();
+    let times = std::fs::metadata(&stored).unwrap().modified().unwrap();
+    let store = |bytes: &[u8]| {
+        std::fs::write(&stored, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&stored).unwrap();
+        file.set_modified(times).unwrap();
+    };
+    for (at, code) in [(120_000, None), (39_999, Some("restore_mismatch"))] {
+        bytes[at] ^= 1;
+        store(&bytes);
+        let op = verify().await;
+        assert_eq!(op.error_code().as_deref(), code, "changed at {at}");
+        let compared = op.row().summary.map(|summary| summary["compared"].clone());
+        assert_eq!(compared, code.is_none().then_some(json!(1)), "changed at {at}");
+    }
+    // Shorter than its size says: not all of it is there.
+    std::fs::write(dir.path().join("dump-short"), "1000").unwrap();
+    let op = verify().await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"));
+    assert!(
+        op.with_log()["error"]
+            .to_string()
+            .contains("1000 bytes read back, 40000 in the snapshot")
+    );
+}
+
 #[test]
 fn sources_compared_only_when_unchanged() {
     let dir = tempfile::tempdir().unwrap();
@@ -2643,18 +3406,21 @@ fn sources_compared_only_when_unchanged() {
     std::fs::write(&file, "abc").unwrap();
     let stamp = crate::clock::rfc3339_nanos(std::fs::metadata(&file).unwrap().modified().unwrap());
     let path = file.to_string_lossy().into_owned();
-    let hash = unchanged_source_hash(&path, &roots, 3, &stamp).unwrap();
+    let hash = unchanged_source_hash(&path, &roots, 3, &stamp, None).unwrap();
     assert_eq!(
         hex::encode(hash),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    assert!(unchanged_source_hash(&path, &roots, 4, &stamp).is_none());
-    assert!(unchanged_source_hash(&path, &roots, 3, "2001-01-01T00:00:00Z").is_none());
-    assert!(unchanged_source_hash(&path, &roots, 3, "yesterday").is_none());
-    assert!(unchanged_source_hash(&path, &["/elsewhere".to_string()], 3, &stamp).is_none());
+    // The start of it: "ab".
+    let start = unchanged_source_hash(&path, &roots, 3, &stamp, Some(2)).unwrap();
+    assert_eq!(start.as_slice(), <sha2::Sha256 as sha2::Digest>::digest(b"ab").as_slice());
+    assert!(unchanged_source_hash(&path, &roots, 4, &stamp, None).is_none());
+    assert!(unchanged_source_hash(&path, &roots, 3, "2001-01-01T00:00:00Z", None).is_none());
+    assert!(unchanged_source_hash(&path, &roots, 3, "yesterday", None).is_none());
+    assert!(unchanged_source_hash(&path, &["/elsewhere".to_string()], 3, &stamp, None).is_none());
     let link = dir.path().join("data/link");
     std::os::unix::fs::symlink(&file, &link).unwrap();
-    assert!(unchanged_source_hash(&link.to_string_lossy(), &roots, 3, &stamp).is_none());
+    assert!(unchanged_source_hash(&link.to_string_lossy(), &roots, 3, &stamp, None).is_none());
 }
 
 #[test]

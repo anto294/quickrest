@@ -97,13 +97,14 @@ use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
-    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
-    snapshot_id,
+    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, FileError, Redactor, Restic, ResticError, Target,
+    code_of, snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 
 mod backup;
 mod snapshots;
+mod stands;
 #[cfg(test)]
 mod tests;
 mod upkeep;
@@ -149,8 +150,10 @@ const WRITTEN_WAIT: Duration = Duration::from_secs(10);
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
 const VERIFY_FILES: usize = 5;
-/// A file larger than this is not chosen by a restore test.
-const VERIFY_MAX_SIZE: u64 = 256 * 1024 * 1024;
+/// Of a file larger than this a restore test reads back the start alone, VERIFY_PART.
+const VERIFY_MAX_SIZE: u64 = if cfg!(test) { 100_000 } else { 256 * 1024 * 1024 };
+/// The start of a large file that a restore test reads back.
+const VERIFY_PART: u64 = if cfg!(test) { 40_000 } else { 64 * 1024 * 1024 };
 /// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long the rest of a hook's output is read after it ended, when something still holds it open.
@@ -159,8 +162,14 @@ const HOOK_LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 1 } else {
 const CANCELLED_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The lines of an operation's log kept in memory.
 const OP_LOG_LINES: usize = history::LOG_LINES;
-/// Errors restic reports for single files during a backup: at most this many reach the log.
+/// Errors restic reports for single files during an operation: at most this many reach the log.
 const FILE_ERRORS_LOGGED: u64 = 50;
+/// The characters of the first of them that are told with the reason of a warning.
+const REASON_LIMIT: usize = 300;
+/// The folders of a plan that are not there, named in the reason of a warning; the rest are counted.
+const MISSING_NAMED: usize = 5;
+/// What the log says when the retention waits (stands.rs).
+const RETENTION_WAITS: &str = "Retention not applied: the older backups may have what the last one lacks";
 /// How often the progress of a running operation is saved in history.db.
 #[cfg(not(test))]
 const PROGRESS_SAVE: Duration = Duration::from_secs(5);
@@ -318,6 +327,9 @@ struct OpState {
     row: OpRow,
     /// Whether it ends with a warning (warn), when it does not fail.
     warned: bool,
+    /// Whether the older backups are to stay, whatever the retention: this one lacks something that
+    /// they had, a disk that is not mounted for example (stands.rs).
+    holds_old: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -445,6 +457,11 @@ impl Operation {
     /// Change the summary.
     fn summary(&self, change: impl FnOnce(&mut Map<String, Value>)) {
         change(&mut lock(&self.state).summary);
+    }
+
+    /// A number of the summary, 0 when it is not there.
+    fn counted(&self, key: &str) -> u64 {
+        lock(&self.state).summary.get(key).and_then(Value::as_u64).unwrap_or(0)
     }
 
     /// Set the progress.
@@ -875,6 +892,7 @@ impl Engine {
             state: Mutex::new(OpState {
                 row,
                 warned: false,
+                holds_old: false,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -1461,6 +1479,56 @@ impl Engine {
 }
 
 // ---------------------------
+//   FileErrors
+// ---------------------------
+/// The files and the folders that restic could not read, or restore, in an operation: the first ones
+/// are named in its log, and all are counted.
+#[derive(Debug, Default)]
+struct FileErrors {
+    /// How many.
+    count: u64,
+    /// The first one, in words.
+    first: String,
+}
+
+// ---------------------------
+//   FileErrors impl
+// ---------------------------
+impl FileErrors {
+    /// Add the one that an object of restic's tells of, that it could not verb ("read").
+    fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<FileError> {
+        let error = FileError::of(data)?;
+        let words = format!("Cannot {verb} {}: {}", error.item, error.why);
+        self.count += 1;
+        if self.count <= FILE_ERRORS_LOGGED {
+            engine.log(op, &words, SOURCE_RESTIC);
+        }
+        if self.count == 1 {
+            self.first = words;
+        }
+        Some(error)
+    }
+
+    /// Say in the log, at the end, how many were not named.
+    fn end(&self, engine: &Engine, op: &Operation, verb: &str) {
+        if self.count > FILE_ERRORS_LOGGED {
+            let more = self.count - FILE_ERRORS_LOGGED;
+            engine.log(op, &format!("Cannot {verb} {more} more"), SOURCE_RESTIC);
+        }
+    }
+
+    /// The first one and how many more, as the reason of a warning.
+    fn words(&self) -> String {
+        let first = crate::text::clip(&self.first, REASON_LIMIT);
+        match self.count {
+            0 => String::new(),
+            1 => first,
+            count => format!("{first} (and {} more)", count - 1),
+        }
+    }
+}
+
+// ---------------------------
 //   fault_text
 // ---------------------------
 /// What a panic said.
@@ -1486,18 +1554,20 @@ fn pick(data: &Value, keys: &[&str]) -> Map<String, Value> {
 //   unchanged_source_hash
 // ---------------------------
 /// The SHA-256 of a source file that a restore test may read and that did not change since the
-/// snapshot (the same size, and the time restic recorded); None otherwise. Blocking.
-fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str) -> Option<[u8; 32]> {
+/// snapshot (the same size, and the time restic recorded), or of its first part; None otherwise.
+/// Blocking.
+fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str, part: Option<u64>) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
     if !paths::readable_source(path, roots) {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if metadata.len() != size || !crate::clock::same_instant(mtime, metadata.modified().ok()?) {
         return None;
     }
+    let mut file = file.take(part.unwrap_or(u64::MAX));
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {

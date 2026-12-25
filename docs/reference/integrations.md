@@ -13,7 +13,7 @@ sent to syslog.
 | `quickrest_up` | `version` | 1 while QuickRest runs |
 | `quickrest_operations_active` | — | operations queued or running |
 | `quickrest_backup_last_status` | `plan`, `id` | the plan's last backup: 0 success, 1 warning, 2 failed |
-| `quickrest_backup_last_success_timestamp_seconds` | `plan`, `id` | when its last successful backup ended (Unix time) |
+| `quickrest_backup_last_success_timestamp_seconds` | `plan`, `id` | when its last good backup ended (Unix time): one that [lacks something that older ones have](../guide/plans.md#when-a-disk-is-not-mounted) does not count |
 | `quickrest_backup_last_duration_seconds` | `plan`, `id` | how long that backup took |
 | `quickrest_backup_last_added_bytes` | `plan`, `id` | bytes it added, before compression |
 | `quickrest_repo_size_bytes` | `repo`, `id` | the repository's size at its last measure |

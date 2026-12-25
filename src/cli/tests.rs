@@ -1495,6 +1495,18 @@ async fn a_storage_and_a_plan_from_the_terminal() {
         ) && out.ends_with(" 03:00.\n"),
         "{out}"
     );
+    // One of a folder that is a link is made, and says what its backups would be.
+    let link = bench.path("data/link");
+    std::os::unix::fs::symlink(bench.path("data/docs"), &link).unwrap();
+    let paths = format!("paths={link}");
+    let (code, out, _) = bench.run(&["add-plan", "Link", &paths, "storage=second disk"]).await;
+    let told = format!("\n! {link} is a link: a backup has the link alone, and nothing of what it leads to, ");
+    assert!(
+        code == EXIT_WARNING && out.starts_with("Link is made: ") && out.contains(&told) && !out.contains("--create"),
+        "{out}"
+    );
+    bench.ok(&["change-plan", "Link", &docs]).await;
+    bench.ok(&["delete-plan", "Link", "--yes"]).await;
     let plan = papers().unwrap();
     assert_eq!(plan.excludes, ["*.tmp", "@eaDir"]);
     assert_eq!(
@@ -2519,6 +2531,35 @@ async fn a_notification_and_a_copy_from_the_terminal() {
     );
 }
 
+/// Whether the folders written for a plan have one of a container: as the service looks at it, and
+/// the page (page.spec.js, "a folder of a container that a backup does not get to...").
+#[test]
+fn what_the_folders_of_a_plan_hold() {
+    let folder = json!({"path": "/srv/volumes/wiki", "filesystem": "/srv/volumes"});
+    let leads = json!({"/srv/link": "", "/srv/apps": "/srv/volumes"});
+    for (written, whole, one) in [
+        ("/srv", true, false),
+        ("/srv/volumes", true, true),
+        ("/srv/volumes/wiki", true, true),
+        ("/srv/volumes/wiki/data", false, false),
+        ("/srv/vol", false, false),
+        ("/srv/link", false, false),
+        ("/srv/apps", true, true),
+    ] {
+        for (stays, held) in [(false, whole), (true, one)] {
+            let has = super::items::holds(&[written.to_string()], &folder, stays, &leads);
+            assert_eq!(has, held, "{written}, on one filesystem: {stays}");
+        }
+    }
+    assert!(super::items::holds(
+        &["/srv".into(), "/srv/volumes".into()],
+        &folder,
+        true,
+        &leads
+    ));
+    assert!(!super::items::holds(&[], &folder, false, &leads));
+}
+
 /// What a backup would hold is counted, as the plan is or with other folders and filters, and
 /// nothing is saved.
 #[tokio::test]
@@ -2552,6 +2593,15 @@ async fn a_dry_run_from_the_terminal() {
         .await;
     assert!(
         out.contains(&format!("  {docs}: ")) && out.contains(&format!("  {photos}: ")),
+        "{out}"
+    );
+    // A folder that is a link: a backup would have the link alone.
+    let pictures = bench.path("data/pictures");
+    std::os::unix::fs::symlink(&photos, &pictures).unwrap();
+    let (code, out, _) = bench.run(&["dry-run", "Data", &format!("paths={pictures}")]).await;
+    assert_eq!(code, EXIT_WARNING);
+    assert!(
+        out.contains(&format!("\n! {pictures} is a link: ")) && out.contains(&format!("leads to, {photos}.\n")),
         "{out}"
     );
     let json = bench.json(&["dry-run", "Data", "--json"]).await;

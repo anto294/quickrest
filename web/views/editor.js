@@ -257,6 +257,7 @@ async function savePlan(draft, id, root, say) {
   }
   const failed = Object.values(answer.data.tested || {}).filter((r) => r.state !== "ok");
   if (failed.length) toast(t("plan.saved_untested", { error: [t(`error.${failed[0].code || "unknown"}`, failed[0].params || {}), tooDeep(answer.data.plan, answer.data.tested)].filter(Boolean).join(" ") }), "warning");
+  else if ((answer.data.links || []).length) toast(`${t("plan.saved", { name: answer.data.plan.name })} ${t("dry_run.link", answer.data.links[0])}`, "warning");
   else toast(t("plan.saved", { name: answer.data.plan.name }), "ok");
   return answer;
 }
@@ -322,7 +323,7 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   ctx.count = folderCount(draft, ctx.fresh, () => {
     nodes.what.counted();
     answered();
-  }, (answer) => nodes.what.refused(answer));
+  }, (answer) => nodes.what.refused(answer), (path, to) => nodes.what.follow(path, to));
   ctx.ground = filesGround(draft, answered);
 
   // The name, over all the parts: until somebody writes one, it follows what is backed up; and

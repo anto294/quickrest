@@ -35,6 +35,36 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 // ---------------------------
+//   tidy
+// ---------------------------
+/// Remove from folder the files of a moment that a kill or a power cut left there, how many: nobody
+/// would look for them, and what they hold may be a secret. They are those of write_atomic, a key
+/// given to restic (engine/upkeep.rs), a history taken aside (api/state.rs); by their names, that
+/// end with six random letters, and only files. For who knows that nobody else is writing there.
+pub fn tidy(folder: &Path) -> usize {
+    let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+    let left = entries.filter(|entry| {
+        entry.file_name().to_str().is_some_and(is_of_a_moment) && entry.file_type().is_ok_and(|kind| kind.is_file())
+    });
+    left.filter(|entry| fs::remove_file(entry.path()).is_ok()).count()
+}
+
+/// Whether a file has the name of one of a moment: ".config.json.x7Kq2a.tmp", ".key-x7Kq2a",
+/// ".restore-x7Kq2a.db".
+fn is_of_a_moment(name: &str) -> bool {
+    let random = |text: &str| text.len() == 6 && text.bytes().all(|letter| letter.is_ascii_alphanumeric());
+    let written = name.strip_prefix('.').and_then(|name| name.strip_suffix(".tmp"));
+    written
+        .and_then(|name| name.rsplit_once('.'))
+        .is_some_and(|(of, last)| !of.is_empty() && random(last))
+        || name.strip_prefix(".key-").is_some_and(random)
+        || name
+            .strip_prefix(".restore-")
+            .and_then(|name| name.strip_suffix(".db"))
+            .is_some_and(random)
+}
+
+// ---------------------------
 //   read_small
 // ---------------------------
 /// Read a file of at most limit bytes without following a last link; None when it is missing.
@@ -60,6 +90,40 @@ pub fn read_small(path: &Path, limit: u64) -> io::Result<Option<Vec<u8>>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a stop left goes, and nothing else: neither a folder, nor a link, nor a file of somebody.
+    #[test]
+    fn what_a_stop_left_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = |name: &str| dir.path().join(name);
+        let left = [".secrets.json.2Yz3pQ.tmp", ".key-t9l9Vm", ".restore-a1B2c3.db"];
+        let kept = [
+            "secrets.json",
+            ".notes.tmp",
+            ".a.toolong7.tmp",
+            ".x.ab-cd1.tmp",
+            ".key-note",
+            ".abcdef.tmp",
+            "key-t9l9Vm",
+            ".restore-a1B2c3",
+        ];
+        for name in left.iter().chain(&kept) {
+            fs::write(at(name), "x").unwrap();
+        }
+        fs::create_dir(at(".config.json.aaaaaa.tmp")).unwrap();
+        std::os::unix::fs::symlink(at("secrets.json"), at(".link.json.bbbbbb.tmp")).unwrap();
+        assert_eq!(tidy(dir.path()), left.len());
+        for name in left {
+            assert!(!at(name).exists(), "{name}");
+        }
+        for name in kept.iter().chain(&[".config.json.aaaaaa.tmp", ".link.json.bbbbbb.tmp"]) {
+            assert!(at(name).exists(), "{name}");
+        }
+        assert_eq!(tidy(&at("none")), 0);
+        // Those that are really written have such names.
+        let file = tempfile::Builder::new().prefix(".key-").tempfile_in(dir.path()).unwrap();
+        assert!(is_of_a_moment(&file.path().file_name().unwrap().to_string_lossy()));
+    }
 
     /// A file is replaced whole, with the owner's rights only, and nothing is left beside it.
     #[test]

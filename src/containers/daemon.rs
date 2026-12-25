@@ -1,6 +1,6 @@
 //! What is asked of Docker and Podman, each over the socket it listens on: the containers there
-//! are, what one of them was given, and a program run inside one (the dump of a database). Podman
-//! speaks Docker's API too, so there is one way for both.
+//! are, their volumes, what one of them was given, and a program run inside one (the dump of a
+//! database). Podman speaks Docker's API too, so there is one way for both.
 //!
 //! Whoever may write to such a socket can do anything on the machine. The core is root there
 //! already, and asks only what is in this module; the gateway cannot open the socket, and no
@@ -359,6 +359,8 @@ pub(crate) mod tests {
         pub list: Value,
         /// What it says of each when asked (/containers/NAME/json).
         pub whole: BTreeMap<String, Value>,
+        /// The volumes it lists (/volumes), null for a daemon that says nothing of them.
+        pub volumes: Value,
         /// What a program run in a container writes, as pieces: (1 out, 2 err), and its text.
         pub output: Vec<(u8, Vec<u8>)>,
         /// How that program ends.
@@ -396,6 +398,7 @@ pub(crate) mod tests {
                 .route("/containers/json", get(list_of))
                 .route("/containers/{name}/json", get(whole_of))
                 .route("/containers/{name}/exec", post(exec_of))
+                .route("/volumes", get(volumes_of))
                 .route("/exec/{id}/start", post(start_of))
                 .route("/exec/{id}/json", get(end_of))
                 .with_state(Arc::clone(&answers));
@@ -441,6 +444,13 @@ pub(crate) mod tests {
     async fn list_of(State(answers): Shared, uri: axum::http::Uri) -> Answer {
         asked(&answers, "GET", uri.to_string(), Value::Null).await?;
         Ok((StatusCode::OK, Json(lock(&answers).list.clone())))
+    }
+
+    /// The volumes.
+    async fn volumes_of(State(answers): Shared) -> Answer {
+        asked(&answers, "GET", "/volumes".into(), Value::Null).await?;
+        let volumes = lock(&answers).volumes.clone();
+        Ok((StatusCode::OK, Json(json!({"Volumes": volumes, "Warnings": null}))))
     }
 
     /// One container.

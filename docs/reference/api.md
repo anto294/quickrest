@@ -132,13 +132,13 @@ their repositories' snapshots and operations, and nothing else.
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
-| `GET /api/v1/browse?path=` | A | list a folder of this machine inside `BACKUP_ROOTS` |
+| `GET /api/v1/browse?path=` | A | list a folder of this machine inside `BACKUP_ROOTS`; of a link, where it leads (`to`) |
 | `GET /api/v1/containers` | A | the containers of this machine ([below](#containers)) |
 
 #### Containers
 
 `GET /api/v1/containers` asks Docker and Podman, and answers
-`{"inside", "runtimes", "containers", "uncovered"}`:
+`{"inside", "runtimes", "containers", "uncovered", "leads"}`:
 
 - `inside`: whether QuickRest runs in a container itself, and sees only the folders it was given;
 - `runtimes`: for `docker` and `podman`, `{"state", "text"}`: `ok`, `none` (not on this machine),
@@ -147,14 +147,19 @@ their repositories' snapshots and operations, and nothing else.
 - `containers`: each `{"runtime", "name", "image", "state", "project", "database", "folders"}`.
   `database` is null, or `{"kind", "user", "password", "plans"}`: `password` is the name of the
   variable the container has it in, never the password, and `plans` those that make its dump. Of
-  `folders` each is `{"path", "volume", "inside", "holds", "problem", "plans"}`: `volume` is null
-  for a folder of the machine and `""` for a volume without a name; `inside` is where the container
-  has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
+  `folders` each is `{"path", "filesystem", "volume", "inside", "holds", "problem", "plans"}`:
+  `path` is where it is with its links followed, since a backup follows none; `filesystem` is where
+  the filesystem it is on begins, from which a plan with `one_file_system` gets to it; `volume` is
+  null for a folder of the machine and `""` for a volume without a name; `inside` is where the
+  container has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
   (something it was lent: a socket, the time zone); `problem` is `""`, `outside` (of
-  `BACKUP_ROOTS`), `missing` or `unseen` (not given to QuickRest's container); `plans` are those
+  `BACKUP_ROOTS`), `missing`, `away` (a disk or a share that is mounted only while the container
+  runs, and is not now) or `unseen` (not given to QuickRest's container); `plans` are those
   that back it up;
 - `uncovered`: for each plan with `containers`, what these keep that no plan backs up:
-  `{"container", "code", "what"}`, with `code` `folder`, `dump`, `gone` or `silent`.
+  `{"container", "code", "what"}`, with `code` `folder`, `away`, `dump`, `gone` or `silent`;
+- `leads`: of the `paths` of the plans, those with a link in them and where each leads, `""` for one
+  that is a link itself, which is backed up as such.
 
 A plan's `containers` (`["docker:cloud/*", "podman:wiki"]`) say whose folders its `paths` are. They
 back up nothing by themselves: each backup looks at them as it begins, and ends with a warning, its
@@ -190,12 +195,12 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 
 | Method and path | Role | Does |
 |---|---|---|
-| `POST /api/v1/plans` | A | create a plan |
+| `POST /api/v1/plans` | A | create a plan: `{"plan", "tested", "links"}`, with the test of each of its repositories, and its folders that are links, as a dry run tells them |
 | `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay) |
-| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
+| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/same-disk` | A | what the files of a draft have in common with each storage, and would take both away: `{"paths": ["/data/docs", …]}`, or `{"source": "<storage>"}` for those of a storage. The answer is `{"offsite", "storages": {"<storage>": {"same", "folders", "unknown"}}}`: `same` is `disk`, `disks` (a RAID, a pool), `server`, `storage` (the source itself), `none` or `unknown` (nobody can tell); `folders` are those of `paths` that make it so, `unknown` those of which nobody can tell; `offsite` says whether all the files are off this machine. Nothing is read of the folders. While another one is being told, or when a share does not answer in 5 seconds, `storages` is empty |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
-| `POST /api/v1/plans/{plan}/forget` | O | apply the retention now |
+| `POST /api/v1/plans/{plan}/forget` | O | apply the retention now; 409 `retention_waits` while the last backup [lacks something that older ones may have](../guide/plans.md#when-a-disk-is-not-mounted) |
 | `POST /api/v1/plans/{plan}/pause`, `POST …/resume` | A | pause it, let its schedule run again, whatever else is wrong with it: `{plan, changed, next}`, `next` when its schedule runs it (null for never) |
 | `POST /api/v1/plans/{plan}/command` | A | a read-only command of the restic console (`{"args": [...], "repo": "…"}`) |
 | `POST /api/v1/plans/{plan}/command/write` | A, P | a console command that changes the repository |

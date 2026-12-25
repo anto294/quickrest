@@ -209,7 +209,8 @@ test("no page runs out of the screen", async ({ page }) => {
 });
 
 /** What somebody who does not see the page is told only the kind of: a button, a field, the head of a
- * column with no name; and the titles that come after one more than a level above them. */
+ * column with no name; what is called otherwise than what is written on it, which is what somebody who
+ * speaks to the computer says; and the titles that come after one more than a level above them. */
 async function nameless(page) {
   const tree = await page.locator("body").ariaSnapshot();
   const kinds = /^(button|link|textbox|searchbox|combobox|listbox|checkbox|radio|switch|spinbutton|slider|progressbar|tab|menuitem|dialog|region|columnheader)(?=:| \[|$)/;
@@ -218,7 +219,13 @@ async function nameless(page) {
     const titles = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter((node) => node.checkVisibility()).map((node) => [Number(node.tagName[1]), node.textContent]);
     return titles.filter(([level], at) => at && level > titles[at - 1][0] + 1).map(([level, text]) => `h${level} "${text}"`);
   });
-  return [...without, ...skipped];
+  const otherwise = await page.evaluate(() => {
+    const plain = (text) => text.toLowerCase().replace(/\s+/g, " ").trim();
+    return [...document.querySelectorAll("a[aria-label], button[aria-label], summary[aria-label], [role][aria-label]")]
+      .filter((node) => node.matches("a, button, summary, [role=button], [role=link], [role=tab], [role=menuitem]") && node.checkVisibility() && !plain(node.ariaLabel).includes(plain(node.innerText)))
+      .map((node) => `"${plain(node.innerText)}" is called "${node.ariaLabel}"`);
+  });
+  return [...without, ...otherwise, ...skipped];
 }
 
 test("everything one can press, fill in or read by columns has a name, on every page", async ({ page }) => {
@@ -232,6 +239,27 @@ test("everything one can press, fill in or read by columns has a name, on every 
     await expect(page.locator("#view .skeleton")).toHaveCount(0);
     expect(await nameless(page), `#/${name}`).toEqual([]);
   }
+});
+
+test("the compliance table scrolls with the keyboard", async ({ page }) => {
+  await answerWith(page, "/api/v1/report?**", (report) => (report.plans = Array.from({ length: 60 }, (_, at) => ({ ...report.plans[0], name: `Plan ${at + 1}` }))));
+  await logIn(page);
+  await page.goto("/#/report");
+  const table = page.locator("#view .table-scroll");
+  await expect(table.getByText("Plan 60", { exact: true })).toBeAttached();
+  // A page that opens gives the keyboard to its title.
+  await expect(page.locator("#title")).toBeFocused();
+  await table.focus();
+  await expect(table).toBeFocused();
+  // On a desktop the box scrolls, and may go on under the window (Firefox does not bring it whole into
+  // sight); on a phone it is as long as its rows, and the page does.
+  const under = () => table.getByText("Plan 60", { exact: true }).evaluate((node) => {
+    const box = node.closest(".table-scroll");
+    return node.getBoundingClientRect().bottom > (box.scrollHeight > box.clientHeight ? box.getBoundingClientRect().bottom : innerHeight);
+  });
+  expect(await under()).toBe(true);
+  await page.keyboard.press("End");
+  await expect.poll(under).toBe(false);
 });
 
 test("the dates under a chart do not run into each other", async ({ page }) => {
@@ -1162,6 +1190,56 @@ test("from the panel of a new storage one goes where one chose to, and back", as
   await expect(panel).toBeHidden();
   await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
   await expect(page).toHaveURL(/#\/activity$/);
+});
+
+test("a page that draws itself again stays where one reads it", async ({ page }) => {
+  const elsewhere = await operationElsewhere(page);
+  // A repository that is not read at once, as one that is far away.
+  await page.route("**/api/v1/repos/*/snapshots?*", async (route) => {
+    await new Promise((done) => setTimeout(done, 600));
+    await route.continue().catch(() => {});
+  });
+  await answerWith(page, "/api/v1/report?**", (report) => (report.plans = Array.from({ length: 60 }, (_, at) => ({ ...report.plans[0], name: `Plan ${at + 1}` }))));
+  await logIn(page);
+  await openPlan(page);
+  /** Mark what is drawn, do something, and wait for the page to be drawn anew and whole. */
+  const drawnAgain = async (act) => {
+    await page.locator("#view .view-page").evaluate((node) => (node.dataset.before = "1"));
+    await act();
+    await expect(page.locator("#view [data-before]")).toHaveCount(0);
+    await expect(page.locator("#view .skeleton")).toHaveCount(0);
+  };
+  const whole = page.getByRole("tabpanel").getByRole("button", { name: "Browse", exact: true });
+  await expect(whole.first()).toBeVisible();
+  const at = await page.evaluate(() => {
+    window.scrollTo(0, Math.round((document.documentElement.scrollHeight - window.innerHeight) * 0.8));
+    const seen = Object.assign(window, { seen: [] }).seen;
+    window.addEventListener("scroll", () => seen.push(window.scrollY));
+    return window.scrollY;
+  });
+  expect(at).toBeGreaterThan(100);
+  await page.waitForTimeout(100);
+  // Where the page has been since, but for a few pixels: a time in words may take another line.
+  const away = () => page.evaluate((y) => [.../** @type {any} */ (window).seen.splice(0), window.scrollY].filter((other) => Math.abs(other - y) > 40), at);
+  expect(await away()).toEqual([]);
+  for (const running of [true, false]) {
+    await drawnAgain(async () => (elsewhere.running = running));
+    await expect(whole.first()).toBeVisible();
+    expect(await away(), running ? "an operation started" : "it ended").toEqual([]);
+  }
+  // Whole again, the page is as tall as what it holds: nothing holds it any more.
+  await expect.poll(() => page.locator("#view").evaluate((node) => node.style.minHeight)).toBe("");
+  // A table that scrolls in a box of its own; on a phone it is the page that does.
+  await page.goto("/#/report");
+  const table = page.locator("#view .table-scroll");
+  await expect(table.getByText("Plan 60", { exact: true })).toBeAttached();
+  const top = await table.evaluate((node) => {
+    node.scrollTop = 500;
+    return node.scrollTop;
+  });
+  await drawnAgain(() => page.evaluate(() => go("report")));
+  await expect(table.getByText("Plan 60", { exact: true })).toBeAttached();
+  await expect.poll(() => table.evaluate((node) => node.scrollTop)).toBe(top);
 });
 
 test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
@@ -2344,6 +2422,39 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await expect(box).toBeHidden();
 });
 
+test("a folder that is a link is told while one chooses, and what it leads to can take its place", async ({ page }) => {
+  const asked = [];
+  const folder = (at, files) => ({ path: at, files, dirs: 0, others: files ? 0 : 1, bytes: files * 1024 });
+  await page.route("**/api/v1/plans/dry-run", (route) => {
+    const { paths } = route.request().postDataJSON();
+    asked.push(paths);
+    const links = paths.filter((at) => at.startsWith("/srv/films")).map(() => ({ path: "/srv/films", to: "/srv/disk/films" }));
+    const folders = paths.map((at) => folder(at, at.startsWith("/srv/films") ? 0 : 6));
+    return route.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6 * 1024, folders, missing: [], links, errors: 0, unreadable: [], truncated: false } });
+  });
+  await page.route("**/api/v1/browse?*", (route) => route.fulfill({ json: { path: "/srv", folders: ["docs"], files: [{ name: "films", size: 15, to: "/srv/disk/films" }, { name: "note.txt", size: 2048 }], truncated: false } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByRole("textbox", { name: "What to back up" });
+  // In the tree it is no file of a few bytes.
+  await page.getByRole("button", { name: "Choose in the folders" }).click();
+  const tree = page.getByRole("dialog").getByRole("tree");
+  await expect(tree.getByText("link to /srv/disk/films")).toBeVisible();
+  await expect(tree.getByText("films", { exact: true })).toBeVisible();
+  await expect(tree.getByText("2 KiB").first()).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await page.getByRole("dialog").getByRole("button", { name: "Done" }).click();
+  await folders.fill("/srv/docs\n/srv/films/");
+  const told = page.locator(".folder-count .banner");
+  await expect(told).toContainText("/srv/films is a link: a backup has the link alone, and nothing of what it leads to, /srv/disk/films.");
+  expect(await overflows(page)).toEqual([]);
+  await told.getByRole("button", { name: "Back up that folder" }).click();
+  await expect(folders).toHaveValue("/srv/docs\n/srv/disk/films");
+  await expect(told).toHaveCount(0);
+  await expect(page.locator(".folder-count .total")).toContainText("12 files");
+  expect(asked).toEqual([["/srv/docs", "/srv/films/"], ["/srv/docs", "/srv/disk/films"]]);
+});
+
 test("a count that is no longer waited for is given up, and one can be stopped", async ({ page }) => {
   // The server never answers: what is given up shows as a request that failed.
   const given = [];
@@ -3032,6 +3143,104 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
     paths: ["/srv/volumes/abc/_data", "/srv/shop/compose.yaml", "/srv/more", "/srv/volumes/shop_html/_data"],
     excludes: ["/srv/shop/config"],
   });
+});
+
+test("the page of a plan says why its last backup ended with a warning", async ({ page }) => {
+  const last = { id: 1, status: "warning", error_code: "part_unmounted", error: "/srv/nas is empty", ended: Math.floor(Date.now() / 1000) - 7200 };
+  await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { last }));
+  await logIn(page);
+  await openPlan(page);
+  const said = page.locator(".plan-error");
+  await expect(said).toContainText("the disk or the share they are on is not mounted, and they are empty");
+  await expect(said).toContainText("The last backup ended with a warning 2 hours ago");
+  await expect(said).toContainText("/srv/nas is empty");
+  await expect(said.getByRole("button", { name: "Details" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".plan-error")).toEqual([]);
+  // The words have the width of the page, not what the buttons beside them leave on a phone.
+  const wide = (node) => node.evaluate((one) => one.getBoundingClientRect().width);
+  expect(await wide(said.locator("strong"))).toBeGreaterThan((await wide(said)) * 0.6);
+  // Which folders, however long: cut after a few lines, and within the page.
+  Object.assign(last, { error_code: "backup_incomplete", error: `Missing: ${Array(12).fill(`/srv/${"a-long-name-".repeat(9)}`).join(", ")} (and 9 more)` });
+  await page.evaluate(() => refresh());
+  const which = said.locator(".plan-error-which");
+  await expect(said.locator("strong")).toHaveText("The backup is not complete: a folder was not there, or some files could not be read.");
+  await expect(which).toContainText("Missing: /srv/a-long-name-");
+  expect(await which.evaluate((node) => Math.round(node.clientHeight / parseFloat(getComputedStyle(node).lineHeight)))).toBe(4);
+  expect(await overflows(page)).toEqual([]);
+  // The words of a failure are in its details.
+  Object.assign(last, { status: "failed", error_code: "restic_failed", error: "Fatal: a line\nand another" });
+  await page.evaluate(() => refresh());
+  await expect(which).toHaveCount(0);
+  // What the containers keep has a note of its own.
+  Object.assign(last, { status: "warning", error_code: "containers_uncovered" });
+  await page.evaluate(() => refresh());
+  await expect(said).toHaveCount(0);
+  Object.assign(last, { status: "success", error_code: null });
+  await page.evaluate(() => refresh());
+  await expect(said).toHaveCount(0);
+});
+
+test("the dashboard is not green when a backup ended with a warning", async ({ page }) => {
+  const last = { id: 1, kind: "backup", status: "warning", error_code: "replica_failed", error: "the server is off", ended: Math.floor(Date.now() / 1000) - 7200 };
+  let state = "warned";
+  await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { last, last_good: last }));
+  await answerWith(page, "/api/v1/dashboard?*", (board) => board.plans.forEach((plan) => (plan.state = state)));
+  await logIn(page);
+  const hero = page.locator(".hero");
+  await expect(hero.getByRole("heading")).toHaveText("A backup ended with a warning");
+  await expect(hero).toHaveClass(/ warn( |$)/);
+  await expect(hero.locator(".hero-plans li").first()).toContainText(/^Documents.* · 2 hours ago$/);
+  // It was made on time all the same.
+  await expect(hero.locator(".hero-line")).toContainText(/(\d+) of \1 plans on time/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".hero-plans")).toEqual([]);
+  // In the list of the plans too, where it can be asked for.
+  await page.goto("/#/plans");
+  const chip = page.locator("#view .state.warned").first();
+  await expect(chip).toHaveText("Warning");
+  expect(await faintWords(page, "#view .state.warned")).toEqual([]);
+  await expect(page.getByLabel("Filter by state").locator("option", { hasText: "Warning" })).toHaveCount(1);
+  state = "ok";
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
+});
+
+test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
+  // The volumes are on a disk of their own; one folder of a saved plan is a link, another leads elsewhere.
+  await someContainers(page, (told) => {
+    for (const { folders } of told.containers) for (const folder of folders) folder.filesystem = folder.path.startsWith("/srv/volumes/") ? "/srv/volumes" : "/";
+    told.leads = { "/srv/link": "", "/srv/apps": "/srv/volumes" };
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const paths = view.getByLabel("What to back up");
+  await paths.fill("/srv");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  await view.getByRole("checkbox", { name: /^wiki / }).check();
+  const row = view.locator(".container-row", { has: page.getByText("wiki", { exact: true }) });
+  const loose = row.locator(".container-loose");
+  const volume = row.getByRole("button", { name: "unnamed volume (/inside)" });
+  // Under a folder of the plan: nothing more to take, until the plan stays on one disk.
+  await expect(paths).toHaveValue("/srv");
+  await expect(loose).toBeHidden();
+  await page.locator("summary", { hasText: "Filters" }).click();
+  await view.getByText("Stay on the same disk", { exact: true }).click();
+  await expect(loose).toContainText("Not backed up: /srv/volumes/abc/_data");
+  await expect(volume).toHaveAttribute("aria-pressed", "false");
+  expect(await overflows(page)).toEqual([]);
+  await loose.getByRole("button", { name: "Back it up too" }).click();
+  await expect(paths).toHaveValue("/srv\n/srv/volumes/abc/_data");
+  await expect(loose).toBeHidden();
+  await expect(volume).toHaveAttribute("aria-pressed", "true");
+  // From the top of its disk it gets there; a link gets nowhere, one halfway where it leads.
+  for (const [written, told] of [["/srv/volumes", true], ["/srv/link", false], ["/srv/apps", true]]) {
+    await paths.fill(`${written}\n/srv/shop/config`);
+    if (told) await expect(loose).toBeHidden();
+    else await expect(loose).toContainText("Not backed up: /srv/volumes/abc/_data");
+  }
 });
 
 test("the database of a container is backed up by its dump, filled in by itself", async ({ page }) => {

@@ -81,6 +81,7 @@ Other common cases:
 |---|---|
 | The repository is not where it should be | a disk not mounted? mount it and test again; an emptied folder? **Create the repository again** (the old snapshots are not brought back) |
 | Testing a storage: the server does not answer, refuses the connection, or its name is not known | the message names the address tried: is the server on, does it listen on that port, is the name right? [The three cases](../guide/storages.md#test-it-the-green-dot) |
+| The disk or the share its folders are on is not mounted | mount it, and back up again; the older backups are all there ([what happens](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | Its disk is not plugged in | a USB disk storage: plug it in; with "Back up when it is plugged in" the plan runs then |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
@@ -90,7 +91,8 @@ Other common cases:
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
-| Completed with warnings: files not read | files that vanished or could not be read during the backup; the summary counts them and the log names them |
+| The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
+| The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
 
 ## Configuration as code

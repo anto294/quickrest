@@ -61,9 +61,31 @@ function leftOutByName(draft, path) {
   return draft.excludes.some((pattern) => exactPath(pattern) && isUnder(path, exactPath(pattern)));
 }
 
-// Whether a draft backs a path up, whole or in part.
-function backedUpHere(draft, path) {
-  return ["on", "partial"].includes(sourceState(draft, path));
+// Where the folders of a draft really are, as the service tells it of those of the plans saved: a
+// path with a link in it leads elsewhere, and one that is a link is backed up as such.
+function realPaths(draft) {
+  const leads = (STATE.containers && STATE.containers.leads) || {};
+  return draft.paths.map((path) => leads[path] ?? path).filter(Boolean);
+}
+
+// Whether a folder of a container is in one of a draft, where a backup gets to it: one that stays on
+// the same disk does so only from where the disk of the folder begins.
+function holdsFolder(draft, { path, filesystem = "/" }) {
+  return realPaths(draft).some((other) => isUnder(path, other) && (!draft.one_file_system || isUnder(other, filesystem)));
+}
+
+// How a folder of a container stands in a draft (sourceState).
+function folderState(draft, folder) {
+  const paths = realPaths(draft);
+  const state = sourceState({ ...draft, paths }, folder.path);
+  if (!["on", "partial"].includes(state) || holdsFolder(draft, folder)) return state;
+  // At most what is inside it, chosen by itself.
+  return paths.some((other) => isUnder(other, folder.path)) ? "partial" : "off";
+}
+
+// Whether a draft backs a folder of a container up, whole or in part.
+function backedUpHere(draft, folder) {
+  return ["on", "partial"].includes(folderState(draft, folder));
 }
 
 // What a container brings into a plan: what it keeps, and with it what it was made from, which
@@ -76,13 +98,13 @@ function worthTaking(one) {
 
 // What a container keeps that a draft neither backs up nor leaves out by name.
 function looseFolders(draft, one) {
-  return one.folders.filter(({ path, holds, problem }) => holds === "data" && problem !== "missing" && !backedUpHere(draft, path) && !leftOutByName(draft, path));
+  return one.folders.filter((folder) => folder.holds === "data" && folder.problem !== "missing" && !backedUpHere(draft, folder) && !leftOutByName(draft, folder.path));
 }
 
 // Add the folders of a container to a draft, but those there already and those left out by name.
 function takeFolders(draft, one) {
-  for (const { path } of worthTaking(one)) {
-    if (!leftOutByName(draft, path) && !draft.paths.some((other) => isUnder(path, other))) draft.paths = [...draft.paths, path];
+  for (const folder of worthTaking(one)) {
+    if (!leftOutByName(draft, folder.path) && !holdsFolder(draft, folder)) draft.paths = [...draft.paths, folder.path];
   }
 }
 
@@ -130,14 +152,16 @@ function leaveOut(draft, paths) {
 }
 
 // Back a folder of a container up, or leave it out: by name, so that nobody is told of it again.
-function toggleFolder(draft, path) {
-  if (backedUpHere(draft, path)) {
-    draft.paths = draft.paths.filter((other) => other !== path);
+function toggleFolder(draft, folder) {
+  const { path } = folder;
+  if (backedUpHere(draft, folder)) {
+    const leads = (STATE.containers && STATE.containers.leads) || {};
+    draft.paths = draft.paths.filter((other) => (leads[other] ?? other) !== path);
     leaveOut(draft, [path]);
     return;
   }
   draft.excludes = draft.excludes.filter((pattern) => exactPath(pattern) !== path);
-  if (!draft.paths.some((other) => isUnder(path, other))) draft.paths = [...draft.paths, path];
+  if (!holdsFolder(draft, folder)) draft.paths = [...draft.paths, path];
 }
 
 // The database a container runs as a plan dumps it.
@@ -211,13 +235,13 @@ function containerChoice(draft, onpick, dump) {
 
   // A folder of a chosen container: on while it is backed up; off, it is left out by name.
   const folderChip = (folder) => {
-    const chip = el("button", { type: "button", class: "chip", title: [folder.path, folder.inside].filter(Boolean).join(" → "), onclick: changed(() => toggleFolder(draft, folder.path)) }, folderText(folder));
+    const chip = el("button", { type: "button", class: "chip", title: [folder.path, folder.inside].filter(Boolean).join(" → "), onclick: changed(() => toggleFolder(draft, folder)) }, folderText(folder));
     chip.redraw = () => {
-      const on = backedUpHere(draft, folder.path);
+      const on = backedUpHere(draft, folder);
       chip.classList.toggle("on", on);
       chip.classList.toggle("left-out", leftOutByName(draft, folder.path));
       chip.setAttribute("aria-pressed", String(on));
-      chip.disabled = Boolean(folder.problem) || sourceState(draft, folder.path) === "blocked";
+      chip.disabled = Boolean(folder.problem) || folderState(draft, folder) === "blocked";
     };
     return chip;
   };
@@ -225,7 +249,8 @@ function containerChoice(draft, onpick, dump) {
   // What is said of the database of a container: who makes its dump, or how to have it. One that
   // nobody wants is left out by the name of its files, and nobody is told of it again.
   const databaseLine = (one) => {
-    const files = one.folders.filter((folder) => folder.holds === "database").map((folder) => folder.path);
+    const kept = one.folders.filter((folder) => folder.holds === "database");
+    const files = kept.map((folder) => folder.path);
     const words = el("span");
     const make = button(t("containers.dump_here"), () => dump(one), "secondary small", "storage");
     const leave = button(t("containers.leave"), changed(() => leaveOut(draft, files)), "link small");
@@ -234,7 +259,7 @@ function containerChoice(draft, onpick, dump) {
     line.redraw = () => {
       const chosen = containerChosen(draft, one);
       const makers = one.database.plans.map((id) => (planOf(id) || {}).name).filter(Boolean);
-      const copied = files.some((path) => backedUpHere(draft, path));
+      const copied = kept.some((folder) => backedUpHere(draft, folder));
       const left = files.length > 0 && files.every((path) => leftOutByName(draft, path));
       const key = makers.length ? "dumped_by" : copied ? "files_live" : left ? "db_left_out" : chosen && draft.paths.length ? "dump_later" : "dump_first";
       words.textContent = t(`containers.${key}`, { kind: DB_KINDS[one.database.kind], plans: makers.join(", ") });
@@ -256,7 +281,7 @@ function containerChoice(draft, onpick, dump) {
     const chips = el("div", { class: "chips" }, mine.map(folderChip));
     const loose = el("p", { class: "warning small" });
     const act = (key, change) => button(t(key), changed(() => looseFolders(draft, one).forEach(change)), "link small");
-    const take = act("containers.take", ({ path, problem }) => problem || toggleFolder(draft, path));
+    const take = act("containers.take", (folder) => folder.problem || toggleFolder(draft, folder));
     const leave = act("containers.leave", ({ path }) => leaveOut(draft, [path]));
     const loosely = el("div", { class: "container-loose" }, loose, el("div", { class: "actions start" }, take, leave));
     const database = one.database ? databaseLine(one) : null;
@@ -316,10 +341,11 @@ function containerChoice(draft, onpick, dump) {
       const folders = (ones) => ones.flatMap((one) => one.folders).filter((folder) => folder.holds === "data");
       const open = folders(all).some((folder) => !folder.problem);
       const those = (problem) => [...new Set(folders(chosen.length || open ? chosen : all).filter((folder) => folder.problem === problem && !leftOutByName(draft, folder.path)).map((folder) => folder.path))];
-      const [outside, unseen, missing] = ["outside", "unseen", "missing"].map(those);
+      const [outside, unseen, missing, away] = ["outside", "unseen", "missing", "away"].map(those);
       clear(box).append(...[
         outside.length ? containerStep(t("containers.outside", { paths: outside.join(", ") }), rootsLine(outside)) : null,
         missing.length ? el("p", { class: "warning small", text: t("containers.missing", { paths: missing.join(", ") }) }) : null,
+        away.length ? el("p", { class: "warning small", text: t("containers.away", { paths: away.join(", ") }) }) : null,
         unseen.length ? containerStep(t("containers.unseen", { paths: unseen.join(", ") }), unseen.map((path) => `- ${path}:/source${path}:ro`).join("\n")) : null,
       ].filter(Boolean));
       box.hidden = !box.childElementCount;

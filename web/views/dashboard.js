@@ -109,7 +109,7 @@ function runningCard(filter) {
 // ---------------------------
 
 // The fields of a summary not shown: they say how it ran, not what it did.
-const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current"];
+const SUMMARY_HIDDEN = ["message_type", "dry_run", "phase", "percent_done", "current", "lacks"];
 
 // A field of an operation's summary in words: its name and its value, read for a person (a
 // size, a duration, a time, the copies made).
@@ -417,14 +417,15 @@ function setupChecklist() {
 const TESTED_RECENTLY_DAYS = 8;
 
 // The status of everything in one band: red when a plan is failing; amber when one is
-// late, has no backup yet or is paused, or when the state of the plans could not be read;
-// green only when every plan backs up on time. With the facts that back it and three figures.
+// late, has no backup yet, ended its last one with a warning or is paused, or when the state of the
+// plans could not be read; green only when every plan backs up on time, with nothing to say. With
+// the facts that back it and three figures.
 function statusHero(board) {
   const plans = STATE.config.plans;
   const states = (board.plans || []).map((p) => p.state);
   const count = (state) => states.filter((s) => s === state).length;
   const unknown = plans.length > 0 && states.length < plans.length;
-  const why = count("failing") ? "bad" : count("late") ? "warn" : count("never") ? "never" : count("off") ? "off" : unknown ? "unknown" : "ok";
+  const why = count("failing") ? "bad" : count("late") ? "warn" : count("never") ? "never" : count("warned") ? "warned" : count("off") ? "off" : unknown ? "unknown" : "ok";
   const level = why === "bad" || why === "ok" ? why : "warn";
   const statusPlans = (STATE.status && STATE.status.plans) || [];
   const lastEnded = Math.max(0, ...statusPlans.map((p) => (p.last_good && p.last_good.ended) || 0));
@@ -432,14 +433,14 @@ function statusHero(board) {
   const tested = statusPlans.filter((p) => p.verified && p.verified.time >= since).length;
   const next = Math.min(...statusPlans.map((p) => p.next || Infinity));
   const line = [
-    t("dashboard.hero_plans", { ok: count("ok") + count("manual"), count: plans.length }),
+    t("dashboard.hero_plans", { ok: count("ok") + count("manual") + count("warned"), count: plans.length }),
     lastEnded ? t("dashboard.hero_last", { time: relative(lastEnded) }) : t("dashboard.hero_no_backup"),
     t("dashboard.hero_tested", { tested, count: plans.length, days: TESTED_RECENTLY_DAYS }),
   ].join(" · ");
   const protectedBytes = (board.plans || []).reduce((sum, p) => sum + (p.size || 0), 0);
   const stat = (label, value) => watched(`hero:${label}`, value, el("div", { class: "hero-stat" }, el("span", { text: label }), el("strong", { class: "num", text: value })));
   // The plans behind the title, each with why and a way to open it.
-  const state = { bad: "failing", warn: "late", never: "never", off: "off" }[why];
+  const state = { bad: "failing", warn: "late", never: "never", warned: "warned", off: "off" }[why];
   const named = state ? (board.plans || []).filter((p) => p.state === state) : [];
   const shown = named.slice(0, HERO_PLANS);
   const list = shown.length ? el("ul", { class: "hero-plans" }, shown.map((entry) => el("li", {},
@@ -458,12 +459,12 @@ function statusHero(board) {
 // The plans the status names under its title, at most.
 const HERO_PLANS = 3;
 
-// Why a plan in state (failing, late, never, off) is named under the status: its last
-// error, when it last backed up, or nothing more to say.
+// Why a plan in state (failing, late, never, warned, off) is named under the status: its last
+// error or warning, when it last backed up, or nothing more to say.
 function heroReason(id, state) {
   const info = statusPlan(id);
-  if (state === "failing" && info.last) {
-    const error = info.last.error_code ? t(`error.${info.last.error_code}`) : t("status.failed");
+  if (["failing", "warned"].includes(state) && info.last) {
+    const error = info.last.error_code ? t(`error.${info.last.error_code}`) : t(`status.${info.last.status}`);
     return `${error} · ${relative(info.last.ended)}`;
   }
   if (state === "late") return info.last_good ? t("dashboard.hero_last", { time: relative(info.last_good.ended) }) : t("dashboard.hero_no_backup");

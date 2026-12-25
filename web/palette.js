@@ -75,7 +75,7 @@ function recentPages() {
 // With nothing typed: the plans that need a look first, then the pages opened last, then
 // every other entry.
 function paletteStart(entries) {
-  const failing = entries.filter((e) => e.plan && ["failing", "late"].includes(boardPlan(e.plan).state));
+  const failing = entries.filter((e) => e.plan && ["failing", "late", "warned"].includes(boardPlan(e.plan).state));
   const recent = recentPages().map((p) => ({ label: p.label, hint: t("palette.recent"), icon: "history", run: () => {
     location.hash = p.hash;
   } }));

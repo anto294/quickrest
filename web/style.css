@@ -1377,6 +1377,7 @@ dl.facts dd {
 
 .badge.warn,
 .state.warn,
+.state.warned,
 .state.late {
   color: var(--warn-text);
   background: color-mix(in srgb, var(--warn) 12%, transparent);
@@ -2838,11 +2839,36 @@ details > summary {
   background: color-mix(in srgb, var(--danger) 9%, var(--surface));
 }
 
+/* Where there is no room for both, on a phone, the buttons go under the words. */
+.plan-error > .grow {
+  flex-basis: 16rem;
+}
+
 .plan-error > .icon {
   color: var(--danger);
   width: 1.4rem;
   height: 1.4rem;
   flex: none;
+}
+
+/* Its last backup ended with a warning. */
+.plan-error.warned {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+}
+
+.plan-error.warned > .icon {
+  color: var(--warn);
+}
+
+/* Which folder, or which file: a path has no spaces to break at, and many of them are cut after a
+   few lines (the details have them all). */
+.plan-error-which {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 /* The six facts of a plan in even rows: three by two, then two by three, then one column;
@@ -4269,6 +4295,17 @@ button.outline-row:hover {
 
 .tree-row.left-out .tree-name {
   color: var(--muted);
+}
+
+/* The name and, of a link, where it leads under it. */
+.tree-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tree-text small {
+  overflow-wrap: anywhere;
 }
 
 .tree-name {
@@ -5815,9 +5852,18 @@ body.login-page {
 }
 
 @media (max-width: 760px) {
-  .search-label,
   .search-button kbd {
     display: none;
+  }
+
+  /* Not drawn, and still what the button is called (as .visually-hidden). */
+  .search-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .find-form {

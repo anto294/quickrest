@@ -19,24 +19,30 @@ function planHead(plan) {
   return el("div", { class: "plan-head" },
     stateChip(plan.id),
     verified
-      ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), files: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
+      ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), count: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
       : el("span", { class: "state warn", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
     el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
     el("span", { class: "spacer" }),
     runStrip(boardPlan(plan.id).recent));
 }
 
-// Under the line of a failing plan: what went wrong in its last backup, when, and a way to
-// read its log and to run it again. Nothing when its last backup went well.
+// Under the line of a plan that fails, or whose last backup ended with a warning: what went wrong
+// in it, when, and a way to read its log and to run it again. Nothing when it went well, nor of what
+// its containers keep, which has a note of its own that says it whole (uncoveredNote).
 function planError(plan) {
   const last = statusPlan(plan.id).last;
-  if (!last || last.status !== "failed" || boardPlan(plan.id).state !== "failing") return null;
+  const warned = Boolean(last && last.status === "warning" && last.error_code && last.error_code !== "containers_uncovered");
+  if (!warned && !(last && last.status === "failed" && boardPlan(plan.id).state === "failing")) return null;
   const error = last.error_code ? t(`error.${last.error_code}`) : t("status.failed");
-  return el("div", { class: "plan-error", role: "alert" },
-    icon("error"),
+  // Which folder, or which file: a warning says it in a few words. Those of a failure are the engine's,
+  // many at times, and in its details.
+  const which = warned && last.error !== last.error_code ? last.error : "";
+  return el("div", { class: `plan-error${warned ? " warned" : ""}`, role: warned ? "status" : "alert" },
+    icon(warned ? "warning" : "error"),
     el("div", { class: "grow" },
       el("strong", { text: error }),
-      el("span", { class: "muted small block", title: when(last.ended), text: t("plan.failed_at", { time: relative(last.ended) }) })),
+      which ? el("span", { class: "small plan-error-which", title: which, text: which }) : null,
+      el("span", { class: "muted small block", title: when(last.ended), text: t(warned ? "plan.warned_at" : "plan.failed_at", { time: relative(last.ended) }) })),
     button(t("action.details"), () => showOperation(last.id), "secondary small", "logs"),
     can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "small", "play") : null);
 }

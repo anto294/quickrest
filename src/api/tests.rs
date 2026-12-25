@@ -124,6 +124,17 @@ impl Turns {
     }
 }
 
+impl Turn {
+    /// Wait until somebody has the place.
+    async fn taken(&self) {
+        let started = Instant::now();
+        while self.place.available_permits() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "nobody took the place");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 /// The JSON of a body.
 fn parsed(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or(Value::Null)
@@ -604,6 +615,37 @@ async fn repositories_plans_and_operations() {
         "{metrics}"
     );
     assert!(metrics.contains("quickrest_repo_tested{repo=\"Data\""));
+    // A backup that lacks something is the last one, with a warning, and not the last good one.
+    let good = status["plans"][0]["last_good"].clone();
+    let mut lacking = crate::history::OpRow {
+        kind: BACKUP.into(),
+        plan: Some(plan.clone()),
+        repo: Some(id.clone()),
+        trigger: "schedule".into(),
+        status: "running".into(),
+        queued: history::now(),
+        ..Default::default()
+    };
+    let made = core.parts.history.add(&lacking).unwrap();
+    (lacking.status, lacking.ended, lacking.summary) =
+        (WARNING.into(), Some(history::now() + 5000.0), Some(json!({"lacks": true})));
+    core.parts.history.update(made, &lacking, None).unwrap();
+    let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+    assert_eq!(
+        (&status["plans"][0]["last"]["id"], &status["plans"][0]["last_good"]),
+        (&json!(made), &good)
+    );
+    let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+    let ended = format!("quickrest_backup_last_success_timestamp_seconds{{plan=\"Data\",id=\"{plan}\"}} ");
+    let said = metrics.lines().find_map(|line| line.strip_prefix(&ended)).unwrap();
+    assert!(
+        (said.parse::<f64>().unwrap() - good["ended"].as_f64().unwrap()).abs() < 1.0,
+        "{metrics}"
+    );
+    assert!(metrics.contains(&format!("quickrest_backup_last_status{{plan=\"Data\",id=\"{plan}\"}} 1")));
+    let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
+    assert_eq!(board["plans"][0]["state"], "warned");
+    core.parts.history.remove(&[made]).unwrap();
     // Snapshots, listing, download, restore.
     let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
     let listed = parsed(&body);
@@ -1289,6 +1331,14 @@ async fn repositories_plans_and_operations() {
     let listed = parsed(&body);
     assert!(listed.as_array().unwrap().iter().all(|s| s["pinned"] == false), "{listed}");
     let snapshot = listed[0]["id"].as_str().unwrap().to_string();
+    // Nor by the retention, asked for while the last backup lacks something that the older ones have.
+    let retention = format!("/api/v1/plans/{plan}/forget");
+    let kept = format!("stood:{plan}");
+    let waits = json!({"files": 9, "on": {}, "waits": true}).to_string();
+    core.parts.history.set_meta(&kept, &waits).unwrap();
+    let (status, _, body) = call(socket, "POST", &retention, &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("retention_waits")));
+    core.parts.history.delete_meta(&kept).unwrap();
     // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
     core.parts.store.edit_config(|config| {
         for s in &mut config.storages {
@@ -1728,6 +1778,47 @@ fn what_needs_the_password_again() {
     }
 }
 
+/// A plan whose last backup had far fewer files, or none, or was on another disk, is as it is once
+/// somebody saves it: of that folder alone. What a disk that is away had is not forgotten so.
+#[tokio::test]
+async fn a_save_takes_the_files_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    for folder in ["repos/disk", "data"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let plan = json!({"name": "Data", "storage": disk, "path": "main", "paths": [dir.path().join("data")]});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    assert_eq!(status, 201);
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let key = format!("stood:{id}");
+    let stand = |point: &str| json!({"point": point, "source": "nas:/share", "uuid": ""});
+    let told = |files: u64, folders: &[&str], waits: bool| {
+        let on: serde_json::Map<String, Value> = folders.iter().map(|folder| ((*folder).to_string(), stand(folder))).collect();
+        json!({"files": files, "on": on, "waits": waits})
+    };
+    let both = told(40, &["/srv/a", "/srv/b"], true);
+    for (doubt, after) in [
+        (Value::Null, both.clone()),
+        (json!([]), told(0, &["/srv/a", "/srv/b"], false)),
+        (json!(["/srv/a"]), told(0, &["/srv/b"], false)),
+    ] {
+        let mut before = both.clone();
+        before["doubt"] = doubt.clone();
+        core.parts.history.set_meta(&key, &before.to_string()).unwrap();
+        let (status, ..) = call(socket, "PUT", &format!("/api/v1/plans/{id}"), &[], &plan.to_string()).await;
+        assert_eq!(status, 200);
+        let mut kept: Value = serde_json::from_str(&core.parts.history.get_meta(&key).unwrap().unwrap()).unwrap();
+        // One that nobody was told of stays as it was written.
+        if doubt.is_null() {
+            kept.as_object_mut().unwrap().remove("doubt");
+        }
+        assert_eq!(kept, after, "{doubt}");
+    }
+}
+
 /// A repository that is already in a storage is opened with its password, imported as
 /// a plan with a key of its own, and its snapshots made the plan's when asked.
 #[tokio::test]
@@ -1758,6 +1849,17 @@ async fn dry_run_of_a_plan() {
     assert_eq!(
         (found["errors"].clone(), found["truncated"].clone()),
         (json!(0), json!(false))
+    );
+    assert_eq!(found["links"], json!([]));
+    // A folder that is a link would be backed up as a link alone: where it leads is told.
+    std::os::unix::fs::symlink(at("photos"), at("pictures")).unwrap();
+    let draft = json!({"paths": [at("docs"), at("pictures")]});
+    let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+    let found = parsed(&body);
+    assert_eq!(
+        found["links"],
+        json!([{"path": at("pictures"), "to": at("photos")}]),
+        "{found}"
     );
     // What the filters leave out is not counted.
     let draft = json!({"paths": [at("docs"), at("photos")], "excludes": ["*.tmp"]});
@@ -1845,7 +1947,7 @@ async fn dry_run_of_a_plan() {
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [at("docs")]}).to_string();
     let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        core.parts.turns.dry_run.taken().await;
         call(socket, "POST", dry, &[], &draft).await
     });
     assert_eq!((second.0, parsed(&second.2)["error"].clone()), (409, json!("dry_run_busy")));
@@ -2776,8 +2878,8 @@ async fn a_locked_repository_is_told_to_who_asks() {
     core.stop.cancel();
 }
 
-/// Send a POST over the Unix socket and go away after a while, without its answer.
-async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, after: Duration) {
+/// Send a POST over the Unix socket and go away without its answer, once begun has ended.
+async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, begun: impl Future<Output = ()>) {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
     let length = body.len().to_string();
@@ -2788,7 +2890,7 @@ async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], bod
         .collect();
     let request = format!("POST {uri} HTTP/1.1\r\n{}\r\n{body}", lines.concat());
     stream.write_all(request.as_bytes()).await.unwrap();
-    tokio::time::sleep(after).await;
+    begun.await;
 }
 
 /// A change is finished, and has its line in the audit log, though who asked went away; what
@@ -2816,7 +2918,13 @@ async fn changes_do_not_need_who_asked() {
     std::fs::write(dir.path().join("key-slow"), "0.6").unwrap();
     let headers = [(HEADER_REAUTH, "1"), (HEADER_USER, "anna"), (HEADER_CLIENT, "198.51.100.7")];
     let change = json!({"new": "second-global-1", "confirm": keys::CHANGE_PHRASE}).to_string();
-    ask_and_leave(socket, "/api/v1/key", &headers, &change, Duration::from_millis(400)).await;
+    let started = Instant::now();
+    ask_and_leave(socket, "/api/v1/key", &headers, &change, async {
+        while core.parts.engine.active_count() == 0 && started.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(core.parts.engine.active_count(), 1, "still at the first repository");
     let line = "POST /api/v1/key by \"anna\" from \"198.51.100.7\": 200";
     let audited = || {
@@ -2853,14 +2961,22 @@ async fn changes_do_not_need_who_asked() {
     );
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{}/test", plans[0]), &[], "").await;
     assert_eq!(parsed(&body)["state"], "ok");
-    // A dry run left halfway: the next one finds the place free.
-    core.parts.turns.shorten(Duration::from_secs(3));
+    // A dry run left halfway: the next one has the place long before the time of the first is over.
+    // Not at once: a program that another test starts just then holds the connection too, until it
+    // is the program it is to be.
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [data]}).to_string();
     let dry = "/api/v1/plans/dry-run";
-    ask_and_leave(socket, dry, &[], &draft, Duration::from_millis(400)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(call(socket, "POST", dry, &[], &draft).await.0, 200);
+    let turns = &core.parts.turns;
+    ask_and_leave(socket, dry, &[], &draft, turns.dry_run.taken()).await;
+    turns.shorten(Duration::from_secs(3));
+    let started = Instant::now();
+    let mut status = 409;
+    while status == 409 && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        status = call(socket, "POST", dry, &[], &draft).await.0;
+    }
+    assert_eq!(status, 200);
 }
 
 #[tokio::test]
@@ -4018,9 +4134,15 @@ async fn previews_and_dry_runs_take_turns() {
         .iter()
         .zip(&other.1)
         .map(async |((path, body, busy), (theirs, their_body, _))| {
+            let turns = &one.0.parts.turns;
+            let turn = if *busy == "dry_run_busy" {
+                &turns.dry_run
+            } else {
+                &turns.preview
+            };
             let first = call(&one.0.socket, "POST", path, &[], body);
             let while_it_runs = async {
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                turn.taken().await;
                 let elsewhere = call(&other.0.socket, "POST", theirs, &[], their_body);
                 tokio::join!(call(&one.0.socket, "POST", path, &[], body), elsewhere)
             };
@@ -4231,9 +4353,11 @@ async fn containers_are_told() {
         told["containers"][0],
         json!({
             "runtime": "docker", "name": "app", "image": "nginx:alpine", "state": "running", "project": "cloud", "database": null,
-            "folders": [{"path": data, "volume": "html", "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
+            "folders": [{"path": data, "filesystem": told["containers"][0]["folders"][0]["filesystem"], "volume": "html",
+                "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
         })
     );
+    assert_eq!(told["leads"], json!({}));
     assert_eq!(
         told["containers"][1]["database"],
         json!({"kind": "postgresql", "user": "cloud", "password": "", "plans": []})

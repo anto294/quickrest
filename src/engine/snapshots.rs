@@ -2,8 +2,9 @@
 //! imported repository.
 
 use super::{
-    ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, Repo, SOURCE_RESTIC, Target, Value,
-    code_of, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds, same_snapshot, snapshot_id,
+    ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RETENTION_WAITS, Repo,
+    SOURCE_RESTIC, Target, Value, code_of, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds,
+    same_snapshot, snapshot_id,
 };
 
 impl Engine {
@@ -225,6 +226,9 @@ impl Engine {
         }
         if plan.retention.empty() {
             return Err(OpError::failed("retention_empty", ""));
+        }
+        if self.retention_waits(&plan.id).await {
+            return Err(OpError::failed("retention_waits", RETENTION_WAITS));
         }
         let (repo, target) = self.repo(&op.repo)?;
         if let Some(code) = self.keeps_all(&repo) {

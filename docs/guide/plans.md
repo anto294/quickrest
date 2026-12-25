@@ -102,6 +102,12 @@ Type one folder or file per line, or **Choose in the folders**: a tree of the al
 folders, where ticking a folder backs it up whole and unticking something inside it leaves
 that out (it becomes an exclude). Up to 100 paths.
 
+**A link is backed up as a link**: what it leads to is in the backup only when it is among the
+folders too. A folder that is itself a link, `/srv/films` that leads to `/mnt/disk/films`, would be
+backed up as that link and nothing else. The page says so as it [counts](#dry-run-how-much-it-is),
+and **Back up that folder** puts the folder it leads to in its place; each backup of a plan saved so
+ends with a warning.
+
 ### Containers
 
 **Containers** lists those of this machine, Docker's and Podman's, project by project. Tick one, or
@@ -130,6 +136,16 @@ or read from a [filesystem snapshot](databases-snapshots-hooks.md#filesystem-sna
 
 When something is not as you expect:
 
+- **A folder has another path than in `compose.yaml`.** It is behind a link, and a backup follows
+  none: the plan names where the folder really is.
+- **A folder is not backed up, though it is inside one of the plan's.** Either a link is on the way,
+  or it is on another disk and the plan has **Stay on the same disk**: **Back it up too** puts the
+  folder itself in the list.
+- **A volume is mounted only while its container runs.** It has a disk or a share of its own: start the
+  container to choose it, and [keep it running](databases-snapshots-hooks.md#example-stop-the-containers-of-a-project)
+  while it is backed up.
+- **The containers of a swarm** have another name after each update of their service. Tick the stack, or
+  the service, whole: that name stays. A dump names one container: make it again after an update.
 - **The folders are said not to be on this machine.** Docker Desktop runs the containers in a virtual
   machine of its own, and their volumes are there: only the folders you give them are here.
 - **A volume may not be backed up.** Docker keeps them in `/var/lib/docker/volumes`, which the
@@ -137,8 +153,10 @@ When something is not as you expect:
   root's to write; then `sudo systemctl restart quickrest`.
 - **Podman's containers are not there.** Podman tells them on a socket that is closed unless it is
   opened: `sudo systemctl enable --now podman.socket`. It is root's alone.
-- **Those of a user are not there** (rootless Docker or Podman): only root's are asked. Choose their
-  volumes among the folders: `~/.local/share/docker/volumes`,
+- **Those of a user are not there** (rootless Docker or Podman): only root's are asked. To have the
+  user's asked in their place, name its socket in [`DOCKER_SOCKET`](../reference/environment.md)
+  (`/run/user/1000/docker.sock`) or `PODMAN_SOCKET` (`/run/user/1000/podman/podman.sock`). Or choose
+  their volumes among the folders: `~/.local/share/docker/volumes`,
   `~/.local/share/containers/storage/volumes`.
 - **QuickRest runs in a container itself**: it needs the socket, and to be given the folders
   ([how, and what it means](../getting-started/install.md#the-other-containers-of-the-machine)).
@@ -186,10 +204,10 @@ as they are for a moment; **Stop** ends it. In a plan that is saved it waits for
 backup would take**: opening a plan never walks its folders.
 
 It is made with restic's own scanner and filters, so the count is the backup's. Nothing is saved
-and no file is read: only names and sizes. It names folders that are not there now and items that
-cannot be read (a backup would end with a warning), and a folder inside another one is counted
-once. It runs at the lowest priority, stops after a minute and then shows "at least". Admins only,
-since it walks whole folders as root. From a terminal:
+and no file is read: only names and sizes. It names folders that are not there now, those that are
+links and items that cannot be read (a backup would end with a warning), and a folder inside
+another one is counted once. It runs at the lowest priority, stops after a minute and then shows
+"at least". Admins only, since it walks whole folders as root. From a terminal:
 [`quickrest dry-run`](../reference/cli.md#back-up).
 
 ## Where: storage, folder, key
@@ -282,6 +300,34 @@ storage's own maintenance" (see [append-only storages](storages.md#append-only-s
 | Wait between tries | 10 minutes | 1 minute to 24 hours |
 
 A network or disk hiccup often passes: QuickRest tries again before reporting the failure.
+
+### When a disk is not mounted
+
+A disk or a share that is not mounted leaves its folder there, empty, and the folders inside it are
+gone. A backup of that would look as if all had been deleted, and the retention would keep it in the
+place of the good backups. So QuickRest remembers what each folder was on at the last whole backup, and
+reads `/etc/fstab`:
+
+- a folder that is empty, and whose disk is not mounted any more, is not backed up, nor is one that is
+  not there at all. The others are, and the backup ends with a warning; with none left the backup
+  fails, and is tried again;
+- a folder that can no longer be read, as when a disk is pulled out without being unmounted, is a
+  warning. So it is when some files cannot be read, and fewer than half of them are left;
+- a folder that is not empty, though its disk is not mounted, is backed up with a warning: something
+  may have written there meanwhile, or an older copy of the files may be under the disk. So is one
+  that is on another disk than before, with fewer than half of the files;
+- a plan that had files and has none, wherever its folders are, is backed up with a warning too:
+  emptied by a mistake, or by an exclusion that takes all;
+- in each of these cases the retention removes nothing, not even with **Apply the retention now** or in
+  a [maintenance with a login](storages.md#append-only-storages-ransomware-protection). For a folder that
+  is not there, it waits as long as an older backup has it;
+- and such a backup is not the last good one: not on the plan's page, nor for its
+  [recovery point objective](../getting-started/concepts.md#recovery-point-objective-rpo), the report and
+  the metrics.
+
+When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
+few, or none, because you want it so, open the plan and save it; from a terminal, any change of it
+with `quickrest change-plan` does.
 
 ### Runs and restarts
 

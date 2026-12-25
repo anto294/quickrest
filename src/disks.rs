@@ -15,7 +15,7 @@
 //! Without udev's database (in a container), a disk is plugged in when its folder is a mount
 //! point of another filesystem than autofs: the host mounts it there.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,10 +25,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::Parts;
-use crate::config::{Config, Storage};
+use crate::config::{Config, Storage, within};
 use crate::consts::SOURCE_QUICKREST;
 use crate::engine::{BACKUP, SubmitError};
-use crate::ground::{self, Ground};
+use crate::ground::{self, Ground, Stand};
+use crate::paths::realpath;
 
 /// How often the disks are looked at.
 const POLL: Duration = Duration::from_secs(5);
@@ -50,6 +51,38 @@ const NOT_FOLDERS: [&str; 9] = [
     "bcache",
     "ceph",
     "iso9660",
+    "udf",
+];
+/// Filesystems that keep nothing of one's own: the kernel's, memory, the layers of a container, what
+/// can only be read (a disc, a package mounted as a disk).
+const NOT_KEPT: [&str; 28] = [
+    "autofs",
+    "aufs",
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fusectl",
+    "hugetlbfs",
+    "iso9660",
+    "mqueue",
+    "nsfs",
+    "overlay",
+    "proc",
+    "pstore",
+    "ramfs",
+    "rpc_pipefs",
+    "securityfs",
+    "selinuxfs",
+    "squashfs",
+    "sysfs",
+    "tmpfs",
+    "tracefs",
     "udf",
 ];
 /// Block devices that are never a disk to plug: loop, RAM and compressed RAM, optical.
@@ -474,6 +507,69 @@ impl Watch {
         mounted(&self.paths, folder)
     }
 
+    /// The path of a folder with its links followed, but where one would have to look into a share.
+    fn real(&self, folder: &str) -> String {
+        if self.told_by_path(folder) {
+            folder.to_string()
+        } else {
+            realpath(Path::new(folder)).to_string_lossy().into_owned()
+        }
+    }
+
+    /// What folder stands on now (ground::stands); blocking.
+    pub fn stands(&self, folder: &str) -> Option<Stand> {
+        ground::stands(&self.paths, Path::new(&self.real(folder)))
+    }
+
+    /// What fstab wants mounted at one of folders, inside one or over one, for each of those: not
+    /// what is mounted when needed (noauto), nor what may be away (nofail), nor what keeps nothing.
+    pub fn wanted_in(&self, folders: &[String]) -> BTreeMap<String, Stand> {
+        let mut wanted = BTreeMap::new();
+        for line in read(&self.paths.fstab)
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.starts_with('#'))
+        {
+            let mut fields = line.split_whitespace();
+            let (Some(source), Some(point), Some(kind), options) =
+                (fields.next(), fields.next(), fields.next(), fields.next())
+            else {
+                continue;
+            };
+            let may_be_away = |word: &str| ["noauto", "nofail"].contains(&word);
+            if options.unwrap_or_default().split(',').any(may_be_away) || !point.starts_with('/') || NOT_KEPT.contains(&kind) {
+                continue;
+            }
+            let stand = Stand {
+                point: unescape(point),
+                source: unescape(source),
+                uuid: String::new(),
+            };
+            if within(&stand.point, folders) {
+                wanted.insert(stand.point.clone(), stand);
+                continue;
+            }
+            // Of the points over a folder the deepest is the one it is on; the root always is.
+            for folder in folders.iter().filter(|folder| within(folder, &[&stand.point])) {
+                let deeper = |known: &Stand| known.point.len() < stand.point.len();
+                if stand.point != "/" && wanted.get(folder).is_none_or(deeper) {
+                    wanted.insert(folder.clone(), stand.clone());
+                }
+            }
+        }
+        wanted
+    }
+
+    /// Where a disk, a share or another folder is mounted in one of folders, or at it; blocking.
+    pub fn mounted_in(&self, folders: &[String]) -> Vec<String> {
+        let folders: Vec<String> = folders.iter().map(|folder| self.real(folder)).collect();
+        let kept = mounts(&read(&self.paths.mountinfo));
+        let kept = kept.into_iter().filter(|mount| !NOT_KEPT.contains(&mount.fs_type.as_str()));
+        kept.map(|mount| mount.point)
+            .filter(|point| within(point, &folders))
+            .collect()
+    }
+
     /// What folder stands on.
     pub fn ground(&self, folder: &str) -> Ground {
         ground::of_folder(&self.paths, Path::new(folder))
@@ -488,6 +584,12 @@ impl Watch {
     /// for a server that is off, or mount a disk.
     pub fn told_by_path(&self, folder: &str) -> bool {
         ground::told_by_path(&self.paths, Path::new(folder))
+    }
+
+    /// Where the filesystem of a folder begins, going up from it (ground::filesystem_of).
+    pub fn filesystem(&self, folder: &str) -> String {
+        let top = ground::filesystem_of(&self.paths, Path::new(folder));
+        top.to_string_lossy().into_owned()
     }
 
     /// Whether a storage is off this machine. Neither its folder nor the network is looked at.
@@ -792,6 +894,33 @@ pub mod tests {
                 ("ID_VENDOR", "WD"),
                 ("ID_MODEL", "Elements_25A2"),
             ],
+        );
+    }
+
+    /// What fstab wants mounted for the folders of a plan: at them, in them or over them, the deepest.
+    #[test]
+    fn what_fstab_wants() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let fstab = "# a comment\nUUID=1 / ext4 defaults 0 1\n//nas/media /srv/my\\040films cifs credentials=/root/x 0 0\n\
+            LABEL=usb /srv/usb ext4 noauto,x-systemd.automount 0 2\ntmpfs /srv/tmp tmpfs size=1g 0 0\nUUID=2 none swap sw 0 0\n\
+            UUID=3 /mnt/pool btrfs subvol=a 0 0\nUUID=4 /mnt xfs defaults 0 0\nUUID=5 /media xfs defaults 0 0\n\
+            UUID=6 /media/films ext4 defaults 0 0\nUUID=7 /srv/plugged ext4 defaults,nofail 0 2\nodd\n";
+        std::fs::write(&paths.fstab, fstab).unwrap();
+        let watch = Watch::new(paths);
+        let folders = ["/srv", "/mnt/pool/docs", "/media/films/new", "/home"].map(String::from);
+        let wanted = watch.wanted_in(&folders);
+        let shown: Vec<_> = wanted
+            .iter()
+            .map(|(folder, stand)| (folder.as_str(), stand.point.as_str(), stand.source.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("/media/films/new", "/media/films", "UUID=6"),
+                ("/mnt/pool/docs", "/mnt/pool", "UUID=3"),
+                ("/srv/my films", "/srv/my films", "//nas/media"),
+            ]
         );
     }
 
