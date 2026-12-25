@@ -33,7 +33,9 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::paths::free_space;
 use crate::procs::{Line, Lines, Running, new_session, new_session_at};
+use crate::storage::read_small;
 
 /// Done.
 pub const EXIT_OK: i32 = 0;
@@ -64,6 +66,11 @@ const STALE_LOCKS: usize = 50;
 pub const DUMP: [&str; 2] = ["dump", "--quiet"];
 /// The lines of stderr kept for the error message and the history.
 const STDERR_LINES: usize = 40;
+/// With less than this free where restic's cache is, a run goes without it: as much as the largest file
+/// that goes there (a plan's pack_size), so that one that did not fit does not stop the next run too.
+const CACHE_ROOM: u64 = 128 * 1024 * 1024;
+/// The version of a cache is a number: a file longer than this is not one.
+const CACHE_VERSION_LIMIT: u64 = 64;
 /// One line of restic is at most this long (ls of a file with a very long name).
 pub const LINE_LIMIT: usize = 1024 * 1024;
 /// The answers read whole (snapshots, stats, cat config) are at most this large.
@@ -75,7 +82,7 @@ const SCAN_UNREADABLE: usize = 20;
 
 /// A snapshot ID as restic writes it (short or long), or "latest".
 static SNAPSHOT_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^(?:[0-9a-f]{8,64}|latest)$").expect("a valid pattern"));
-/// The name of a lock in a repository, as restic list writes it.
+/// The name of a lock in a repository, as restic list writes it; and of a repository's cache.
 static LOCK_ID: LazyLock<Regex> = LazyLock::new(|| Regex::new("^[0-9a-f]{64}$").expect("a valid pattern"));
 /// user:password@ in an address restic prints back (rest:https://user:pass@host/).
 static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/@\s]+@").expect("a valid pattern"));
@@ -504,6 +511,8 @@ pub struct Restic {
     rclone_program: String,
     /// PATH, HOME, RESTIC_CACHE_DIR, RCLONE_CONFIG, TZ, LANG, TMPDIR: the start of every run's environment.
     pub base_env: BTreeMap<String, String>,
+    /// With fewer bytes free than this where restic's cache is, a run goes without it.
+    cache_room: u64,
     /// Where each command line goes (redacted).
     log: Arc<dyn Fn(&str) + Send + Sync>,
 }
@@ -519,6 +528,7 @@ impl Restic {
             prefix: Vec::new(),
             rclone_program: String::new(),
             base_env,
+            cache_room: CACHE_ROOM,
             log,
         }
     }
@@ -588,6 +598,37 @@ impl Restic {
         args
     }
 
+    /// What a run is told of restic's cache on this machine, once it was looked at: one that restic cannot
+    /// open stops every run on its repository, a restore too, and nothing mends it.
+    ///
+    /// With little room left the run goes without: what there is, the history and the backups need. A
+    /// version that is no number, as a full disk or a power cut leaves it, is removed: restic writes it
+    /// again, and the rest of that cache is good. The caches that nothing used for 30 days, such as that of
+    /// a plan deleted, are removed by restic, unless somebody waits for the answer (asked).
+    fn cache_arg(&self, asked: bool) -> Option<&'static str> {
+        let cache = Path::new(self.base_env.get("RESTIC_CACHE_DIR")?);
+        if free_space(cache).is_some_and(|free| free < self.cache_room) {
+            (self.log)(&format!(
+                "WARNING: little room left at {}: this run goes without restic's cache",
+                cache.display()
+            ));
+            return Some("--no-cache");
+        }
+        let kept = std::fs::read_dir(cache).into_iter().flatten().flatten();
+        for folder in kept.filter(|folder| LOCK_ID.is_match(&folder.file_name().to_string_lossy())) {
+            let version = folder.path().join("version");
+            let number = |text: &[u8]| !text.is_empty() && text.iter().all(u8::is_ascii_digit);
+            let broken = matches!(read_small(&version, CACHE_VERSION_LIMIT), Ok(Some(text)) if !number(&text));
+            if broken && std::fs::remove_file(&version).is_ok() {
+                (self.log)(&format!(
+                    "WARNING: {} was left half written, by a full disk or a power cut: removed, for restic to open that cache",
+                    version.display()
+                ));
+            }
+        }
+        (!asked).then_some("--cleanup-cache")
+    }
+
     /// Start restic with args on target: the running child (stopped with SIGINT when dropped) and the redactor of its output.
     pub fn spawn(&self, target: &Target, args: &[String], source: Option<&Target>) -> std::io::Result<(Running, Redactor)> {
         self.spawn_with(target, args, source, false, Path::new("/"), None)
@@ -610,6 +651,7 @@ impl Restic {
         }
         let redact = Redactor::new(secrets);
         let mut command_line = self.global_args(target, source);
+        command_line.extend(self.cache_arg(target.asked).map(String::from));
         command_line.extend(args.iter().cloned());
         (self.log)(&redact.apply(&format!("restic {}", command_line.join(" "))));
         let mut command = self.command();
@@ -1490,6 +1532,63 @@ pub mod tests {
         assert_eq!(failed.error_text(), words.join("\n"));
     }
 
+    /// The cache stops no run. A version that is no number, as a full disk or a power cut leaves it, is
+    /// removed, and no other; with little room left the run goes without; and restic is told to
+    /// remove the old ones, unless somebody waits.
+    #[tokio::test]
+    async fn the_cache_stops_no_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut restic, log) = fake_restic(dir.path());
+        let cache = dir.path().join("cache");
+        let version = |name: &str| cache.join(name.repeat(64)).join("version");
+        for (name, text) in [("a", ""), ("b", "1"), ("c", "\0"), ("d", "1\n")] {
+            std::fs::create_dir_all(version(name).with_file_name("index")).unwrap();
+            std::fs::write(version(name), text).unwrap();
+        }
+        // Not of a repository: whatever it is, it is not looked at.
+        let other = cache.join("other").join("version");
+        std::fs::create_dir(other.with_file_name("")).unwrap();
+        std::fs::write(&other, "v1").unwrap();
+        let mut to = target(&dir.path().join("repo").to_string_lossy());
+        let never = CancellationToken::new();
+        let args = ["snapshots".to_string(), "--json".into()];
+        restic
+            .run(&to, &["init".to_string()], None, None, None, false, &never)
+            .await
+            .unwrap();
+        let ran = |line: &str| log.lock().unwrap().iter().any(|l| l == line);
+        // Without a cache to look at nothing is told of it.
+        assert!(ran("restic --retry-lock=5m init"), "{log:?}");
+
+        let folder = cache.to_string_lossy().into_owned();
+        restic.base_env.insert("RESTIC_CACHE_DIR".into(), folder.clone());
+        restic.cache_room = u64::MAX;
+        let outcome = restic.run(&to, &args, None, None, None, true, &never).await.unwrap();
+        assert_eq!(outcome.exit_code, EXIT_OK, "{}", outcome.error_text());
+        assert!(ran("restic --retry-lock=5m --no-cache snapshots --json"), "{log:?}");
+        let told = format!("WARNING: little room left at {folder}: this run goes without restic's cache");
+        assert!(ran(&told), "{log:?}");
+
+        restic.cache_room = CACHE_ROOM;
+        let outcome = restic.run(&to, &args, None, None, None, true, &never).await.unwrap();
+        assert_eq!(outcome.exit_code, EXIT_OK, "{}", outcome.error_text());
+        assert!(ran("restic --retry-lock=5m --cleanup-cache snapshots --json"), "{log:?}");
+        let kept = ["a", "b", "c", "d"].map(|name| (version(name).exists(), version(name).with_file_name("index").exists()));
+        assert_eq!(kept, [(false, true), (true, true), (false, true), (false, true)]);
+        assert!(other.exists());
+        let told = |name: &str| {
+            ran(&format!(
+                "WARNING: {} was left half written, by a full disk or a power cut: removed, for restic to open that cache",
+                version(name).display()
+            ))
+        };
+        assert_eq!(["a", "b", "c", "d"].map(told), [true, false, true, true]);
+
+        to.asked = true;
+        restic.run(&to, &args, None, None, None, true, &never).await.unwrap();
+        assert!(ran("restic --retry-lock=10s snapshots --json"), "{log:?}");
+    }
+
     /// Put a lock in a repository of the fake, last written minutes ago; its file.
     pub fn leave_lock(repo: &std::path::Path, name: char, minutes: i64) -> std::path::PathBuf {
         let time = jiff::Timestamp::now() - jiff::SignedDuration::from_mins(minutes);
@@ -2084,6 +2183,34 @@ exit 3
         assert!(texts.iter().all(|text| !text.starts_with('{')), "{texts:?}");
     }
 
+    /// The real restic opens a repository whose cache here was left half made, a restore's first step too;
+    /// and it removes the cache that nothing used for more than 30 days, and that one alone.
+    async fn opens_its_cache(restic: &Restic, to: &Target) {
+        let cache = std::path::Path::new(&restic.base_env["RESTIC_CACHE_DIR"]);
+        let folders = || std::fs::read_dir(cache).unwrap().map(|folder| folder.unwrap().path());
+        let versions: Vec<_> = folders()
+            .map(|folder| folder.join("version"))
+            .filter(|v| v.exists())
+            .collect();
+        assert!(!versions.is_empty());
+        let day = Duration::from_secs(24 * 3600);
+        for (name, days) in [("0", 31), ("1", 29)] {
+            std::fs::create_dir(cache.join(name.repeat(64))).unwrap();
+            let folder = std::fs::File::open(cache.join(name.repeat(64))).unwrap();
+            folder.set_modified(std::time::SystemTime::now() - day * days).unwrap();
+        }
+        for version in &versions {
+            std::fs::write(version, "").unwrap();
+        }
+        let snapshots = restic.json(to, &["snapshots"], &CancellationToken::new()).await.unwrap();
+        assert!(!snapshots.as_array().unwrap().is_empty());
+        let there = ["0", "1"].map(|name| cache.join(name.repeat(64)).exists());
+        assert_eq!(there, [false, true]);
+        let id = restic.json(to, &["cat", "config"], &CancellationToken::new()).await.unwrap();
+        let own = cache.join(id["id"].as_str().unwrap()).join("version");
+        assert_eq!(std::fs::read_to_string(own).unwrap(), "1");
+    }
+
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
@@ -2202,6 +2329,7 @@ exit 3
             restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
         }
         unreadable(&restic, &target(&folder("apart")), &dir.path().join("closed")).await;
+        opens_its_cache(&restic, &target(&folder("local"))).await;
         // Read while another run holds the repository alone: restic waits, and what it says of
         // it is not in the file. The lock is that of a check stopped as soon as it is there.
         let (locks, to) = (dir.path().join("local/locks"), target(&folder("local")));

@@ -115,6 +115,16 @@ Who asks the page for something in a repository (its snapshots, a folder, a file
 
 What restic says while it waits for a lock goes on its stdout, unless it writes JSON. `restic dump` writes there the bytes of the file too, so until 0.3.10 a file downloaded in that moment began with that line, and nothing told. Every `dump` now runs with `--quiet` (`DUMP`), and a test with the real engine reads a file while the repository is held, so a new restic that says something else there is found.
 
+## restic's cache stops no run
+
+restic keeps on this machine the indexes, the snapshots and the lists of files of each repository it opened, to not ask the storage for them again. It can do without, but it does not by itself: a cache that it cannot open ends the run, whatever the run was to do, a restore too. Two things made that happen, and until 0.3.12 neither was looked at.
+
+The first run on a repository makes its cache, with a small file in it that holds a version. When the disk is full at that moment, or the power goes before the file is on the disk, the file is there and is empty; from then on restic reads no number in it and gives up, also once there is room, until somebody deletes that folder by hand. So before each run the versions are read, and one that is no number is removed: restic writes it again, and the rest of that cache serves as it is. Only the file goes, and only in folders with the name of a repository: `CACHE_DIR` may be a folder that others use too.
+
+With a disk that is full, a file that does not fit in the cache is taken for a storage that does not answer: restic tries again for a quarter of an hour, then fails. So with less than 128 MiB free where the cache is, a run goes with `--no-cache`: slower, and it works. That is as much as the largest file restic puts there (a plan's `pack_size` goes up to it), so one that did not fit leaves less than that behind it, and the next run does not meet it again. It is also what the history and the backups themselves need there, which nothing replaces. To look before each run was chosen over trying again after a failure: it holds for the downloads and the console too, and needs no reading of what restic says.
+
+Nothing removed a cache, so that of a plan deleted stayed for good, as large as its lists of files. restic removes those that no run used for 30 days when it is told to (`--cleanup-cache`), which every run now is, but for those that somebody waits for.
+
 ## No room left: which disk
 
 restic has one exit code for whatever it did not expect, and a full disk is such a thing: the page said "Restic failed". What tells it is the text, and each storage has its own words for it, so `restic.rs` looks for those of the disks, the quotas, the servers and the clouds (`NO_ROOM`), and leaves alone the ones that a limit of requests uses too, such as "quota exceeded" with nothing else: "Restic failed" with the log is a smaller mistake than a full storage that is not.
