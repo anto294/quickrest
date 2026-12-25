@@ -50,6 +50,7 @@ browser ──HTTPS──▶ gateway (user quickrest) ──Unix socket──▶
 | `rpo.rs` | Recovery point objectives: how a plan kept its objective over a period (the compliance report), and its changes, watched and notified |
 | `sealing.rs` | Secrets at rest: secrets.json and the copies of the state sealed with a data key, wrapped by the key of SECRETS_KEY (systemd credential, file, Vault); settled at the start |
 | `disks.rs` | Disks plugged in when needed: the disks read from sysfs and udev's database, the line of /etc/fstab, whether a storage's disk is there, and the watch that backs up on a plug and says when to unplug |
+| `ground.rs` | What a folder or a storage stands on (the disks under its filesystem, a server, a cloud), read from the mounts, sysfs and udev's database: what would be lost together with the files, and what is off this machine |
 | `declared.rs` | Configuration as code: the YAML file of CONFIG_AS_CODE read, reviewed whole against the configuration in force, applied through the page's saves at start and on SIGHUP; the export and `quickrest config check` |
 | `transit.rs` | HashiCorp Vault's (OpenBao's) transit engine: wrap, unwrap and rewrap the data key, with a token file or an AppRole |
 | `certs.rs` | The certificates a storage trusts besides the system's: checked, written for restic and rclone, taken from a server |
@@ -83,10 +84,13 @@ Plain JavaScript files loaded in order, no build step, no `innerHTML` for server
 | `schedule.js` | The schedule picker and schedules in words |
 | `retention.js` | Retention presets, the simulation of what is kept, the timeline |
 | `sources.js` | The tree of folders and files a plan backs up, with its excludes |
+| `count.js` | What a backup of the folders being chosen would take, and how much of it are caches and the like |
+| `places.js` | The storages to choose one from for a plan, what each shares with the files, the marks of the 3-2-1 rule, and what to warn of |
+| `changes.js` | What changes in a plan before it is saved, in words, with what comes of it |
 | `restore.js`, `find.js` | Restoring files of a snapshot; finding a lost file by its name in every backup |
 | `console.js` | The restic console of a plan |
 | `palette.js` | The search (Ctrl+K): every page, plan and storage, and the common actions |
-| `views/*.js` | One file per page: dashboard, plans, plan, editor, storages, activity, report, settings; and the lists of what waits: approvals, deletions |
+| `views/*.js` | One file per page: dashboard, plans, plan, editor (with `parts.js`, the parts of a plan in it), storages, activity, report, settings; and the lists of what waits: approvals, deletions |
 | `app.js` | Routes (`#/plans/<id>`), the sidebar, polling |
 | `login.js`, `https.js`, `sso-done.js` | Pages of their own: the login and the first setup, the move to HTTPS (`FORCE_HTTPS`), the end of a sign-in again at the provider |
 

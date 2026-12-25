@@ -18,7 +18,7 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 
-use crate::config::{Config, Plan};
+use crate::config::{Config, Plan, Storage};
 use crate::engine::{BACKUP, CHECK, VERIFY};
 use crate::history::{History, SUCCESS, WARNING};
 
@@ -113,8 +113,15 @@ fn objective_of(plan: &Plan) -> f64 {
 // ---------------------------
 //   report
 // ---------------------------
-/// The compliance report of the last days up to now (blocking: it reads the history).
-pub fn report(config: &Config, history: &History, now: f64, days: i64) -> rusqlite::Result<Value> {
+/// The compliance report of the last days up to now (blocking: it reads the history). offsite
+/// tells whether a storage is off this machine.
+pub fn report(
+    config: &Config,
+    history: &History,
+    offsite: &dyn Fn(&Storage) -> bool,
+    now: f64,
+    days: i64,
+) -> rusqlite::Result<Value> {
     let days = days.clamp(1, MAX_DAYS);
     #[allow(clippy::cast_precision_loss)]
     let from = now - (days * 86400) as f64;
@@ -156,8 +163,7 @@ pub fn report(config: &Config, history: &History, now: f64, days: i64) -> rusqli
                     "storage": storage.map_or(repo.storage.as_str(), |s| s.name.as_str()),
                     "kind": storage.map_or("", |s| s.kind.as_str()),
                     "rclone_type": storage.map_or("", |s| s.rclone_type.as_str()),
-                    // Away from this machine: anything but a folder of it.
-                    "offsite": storage.is_some_and(|s| s.kind != "local"),
+                    "offsite": storage.is_some_and(offsite),
                     "append_only": storage.is_some_and(|s| s.append_only),
                     "own_key": repo.own_key,
                 })
@@ -333,7 +339,7 @@ mod tests {
             now - 4.0 * 86400.0,
         );
         let config = store.config();
-        let report = report(&config, &history, now, 30).unwrap();
+        let report = report(&config, &history, &|_| false, now, 30).unwrap();
         let mine = report["plans"]
             .as_array()
             .unwrap()

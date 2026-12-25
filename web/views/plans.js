@@ -2,8 +2,8 @@
 
 // The plans: one row each, with its state, what it backs up and where, its schedule, its
 // last and next run, the strip of its last runs and its size; actions to run it now, pause
-// it, edit or delete it. #/plans/new opens the editor in steps, #/plans/import the import of
-// a repository that is already there, #/plans/<id> the plan's page.
+// it, edit or delete it. #/plans/new opens the editor of a new one, #/plans/import the import
+// of a repository that is already there, #/plans/<id> the plan's page.
 
 // ---------------------------
 //   Pieces
@@ -256,9 +256,11 @@ function planRow(plan) {
       can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "secondary small", "play") : null,
       menu(t("action.more"), [
         [t("action.open"), "eye", () => go(`plans/${plan.id}`)],
-        // A plan of the file of configuration as code is changed there only.
-        ...(fromFile("plans", plan.name) || !can("admin") ? [] : [
+        // A plan of the file of configuration as code is changed there only; one like it is made
+        // here as any other.
+        ...(!can("admin") ? [] : fromFile("plans", plan.name) ? [[t("action.duplicate"), "copy", () => duplicatePlan(plan)]] : [
           [t("action.edit"), "edit", () => editPlanPanel(plan)],
+          [t("action.duplicate"), "copy", () => duplicatePlan(plan)],
           plan.enabled ? [t("action.pause"), "pause", () => setEnabled(plan, false)] : [t("action.resume"), "play", () => setEnabled(plan, true)],
           [t("action.delete"), "trash", () => deletePlan(plan), "danger"],
         ]),

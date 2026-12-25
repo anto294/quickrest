@@ -85,7 +85,9 @@ pub use self::metrics::g15;
 use self::metrics::get_metrics;
 #[cfg(test)]
 use self::metrics::labels;
-use self::plans::{delete_plan, plan_operation, plan_write_command, post_plan_dry_run, save_new_plan, save_plan};
+use self::plans::{
+    delete_plan, plan_operation, plan_write_command, post_plan_dry_run, post_plan_same_disk, save_new_plan, save_plan,
+};
 pub use self::plans::{plan_deleted, plan_saved};
 use self::snapshots::{
     deletions_waiting, get_deletions, get_diff, get_download, get_find, get_ls, get_restore_folders, get_snapshots,
@@ -161,6 +163,8 @@ pub const TEST_TIMEOUT: Duration = Duration::from_secs(90);
 /// How long a dry run of a plan may count, under the gateway's own limit (CORE_TIMEOUT):
 /// what it counted until then is given, marked as cut.
 const DRY_RUN_TIME: Duration = Duration::from_secs(60);
+/// How long the look at what the files of a plan stand on may take: it reads a few small files.
+const GROUND_TIME: Duration = Duration::from_secs(5);
 /// The hosts, the folders and the patterns of a repository about to be imported that are told, at most.
 const PROBE_NAMES: usize = 50;
 /// The largest request body.
@@ -223,6 +227,8 @@ pub struct Turns {
     preview: Turn,
     /// The dry run of a plan: it walks whole folders as root.
     dry_run: Turn,
+    /// What the folders of a plan stand on: quick, but for a network share that does not answer.
+    ground: Turn,
 }
 
 // ---------------------------
@@ -273,6 +279,7 @@ impl Default for Turns {
         Self {
             preview: Turn::new(PREVIEW_TIME),
             dry_run: Turn::new(DRY_RUN_TIME),
+            ground: Turn::new(GROUND_TIME),
         }
     }
 }
@@ -699,6 +706,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/repos/{repo}/key", post(post_repo_key))
         .route("/api/v1/plans", post(save_new_plan))
         .route("/api/v1/plans/dry-run", post(post_plan_dry_run))
+        .route("/api/v1/plans/same-disk", post(post_plan_same_disk))
         .route("/api/v1/plans/{plan}", put(save_plan).delete(delete_plan))
         .route("/api/v1/plans/{plan}/{op}", post(plan_operation))
         .route("/api/v1/plans/{plan}/command/write", post(plan_write_command))
@@ -779,6 +787,10 @@ async fn get_status(State(app): State<App>) -> Response {
     let config = parts.store.config();
     let history = Arc::clone(&parts.history);
     let now = history::now();
+    // Before the history is read: a backup that ends meanwhile is still told as running, and the
+    // next time as ended, with the plan's last backup. The other way round it could be told as
+    // ended with the backup before: a page draws the plan at that end, and would go on showing it.
+    let operations = parts.engine.status();
     // Everything that reads a file or the history waits off the event loop: a copy of the
     // history (VACUUM INTO) can hold the database for seconds.
     let (updates, store, host) = (Arc::clone(&parts.updates), Arc::clone(&parts.store), parts.host.clone());
@@ -807,7 +819,7 @@ async fn get_status(State(app): State<App>) -> Response {
     };
     Json(json!({
         "version": *VERSION,
-        "operations": parts.engine.status(),
+        "operations": operations,
         "plans": plans,
         "config_rev": revision,
         "checks": checks_now(&parts),
@@ -856,8 +868,18 @@ fn checks_now(parts: &Parts) -> Vec<Value> {
 // ---------------------------
 /// The configuration without secrets, the roots and the choices the page offers.
 async fn get_config(State(app): State<App>) -> Response {
-    let store = Arc::clone(&app.parts.store);
-    let Ok(mut data) = blocking(move || store.public()).await else {
+    let (store, disks) = (Arc::clone(&app.parts.store), Arc::clone(&app.parts.disks));
+    let read = move || {
+        let mut data = store.public();
+        // Which storages are off this machine: what backs up there outlives it.
+        let config = store.config();
+        for item in data["storages"].as_array_mut().into_iter().flatten() {
+            let storage = config.storage(item["id"].as_str().unwrap_or_default());
+            item["offsite"] = json!(storage.is_some_and(|storage| disks.offsite(storage)));
+        }
+        data
+    };
+    let Ok(mut data) = blocking(read).await else {
         return error(500, "internal_error");
     };
     let parts = &app.parts;

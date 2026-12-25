@@ -1032,10 +1032,6 @@ function bringBackFromRepository(pane) {
 //   System
 // ---------------------------
 
-// The share of a disk used above which it is a warning, and an error.
-const DISK_WARN = 0.8;
-const DISK_BAD = 0.92;
-
 // How long since a time, in days, hours and minutes.
 function uptime(started) {
   const minutes = Math.max(0, Math.floor((Date.now() / 1000 - started) / 60));
@@ -1047,11 +1043,7 @@ function uptime(started) {
 
 // One filesystem: what is on it, a bar of the space used, the figures, then its folders.
 function diskRow(disk) {
-  const used = disk.total ? (disk.total - disk.free) / disk.total : 0;
-  const tone = used >= DISK_BAD ? "bad" : used >= DISK_WARN ? "warn" : "ok";
-  const bar = el("div", { class: "meter", role: "meter", "aria-valuemin": "0", "aria-valuemax": "100", "aria-valuenow": String(Math.round(used * 100)), "aria-label": disk.folders.map((folder) => folder.path).join(", ") },
-    el("i", { class: tone }));
-  bar.firstChild.style.width = `${Math.round(used * 100)}%`;
+  const { bar, tone } = usedBar(disk.total, disk.free, disk.folders.map((folder) => folder.path).join(", "));
   const uses = [...new Set(disk.folders.map((folder) => t(`system.use_${folder.use}`)))];
   return el("div", { class: "disk" },
     el("div", { class: "disk-head" },

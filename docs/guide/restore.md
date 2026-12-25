@@ -207,7 +207,7 @@ A **restore test** reads a few random files of the newest snapshot back into a t
 and compares them with the source. It proves the backups can be read back, not only written.
 
 - Each plan runs one weekly by default (the page's new plans on Sundays at 06:00); set or turn
-  it off in the plan's Maintenance step.
+  it off in the **Maintenance** part of the plan's editor.
 - **Test a restore now** on the plan's page, or on the dashboard **Test the ones not tested
   now**.
 - The plan then shows **Restorable · tested …** and the dashboard counts the plans restored in

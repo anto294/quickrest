@@ -32,6 +32,7 @@ pub mod email;
 pub mod engine;
 pub mod fssnap;
 pub mod gateway;
+pub mod ground;
 pub mod history;
 pub mod hostkeys;
 pub mod keys;

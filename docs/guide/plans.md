@@ -2,7 +2,7 @@
 
 A plan says what to back up, where, when, and how long to keep it. Each plan writes to its
 own restic repository on a storage, and can copy every new snapshot to more storages. This
-page goes through the plan editor step by step, then the plan's page, the list of plans, and
+page goes through the plan editor part by part, then the plan's page, the list of plans, and
 importing a repository made elsewhere.
 
 Schedules and retention have a page of their own: [Schedules and retention](schedules-and-retention.md).
@@ -10,8 +10,30 @@ Database dumps, filesystem snapshots and hooks too: [Databases, snapshots, hooks
 
 ## Create a plan
 
-**Plans → New plan** (or **New plan on it** from a storage). Start from a template or from a
-blank plan:
+**Plans → New plan** (or **New plan on it** from a storage, which starts from that storage). The
+editor is the list of the plan's parts, each with what it is now, and one part open beside it;
+on a phone it is one or the other, and **The plan** goes back to the list. What to back up and a
+storage are all it needs: the rest starts from good defaults, so you can save at once, or go
+through the parts one by one with **Next**.
+
+| Part | Holds | Mode |
+|---|---|---|
+| What | the sources, how much they are, what is left out | both |
+| Where | the storage, the folder, the key, the copies | both |
+| When | the schedule, low priority, the recovery point objective | both |
+| Retention | which snapshots stay | both |
+| Maintenance | prune, check, restore test | advanced |
+| Advanced | failures, hooks, monitoring, repository options | advanced |
+
+In basic mode the advanced options stay as they are: in a new plan, the defaults listed below.
+
+**Name**, over the list, is proposed from what you back up, and the folder in the storage follows
+it, as those of the copies do, until you write your own.
+
+**Start from**, under the folders, adds the folders of a template and what it leaves out; a second
+click takes them away. Take more than one, if you like: what you wrote stays. As long as you have
+not chosen a schedule or a retention, those of the template are proposed too (of the first one in
+this table, when you took more):
 
 | Template | Backs up | Leaves out | When | Keeps |
 |---|---|---|---|---|
@@ -19,25 +41,49 @@ blank plan:
 | Server settings | `/etc`, `/root` | nothing | every day 02:30 | 7 daily, 4 weekly, 12 monthly, 3 yearly |
 | Services and apps | `/srv`, `/opt` | `**/cache`, `**/*.tmp` | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
 | Docker volumes | `/var/lib/docker/volumes` | nothing | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
-| Blank | what you choose | nothing | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
+| None | what you choose | nothing | every day 03:00 | 7 daily, 4 weekly, 12 monthly |
 
 A template keeps only the folders that `BACKUP_ROOTS` allows; one whose folders are all
-outside it is grayed out and says which root it needs.
+outside it is grayed out, and says which root it needs when you click it. When none is allowed,
+they are not shown.
 
-The editor goes in steps; **Step N of M** shows where you are, and each step can be left and
-come back to. Editing an existing plan opens the same sections in a side panel.
+**Save** or **Save and back up now**. Saving creates the repository (or opens the one there)
+and tests it; if the test fails the plan is still saved and the page says why. When something is
+missing, the part that needs it opens and says what.
 
-| Step | Holds | Mode |
-|---|---|---|
-| What | the sources, filters, dry run | both |
-| Where | the storage, the folder, the key | both |
-| When | the schedule | both |
-| Retention | which snapshots stay | both |
-| Maintenance | prune, check, restore test | advanced |
-| Advanced | failures, hooks, monitoring, repository options, copies | advanced; low priority, the recovery point objective and copies in both |
-| Summary | the plan in one sentence; save | both |
+## Change a plan
 
-In basic mode the advanced options keep their defaults, listed below.
+**Edit** on the plan's page opens the same editor in a side panel, and **Change** beside a fact
+opens it at that part. The parts you changed are marked, and **N changes to save**, over the
+buttons, lists them all: what goes, what comes.
+
+**Save** saves at once what takes nothing away. What does is shown first, with what comes of it,
+and waits for **Save the changes**:
+
+- **another storage, or another folder in it**: the snapshots made so far stay where they are, and
+  the plan no longer shows or cleans them. The next backup starts from zero in the new place,
+  unless you brought the repository there yourself: then the plan goes on with it;
+- **folders no longer backed up**, or another source: the snapshots that hold them keep them, new
+  ones will not have them;
+- **a copy** taken away, or moved to another folder;
+- **no more backups, checks or restore tests by themselves**: a schedule turned off.
+
+A retention that keeps fewer snapshots says how many go, and asks for the password.
+
+## Duplicate a plan
+
+**More → Duplicate**, on the plan's page or in its row of the list, opens a new plan with the
+choices of that one: change what differs, the folders for example, and save it. Its name has a
+number after it (`Documents 2`), and its folder in the storage is beside the other's; so are those
+of its copies.
+
+What is of the other plan alone stays with it: its snapshots (the new one starts from its first
+backup), a key of its own (the new plan gets a new one), the
+[address for outside monitoring](#outside-monitoring) and the password of a database, which the page
+never reads and asks for again. A duplicate of a paused plan is not paused.
+
+A plan that comes from [configuration as code](../admin/config-as-code.md) can be duplicated too:
+the new one is made in the page, and is not in the file.
 
 ## What: the sources
 
@@ -45,8 +91,8 @@ In basic mode the advanced options keep their defaults, listed below.
 
 | Source | What is backed up |
 |---|---|
-| **Folders of this machine** | folders and files inside `BACKUP_ROOTS` |
-| **A folder of a storage** | a folder of an rclone storage (a cloud, a server): downloaded into a local copy first, then backed up; the storage is only read |
+| **This machine** | folders and files inside `BACKUP_ROOTS` |
+| **A storage** | a folder of an rclone storage (a cloud, a server): downloaded into a local copy first, then backed up; the storage is only read |
 | **A database** | the dump of a PostgreSQL, MySQL or MariaDB server, here or in a container ([details](databases-snapshots-hooks.md#database-dumps)) |
 
 ### Folders of this machine
@@ -71,7 +117,7 @@ space as the folder: the page shows the room left there.
 
 | Option | Default | Meaning |
 |---|---|---|
-| Often left out | none | chips that add a set of patterns each (below); a second click takes them away |
+| Often left out | none | a set of patterns each (below): a click leaves it out, another takes it back. Once the folders are counted, each says how much of them it is |
 | Leave out, by pattern | none | one restic pattern per line: `*.tmp` every .tmp file, `**/node_modules` every node_modules folder, a full path that one thing (up to 500) |
 | Leave out, by pattern, whatever the case | none | the same, `*.jpg` also matching `PHOTO.JPG` (advanced) |
 | Leave out cache folders | on | folders with a `CACHEDIR.TAG` file inside, which programs rebuild by themselves |
@@ -88,18 +134,27 @@ The chips:
 | Temporary files | `**/*.tmp`, `**/*.temp`, `**/*.swp`, `**/*~` |
 | Desktop system files | `**/.DS_Store`, `**/Thumbs.db`, `**/desktop.ini` |
 
-### Dry run
+### Dry run: how much it is
 
-**Count what a backup would take** counts the files and their size in the folders chosen,
-less what the filters leave out, folder by folder, with restic's own scanner and filters (so
-the count is the backup's). Nothing is saved and no file is read: only names and sizes. It
-names folders that are not there now and items that cannot be read (a backup would end with a
-warning). It stops after a minute and then shows "at least". Admins only, since it walks
-whole folders as root. From a terminal: [`quickrest dry-run`](../reference/cli.md#back-up).
+Under the folders of a new plan, the page says what a backup would take: the files and their
+size, folder by folder, less what is left out. The count starts by itself once the folders stay
+as they are for a moment; **Stop** ends it. In a plan that is saved it waits for **Count what a
+backup would take**: opening a plan never walks its folders.
+
+It is made with restic's own scanner and filters, so the count is the backup's. Nothing is saved
+and no file is read: only names and sizes. It names folders that are not there now and items that
+cannot be read (a backup would end with a warning), and a folder inside another one is counted
+once. It runs at the lowest priority, stops after a minute and then shows "at least". Admins only,
+since it walks whole folders as root. From a terminal:
+[`quickrest dry-run`](../reference/cli.md#back-up).
 
 ## Where: storage, folder, key
 
-- **Storage**: where the repository goes. A storage must exist first.
+- **Storage**: where the repository goes. A storage must exist first. Each one says what helps to
+  choose: whether it works, how much is free in it when it can tell, whether it is off this
+  machine, whether its disk is plugged in, whether it is
+  [append-only](storages.md#append-only-storages-ransomware-protection). With more than eight,
+  **Find a storage** finds one by its name or its kind.
 - **Folder in the storage**: the folder that holds the plan's own repository, for example
   `documents`. If a repository is already there, it is used when the key opens it (see
   [Import](#import-an-existing-repository)). On a REST server the page warns when the
@@ -109,6 +164,34 @@ whole folders as root. From a terminal: [`quickrest dry-run`](../reference/cli.m
 
 If no global key is set yet, the editor says so and offers **Set the key** in place, or a key
 of the plan's own.
+
+When what was [counted](#dry-run-how-much-it-is) is more than what is free in the storage, the page
+says that it may not fit: for a new plan, and for one that moves to another storage.
+
+### A backup on the disk of its files
+
+A disk that breaks takes all it holds, and a backup on it goes with the files. The page marks the
+storages that would be lost together with them:
+
+| Mark | The storage is |
+|---|---|
+| Same disk as the files | on the disk that holds the folders, in the same partition or in another one |
+| Same disks as the files | on the same group of disks: a RAID, a ZFS pool, a btrfs of several disks |
+| Same server as the files | on the server that the folders are a share of (NFS, SMB, SSHFS) |
+| Same storage as the files | the one [the files come from](#a-folder-of-a-storage) |
+
+It says **some of the files** when only some of the folders are there, and which. While no other
+storage of the plan is elsewhere, a warning under the storages and in the list of the parts says
+what would be lost. It never stops you: a backup there still gives back a file deleted by mistake.
+[A copy](#copies-3-2-1) to a storage elsewhere is enough for the warning to go.
+
+QuickRest follows partitions, RAID, LVM, encrypted disks, btrfs and ZFS down to the disks under
+them, and knows a [USB disk](storages.md#usb-disks) also while it is unplugged. It says nothing when
+it cannot tell: folders joined in one (mergerfs), a server that runs on this very machine, two
+groups that have only some of their disks in common, the files of a database.
+
+**No mark means that nothing in common was found, not that the two are apart for sure**: in a
+virtual machine two disks may be files on the same one, and QuickRest does not see under them.
 
 ## When
 
@@ -122,7 +205,7 @@ expression, with the next five runs shown. Full details:
 
 Which snapshots stay: presets (Recent, Standard, Long, Frequent, Forever) or counts per hour,
 day, week, month, year, plus "keep everything within". The timeline shows what would stay,
-and the step shows what it would do to the snapshots there now. Full details:
+and, for a plan that has some, what it would do to the snapshots there now. Full details:
 [Schedules and retention](schedules-and-retention.md#retention).
 
 A change that makes the retention remove more than before asks for the password again (and
@@ -199,17 +282,18 @@ plan's retention applies to each copy too, and pinned snapshots stay pinned in t
 retention of the plan's own repository fails, the copies are made all the same; the operation
 then ends as failed, with the retention's error.
 
+Over the copies, three marks fill as you choose:
+
+| Mark | Is there when |
+|---|---|
+| 3 copies | the plan writes to two storages at least: the files are one of the three |
+| 2 different disks | every folder has a backup on [other disks than its own](#a-backup-on-the-disk-of-its-files); a question mark means that QuickRest cannot tell |
+| 1 off this machine | one of the storages, or the files themselves, are in a cloud, on a server that is not this machine itself, or in a folder that is a share of such a server |
+
+A NAS in the same room is off this machine, and a fire takes both: the best last copy is in another
+place.
+
 A copy to a USB disk that is away waits for the next time the disk is plugged in.
-
-## Summary and save
-
-The summary says what the plan does in one sentence, for example:
-
-> Every day at 03:00: back up /home to NAS, keep 7 daily, 4 weekly, 12 monthly. Then copy it
-> to Backblaze.
-
-**Save** or **Save and back up now**. Saving creates the repository (or opens the one there)
-and tests it; if the test fails the plan is still saved and the page says why.
 
 ## The plan's page
 
@@ -223,6 +307,7 @@ compression), whether it is restorable and when that was tested, and the actions
 | Test a restore now | operator | a restore test |
 | Check now, Prune now, Measure now, Unlock | operator | that operation on a repository |
 | Pause / Resume | admin | turns the schedule off or on |
+| Duplicate | admin | opens a new plan with the choices of this one ([above](#duplicate-a-plan)) |
 | Edit, Delete | admin | deleting the plan leaves its backups in the storage, where they can be brought back |
 | Restic console | admin | restic commands on the plan's repositories ([below](#restic-console)) |
 | Change the key | admin | a new key for a repository |

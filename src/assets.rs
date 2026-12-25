@@ -48,6 +48,25 @@ mod tests {
         }
     }
 
+    /// The scripts of the page share their names: of two functions with one name, the last one
+    /// loaded takes the place of the other without a word.
+    #[test]
+    fn no_two_scripts_of_the_page_define_a_name() {
+        let page = String::from_utf8_lossy(get("index.html").unwrap().0).into_owned();
+        let scripts = regex::Regex::new(r#"src="/static/([a-z0-9/_-]+\.js)""#).unwrap();
+        let named = regex::Regex::new(r"(?m)^(?:async )?(?:function\*?|const|let|class) +([A-Za-z_$][\w$]*)").unwrap();
+        let mut defined = std::collections::BTreeMap::new();
+        for script in scripts.captures_iter(&page) {
+            let name = script[1].to_string();
+            let (bytes, _) = get(&name).unwrap_or_else(|| panic!("{name} is embedded"));
+            for found in named.captures_iter(&String::from_utf8_lossy(bytes)) {
+                let other = defined.insert(found[1].to_string(), name.clone());
+                assert!(other.is_none(), "{}: defined in {} and in {name}", &found[1], other.unwrap());
+            }
+        }
+        assert!(defined.len() > 100, "the names were found: {}", defined.len());
+    }
+
     #[test]
     fn the_page_uses_known_texts() {
         let english = keys("en");

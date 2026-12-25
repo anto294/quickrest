@@ -1053,8 +1053,8 @@ impl Engine {
                 self.drop_snapshot_lists(changed).await;
             }
             *lock(&op.params) = Value::Null;
-            lock(&self.active).remove(&op.id);
             self.record_interrupted(&op).await;
+            lock(&self.active).remove(&op.id);
             op.done.send_replace(true);
             return;
         }
@@ -1089,8 +1089,10 @@ impl Engine {
         if !changed.is_empty() {
             self.drop_snapshot_lists(changed).await;
         }
-        lock(&self.active).remove(&op.id);
+        // First written, then no longer under way: whoever does not find it among those that run
+        // finds in the history how it ended, and a stop waits for it to be there.
         self.record(&op).await;
+        lock(&self.active).remove(&op.id);
         if let Some(on_done) = lock(&self.on_done).as_ref() {
             on_done(&op);
         }

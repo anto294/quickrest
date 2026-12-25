@@ -52,13 +52,15 @@ the key into your password manager now*: it is shown once.
 **Storages → Add a storage**, choose the kind, fill in the form, then **Save and test**. A
 green dot means that it works; if it does not, the page says why.
 
-Only to try: choose **Local folder**, with `/srv/quickrest/repositories`.
+Only to try: choose **Local folder**, with `/srv/quickrest/repositories`. To rely on it, choose a
+place that does not break together with your files: another disk, a NAS, a cloud. When you make a
+plan, the page says if the two are on the same disk.
 
 ## 5. Make a plan, and the first backup
 
-**Plans → New plan → Home folders** (or another of the templates, if your files are elsewhere),
-then **Next** until the end: the defaults are good. **Save and back up now** makes the first
-backup. From now on it runs by itself every night.
+**Plans → New plan → Home folders** (or, if your files are elsewhere, write their folders in
+**What to back up**). The page counts how much they are, and the rest starts from good defaults:
+**Save and back up now** makes the first backup. From now on it runs by itself every night.
 
 ## 6. Save the recovery kit
 

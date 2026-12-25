@@ -52,7 +52,8 @@ Every **protected operation** waits for another admin's approval before it runs:
 1. Someone asks: they type their password (and code) as for any protected operation, and may
    say why ("Key rotation, ticket 1234"). The page says the request waits for another admin.
 2. The other admins are notified, and see it in **Approvals**: who asked, when, what exactly
-   (the request with its secrets masked) and why.
+   (the request with its secrets masked; of a change to a plan, also what goes and what comes, in
+   words) and why.
 3. One of them **Approves** (with their own password) or **Denies** (with a note shown to who
    asked). Nobody approves their own request.
 4. Who asked runs it, **once, within an hour, exactly as shown**: the approval is bound to the

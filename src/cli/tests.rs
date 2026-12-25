@@ -1996,7 +1996,7 @@ async fn a_plan_needs_the_key_of_the_backups() {
 async fn a_new_plan_is_the_pages() {
     let bench = Bench::new().await;
     let page = include_str!("../../web/views/editor.js");
-    let page = &page[page.find("function newPlanDocument()").unwrap()..];
+    let page = &page[page.find("function newPlanDocument(").unwrap()..];
     let page = &page[..page.find("\n}\n").unwrap()];
     let docs = format!("paths={}", bench.path("data/docs"));
     let made = bench.json(&["add-plan", "New", &docs, "--json"]).await["plan"].clone();

@@ -574,11 +574,13 @@ button.icon-only {
   justify-content: flex-start;
 }
 
+/* One pixel more than its place: a browser rounds where it draws it, and the last line of the
+   screen would let the words under it show. */
 .actions.sticky {
   position: sticky;
-  bottom: -1.2rem;
+  bottom: calc(-1.2rem - 1px);
   background: var(--surface);
-  padding: 0.8rem 0;
+  padding: 0.8rem 0 calc(0.8rem + 1px);
   border-top: 1px solid var(--border);
 }
 
@@ -2270,13 +2272,16 @@ details > summary {
   margin-top: 0.8rem;
 }
 
+/* As tall as the tallest month: eight dots and how many more there are. */
 .timeline-strip {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1fr;
   gap: 2px;
   align-items: end;
-  height: 72px;
+  align-content: end;
+  height: 82px;
+  padding-bottom: 3px;
   border-bottom: 1px solid var(--border);
 }
 
@@ -3070,26 +3075,6 @@ details > summary {
   min-width: 0;
 }
 
-/* A plan in one sentence, over its editor, written again at each change. */
-.plan-sentence {
-  display: flex;
-  align-items: flex-start;
-  gap: 0.5rem;
-  margin: 0 0 1rem;
-  padding: 0.6rem 0.8rem;
-  border-radius: var(--radius-small);
-  background: color-mix(in srgb, var(--accent) 8%, var(--surface-2));
-  border-inline-start: 3px solid var(--accent);
-}
-
-.plan-sentence .icon {
-  width: 1.1rem;
-  height: 1.1rem;
-  flex: none;
-  margin-top: 0.1rem;
-  color: var(--accent);
-}
-
 /* What a retention would do to the snapshots there are: a square each, those it removes
    struck out (not by color alone). */
 .actual {
@@ -3547,105 +3532,551 @@ button.tag:hover {
 /* ---------------------------
    Plan editor
    --------------------------- */
-.editor {
+/* As wide as its place, the page or the side panel: that decides how it is laid out. */
+.plan-editor {
+  container: plan-editor / inline-size;
+}
+
+.plan-editor > .banner {
+  margin-bottom: 1rem;
+}
+
+/* The list of the parts beside the one that is open; in a narrow place, one or the other. */
+.editor-grid {
   display: grid;
-  grid-template-columns: 210px 1fr;
+  grid-template-columns: minmax(0, 1fr);
   gap: 1rem;
   align-items: start;
 }
 
-.stepper {
+.plan-outline,
+.plan-part {
+  display: flex;
+  flex-direction: column;
+  gap: 1rem;
+  outline: none;
+}
+
+.outline-rows {
   list-style: none;
   margin: 0;
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 0.2rem;
-  counter-reset: step;
-  position: sticky;
-  top: 1rem;
+  gap: 0.35rem;
 }
 
-.stepper li {
-  counter-increment: step;
+/* A part in the list: whether it has what it needs, its name, what it is now. */
+button.outline-row {
+  width: 100%;
+  min-height: 0;
   display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 0.7rem;
+  padding: 0.5rem 0.7rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: none;
+  color: var(--text);
+  text-align: start;
+  white-space: normal;
+  font-weight: 400;
+}
+
+button.outline-row:hover {
+  background: var(--surface-2);
+}
+
+.outline-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.05rem;
+}
+
+.outline-name {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 0.6rem;
+  gap: 0.2rem 0.5rem;
+  font-size: 0.82rem;
   color: var(--muted);
 }
 
-.stepper li::before {
-  content: counter(step);
-  width: 1.6rem;
-  height: 1.6rem;
+.outline-now {
+  overflow-wrap: anywhere;
+}
+
+.outline-row > .icon {
+  flex: none;
+  align-self: center;
+  width: 1rem;
+  height: 1rem;
+  color: var(--muted);
+}
+
+.outline-mark {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  margin-top: 0.1rem;
   border-radius: 50%;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  font-size: 0.8rem;
-  font-weight: 700;
-  border: 2px solid var(--border);
-  flex: none;
-}
-
-.stepper li.done::before {
-  content: "✓";
+  font-size: 0.75rem;
+  font-weight: 800;
   background: var(--ok);
-  border-color: var(--ok);
-  color: #fff;
+  color: var(--surface);
 }
 
-.stepper li.missing::before {
-  content: "!";
+.outline-mark::before {
+  content: "✓";
+}
+
+/* What is still to choose: an empty ring, or a mark once a save was tried without it. */
+.outline-row.todo .outline-mark {
+  background: none;
+  border: 2px solid var(--accent);
+}
+
+.outline-row.todo .outline-mark::before {
+  content: "";
+}
+
+.outline-row.todo .outline-now {
+  color: color-mix(in srgb, var(--accent) 80%, var(--text));
+}
+
+.outline-row.missing .outline-mark {
   border-color: var(--warn);
   color: var(--warn-text);
 }
 
-.stepper li.on::before {
-  border-color: var(--accent);
-  color: var(--accent);
+.outline-row.missing .outline-mark::before {
+  content: "!";
 }
 
-.stepper li button.link {
-  color: inherit;
-  font-weight: 600;
+.outline-row.missing .outline-now {
+  color: var(--warn-text);
 }
 
-.stepper li.on button.link {
-  color: var(--text);
+/* It has what it needs, and something to think about. */
+.outline-row.warned .outline-mark {
+  background: none;
+  border: 2px solid var(--warn);
+  color: var(--warn-text);
 }
 
-/* Back, where one is, next: at the foot of the screen while the step scrolls. */
-.step-actions {
+.outline-row.warned .outline-mark::before {
+  content: "!";
+}
+
+/* The buttons: at the foot of the screen while what is over them scrolls. */
+.editor-foot {
   position: sticky;
   bottom: 0;
   z-index: 3;
-  margin: 0 -1.4rem -1.25rem;
+  margin: auto -1.4rem -1.25rem;
   padding: 0.8rem 1.4rem;
-  background: color-mix(in srgb, var(--surface) 92%, transparent);
-  backdrop-filter: blur(6px);
+  background: var(--surface);
   border-top: 1px solid var(--border);
   border-end-start-radius: var(--radius);
   border-end-end-radius: var(--radius);
 }
 
-/* On a phone the foot is one line: the rail above says which step it is. */
-@media (max-width: 640px) {
-  .step-actions {
-    flex-wrap: nowrap;
+.plan-outline .editor-foot > button {
+  flex: 1 1 auto;
+  padding-inline: 0.7rem;
+}
+
+/* No room for both: the list, or the part that is open with a way back to the list. */
+@container plan-editor (max-width: 679.98px) {
+  .editor-grid[data-at="list"] > .plan-part,
+  .editor-grid[data-at="part"] > .plan-outline {
+    display: none;
   }
 
-  .step-actions > .muted {
+  /* Two buttons on a line, the longest names too; on two lines rather than out of the screen. */
+  .plan-part .editor-foot {
+    column-gap: 0.4rem;
+  }
+
+  .plan-part .editor-foot > button {
+    padding-inline: 0.5rem;
+    font-size: 0.85rem;
+  }
+
+  .editor-foot > .to-list {
+    margin-inline-end: auto;
+  }
+}
+
+/* Side by side: the list stays in sight while the part scrolls, its buttons too on a low
+   screen (what is over it, the page's title, is as high as 7rem), and says which part is open. */
+@container plan-editor (min-width: 680px) {
+  .editor-grid {
+    grid-template-columns: minmax(15rem, 22rem) minmax(0, 1fr);
+  }
+
+  .plan-outline {
+    position: sticky;
+    top: 1rem;
+    max-height: calc(100dvh - 7.75rem);
+    overflow-y: auto;
+    padding-inline: 1rem;
+  }
+
+  .plan-outline .editor-foot {
+    bottom: -1.25rem;
+    margin-inline: -1rem;
+    padding-inline: 1rem;
+  }
+
+  .outline-row[aria-current] {
+    border-color: var(--accent);
+    background: var(--surface-2);
+  }
+
+  .editor-foot .to-list,
+  .editor-foot .save-here,
+  .plan-part > .error,
+  .plan-part.last .editor-foot,
+  .plan-editor.saved .plan-part .editor-foot {
     display: none;
   }
 }
 
-.step-body {
+.part-body {
+  container: part-body / inline-size;
+}
+
+/* The storages to choose one from, each with what one chooses by. */
+.storage-choice {
   display: flex;
   flex-direction: column;
-  gap: 1rem;
-  outline: none;
-  margin-bottom: 1rem;
+  gap: 0.5rem;
+}
+
+.storage-option {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0.7rem;
+  padding: 0.6rem 0.8rem;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  cursor: pointer;
+}
+
+.storage-option:hover {
+  background: var(--surface-2);
+}
+
+.storage-option:has(input:checked) {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+.storage-option:has(input:focus-visible) {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* Many of them scroll; the ring of the one in use is inside it, or it would be cut. */
+.storage-choice.many {
+  max-height: 24rem;
+  overflow-y: auto;
+}
+
+.storage-choice.many > .storage-option:has(input:focus-visible) {
+  outline-offset: -3px;
+}
+
+.storage-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.2rem;
+  overflow-wrap: anywhere;
+}
+
+.storage-title {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.storage-facts,
+.storage-room {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.2rem 0.6rem;
+}
+
+.storage-room .meter {
+  flex: 0 1 9rem;
+}
+
+/* With little room, the figure comes beside a short bar and the tile is a small one. */
+@container part-body (max-width: 420px) {
+  .storage-option {
+    gap: 0.6rem;
+    padding: 0.55rem 0.65rem;
+  }
+
+  .storage-option .monogram {
+    width: 2rem;
+    height: 2rem;
+    font-size: 0.8rem;
+  }
+
+  .storage-room .meter {
+    flex-basis: 4rem;
+  }
+}
+
+/* The marks of the 3-2-1 rule: a ring that fills. */
+.rule {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem 1rem;
+  font-size: 0.85rem;
+  font-weight: 600;
+}
+
+.rule-mark {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.rule-mark::before {
+  content: "";
+  flex: none;
+  width: 1.2rem;
+  height: 1.2rem;
+  border: 2px solid var(--muted);
+  border-radius: 50%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: var(--muted);
+}
+
+.rule-mark.met::before {
+  content: "✓";
+  border-color: transparent;
+  background: var(--ok);
+  color: var(--surface);
+}
+
+.rule-mark.unsure::before {
+  content: "?";
+}
+
+/* Where there is little room, the kinds of source share it on one line; on two with less still. */
+@container part-body (max-width: 420px) {
+  .segmented.fill {
+    display: flex;
+  }
+
+  .segmented.fill button {
+    flex: 1 1 auto;
+    padding-inline: 0.25rem;
+    font-size: 0.8rem;
+  }
+}
+
+/* In the side panel the editor is the panel: no card in it, and its buttons at the foot. */
+.panel .plan-editor {
+  display: flex;
+  flex-direction: column;
+}
+
+.panel .editor-grid {
+  flex: 1;
+  align-items: stretch;
+}
+
+.panel .plan-outline,
+.panel .plan-part {
+  border: 0;
+  padding: 0;
+  border-radius: 0;
+  box-shadow: none;
+}
+
+.panel .editor-foot,
+.panel .plan-outline .editor-foot {
+  bottom: calc(-1.2rem - 1px);
+  margin: auto 0 calc(-1.2rem - 1px);
+  padding: 0.8rem 0 calc(0.8rem + 1px);
+  border-radius: 0;
+}
+
+/* Room for the ring of what is in use, which a box that scrolls would cut. */
+@container plan-editor (min-width: 680px) {
+  .panel .editor-grid {
+    align-items: start;
+  }
+
+  .panel .plan-outline {
+    top: 0;
+    max-height: calc(100dvh - 6.5rem);
+    margin: -4px;
+    padding: 4px;
+  }
+
+  .panel .plan-outline .editor-foot {
+    bottom: -4px;
+    margin: 0;
+    padding-bottom: 0.4rem;
+  }
+}
+
+/* What changes in a plan: the name of each, what goes and what comes, what follows from it. */
+.changes {
+  display: flex;
+  flex-direction: column;
+}
+
+.changes > li {
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--border);
+}
+
+.changes > li:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.changes p {
+  margin: 0;
+}
+
+.change {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.1rem 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.change > * {
+  min-width: 0;
+}
+
+.change del {
+  color: var(--muted);
+}
+
+.change ins {
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.change .icon {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  color: var(--muted);
+}
+
+.changes-link {
+  align-self: flex-start;
+}
+
+/* How much the folders chosen are: a line each, then all of them. */
+.folder-count {
+  display: flex;
+  flex-direction: column;
+  gap: 0.5rem;
+  padding: 0.75rem 0.9rem;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-small);
+}
+
+.folder-count button {
+  max-width: 100%;
+  white-space: normal;
+  text-align: start;
+}
+
+.count-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 0.1rem 1rem;
+}
+
+.count-row > :first-child {
+  overflow-wrap: anywhere;
+}
+
+.count-row:not(.total) > :last-child {
+  color: var(--muted);
+}
+
+.count-row.total:not(:first-child) {
+  padding-top: 0.5rem;
+  border-top: 1px solid var(--border);
+}
+
+.count-row.total > :last-child {
+  font-weight: 600;
+}
+
+/* A line that waits for its answer, as a button that works. */
+.counting::before {
+  content: "";
+  display: inline-block;
+  width: 0.8em;
+  height: 0.8em;
+  margin-inline-end: 0.5em;
+  vertical-align: -0.05em;
+  border-radius: 50%;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  animation: spin 0.7s linear infinite;
+}
+
+.chip .icon {
+  width: 0.95em;
+  height: 0.95em;
+}
+
+/* A choice this machine does not allow: it can be asked why, not made. */
+.chip[aria-disabled="true"] {
+  opacity: 0.55;
+}
+
+.chip-size {
+  margin-inline-start: 0.4rem;
+  font-weight: 500;
+}
+
+.chip:not(.on) .chip-size {
+  color: var(--muted);
+}
+
+/* What is set in a folded part, in the place of what it is for. */
+.more-now {
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
 }
 
 /* ---------------------------
@@ -3714,15 +4145,6 @@ button.tag:hover {
   margin-left: 1.1rem;
   border-left: 1px solid var(--border);
   padding-left: 0.3rem;
-}
-
-.stack.tight {
-  gap: 0.4rem;
-}
-
-.stack.tight h4 {
-  margin: 0.3rem 0 0;
-  font-size: 0.85rem;
 }
 
 details.more {
@@ -4637,6 +5059,11 @@ button.event.failed {
   transition: transform 0.2s ease;
 }
 
+/* With room for a list and what it opens, where the screen has it. */
+.panel.wide {
+  width: min(1080px, 100%);
+}
+
 .panel.open {
   transform: none;
 }
@@ -4905,24 +5332,6 @@ body.login-page {
 
   .plan-actions {
     grid-column: 1 / -1;
-  }
-
-  .editor {
-    grid-template-columns: 1fr;
-  }
-
-  .stepper {
-    position: static;
-    flex-direction: row;
-    overflow-x: auto;
-  }
-
-  .stepper li button.link {
-    display: none;
-  }
-
-  .stepper li.on button.link {
-    display: inline-flex;
   }
 
   .plan-row {
@@ -5269,24 +5678,8 @@ body.login-page {
 }
 
 /* ---------------------------
-   New plan: the templates to start from
+   A choice of a few cards: how much the page shows
    --------------------------- */
-.templates {
-  display: flex;
-  flex-direction: column;
-  gap: 0.6rem;
-  padding-bottom: 1rem;
-  margin-bottom: 0.4rem;
-  border-bottom: 1px solid var(--border);
-}
-
-.templates-title {
-  font-size: 0.85rem;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--muted);
-}
-
 .template-list {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(min(11rem, 100%), 1fr));
@@ -5380,6 +5773,7 @@ body.login-page {
 }
 
 .meter {
+  display: block;
   height: 0.5rem;
   border-radius: 999px;
   background: var(--surface-2);

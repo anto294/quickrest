@@ -16,8 +16,21 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - What the page asks the password again for, from the terminal too, with the password of an admin asked there: `quickrest delete-snapshots`, `unpin`, `restore --in-place`, `key`, `change-key`, `recovery-kit`, `config restore`, `config delete-copy`, `config seal`, `config import`, `maintain`, `install-update`; and keeping fewer snapshots with `change-plan`. The second factor, the roles and the four eyes of that person hold. `quickrest restic PLAN COMMAND` is the console of the page. See [With the password of an admin](docs/reference/cli.md#with-the-password-of-an-admin).
 - People and tokens from the terminal: `quickrest people`, `add-person`, `change-person`, `delete-person`, `tokens`, `add-token`, `delete-token`, and with four eyes on `approvals`, `approve` and `deny`. A password or a token made there is shown once.
 - `quickrest folders` looks into a storage, `quickrest repository` at a repository that is there already, and says how to make a plan of it; `quickrest adopt` makes its snapshots the plan's. `quickrest check-update` asks for the latest release, `quickrest delete-operations` clears the history.
+- `POST /api/v1/plans/dry-run` can say how much some patterns match without leaving them out (`apart`), for each combination of the groups it is given: what leaving out any of them would save, in one count. See [API](docs/reference/api.md#plans).
+- **What a change to a plan leaves behind is said before it is saved.** A plan moved to another storage started from zero there, and its snapshots were no longer shown, without a word: only the terminal said where they were. The page now shows such a change with what comes of it, and waits for a yes; so it does with folders no longer backed up, a copy taken away, a schedule, the checks or the restore tests turned off. Whoever approves a change with four eyes on reads the same list. See [Change a plan](docs/guide/plans.md#change-a-plan).
+- **A backup on the disk of its own files is said, before it is saved.** A disk that breaks takes both, and nothing told such a plan from the others. The editor of a plan now marks the storages on the same disk as the folders, on the same RAID or pool, or on the server that the folders are a share of, and warns while no copy is elsewhere. It never refuses. See [A backup on the disk of its files](docs/guide/plans.md#a-backup-on-the-disk-of-its-files).
+- The storages to choose from in a plan say what helps to choose: whether each works, how much is free, whether it is off this machine, append-only, plugged in; with many of them, one is found by its name. The page says when what was counted may not fit. Over the copies, three marks say how far the plan is from the 3-2-1 rule. See [Where](docs/guide/plans.md#where-storage-folder-key).
+- `POST /api/v1/plans/same-disk` says what the files of a plan share with each storage, and the configuration whether each storage is off this machine (`offsite`). See [API](docs/reference/api.md#plans).
+- **Duplicate** makes a new plan with the choices of another one, from its page or from the list: ten plans alike no longer take ten times the same clicks. The snapshots, the keys, the monitoring address and the password of a database stay with the first. See [Duplicate a plan](docs/guide/plans.md#duplicate-a-plan).
+- A new plan says by itself how much its folders are, and how much of it are caches, downloaded packages, trash and the like: each click on what to leave out says at once what is left. It took a button at the bottom of the page.
 - `quickrest test PLAN --create` makes the repository of a plan when there is none there, as the button of the page does: one whose server was off when the plan was made, for example.
 - A file or a folder downloaded from a backup is written in the audit log: who took it, from where, which snapshot and which path. It is so in the page, through the API and with `quickrest cat`; until now a download left no trace. Everyone who can log in reads the log, and so the names of those files. See [Audit log](docs/guide/monitoring.md#audit-log).
+
+### Changed
+
+- **The plan editor is the list of the plan's parts, each with what it is now, and one part open beside it**, in place of the steps of a new plan and of the tabs of a saved one. A new plan can be saved as soon as it says what to back up and where: the rest starts from good defaults, and **Next** still leads through the parts. On a phone the folders to back up are on the first screen (they came after a screen and a half of other choices), and the whole plan fits in one. See [Plans](docs/guide/plans.md#create-a-plan).
+- The folder of a copy follows the name of a new plan, as the folder of the plan does, until it is written: it stayed as it was when the copy was added.
+- The name of a new plan is proposed from what it backs up, until one is written. A template (**Start from**) adds its folders and what it leaves out to what is there, a second click takes them away, and more than one can be chosen.
 
 ### Fixed
 
@@ -25,6 +38,16 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - A plan that could not be saved any more, because its hook was gone or its folder no longer in `BACKUP_ROOTS`, could not be paused either: it went on failing every night, and **Pause** answered with what was wrong with it.
 - In WebKit, the engine of Safari, the cursor of the login page went back to **Username** a moment after the page was ready, when it was reached from another page of the same tab. The first setup started from the username and not from its code, and a program that filled the form in at that moment wrote the password into the username's field. The page now puts the cursor in its place at once, and leaves it where it is put.
 - The page of the documentation on [configuration as code](docs/admin/config-as-code.md) said that a field left out of the file is as in the page's form. The schedules are not: without `schedule` a plan runs only when somebody runs it, and without `prune_schedule` and `check_schedule` its repository is never pruned nor checked. The example there left these two out. `quickrest config export` shows what each plan of yours has.
+- The name typed for a new plan, and the folders, were lost when a template was chosen after them.
+- In the editor of a plan, the folded parts of **Advanced** and the filters did not say that something was set in them: tags, commands, outside monitoring were found only by opening each one.
+- **New plan on it**, after a storage is added, made a plan on the first storage of the list, not on that one.
+- The count of what a backup would take counted twice the files of a folder that is inside another one of the plan, in the page and with `quickrest dry-run`.
+- A folder that is not allowed, or an exclusion that is not valid, is named in its error: with many of them in the list, one had to guess.
+- The compliance report, in the page and with `quickrest report`, said that a copy in a folder that is a share of a NAS was not off this machine, and that one on a REST server of this very machine was.
+- After a backup, the page of its plan could go on saying **No backup yet**, or the backup before, until something else happened: on a busy machine the service told the backup as over an instant before it had written it down.
+- The bell never said how an operation ended, and a screen reader did not hear it: of a backup it kept only that it was queued.
+- In the drawing of a retention, the dots of the snapshots kept ran under its line, over the dates.
+- In Chrome, the words of a side panel showed for a line under its buttons, at the foot of the screen.
 
 ## [0.3.12] - 2026-12-24
 

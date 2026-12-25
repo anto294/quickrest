@@ -296,6 +296,21 @@ function denyDialog(a, redraw) {
   note.focus();
 }
 
+// What a request to save a plan changes in it, in lines, as the editor says it before saving;
+// null for another request, and for one whose document is not what a plan's is. What is sent
+// can always be read whole.
+function approvalChanges(a) {
+  const [, id] = /^\/api\/v1\/plans\/([a-z0-9]{8})$/.exec(a.path.split("?")[0]) || [];
+  const plan = a.method === "PUT" && a.body ? planOf(id) : null;
+  if (!plan) return null;
+  try {
+    const changes = planChanges(plan, { ...plan, ...a.body });
+    return changes.length ? changeLines(changes) : null;
+  } catch {
+    return null;
+  }
+}
+
 // One request waiting: what, who and when, why, what is sent; the buttons one may use.
 function approvalCard(a, redraw) {
   const actions = a.mine
@@ -315,6 +330,7 @@ function approvalCard(a, redraw) {
       el("div", { class: "inline-fields" }, ...actions)),
     el("p", { class: "muted small", text: t("approval.asked_by", { who: a.asked_by, when: relative(a.asked_at) }) }),
     a.reason ? el("blockquote", { class: "approval-reason", text: a.reason }) : null,
+    approvalChanges(a),
     el("details", {}, el("summary", { text: t("approval.what_is_sent") }),
       el("p", { class: "mono small", text: `${a.method} ${a.path}` }), sent,
       el("p", { class: "muted small mono", text: `SHA-256 ${a.body_sha256}` })));

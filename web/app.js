@@ -489,12 +489,18 @@ async function refresh() {
   else await render();
 }
 
-// The operations that were queued or running before and have ended now: each said to a
-// screen reader and kept under the bell ("Backup · Documents: Success").
-function tellEnded(before) {
-  const was = new Map(before);
-  for (const op of (STATE.status && STATE.status.operations) || []) {
-    if (!["queued", "running"].includes(was.get(op.id)) || ["queued", "running"].includes(op.status)) continue;
+// The operations that were queued or running before and are over now: each said to a screen
+// reader and kept under the bell ("Backup · Documents: Success"). The status has only what is
+// under way, so how they ended is read from the history, all of them at once.
+async function tellEnded(before) {
+  const waiting = (status) => ["queued", "running"].includes(status);
+  const under = ((STATE.status && STATE.status.operations) || []).filter((op) => waiting(op.status)).map((op) => op.id);
+  const over = before.filter(([id, status]) => waiting(status) && !under.includes(id)).map(([id]) => id);
+  if (!over.length) return;
+  const answer = await api("GET", "/api/v1/operations?limit=100");
+  if (!answer.ok || !Array.isArray(answer.data)) return;
+  // The history has the newest first: they are told in the order they were asked for.
+  for (const op of answer.data.filter((one) => over.includes(one.id) && !waiting(one.status)).reverse()) {
     const text = `${t(`kind.${op.kind}`)} · ${op.plan ? planName(op.plan) : repoName(op.repo)}: ${t(`status.${op.status}`)}`;
     announce(text);
     remember(text, { success: "ok", warning: "warning", failed: "error" }[op.status] || "info", [t("action.open"), () => showOperation(op.id)]);

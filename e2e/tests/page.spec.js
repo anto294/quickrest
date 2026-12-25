@@ -120,6 +120,41 @@ function placeholders(page) {
   return page.evaluate(() => document.body.innerText.match(/\{[a-z_]+\}/g) || []);
 }
 
+/** The list of the parts of the plan editor, which a phone shows in place of the one that is open. */
+async function openList(editor) {
+  await expect(editor.locator(".editor-grid")).toBeVisible();
+  const back = editor.getByRole("button", { name: "The plan", exact: true });
+  if (await back.isVisible()) await back.click();
+}
+
+/** Open a part of the plan editor from the list of them. A page that has just come fades in, and
+ * a click on it in that moment is lost: it is made again, as a person does. */
+async function openPart(editor, name) {
+  await openList(editor);
+  await expect(async () => {
+    await editor.getByRole("button", { name: new RegExp(`^${name}\\b`) }).click({ timeout: 5000 });
+    await expect(editor.getByRole("heading", { name, level: 2, exact: true })).toBeVisible({ timeout: 2000 });
+  }).toPass();
+}
+
+/** What the list of the plan editor says of its parts: { What: "…", Where: "…" }. */
+function outline(page) {
+  return page.locator(".outline-row").evaluateAll((rows) => Object.fromEntries(rows.map((row) => [
+    row.querySelector(".outline-name").firstChild.textContent,
+    [...row.querySelectorAll(".outline-now, small:not([hidden]), .badge:not([hidden])")].map((node) => node.textContent).join(" | ").replace(/\s/g, " "),
+  ])));
+}
+
+/** Leave a form half written for another page, as a person does: the page asks first, and goes
+ * there once its question is answered. */
+async function leaveHalfWritten(page, address) {
+  await page.goto(address);
+  const question = page.getByRole("dialog", { name: "Discard the changes?" });
+  await question.getByRole("button", { name: "Discard" }).click();
+  await expect(question).toBeHidden();
+  await expect(page).toHaveURL(new RegExp(`${address}$`));
+}
+
 /** Open the page of the plan the "flow" tests made. */
 async function openPlan(page) {
   await page.goto("/#/plans");
@@ -252,8 +287,7 @@ test("a REST server's address with too many folders is said where the plan is wr
   await folder.fill("home/docs");
   await expect(notice).toBeVisible();
   // A local folder may be as deep as one likes.
-  const storage = editor.getByLabel("Storage", { exact: true }).first();
-  await storage.selectOption(await storage.locator("option", { hasText: "Local folder" }).getAttribute("value"));
+  await editor.getByRole("radio", { name: "Local folder", exact: true }).check();
   await expect(notice).toBeHidden();
 });
 
@@ -275,7 +309,7 @@ test("a repository that answers at an address with many folders gets no warning"
   await page.getByText("Documents", { exact: true }).first().click();
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const editor = page.locator("#panel");
-  await editor.getByRole("tab", { name: "Where" }).click();
+  await openPart(editor, "Where");
   const folder = editor.getByLabel("Folder in the storage").first();
   await expect(folder).toHaveValue("home/docs");
   await expect(notice).toHaveCount(0);
@@ -1058,6 +1092,31 @@ test("what changes under a dialog is drawn once the dialog is closed", async ({ 
   await expect(rows).toHaveCount(1);
 });
 
+test("how an operation ended is told under the bell, and to a screen reader", async ({ page }) => {
+  // The status, as the core gives it, has only what is under way: one that ends is no longer in it.
+  const elsewhere = await operationElsewhere(page);
+  const ended = [];
+  await page.route("**/api/v1/operations?*", async (route) => {
+    const response = await route.fetch();
+    const json = await response.json();
+    if (Array.isArray(json)) json.unshift(...ended);
+    return route.fulfill({ response, json });
+  });
+  await logIn(page);
+  await page.goto("/#/plans");
+  const messages = page.locator("#messages");
+  elsewhere.running = true;
+  await twoStatuses(page);
+  await expect(messages.locator("li")).toHaveCount(0);
+  ended.push({ id: 999999, kind: "check", plan: null, repo: "other", status: "failed", queued: 1, started: 1, ended: 2, summary: null, error: "damaged", error_code: null });
+  elsewhere.running = false;
+  await expect(messages).toContainText("Check · other: Failed");
+  await expect(page.locator("[aria-live=polite]").filter({ hasText: "Check · other: Failed" })).toBeAttached();
+  // Told once.
+  await twoStatuses(page);
+  await expect(messages.locator("li")).toHaveCount(1);
+});
+
 test("a menu shows over the page's messages, and stays until it is closed", async ({ page }) => {
   const elsewhere = await operationElsewhere(page);
   await logIn(page);
@@ -1392,7 +1451,7 @@ test("a page left open does not undo what was changed elsewhere", async ({ page 
     now = await changeElsewhere(page, ofPlan, plan, { excludes: ["*.iso", "*.img"] });
     await panel.locator('[data-field="name"] input').fill("Documents of the old page");
     await panel.getByRole("button", { name: "Save", exact: true }).click();
-    await expect(panel.locator(".error").filter({ hasText: "Changed elsewhere" })).toBeVisible();
+    await expect(panel.getByRole("alert").filter({ hasText: "Changed elsewhere" })).toBeVisible();
     expect(await now()).toMatchObject({ name: "Documents", excludes: ["*.iso", "*.img"] });
     await panel.getByRole("button", { name: "Close" }).click();
     await page.locator("#dialog").getByRole("button", { name: "Discard" }).click();
@@ -1670,8 +1729,8 @@ test("a session that ends while something is written keeps it, and goes on after
   });
   await logIn(page);
   await page.goto("/#/plans/new");
-  const name = page.locator('[data-field="name"] input');
-  await name.fill("Half written");
+  const folders = page.getByLabel("What to back up");
+  await folders.fill("/srv/half-written");
   await page.context().clearCookies();
   const band = page.getByText(/^Your session is over/);
   await expect(band).toBeVisible();
@@ -1683,7 +1742,7 @@ test("a session that ends while something is written keeps it, and goes on after
   await page.request.post("/api/v1/login", { headers: { "X-Requested-With": "fetch" }, data: { username: "e2e", password: "e2e-password-123" } });
   await expect(page.locator("#toasts").getByText("You are logged in again")).toBeVisible();
   await expect(band).toHaveCount(0);
-  await expect(name).toHaveValue("Half written");
+  await expect(folders).toHaveValue("/srv/half-written");
   expect(asked).toBe(0);
   // With nothing written, the login comes by itself, as before.
   await page.evaluate(() => {
@@ -1799,32 +1858,42 @@ test("a request approved and not run yet can still be withdrawn, and its wait en
   await expect(dialog.getByRole("alert").filter({ hasText: "withdrawn" })).toBeVisible();
 });
 
-test("a new plan refused once still says what a step misses", async ({ page }) => {
+test("a new plan refused once still says what a part misses", async ({ page }) => {
   await page.route("**/api/v1/plans", (route) => (route.request().method() === "POST"
-    ? route.fulfill({ status: 400, json: { error: "invalid_document", problems: [{ field: "name", code: "required", params: {} }] } })
+    ? route.fulfill({ status: 400, json: { error: "invalid_config", problems: [{ field: "path", code: "repo_path_invalid", params: {} }] } })
     : route.fallback()));
   await logIn(page);
   await page.goto("/#/plans/new");
-  const name = page.locator('[data-field="name"] input');
-  await name.fill("Refused");
-  await page.locator('[data-field="paths"] textarea').fill("/srv/e2e");
-  const next = page.getByRole("button", { name: "Next" });
-  const save = page.getByRole("button", { name: "Save", exact: true });
+  const view = page.locator("#view");
+  const folders = page.getByLabel("What to back up");
+  const place = page.getByLabel("Folder in the storage");
   const missing = page.getByRole("alert").filter({ hasText: "Fill in what is marked before going on." });
-  await next.click();
-  await page.locator('[data-field="path"] input').fill("refused");
-  while (!(await save.isVisible())) await next.click();
+  const save = page.getByRole("button", { name: "Save", exact: true });
+  // Saved with nothing in it: the part that misses something opens, and says it by the field.
+  await openList(view);
   await save.click();
-  // Back on the step of the problem; what is missing there is said again at the next try.
-  await expect(name).toBeVisible();
-  await name.fill("");
-  await next.click();
+  await expect(folders).toBeVisible();
   await expect(missing).toBeVisible();
-  await name.fill("Refused");
-  await next.click();
-  await page.locator('[data-field="path"] input').fill("");
-  await next.click();
+  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Tick at least one folder or file.");
+  await folders.fill(path.join(root, "data", "docs"));
+  await page.getByRole("button", { name: "Next: Where" }).click();
+  await expect(missing).toHaveCount(0);
+  await expect(place).toHaveValue("Docs");
+  await openList(view);
+  await save.click();
+  // Refused by the core: the part of the problem, with its words; what is missing there is said
+  // again at the next try.
+  await expect(place).toBeVisible();
+  await expect(page.locator('[data-field="path"] .field-error')).not.toBeEmpty();
+  await place.fill("");
+  await page.getByRole("button", { name: "Next: When" }).click();
   await expect(missing).toBeVisible();
+  await expect(place).toBeVisible();
+  await openList(view);
+  await save.click();
+  await expect(missing).toBeVisible();
+  await expect(place).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
 });
 
 test("a request that waits for another admin stays in sight when its dialog closes", async ({ page }) => {
@@ -2014,6 +2083,885 @@ test("one snapshot that waits to be deleted is not told as many", async ({ page 
   await expect(page.locator('[data-field="delete_delay"] option:checked')).toHaveText("1 day");
 });
 
+test("a new plan is saved as soon as it says what to back up, and nothing written is lost to a template", async ({ page }) => {
+  // The templates' folders are allowed here, and the server saves nothing.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/home", "/etc", "/srv", path.join(root, "data")];
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const folders = page.getByLabel("What to back up");
+  const name = page.locator('[data-field="name"] input');
+  const start = view.getByRole("group", { name: "Start from" });
+  await expect(folders).toBeVisible();
+  // The folders come first: no scrolling to them, on a phone either.
+  expect((await folders.boundingBox()).y).toBeLessThan(400);
+  expect(await outline(page)).toMatchObject({ What: "Choose what to back up", When: "Every day at 03:00 AM", Advanced: "The defaults" });
+  await folders.fill("/srv/photos");
+  await expect(name).toHaveValue("Photos");
+  // A template beside what is written, then another; each one goes as it came.
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/srv/photos\n/home");
+  await expect(name).toHaveValue("Photos and home");
+  await expect.poll(() => outline(page)).toMatchObject({ What: "/srv/photos, /home | 4 exclusions", Where: "Local folder / Photos-and-home | No copy elsewhere", When: "Every day at 02:00 AM" });
+  await start.getByRole("button", { name: "Server settings" }).click();
+  await expect(folders).toHaveValue("/srv/photos\n/home\n/etc");
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(folders).toHaveValue("/srv/photos\n/etc");
+  await expect.poll(() => outline(page)).toMatchObject({ What: "/srv/photos, /etc", When: "Every day at 02:30 AM", Retention: "7 daily · 4 weekly · 12 monthly · 3 yearly" });
+  // One that this machine may not back up says why, and changes nothing.
+  await start.getByRole("button", { name: "Docker volumes" }).click({ force: true });
+  await expect(view.getByText("Docker volumes: Needs /var/lib/docker/volumes in BACKUP_ROOTS.")).toBeVisible();
+  await expect(folders).toHaveValue("/srv/photos\n/etc");
+  // A name, a schedule somebody chose: no template touches them any more. Emptied to write
+  // another one, the name stays empty; left empty, it is proposed again.
+  await openList(view);
+  await name.fill("");
+  await page.waitForTimeout(200);
+  await expect(name).toHaveValue("");
+  await name.press("Tab");
+  await expect(name).toHaveValue("Photos and etc");
+  await name.fill("The family archive");
+  await openPart(view, "When");
+  await view.getByRole("radio", { name: "Every week" }).click();
+  await openPart(view, "What");
+  await start.getByRole("button", { name: "Home folders" }).click();
+  await expect(name).toHaveValue("The family archive");
+  await expect.poll(() => outline(page)).toMatchObject({ Where: "Local folder / The-family-archive | No copy elsewhere", When: /^Every Monday/ });
+  expect(await overflows(page)).toEqual([]);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({ name: "The family archive", path: "The-family-archive", paths: ["/srv/photos", "/etc", "/home"], schedule: "0 3 * * 1", retention: { keep_yearly: 0 } });
+  expect(Object.keys(sent[0]).filter((key) => ["named", "proposed", "brought", "from_storage"].includes(key))).toEqual([]);
+});
+
+test("the folders chosen are counted once, and each click on what is left out says what is left", async ({ page }) => {
+  const asked = [];
+  let answer = null;
+  await page.route("**/api/v1/plans/dry-run", (route) => {
+    asked.push(route.request().postDataJSON());
+    return route.fulfill(answer);
+  });
+  const GIB = 1024 ** 3;
+  const folder = (at, files, size, apart = []) => ({ path: at, files, dirs: 1, others: 0, bytes: size * GIB, apart: apart.map(([names, n, big]) => ({ names, files: n, bytes: big * GIB })) });
+  // A cache inside downloaded packages is of both: leaving out one of them takes it away, both once.
+  answer = { json: { files: 110, dirs: 2, others: 0, bytes: 30 * GIB, missing: ["/srv/gone"], errors: 0, unreadable: [], truncated: false,
+    folders: [folder("/srv/a", 100, 20, [[["caches"], 10, 4], [["caches", "packages"], 5, 2], [["packages"], 20, 6]]), folder("/srv/b", 10, 10)] } };
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  const box = page.locator(".folder-count");
+  await expect(folders).toBeVisible();
+  await expect(box).toBeHidden();
+  await folders.fill("/srv/a\n/srv/b\n/srv/gone");
+  await expect(box).toContainText("Counting the files…");
+  await expect(box.locator(".total")).toHaveText("A backup would take110 files, 30 GiB");
+  await expect(box.locator(".count-row")).toHaveText(["/srv/a100 files, 20 GiB", "/srv/b10 files, 10 GiB", /^A backup would take/]);
+  await expect(box.locator(".banner")).toContainText("/srv/gone");
+  const chip = (name) => page.getByRole("button", { name, exact: false }).and(page.locator(".chip"));
+  await expect(chip("Caches")).toHaveText("Caches6 GiB");
+  await expect(chip("Downloaded packages")).toHaveText("Downloaded packages8 GiB");
+  await expect(chip("Trash")).toHaveText("Trash");
+  // Each click only sums again: nothing more is asked.
+  await chip("Caches").click();
+  await expect(box.locator(".total")).toHaveText("A backup would take95 files, 24 GiB");
+  await chip("Downloaded packages").click();
+  await expect(box.locator(".total")).toHaveText("A backup would take75 files, 18 GiB");
+  await chip("Caches").click();
+  await expect(box.locator(".total")).toHaveText("A backup would take85 files, 22 GiB");
+  await expect.poll(async () => (await outline(page)).What).toBe("/srv/a, /srv/b and 1 more | 85 files, 22 GiB · 6 exclusions");
+  await page.waitForTimeout(1500);
+  expect(asked).toHaveLength(1);
+  expect(asked[0]).toMatchObject({ paths: ["/srv/a", "/srv/b", "/srv/gone"], excludes: [] });
+  expect(Object.keys(asked[0].apart)).toEqual(["caches", "packages", "trash", "temporary", "desktop"]);
+  expect(await overflows(page)).toEqual([]);
+  // A pattern of one's own changes the question; one that takes others back wants all of them.
+  await page.locator("summary", { hasText: "Filters" }).click();
+  const patterns = page.getByLabel("Leave out, by pattern", { exact: true });
+  await patterns.fill(`${await patterns.inputValue()}\n*.iso`);
+  await expect.poll(() => asked.length).toBe(2);
+  expect(asked[1]).toMatchObject({ excludes: ["*.iso"] });
+  await patterns.fill(`${await patterns.inputValue()}\n!keep.iso`);
+  await expect.poll(() => asked.length).toBe(3);
+  expect(asked[2].excludes).toHaveLength(8);
+  expect(asked[2].apart).toBeUndefined();
+  // What is wrong with a folder is said under the folders, and which one it is.
+  answer = { status: 400, json: { error: "invalid_config", problems: [{ field: "paths", code: "path_outside_roots", params: { path: "/opt/x" } }] } };
+  await folders.fill("/srv/a\n/opt/x");
+  await expect(page.locator('[data-field="paths"] .field-error')).toHaveText("Outside the allowed folders. (/opt/x)");
+  await expect(box).toBeHidden();
+});
+
+test("a count that is no longer waited for is given up, and one can be stopped", async ({ page }) => {
+  // The server never answers: what is given up shows as a request that failed.
+  const given = [];
+  let asked = 0;
+  page.on("requestfailed", (request) => request.url().endsWith("/dry-run") && given.push(request.postDataJSON().paths));
+  await page.route("**/api/v1/plans/dry-run", () => {
+    asked += 1;
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  const box = page.locator(".folder-count");
+  await folders.fill("/srv/a");
+  await expect.poll(() => asked).toBe(1);
+  await folders.fill("/srv/b");
+  await expect.poll(() => given).toEqual([["/srv/a"]]);
+  await expect.poll(() => asked).toBe(2);
+  // Stopped by hand: it waits to be asked for.
+  await box.getByRole("button", { name: "Stop" }).click();
+  await expect.poll(() => given).toEqual([["/srv/a"], ["/srv/b"]]);
+  const again = box.getByRole("button", { name: "Count what a backup would take" });
+  await folders.fill("/srv/c");
+  await page.waitForTimeout(1800);
+  expect(asked).toBe(2);
+  await again.click();
+  await expect.poll(() => asked).toBe(3);
+  // Another page: nobody waits for it.
+  await leaveHalfWritten(page, "/#/plans");
+  await expect.poll(() => given).toEqual([["/srv/a"], ["/srv/b"], ["/srv/c"]]);
+  // Opening a plan to change it counts nothing by itself.
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  await openPart(page.locator("#panel"), "What");
+  await expect(page.locator("#panel").getByRole("button", { name: "Count what a backup would take" })).toBeVisible();
+  await page.waitForTimeout(1800);
+  expect(asked).toBe(3);
+});
+
+test("a plan is duplicated with its choices, and without what is its own", async ({ page }) => {
+  // A plan with something in every field, paused, inside a folder of its storage and of its copy.
+  let original = null;
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.hooks = ["dump.sh"];
+    config.roots.backup.push("/home");
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+    config.plans.push({ ...config.plans[0], id: "otherpla", name: "documents 2", path: "other" });
+    original = Object.assign(config.plans[0], {
+      path: "family/Documents", own_key: true, compression: "max", pack_size: 64, excludes: ["*.iso"], iexcludes: ["*.bak"], exclude_caches: false, one_file_system: true, exclude_larger_than: "2G", tags: ["family"],
+      schedule: "15 4 * * 1", run_missed: false, resume: false, low_priority: true, start_delay: 15, rpo_hours: 48, retention: { ...config.plans[0].retention, keep_daily: 9, keep_yearly: 4 },
+      prune_schedule: "", prune_budget: 7, check_schedule: "0 6 2 * *", check_subset: "10%", verify_schedule: "", hooks: { before: "dump.sh", after: "", failure: "dump.sh", restore_before: "", restore_after: "" },
+      retries: 5, retry_delay: 30, enabled: false, healthcheck_set: true, problems: [{ field: "paths", code: "required" }],
+      replicas: [{ id: "copyone1", storage: "nasnasna", path: "copies/of/Documents", own_key: true }, { id: "copytwo2", storage: "nasnasna", path: "elsewhere", own_key: false }],
+    });
+    original = JSON.parse(JSON.stringify(original));
+  });
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "More", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
+  const view = page.locator("#view");
+  await expect(page.getByRole("heading", { name: "New plan", level: 1 })).toBeVisible();
+  await expect(view.locator(".plan-editor > .banner")).toHaveText("A new plan with the choices of Documents: change what differs, then save it. The snapshots of Documents stay with it, and this one starts from its first backup. It gets a key of its own, a new one. It has no address for outside monitoring: two plans would answer for one check.");
+  // The first number that is free, whatever the case; the folders beside the plan's own.
+  const name = page.locator('[data-field="name"] input');
+  await expect(name).toHaveValue("Documents 3");
+  await expect.poll(async () => (await outline(page)).Where).toBe("Local folder / family/Documents-3 | Copied to NAS, NAS");
+  // It is no plan that starts from nothing: no template takes its schedule away.
+  await expect(view.getByRole("group", { name: "Start from" })).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  // The folders follow the name until they are written.
+  await openList(view);
+  await name.fill("Papers");
+  await openPart(view, "Where");
+  const folders = view.getByLabel("Folder in the storage");
+  await expect(folders.nth(0)).toHaveValue("family/Papers");
+  await expect(folders.nth(1)).toHaveValue("copies/of/Papers");
+  await expect(folders.nth(2)).toHaveValue("Papers");
+  await folders.nth(1).fill("copies/mine");
+  await openList(view);
+  await name.fill("Old papers");
+  await openPart(view, "Where");
+  await expect(folders.nth(0)).toHaveValue("family/Old-papers");
+  await expect(folders.nth(1)).toHaveValue("copies/mine");
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  const [plan] = sent;
+  expect(plan.password).toMatch(/^[A-Za-z0-9]{32}$/);
+  expect(plan.replicas).toEqual([{ storage: "nasnasna", path: "copies/mine", own_key: true, password: expect.stringMatching(/^[A-Za-z0-9]{32}$/) }, { storage: "nasnasna", path: "Old-papers", own_key: false }]);
+  expect(plan.replicas[0].password).not.toBe(plan.password);
+  expect(plan).toMatchObject({ name: "Old papers", path: "family/Old-papers", enabled: true });
+  // Every other field as the plan has it, and none that only the page knows of.
+  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "name", "path", "password", "replicas", "enabled"];
+  const rest = (document) => Object.fromEntries(Object.entries(document).filter(([field]) => !own.includes(field)));
+  expect(rest(plan)).toEqual(rest(original));
+  const fields = await page.evaluate(() => Object.keys(newPlanDocument()));
+  expect(Object.keys(plan).filter((field) => !fields.includes(field))).toEqual(["password"]);
+
+  // Asked for once: a new plan starts from nothing again. From the list of the plans too.
+  await leaveHalfWritten(page, "/#/plans");
+  await page.goto("/#/plans/new");
+  await expect(name).toHaveValue("");
+  await expect(view.locator(".plan-editor > .banner")).toHaveCount(0);
+  await expect(view.getByRole("group", { name: "Start from" })).toBeVisible();
+  await page.goto("/#/plans");
+  const row = view.locator(".plan-row", { hasText: "documents 2" });
+  await row.getByRole("button", { name: "More", exact: true }).click();
+  await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
+  await expect(name).toHaveValue("documents 3");
+});
+
+test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await page.getByLabel("What to back up").fill("/srv/photos");
+  await openPart(view, "Where");
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  const folders = view.getByLabel("Folder in the storage");
+  await expect(folders.nth(1)).toHaveValue("Photos");
+  await openList(view);
+  await page.locator('[data-field="name"] input').fill("Family photos");
+  await openPart(view, "Where");
+  await expect(folders.nth(0)).toHaveValue("Family-photos");
+  await expect(folders.nth(1)).toHaveValue("Family-photos");
+});
+
+test("a plan just saved is left without a question, whatever comes in meanwhile", async ({ page }) => {
+  // The server answers in the core's place, that the plan of the test was saved.
+  let count = () => {};
+  const counted = new Promise((resolve) => (count = resolve));
+  let asked = 0;
+  let saved = false;
+  await page.route("**/api/v1/config", async (route) => {
+    // The new configuration comes after the count of the folders.
+    if (saved) {
+      count();
+      await new Promise((resolve) => setTimeout(resolve, 500));
+    }
+    return route.continue();
+  });
+  await page.route("**/api/v1/plans/dry-run", async (route) => {
+    asked += 1;
+    await counted;
+    return route.fulfill({ json: { files: 1, dirs: 1, others: 0, bytes: 1, missing: [], errors: 0, unreadable: [], truncated: false, folders: [{ path: "/srv/photos", files: 1, bytes: 1, apart: [] }] } });
+  });
+  await logIn(page);
+  const plan = await page.evaluate(() => STATE.config.plans[0]);
+  await page.route("**/api/v1/plans", (route) => {
+    saved = true;
+    return route.fulfill({ status: 201, json: { plan, tested: {} } });
+  });
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await page.getByLabel("What to back up").fill("/srv/photos");
+  await expect.poll(() => asked).toBe(1);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
+  await expect(page).toHaveURL(new RegExp(`#/plans/${plan.id}$`));
+  await expect(page.getByRole("dialog", { name: "Discard the changes?" })).toHaveCount(0);
+});
+
+test("a new plan asked for on a storage goes to that storage", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "secondst", name: "The second one" });
+  });
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.evaluate(() => openPanel("New storage", savedStep({ storage: STATE.config.storages[1], tested: { state: "ok" } })));
+  await page.locator("#panel").getByRole("button", { name: "New plan on it" }).click();
+  await expect.poll(async () => (await outline(page)).Where).toContain("The second one / ");
+  // Once: the next one starts from the first storage, as ever.
+  await page.goto("/#/plans");
+  await page.goto("/#/plans/new");
+  await expect.poll(async () => (await outline(page)).Where).toContain("Local folder / ");
+});
+
+/** Three storages to choose from, as the server would tell them: the disk of the test, a NAS, a
+ * small disk that is plugged in when needed, and those that more(config) adds; and what each
+ * shares with the files, as told(body) says by the name of the storage. What is asked is kept in
+ * the list returned. */
+async function threeStorages(page, told, more = () => {}) {
+  const GIB = 1024 ** 3;
+  const asked = [];
+  let ids = {};
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/srv"];
+    const [one] = config.storages;
+    config.storages = [
+      { ...one, name: "Backup disk", offsite: false },
+      { ...one, id: "nasnasna", name: "NAS", kind: "rest", location: "https://nas.example.com/", offsite: true, append_only: true, tested: { state: "failed", at: 1, code: "storage_auth" } },
+      { ...one, id: "usbusbus", name: "Disk in the drawer", disk_uuid: "1234-ABCD", offsite: false },
+    ];
+    more(config);
+    ids = Object.fromEntries(config.storages.map((storage) => [storage.name, storage.id]));
+  });
+  await answerWith(page, "/api/v1/status", (status) => {
+    status.disks = { usbusbus: { present: false, since: 1, running: [], fstab: true } };
+  });
+  await answerWith(page, "/api/v1/dashboard*", (board) => {
+    const [own] = Object.keys(board.sizes);
+    board.space = { usbusbus: { total: 100 * GIB, free: 5 * GIB, at: 1 }, [own]: { total: 100 * GIB, free: 60 * GIB, at: 1 } };
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 10, dirs: 1, others: 0, bytes: 20 * GIB, missing: [], errors: 0, unreadable: [], truncated: false, folders: [{ path: "/srv/docs", files: 10, bytes: 20 * GIB, apart: [] }] } }));
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    const answer = await told(body);
+    if (!answer) return route.fulfill({ status: 500, json: { error: "internal_error" } });
+    const storages = Object.fromEntries(Object.entries(ids).map(([name, id]) => {
+      const [same = "unknown", folders = [], unknown = []] = answer[name] || [];
+      return [id, { same, folders, unknown }];
+    }));
+    return route.fulfill({ json: { offsite: Boolean(answer.offsite), storages } });
+  });
+  return asked;
+}
+
+test("a storage is chosen by what is told of it, and a backup that would be lost with its files is said", async ({ page }) => {
+  const asked = await threeStorages(page, () => ({ "Backup disk": ["disk", ["/srv/docs"]], NAS: ["none"], "Disk in the drawer": ["unknown"] }));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const lost = view.getByText("The files and the backup are on the same disk: if it breaks, both are lost.");
+  const marks = view.locator(".rule-mark");
+  await page.getByLabel("What to back up").fill("/srv/docs");
+  await expect.poll(async () => (await outline(page)).Where).toBe("Backup disk / Docs | Same disk as the files | No copy elsewhere");
+  await openPart(view, "Where");
+  const row = (name) => view.locator(".storage-option", { has: page.getByRole("radio", { name, exact: true }) });
+  await expect(view.getByRole("radiogroup", { name: "Storage" }).getByRole("radio")).toHaveCount(3);
+  await expect(row("Backup disk")).toHaveText("Backup diskWorksLocal folder · on this machineSame disk as the files60 GiB free of 100 GiB");
+  await expect(row("NAS")).toHaveText("NASFailsREST server · off this machineAppend-only");
+  await expect(row("Disk in the drawer")).toHaveText("Disk in the drawerWorksUSB disk · on this machineNot plugged in5 GiB free of 100 GiB");
+  await expect(row("Backup disk").getByRole("radio")).toBeChecked();
+  // Read aloud: why it fails too.
+  await expect(row("NAS").getByRole("radio")).toHaveAccessibleDescription(/^Connection failed .* Fails REST server · off this machine Append-only$/);
+  await expect(lost).toBeVisible();
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Missing:2 different disks", "Missing:1 off this machine"]);
+  expect(await overflows(page)).toEqual([]);
+
+  // A copy elsewhere: the backup outlives the disk, and the rule is kept. What the storage
+  // shares with the files stays said beside it, and where the copy is chosen too.
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  await expect(lost).toBeHidden();
+  await expect(marks).toHaveText(["Done:3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  await expect(row("Backup disk")).toContainText("Same disk as the files");
+  await expect.poll(async () => (await outline(page)).Where).toBe("Backup disk / Docs | Copied to NAS");
+  const copy = view.locator(".replica").getByLabel("Storage", { exact: true });
+  await expect(copy.locator("option:checked")).toContainText("NAS");
+  await copy.selectOption({ index: 0 });
+  await expect(lost).toBeVisible();
+  await expect(view.locator(".replica ~ .warning:not([hidden])")).toHaveText("Same disk as the files.");
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Missing:2 different disks", "Missing:1 off this machine"]);
+  await view.locator(".replica").getByRole("button", { name: "Remove" }).click();
+
+  // The one elsewhere, then one whose disk nobody knows, and too small: said, and never refused.
+  await row("NAS").click();
+  await expect(lost).toBeHidden();
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  await row("Disk in the drawer").click();
+  await expect(marks).toHaveText(["Missing:2 of 3 copies", "Not known:2 different disks", "Missing:1 off this machine"]);
+  await expect(view.getByText("The files are 20 GiB and Disk in the drawer has 5 GiB free: they may not fit, even compressed.")).toBeVisible();
+  await expect.poll(async () => (await outline(page)).Where).toBe("Disk in the drawer / Docs | It may not fit | No copy elsewhere");
+  expect(await overflows(page)).toEqual([]);
+  // The folders were asked about once: choosing asks nothing.
+  expect(asked).toEqual([{ paths: ["/srv/docs"] }]);
+});
+
+test("what a storage shares with the files follows the folders, and nothing is said when nobody can tell", async ({ page }) => {
+  let hold = null;
+  let failures = 1;
+  const asked = await threeStorages(page, async (body) => {
+    if (body.source) return { offsite: true, Cloud: ["storage"], NAS: ["none"], "Backup disk": ["none"] };
+    if (body.paths.includes("/srv/slow")) await hold;
+    if (body.paths.includes("/srv/broken") && failures > 0) {
+      failures -= 1;
+      return null;
+    }
+    const gone = body.paths.filter((path) => path === "/srv/gone");
+    const none = gone.length ? "unknown" : "none";
+    return { "Backup disk": body.paths.includes("/srv/docs") ? ["disks", ["/srv/docs"], gone] : [none, [], gone], NAS: body.paths.includes("/srv/nas") ? ["server", ["/srv/nas"], gone] : [none, [], gone] };
+  }, (config) => {
+    config.storages.push({ ...config.storages[0], id: "cloudsto", name: "Cloud", kind: "rclone", rclone_type: "drive", offsite: true });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const folders = page.getByLabel("What to back up");
+  const where = () => outline(page).then((now) => now.Where);
+  // Two folders, one of them there: which one is said.
+  await folders.fill("/srv/docs\n/srv/nas");
+  await expect.poll(where).toBe("Backup disk / Docs-and-nas | Same disks as some of the files | No copy elsewhere");
+  await openPart(view, "Where");
+  await expect(view.getByText("/srv/docs and the backup are on the same disks: if they are lost, so is the backup.")).toBeVisible();
+  // Each of the two storages has something in common with a folder: neither folder with both.
+  await view.getByRole("button", { name: "Add a copy" }).click();
+  await expect(view.locator(".banner.warning")).toBeHidden();
+  await expect(view.locator(".replica ~ .warning:not([hidden])")).toHaveText("Same server as some of the files.");
+  await expect.poll(where).toBe("Backup disk / Docs-and-nas | Copied to NAS");
+  await expect(view.locator(".rule-mark")).toHaveText(["Done:3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  await view.locator(".replica").getByRole("button", { name: "Remove" }).click();
+  // One of which nobody can tell: it says nothing of the other, that has its backup elsewhere.
+  await openPart(view, "What");
+  await folders.fill("/srv/docs\n/srv/gone");
+  await openPart(view, "Where");
+  await view.getByRole("radio", { name: "NAS", exact: true }).check();
+  await expect(view.locator(".rule-mark").nth(1)).toHaveText("Not known:2 different disks");
+  await expect(view.locator(".banner.warning")).toBeHidden();
+  await view.getByRole("radio", { name: "Backup disk", exact: true }).check();
+  await expect(view.locator(".rule-mark").nth(1)).toHaveText("Missing:2 different disks");
+  await expect(view.getByText("/srv/docs and the backup are on the same disks")).toBeVisible();
+  asked.length = 0;
+  // An answer that comes late, for folders that are others by then, is not taken.
+  await openPart(view, "What");
+  let release = () => {};
+  hold = new Promise((resolve) => (release = resolve));
+  await folders.fill("/srv/docs\n/srv/slow");
+  await expect.poll(() => asked.length).toBe(1);
+  await folders.fill("/srv/photos");
+  await expect.poll(() => asked.length).toBe(2);
+  await expect.poll(where).toBe("Backup disk / Photos | No copy elsewhere");
+  release();
+  await page.waitForTimeout(400);
+  expect(await where()).toBe("Backup disk / Photos | No copy elsewhere");
+  // Written without a pause, it is asked once. An answer that fails is asked again at the next
+  // change, whatever that is, and once it came no more.
+  await folders.fill("");
+  await folders.pressSequentially("/srv/broken", { delay: 20 });
+  await expect.poll(() => asked.length).toBe(3);
+  expect(asked[2]).toEqual({ paths: ["/srv/broken"] });
+  await openPart(view, "Where");
+  await expect.poll(() => asked.length).toBe(4);
+  await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Missing:1 off this machine"]);
+  await page.waitForTimeout(700);
+  expect(asked).toHaveLength(4);
+  // A database of this machine is apart from what is off it, whichever disks it is on.
+  await openPart(view, "What");
+  await view.getByRole("radio", { name: "A database", exact: true }).click();
+  await openPart(view, "Where");
+  await view.getByRole("radio", { name: "NAS", exact: true }).check();
+  await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+  // The files of a storage: their copy on this machine is away from them.
+  await openPart(view, "What");
+  await view.getByRole("radio", { name: "A storage", exact: true }).click();
+  await expect.poll(() => asked.at(-1)).toEqual({ source: "cloudsto" });
+  await openPart(view, "Where");
+  await view.getByRole("radio", { name: "Cloud", exact: true }).check();
+  await expect.poll(where).toContain("Same storage as the files");
+  await expect(view.getByText("The files and the backup are in the same storage: if it is lost, both are.")).toBeVisible();
+  await expect(view.locator(".storage-option", { hasText: "Cloud" })).toHaveText("CloudWorksGoogle Drive · off this machineSame storage as the files");
+  await view.getByRole("radio", { name: "Backup disk", exact: true }).check();
+  await expect(view.locator(".rule-mark")).toHaveText(["Missing:2 of 3 copies", "Done:2 different disks", "Done:1 off this machine"]);
+});
+
+test("a saved plan may not fit only where it goes to, and so its copies", async ({ page }) => {
+  // On the small disk since ever, and copied there too: what it holds is there already.
+  await threeStorages(page, () => ({ "Backup disk": ["none"], NAS: ["none"], "Disk in the drawer": ["none"] }), (config) => {
+    Object.assign(config.plans[0], { storage: "usbusbus", replicas: [{ id: "copyone1", storage: "usbusbus", path: "copy", own_key: false }] });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "What");
+  await panel.getByRole("button", { name: "Count what a backup would take" }).click();
+  await expect(panel.locator(".folder-count .total")).toBeVisible();
+  await openPart(panel, "Where");
+  const tight = panel.getByText(/they may not fit/);
+  await expect(panel.locator(".rule-mark").nth(1)).toHaveText("Done:2 different disks");
+  await expect(tight).toHaveCount(0);
+  expect((await outline(page)).Where).toBe("Disk in the drawer / Documents | Copied to Disk in the drawer");
+  // A copy that starts there comes whole, as a plan that moves there.
+  await panel.getByRole("button", { name: "Add a copy" }).click();
+  await expect(tight).toHaveCount(0);
+  await panel.locator(".replica").nth(1).getByLabel("Storage", { exact: true }).selectOption("usbusbus");
+  await expect(tight).toHaveCount(1);
+  await panel.locator(".replica").nth(1).getByRole("button", { name: "Remove" }).click();
+  await panel.getByRole("radio", { name: "Backup disk", exact: true }).check();
+  await expect(tight).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("the plan of this test is on the disk of its files, and the service says so", async ({ page }) => {
+  // Nothing is made up here: its folder and its storage are in the same folder of this machine.
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await expect.poll(async () => (await outline(page)).Where).toMatch(/^Local folder \/ Documents \| Same disks? as the files \| No copy elsewhere$/);
+  await openPart(panel, "Where");
+  await expect(panel.locator(".banner.warning", { hasText: /The files and the backup are on the same disk/ })).toBeVisible();
+  // To know it is no change to the plan.
+  await expect(panel.locator(".changes-link")).toBeHidden();
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("an answer that comes once a plan's editor is closed does not touch the next one", async ({ page }) => {
+  let asked = 0;
+  let release = () => {};
+  const held = new Promise((resolve) => (release = resolve));
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    asked += 1;
+    if (asked === 1) await held;
+    await route.fulfill({ json: { offsite: false, storages: {} } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const panel = page.locator("#panel");
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  await edit.click();
+  await expect.poll(() => asked).toBe(1);
+  await openList(panel);
+  await panel.locator('[data-field="name"] input').fill("Papers");
+  await expect(panel).toHaveAttribute("data-dirty", "1");
+  await page.evaluate(() => closePanel());
+  await expect(panel).toBeHidden();
+  // Opened again, nothing changed in it: closing it has nothing to ask about.
+  await edit.click();
+  await expect.poll(() => asked).toBe(2);
+  release();
+  await page.waitForTimeout(300);
+  await expect(panel).not.toHaveAttribute("data-dirty");
+});
+
+test("among many storages one is found by its name or its kind", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages[0].name = "Attic";
+    for (let i = 1; i <= 20; i += 1) config.storages.push({ ...config.storages[0], id: `site${String(i).padStart(4, "0")}`, name: `Site ${i}`, kind: i % 2 ? "rest" : "local", location: "https://nas.example.com/", offsite: Boolean(i % 2) });
+    config.plans[0].storage = "site0018";
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "Where");
+  const list = panel.getByRole("radiogroup", { name: "Storage" });
+  const shown = () => list.locator(".storage-option:visible strong").allTextContents();
+  // Of many, the one chosen is in sight.
+  await expect(list.getByRole("radio", { name: "Site 18", exact: true })).toBeChecked();
+  await expect(list.getByRole("radio", { name: "Site 18", exact: true })).toBeInViewport();
+  expect((await list.boundingBox()).height).toBeLessThan(450);
+  const search = panel.getByRole("searchbox", { name: "Find a storage" });
+  await search.fill("SITE 2");
+  await expect.poll(shown).toEqual(["Site 2", "Site 20"]);
+  await search.fill("rest server");
+  expect(await shown()).toHaveLength(10);
+  await search.fill("nowhere");
+  await expect(panel.getByText("No storage has that name.")).toBeVisible();
+  await search.fill("attic");
+  await list.getByRole("radio", { name: "Attic", exact: true }).check();
+  await expect.poll(async () => (await outline(page)).Where).toContain("Changed | Attic / Documents");
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("every part of the plan editor stays in the screen, in the page and in the panel", async ({ page }) => {
+  // All of it shown: every option, a long folder, two copies, the kinds of source.
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.hooks = ["a-program-with-a-rather-long-name-to-run-before-the-backup.sh"];
+    config.roots.backup = ["/home", "/etc", LONG_ROOT];
+    config.storages.push({ ...config.storages[0], id: "cloudsto", name: "A cloud with a long name of its own", kind: "rclone", rclone_type: "s3" });
+    const copy = { storage: "cloudsto", path: "a/folder/with/a/rather/long/path/in/the/storage" };
+    Object.assign(config.plans[0], { paths: [LONG_ROOT, "/etc"], replicas: [{ id: "copyone1", ...copy }, { id: "copytwo2", ...copy }], tags: ["family"], hooks: { ...config.plans[0].hooks, before: config.hooks[0] } });
+  });
+  /** What sticks out of the editor on either side, but for what scrolls or is cut on purpose. */
+  const outside = (editor) => editor.evaluate((node) => [...node.querySelectorAll(".plan-outline, .plan-outline *, .plan-part, .plan-part *")].filter((one) => {
+    const [at, box] = [one.getBoundingClientRect(), one.closest(".plan-outline, .plan-part").getBoundingClientRect()];
+    return at.width && one.checkVisibility() && !one.closest(".visually-hidden, .toggle input, .timeline-strip") && (at.left < box.left - 5 || at.right > box.right + 5);
+  }).map((one) => `${one.tagName}.${one.className} of ${one.closest(".plan-part") ? "a part" : "the list"}`));
+  await logIn(page);
+  const { width, height } = page.viewportSize();
+  for (const where of ["page", "panel"]) {
+    if (where === "page") {
+      await page.goto("/#/plans/new");
+    } else {
+      await openPlan(page);
+      await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+    }
+    const editor = page.locator(where === "page" ? "#view" : "#panel");
+    // The narrowest phone, or a window made smaller, besides the size of this project.
+    for (const wide of width < 640 ? [320, width] : [820, 1024, width]) {
+      await page.setViewportSize({ width: wide, height });
+      for (const name of ["What", "Where", "When", "Retention", "Maintenance", "Advanced"]) {
+        await openPart(editor, name);
+        expect(await overflows(page), `${name}, ${where}, ${wide}`).toEqual([]);
+        expect(await outside(editor), `${name}, ${where}, ${wide}`).toEqual([]);
+      }
+    }
+    await openPart(editor, "What");
+    for (const source of ["A storage", "A database", "This machine"]) {
+      await editor.getByRole("radio", { name: source, exact: true }).click();
+      expect(await outside(editor), `${source}, ${where}`).toEqual([]);
+    }
+    await openList(editor);
+    expect(await outside(editor), `the list, ${where}`).toEqual([]);
+    expect(await overflows(page), `the list, ${where}`).toEqual([]);
+    if (where === "page") {
+      await openPart(editor, "What");
+      await editor.getByLabel("What to back up").fill("/etc");
+      await leaveHalfWritten(page, "/#/plans");
+    }
+  }
+});
+
+/** The words under root that stand out too little from what is behind them: less than 4.5 to 1. */
+function faintWords(page, root) {
+  return page.evaluate((selector) => {
+    const pen = document.createElement("canvas").getContext("2d", { willReadFrequently: true });
+    const color = (css) => {
+      pen.clearRect(0, 0, 1, 1);
+      pen.fillStyle = css;
+      pen.fillRect(0, 0, 1, 1);
+      return [...pen.getImageData(0, 0, 1, 1).data];
+    };
+    const light = (rgb) => {
+      const [r, g, b] = rgb.map((value) => (value / 255 <= 0.03928 ? value / 255 / 12.92 : ((value / 255 + 0.055) / 1.055) ** 2.4));
+      return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    };
+    const faint = [];
+    const box = document.querySelector(selector);
+    const words = document.createTreeWalker(box, NodeFilter.SHOW_TEXT);
+    while (words.nextNode()) {
+      const text = words.currentNode.textContent.trim();
+      const node = words.currentNode.parentElement;
+      if (!text || !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || node.closest(":disabled, [aria-disabled=true]")) continue;
+      let behind = node;
+      while (behind.parentElement && color(getComputedStyle(behind).backgroundColor)[3] < 255) behind = behind.parentElement;
+      const ground = color(getComputedStyle(behind).backgroundColor);
+      let whole = 1;
+      for (let up = node; up !== box; up = up.parentElement) whole *= Number(getComputedStyle(up).opacity);
+      const ink = color(getComputedStyle(node).color).map((value, i) => value * whole + ground[i] * (1 - whole));
+      const [high, low] = [light(ink.slice(0, 3)), light(ground.slice(0, 3))].sort((a, b) => b - a);
+      if ((high + 0.05) / (low + 0.05) < 4.5) faint.push(`${text.slice(0, 40)}: ${((high + 0.05) / (low + 0.05)).toFixed(2)}`);
+    }
+    return faint;
+  }, root);
+}
+
+test("every word of the plan editor reads on what is behind it, and of what changes in a plan", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/home", "/srv"];
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ json: { files: 9, bytes: 9e9, missing: ["/srv/gone"], errors: 0, unreadable: [], truncated: true,
+    folders: [{ path: "/home", files: 9, bytes: 9e9, apart: [{ names: ["caches"], files: 2, bytes: 5e9 }, { names: ["trash"], files: 2, bytes: 1e9 }] }] } }));
+  // The storage would be lost with the files, and is too small for them.
+  await answerWith(page, "/api/v1/dashboard*", (board) => {
+    board.space = Object.fromEntries(Object.keys(board.sizes).map((id) => [id, { total: 1e10, free: 1e9, at: 1 }]));
+  });
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    const { storages } = await page.evaluate(() => ({ storages: STATE.config.storages.map((storage) => storage.id) }));
+    return route.fulfill({ json: { offsite: false, storages: Object.fromEntries(storages.map((id) => [id, { same: "disk", folders: ["/home"], unknown: [] }])) } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const words = async (root, when) => expect(await faintWords(page, root), when).toEqual([]);
+  // Nothing chosen, then saved so, then chosen and counted, with something left out.
+  await openList(view);
+  await words("#view", "nothing chosen");
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await words("#view", "what is missing");
+  await view.getByRole("button", { name: "Home folders" }).click();
+  await expect(view.locator(".folder-count .total")).toBeVisible();
+  await view.locator(".chip", { hasText: "Caches" }).click();
+  await expect(view.locator(".chip.on", { hasText: "Caches" })).toBeVisible();
+  await expect.poll(async () => (await outline(page)).Where).toContain("Same disk as the files");
+  // A button changes color in a moment: once it has.
+  await page.waitForTimeout(400);
+  for (const name of ["What", "Where", "When", "Retention", "Maintenance", "Advanced"]) {
+    await openPart(view, name);
+    if (name === "Where") await expect(view.getByText(/they may not fit/)).toBeVisible();
+    await words("#view", name);
+  }
+  // On a phone the list, with what it warns of, is another screen.
+  await openList(view);
+  await words("#view", "a part warned of");
+  await leaveHalfWritten(page, "/#/plans");
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "Where");
+  await panel.getByRole("radio", { name: "NAS", exact: true }).check();
+  await openList(panel);
+  await expect(panel.locator(".outline-row .badge:not([hidden])")).toHaveText("Changed");
+  await words("#panel", "a part changed");
+  await panel.getByRole("button", { name: "Save", exact: true }).click();
+  await expect(page.locator("#dialog .changes")).toBeVisible();
+  await expect.poll(() => page.locator("#dialog").evaluate((node) => getComputedStyle(node).opacity)).toBe("1");
+  await words("#dialog", "what changes");
+});
+
+test("a part that basic mode leaves out is asked for: the list says where it is", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "basic";
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.evaluate(() => editPlanPanel(STATE.config.plans[0], "checks"));
+  const panel = page.locator("#panel");
+  await expect(panel.getByRole("button", { name: /^What/ })).toBeVisible();
+  await expect(panel.getByRole("button", { name: /^Maintenance/ })).toHaveCount(0);
+  await expect(panel.getByText("Maintenance, retries, hooks, tags and the rarer filters are in advanced mode")).toBeVisible();
+  // One that it has opens at once.
+  await page.evaluate(() => editPlanPanel(STATE.config.plans[0], "when"));
+  await expect(panel.getByRole("heading", { name: "When", level: 2 })).toBeVisible();
+  await expect(panel.getByRole("radio", { name: "Every day", exact: true })).toBeVisible();
+});
+
+test("the folded parts of a plan say what is set in them", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.hooks = ["dump.sh"];
+    Object.assign(config.plans[0], { tags: ["family", "yearly"], healthcheck_set: true, hooks: { ...config.plans[0].hooks, before: "dump.sh" }, excludes: ["*.iso", "**/.cache"], exclude_larger_than: "2G", pack_size: 0 });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await expect.poll(async () => (await outline(page)).Advanced).toBe("Outside monitoring, Commands before and after, Tags");
+  await openPart(panel, "Advanced");
+  const folded = (title) => panel.locator("summary", { hasText: title });
+  await expect(folded("Tags")).toHaveText("Tagsfamily, yearly");
+  await expect(folded("Outside monitoring")).toHaveText("Outside monitoringOn");
+  await expect(folded("Commands before and after")).toHaveText("Commands before and afterBefore the backup: dump.sh");
+  // Nothing set: what it is for. It follows what is chosen in it.
+  await expect(folded("Repository")).toHaveText("RepositoryHow restic writes the repository on the storage.");
+  await folded("Repository").click();
+  await panel.getByLabel("Pack size").selectOption("64");
+  await expect(folded("Repository")).toHaveText("Repositorypacks of 64 MiB");
+  await folded("Tags").click();
+  await panel.getByLabel("Tags", { exact: true }).fill("");
+  await expect(folded("Tags")).toHaveText("TagsLabels added to every snapshot of this plan.");
+  await openPart(panel, "What");
+  await expect(folded("Filters")).toHaveText("Filters2 patterns left out · nothing larger than 2G");
+  expect(await overflows(page)).toEqual([]);
+});
+
+test("what a change to a plan leaves behind is said before it is saved", async ({ page }) => {
+  // The server answers in the core's place: nothing is saved.
+  const sent = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
+    Object.assign(config.plans[0], { paths: ["/srv/docs", "/srv/old"] });
+  });
+  await page.route(/\/api\/v1\/plans\/[a-z0-9]{8}$/, (route) => {
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  const dialog = page.locator("#dialog");
+  const save = panel.getByRole("button", { name: "Save", exact: true });
+  // Nothing taken away: saved at once.
+  await openList(panel);
+  await panel.locator('[data-field="name"] input').fill("Papers");
+  await expect(panel.getByRole("button", { name: "One change to save" })).toBeVisible();
+  await save.click();
+  await expect.poll(() => sent.length).toBe(1);
+  // To another storage, with a folder less: said, and nothing sent until it is confirmed.
+  await openPart(panel, "Where");
+  await panel.getByRole("radio", { name: "NAS", exact: true }).check();
+  await openPart(panel, "What");
+  await panel.getByLabel("What to back up").fill("/srv/docs\n/srv/new");
+  await openList(panel);
+  await expect.poll(() => outline(page)).toMatchObject({ What: "Changed | /srv/docs, /srv/new", Where: /^Changed \| NAS \/ Documents/, When: "Every day at 03:00 AM" });
+  await save.click();
+  await expect(dialog.getByRole("heading", { name: "3 changes to Documents" })).toBeVisible();
+  const lines = dialog.locator(".changes > li");
+  await expect(lines).toHaveCount(3);
+  await expect(lines.nth(0)).toHaveText("NameDocumentsPapers");
+  await expect(lines.nth(1)).toHaveText("What to back up/srv/old/srv/newThe snapshots that hold it keep it. New ones will not have it.");
+  await expect(lines.nth(2)).toContainText("The snapshots made so far stay in Local folder / Documents, and this plan no longer shows or cleans them.");
+  expect(await overflows(page)).toEqual([]);
+  await dialog.getByRole("button", { name: "Keep editing" }).click();
+  await expect(dialog).toBeHidden();
+  expect(sent).toHaveLength(1);
+  // Looked at from the list, and saved from there: not asked twice.
+  await panel.getByRole("button", { name: "3 changes to save" }).click();
+  await dialog.getByRole("button", { name: "Save the changes" }).click();
+  await expect.poll(() => sent.length).toBe(2);
+  await expect(dialog).toBeHidden();
+  expect(sent[1]).toMatchObject({ name: "Papers", storage: "nasnasna", paths: ["/srv/docs", "/srv/new"] });
+});
+
+test("every field of a plan that changes is told, and a secret only that it does", async ({ page }) => {
+  await logIn(page);
+  await expect.poll(() => page.evaluate(() => Boolean(STATE.config))).toBe(true);
+  const { silent, words, off } = await page.evaluate(() => {
+    const plan = JSON.parse(JSON.stringify(STATE.config.plans[0]));
+    // Another value of every field, whatever its kind is: one added to the plan and forgotten in
+    // the words would go unsaid here.
+    const other = (value) => (typeof value === "boolean" ? !value : typeof value === "number" ? value + 1 : typeof value === "string" ? `${value}x` : value);
+    const special = {
+      compression: "max", check_subset: "10%", schedule: "", prune_schedule: "", check_schedule: "", verify_schedule: "", source: "abcd1234",
+      paths: ["/srv/other"], excludes: ["*.iso"], iexcludes: ["*.ISO"], tags: ["x"], database: { kind: "mysql", name: "shop" },
+      retention: { ...plan.retention, keep_daily: 1 }, hooks: { ...plan.hooks, before: "dump.sh" }, replicas: [{ storage: plan.storage, path: "copy" }],
+    };
+    const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "declared"];
+    const silent = Object.keys(plan).filter((name) => !outside.includes(name) && !(name === "source_path"))
+      .filter((name) => !planChanges(plan, { ...plan, [name]: special[name] ?? other(plan[name]) }).length);
+    const secret = planChanges({ ...plan, healthcheck_set: true }, { ...plan, healthcheck_url: "https://hc.example/ping/very-secret", db_password: "very-secret" });
+    const off = planChanges(plan, { ...plan, enabled: false, verify_schedule: "", check_schedule: "", prune_schedule: "" }).map((change) => [change.name, Boolean(change.warn), Boolean(change.means)]);
+    return { silent, words: JSON.stringify(secret), off };
+  });
+  expect(silent).toEqual([]);
+  expect(words).not.toContain("very-secret");
+  expect(words).toContain("The one saved");
+  expect(off).toEqual([["Run on schedule", true, true], ["Prune", false, true], ["Check", true, true], ["Restore test", true, true]]);
+  // The snapshots a shorter retention takes, as restic counts them; none of a move, or of no change.
+  const fewer = await page.evaluate(() => {
+    const times = Array.from({ length: 40 }, (_, n) => new Date(Date.UTC(2026, 11, 20, 12) - n * 86_400_000));
+    const plan = { ...STATE.config.plans[0], forget: true };
+    const to = (more) => (planChanges(plan, { ...plan, ...more }, times).find((change) => change.name === "Retention") || {}).means || "";
+    const last = { keep_last: 5, keep_hourly: 0, keep_daily: 0, keep_weekly: 0, keep_monthly: 0, keep_yearly: 0, keep_within: "" };
+    return [to({ retention: last }), to({ retention: last, path: "elsewhere" }), to({ retention: last, forget: false })];
+  });
+  expect(fewer).toEqual(["35 of the 40 snapshots there are go after the next backup.", "", ""]);
+});
+
+test("who approves a change to a plan reads what changes in it", async ({ page }) => {
+  const config = await (async () => {
+    await logIn(page);
+    return (await page.request.get("/api/v1/config")).json();
+  })();
+  const plan = config.plans[0];
+  const asked = { asked_by: "bob", asked_at: 1, status: "pending", mine: false, body_size: 9, body_sha256: "00", reason: "", decided_by: "", note: "" };
+  await answerWith(page, "/api/v1/approvals", (answer) => {
+    answer.enabled = true;
+    answer.approvals = [
+      { ...plan, retention: { ...plan.retention, keep_monthly: 3 }, tags: ["bob"] },
+      { ...plan, excludes: 7, replicas: "none", hooks: null },
+    ].map((body, i) => ({ id: `a${i}`, method: "PUT", path: `/api/v1/plans/${plan.id}`, body, ...asked }));
+  });
+  await page.goto("/#/approvals");
+  const cards = page.locator(".approval-card");
+  await expect(cards).toHaveCount(2);
+  await expect(cards.nth(0).locator(".changes > li")).toHaveText([/^Retention7 daily · 4 weekly · 12 monthly7 daily · 4 weekly · 3 monthly/, "Tagsbob"]);
+  // One that is not written as a plan is: what is sent, whole, as before.
+  await expect(cards.nth(1).locator(".changes")).toHaveCount(0);
+  await expect(cards.nth(1).getByText("What is sent")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("the retention says what restic would do to the snapshots there are", async ({ page }) => {
   // 40 daily snapshots; how many stay is what the engine itself answers for these policies
   // (restic 0.20.0, forget --dry-run): the oldest stays too while a count is not used up, and
@@ -2026,7 +2974,7 @@ test("the retention says what restic would do to the snapshots there are", async
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const panel = page.locator("#panel");
-  await panel.getByRole("tab", { name: "Retention" }).click();
+  await openPart(panel, "Retention");
   const field = (name) => panel.locator(`[data-field="retention.${name}"] input`);
   const policies = [
     [{ keep_daily: 7, keep_weekly: 4, keep_monthly: 12 }, 12],
@@ -2040,6 +2988,67 @@ test("the retention says what restic would do to the snapshots there are", async
     for (const name of ["keep_last", "keep_hourly", "keep_daily", "keep_weekly", "keep_monthly", "keep_yearly"]) await field(name).fill(String(policy[name] || 0));
     await field("keep_within").fill(policy.keep_within || "");
     await expect(panel.locator(".actual"), JSON.stringify(policy)).toContainText(`${kept} of 40 stay, ${40 - Number(kept)} removed.`);
+  }
+});
+
+test("the dots of a retention stay over its line, not on the words under it", async ({ page }) => {
+  await logIn(page);
+  await openPlan(page);
+  await page.evaluate(() => editPlanPanel(STATE.config.plans[0], "retention"));
+  const timeline = page.locator("#panel .timeline");
+  await expect(timeline.locator("i").first()).toBeVisible();
+  const { line, lowest, highest, top } = await timeline.evaluate((box) => {
+    const places = [...box.querySelectorAll("i, b")].map((dot) => dot.getBoundingClientRect());
+    const strip = box.querySelector(".timeline-strip").getBoundingClientRect();
+    return { line: strip.bottom, top: strip.top, lowest: Math.max(...places.map((at) => at.bottom)), highest: Math.min(...places.map((at) => at.top)) };
+  });
+  expect(lowest).toBeLessThan(line);
+  expect(highest).toBeGreaterThanOrEqual(top - 1);
+});
+
+/** The rows of the screen's last lines, inside the side panel, with something else than its background. */
+async function underTheButtons(page) {
+  const panel = await page.locator("#panel").boundingBox();
+  const { height } = page.viewportSize();
+  const shot = await page.screenshot({ clip: { x: panel.x + 2, y: height - 4, width: panel.width - 4, height: 4 } });
+  return page.evaluate(async (data) => {
+    const image = new Image();
+    image.src = `data:image/png;base64,${data}`;
+    await image.decode();
+    const canvas = Object.assign(document.createElement("canvas"), { width: image.width, height: image.height });
+    const pen = canvas.getContext("2d");
+    pen.drawImage(image, 0, 0);
+    const { data: colors } = pen.getImageData(0, 0, canvas.width, canvas.height);
+    const rows = [];
+    for (let row = 0; row < canvas.height; row += 1) {
+      for (let at = 1; at < canvas.width; at += 1) {
+        const here = (row * canvas.width + at) * 4;
+        if ([0, 1, 2].some((c) => Math.abs(colors[here + c] - colors[c]) > 24)) {
+          rows.push(row);
+          break;
+        }
+      }
+    }
+    return rows;
+  }, shot.toString("base64"));
+}
+
+test("nothing of a panel shows under its buttons, wherever it is scrolled", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/storages");
+  await page.locator("article.storage").first().getByRole("button", { name: "Edit" }).click();
+  const body = page.locator("#panel-body");
+  await expect(body.locator(".actions.sticky")).toBeVisible();
+  // As long as it takes to scroll, with words on every line.
+  await body.evaluate((node) => {
+    const words = Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) });
+    node.querySelector(".actions.sticky").parentElement.prepend(words);
+  });
+  // The panel has slid in.
+  await expect.poll(() => page.locator("#panel").evaluate((node) => getComputedStyle(node).transform)).toBe("none");
+  for (const top of [0, 7, 13, 24, 31, 101]) {
+    await body.evaluate((node, y) => node.scrollTo(0, y), top);
+    expect(await underTheButtons(page), `scrolled by ${top}`).toEqual([]);
   }
 });
 
@@ -2159,12 +3168,12 @@ test("the saved password of the email, and a plan's health check, can be removed
   expect(sent.map((body) => body.email_password)).toEqual([null, ""]);
   expect(await overflows(page)).toEqual([]);
   // Left unsaved, it is asked about.
-  await page.evaluate(() => formSaved(document.querySelector("#view [data-dirty]")));
+  await leaveHalfWritten(page, "/#/plans");
   sent.length = 0;
   await openPlan(page);
   await page.getByRole("button", { name: "Edit", exact: true }).first().click();
   const editor = page.getByRole("dialog", { name: "Edit Documents" });
-  await editor.getByRole("tab", { name: "Advanced", exact: true }).click();
+  await openPart(editor, "Advanced");
   await editor.locator("summary", { hasText: "Outside monitoring" }).click();
   const health = editor.locator('[data-field="healthcheck_url"]');
   await health.getByRole("button", { name: "Remove the one saved" }).click();
@@ -2207,15 +3216,20 @@ test("the keyboard stays where it was: on the choice just made, and on what open
   await expect(editor).toBeHidden();
   await expect(edit).toBeFocused();
   await page.keyboard.press("Enter");
-  // Each is drawn again when it is used: a tab, what a schedule is made of, a day of the week.
-  const tab = (name) => editor.getByRole("tab", { name, exact: true });
+  // A part opened from the list has the keyboard: the next key goes into it.
+  const part = editor.getByRole("button", { name: /^When\b/ });
+  await part.focus();
+  await page.keyboard.press("Space");
+  await expect(editor.locator(".plan-part")).toBeFocused();
+  await expect(editor.getByRole("heading", { name: "When", level: 2 })).toBeVisible();
+  // Each is drawn again when it is used: what a schedule is made of, a day of the week.
   const kind = (name) => editor.getByRole("radio", { name, exact: true }).first();
   const tuesday = editor.getByRole("button", { name: "Tue", exact: true }).first();
-  for (const choice of [tab("When"), kind("Every month"), kind("Every week"), tuesday, kind("Every day")]) {
+  for (const choice of [kind("Every month"), kind("Every week"), tuesday, kind("Every day")]) {
     await choice.focus();
     await page.keyboard.press("Space");
     await expect(choice).toBeFocused();
-    expect(await choice.evaluate((node) => node.ariaSelected ?? node.ariaChecked ?? node.ariaPressed)).toBe("true");
+    expect(await choice.evaluate((node) => node.ariaChecked ?? node.ariaPressed)).toBe("true");
   }
   // The keys go on moving a list drawn again at each step (Safari opens its menu instead).
   const hour = editor.getByLabel("Hour", { exact: true }).first();

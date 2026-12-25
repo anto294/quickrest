@@ -103,6 +103,10 @@ pub const MAX_PATH: usize = 4096;
 const MAX_EXCLUDES: usize = 500;
 /// The longest exclude pattern.
 const MAX_PATTERN: usize = 1024;
+/// The groups of patterns a dry run counts apart, at most (the engine takes no more).
+const APART_NAMES: usize = 8;
+/// The patterns of such a group, at most.
+const APART_PATTERNS: usize = 20;
 /// Tags of a plan, at most.
 const MAX_TAGS: usize = 20;
 /// Retries of a backup, at most.
@@ -166,6 +170,8 @@ fn whole(pattern: &str) -> Regex {
 pub static ID: LazyLock<Regex> = LazyLock::new(|| whole("[a-z0-9]{8}"));
 /// A tag of a plan.
 static TAG: LazyLock<Regex> = LazyLock::new(|| whole("[A-Za-z0-9_.@+-]{1,64}"));
+/// The name of a group of patterns counted apart.
+static APART_NAME: LazyLock<Regex> = LazyLock::new(|| whole("[a-z0-9_]{1,32}"));
 /// The name of a hook program.
 pub static HOOK_NAME: LazyLock<Regex> = LazyLock::new(|| whole("[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}"));
 /// --exclude-larger-than.
@@ -740,6 +746,29 @@ impl Storage {
             _ => None,
         }
         .filter(|(host, port)| !host.is_empty() && *port > 0)
+    }
+
+    /// The server it is on, by the name or the address it is reached at: a REST server's, or the
+    /// one an rclone storage was given (SFTP, WebDAV, an S3 of one's own); "" when what it was
+    /// given names none. None for a cloud, that rclone finds by itself, and for a folder.
+    pub fn server(&self) -> Option<String> {
+        if let Some((host, _)) = self.wake_address() {
+            return Some(host);
+        }
+        let given = match self.kind.as_str() {
+            "rest" => &self.location,
+            "rclone" => ["endpoint", "url", "host", "api_url"]
+                .iter()
+                .find_map(|name| self.options.get(*name).filter(|value| !value.is_empty()))?,
+            _ => return None,
+        };
+        // An address, or a name with or without its port.
+        let address = if given.contains("://") {
+            given.clone()
+        } else {
+            format!("https://{given}")
+        };
+        Some(crate::reach::host_and_port(&address).map_or_else(String::new, |(host, _)| host))
     }
 
     /// What restic is given as the repository at path (clean) inside this storage.
@@ -1937,14 +1966,52 @@ fn patterns_of(check: &mut Checker<'_>) -> [Vec<String>; 2] {
     for (index, key) in ["excludes", "iexcludes"].iter().enumerate() {
         for raw in check.items(key, MAX_EXCLUDES) {
             match raw.as_str() {
-                Some(text_) if !text_.trim().is_empty() && text_.chars().count() <= MAX_PATTERN && text::printable(text_) => {
-                    patterns[index].push(text_.trim().to_string());
-                }
+                Some(text_) if pattern_ok(text_) => patterns[index].push(text_.trim().to_string()),
                 _ => check.problem(key, "pattern_invalid", json!({"pattern": short(raw, 200)})),
             }
         }
     }
     patterns
+}
+
+// ---------------------------
+//   apart_from_json
+// ---------------------------
+/// The groups of patterns a dry run counts apart, by name (apart: {name: [pattern, ...]}):
+/// APART_NAMES of them at most, each with some patterns, short printable texts as the excludes
+/// are. One that takes back what others match ("!...") says something only among all of them:
+/// it is refused.
+pub fn apart_from_json(data: &Value) -> Result<Vec<(String, Vec<String>)>, Vec<Problem>> {
+    let bad = |params: Value| vec![Problem::new("apart", "pattern_invalid", params)];
+    let groups = match data.get("apart") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Object(groups)) if groups.len() <= APART_NAMES => groups,
+        Some(_) => return Err(vec![Problem::new("apart", "invalid_document", Value::Null)]),
+    };
+    let mut apart = Vec::with_capacity(groups.len());
+    for (name, raw) in groups {
+        let patterns = raw.as_array().map(Vec::as_slice).unwrap_or_default();
+        if !APART_NAME.is_match(name) || patterns.is_empty() || patterns.len() > APART_PATTERNS {
+            return Err(vec![Problem::new("apart", "invalid_document", Value::Null)]);
+        }
+        let mut read = Vec::with_capacity(patterns.len());
+        for raw in patterns {
+            match raw.as_str().map(str::trim) {
+                Some(pattern) if pattern_ok(pattern) && !pattern.starts_with('!') => read.push(pattern.to_string()),
+                _ => return Err(bad(json!({"pattern": short(raw, 200)}))),
+            }
+        }
+        apart.push((name.clone(), read));
+    }
+    Ok(apart)
+}
+
+// ---------------------------
+//   pattern_ok
+// ---------------------------
+/// Whether a text can be a pattern of what is left out: not empty, short enough, printable.
+fn pattern_ok(pattern: &str) -> bool {
+    !pattern.trim().is_empty() && pattern.chars().count() <= MAX_PATTERN && text::printable(pattern)
 }
 
 // ---------------------------
@@ -3106,6 +3173,21 @@ mod tests {
         assert_eq!(dav.wake_address(), Some(("dav.lan".to_string(), 8443)));
         let s3 = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "AWS"}})).unwrap();
         assert_eq!(s3.wake_address(), None);
+        // The server a storage is on: of an S3 of one's own too, "" when it cannot be read.
+        assert_eq!((v6.server(), sftp.server()), (Some("fd00::2".into()), Some("nas.lan".into())));
+        assert_eq!((s3.server(), dav.server()), (None, Some("dav.lan".into())));
+        for (endpoint, server) in [
+            ("http://nas.lan:9000", "nas.lan"),
+            ("nas.lan:9000", "nas.lan"),
+            ("s3.example.com", "s3.example.com"),
+            ("[fd00::3]:9000", "fd00::3"),
+            ("a b", ""),
+        ] {
+            let mine = make(json!({"name": "C", "kind": "rclone", "rclone_type": "s3", "options": {"provider": "Minio", "endpoint": endpoint}})).unwrap();
+            assert_eq!(mine.server().as_deref(), Some(server), "{endpoint}");
+        }
+        let folder = make(json!({"name": "F", "kind": "local", "location": "/srv/backup"})).unwrap();
+        assert_eq!(folder.server(), None);
         // Only a server can refuse deletions.
         assert!(
             make(json!({"name": "Nas", "kind": "rest", "location": "http://nas.lan/", "append_only": true}))
@@ -3403,6 +3485,48 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(codes(&many), vec!["not_list", "required", "too_many"]);
+    }
+
+    #[test]
+    fn groups_counted_apart() {
+        let read = |apart: Value| apart_from_json(&json!({"paths": ["/srv"], "apart": apart}));
+        assert_eq!(apart_from_json(&json!({"paths": ["/srv"]})).unwrap(), []);
+        assert_eq!(read(Value::Null).unwrap(), []);
+        assert_eq!(
+            read(json!({"caches": [" **/.cache ", "**/__pycache__"], "temporary": ["*.tmp"]})).unwrap(),
+            [
+                ("caches".to_string(), vec!["**/.cache".to_string(), "**/__pycache__".into()]),
+                ("temporary".to_string(), vec!["*.tmp".to_string()]),
+            ]
+        );
+        let refused = |apart: Value| -> Vec<String> {
+            let problems = read(apart).unwrap_err();
+            problems.into_iter().map(|p| format!("{}:{}", p.field, p.code)).collect()
+        };
+        // Not groups of patterns, too many of them, a name that is none.
+        let nine: Map<String, Value> = (0..9).map(|n| (format!("n{n}"), json!(["x"]))).collect();
+        for odd in [
+            json!([]),
+            json!("caches"),
+            json!({"caches": "x"}),
+            json!({"caches": []}),
+            json!({"caches": vec!["x"; 21]}),
+            json!({"a=b": ["x"]}),
+            json!({"": ["x"]}),
+            json!(nine),
+        ] {
+            assert_eq!(refused(odd.clone()), ["apart:invalid_document"], "{odd}");
+        }
+        // Patterns as those of the excludes; none that takes back what the others match.
+        for odd in [
+            json!(""),
+            json!(3),
+            json!("a\nb"),
+            json!("x".repeat(1025)),
+            json!("!keep.txt"),
+        ] {
+            assert_eq!(refused(json!({"caches": ["*.tmp", odd]})), ["apart:pattern_invalid"], "{odd}");
+        }
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 - `quickrest-engine restic …` runs restic.
 - `quickrest-engine rclone …` runs rclone (only the commands QuickRest uses). With `QR_ARGS_STDIN=1` it also takes arguments from stdin, each ended by a NUL byte, so a secret never shows in the command line other users can read.
-- `quickrest-engine scan [filters] -- <folders>` counts what a backup of the folders would hold, for a plan's dry run: the filter options of `restic backup` (`--exclude`, `--iexclude`, `--exclude-caches`, `--one-file-system`, `--exclude-larger-than`) and restic's own scanner, with no repository and no file read. One JSON line for each folder (`path`, `files`, `dirs`, `others`, `bytes`), for each of the first items that cannot be read (`item`, `error`), and a last one with their number (`errors`).
+- `quickrest-engine scan [filters] -- <folders>` counts what a backup of the folders would hold, for a plan's dry run: the filter options of `restic backup` (`--exclude`, `--iexclude`, `--exclude-caches`, `--one-file-system`, `--exclude-larger-than`) and restic's own scanner, with no repository and no file read. `--apart NAME=PATTERN` leaves nothing out: it also tells how much of the folder the patterns of a name match (`apart`), for each combination of the names given (eight at most, and no pattern that takes others back with `!`). One JSON line for each folder (`path`, `files`, `dirs`, `others`, `bytes`), for each of the first items that cannot be read (`item`, `error`), and a last one with their number (`errors`).
 - restic reaches rclone backends through the same binary (`-o rclone.program="<engine> rclone"`), never an rclone on the `PATH`.
 
 | File | Content |

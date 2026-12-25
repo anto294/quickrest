@@ -688,6 +688,7 @@ function savedStep(answer) {
       ok && storage.kind !== "rest" ? button(t("action.browse_storage"), () => pickStoragePath(storage.id, "", () => {}), "secondary", "folder") : null,
       button(t("action.new_plan_here"), () => {
         closePanel();
+        STATE.planStorage = storage.id;
         go("plans/new");
       }, "", "plus"),
       button(t("action.done"), closePanel, "secondary")));

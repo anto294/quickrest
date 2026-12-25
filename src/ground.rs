@@ -1,0 +1,856 @@
+//! What a folder or a storage stands on: the disks of this machine under its filesystem, a
+//! server, a cloud. What stands on the same is lost together, and a backup is there for that
+//! very day: the plan editor says so before a plan is saved (api/plans.rs), and the report
+//! which copies are off this machine (rpo.rs).
+//!
+//! Only the mounts, fstab, sysfs and udev's database are read (disks.rs), never what the folder
+//! holds: a disk that sleeps goes on sleeping, one that is mounted when needed is not mounted
+//! for this, and a server that is off is not waited for. What nobody can tell is told as such,
+//! and never taken for safe.
+
+use std::collections::BTreeSet;
+use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::config::Storage;
+use crate::disks::{Mount, Paths, decode, mounted, mounts, properties, read, unescape};
+use crate::paths::realpath;
+
+/// How many block devices are gone down through at most: a partition of a RAID of encrypted
+/// volumes of partitions is four.
+const DEEPEST: usize = 12;
+/// The filesystems of the network whose source names their server.
+const SHARES: [&str; 5] = ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"];
+/// The filesystem of an automount: what it is for is mounted when something looks into it.
+const WAITS: &str = "autofs";
+
+// ---------------------------
+//   Ground
+// ---------------------------
+/// What a folder or a storage stands on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Ground {
+    /// Nobody can tell: an automount that no line of fstab names, folders of several
+    /// filesystems joined in one.
+    Unknown,
+    /// The disks of this machine under its filesystem ("sda"): each of those of a RAID, of a
+    /// volume or of a pool.
+    Disks(BTreeSet<String>),
+    /// A filesystem of this machine that does not tell its disks, by a name that all it holds
+    /// shares ("zfs tank", "overlay 0:52").
+    Filesystem(String),
+    /// A server on the network, by the name or the address it is reached at.
+    Server(String),
+    /// A cloud, that names no server.
+    Cloud,
+}
+
+// ---------------------------
+//   Shared
+// ---------------------------
+/// What the files of a plan and a storage have in common, and would take both away: of several,
+/// the greatest says it for all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Shared {
+    /// Nothing.
+    None,
+    /// Nobody can tell.
+    Unknown,
+    /// The disk.
+    Disk,
+    /// The disks: a RAID, a pool.
+    Disks,
+    /// The server.
+    Server,
+    /// The storage itself: the files are backed up from it.
+    Storage,
+}
+
+// ---------------------------
+//   Ground impl
+// ---------------------------
+impl Ground {
+    /// The one of a server; nobody can tell without a name.
+    fn server(host: &str) -> Self {
+        if host.is_empty() {
+            Self::Unknown
+        } else {
+            Self::Server(host.to_string())
+        }
+    }
+
+    /// Whether it is off this machine: a cloud, a server that is not this very machine.
+    pub fn offsite(&self) -> bool {
+        match self {
+            Self::Server(host) => !is_here(host),
+            Self::Cloud => true,
+            Self::Unknown | Self::Disks(_) | Self::Filesystem(_) => false,
+        }
+    }
+
+    /// What this one and the ground of a storage have in common. addresses gives those of a
+    /// server's name: two names may be of the same one.
+    ///
+    /// Disks of which only some are the same are not told: a mirror survives one of its own,
+    /// a volume over two disks does not. Nor are two clouds, that may be the same account.
+    pub fn shared(&self, storage: &Self, addresses: &dyn Fn(&str) -> Vec<IpAddr>) -> Shared {
+        match (self, storage) {
+            (Self::Disks(a), Self::Disks(b)) if a == b && a.len() == 1 => Shared::Disk,
+            (Self::Disks(a), Self::Disks(b)) if a == b => Shared::Disks,
+            (Self::Disks(a), Self::Disks(b)) if a.is_disjoint(b) => Shared::None,
+            (Self::Filesystem(a), Self::Filesystem(b)) if a == b => {
+                if a.starts_with("zfs ") {
+                    Shared::Disks
+                } else {
+                    Shared::Disk
+                }
+            }
+            (Self::Server(a), Self::Server(b)) => same_server(a, b, addresses),
+            // The disks of this machine and a server: apart, unless the server is this machine.
+            (Self::Server(host), Self::Disks(_) | Self::Filesystem(_))
+            | (Self::Disks(_) | Self::Filesystem(_), Self::Server(host))
+                if !is_here(host) =>
+            {
+                Shared::None
+            }
+            (Self::Cloud, other) | (other, Self::Cloud) if !matches!(other, Self::Cloud | Self::Unknown) => Shared::None,
+            _ => Shared::Unknown,
+        }
+    }
+}
+
+// ---------------------------
+//   same_server
+// ---------------------------
+/// Whether two servers are the same, by their names or by the addresses of those.
+fn same_server(a: &str, b: &str, addresses: &dyn Fn(&str) -> Vec<IpAddr>) -> Shared {
+    if a.eq_ignore_ascii_case(b) {
+        return Shared::Server;
+    }
+    let (a, b) = (addresses(a), addresses(b));
+    if a.is_empty() || b.is_empty() {
+        Shared::Unknown
+    } else if a.iter().any(|one| b.contains(one)) {
+        Shared::Server
+    } else {
+        Shared::None
+    }
+}
+
+// ---------------------------
+//   addresses
+// ---------------------------
+/// The addresses of a server's name; none when it is not found (blocking: it asks the DNS).
+pub fn addresses(host: &str) -> Vec<IpAddr> {
+    (host, 0_u16)
+        .to_socket_addrs()
+        .map(|found| found.map(|address| address.ip()).collect())
+        .unwrap_or_default()
+}
+
+// ---------------------------
+//   is_here
+// ---------------------------
+/// Whether a server is this very machine: localhost, its own name, one of its addresses. A name
+/// of the network that leads here is not looked up, and a container does not know its host's.
+fn is_here(host: &str) -> bool {
+    let name = host.trim_end_matches('.').to_ascii_lowercase();
+    if name == "localhost" || name.ends_with(".localhost") || name == crate::syslog::host_name().to_ascii_lowercase() {
+        return true;
+    }
+    // Only an address of this machine can be taken by a socket of it.
+    name.parse::<IpAddr>()
+        .is_ok_and(|address| address.is_loopback() || UdpSocket::bind((address, 0)).is_ok())
+}
+
+// ---------------------------
+//   holding
+// ---------------------------
+/// The mount that holds folder: the one of the longest point; of two at the same point the last
+/// one hides the other (an automount, and what it mounted there).
+fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
+    let holds = mounted.into_iter().filter(|mount| folder.starts_with(&mount.point));
+    holds.max_by_key(|mount| mount.point.len())
+}
+
+// ---------------------------
+//   told_by_path
+// ---------------------------
+/// Whether the path of a folder alone tells what it stands on: it is on a share, or on an
+/// automount that waits. To look into it would wait for a server that is off, or mount a disk.
+pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
+    let holds = holding(mounts(&read(&paths.mountinfo)), folder);
+    holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
+}
+
+// ---------------------------
+//   mount_of
+// ---------------------------
+/// The mount that holds folder; for an automount that waits, what fstab mounts there.
+fn mount_of(paths: &Paths, folder: &Path) -> Option<Mount> {
+    let holds = holding(mounts(&read(&paths.mountinfo)), folder)?;
+    if holds.fs_type != WAITS {
+        return Some(holds);
+    }
+    let fstab = read(&paths.fstab);
+    let line = fstab.lines().map(str::trim).filter(|l| !l.starts_with('#')).find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (source, point, fs_type) = (fields.next()?, fields.next()?, fields.next()?);
+        (unescape(point) == holds.point).then(|| (unescape(source), fs_type.to_string()))
+    });
+    Some(match line {
+        Some((source, fs_type)) => Mount {
+            fs_type,
+            source,
+            ..holds
+        },
+        None => holds,
+    })
+}
+
+// ---------------------------
+//   of_folder
+// ---------------------------
+/// What folder stands on, its links followed where one can look (told_by_path).
+pub fn of_folder(paths: &Paths, folder: &Path) -> Ground {
+    if told_by_path(paths, folder) {
+        of_path(paths, folder)
+    } else {
+        of_path(paths, &realpath(folder))
+    }
+}
+
+// ---------------------------
+//   of_path
+// ---------------------------
+/// What path stands on, as it is written.
+fn of_path(paths: &Paths, path: &Path) -> Ground {
+    let Some(mount) = mount_of(paths, path) else {
+        return Ground::Unknown;
+    };
+    match mount.fs_type.as_str() {
+        share if SHARES.contains(&share) => Ground::server(server_of(&mount.source)),
+        "zfs" => {
+            let pool = mount.source.split('/').next().unwrap_or_default();
+            let disks = disks_of_pool(paths, pool);
+            if disks.is_empty() {
+                Ground::Filesystem(format!("zfs {pool}"))
+            } else {
+                Ground::Disks(disks)
+            }
+        }
+        // Folders of other filesystems joined in one, a cloud: it may be anywhere. (fuseblk is
+        // a disk all the same: NTFS, exFAT.)
+        WAITS | "fuse" => Ground::Unknown,
+        fuse if fuse.starts_with("fuse.") => Ground::Unknown,
+        other => match device_of(paths, &mount) {
+            Some(name) => of_device(paths, &name),
+            None => Ground::Filesystem(format!("{other} {}", mount.number)),
+        },
+    }
+}
+
+/// What a block device stands on: its disks and, for a btrfs, those of its other devices.
+fn of_device(paths: &Paths, name: &str) -> Ground {
+    let devices = devices_of_btrfs(paths, name).unwrap_or_else(|| vec![name.to_string()]);
+    Ground::Disks(devices.iter().flat_map(|one| disks_under(paths, one, DEEPEST)).collect())
+}
+
+// ---------------------------
+//   of_storage
+// ---------------------------
+/// What a storage stands on: its server, what its folder is on or, for a disk plugged in when
+/// needed, the disk of its UUID, mounted or not. One that is not plugged in is a disk of its
+/// own: nothing that is here now is on it.
+pub fn of_storage(paths: &Paths, storage: &Storage) -> Ground {
+    if storage.kind != "local" {
+        return storage.server().map_or(Ground::Cloud, |host| Ground::server(&host));
+    }
+    let folder = Path::new(&storage.location);
+    if storage.disk_uuid.is_empty() {
+        return of_folder(paths, folder);
+    }
+    if let Some(name) = device_with(paths, &storage.disk_uuid) {
+        return of_device(paths, &name);
+    }
+    if names_in(&paths.udev).is_some_and(|records| !records.is_empty()) {
+        return Ground::Disks(BTreeSet::from([format!("{} away", storage.disk_uuid)]));
+    }
+    // Without udev's database (in a container) only its mount tells which it is.
+    if mounted(paths, &storage.location) {
+        of_path(paths, folder)
+    } else {
+        Ground::Unknown
+    }
+}
+
+// ---------------------------
+//   offsite
+// ---------------------------
+/// Whether a storage is off this machine: a cloud, a server, a folder that is a share of one.
+/// The configuration tells it each time it is read: its disks are not looked for.
+pub fn offsite(paths: &Paths, storage: &Storage) -> bool {
+    if storage.kind != "local" {
+        return of_storage(paths, storage).offsite();
+    }
+    mount_of(paths, Path::new(&storage.location))
+        .is_some_and(|mount| SHARES.contains(&mount.fs_type.as_str()) && Ground::server(server_of(&mount.source)).offsite())
+}
+
+// ---------------------------
+//   server_of
+// ---------------------------
+/// The server in the source of a share: "nas:/export", "//nas/share", "me@nas:/folder".
+fn server_of(source: &str) -> &str {
+    let source = source.trim_start_matches('/');
+    let host = source.rsplit_once('@').map_or(source, |(_, after)| after);
+    // An IPv6 address holds colons, and is between brackets.
+    let name = match host.strip_prefix('[') {
+        Some(v6) => v6.split(']').next(),
+        None => host.split([':', '/']).next(),
+    };
+    name.unwrap_or_default()
+}
+
+// ---------------------------
+//   devices
+// ---------------------------
+/// The names of the block devices, as sysfs has them.
+fn devices(paths: &Paths) -> Vec<String> {
+    names_in(&paths.block).unwrap_or_default()
+}
+
+/// The names of what is in a folder; None when it cannot be read.
+fn names_in(folder: &Path) -> Option<Vec<String>> {
+    let entries = std::fs::read_dir(folder).ok()?;
+    Some(
+        entries
+            .flatten()
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+// ---------------------------
+//   device_of
+// ---------------------------
+/// The block device of a mount, by its name in sysfs: the one of its number or, for a
+/// filesystem that hides it (btrfs) and for one that waits to be mounted, the one it is
+/// mounted from.
+fn device_of(paths: &Paths, mount: &Mount) -> Option<String> {
+    let find = |file: &str, text: &str| {
+        devices(paths)
+            .into_iter()
+            .find(|name| read(&paths.block.join(name).join(file)).trim() == text)
+    };
+    if !mount.number.starts_with("0:") {
+        return find("dev", &mount.number);
+    }
+    let of_uuid = ["UUID=", "/dev/disk/by-uuid/"]
+        .iter()
+        .find_map(|by| mount.source.strip_prefix(by));
+    if let Some(uuid) = of_uuid {
+        return device_with(paths, uuid.trim_matches('"'));
+    }
+    let source = mount.source.strip_prefix("/dev/")?;
+    match source.strip_prefix("mapper/") {
+        Some(volume) => find("dm/name", volume),
+        None => (!source.contains('/') && paths.block.join(source).exists()).then(|| source.to_string()),
+    }
+}
+
+// ---------------------------
+//   device_with
+// ---------------------------
+/// The block device with the filesystem of this UUID, by its name in sysfs, as udev's database
+/// knows it. None when it is not plugged in, or there is no database.
+fn device_with(paths: &Paths, uuid: &str) -> Option<String> {
+    devices(paths).into_iter().find(|name| {
+        let known = record(paths, name).get("ID_FS_UUID").cloned();
+        known.is_some_and(|known| known.eq_ignore_ascii_case(uuid))
+    })
+}
+
+/// The properties of a block device in udev's database; none when it has no record.
+fn record(paths: &Paths, name: &str) -> std::collections::HashMap<String, String> {
+    let number = read(&paths.block.join(name).join("dev"));
+    properties(&read(&paths.udev.join(format!("b{}", number.trim()))))
+}
+
+// ---------------------------
+//   devices_of_btrfs
+// ---------------------------
+/// The block devices of the btrfs that has the one of this name among its own: a mount tells
+/// one of them alone. None when no btrfs has it.
+fn devices_of_btrfs(paths: &Paths, name: &str) -> Option<Vec<String>> {
+    names_in(&paths.btrfs)?
+        .iter()
+        .filter_map(|id| names_in(&paths.btrfs.join(id).join("devices")))
+        .find(|devices| devices.iter().any(|one| one == name))
+}
+
+// ---------------------------
+//   disks_of_pool
+// ---------------------------
+/// The disks of a ZFS pool, whose members udev's database knows by its name; none where there
+/// is no database (a container).
+fn disks_of_pool(paths: &Paths, pool: &str) -> BTreeSet<String> {
+    let member = |name: &String| {
+        let found = record(paths, name);
+        let label = found
+            .get("ID_FS_LABEL_ENC")
+            .map(|label| decode(label))
+            .or_else(|| found.get("ID_FS_LABEL").cloned());
+        found.get("ID_FS_TYPE").is_some_and(|fs_type| fs_type == "zfs_member") && label.as_deref() == Some(pool)
+    };
+    devices(paths)
+        .iter()
+        .filter(|name| member(name))
+        .flat_map(|name| disks_under(paths, name, DEEPEST))
+        .collect()
+}
+
+// ---------------------------
+//   disks_under
+// ---------------------------
+/// The disks a block device is made of: the one of a partition, those under a RAID, a volume
+/// or an encrypted disk. deep: how many more to go down through.
+fn disks_under(paths: &Paths, name: &str, deep: usize) -> BTreeSet<String> {
+    let dir = paths.block.join(name);
+    let itself = || BTreeSet::from([name.to_string()]);
+    if deep == 0 {
+        return itself();
+    }
+    // sysfs keeps a partition in the folder of its disk.
+    if dir.join("partition").exists() {
+        let disk = dir.canonicalize().ok().and_then(|real| {
+            let disk = real.parent()?.file_name()?.to_string_lossy().into_owned();
+            paths.block.join(&disk).exists().then_some(disk)
+        });
+        return disk.map_or_else(itself, |disk| disks_under(paths, &disk, deep - 1));
+    }
+    let under = names_in(&dir.join("slaves")).unwrap_or_default();
+    if under.is_empty() {
+        return itself();
+    }
+    under.iter().flat_map(|one| disks_under(paths, one, deep - 1)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::storage_from_json;
+    use crate::disks::tests::paths_in;
+    use serde_json::json;
+
+    /// A block device of a test as sysfs has it: a link to its folder, a partition's in that of
+    /// its disk (of), with the devices it is made of (slaves), or the name of its volume.
+    fn device(paths: &Paths, name: &str, number: &str, of: &str, slaves: &[&str], volume: &str) {
+        let devices = paths.block.parent().unwrap().join("devices");
+        let dir = if of.is_empty() {
+            devices.join(name)
+        } else {
+            devices.join(of).join(name)
+        };
+        std::fs::create_dir_all(dir.join("slaves")).unwrap();
+        std::fs::write(dir.join("dev"), format!("{number}\n")).unwrap();
+        if !of.is_empty() {
+            std::fs::write(dir.join("partition"), "1\n").unwrap();
+        }
+        for slave in slaves {
+            std::fs::write(dir.join("slaves").join(slave), "").unwrap();
+        }
+        if !volume.is_empty() {
+            std::fs::create_dir_all(dir.join("dm")).unwrap();
+            std::fs::write(dir.join("dm/name"), format!("{volume}\n")).unwrap();
+        }
+        std::os::unix::fs::symlink(&dir, paths.block.join(name)).unwrap();
+    }
+
+    /// A machine with disks of every kind, and what is mounted from them.
+    fn machine(paths: &Paths) {
+        for (disk, number) in [
+            ("sda", "8:0"),
+            ("sdb", "8:16"),
+            ("sdc", "8:32"),
+            ("sdd", "8:48"),
+            ("sde", "8:64"),
+            ("sdf", "8:80"),
+        ] {
+            device(paths, disk, number, "", &[], "");
+        }
+        for (part, number, of) in [
+            ("sda1", "8:1", "sda"),
+            ("sda2", "8:2", "sda"),
+            ("sda3", "8:3", "sda"),
+            ("sdb1", "8:17", "sdb"),
+            ("sdb2", "8:18", "sdb"),
+            ("sdc2", "8:34", "sdc"),
+            ("sdd1", "8:49", "sdd"),
+            ("sdd2", "8:50", "sdd"),
+            ("sde2", "8:66", "sde"),
+            ("sdf1", "8:81", "sdf"),
+        ] {
+            device(paths, part, number, of, &[], "");
+        }
+        // A mirror of two disks, with a partition of its own; an encrypted partition, a volume on it.
+        device(paths, "md0", "9:0", "", &["sdc", "sdd"], "");
+        device(paths, "md0p1", "259:0", "md0", &[], "");
+        device(paths, "dm-0", "253:0", "", &["sda3"], "luks-1234");
+        device(paths, "dm-1", "253:1", "", &["dm-0"], "vg-home");
+        // Two btrfs, one of them over two disks; a ZFS pool over two, as udev knows its members.
+        for (id, devices) in [("1111", vec!["sdb1"]), ("2222", vec!["sdb2", "sdc2"])] {
+            std::fs::create_dir_all(paths.btrfs.join(id).join("devices")).unwrap();
+            for name in devices {
+                std::fs::write(paths.btrfs.join(id).join("devices").join(name), "").unwrap();
+            }
+        }
+        std::fs::create_dir_all(paths.btrfs.join("features")).unwrap();
+        for (number, fs_type, label) in [
+            ("8:50", "zfs_member", "my\\x20tank"),
+            ("8:66", "zfs_member", "my\\x20tank"),
+            ("8:18", "btrfs", "my\\x20tank"),
+        ] {
+            let record = format!("E:ID_FS_TYPE={fs_type}\nE:ID_FS_LABEL=my_tank\nE:ID_FS_LABEL_ENC={label}\n");
+            std::fs::write(paths.udev.join(format!("b{number}")), record).unwrap();
+        }
+        // A disk plugged in, and not mounted: an automount waits for it.
+        std::fs::write(paths.udev.join("b8:81"), "E:ID_FS_TYPE=ext4\nE:ID_FS_UUID=abcd-1234\n").unwrap();
+        let mounted = [
+            ("8:2", "/", "ext4", "/dev/sda2"),
+            ("8:1", "/boot", "vfat", "/dev/sda1"),
+            ("253:1", "/home", "ext4", "/dev/mapper/vg-home"),
+            ("0:40", "/data", "btrfs", "/dev/sdb1"),
+            ("0:40", "/data/sub", "btrfs", "/dev/sdb1"),
+            ("0:41", "/crypt", "btrfs", "/dev/mapper/luks-1234"),
+            ("0:42", "/odd", "btrfs", "/dev/nothing-here"),
+            ("0:43", "/both", "btrfs", "/dev/sdc2"),
+            ("8:49", "/windows", "fuseblk", "/dev/sdd1"),
+            ("259:0", "/raid", "xfs", "/dev/md0p1"),
+            ("0:50", "/tank/photos", "zfs", "my\\040tank/photos"),
+            ("0:51", "/tank/backup", "zfs", "my\\040tank/backup"),
+            ("0:52", "/pool2/a", "zfs", "pool2/a"),
+            ("0:53", "/pool2/b", "zfs", "pool2/b"),
+            ("0:60", "/mnt/nas", "nfs4", "nas.lan:/export/photos"),
+            ("0:61", "/mnt/share", "cifs", "//NAS.lan/share"),
+            ("0:62", "/mnt/six", "nfs4", "[fd00::1]:/export"),
+            ("0:63", "/mnt/ssh", "fuse.sshfs", "me@other:/files"),
+            ("0:64", "/mnt/joined", "fuse.mergerfs", "a:b"),
+            ("0:67", "/mnt/plain", "fuse", "x"),
+            ("0:68", "/mnt/mine", "nfs4", "127.0.0.1:/srv"),
+            ("0:65", "/mnt/usb", "autofs", "systemd-1"),
+            ("0:69", "/mnt/later on", "autofs", "systemd-1"),
+            ("0:70", "/mnt/plugged", "autofs", "systemd-1"),
+            ("0:71", "/mnt/nowhere", "autofs", "systemd-1"),
+            ("0:66", "/box", "overlay", "overlay"),
+        ];
+        let line = |(number, point, fs_type, source): &(&str, &str, &str, &str)| {
+            let point = point.replace(' ', "\\040");
+            format!("30 1 {number} / {point} rw - {fs_type} {source} rw\n")
+        };
+        std::fs::write(&paths.mountinfo, mounted.iter().map(line).collect::<String>()).unwrap();
+        let fstab = "#nas.lan:/old /mnt/usb nfs4 noauto 0 0\nUUID=1234-ABCD /mnt/usb ext4 x-systemd.automount 0 0\nUUID=\"ABCD-1234\" /mnt/plugged ext4 x-systemd.automount 0 0\nnas.lan:/later /mnt/later\\040on nfs4 x-systemd.automount 0 0\nodd line\n";
+        std::fs::write(&paths.fstab, fstab).unwrap();
+    }
+
+    /// The addresses of the names of a test: two of one server, one of another, none of the rest.
+    fn known(host: &str) -> Vec<IpAddr> {
+        let of = |text: &str| vec![text.parse().unwrap()];
+        match host {
+            "nas.lan" | "nas-too.lan" => vec!["fd00::9".parse().unwrap(), "192.0.2.10".parse().unwrap()],
+            "192.0.2.10" => of("192.0.2.10"),
+            "elsewhere.lan" => of("192.0.2.20"),
+            _ => Vec::new(),
+        }
+    }
+
+    #[test]
+    fn what_folders_stand_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        machine(&paths);
+        let on = |folder: &str| of_path(&paths, Path::new(folder));
+        let disks = |names: &str| Ground::Disks(names.split(' ').map(String::from).collect());
+        let filesystem = |name: &str| Ground::Filesystem(name.into());
+        let server = |host: &str| Ground::Server(host.into());
+        for (folder, stands) in [
+            ("/srv/files", disks("sda")),
+            ("/boot", disks("sda")),
+            // Through a volume and an encrypted partition.
+            ("/home/ada", disks("sda")),
+            ("/crypt/x", disks("sda")),
+            ("/data", disks("sdb")),
+            ("/data/sub/x", disks("sdb")),
+            // A name that only begins the same is not inside it.
+            ("/database", disks("sda")),
+            ("/raid/x", disks("sdc sdd")),
+            // A btrfs of two disks, mounted by one of them; a pool of two.
+            ("/both/x", disks("sdb sdc")),
+            ("/tank/photos/a", disks("sdd sde")),
+            ("/windows", disks("sdd")),
+            // Their disks are not known.
+            ("/pool2/a", filesystem("zfs pool2")),
+            ("/odd", filesystem("btrfs 0:42")),
+            ("/box/files", filesystem("overlay 0:66")),
+            ("/mnt/nas/x", server("nas.lan")),
+            ("/mnt/share", server("NAS.lan")),
+            ("/mnt/six", server("fd00::1")),
+            ("/mnt/ssh", server("other")),
+            // An automount that waits: what fstab mounts there, a share or a disk; one that is
+            // away is known by itself alone.
+            ("/mnt/later on/x", server("nas.lan")),
+            ("/mnt/plugged/x", disks("sdf")),
+            ("/mnt/usb/x", filesystem("ext4 0:65")),
+            ("/mnt/nowhere/x", Ground::Unknown),
+            ("/mnt/joined/x", Ground::Unknown),
+            ("/mnt/plain", Ground::Unknown),
+        ] {
+            assert_eq!(on(folder), stands, "{folder}");
+            // A share and an automount are not looked into; the links of the others are followed.
+            let by_path = folder.starts_with("/mnt/") && !["/mnt/joined/x", "/mnt/plain"].contains(&folder);
+            assert_eq!(told_by_path(&paths, Path::new(folder)), by_path, "{folder}");
+        }
+        // Without mounts to read, nothing is told; a device made of itself does not hold it for ever.
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        assert_eq!(on("/srv"), Ground::Unknown);
+        device(&paths, "dm-9", "253:9", "", &["dm-9"], "itself");
+        assert_eq!(disks_under(&paths, "dm-9", DEEPEST), BTreeSet::from(["dm-9".to_string()]));
+        assert_eq!(server_of(""), "");
+        assert_eq!(Ground::server(""), Ground::Unknown);
+    }
+
+    #[test]
+    fn what_two_places_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        machine(&paths);
+        let on = |folder: &str| of_path(&paths, Path::new(folder));
+        for (one, other, shared) in [
+            ("/srv/files", "/home/ada", Shared::Disk),
+            ("/srv/files", "/data/backup", Shared::None),
+            ("/raid/a", "/raid/b", Shared::Disks),
+            ("/both/a", "/both/b", Shared::Disks),
+            ("/tank/photos", "/tank/backup", Shared::Disks),
+            ("/tank/photos", "/srv/files", Shared::None),
+            ("/pool2/a", "/pool2/b", Shared::Disks),
+            ("/box/a", "/box/b", Shared::Disk),
+            // One disk of a mirror or of a pool, and that disk alone: it may survive or not.
+            ("/raid/a", "/windows/b", Shared::Unknown),
+            ("/both/a", "/data/b", Shared::Unknown),
+            // Disks that are not told may be any.
+            ("/pool2/a", "/tank/photos", Shared::Unknown),
+            ("/box/a", "/srv/files", Shared::Unknown),
+            ("/mnt/nas/photos", "/mnt/share/backup", Shared::Server),
+            ("/mnt/nas/photos", "/srv/files", Shared::None),
+            ("/mnt/nas/photos", "/box/a", Shared::None),
+            ("/mnt/nas/photos", "/mnt/later on/x", Shared::Server),
+            // A name nobody finds; this very machine, on whichever of its disks.
+            ("/mnt/nas/photos", "/mnt/ssh", Shared::Unknown),
+            ("/mnt/mine", "/srv/files", Shared::Unknown),
+            ("/mnt/joined/a", "/mnt/joined/b", Shared::Unknown),
+            ("/mnt/usb/a", "/srv/files", Shared::Unknown),
+        ] {
+            assert_eq!(on(one).shared(&on(other), &known), shared, "{one} and {other}");
+            assert_eq!(on(other).shared(&on(one), &known), shared, "{other} and {one}");
+        }
+    }
+
+    #[test]
+    fn what_storages_stand_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        machine(&paths);
+        let storage = |given: serde_json::Value| {
+            let mut data = json!({"name": "S"});
+            data.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+            storage_from_json(&data, "ssss0000", None).unwrap()
+        };
+        let on = |given: serde_json::Value| {
+            let made = storage(given);
+            of_storage(&paths, &made)
+        };
+        let rclone =
+            |kind: &str, options: serde_json::Value| json!({"kind": "rclone", "rclone_type": kind, "options": options});
+        let nas = of_path(&paths, Path::new("/mnt/nas/photos"));
+        let here = of_path(&paths, Path::new("/srv/files"));
+        // [the storage, what it shares with files of the NAS, with files of this machine, off it]
+        for (given, with_nas, with_here, off) in [
+            (
+                json!({"kind": "local", "location": "/srv/backup"}),
+                Shared::None,
+                Shared::Disk,
+                false,
+            ),
+            (
+                json!({"kind": "local", "location": "/mnt/share/backup"}),
+                Shared::Server,
+                Shared::None,
+                true,
+            ),
+            (
+                json!({"kind": "local", "location": "/mnt/later on"}),
+                Shared::Server,
+                Shared::None,
+                true,
+            ),
+            (
+                json!({"kind": "local", "location": "/mnt/joined"}),
+                Shared::Unknown,
+                Shared::Unknown,
+                false,
+            ),
+            // A disk plugged in when needed: here now, though not mounted; away, and so apart.
+            (
+                json!({"kind": "local", "location": "/mnt/plugged", "disk_uuid": "ABCD-1234"}),
+                Shared::None,
+                Shared::None,
+                false,
+            ),
+            (
+                json!({"kind": "local", "location": "/mnt/usb", "disk_uuid": "1234-ABCD"}),
+                Shared::None,
+                Shared::None,
+                false,
+            ),
+            (
+                json!({"kind": "rest", "location": "http://nas-too.lan:8000/"}),
+                Shared::Server,
+                Shared::None,
+                true,
+            ),
+            (
+                json!({"kind": "rest", "location": "https://192.0.2.10/x/"}),
+                Shared::Server,
+                Shared::None,
+                true,
+            ),
+            (
+                json!({"kind": "rest", "location": "http://elsewhere.lan/"}),
+                Shared::None,
+                Shared::None,
+                true,
+            ),
+            (
+                json!({"kind": "rest", "location": "http://nobody.lan/"}),
+                Shared::Unknown,
+                Shared::None,
+                true,
+            ),
+            (
+                json!({"kind": "rest", "location": "http://localhost:8000/"}),
+                Shared::Unknown,
+                Shared::Unknown,
+                false,
+            ),
+            (
+                json!({"kind": "rest", "location": "http://[::1]:8000/"}),
+                Shared::Unknown,
+                Shared::Unknown,
+                false,
+            ),
+            (
+                rclone("sftp", json!({"host": "NAS.LAN", "user": "me"})),
+                Shared::Server,
+                Shared::None,
+                true,
+            ),
+            (
+                rclone("s3", json!({"provider": "Minio", "endpoint": "http://nas.lan:9000"})),
+                Shared::Server,
+                Shared::None,
+                true,
+            ),
+            (
+                rclone("s3", json!({"provider": "Minio", "endpoint": "127.0.0.1:9000"})),
+                Shared::Unknown,
+                Shared::Unknown,
+                false,
+            ),
+            (rclone("drive", json!({})), Shared::None, Shared::None, true),
+        ] {
+            let ground = on(given.clone());
+            assert_eq!(nas.shared(&ground, &known), with_nas, "{given} and the files of the NAS");
+            assert_eq!(
+                here.shared(&ground, &known),
+                with_here,
+                "{given} and the files of this machine"
+            );
+            assert_eq!(ground.offsite(), off, "{given} off this machine");
+            assert_eq!(offsite(&paths, &storage(given.clone())), off, "{given} off this machine");
+        }
+        // Two clouds may be the same account.
+        let cloud = on(rclone("drive", json!({})));
+        assert_eq!(cloud.shared(&cloud, &known), Shared::Unknown);
+        assert_eq!(cloud.shared(&Ground::Unknown, &known), Shared::Unknown);
+        // The disk of a storage is found by its UUID, wherever it is mounted; without udev's
+        // database, as in a container, by its mount alone.
+        let disk = |uuid: &str, at: &str| on(json!({"kind": "local", "location": at, "disk_uuid": uuid}));
+        let sdf = Ground::Disks(BTreeSet::from(["sdf".to_string()]));
+        assert_eq!(disk("abcd-1234", "/mnt/elsewhere"), sdf);
+        std::fs::remove_dir_all(&paths.udev).unwrap();
+        assert_eq!(disk("abcd-1234", "/mnt/plugged"), Ground::Unknown);
+        assert_eq!(
+            disk("abcd-1234", "/windows"),
+            Ground::Disks(BTreeSet::from(["sdd".to_string()]))
+        );
+    }
+
+    #[test]
+    fn links_are_followed_but_not_into_a_share() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let paths = paths_in(&root);
+        for name in ["here", "there", "share"] {
+            std::fs::create_dir(root.join(name)).unwrap();
+        }
+        crate::disks::tests::plug_in(&paths, "sda", 0, &[]);
+        crate::disks::tests::plug_in(&paths, "sdb", 16, &[]);
+        let line = |number: &str, name: &str, of: &str| format!("30 1 {number} / {}/{name} rw - {of} rw\n", root.display());
+        let mounted = [
+            line("8:0", "here", "ext4 /dev/sda"),
+            line("8:16", "there", "ext4 /dev/sdb"),
+            line("0:60", "share", "nfs4 nas.lan:/x"),
+        ];
+        std::fs::write(&paths.mountinfo, mounted.concat()).unwrap();
+        for name in ["here", "share"] {
+            std::os::unix::fs::symlink(root.join("there"), root.join(name).join("link")).unwrap();
+        }
+        let disk = |name: &str| Ground::Disks(BTreeSet::from([name.to_string()]));
+        assert_eq!(of_folder(&paths, &root.join("here/files")), disk("sda"));
+        assert_eq!(of_folder(&paths, &root.join("here/link/files")), disk("sdb"));
+        assert_eq!(of_path(&paths, &root.join("here/link")), disk("sda"));
+        assert_eq!(of_folder(&paths, &root.join("share/link")), Ground::Server("nas.lan".into()));
+    }
+
+    #[test]
+    fn this_very_machine() {
+        let name = crate::syslog::host_name();
+        for host in [
+            "localhost",
+            "LOCALHOST.",
+            "rest.localhost",
+            "127.0.0.1",
+            "127.8.9.10",
+            "::1",
+            "0.0.0.0",
+            &name,
+        ] {
+            assert!(is_here(host), "{host}");
+        }
+        for host in [
+            "nas.lan",
+            "192.0.2.1",
+            "2001:db8::1",
+            "localhost.example.com",
+            "",
+            "127.0.0.1.example.com",
+        ] {
+            assert!(!is_here(host), "{host}");
+        }
+        assert!(addresses("127.0.0.1").contains(&"127.0.0.1".parse().unwrap()));
+        assert_eq!(addresses("not a name"), Vec::<IpAddr>::new());
+    }
+}

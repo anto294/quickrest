@@ -345,6 +345,27 @@ pub struct Counted {
     pub others: u64,
     /// The size of the files.
     pub bytes: u64,
+    /// The folder of the plan that this one is in, and that holds its files already, if any.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub inside: String,
+    /// What of them the groups of patterns match, where the scan was given some.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub apart: Vec<Apart>,
+}
+
+// ---------------------------
+//   Apart
+// ---------------------------
+/// The files of a folder that every one of some groups of patterns matches, and no other: whoever
+/// leaves some of the groups out takes away each of these that names one of them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Apart {
+    /// The names of the groups.
+    pub names: Vec<String>,
+    /// How many files.
+    pub files: u64,
+    /// Their size.
+    pub bytes: u64,
 }
 
 // ---------------------------
@@ -998,14 +1019,20 @@ impl Restic {
     }
 
     /// What a backup of folders would hold, counted by the engine's scan program without a
-    /// repository and without reading a file: args are the filters of the backup, "--" and
-    /// the folders.
+    /// repository and without reading a file: args are the filters of the backup, the groups of
+    /// patterns to count apart (--apart=NAME=PATTERN), "--" and the folders.
     ///
     /// It runs at the lowest priority and is stopped after limit: what it counted until
     /// then is given, marked as cut. A program without scan (a plain restic) is the error
     /// dry_run_unavailable.
     pub async fn scan(&self, args: &[String], limit: Duration) -> Result<Scan, ResticError> {
-        (self.log)(&format!("scan {}", args.join(" ")));
+        // The groups counted apart leave nothing out, and are many: their names are not told.
+        let told: Vec<&str> = args
+            .iter()
+            .map(String::as_str)
+            .filter(|a| !a.starts_with("--apart="))
+            .collect();
+        (self.log)(&format!("scan {}", told.join(" ")));
         let mut command = Command::new(&self.binary);
         command
             .arg("scan")
@@ -1041,6 +1068,11 @@ impl Restic {
                         dirs: number("dirs"),
                         others: number("others"),
                         bytes: number("bytes"),
+                        inside: String::new(),
+                        apart: data
+                            .get("apart")
+                            .and_then(|lines| serde_json::from_value(lines.clone()).ok())
+                            .unwrap_or_default(),
                     };
                     if data.get("progress").and_then(Value::as_bool) == Some(true) {
                         partial = Some(counted);
@@ -1624,6 +1656,15 @@ echo 'words with secret-password'
             "scan 19\nscan 19\n"
         );
         assert!(lines.lock().unwrap().iter().any(|l| l.starts_with("scan --exclude=cache ")));
+        let apart = restic
+            .scan(&args(&["--exclude=cache", "--apart=logs=*.log"]), Duration::from_secs(30))
+            .await
+            .unwrap();
+        assert_eq!((apart.folders[0].files, apart.folders[0].apart[0].files), (2, 1));
+        assert_eq!(
+            *lines.lock().unwrap().last().unwrap(),
+            format!("scan --exclude=cache -- {folder} {folder}/gone")
+        );
         // Out of time: what was counted until then, marked as cut.
         std::fs::write(dir.path().join("scan-slow"), "").unwrap();
         let cut = restic.scan(&args(&[]), Duration::from_millis(1500)).await.unwrap();
@@ -1636,6 +1677,80 @@ echo 'words with secret-password'
         let plain = Restic::new(&fake(), env, Arc::new(|_: &str| {}));
         let err = plain.scan(&args(&[]), Duration::from_secs(30)).await.unwrap_err();
         assert_eq!(err.code, "dry_run_unavailable");
+    }
+
+    /// The groups of patterns counted apart by the real engine say what leaving out some of them
+    /// leaves, as leaving them out does: whichever they are, one inside another too.
+    async fn counts_apart(restic: &Restic, data: &Path) {
+        let tree = data.join("tree");
+        for (path, size) in [
+            ("a/note.txt", 10),
+            ("a/.cache/x.bin", 100),
+            ("a/.cache/x.tmp", 1000),
+            ("a/.cache/node_modules/m.js", 7),
+            ("p/node_modules/lib/.cache/c", 70),
+            ("p/node_modules/a.tmp", 700),
+            ("p/.cachet/y", 3),
+            ("w/.cargo/registry/src/l.rs", 13),
+            ("w/.cargo/bin/tool", 17),
+        ] {
+            let file = tree.join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, vec![b'x'; size]).unwrap();
+        }
+        let groups: [(&str, &[&str]); 3] = [
+            ("caches", &["**/.cache", "**/__pycache__"]),
+            ("packages", &["**/node_modules", "**/.cargo/registry"]),
+            ("temporary", &["*.tmp"]),
+        ];
+        // The folder of a cache too: a folder that is asked for is taken, and what is in it matches.
+        for folder in [tree.clone(), tree.join("a/.cache")] {
+            let scan = |filters: Vec<String>| {
+                let mut args = filters;
+                args.extend(["--".to_string(), folder.to_string_lossy().into_owned()]);
+                async move { restic.scan(&args, Duration::from_secs(60)).await.unwrap().folders.remove(0) }
+            };
+            let of = |flag: &str, chosen: usize| -> Vec<String> {
+                let chosen = groups.iter().enumerate().filter(|(i, _)| chosen & (1 << i) != 0);
+                chosen
+                    .flat_map(|(_, (name, patterns))| patterns.iter().map(move |p| (name, p)))
+                    .map(|(name, p)| {
+                        if flag == "apart" {
+                            format!("--apart={name}={p}")
+                        } else {
+                            format!("--exclude={p}")
+                        }
+                    })
+                    .collect()
+            };
+            let all = scan(of("apart", 0b111)).await;
+            for chosen in 0..8 {
+                let left_out = |counted: &&Apart| {
+                    let names = groups.iter().enumerate().filter(|(i, _)| chosen & (1 << i) != 0);
+                    names
+                        .into_iter()
+                        .any(|(_, (name, _))| counted.names.iter().any(|n| n == name))
+                };
+                let gone: Vec<&Apart> = all.apart.iter().filter(left_out).collect();
+                let real = scan(of("exclude", chosen)).await;
+                assert_eq!(
+                    (
+                        all.files - gone.iter().map(|c| c.files).sum::<u64>(),
+                        all.bytes - gone.iter().map(|c| c.bytes).sum::<u64>()
+                    ),
+                    (real.files, real.bytes),
+                    "{} {chosen:03b}: {:?}",
+                    folder.display(),
+                    all.apart
+                );
+            }
+        }
+        // What makes no sense is refused, not counted as something else.
+        for odd in ["--apart=caches", "--apart=caches=!x", "--apart=caches=["] {
+            let args = [odd.to_string(), "--".into(), tree.to_string_lossy().into_owned()];
+            assert!(restic.scan(&args, Duration::from_secs(60)).await.is_err(), "{odd}");
+        }
+        std::fs::remove_dir_all(tree).unwrap();
     }
 
     #[tokio::test]
@@ -1672,6 +1787,8 @@ echo 'words with secret-password'
         ];
         let scan = restic.scan(&scan_args, Duration::from_secs(60)).await.unwrap();
         assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
+        assert_eq!(scan.folders[0].apart, []);
+        counts_apart(&restic, &data).await;
         std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();
         for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {

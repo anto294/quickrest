@@ -196,7 +196,8 @@ def find(data, ident, tags=()):
 
 
 def scan(opts, pos):
-    """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names alone.
+    """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names
+    alone, and so are those of --apart=NAME=PATTERN, counted apart for each combination of names.
 
     With a file scan-slow in FAKE_RESTIC_STATE, it tells how far it is in the first folder and then hangs.
     """
@@ -204,6 +205,11 @@ def scan(opts, pos):
     excluded = opts.get("exclude", [])
     larger = opts.get("exclude-larger-than", [""])[0]
     limit = int(larger) if larger.isdigit() else None
+    groups = [group.split("=", 1) for group in opts.get("apart", [])]
+
+    def names_of(path):
+        return frozenset(name for name, p in groups if any(fnmatch(part, p) for part in path.parts))
+
     slow = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "scan-slow").exists()
     failed = 0
     for source in pos:
@@ -211,7 +217,7 @@ def scan(opts, pos):
             out({"error": f"lstat {source}: no such file or directory", "item": source})
             failed += 1
             continue
-        files, dirs, size = 0, 1, 0
+        files, dirs, size, apart = 0, 1, 0, {}
         for root, folders, names in os.walk(source):
             folders[:] = [f for f in folders if not any(fnmatch(f, p) for p in excluded)]
             dirs += len(folders)
@@ -228,10 +234,16 @@ def scan(opts, pos):
                     continue
                 files += 1
                 size += length
+                names_ = names_of(Path(root).relative_to(source) / name)
+                if names_:
+                    count = apart.setdefault(names_, {"names": sorted(names_), "files": 0, "bytes": 0})
+                    count["files"] += 1
+                    count["bytes"] += length
         if slow:
             out({"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size, "progress": True})
             time.sleep(60)
-        out({"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size})
+        line = {"path": source, "files": files, "dirs": dirs, "others": 0, "bytes": size}
+        out({**line, "apart": list(apart.values())} if groups else line)
     out({"errors": failed})
 
 
