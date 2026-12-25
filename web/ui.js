@@ -244,13 +244,13 @@ function relative(seconds) {
 // A node that says how long ago (or in how long) a time is: its words follow the clock
 // (app.js moves them on every half minute, without drawing the page again).
 function ticking(node, seconds) {
-  if (seconds) node.dataset.at = String(seconds);
+  if (seconds) node.dataset.since = String(seconds);
   return node;
 }
 
 // Move on the words of every node that says how long ago a time is.
 function tickTimes() {
-  for (const node of document.querySelectorAll("[data-at]")) node.textContent = relative(Number(node.dataset.at));
+  for (const node of document.querySelectorAll("[data-since]")) node.textContent = relative(Number(node.dataset.since));
 }
 
 // A size in bytes, binary units.

@@ -1074,6 +1074,42 @@ test("a plan being written, or a repository being imported, stays when an operat
   }
 });
 
+test("the times shown move on by themselves, and nothing else of a page does", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  /** What a page is made of and its words, but for the times, are the same once these moved on. */
+  const same = async (what) => {
+    const [before, after] = await page.evaluate(() => {
+      const parts = () => {
+        const nodes = [...document.querySelectorAll("#view *, #panel *")];
+        const words = nodes.filter((node) => !node.childElementCount && !node.closest("[data-since]")).map((node) => node.textContent);
+        return { nodes: nodes.length, words: words.join("|") };
+      };
+      const were = parts();
+      tickTimes();
+      return [were, parts()];
+    });
+    expect(before.nodes, what).toBeGreaterThan(5);
+    expect(after, what).toEqual(before);
+  };
+  for (const [turn, name] of PAGES.entries()) {
+    await page.goto(`/?page=${turn}#/${name}`, { waitUntil: "networkidle" });
+    await expect(page.locator("#view > *").first()).toBeVisible();
+    await expect(page.locator("#view .skeleton")).toHaveCount(0);
+    await same(`#/${name}`);
+  }
+  // A plan being changed, in the panel: what is written stays, whichever part shows.
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "When");
+  await same("a part of a plan");
+  await openList(panel);
+  await panel.getByLabel("Name", { exact: true }).fill("Papers");
+  await same("the list of a plan");
+  await expect(panel.getByLabel("Name", { exact: true })).toHaveValue("Papers");
+});
+
 test("what changes under a dialog is drawn once the dialog is closed", async ({ page }) => {
   const history = await longHistory(page, 3);
   const elsewhere = await operationElsewhere(page);
