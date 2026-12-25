@@ -34,13 +34,14 @@ const PLAN_SECRETS: [&str; 3] = ["password", "db_password", "healthcheck_url"];
 /// itself what lets one write there), and the password of the email server.
 const SETTINGS_SECRETS: [&str; 2] = ["notify_url", "email_password"];
 /// The fields shown first, those one looks for; the others follow by name.
-const FIRST: [&str; 13] = [
+const FIRST: [&str; 14] = [
     "name",
     "enabled",
     "kind",
     "rclone_type",
     "location",
     "paths",
+    "containers",
     "source",
     "source_path",
     "storage",
@@ -202,6 +203,14 @@ pub struct Given {
 /// Whether a field is among those written.
 pub fn has(given: &[Given], field: &str) -> bool {
     given.iter().any(|one| one.field == field)
+}
+
+/// What was written to be in a list, not what was to go from it.
+pub fn put_in<'a>(given: &'a [Given], field: &str) -> Vec<&'a str> {
+    let written = given
+        .iter()
+        .filter(|one| one.field == field && one.how != How::Take && !one.value.is_empty());
+    written.map(|one| one.value.as_str()).collect()
 }
 
 /// Whether one of the fields written has a name that begins with one of these.

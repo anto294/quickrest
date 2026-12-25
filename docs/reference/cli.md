@@ -24,6 +24,7 @@ The commands ask the service that runs on the machine, so they need it running, 
 |---|---|
 | `quickrest status` | each plan's last and next backup, what runs now, what needs a look |
 | `quickrest plans`, `quickrest storages` | the plans and the storages, with their IDs |
+| `quickrest containers` | the [containers](../guide/plans.md#containers) of this machine, what each keeps, the plans that back it up, and what the plans made for some of them leave out |
 | `quickrest operations [PLAN]` | what ran and what runs, newest first (`--limit N`, 20 unless set) |
 | `quickrest log ID` | one operation: how it went, and its log |
 | `quickrest log` | the service's log: its last lines (`--lines N`, 50 unless set), those of one part of it (`--source restic`), and with `--follow` those that come |
@@ -110,7 +111,11 @@ sudo quickrest delete-plan Documents
 - **The fields** have the names of the page's documents, as in the
   [configuration as code](../admin/config-as-code.md#the-file): `quickrest plan PLAN --all` shows
   them. One badly written is refused, with the one it may be.
-- **A list** (`paths`, `excludes`, `iexcludes`, `tags`, `replicas`) is written once for each of its
+- **Containers** are named as `quickrest containers` lists them: `containers=docker:wiki`, or
+  `containers='docker:cloud/*'` for a whole project. The folders they keep now are taken into `paths`,
+  unless the command writes `paths` itself, and what was not taken is said, with the command that
+  plans the dump of a database. Named again, they give what they keep since.
+- **A list** (`paths`, `containers`, `excludes`, `iexcludes`, `tags`, `replicas`) is written once for each of its
   own: `paths=/a paths=/b`. `FIELD+=VALUE` adds one to those there are, `FIELD-=VALUE` takes one
   away, and `FIELD=` empties it.
 - **`storage`** and **`source`** take the name of a storage, or its ID. A copy in `replicas` is
@@ -297,7 +302,7 @@ service, an update for example.
 | 0 | done |
 | 1 | it failed, was cancelled, interrupted or refused, the service does not answer, or the answer could not be written; the reason is on standard error |
 | 2 | the command is not written as it should be: nothing was asked |
-| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer) |
+| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer, a container that keeps something no plan backs up) |
 | 130 | Ctrl+C: the command left, what it started goes on |
 
 In a script that must not go on without a backup, with or without warnings:
@@ -315,7 +320,8 @@ The commands have the roles **operator** and **restorer**, decided by the servic
 command. Of what an administrator manages they do some things more, one by one: make, change and
 delete plans and storages, pause a plan and let it run again, count what a backup would hold,
 change the settings, send a test notification, make a copy of QuickRest's state, look into a
-storage, look for an update, clear the history, and apply a file of configuration as code.
+storage and at the containers of the machine, look for an update, clear the history, and apply a file
+of configuration as code.
 
 Whatever the page asks the password again for is refused to a command by itself. It is done for a
 person who gives their password, and only as far as that person may:

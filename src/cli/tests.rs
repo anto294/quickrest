@@ -3310,3 +3310,248 @@ async fn the_small_ones_from_the_terminal() {
         "QuickRest 0.3.12 is the latest release.\n"
     );
 }
+
+/// The containers of the machine are listed with who backs them up; a plan is made of what some
+/// of them keep, takes what one more keeps, and says what it could not take.
+#[tokio::test]
+async fn containers_from_the_terminal() {
+    use crate::containers::Sockets;
+    use crate::containers::daemon::tests::Fake;
+    use crate::containers::tests::{id, told};
+    let bench = Bench::new().await;
+    // Nobody is there to ask.
+    let (code, out, _) = bench.run(&["containers"]).await;
+    assert_eq!(code, EXIT_OK);
+    assert!(out.starts_with("Root wants neither Docker nor Podman asked"), "{out}");
+    for folder in ["html", "config", "photos", "db", "wiki"] {
+        std::fs::create_dir_all(bench.path(&format!("data/{folder}"))).unwrap();
+    }
+    let at = |name: &str| bench.path(&format!("data/{name}"));
+    let away = bench.path("away");
+    std::fs::create_dir_all(&away).unwrap();
+    std::fs::write(at("compose.yaml"), "x").unwrap();
+    std::fs::write(at("more.yaml"), "x").unwrap();
+    let recipe = |mut one: Value, files: &str| {
+        one["Labels"]["com.docker.compose.project.config_files"] = json!(files);
+        one
+    };
+    let both = format!("{},{}", at("compose.yaml"), at("more.yaml"));
+    let mut old = told('e', "old", "nginx", "", &[]);
+    old["State"] = json!("exited");
+    let list = json!([
+        recipe(
+            told(
+                'a',
+                "cloud-app",
+                "nginx:alpine",
+                "cloud",
+                &[
+                    ("volume", "html", &at("html"), "/html", true),
+                    ("bind", "", &at("config"), "/config", false),
+                    ("bind", "", &away, "/away", true),
+                    ("bind", "", "/etc/localtime", "/etc/localtime", false),
+                ]
+            ),
+            &at("compose.yaml")
+        ),
+        recipe(
+            told(
+                'b',
+                "cloud-db",
+                "mariadb:11",
+                "cloud",
+                &[("volume", "db", &at("db"), "/var/lib/mysql", true)]
+            ),
+            &both
+        ),
+        told('c', "wiki", "wiki:2", "", &[("volume", "wiki", &at("wiki"), "/wiki", true)]),
+        old,
+    ]);
+    let fake = Fake::start(bench.dir.path(), "docker.sock", list);
+    fake.set(|answers| {
+        answers
+            .whole
+            .insert(id('b'), json!({"Config": {"Env": ["MARIADB_ROOT_PASSWORD=never-told"]}}));
+    });
+    bench.core.parts.store.set_sockets(Sockets::of(&[("docker", &fake.socket)]));
+    let out = bench.ok(&["containers"]).await;
+    // Data, the plan of the bench, backs up the folder all of these are in.
+    let line = |start: &str| {
+        let found = out
+            .lines()
+            .find(|line| line.trim_start().starts_with(start))
+            .unwrap_or_else(|| panic!("{start}: {out}"));
+        found.split_whitespace().map(str::to_string).collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(line("CONTAINER"), "CONTAINER IMAGE KEEPS BACKED UP BY");
+    assert_eq!(line("docker:cloud/*"), "docker:cloud/* project, 2 containers");
+    assert_eq!(
+        line("docker:cloud-app"),
+        format!("docker:cloud-app nginx:alpine {} Data", at("html"))
+    );
+    assert_eq!(line(&away), format!("{away} (outside BACKUP_ROOTS) -"));
+    // What the project was made from, once, whichever of them was made from it.
+    for file in ["compose.yaml", "more.yaml"] {
+        assert_eq!(line(&at(file)), format!("{} Data", at(file)));
+        assert_eq!(out.matches(file).count(), 1, "{out}");
+    }
+    assert_eq!(line("docker:cloud-db"), "docker:cloud-db mariadb:11 MariaDB, by its dump -");
+    assert_eq!(line(&at("db")), format!("{} Data", at("db")));
+    assert_eq!(line("docker:old"), "docker:old nginx, stopped - -");
+    assert!(!out.contains("localtime") && !out.contains("never-told"), "{out}");
+    assert_eq!(
+        bench.json(&["containers", "--json"]).await["containers"][0]["name"],
+        "cloud-app"
+    );
+
+    // A plan of a project: its folders are taken, and what is not is said, with what to do.
+    let (code, out, err) = bench.run(&["add-plan", "Cloud", "containers=docker:cloud/*"]).await;
+    let plan = || {
+        bench
+            .core
+            .parts
+            .store
+            .config()
+            .plans
+            .iter()
+            .find(|plan| plan.name == "Cloud")
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        (code, plan().paths, plan().containers),
+        (
+            EXIT_OK,
+            vec![at("html"), at("config"), at("compose.yaml")],
+            vec!["docker:cloud/*".to_string()]
+        ),
+        "{out}{err}"
+    );
+    assert!(
+        err.contains(&format!(
+            "cloud-app keeps data in {away}, which is not backed up: outside BACKUP_ROOTS"
+        )),
+        "{err}"
+    );
+    let command = "quickrest add-plan cloud-db database.kind=mariadb database.runtime=docker database.container=cloud-db \
+                   database.user=root storage=disk db_password=@FILE";
+    assert!(
+        err.contains(&format!(
+            "cloud-db runs a database: its dump is what to back up, in a plan of its own. To make it:\n  {command}"
+        )),
+        "{err}"
+    );
+    let shown = bench.ok(&["plan", "Cloud"]).await;
+    assert!(shown.contains("containers='docker:cloud/*'\n"), "{shown}");
+    // What was printed, to the letter, with a file for the password.
+    let file = bench.path("password");
+    std::fs::write(&file, "typed\n").unwrap();
+    let words: Vec<String> = command
+        .replace("@FILE", &format!("@{file}"))
+        .split(' ')
+        .skip(1)
+        .map(str::to_string)
+        .collect();
+    bench.ok(&words.iter().map(String::as_str).collect::<Vec<_>>()).await;
+    // Something is left out still: said, with an exit code of its own.
+    let (code, out, _) = bench.run(&["containers"]).await;
+    assert_eq!(code, EXIT_WARNING, "{out}");
+    // What may not be backed up can be left out by name, with the command that is said.
+    let leave = format!("quickrest change-plan Cloud excludes+={away}");
+    let gap = format!("! Cloud: cloud-app keeps data in {away}, and no plan backs it up.\n    to leave it out: {leave}\n");
+    assert!(out.ends_with(&format!("\n\n{gap}")), "{out}");
+    assert!(
+        out.contains("MariaDB, by its dump")
+            && out
+                .lines()
+                .any(|line| line.starts_with("docker:cloud-db") && line.ends_with("  cloud-db")),
+        "{out}"
+    );
+    let run = async |command: &str| {
+        let words: Vec<&str> = command.split(' ').skip(1).collect();
+        bench.ok(&words).await
+    };
+    run(&leave).await;
+    assert_eq!(bench.run(&["containers"]).await.0, EXIT_OK);
+    // One more container: its folder comes with it, those there stay.
+    run("quickrest change-plan Cloud containers+=docker:wiki").await;
+    assert_eq!(plan().paths, [at("html"), at("config"), at("compose.yaml"), at("wiki")]);
+    // Something a container keeps since: said, and the command takes it. So does naming it again.
+    let since = |folders: &[&str]| {
+        let mounts: Vec<_> = folders.iter().map(|folder| ("bind", "", *folder, *folder, true)).collect();
+        fake.set(|answers| answers.list[2] = told('c', "wiki", "wiki:2", "", &mounts));
+    };
+    let (wiki, photos, more) = (at("wiki"), at("photos"), at("more"));
+    std::fs::create_dir_all(&more).unwrap();
+    since(&[&wiki, &photos]);
+    let (code, out, _) = bench.run(&["containers"]).await;
+    // The plan of the bench has all of it: it is told of one that nobody backs up.
+    assert_eq!(code, EXIT_OK, "{out}");
+    bench.change(json!({"paths": [at("docs")]})).await;
+    let (code, out, _) = bench.run(&["containers"]).await;
+    let take = format!("quickrest change-plan Cloud paths+={photos}");
+    assert_eq!(code, EXIT_WARNING, "{out}");
+    assert!(
+        out.ends_with(&format!(
+            "! Cloud: wiki keeps data in {photos}, and no plan backs it up.\n    to back it up: {take}\n"
+        )),
+        "{out}"
+    );
+    run(&take).await;
+    since(&[&wiki, &photos, &more]);
+    run("quickrest change-plan Cloud containers+=docker:wiki").await;
+    assert_eq!(
+        plan().paths,
+        [at("html"), at("config"), at("compose.yaml"), wiki, photos, more]
+    );
+    assert_eq!(bench.run(&["containers"]).await.0, EXIT_OK);
+    // The folders written in the command are those, and nobody is asked.
+    fake.set(|answers| answers.asked.clear());
+    bench
+        .ok(&[
+            "change-plan",
+            "Cloud",
+            "containers=docker:cloud-app",
+            &format!("paths={}", at("photos")),
+        ])
+        .await;
+    assert_eq!(plan().paths, [at("photos")]);
+    assert!(fake.paths().is_empty(), "{:?}", fake.paths());
+    // One taken out brings nothing; what a folder of the plan has in it is not written again.
+    run("quickrest change-plan Cloud containers+=docker:old").await;
+    run("quickrest change-plan Cloud containers-=docker:cloud-app").await;
+    assert_eq!(plan().paths, [at("photos")]);
+    let whole = bench.path("data");
+    run(&format!("quickrest change-plan Cloud paths={whole}")).await;
+    run("quickrest change-plan Cloud containers+=docker:wiki").await;
+    assert_eq!(plan().paths, [whole]);
+
+    // What cannot be made says why.
+    for (words, said) in [
+        (
+            "containers=docker:nobody",
+            "there is no container docker:nobody: quickrest containers lists those there are".to_string(),
+        ),
+        (
+            "containers=docker:cloud-db",
+            format!("cloud-db runs a database: its dump is what to back up, in a plan of its own. To make it:\n  {command}"),
+        ),
+        ("containers=docker:old", "old keeps nothing on this machine".to_string()),
+    ] {
+        // Its dump has a plan by now: taken away first.
+        if words.ends_with("-db") {
+            bench.ok(&["delete-plan", "cloud-db", "--yes"]).await;
+        }
+        let (code, _, err) = bench.run(&["add-plan", "Other", words]).await;
+        assert_eq!(
+            (code, err.trim_end().trim_start_matches("quickrest: ")),
+            (EXIT_FAILED, said.as_str())
+        );
+    }
+    fake.set(|answers| answers.refuses = Some(500));
+    let (code, _, err) = bench.run(&["add-plan", "Other", "containers=docker:wiki"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    assert!(err.contains("Docker did not tell its containers: not today"), "{err}");
+    let (_, _, err) = bench.run(&["add-plan", "Other", "containers=wiki"]).await;
+    assert!(err.contains("there is no container wiki"), "{err}");
+}

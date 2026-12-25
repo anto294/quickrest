@@ -7,6 +7,7 @@ use serde_json::Value;
 use super::fields::{self, Kind};
 use crate::alerts::texts;
 use crate::clock::local_text;
+use crate::containers::{database_name, runtime_name};
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
 use crate::text::for_terminal;
 
@@ -672,6 +673,218 @@ pub fn storages(names: &Names) -> String {
         return "No storage yet: add one in the page.\n".into();
     }
     table(&["ID", "STORAGE", "KIND", ">PLANS", "LAST TEST"], &rows)
+}
+
+// ---------------------------
+//   Containers in words
+// ---------------------------
+/// The containers of the machine, each as a plan names it, with what it keeps and the plans that
+/// back it up; then the daemons that told nothing, and what is left out of the containers that a
+/// plan was made for.
+pub fn containers(told: &Value, names: &Names) -> String {
+    let all = list(&told["containers"]);
+    let same = |a: &Value, b: &Value| a["runtime"] == b["runtime"] && a["project"] == b["project"];
+    let mut rows: Vec<Vec<String>> = Vec::new();
+    for (at, one) in all.iter().enumerate() {
+        let (runtime, project) = (plain(&one["runtime"]), plain(&one["project"]));
+        if !project.is_empty() && (at == 0 || !same(one, &all[at - 1])) {
+            let its: Vec<&Value> = all.iter().filter(|other| same(one, other)).collect();
+            let count = its.len().to_string();
+            let count = text("containers.count", &[("count", count.clone()), ("n", count)]);
+            rows.push(vec![format!("{runtime}:{project}/*"), String::new(), count, String::new()]);
+            // What they were made from, once for all of them.
+            let mut made = Vec::new();
+            for file in its.iter().flat_map(|one| kept(one, names, "recipe")) {
+                if !made.contains(&file) {
+                    made.push(file);
+                }
+            }
+            rows.extend(
+                made.into_iter()
+                    .map(|(what, by)| vec![String::new(), String::new(), what, by]),
+            );
+        }
+        let mut image = plain(&one["image"]);
+        if ["exited", "created", "dead"].contains(&one["state"].as_str().unwrap_or_default()) {
+            let _ = write!(image, ", {}", text("containers.stopped", &[]));
+        }
+        let mut whose = [format!("{runtime}:{}", plain(&one["name"])), image];
+        for (what, by) in keeps(one, names) {
+            let [name, image] = std::mem::take(&mut whose);
+            rows.push(vec![name, image, what, by]);
+        }
+    }
+    let mut shown = if rows.is_empty() {
+        String::new()
+    } else {
+        table(&["CONTAINER", "IMAGE", "KEEPS", "BACKED UP BY"], &rows)
+    };
+    for line in silent_runtimes(told) {
+        let _ = writeln!(shown, "{}", clean(&line));
+    }
+    if shown.is_empty() {
+        let _ = writeln!(shown, "{}", text("containers.empty", &[]));
+    }
+    let gaps = told["uncovered"].as_object().into_iter().flatten();
+    for (at, (plan, gap)) in gaps
+        .flat_map(|(plan, gaps)| list(gaps).iter().map(move |gap| (plan, gap)))
+        .enumerate()
+    {
+        let first = if at == 0 { "\n" } else { "" };
+        let _ = writeln!(
+            shown,
+            "{first}! {}: {}",
+            clean(&names.name("plans", plan)),
+            clean(&gap_text(gap))
+        );
+        if let Some(command) = gap_command(plan, gap, all, names) {
+            let _ = writeln!(shown, "    {command}");
+        }
+    }
+    shown
+}
+
+/// What closes a gap: the command that takes the folder into the plan, or leaves out by name one
+/// that may not be backed up, or that plans the dump.
+fn gap_command(plan: &str, gap: &Value, all: &[Value], names: &Names) -> Option<String> {
+    let container = plain(&gap["container"]);
+    let one = all
+        .iter()
+        .find(|one| container == format!("{}:{}", plain(&one["runtime"]), plain(&one["name"])))?;
+    match gap["code"].as_str()? {
+        "folder" => {
+            let (name, path) = (fields::quoted(&names.name("plans", plan)), plain(&gap["what"]));
+            let folder = list(&one["folders"]).iter().find(|folder| folder["path"] == path)?;
+            Some(if folder["problem"] == "" {
+                format!("to back it up: quickrest change-plan {name} paths+={}", fields::quoted(&path))
+            } else {
+                let pattern = fields::quoted(&crate::containers::pattern_of(&path));
+                format!("to leave it out: quickrest change-plan {name} excludes+={pattern}")
+            })
+        }
+        "dump" => {
+            let document = list(&names.config["plans"]).iter().find(|one| one["id"] == *plan)?;
+            let storage = names.name("storages", document["storage"].as_str()?);
+            Some(format!("to make it: {}", dump_command(one, &storage)))
+        }
+        _ => None,
+    }
+}
+
+/// What a container keeps, each with the plans that back it up: of a database its dump, and its
+/// files only where one takes them; never nothing.
+fn keeps(one: &Value, names: &Names) -> Vec<(String, String)> {
+    let mut keeps = Vec::new();
+    if let Some(kind) = one["database"]["kind"].as_str() {
+        let dump = text("containers.its_dump", &[("kind", database_name(kind).to_string())]);
+        keeps.push((dump, backed_up_by(&one["database"]["plans"], names)));
+    }
+    keeps.extend(kept(one, names, "data"));
+    keeps.extend(kept(one, names, "database").into_iter().filter(|(_, by)| by != NOTHING));
+    if one["project"] == "" {
+        keeps.extend(kept(one, names, "recipe"));
+    }
+    if keeps.is_empty() {
+        keeps.push((NOTHING.into(), NOTHING.into()));
+    }
+    keeps
+}
+
+/// The plans of a list of IDs, by their names.
+fn backed_up_by(ids: &Value, names: &Names) -> String {
+    let of = list(ids)
+        .iter()
+        .map(|id| names.name("plans", id.as_str().unwrap_or_default()));
+    let of = of.collect::<Vec<_>>().join(", ");
+    if of.is_empty() { NOTHING.into() } else { of }
+}
+
+/// The folders of a container that hold something (containers::Holds), each with the plans that
+/// back it up, and why it cannot be.
+fn kept(one: &Value, names: &Names, holds: &str) -> Vec<(String, String)> {
+    let of = list(&one["folders"]).iter().filter(|folder| folder["holds"] == holds);
+    of.map(|folder| {
+        let mut what = plain(&folder["path"]);
+        if let Some(why) = folder["problem"].as_str().filter(|why| !why.is_empty()) {
+            let _ = write!(what, " ({})", text(&format!("containers.short_{why}"), &[]));
+        }
+        (what, backed_up_by(&folder["plans"], names))
+    })
+    .collect()
+}
+
+/// Something of a container that no plan backs up, in the words of the page.
+fn gap_text(gap: &Value) -> String {
+    let (container, code, what) = (plain(&gap["container"]), plain(&gap["code"]), plain(&gap["what"]));
+    let (runtime, name) = container.split_once(':').unwrap_or(("", &container));
+    let params = [
+        ("name", name.trim_end_matches("/*").to_string()),
+        (
+            "what",
+            if code == "dump" {
+                database_name(&what).to_string()
+            } else {
+                what
+            },
+        ),
+        ("runtime", runtime_name(runtime).into()),
+    ];
+    let of = if code == "gone" && name.ends_with("/*") {
+        "_project"
+    } else {
+        ""
+    };
+    text(&format!("uncovered.{code}{of}"), &params)
+}
+
+/// Why each daemon that told nothing did, in the words of the page: once, when neither is here.
+pub fn silent_runtimes(told: &Value) -> Vec<String> {
+    let runtimes = told["runtimes"].as_object().into_iter().flatten();
+    let states: Vec<(&str, &str)> = runtimes
+        .map(|(runtime, told)| (runtime.as_str(), told["state"].as_str().unwrap_or_default()))
+        .collect();
+    let has = |wanted: &str| states.iter().any(|(_, state)| *state == wanted);
+    let mut lines = Vec::new();
+    for (runtime, state) in &states {
+        match (*runtime, *state) {
+            ("podman", "off") => {
+                let open = text("containers.podman_off", &[]);
+                lines.push(format!("{open} sudo systemctl enable --now podman.socket"));
+            }
+            (runtime, "off" | "denied" | "silent") => {
+                let why = plain(&told["runtimes"][runtime]["text"]);
+                let params = [("name", runtime_name(runtime).to_string()), ("text", why)];
+                lines.push(text(&format!("containers.{state}"), &params));
+            }
+            _ => {}
+        }
+    }
+    if lines.is_empty() && !has("ok") {
+        let key = match (told["inside"] == true, has("unset")) {
+            (true, _) => "containers.inside",
+            (false, true) => "containers.unset",
+            (false, false) => "containers.none",
+        };
+        lines.push(text(key, &[]));
+    }
+    lines
+}
+
+/// The command that makes a plan of the dump of a container's database, on a storage.
+pub fn dump_command(one: &Value, storage: &str) -> String {
+    let word = |value: &Value| fields::quoted(&plain(value));
+    let (name, database) = (word(&one["name"]), &one["database"]);
+    let mut command = format!(
+        "quickrest add-plan {name} database.kind={} database.runtime={} database.container={name} database.user={} storage={}",
+        word(&database["kind"]),
+        word(&one["runtime"]),
+        word(&database["user"]),
+        fields::quoted(storage),
+    );
+    if database["password"].as_str().is_some_and(|name| !name.is_empty()) {
+        command.push_str(" db_password=@FILE");
+    }
+    command
 }
 
 // ---------------------------
