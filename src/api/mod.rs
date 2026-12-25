@@ -556,11 +556,12 @@ fn as_command(headers: &mut HeaderMap) {
 // ---------------------------
 /// Whether a command may make a request that its roles do not allow (an administrator's): make,
 /// change and delete plans and storages, pause a plan and let it run again, count what a backup
-/// would hold, run a command of restic's that only reads, look into a storage and at a repository
-/// there, change the settings, send a test notification, list and make the copies of the state,
-/// note that the recovery kit was put away, look for an update, take operations out of the
-/// history, and check and apply the configuration as code. One by one, so that a command does what
-/// quickrest has a word for, and no more. What the page asks the password for is refused all the same: a command has none.
+/// would hold, run a command of restic's that only reads, look into a storage, at a repository
+/// there and at the containers of the machine, change the settings, send a test notification, list
+/// and make the copies of the state, note that the recovery kit was put away, look for an update,
+/// take operations out of the history, and check and apply the configuration as code. One by one,
+/// so that a command does what quickrest has a word for, and no more. What the page asks the
+/// password for is refused all the same: a command has none.
 fn command_may(method: &Method, template: &str, path: &str) -> bool {
     let last = path.rsplit('/').next().unwrap_or_default();
     match (method.as_str(), template) {

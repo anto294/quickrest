@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use futures_util::StreamExt as _;
 use hyper::Method;
 use regex::Regex;
 use serde::Serialize;
@@ -39,6 +40,9 @@ const NOBODY: &str = "none";
 /// How long a look at all of them may take: each is asked for its list and for its databases, and
 /// a folder may be on a disk that does not answer.
 const LOOK_TIME: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 25 });
+/// How many containers a daemon is asked about at the same time: one it cannot tell of, that is
+/// waited for until nobody waits any more (daemon::ask), holds up none of the others.
+const AT_ONCE: usize = 32;
 /// The containers read of a daemon at most, and the folders of each.
 const MAX_CONTAINERS: usize = 1000;
 const MAX_FOLDERS: usize = 100;
@@ -641,7 +645,8 @@ impl Containers {
     pub async fn look(&self) -> Told {
         let looked = tokio::time::timeout(LOOK_TIME, self.look_whole()).await;
         looked.unwrap_or_else(|_| {
-            let silent = |runtime| (runtime, Runtime::new("silent", "a folder of its containers does not answer"));
+            let why = format!("the look at its containers did not end in {} seconds", LOOK_TIME.as_secs());
+            let silent = |runtime| (runtime, Runtime::new("silent", &why));
             Told {
                 inside: self.here != Here::Machine,
                 runtimes: RUNTIMES.into_iter().map(silent).collect(),
@@ -730,15 +735,17 @@ impl Containers {
             .take(MAX_CONTAINERS)
             .filter_map(|told| Raw::read(runtime, told))
             .collect();
-        for raw in &mut raws {
+        let databases = raws.iter_mut().filter_map(|raw| {
             let kind = raw.seems();
-            if !kind.is_empty() {
-                let path = format!("/containers/{}/json", raw.told.id);
-                // One that went away meanwhile, or that nothing is told of, still runs what it seems to.
-                let whole = daemon::ask(socket, Method::GET, &path, None).await;
-                raw.runs(kind, &whole.map(|(_, whole)| whole).unwrap_or_default());
-            }
-        }
+            (!kind.is_empty()).then_some((raw, kind))
+        });
+        let ask = async |(raw, kind): (&mut Raw, &'static str)| {
+            let path = format!("/containers/{}/json", raw.told.id);
+            // One that went away meanwhile, or that nothing is told of, still runs what it seems to.
+            let whole = daemon::ask(socket, Method::GET, &path, None).await;
+            raw.runs(kind, &whole.map(|(_, whole)| whole).unwrap_or_default());
+        };
+        futures_util::stream::iter(databases).for_each_concurrent(AT_ONCE, ask).await;
         Ok(raws)
     }
 }
@@ -1370,6 +1377,20 @@ pub(crate) mod tests {
         );
         let whole = document(&look, &store.config()).to_string();
         assert!(!whole.contains("pw-"), "no password is told: {whole}");
+        // Some that Docker has nothing to say of, however long one waits, hold the others up once.
+        fake.set(|answers| answers.stuck = ['b', 'c', 'd'].map(id).to_vec());
+        let begun = std::time::Instant::now();
+        let look = containers(&store, dir.path(), &fake, Here::Machine).look().await;
+        assert!(begun.elapsed() < LOOK_TIME, "{:?}", begun.elapsed());
+        let told: Vec<_> = look
+            .containers
+            .iter()
+            .map(|one| (one.name.as_str(), one.database.as_ref().unwrap().user.as_str()))
+            .collect();
+        assert_eq!(
+            told,
+            [("bare", "postgres"), ("conf", "root"), ("my", "root"), ("pg", "cloud")]
+        );
     }
 
     #[test]
