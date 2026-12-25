@@ -66,10 +66,10 @@
         <h1 id="title" tabindex="-1"></h1>
       </div>
       <div class="topbar-actions" id="actions"></div>
-      <button type="button" class="ghost search-button" id="search-button" data-icon="search"><span class="search-label" data-i18n="palette.button"></span><kbd>Ctrl K</kbd></button>
+      <button type="button" class="ghost search-button" id="search-button" data-icon="search" aria-keyshortcuts="Control+K"><span class="search-label" data-i18n="palette.button"></span><kbd aria-hidden="true">Ctrl K</kbd></button>
       <button type="button" class="icon-only ghost alerts-button" id="alerts-button" data-icon="bell" popovertarget="alerts" hidden><span class="alerts-count" id="alerts-count"></span></button>
     </header>
-    <div class="alerts" id="alerts" popover>
+    <div class="alerts" id="alerts" popover role="region">
       <h2 class="alerts-title" id="alerts-title" data-i18n="alerts.title"></h2>
       <div id="banners"></div>
       <section class="recent-messages" id="recent-messages" hidden>
@@ -81,13 +81,13 @@
   </div>
   <div class="visually-hidden" id="live" aria-live="polite"></div>
   <div class="scrim" id="scrim"></div>
-  <aside class="panel" id="panel" hidden aria-labelledby="panel-title" role="dialog" aria-modal="true">
+  <div class="panel" id="panel" hidden aria-labelledby="panel-title" role="dialog" aria-modal="true">
     <div class="panel-head">
       <h2 id="panel-title"></h2>
       <button type="button" class="icon-only ghost" id="panel-close" data-icon="close"></button>
     </div>
     <div class="panel-body" id="panel-body"></div>
-  </aside>
+  </div>
   <dialog class="dialog" id="dialog" aria-labelledby="dialog-title">
     <div class="dialog-head">
       <h2 id="dialog-title"></h2>

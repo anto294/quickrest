@@ -67,6 +67,16 @@ mod tests {
         assert!(defined.len() > 100, "the names were found: {}", defined.len());
     }
 
+    /// What each script of the page is for is told where the parts of QuickRest are.
+    #[test]
+    fn every_script_is_in_the_documentation() {
+        let told = include_str!("../docs/internals/architecture.md");
+        let script = |name: &&str| !name.contains('/') && name.rsplit_once('.').is_some_and(|(_, kind)| kind == "js");
+        let scripts = ASSETS.iter().map(|(name, _, _)| *name).filter(script);
+        let missing: Vec<_> = scripts.filter(|name| !told.contains(&format!("`{name}`"))).collect();
+        assert!(missing.is_empty(), "not in docs/internals/architecture.md: {missing:?}");
+    }
+
     #[test]
     fn the_page_uses_known_texts() {
         let english = keys("en");

@@ -33,7 +33,8 @@ use tokio_util::sync::CancellationToken;
 
 use self::fields::Kind;
 use self::person::Person;
-use self::show::{Names, clean, text};
+pub use self::show::clean;
+use self::show::{Names, text};
 use self::table::{
     ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
     JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, YES, ZIP, command_help, help, setup_help, usage,

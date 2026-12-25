@@ -27,10 +27,13 @@ const KEY_CHANGE_PHRASE = "CHANGE THE GLOBAL KEY";
 
 // One setting: its name and what it does, then its control.
 function settingRow(label, help, control, name = "") {
+  const id = `s${Math.random().toString(36).slice(2, 9)}`;
   const row = el("div", { class: "setting-row" },
-    el("div", { class: "setting-text" }, el("span", { class: "setting-label", text: label }), help ? el("small", { class: "muted", text: help }) : null),
+    el("div", { class: "setting-text" }, el("span", { class: "setting-label", id, text: label }), help ? el("small", { class: "muted", text: help }) : null),
     el("div", { class: "setting-control" }, control, el("small", { class: "field-error", role: "alert" })));
   if (name) row.dataset.field = name;
+  // A control with no name of its own has the row's, for who does not see that they are side by side.
+  for (const node of row.querySelectorAll("input, select, textarea")) if (!node.labels?.length && !node.hasAttribute("aria-label")) node.setAttribute("aria-labelledby", id);
   return row;
 }
 
@@ -879,7 +882,7 @@ function removeCopy(copy, redraw) {
 function copiesTable(copies, redraw) {
   if (!copies.length) return el("p", { class: "muted", text: t("selfbackup.no_copies") });
   return el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, [t("selfbackup.copy_when"), t("selfbackup.copy_why"), t("selfbackup.copy_what"), t("selfbackup.copy_size"), ""].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, [t("selfbackup.copy_when"), t("selfbackup.copy_why"), t("selfbackup.copy_what"), t("selfbackup.copy_size"), ""].map((h) => headCell(h)))),
     el("tbody", {}, copies.map((copy) => el("tr", {},
       el("td", { title: when(copy.created), text: copy.error ? copy.name : relative(copy.created) }),
       el("td", { text: copy.error ? t(`error.${copy.error}`) : t(`selfbackup.reason_${copy.reason}`) }),
@@ -1261,7 +1264,7 @@ function tokensTable(tokens, redraw) {
   const reach = (token) => (token.plans ? token.plans.map(planName).join(", ") : t("token.every_plan"));
   const ends = (token) => (token.expired ? el("span", { class: "state bad", text: t("token.expired") }) : token.expires ? el("span", { title: when(token.expires), text: relative(token.expires) }) : t("token.days_never"));
   return el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, [t("token.name"), t("people.roles"), t("token.reach"), t("token.ends"), t("token.last_used"), ""].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, [t("token.name"), t("people.roles"), t("token.reach"), t("token.ends"), t("token.last_used"), ""].map((h) => headCell(h)))),
     el("tbody", {}, tokens.map((token) => el("tr", {},
       el("td", { title: t("token.made_by", { by: token.by, time: when(token.created) }) }, el("strong", { text: token.name }), " ", el("span", { class: "mono small muted", text: token.id })),
       el("td", { text: rolesText(token.roles) }),
@@ -1303,7 +1306,7 @@ async function peoplePane(pane) {
     el("td", {}, totp),
     el("td", { class: "row-actions" }, ...actions));
   const people = el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, [t("people.name"), t("people.roles"), t("security.totp"), ""].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, [t("people.name"), t("people.roles"), t("security.totp"), ""].map((h) => headCell(h)))),
     el("tbody", {},
       row(data.owner.name, [el("span", { class: "badge info", title: t("people.owner_help"), text: t("people.owner") })], rolesText(["admin"]), totpState(data.owner.totp)),
       data.users.map((person) => row(person.name, [], rolesText(person.roles), totpState(person.totp),

@@ -49,6 +49,10 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The count of what a backup would take counted twice the files of a folder that is inside another one of the plan, in the page and with `quickrest dry-run`.
 - A folder that is not allowed, or an exclusion that is not valid, is named in its error: with many of them in the list, one had to guess.
 - The compliance report, in the page and with `quickrest report`, said that a copy in a folder that is a share of a NAS was not off this machine, and that one on a REST server of this very machine was.
+- With a screen reader, some controls had no name: the search button on a phone, the lists of choices in the settings, the bar of the first steps. The compliance table could not be scrolled with the keyboard in Safari, and a few titles skipped a level.
+- The browser's **Back** with a dialog open changed the page under it, and left the dialog there: on a phone, where one closes things that way, a question about a storage could stay over another page. It closes now.
+- With changes to give up, a page chosen in the same moment as another could stay closed, and the one just left open anew.
+- With the panel of a new storage open, any other page one chose, and the browser's **Back**, led to the storages instead.
 - What was written in a page in the very moment it came was lost when an operation started or ended just then: the page was drawn twice.
 - After a backup, the page of its plan could go on saying **No backup yet**, or the backup before, until something else happened: on a busy machine the service told the backup as over an instant before it had written it down.
 - The bell never said how an operation ended, and a screen reader did not hear it: of a backup it kept only that it was queued.

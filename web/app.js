@@ -466,10 +466,12 @@ const FADE_WAIT_MS = 80;
 function crossFade(draw) {
   if (!document.startViewTransition || document.hidden) return draw();
   let done;
-  document.startViewTransition(() => {
+  const fade = document.startViewTransition(() => {
     done = draw();
     return Promise.race([done, new Promise((resolve) => setTimeout(resolve, FADE_WAIT_MS))]);
   });
+  // Cut short by the next one, or by a window that changes size: the page is drawn all the same.
+  fade.ready.catch(() => {});
   return done;
 }
 
@@ -615,7 +617,7 @@ function updateAlerts() {
   if (!list.length) {
     // Only messages: a plain bell, without a count.
     bell.title = t("alerts.recent");
-    bell.setAttribute("aria-label", t("alerts.recent"));
+    for (const node of [bell, popover]) node.setAttribute("aria-label", t("alerts.recent"));
     if (bell.hidden && !drawing && popover.matches(":popover-open")) popover.hidePopover();
     return;
   }
@@ -623,7 +625,7 @@ function updateAlerts() {
   bell.classList.add(worst);
   const label = t("alerts.count", { count: list.length });
   bell.title = label;
-  bell.setAttribute("aria-label", label);
+  for (const node of [bell, popover]) node.setAttribute("aria-label", label);
   const seen = seenAlerts();
   const fresh = list.map((n) => n.textContent).filter((text) => !seen.has(text));
   if (fresh.length) {
@@ -688,7 +690,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   pageAfterLogin();
   await loadI18n();
   applyIcons(document);
-  for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
+  for (const [id, label] of [["menu", "nav.menu"], ["search-button", "palette.button"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
     const node = document.getElementById(id);
     node.title = t(label);
     node.setAttribute("aria-label", t(label));
@@ -753,15 +755,31 @@ document.addEventListener("DOMContentLoaded", async () => {
     await api("POST", "/api/v1/logout");
     location.href = "/login";
   });
+  // How many times one went to another page, and the address one was at while it is asked whether
+  // the changes there may be lost.
+  let turns = 0;
+  let from = null;
   window.addEventListener("hashchange", async (event) => {
-    // Going to another page with changes not saved: asked first; kept, the address goes back.
+    const mine = (turns += 1);
+    const to = new URL(event.newURL).hash;
+    leaveDialog(to);
     if (panelDirty() || viewDirty()) {
-      const to = location.hash;
-      history.replaceState(null, "", new URL(event.oldURL).hash);
-      if (!(await leavePanel()) || !(await leaveView())) return;
+      // Going to another page with changes not saved: asked first; kept, the address goes back.
+      from ??= new URL(event.oldURL).hash;
+      history.replaceState(null, "", from);
+      const may = (await leavePanel(true)) && (await leaveView());
+      // Another page was chosen meanwhile: it is that one's to open, or to ask.
+      if (mine !== turns) return;
+      from = null;
+      if (!may) return;
       history.pushState(null, "", to);
+    } else {
+      from = null;
+      // The page one leaves may have written its own address over this one in the meantime (a
+      // section of the settings, once the changes in another were given up).
+      if (location.hash !== to) history.replaceState(null, "", to);
     }
-    closePanel();
+    closePanel(true);
     // Another page, or another plan, starts at its top; a tab of the same one keeps the place.
     const fresh = pageOf(new URL(event.oldURL).hash) !== pageOf(location.hash);
     const before = drawn;

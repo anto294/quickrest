@@ -4149,8 +4149,9 @@ button.outline-row:hover {
   border-bottom: 1px solid var(--border);
 }
 
+/* No more of the color than this: the links in it would not stand out enough. */
 .container-row.on {
-  background: color-mix(in srgb, var(--accent) 7%, transparent);
+  background: color-mix(in srgb, var(--accent) 4%, transparent);
 }
 
 /* Under the name, not under the box to tick. */
@@ -5003,9 +5004,10 @@ details.more > summary .more-title {
   gap: 0.6rem;
 }
 
-.calendar-head h3 {
+.calendar-head h2 {
   margin: 0;
   min-width: 11rem;
+  font-size: 0.95rem;
   text-align: center;
   text-transform: capitalize;
 }
@@ -5143,7 +5145,7 @@ button.event.failed {
 /* On a phone a day is too narrow for words: the month and Today keep to the card, and each
    entry is a bar of its color (its time, kind and plan in its name, its operation on a tap). */
 @media (max-width: 640px) {
-  .calendar-head h3 {
+  .calendar-head h2 {
     flex: 1;
     min-width: 0;
   }

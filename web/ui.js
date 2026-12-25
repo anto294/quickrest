@@ -532,6 +532,7 @@ function openDialog(title, body, onclose) {
     // Not when another takes its place: the view is drawn when that one closes.
     if (event) redrawIfStale();
   };
+  dialog.at = location.hash;
   if (!dialog.open) dialog.showModal();
 }
 
@@ -539,6 +540,12 @@ function openDialog(title, body, onclose) {
 function closeDialog() {
   const dialog = document.getElementById("dialog");
   if (dialog.open) dialog.close();
+}
+
+// Close the dialog that was opened over a page one leaves for another (to, its address): the
+// browser's Back would leave it over that one. What was opened for that page stays.
+function leaveDialog(to) {
+  if (document.getElementById("dialog").at !== to) closeDialog();
 }
 
 // Ask a yes or no question in the dialog: true when confirmed.
@@ -556,8 +563,9 @@ function confirmDialog(title, text, confirmLabel, danger = false) {
   });
 }
 
-// Open the side panel with a title and a body; onclose runs when it closes. wide: with room for
-// two columns, where the screen has it.
+// Open the side panel with a title and a body; onclose(goes) runs when it closes: goes is true when
+// one leaves for another page, which has an address of its own. wide: with room for two columns,
+// where the screen has it.
 function openPanel(title, body, onclose, wide = false) {
   const panel = document.getElementById("panel");
   panel.classList.toggle("wide", wide);
@@ -572,8 +580,8 @@ function openPanel(title, body, onclose, wide = false) {
   panel.querySelector("#panel-close").focus();
 }
 
-// Close the side panel.
-function closePanel() {
+// Close the side panel; goes: true when one leaves for another page.
+function closePanel(goes) {
   const panel = document.getElementById("panel");
   if (panel.hidden) return;
   panel.classList.remove("open");
@@ -586,7 +594,8 @@ function closePanel() {
   panel.opener = null;
   const done = panel.onclose;
   panel.onclose = null;
-  if (done) done();
+  // As the handler of a button it is given the press.
+  if (done) done(goes === true);
   redrawIfStale();
 }
 
@@ -604,9 +613,9 @@ function panelDirty() {
 
 // Close the side panel as a person asks to (its close button, Escape, Cancel, another page):
 // with changes not saved, once they confirm to lose them. Whether it closed.
-async function leavePanel() {
+async function leavePanel(goes) {
   if (panelDirty() && !(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
-  closePanel();
+  closePanel(goes);
   return true;
 }
 
@@ -640,7 +649,7 @@ function setDensity(density) {
 // shows as a card of "name: value" lines (style.css).
 function labelCells(root) {
   for (const table of root.querySelectorAll("table.list")) {
-    const heads = [...table.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    const heads = [...table.querySelectorAll("thead th")].map((th) => (th.querySelector(".visually-hidden") ? "" : th.textContent.trim()));
     for (const row of table.querySelectorAll("tbody tr")) {
       [...row.children].forEach((cell, i) => {
         if (heads[i] && !cell.dataset.label) cell.dataset.label = heads[i];
@@ -991,10 +1000,17 @@ function card(title, actions, ...content) {
     ...content);
 }
 
+// The head of a column of a table. One of buttons, or of boxes to tick, shows none: what it is
+// (key) is said to a screen reader alone.
+function headCell(text, key = "table.actions", cls = null) {
+  return el("th", { class: cls }, text || el("span", { class: "visually-hidden", text: t(key) }));
+}
+
 // A long table in a box of its own height: its header stays on top while its rows scroll,
 // with a shade under it once they did.
 function stickyHead(table) {
-  const box = el("div", { class: "table-scroll long" }, table);
+  // Scrolled with the keyboard too: it is stopped at, by the name of the page.
+  const box = el("div", { class: "table-scroll long", tabindex: "0", role: "region", "aria-labelledby": "title" }, table);
   box.addEventListener("scroll", () => box.classList.toggle("scrolled", box.scrollTop > 0), { passive: true });
   return box;
 }

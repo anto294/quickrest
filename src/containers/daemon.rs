@@ -367,6 +367,8 @@ pub(crate) mod tests {
         pub cut: Option<usize>,
         /// It takes longer than anybody waits.
         pub slow: bool,
+        /// The same for what it says of these containers alone.
+        pub stuck: Vec<String>,
         /// It refuses everything with this.
         pub refuses: Option<u16>,
         /// What it was asked: the method, the path and the body.
@@ -444,7 +446,13 @@ pub(crate) mod tests {
     /// One container.
     async fn whole_of(State(answers): Shared, Named(name): Named<String>) -> Answer {
         asked(&answers, "GET", format!("/containers/{name}/json"), Value::Null).await?;
-        let whole = lock(&answers).whole.get(&name).cloned();
+        let (whole, stuck) = {
+            let answers = lock(&answers);
+            (answers.whole.get(&name).cloned(), answers.stuck.contains(&name))
+        };
+        if stuck {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+        }
         whole.map_or_else(
             || {
                 Err((

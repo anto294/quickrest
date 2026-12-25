@@ -651,8 +651,8 @@ function kindGrid(onpick) {
     const shown = all.filter((k) => (category === "all" || k.category === category) && (!wanted || `${k.name} ${k.type} ${k.description || ""}`.toLowerCase().includes(wanted)));
     if (category === "all" && !wanted) {
       const popular = POPULAR_KINDS.map((type) => shown.find((k) => k.type === type)).filter(Boolean);
-      grid.append(el("h4", { class: "kind-group", text: t("storage.most_used") }), ...popular.map(tile),
-        el("h4", { class: "kind-group", text: t("storage.every_kind") }), ...shown.filter((k) => !popular.includes(k)).map(tile));
+      grid.append(el("h3", { class: "kind-group", text: t("storage.most_used") }), ...popular.map(tile),
+        el("h3", { class: "kind-group", text: t("storage.every_kind") }), ...shown.filter((k) => !popular.includes(k)).map(tile));
       return;
     }
     for (const kind of shown) grid.append(tile(kind));
@@ -703,8 +703,8 @@ async function newStoragePanel() {
     }));
   };
   body.append(kindGrid(toForm));
-  openPanel(t("storage.new_title"), body, () => {
-    if (STATE.route.name === "storages" && STATE.route.id === "new") history.replaceState(null, "", "#/storages");
+  openPanel(t("storage.new_title"), body, (goes) => {
+    if (!goes && pageOf(location.hash) === "storages/new") history.replaceState(null, "", "#/storages");
   });
 }
 

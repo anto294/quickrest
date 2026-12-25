@@ -266,7 +266,7 @@ function operationsTable(ops, selected = null, onselect = null) {
   const oneTarget = ops.length > 1 && new Set(ops.map(target)).size === 1;
   const headers = [[t("operation.kind"), oneTarget ? "" : "fit"], oneTarget ? null : [t("operation.target"), ""], [t("operation.status"), "fit"], [t("operation.when"), "fit"], [t("operation.duration"), "fit"]].filter(Boolean);
   const table = el("table", { class: "list ops" },
-    el("thead", {}, el("tr", {}, selected ? el("th", { class: "fit" }) : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
+    el("thead", {}, el("tr", {}, selected ? headCell("", "table.choose", "fit") : null, headers.map(([h, cls]) => el("th", { class: cls || null, text: h })))),
     el("tbody", {}, ops.map((op) => el("tr", { class: "clickable", tabindex: 0, onclick: () => showOperation(op.id), onkeydown: (e) => e.key === "Enter" && showOperation(op.id) },
       pick(op),
       el("td", { class: oneTarget ? "op-kind" : "fit op-kind", text: t(`kind.${op.kind}`) }),
@@ -389,7 +389,7 @@ function setupChecklist() {
   }
   if (!left.length || hidden === left.join(",")) return null;
   const done = steps.length - left.length;
-  const bar = el("div", { class: "progress", role: "progressbar", "aria-valuemin": "0", "aria-valuemax": String(steps.length), "aria-valuenow": String(done) }, el("i"));
+  const bar = el("div", { class: "progress", role: "progressbar", "aria-label": t("checklist.title"), "aria-valuemin": "0", "aria-valuemax": String(steps.length), "aria-valuenow": String(done) }, el("i"));
   bar.firstChild.style.width = `${Math.round((done / steps.length) * 100)}%`;
   const node = card(t("checklist.title"), button(t("action.not_now"), () => {
     try {

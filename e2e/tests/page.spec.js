@@ -120,7 +120,7 @@ async function twoStatuses(page) {
 async function holdPages(page) {
   await page.evaluate(() => {
     const held = Object.assign(window, { held: [] }).held;
-    document.startViewTransition = (draw) => held.push(draw);
+    document.startViewTransition = (draw) => /** @type {any} */ ({ ready: Promise.resolve(held.push(draw)) });
   });
   return {
     count: () => page.evaluate(() => /** @type {any} */ (window).held.length),
@@ -178,8 +178,22 @@ async function openPlan(page) {
   await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
 }
 
+/** What went wrong in the scripts of the page during a test: nothing may. */
+let wrong = [];
+test.beforeEach(({ page }) => {
+  wrong = [];
+  page.on("pageerror", (error) => wrong.push(String(error)));
+});
 test.afterEach(async ({ page }) => {
   expect(await placeholders(page), "texts whose values were not given").toEqual([]);
+  expect(wrong, "errors of the page's scripts").toEqual([]);
+});
+
+test("one goes from page to page faster than they fade in, and nothing goes wrong", async ({ page }) => {
+  await logIn(page);
+  await page.evaluate(() => ["plans", "storages", "activity", "report", "settings", "plans"].forEach((name) => (location.hash = `#/${name}`)));
+  await expect(page.getByRole("heading", { name: "Plans", level: 1 })).toBeVisible();
+  await expect(page.locator("#view > .view-page")).toHaveCount(1);
 });
 
 test("no page runs out of the screen", async ({ page }) => {
@@ -191,6 +205,32 @@ test("no page runs out of the screen", async ({ page }) => {
     await expect(page.locator("#view .skeleton")).toHaveCount(0);
     expect(await overflows(page), `#/${name}`).toEqual([]);
     expect(await placeholders(page), `#/${name}`).toEqual([]);
+  }
+});
+
+/** What somebody who does not see the page is told only the kind of: a button, a field, the head of a
+ * column with no name; and the titles that come after one more than a level above them. */
+async function nameless(page) {
+  const tree = await page.locator("body").ariaSnapshot();
+  const kinds = /^(button|link|textbox|searchbox|combobox|listbox|checkbox|radio|switch|spinbutton|slider|progressbar|tab|menuitem|dialog|region|columnheader)(?=:| \[|$)/;
+  const without = tree.split("\n").map((line) => line.trim().replace(/^- /, "")).filter((line) => kinds.test(line));
+  const skipped = await page.evaluate(() => {
+    const titles = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter((node) => node.checkVisibility()).map((node) => [Number(node.tagName[1]), node.textContent]);
+    return titles.filter(([level], at) => at && level > titles[at - 1][0] + 1).map(([level, text]) => `h${level} "${text}"`);
+  });
+  return [...without, ...skipped];
+}
+
+test("everything one can press, fill in or read by columns has a name, on every page", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  await openPlan(page);
+  const plan = new URL(page.url()).hash.replace("#/", "");
+  for (const [turn, name] of [...PAGES, plan, `${plan}/runs`, "activity/calendar", "activity/log", "settings/general", "settings/system", "settings/people", "settings/access", "plans/import"].entries()) {
+    await page.goto(`/?page=${turn}#/${name}`, { waitUntil: "networkidle" });
+    await expect(page.locator("#view > *").first()).toBeVisible();
+    await expect(page.locator("#view .skeleton")).toHaveCount(0);
+    expect(await nameless(page), `#/${name}`).toEqual([]);
   }
 });
 
@@ -1088,6 +1128,40 @@ test("a plan being written, or a repository being imported, stays when an operat
       await page.reload();
     }
   }
+});
+
+test("from the panel of a new storage one goes where one chose to, and back", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans");
+  const panel = page.locator("#panel");
+  const open = async () => {
+    await page.evaluate(() => (location.hash = "#/storages/new"));
+    await expect(panel.getByRole("heading", { name: "New storage" })).toBeVisible();
+  };
+  // Closed, it leaves the page of the storages it is over.
+  await open();
+  await panel.getByRole("button", { name: "Close" }).first().click();
+  await expect(panel).toBeHidden();
+  await expect(page).toHaveURL(/#\/storages$/);
+  // Left for another page, that one opens; so does the one before, with the browser's button.
+  for (const leave of [() => page.evaluate(() => (location.hash = "#/activity")), () => page.goBack()]) {
+    await page.evaluate(() => (location.hash = "#/activity"));
+    await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+    await open();
+    await leave();
+    await expect(panel).toBeHidden();
+    await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+    await expect(page).toHaveURL(/#\/activity$/);
+  }
+  // So it is once what was written in it is given up.
+  await open();
+  await panel.getByRole("button", { name: /^Local folder/ }).first().click();
+  await panel.getByLabel("Name", { exact: true }).fill("Attic");
+  await page.evaluate(() => (location.hash = "#/activity"));
+  await page.getByRole("dialog", { name: "Discard the changes?" }).getByRole("button", { name: "Discard" }).click();
+  await expect(panel).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+  await expect(page).toHaveURL(/#\/activity$/);
 });
 
 test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
@@ -2426,6 +2500,70 @@ test("changes given up are not asked about again while the next page is still to
   await leaveHalfWritten(page, "/#/plans");
 });
 
+test("the last page one chose opens, however soon after another, with changes to give up", async ({ page }) => {
+  await logIn(page);
+  const written = async () => {
+    await page.goto("/#/plans/new");
+    await openPart(page.locator("#view"), "What");
+    await page.getByLabel("What to back up").fill("/home");
+  };
+  /** Give up the changes as long as it is asked, and see which page opens. */
+  const opens = async (name, address) => {
+    await expect(async () => {
+      await page.evaluate(() => /** @type {any} */ (document.querySelector("#dialog[open] .danger"))?.click());
+      await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible({ timeout: 300 });
+    }).toPass();
+    await expect(page.locator("#dialog")).toBeHidden();
+    await expect(page).toHaveURL(new RegExp(`#/${address}$`));
+  };
+  // Two in the same moment.
+  await written();
+  await page.evaluate(() => ["#/activity", "#/storages"].forEach((to) => (location.hash = to)));
+  await opens("Storages", "storages");
+  // One in the moment the changes to go to another are given up.
+  await written();
+  await page.evaluate(() => (location.hash = "#/activity"));
+  await expect(page.getByRole("dialog", { name: "Discard the changes?" })).toBeVisible();
+  await page.evaluate(() => {
+    /** @type {any} */ (document.querySelector("#dialog .danger")).click();
+    location.hash = "#/report";
+  });
+  await opens("Report", "report");
+  // So it is where a part of the page has an address of its own: a section of the settings, asked
+  // for before the changes in another are given up, and written over the page's after.
+  for (const first of ["the page", "the answer"]) {
+    await page.goto("/#/settings/notifications");
+    await page.locator('[data-field="notify_url"] input').fill("https://ntfy.sh/made-up");
+    await page.evaluate((order) => {
+      const press = (one) => /** @type {any} */ (document.querySelector(one)).click();
+      press('.settings-item[data-key="general"]');
+      if (order === "the answer") press("#dialog .danger");
+      location.hash = "#/storages";
+      if (order === "the page") press("#dialog .danger");
+    }, first);
+    await opens("Storages", "storages");
+  }
+  // Kept, one stays where one was, whichever was asked for last.
+  await written();
+  await page.evaluate(() => ["#/activity", "#/storages"].forEach((to) => (location.hash = to)));
+  await page.getByRole("dialog", { name: "Discard the changes?" }).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.locator("#dialog")).toBeHidden();
+  await expect(page).toHaveURL(/#\/plans\/new$/);
+  await expect(page.getByLabel("What to back up")).toHaveValue("/home");
+});
+
+test("the browser's Back closes a dialog: it does not stay over another page", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/activity");
+  await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+  await page.goto("/#/storages");
+  await page.locator("article.storage").first().getByRole("button", { name: "Delete" }).click();
+  await expect(page.locator("#dialog")).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+  await expect(page.locator("#dialog")).toBeHidden();
+});
+
 test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
@@ -3162,9 +3300,13 @@ function faintWords(page, root) {
       const text = words.currentNode.textContent.trim();
       const node = words.currentNode.parentElement;
       if (!text || !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || node.closest(":disabled, [aria-disabled=true]")) continue;
-      let behind = node;
-      while (behind.parentElement && color(getComputedStyle(behind).backgroundColor)[3] < 255) behind = behind.parentElement;
-      const ground = color(getComputedStyle(behind).backgroundColor);
+      // What is behind it, down to the first that lets nothing through: a tint is one more layer.
+      const layers = [];
+      for (let up = node; up; up = up.parentElement) {
+        layers.push(color(getComputedStyle(up).backgroundColor));
+        if (layers.at(-1)[3] === 255) break;
+      }
+      const ground = layers.reduceRight((under, [r, g, b, a]) => [r, g, b].map((value, i) => (value * a) / 255 + under[i] * (1 - a / 255)), [255, 255, 255]);
       let whole = 1;
       for (let up = node; up !== box; up = up.parentElement) whole *= Number(getComputedStyle(up).opacity);
       const ink = color(getComputedStyle(node).color).map((value, i) => value * whole + ground[i] * (1 - whole));
