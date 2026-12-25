@@ -1192,6 +1192,56 @@ test("from the panel of a new storage one goes where one chose to, and back", as
   await expect(page).toHaveURL(/#\/activity$/);
 });
 
+test("a page that draws itself again stays where one reads it", async ({ page }) => {
+  const elsewhere = await operationElsewhere(page);
+  // A repository that is not read at once, as one that is far away.
+  await page.route("**/api/v1/repos/*/snapshots?*", async (route) => {
+    await new Promise((done) => setTimeout(done, 600));
+    await route.continue().catch(() => {});
+  });
+  await answerWith(page, "/api/v1/report?**", (report) => (report.plans = Array.from({ length: 60 }, (_, at) => ({ ...report.plans[0], name: `Plan ${at + 1}` }))));
+  await logIn(page);
+  await openPlan(page);
+  /** Mark what is drawn, do something, and wait for the page to be drawn anew and whole. */
+  const drawnAgain = async (act) => {
+    await page.locator("#view .view-page").evaluate((node) => (node.dataset.before = "1"));
+    await act();
+    await expect(page.locator("#view [data-before]")).toHaveCount(0);
+    await expect(page.locator("#view .skeleton")).toHaveCount(0);
+  };
+  const whole = page.getByRole("tabpanel").getByRole("button", { name: "Browse", exact: true });
+  await expect(whole.first()).toBeVisible();
+  const at = await page.evaluate(() => {
+    window.scrollTo(0, Math.round((document.documentElement.scrollHeight - window.innerHeight) * 0.8));
+    const seen = Object.assign(window, { seen: [] }).seen;
+    window.addEventListener("scroll", () => seen.push(window.scrollY));
+    return window.scrollY;
+  });
+  expect(at).toBeGreaterThan(100);
+  await page.waitForTimeout(100);
+  // Where the page has been since, but for a few pixels: a time in words may take another line.
+  const away = () => page.evaluate((y) => [.../** @type {any} */ (window).seen.splice(0), window.scrollY].filter((other) => Math.abs(other - y) > 40), at);
+  expect(await away()).toEqual([]);
+  for (const running of [true, false]) {
+    await drawnAgain(async () => (elsewhere.running = running));
+    await expect(whole.first()).toBeVisible();
+    expect(await away(), running ? "an operation started" : "it ended").toEqual([]);
+  }
+  // Whole again, the page is as tall as what it holds: nothing holds it any more.
+  await expect.poll(() => page.locator("#view").evaluate((node) => node.style.minHeight)).toBe("");
+  // A table that scrolls in a box of its own; on a phone it is the page that does.
+  await page.goto("/#/report");
+  const table = page.locator("#view .table-scroll");
+  await expect(table.getByText("Plan 60", { exact: true })).toBeAttached();
+  const top = await table.evaluate((node) => {
+    node.scrollTop = 500;
+    return node.scrollTop;
+  });
+  await drawnAgain(() => page.evaluate(() => go("report")));
+  await expect(table.getByText("Plan 60", { exact: true })).toBeAttached();
+  await expect.poll(() => table.evaluate((node) => node.scrollTop)).toBe(top);
+});
+
 test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
   // An operation starts while the page that one goes to is still to come: the status has it drawn.
   const elsewhere = await operationElsewhere(page);
