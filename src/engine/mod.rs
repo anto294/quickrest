@@ -104,6 +104,7 @@ use crate::store::{KeyMissing, Store};
 
 mod backup;
 mod snapshots;
+mod stands;
 #[cfg(test)]
 mod tests;
 mod upkeep;
@@ -318,6 +319,9 @@ struct OpState {
     row: OpRow,
     /// Whether it ends with a warning (warn), when it does not fail.
     warned: bool,
+    /// Whether the older backups are to stay, whatever the retention: this one lacks a disk that
+    /// they had (stands.rs).
+    holds_old: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -445,6 +449,11 @@ impl Operation {
     /// Change the summary.
     fn summary(&self, change: impl FnOnce(&mut Map<String, Value>)) {
         change(&mut lock(&self.state).summary);
+    }
+
+    /// A number of the summary, 0 when it is not there.
+    fn counted(&self, key: &str) -> u64 {
+        lock(&self.state).summary.get(key).and_then(Value::as_u64).unwrap_or(0)
     }
 
     /// Set the progress.
@@ -875,6 +884,7 @@ impl Engine {
             state: Mutex::new(OpState {
                 row,
                 warned: false,
+                holds_old: false,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),

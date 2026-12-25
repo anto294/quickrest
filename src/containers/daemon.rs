@@ -1,6 +1,6 @@
 //! What is asked of Docker and Podman, each over the socket it listens on: the containers there
-//! are, what one of them was given, and a program run inside one (the dump of a database). Podman
-//! speaks Docker's API too, so there is one way for both.
+//! are, their volumes, what one of them was given, and a program run inside one (the dump of a
+//! database). Podman speaks Docker's API too, so there is one way for both.
 //!
 //! Whoever may write to such a socket can do anything on the machine. The core is root there
 //! already, and asks only what is in this module; the gateway cannot open the socket, and no

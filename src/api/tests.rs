@@ -1728,6 +1728,47 @@ fn what_needs_the_password_again() {
     }
 }
 
+/// A plan whose last backup had far fewer files, or none, is as it is once somebody saves it; what a
+/// disk that is away had is not forgotten so.
+#[tokio::test]
+async fn a_save_takes_the_files_as_they_are() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    for folder in ["repos/disk", "data"] {
+        std::fs::create_dir_all(dir.path().join(folder)).unwrap();
+    }
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let plan = json!({"name": "Data", "storage": disk, "path": "main", "paths": [dir.path().join("data")]});
+    let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    assert_eq!(status, 201);
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let history = &core.parts.history;
+    let key = format!("stood:{id}");
+    for (code, stays) in [
+        (Some("part_unmounted"), true),
+        (None, true),
+        (Some("other_disk"), false),
+        (Some("no_files"), false),
+    ] {
+        history.set_meta(&key, "{\"files\": 40, \"on\": {}}").unwrap();
+        let mut row = crate::history::OpRow {
+            kind: BACKUP.into(),
+            plan: Some(id.clone()),
+            repo: Some(id.clone()),
+            trigger: "schedule".into(),
+            status: "running".into(),
+            ..Default::default()
+        };
+        let op = history.add(&row).unwrap();
+        (row.status, row.error_code) = (crate::history::WARNING.into(), code.map(str::to_string));
+        history.update(op, &row, None).unwrap();
+        let (status, ..) = call(socket, "PUT", &format!("/api/v1/plans/{id}"), &[], &plan.to_string()).await;
+        assert_eq!(status, 200);
+        assert_eq!(history.get_meta(&key).unwrap().is_some(), stays, "{code:?}");
+    }
+}
+
 /// A repository that is already in a storage is opened with its password, imported as
 /// a plan with a key of its own, and its snapshots made the plan's when asked.
 #[tokio::test]
@@ -4242,9 +4283,11 @@ async fn containers_are_told() {
         told["containers"][0],
         json!({
             "runtime": "docker", "name": "app", "image": "nginx:alpine", "state": "running", "project": "cloud", "database": null,
-            "folders": [{"path": data, "volume": "html", "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
+            "folders": [{"path": data, "filesystem": told["containers"][0]["folders"][0]["filesystem"], "volume": "html",
+                "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
         })
     );
+    assert_eq!(told["leads"], json!({}));
     assert_eq!(
         told["containers"][1]["database"],
         json!({"kind": "postgresql", "user": "cloud", "password": "", "plans": []})

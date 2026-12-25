@@ -2,6 +2,9 @@
 //! then the retention, the replicas, the size measured and the configuration saved in the
 //! repository.
 
+use std::collections::BTreeMap;
+
+use super::stands::{Looked, stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, HOOK_TIMEOUT, OpError, OpResult, Operation, PathBuf, Plan,
@@ -9,6 +12,11 @@ use super::{
     code_of, config, config_mark, download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of,
     recovery,
 };
+use crate::ground::Stand;
+
+/// What look_at_sources gives: the folders that are there, those that are links with where they
+/// lead, and what they stand on, where that can be told.
+type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>);
 
 impl Engine {
     // ---- backup ----
@@ -44,31 +52,20 @@ impl Engine {
         let result = async {
             // Before the plan's own hook, which may take them away (docker compose down).
             let gaps = self.look_at_containers(&plan).await;
-            let mut gone = Vec::new();
+            // And what is mounted: the volumes of a container that is stopped are not any more.
+            let mut stands = BTreeMap::new();
             if !plan.hooks.before.is_empty() {
                 self.start(op);
                 op.phase("before_hook");
-                let before = self.mounted_in(&plan).await;
+                stands = self.standing(&plan).await;
                 self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
-                let after = self.mounted_in(&plan).await;
-                gone.extend(before.into_iter().filter(|point| !after.contains(point)));
             }
-            let backed = self.backup_with_retries(op, &plan, &repo, &target).await;
+            let backed = self.backup_with_retries(op, &plan, &repo, &target, &stands).await;
             if !plan.source.is_empty() && !plan.source_keep {
                 self.tidy_copies(Some(&plan.id)).await;
             }
             backed?;
-            let gone: Vec<String> = gone
-                .iter()
-                .map(|point| format!("{point} was mounted before the command, and is not any more"))
-                .collect();
-            for point in &gone {
-                self.log(op, point, SOURCE_QUICKREST);
-            }
-            if !gone.is_empty() {
-                op.warn("mounts_gone", &gone.join("; "));
-            }
             for gap in &gaps {
                 self.log(op, gap, SOURCE_QUICKREST);
             }
@@ -122,21 +119,6 @@ impl Engine {
         gaps.iter().map(crate::containers::Gap::text).collect()
     }
 
-    /// Where something is mounted that a backup of a plan would hold. Looked at before and after the
-    /// hook that comes before it: one that stops containers takes away the volumes that are mounted
-    /// only while they run, and leaves their folders there, empty.
-    async fn mounted_in(&self, plan: &Plan) -> Vec<String> {
-        let Some(disks) = self.disks.get() else {
-            return Vec::new();
-        };
-        let (disks, paths) = (Arc::clone(disks), plan.paths.clone());
-        let found = tokio::task::spawn_blocking(move || disks.mounted_in(&paths)).await;
-        let held = |point: &String| {
-            !crate::containers::left_out(plan, point) && (!plan.one_file_system || plan.paths.contains(point))
-        };
-        found.unwrap_or_default().into_iter().filter(held).collect()
-    }
-
     /// Before a backup: note a resumed one in its log and summary, and set the estimate of the
     /// totals (from the interrupted run's scan, else from the last backup that ended).
     pub(super) async fn prepare_backup(&self, op: &Operation, plan: &Plan) {
@@ -179,7 +161,15 @@ impl Engine {
     }
 
     /// restic backup, tried again after retry_delay minutes while it fails in a way that may pass.
-    pub(super) async fn backup_with_retries(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
+    /// stands is what the plan's folders stood on before its own command.
+    pub(super) async fn backup_with_retries(
+        &self,
+        op: &Operation,
+        plan: &Plan,
+        repo: &Repo,
+        target: &Target,
+        stands: &BTreeMap<String, Stand>,
+    ) -> OpResult<()> {
         loop {
             let attempt = async {
                 let copy = if plan.source.is_empty() {
@@ -193,7 +183,7 @@ impl Engine {
                 let target = self.with_key_now(target, &repo.id);
                 self.start(op);
                 op.phase("backup");
-                self.backup_once(op, plan, repo, &target, copy).await
+                self.backup_once(op, plan, repo, &target, copy, stands).await
             }
             .await;
             match attempt {
@@ -338,28 +328,36 @@ impl Engine {
         repo: &Repo,
         target: &Target,
         copy: Option<PathBuf>,
+        stands: &BTreeMap<String, Stand>,
     ) -> OpResult<()> {
         if plan.database.is_set() {
             return self.backup_dump(op, plan, repo, target).await;
         }
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
-        let (present, links) = if copy.is_some() {
-            (vec![".".to_string()], Vec::new())
+        let (mut present, links, looked) = if copy.is_some() {
+            (vec![".".to_string()], Vec::new(), None)
         } else {
-            let (wanted, roots) = (plan.paths.clone(), self.store.roots.backup.clone());
-            let look = move || {
-                paths::check_sources(&wanted, &roots).map(|present| {
-                    let links = paths::links_alone(&present);
-                    (present, links)
-                })
-            };
-            tokio::task::spawn_blocking(look)
-                .await
-                .map_err(|err| OpError::failed("internal_error", &err.to_string()))??
+            self.look_at_sources(plan, stands).await?
         };
-        for missing in plan.paths.iter().filter(|p| !present.contains(p)) {
-            self.log(op, &format!("Missing, left out: {missing}"), SOURCE_RESTIC);
+        let missing: Vec<&String> = if copy.is_some() {
+            Vec::new()
+        } else {
+            plan.paths.iter().filter(|p| !present.contains(p)).collect()
+        };
+        for path in &missing {
+            self.log(op, &format!("Missing, left out: {path}"), SOURCE_RESTIC);
+        }
+        // An empty folder in the place of a disk is not what the plan is for.
+        if let Some(looked) = &looked {
+            present.retain(|path| !looked.absent.contains_key(path));
+            if present.is_empty() {
+                return Err(OpError::Failed {
+                    code: "paths_unmounted".into(),
+                    text: looked.words(),
+                    retry: true,
+                });
+            }
         }
         let links: Vec<String> = links
             .iter()
@@ -430,7 +428,7 @@ impl Engine {
                     .await?
             }
         };
-        let missing = plan.paths.iter().filter(|p| !present.contains(p)).count();
+        let missing = missing.len();
         op.summary(|summary| {
             if file_errors > 0 {
                 summary.insert("file_errors".into(), json!(file_errors));
@@ -450,7 +448,26 @@ impl Engine {
         if !links.is_empty() {
             op.warn("paths_are_links", &links.join("; "));
         }
+        if let Some(looked) = &looked {
+            let whole = exit_code == EXIT_OK && missing == 0;
+            self.settle(op, plan, looked, whole).await;
+        }
         Ok(())
+    }
+
+    /// The folders of a plan that are there, those among them that are links, and what they stand on.
+    async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>) -> OpResult<Sources> {
+        let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
+        let (disks, history) = (self.disks.get().cloned(), Arc::clone(&self.history));
+        let look = move || {
+            paths::check_sources(&plan.paths, &roots).map(|present| {
+                let links = paths::links_alone(&present);
+                let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, stood(&history, &plan.id)));
+                (present, links, looked)
+            })
+        };
+        let looked = tokio::task::spawn_blocking(look).await;
+        Ok(looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))??)
     }
 
     /// One run of restic backup of a plan's database: its dump, streamed into the repository
@@ -522,7 +539,15 @@ impl Engine {
     /// A retention that fails is the end's failure, not the end: the snapshot of this backup is
     /// there, and its copies are made first.
     pub(super) async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
-        let forget = plan.forget && !self.protect_snapshots;
+        let held = lock(&op.state).holds_old;
+        if held && plan.forget {
+            self.log(
+                op,
+                "Retention not applied: the older backups may have what this one lacks",
+                SOURCE_QUICKREST,
+            );
+        }
+        let forget = plan.forget && !self.protect_snapshots && !held;
         let mut end = Ok(());
         if forget && self.keeps_all(repo).is_some() {
             self.log(

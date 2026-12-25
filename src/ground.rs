@@ -12,7 +12,7 @@ use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::Storage;
 use crate::disks::{Mount, Paths, decode, mounted, mounts, properties, read, unescape};
@@ -184,6 +184,51 @@ fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
 pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
     let holds = holding(mounts(&read(&paths.mountinfo)), folder);
     holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
+}
+
+// ---------------------------
+//   Stand
+// ---------------------------
+/// What is mounted where a folder is.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Stand {
+    /// The point it is mounted at: the folder, or one it is in.
+    pub point: String,
+    /// What is mounted there, as the mount or fstab says it: "/dev/sdb1", "nas:/films".
+    pub source: String,
+    /// The UUID of its filesystem, "" when it cannot be told: a disk may have another name at each
+    /// start of the machine.
+    pub uuid: String,
+}
+
+// ---------------------------
+//   Stand impl
+// ---------------------------
+impl Stand {
+    /// Whether another one is the same: at the same point, and the same filesystem where that can be
+    /// told. What the machine itself starts from is always there, whatever it is called.
+    pub fn is(&self, other: &Self) -> bool {
+        let same = if self.uuid.is_empty() || other.uuid.is_empty() {
+            self.source == other.source
+        } else {
+            self.uuid == other.uuid
+        };
+        self.point == other.point && (same || self.point == "/")
+    }
+}
+
+// ---------------------------
+//   stands
+// ---------------------------
+/// What folder stands on now; None for an automount that waits, of which nobody can tell.
+pub fn stands(paths: &Paths, folder: &Path) -> Option<Stand> {
+    let mount = holding(mounts(&read(&paths.mountinfo)), folder).filter(|mount| mount.fs_type != WAITS)?;
+    let uuid = device_of(paths, &mount).and_then(|name| record(paths, &name).remove("ID_FS_UUID"));
+    Some(Stand {
+        point: mount.point,
+        source: mount.source,
+        uuid: uuid.unwrap_or_default(),
+    })
 }
 
 // ---------------------------
@@ -583,6 +628,35 @@ mod tests {
             "elsewhere.lan" => of("192.0.2.20"),
             _ => Vec::new(),
         }
+    }
+
+    /// What is mounted where a folder is: the deepest point over it, with its UUID where udev knows it.
+    #[test]
+    fn what_a_folder_stands_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        crate::disks::tests::plug_in(&paths, "sdb1", 17, &[("ID_FS_UUID", "aa-bb")]);
+        let mounted = |lines: &str| std::fs::write(&paths.mountinfo, lines).unwrap();
+        let on = |folder: &str| stands(&paths, Path::new(folder));
+        let stand = |point: &str, source: &str, uuid: &str| Stand {
+            point: point.into(),
+            source: source.into(),
+            uuid: uuid.into(),
+        };
+        mounted(
+            "1 0 8:1 / / rw - ext4 /dev/sda1 rw\n40 1 8:17 / /mnt/usb rw - ext4 /dev/sdb1 rw\n41 1 0:40 / /mnt/nas rw - nfs4 nas:/films rw\n42 1 0:41 / /mnt/later rw - autofs systemd-1 rw\n",
+        );
+        assert_eq!(on("/mnt/usb/docs"), Some(stand("/mnt/usb", "/dev/sdb1", "aa-bb")));
+        assert_eq!(on("/mnt/nas"), Some(stand("/mnt/nas", "nas:/films", "")));
+        assert_eq!(on("/mnt/usb2"), Some(stand("/", "/dev/sda1", "")));
+        assert_eq!(on("/mnt/later/x"), None, "mounted when something looks into it");
+        // The same disk with another name at the next start; another one at its point; and the root.
+        let usb = stand("/mnt/usb", "/dev/sdb1", "aa-bb");
+        assert!(stand("/mnt/usb", "/dev/sdc1", "aa-bb").is(&usb));
+        assert!(!stand("/mnt/usb", "/dev/sdb1", "cc-dd").is(&usb));
+        assert!(!stand("/", "/dev/sda1", "").is(&usb));
+        assert!(!stand("/mnt/usb", "/dev/sdc1", "").is(&stand("/mnt/usb", "/dev/sdb1", "")));
+        assert!(stand("/", "/dev/sdb2", "").is(&stand("/", "/dev/sda2", "")));
     }
 
     /// Where a filesystem begins: by the device of each folder, and of a share by its mount alone.
