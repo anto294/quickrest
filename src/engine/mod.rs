@@ -541,6 +541,8 @@ pub struct Engine {
     woken: Mutex<HashMap<String, std::time::Instant>>,
     /// Which disks plugged in when needed are there; unset, every storage is.
     disks: OnceLock<Arc<crate::disks::Watch>>,
+    /// Looks at the containers of this machine; unset, no plan is looked after for its own.
+    containers: OnceLock<Arc<crate::containers::Containers>>,
 }
 
 // ---------------------------
@@ -608,6 +610,7 @@ impl Engine {
             lists: Arc::new(Mutex::new(0)),
             woken: Mutex::new(HashMap::new()),
             disks: OnceLock::new(),
+            containers: OnceLock::new(),
         })
     }
 
@@ -772,6 +775,11 @@ impl Engine {
     /// Tell which disks plugged in when needed are there.
     pub fn set_disks(&self, disks: Arc<crate::disks::Watch>) {
         let _ = self.disks.set(disks);
+    }
+
+    /// Look at each backup at the containers its plan was made for.
+    pub fn set_containers(&self, containers: Arc<crate::containers::Containers>) {
+        let _ = self.containers.set(containers);
     }
 
     /// The name of the storage of a repository when it is on a disk that is not plugged in.

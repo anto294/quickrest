@@ -21,6 +21,7 @@ use crate::consts::{
     RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag,
     env_text,
 };
+use crate::containers::{Containers, Here};
 use crate::engine::Engine;
 use crate::history::History;
 use crate::paths::{self, ProgramFault};
@@ -221,6 +222,14 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     }
     let disks = Arc::new(crate::disks::Watch::new(crate::disks::Paths::system()));
     engine.set_disks(Arc::clone(&disks));
+    store.set_sockets(crate::containers::Sockets::from_env(env)?);
+    let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
+    let containers = Arc::new(Containers::new(
+        Arc::clone(&store),
+        Arc::clone(&disks),
+        Here::look(Path::new("/"), &mountinfo),
+    ));
+    engine.set_containers(Arc::clone(&containers));
     let scheduler = Scheduler::new(Arc::clone(&engine), None);
     scheduler.set_notifier(Arc::clone(&notifier));
     let updates = Updates::new(env, Arc::clone(&history), program, &config_dir);
@@ -245,6 +254,7 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
             },
         )),
         disks,
+        containers,
         turns: crate::api::Turns::default(),
     });
 

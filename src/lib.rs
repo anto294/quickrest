@@ -21,6 +21,7 @@ pub mod clock;
 pub mod config;
 pub mod console;
 pub mod consts;
+pub mod containers;
 pub mod core;
 pub mod cron;
 pub mod dashboard;

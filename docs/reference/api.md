@@ -133,6 +133,32 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
 | `GET /api/v1/browse?path=` | A | list a folder of this machine inside `BACKUP_ROOTS` |
+| `GET /api/v1/containers` | A | the containers of this machine ([below](#containers)) |
+
+#### Containers
+
+`GET /api/v1/containers` asks Docker and Podman, and answers
+`{"inside", "runtimes", "containers", "uncovered"}`:
+
+- `inside`: whether QuickRest runs in a container itself, and sees only the folders it was given;
+- `runtimes`: for `docker` and `podman`, `{"state", "text"}`: `ok`, `none` (not on this machine),
+  `off` (nobody answers), `denied`, `silent` (anything else), `unset` (root wants it not asked), and
+  in `text` why, in words;
+- `containers`: each `{"runtime", "name", "image", "state", "project", "database", "folders"}`.
+  `database` is null, or `{"kind", "user", "password", "plans"}`: `password` is the name of the
+  variable the container has it in, never the password, and `plans` those that make its dump. Of
+  `folders` each is `{"path", "volume", "inside", "holds", "problem", "plans"}`: `volume` is null
+  for a folder of the machine and `""` for a volume without a name; `inside` is where the container
+  has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
+  (something it was lent: a socket, the time zone); `problem` is `""`, `outside` (of
+  `BACKUP_ROOTS`), `missing` or `unseen` (not given to QuickRest's container); `plans` are those
+  that back it up;
+- `uncovered`: for each plan with `containers`, what these keep that no plan backs up:
+  `{"container", "code", "what"}`, with `code` `folder`, `dump`, `gone` or `silent`.
+
+A plan's `containers` (`["docker:cloud/*", "podman:wiki"]`) say whose folders its `paths` are. They
+back up nothing by themselves: each backup looks at them as it begins, and ends with a warning, its
+`error_code` `containers_uncovered`, when something of theirs is left out.
 
 ### Storages
 

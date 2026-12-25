@@ -42,7 +42,7 @@ look at the whole history, not only at the page. The history keeps the operation
 | Queued | waiting for room (limits) or for its repository |
 | Running | with its phase (before hook, downloading, backing up, retention, copying, after hook…), progress and time left |
 | Success | done |
-| Warning | done, with something to look at (files that could not be read, a copy that failed) |
+| Warning | done, with something to look at (files that could not be read, a copy that failed, something of its [containers](plans.md#containers) that no plan backs up) |
 | Failed | did not complete: the error, and a hint when QuickRest knows the cause |
 | Cancelled | stopped from the page: restic stops cleanly and removes its lock |
 | Interrupted | stopped by a restart of QuickRest (a backup is resumed if its plan says so) |
