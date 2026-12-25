@@ -153,8 +153,10 @@ When something is not as you expect:
   root's to write; then `sudo systemctl restart quickrest`.
 - **Podman's containers are not there.** Podman tells them on a socket that is closed unless it is
   opened: `sudo systemctl enable --now podman.socket`. It is root's alone.
-- **Those of a user are not there** (rootless Docker or Podman): only root's are asked. Choose their
-  volumes among the folders: `~/.local/share/docker/volumes`,
+- **Those of a user are not there** (rootless Docker or Podman): only root's are asked. To have the
+  user's asked in their place, name its socket in [`DOCKER_SOCKET`](../reference/environment.md)
+  (`/run/user/1000/docker.sock`) or `PODMAN_SOCKET` (`/run/user/1000/podman/podman.sock`). Or choose
+  their volumes among the folders: `~/.local/share/docker/volumes`,
   `~/.local/share/containers/storage/volumes`.
 - **QuickRest runs in a container itself**: it needs the socket, and to be given the folders
   ([how, and what it means](../getting-started/install.md#the-other-containers-of-the-machine)).
@@ -204,8 +206,8 @@ backup would take**: opening a plan never walks its folders.
 It is made with restic's own scanner and filters, so the count is the backup's. Nothing is saved
 and no file is read: only names and sizes. It names folders that are not there now, those that are
 links and items that cannot be read (a backup would end with a warning), and a folder inside
-another one is counted once. It runs at the lowest priority, stops after a minute and then shows "at least". Admins only,
-since it walks whole folders as root. From a terminal:
+another one is counted once. It runs at the lowest priority, stops after a minute and then shows
+"at least". Admins only, since it walks whole folders as root. From a terminal:
 [`quickrest dry-run`](../reference/cli.md#back-up).
 
 ## Where: storage, folder, key
