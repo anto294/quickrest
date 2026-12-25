@@ -690,7 +690,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   pageAfterLogin();
   await loadI18n();
   applyIcons(document);
-  for (const [id, label] of [["menu", "nav.menu"], ["search-button", "palette.button"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
+  for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
     const node = document.getElementById(id);
     node.title = t(label);
     node.setAttribute("aria-label", t(label));

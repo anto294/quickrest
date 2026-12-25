@@ -5815,9 +5815,18 @@ body.login-page {
 }
 
 @media (max-width: 760px) {
-  .search-label,
   .search-button kbd {
     display: none;
+  }
+
+  /* Not drawn, and still what the button is called (as .visually-hidden). */
+  .search-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
   }
 
   .find-form {

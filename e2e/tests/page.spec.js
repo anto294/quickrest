@@ -209,7 +209,8 @@ test("no page runs out of the screen", async ({ page }) => {
 });
 
 /** What somebody who does not see the page is told only the kind of: a button, a field, the head of a
- * column with no name; and the titles that come after one more than a level above them. */
+ * column with no name; what is called otherwise than what is written on it, which is what somebody who
+ * speaks to the computer says; and the titles that come after one more than a level above them. */
 async function nameless(page) {
   const tree = await page.locator("body").ariaSnapshot();
   const kinds = /^(button|link|textbox|searchbox|combobox|listbox|checkbox|radio|switch|spinbutton|slider|progressbar|tab|menuitem|dialog|region|columnheader)(?=:| \[|$)/;
@@ -218,7 +219,13 @@ async function nameless(page) {
     const titles = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter((node) => node.checkVisibility()).map((node) => [Number(node.tagName[1]), node.textContent]);
     return titles.filter(([level], at) => at && level > titles[at - 1][0] + 1).map(([level, text]) => `h${level} "${text}"`);
   });
-  return [...without, ...skipped];
+  const otherwise = await page.evaluate(() => {
+    const plain = (text) => text.toLowerCase().replace(/\s+/g, " ").trim();
+    return [...document.querySelectorAll("a[aria-label], button[aria-label], summary[aria-label], [role][aria-label]")]
+      .filter((node) => node.matches("a, button, summary, [role=button], [role=link], [role=tab], [role=menuitem]") && node.checkVisibility() && !plain(node.ariaLabel).includes(plain(node.innerText)))
+      .map((node) => `"${plain(node.innerText)}" is called "${node.ariaLabel}"`);
+  });
+  return [...without, ...otherwise, ...skipped];
 }
 
 test("everything one can press, fill in or read by columns has a name, on every page", async ({ page }) => {
