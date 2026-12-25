@@ -4271,6 +4271,17 @@ button.outline-row:hover {
   color: var(--muted);
 }
 
+/* The name and, of a link, where it leads under it. */
+.tree-text {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.tree-text small {
+  overflow-wrap: anywhere;
+}
+
 .tree-name {
   overflow: hidden;
   text-overflow: ellipsis;

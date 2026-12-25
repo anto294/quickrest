@@ -1257,6 +1257,7 @@
   "plan.last": "Last backup",
   "plan.last_good_was": "Last good backup {time}",
   "plan.left_out_inside": "Left out inside: {paths}",
+  "plan.link_to": "link to {to}",
   "plan.low_priority": "Low priority",
   "plan.low_priority_help": "The backup gives way to the other programs of this machine, for the processors and the disks: it takes longer when the machine is busy, and slows nothing down.",
   "plan.main_repo": "Main repository",

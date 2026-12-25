@@ -2432,9 +2432,18 @@ test("a folder that is a link is told while one chooses, and what it leads to ca
     const folders = paths.map((at) => folder(at, at.startsWith("/srv/films") ? 0 : 6));
     return route.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6 * 1024, folders, missing: [], links, errors: 0, unreadable: [], truncated: false } });
   });
+  await page.route("**/api/v1/browse?*", (route) => route.fulfill({ json: { path: "/srv", folders: ["docs"], files: [{ name: "films", size: 15, to: "/srv/disk/films" }, { name: "note.txt", size: 2048 }], truncated: false } }));
   await logIn(page);
   await page.goto("/#/plans/new");
-  const folders = page.getByLabel("What to back up");
+  const folders = page.getByRole("textbox", { name: "What to back up" });
+  // In the tree it is no file of a few bytes.
+  await page.getByRole("button", { name: "Choose in the folders" }).click();
+  const tree = page.getByRole("dialog").getByRole("tree");
+  await expect(tree.getByText("link to /srv/disk/films")).toBeVisible();
+  await expect(tree.getByText("films", { exact: true })).toBeVisible();
+  await expect(tree.getByText("2 KiB").first()).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await page.getByRole("dialog").getByRole("button", { name: "Done" }).click();
   await folders.fill("/srv/docs\n/srv/films/");
   const told = page.locator(".folder-count .banner");
   await expect(told).toContainText("/srv/films is a link: a backup has the link alone, and nothing of what it leads to, /srv/disk/films.");

@@ -88,8 +88,9 @@ function sourceTree(draft, onchange) {
       box.closest(".tree-row").classList.toggle("left-out", state === "off" || state === "blocked");
     }
   };
-  // One row: a caret for folders, the checkbox, the name and, for files, the size.
-  const row = (path, name, folder, size) => {
+  // One row: a caret for folders, the checkbox, the name and, for files, the size; for a link where
+  // it leads (to), since a backup has the link and not that.
+  const row = (path, name, folder, size, to = "") => {
     const box = el("input", { type: "checkbox", "aria-label": name, onchange: () => {
       toggleSource(draft, path);
       update();
@@ -104,8 +105,9 @@ function sourceTree(draft, onchange) {
       children.hidden = !open;
       if (open && !children.dataset.loaded) await load(path, children);
     } }, icon("chevron")) : el("span", { class: "tree-caret" });
-    const line = el("div", { class: "tree-row", role: "treeitem" }, caret, el("label", {}, box, icon(folder ? "folder" : "file"), el("span", { class: "tree-name", text: name })),
-      folder ? null : el("span", { class: "muted small", text: bytes(size) }));
+    const line = el("div", { class: "tree-row", role: "treeitem" }, caret, el("label", {}, box, icon(folder ? "folder" : "file"),
+      el("span", { class: "tree-text" }, el("span", { class: "tree-name", text: name }), to ? el("small", { class: "muted", text: t("plan.link_to", { to }) }) : null)),
+      folder || to ? null : el("span", { class: "muted small", text: bytes(size) }));
     return el("div", { class: "tree-node" }, line, children);
   };
   // Fill a folder's children from the core.
@@ -121,7 +123,7 @@ function sourceTree(draft, onchange) {
     }
     const base = (name) => (path ? `${path.replace(/\/$/, "")}/${name}` : name);
     for (const name of answer.data.folders) into.append(row(base(name), path ? name : base(name), true, 0));
-    for (const file of answer.data.files || []) into.append(row(base(file.name), file.name, false, file.size));
+    for (const file of answer.data.files || []) into.append(row(base(file.name), file.name, false, file.size, file.to));
     if (!answer.data.folders.length && !(answer.data.files || []).length) into.append(el("p", { class: "muted small", text: t("plan.folder_empty") }));
     if (answer.data.truncated) into.append(el("p", { class: "warning small", text: t("plan.folders_truncated") }));
     update();

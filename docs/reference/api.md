@@ -132,7 +132,7 @@ their repositories' snapshots and operations, and nothing else.
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
-| `GET /api/v1/browse?path=` | A | list a folder of this machine inside `BACKUP_ROOTS` |
+| `GET /api/v1/browse?path=` | A | list a folder of this machine inside `BACKUP_ROOTS`; of a link, where it leads (`to`) |
 | `GET /api/v1/containers` | A | the containers of this machine ([below](#containers)) |
 
 #### Containers

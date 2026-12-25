@@ -713,10 +713,13 @@ pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
             break;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
-        // A link is listed as a file: restic saves the link, not what it points to.
+        // A link is listed as a file, with where it leads: restic saves the link, not what is there.
         match entry.file_type() {
             Ok(kind) if kind.is_dir() => folders.push(name),
-            Ok(_) => files.push((name, entry.metadata().map_or(0, |m| m.len()))),
+            Ok(kind) => {
+                let to = kind.is_symlink().then(|| fs::read_link(entry.path()).unwrap_or_default());
+                files.push((name, entry.metadata().map_or(0, |m| m.len()), to));
+            }
             Err(_) => {}
         }
     }
@@ -724,7 +727,10 @@ pub fn browse(path: &str, roots: &[String]) -> Result<Value, PathError> {
     files.sort();
     let files: Vec<Value> = files
         .into_iter()
-        .map(|(name, size)| json!({"name": name, "size": size}))
+        .map(|(name, size, to)| match to {
+            Some(to) => json!({"name": name, "size": size, "to": to.to_string_lossy()}),
+            None => json!({"name": name, "size": size}),
+        })
         .collect();
     Ok(json!({"path": clean, "folders": folders, "files": files, "truncated": truncated}))
 }
@@ -1127,6 +1133,11 @@ mod tests {
         assert_eq!(browse("", &roots).unwrap()["folders"], json!([root.clone()]));
         assert_eq!(browse(&root, &roots).unwrap()["folders"], json!(["a", "b"]));
         assert_eq!(browse(&root, &roots).unwrap()["files"], json!([{"name": "file", "size": 0}]));
+        symlink("../elsewhere", Path::new(&root).join("b/link")).unwrap();
+        assert_eq!(
+            browse(&format!("{root}/b"), &roots).unwrap()["files"],
+            json!([{"name": "link", "size": 12, "to": "../elsewhere"}])
+        );
         assert_eq!(browse("/etc", &roots).unwrap_err().code, "path_outside_roots");
         assert_eq!(
             browse(&format!("{root}/missing"), &roots).unwrap_err().code,
