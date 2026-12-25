@@ -521,6 +521,8 @@ struct Raw {
     recipe: Vec<String>,
     /// Where it keeps the files of its database, inside; more than one may be.
     keeps: Vec<String>,
+    /// The service of a swarm it is a task of, "" for none.
+    service: String,
 }
 
 // ---------------------------
@@ -538,10 +540,12 @@ impl Raw {
         }
         let id = text(&told["Id"]);
         let label = |name: &str| told["Labels"][name].as_str().unwrap_or_default();
+        // The containers of a service of a swarm have other names after each update: its own stays.
         let projects = [
             "com.docker.compose.project",
             "io.podman.compose.project",
             "com.docker.stack.namespace",
+            "com.docker.swarm.service.name",
         ];
         let project = projects.iter().map(|name| label(name)).find(|name| NAMED.is_match(name));
         let folder = label("com.docker.compose.project.working_dir");
@@ -570,6 +574,7 @@ impl Raw {
             mounts,
             recipe: recipe.iter().filter_map(|path| clean_path(path)).collect(),
             keeps: Vec::new(),
+            service: label("com.docker.swarm.service.name").to_string(),
         })
     }
 
@@ -813,6 +818,13 @@ impl Containers {
             .take(MAX_CONTAINERS)
             .filter_map(|told| Raw::read(runtime, told))
             .collect();
+        // Of a service of a swarm the tasks that came before are kept too, stopped.
+        let running: Vec<String> = raws
+            .iter()
+            .filter(|raw| raw.told.state == "running")
+            .map(|raw| raw.service.clone())
+            .collect();
+        raws.retain(|raw| raw.service.is_empty() || raw.told.state == "running" || !running.contains(&raw.service));
         if raws.iter().flat_map(|raw| &raw.mounts).any(|mount| mount.volume.is_some()) {
             // A daemon that does not tell them has told where they are all the same.
             let volumes = daemon::ask(socket, Method::GET, "/volumes", None).await;
@@ -1444,6 +1456,47 @@ pub(crate) mod tests {
         std::fs::write(&paths.mountinfo, [line("disk"), line("plugin")].concat()).unwrap();
         let look = looker.look().await;
         assert_eq!(uncovered(&plan, &store.config(), &look), []);
+    }
+
+    /// The tasks of a swarm: those of a service on its own are a project by its name, which stays when
+    /// the names of its containers change; the stopped ones that came before are not told.
+    #[tokio::test]
+    async fn the_tasks_of_a_swarm() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let task = |last: char, name: &str, service: &str, stack: &str, state: &str| {
+            let mut one = told(last, name, "nginx", "", &[]);
+            one["Labels"] = json!({"com.docker.swarm.task.id": name, "com.docker.swarm.service.name": service});
+            if !stack.is_empty() {
+                one["Labels"]["com.docker.stack.namespace"] = json!(stack);
+            }
+            one["State"] = json!(state);
+            one
+        };
+        let list = json!([
+            task('a', "web.1.old", "web", "", "exited"),
+            task('b', "web.1.new", "web", "", "running"),
+            task('c', "shop_app.1.old", "shop_app", "shop", "exited"),
+            task('d', "shop_app.1.new", "shop_app", "shop", "running"),
+            task('e', "job.1.done", "job", "", "exited"),
+            told('f', "wiki", "wiki", "", &[]),
+        ]);
+        let fake = Fake::start(dir.path(), "docker.sock", list);
+        let look = containers(&store, dir.path(), &fake, Here::Machine).look().await;
+        let named: Vec<_> = look
+            .containers
+            .iter()
+            .map(|one| (one.project.as_str(), one.name.as_str()))
+            .collect();
+        assert_eq!(
+            named,
+            [
+                ("job", "job.1.done"),
+                ("shop", "shop_app.1.new"),
+                ("web", "web.1.new"),
+                ("", "wiki"),
+            ]
+        );
     }
 
     /// The kind of database that an image seems to be, with nothing told of where it keeps it.
