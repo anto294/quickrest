@@ -241,6 +241,27 @@ test("everything one can press, fill in or read by columns has a name, on every 
   }
 });
 
+test("the compliance table scrolls with the keyboard", async ({ page }) => {
+  await answerWith(page, "/api/v1/report?**", (report) => (report.plans = Array.from({ length: 60 }, (_, at) => ({ ...report.plans[0], name: `Plan ${at + 1}` }))));
+  await logIn(page);
+  await page.goto("/#/report");
+  const table = page.locator("#view .table-scroll");
+  await expect(table.getByText("Plan 60", { exact: true })).toBeAttached();
+  // A page that opens gives the keyboard to its title.
+  await expect(page.locator("#title")).toBeFocused();
+  await table.focus();
+  await expect(table).toBeFocused();
+  // On a desktop the box scrolls, and may go on under the window (Firefox does not bring it whole into
+  // sight); on a phone it is as long as its rows, and the page does.
+  const under = () => table.getByText("Plan 60", { exact: true }).evaluate((node) => {
+    const box = node.closest(".table-scroll");
+    return node.getBoundingClientRect().bottom > (box.scrollHeight > box.clientHeight ? box.getBoundingClientRect().bottom : innerHeight);
+  });
+  expect(await under()).toBe(true);
+  await page.keyboard.press("End");
+  await expect.poll(under).toBe(false);
+});
+
 test("the dates under a chart do not run into each other", async ({ page }) => {
   await logIn(page);
   await page.goto("/#/plans");
