@@ -26,9 +26,10 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// What a backup of a plan that is still being written would hold: the document's folders
 /// and filters alone are read (checked as a saved plan's are), nothing is saved and no
 /// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
-/// others, bytes}], missing: the folders that are not there, errors, unreadable: [{item,
-/// error}], truncated}. A folder that is in another one of the plan says so (inside) and is not
-/// counted twice in the total.
+/// others, bytes}], missing: the folders that are not there, links: [{path, to}], those that are
+/// links and would be backed up as such, with where they lead (paths::links_alone), errors,
+/// unreadable: [{item, error}], truncated}. A folder that is in another one of the plan says so
+/// (inside) and is not counted twice in the total.
 ///
 /// apart ({name: [pattern, ...]}) leaves nothing out: each folder then also says how much of it
 /// the patterns of each name match (apart: [{names, files, bytes}], a file in one of them only),
@@ -52,8 +53,9 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         Err(problems) => return error_with(400, "invalid_config", &serde_json::to_value(problems).unwrap_or_default()),
     };
     let (wanted, roots) = (sources.paths.clone(), parts.store.roots.backup.clone());
-    let present = match blocking(move || paths::check_sources(&wanted, &roots)).await {
-        Ok(Ok(present)) => present,
+    let look = move || paths::check_sources(&wanted, &roots).map(|present| (paths::links_alone(&present), present));
+    let (links, present) = match blocking(look).await {
+        Ok(Ok(found)) => found,
         Ok(Err(err)) => {
             return error_with(
                 409,
@@ -95,11 +97,22 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "bytes": total(|c| c.bytes),
         "folders": scan.folders,
         "missing": missing,
+        "links": links_told(&links),
         "errors": scan.errors,
         "unreadable": scan.unreadable,
         "truncated": scan.truncated,
     }))
     .into_response()
+}
+
+/// What paths::links_alone gives, as the page and the command line are told it.
+fn links_told(links: &[(String, String)]) -> Value {
+    json!(
+        links
+            .iter()
+            .map(|(path, to)| json!({"path": path, "to": to}))
+            .collect::<Vec<_>>()
+    )
 }
 
 // ---------------------------
@@ -214,7 +227,8 @@ pub(super) async fn save_plan(State(app): State<App>, Path(id): Path<String>, he
 // ---------------------------
 //   write_plan
 // ---------------------------
-/// Add or change a plan, then test its repositories: a new one (or one at a new address) is created when there is none.
+/// Add or change a plan, then test its repositories: a new one (or one at a new address) is
+/// created when there is none. {plan, tested: by repository, links: as a dry run tells them}.
 pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauthenticated: bool) -> Response {
     let parts = &app.parts;
     let data = match read_json(body) {
@@ -232,8 +246,21 @@ pub(super) async fn write_plan(app: &App, id: Option<&str>, body: &Bytes, reauth
         Err(err) => return store_error(parts, err),
     };
     let tested = plan_saved(parts, &plan, &before).await;
+    let links = links_told(&links_now(parts, &plan.paths).await);
     let status = if id.is_none() { StatusCode::CREATED } else { StatusCode::OK };
-    (status, Json(json!({"plan": plan, "tested": tested}))).into_response()
+    (status, Json(json!({"plan": plan, "tested": tested, "links": links}))).into_response()
+}
+
+/// Which of the folders of a plan just saved are links (paths::links_alone). A share that does not
+/// answer is not waited for, as in post_plan_same_disk: nothing is told then, and the backup does.
+async fn links_now(parts: &Arc<Parts>, paths: &[String]) -> Vec<(String, String)> {
+    let (parts, paths, most) = (Arc::clone(parts), paths.to_vec(), parts.turns.ground.most());
+    let looked = blocking(move || {
+        let _one = parts.turns.ground.place.try_acquire().ok()?;
+        Some(paths::links_alone(&paths))
+    });
+    let told = tokio::time::timeout(most, looked).await;
+    told.ok().and_then(Result::ok).flatten().unwrap_or_default()
 }
 
 // ---------------------------

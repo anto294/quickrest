@@ -190,9 +190,9 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 
 | Method and path | Role | Does |
 |---|---|---|
-| `POST /api/v1/plans` | A | create a plan |
+| `POST /api/v1/plans` | A | create a plan: `{"plan", "tested", "links"}`, with the test of each of its repositories, and its folders that are links, as a dry run tells them |
 | `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay) |
-| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
+| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/same-disk` | A | what the files of a draft have in common with each storage, and would take both away: `{"paths": ["/data/docs", …]}`, or `{"source": "<storage>"}` for those of a storage. The answer is `{"offsite", "storages": {"<storage>": {"same", "folders", "unknown"}}}`: `same` is `disk`, `disks` (a RAID, a pool), `server`, `storage` (the source itself), `none` or `unknown` (nobody can tell); `folders` are those of `paths` that make it so, `unknown` those of which nobody can tell; `offsite` says whether all the files are off this machine. Nothing is read of the folders. While another one is being told, or when a share does not answer in 5 seconds, `storages` is empty |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
 | `POST /api/v1/plans/{plan}/forget` | O | apply the retention now |

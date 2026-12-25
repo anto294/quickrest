@@ -315,16 +315,29 @@ impl Engine {
         }
         // A local copy is backed up as "." from inside it: its content is at the top of the
         // snapshot, as it is in the storage, whatever STAGING_DIR is.
-        let present = if copy.is_some() {
-            vec![".".to_string()]
+        let (present, links) = if copy.is_some() {
+            (vec![".".to_string()], Vec::new())
         } else {
             let (wanted, roots) = (plan.paths.clone(), self.store.roots.backup.clone());
-            tokio::task::spawn_blocking(move || paths::check_sources(&wanted, &roots))
+            let look = move || {
+                paths::check_sources(&wanted, &roots).map(|present| {
+                    let links = paths::links_alone(&present);
+                    (present, links)
+                })
+            };
+            tokio::task::spawn_blocking(look)
                 .await
                 .map_err(|err| OpError::failed("internal_error", &err.to_string()))??
         };
         for missing in plan.paths.iter().filter(|p| !present.contains(p)) {
             self.log(op, &format!("Missing, left out: {missing}"), SOURCE_RESTIC);
+        }
+        let links: Vec<String> = links
+            .iter()
+            .map(|(path, to)| format!("{path} is a link to {to}, which is not backed up"))
+            .collect();
+        for link in &links {
+            self.log(op, link, SOURCE_QUICKREST);
         }
         let mut args = vec![
             "backup".to_string(),
@@ -404,6 +417,9 @@ impl Engine {
                 "some paths are missing".to_string()
             };
             op.warn("backup_incomplete", &text);
+        }
+        if !links.is_empty() {
+            op.warn("paths_are_links", &links.join("; "));
         }
         Ok(())
     }

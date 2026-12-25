@@ -400,7 +400,8 @@ fn left(console: &mut Console<'_>) -> Halt {
 //   saved
 // ---------------------------
 /// Say what became of a plan or a storage just saved: its changes (None for a new one), what
-/// cannot be used now, and when a plan runs next. A warning when something cannot be used.
+/// cannot be used now, the folders that are links, and when a plan runs next. A warning when
+/// something cannot be used, or would be backed up as a link.
 /// names are those of before: it is saved, whatever becomes of the questions asked after it.
 async fn saved(
     kind: Kind,
@@ -412,7 +413,12 @@ async fn saved(
     console: &mut Console<'_>,
 ) -> Step<u8> {
     let failing = failing(kind, answer);
-    let code = if failing.is_empty() { EXIT_OK } else { EXIT_WARNING };
+    let links = show::links(answer);
+    let code = if failing.is_empty() && links.is_empty() {
+        EXIT_OK
+    } else {
+        EXIT_WARNING
+    };
     if asked.has(&JSON) {
         console.say_json(answer);
         return Ok(code);
@@ -430,6 +436,7 @@ async fn saved(
         Value::Null
     };
     let mut told = show::saved(kind, one, changes.as_deref(), &answer["tested"], &next, &names);
+    let unmade = kind == Kind::Plan && !failing.is_empty();
     for (repo, tested) in failing {
         let name = if repo.is_empty() {
             show::name(one)
@@ -438,9 +445,10 @@ async fn saved(
         };
         told.push_str(&show::unusable(&name, tested));
     }
-    if code == EXIT_WARNING && kind == Kind::Plan {
+    if unmade {
         told.push_str(show::CREATE_LATER);
     }
+    told.push_str(&links);
     console.say(&told);
     Ok(code)
 }
@@ -526,7 +534,7 @@ pub(super) async fn dry_run(asked: &Asked, service: &Service, console: &mut Cons
         (200, counted) => counted,
         (_, data) => return Err(Halt::Failed(show::not_saved(&data, &names))),
     };
-    let look = [&counted["missing"], &counted["unreadable"]]
+    let look = [&counted["missing"], &counted["links"], &counted["unreadable"]]
         .iter()
         .any(|list| list.as_array().is_some_and(|list| !list.is_empty()));
     let code = if look || counted["errors"] != 0 || counted["truncated"] == true {

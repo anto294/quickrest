@@ -53,8 +53,8 @@ sudo quickrest dry-run Documents excludes+='*.iso'
 ```
 
 It takes those that change what a backup holds: `paths`, `excludes`, `iexcludes`, `exclude_caches`,
-`exclude_larger_than`, `one_file_system`. The exit code is 3 when a folder is not there, when
-something cannot be read, and when the count was cut.
+`exclude_larger_than`, `one_file_system`. The exit code is 3 when a folder is not there or is a
+link, when something cannot be read, and when the count was cut.
 
 ### Find and restore
 
@@ -124,7 +124,8 @@ sudo quickrest delete-plan Documents
 - **A storage** is a folder of this machine (`location=/folder`), a REST server
   (`location=https://...`) or one of rclone's kinds (`kind=sftp`), whose options have rclone's
   names: `options.host=nas.example.com`.
-- Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3.
+- Each one saved is tested, as in the page: what cannot be used is said, and the exit code is 3; so
+  it is for a plan with a folder that is a link, of which a backup would have the link alone.
 
 **A secret is never written on the line of a command**: every user of the machine can read that
 line while the command runs, and the shell keeps it. It is refused there, also in an address
@@ -302,7 +303,7 @@ service, an update for example.
 | 0 | done |
 | 1 | it failed, was cancelled, interrupted or refused, the service does not answer, or the answer could not be written; the reason is on standard error |
 | 2 | the command is not written as it should be: nothing was asked |
-| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer, a container that keeps something no plan backs up) |
+| 3 | done, with a warning (files that could not be read, a copy that failed, a storage just set up that does not answer, a folder that is a link, a container that keeps something no plan backs up) |
 | 130 | Ctrl+C: the command left, what it started goes on |
 
 In a script that must not go on without a backup, with or without warnings:

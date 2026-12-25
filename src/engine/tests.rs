@@ -144,6 +144,35 @@ async fn wakes_the_storage_of_a_replica() {
     assert!(!log.contains("Waking disk"), "{log}");
 }
 
+/// A folder of a plan that is a link: restic saves the link, and nothing of what it leads to. The
+/// backup says so with a warning, unless the plan has that too.
+#[tokio::test]
+async fn a_folder_that_is_a_link_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(at("disk/films")).unwrap();
+    std::os::unix::fs::symlink(at("disk/films"), at("films")).unwrap();
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([at("docs"), at("films")]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let told = op.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("paths_are_links")),
+        "{told}"
+    );
+    let words = format!("{} is a link to {}, which is not backed up", at("films"), at("disk/films"));
+    assert_eq!(told["error"], words);
+    assert!(told["log"].to_string().contains(&words), "{told}");
+    assert!(told["summary"]["snapshot_id"].is_string(), "backed up all the same: {told}");
+    document["paths"] = json!([at("films"), at("disk")]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "what it leads to is in the plan: {:?}", op.with_log());
+}
+
 /// A plan made for some containers ends its backup with a warning when they keep something that no
 /// plan backs up, and says what; the backup is made all the same. One made for none asks nobody.
 #[tokio::test]

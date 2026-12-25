@@ -102,6 +102,12 @@ Type one folder or file per line, or **Choose in the folders**: a tree of the al
 folders, where ticking a folder backs it up whole and unticking something inside it leaves
 that out (it becomes an exclude). Up to 100 paths.
 
+**A link is backed up as a link**: what it leads to is in the backup only when it is among the
+folders too. A folder that is itself a link, `/srv/films` that leads to `/mnt/disk/films`, would be
+backed up as that link and nothing else. The page says so as it [counts](#dry-run-how-much-it-is),
+and **Back up that folder** puts the folder it leads to in its place; each backup of a plan saved so
+ends with a warning.
+
 ### Containers
 
 **Containers** lists those of this machine, Docker's and Podman's, project by project. Tick one, or
@@ -186,9 +192,9 @@ as they are for a moment; **Stop** ends it. In a plan that is saved it waits for
 backup would take**: opening a plan never walks its folders.
 
 It is made with restic's own scanner and filters, so the count is the backup's. Nothing is saved
-and no file is read: only names and sizes. It names folders that are not there now and items that
-cannot be read (a backup would end with a warning), and a folder inside another one is counted
-once. It runs at the lowest priority, stops after a minute and then shows "at least". Admins only,
+and no file is read: only names and sizes. It names folders that are not there now, those that are
+links and items that cannot be read (a backup would end with a warning), and a folder inside
+another one is counted once. It runs at the lowest priority, stops after a minute and then shows "at least". Admins only,
 since it walks whole folders as root. From a terminal:
 [`quickrest dry-run`](../reference/cli.md#back-up).
 

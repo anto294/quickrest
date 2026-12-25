@@ -1759,6 +1759,17 @@ async fn dry_run_of_a_plan() {
         (found["errors"].clone(), found["truncated"].clone()),
         (json!(0), json!(false))
     );
+    assert_eq!(found["links"], json!([]));
+    // A folder that is a link would be backed up as a link alone: where it leads is told.
+    std::os::unix::fs::symlink(at("photos"), at("pictures")).unwrap();
+    let draft = json!({"paths": [at("docs"), at("pictures")]});
+    let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;
+    let found = parsed(&body);
+    assert_eq!(
+        found["links"],
+        json!([{"path": at("pictures"), "to": at("photos")}]),
+        "{found}"
+    );
     // What the filters leave out is not counted.
     let draft = json!({"paths": [at("docs"), at("photos")], "excludes": ["*.tmp"]});
     let (_, _, body) = call(socket, "POST", dry, &[], &draft.to_string()).await;

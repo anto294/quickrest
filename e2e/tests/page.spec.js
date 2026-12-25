@@ -2422,6 +2422,30 @@ test("the folders chosen are counted once, and each click on what is left out sa
   await expect(box).toBeHidden();
 });
 
+test("a folder that is a link is told while one chooses, and what it leads to can take its place", async ({ page }) => {
+  const asked = [];
+  const folder = (at, files) => ({ path: at, files, dirs: 0, others: files ? 0 : 1, bytes: files * 1024 });
+  await page.route("**/api/v1/plans/dry-run", (route) => {
+    const { paths } = route.request().postDataJSON();
+    asked.push(paths);
+    const links = paths.filter((at) => at.startsWith("/srv/films")).map(() => ({ path: "/srv/films", to: "/srv/disk/films" }));
+    const folders = paths.map((at) => folder(at, at.startsWith("/srv/films") ? 0 : 6));
+    return route.fulfill({ json: { files: 6, dirs: 0, others: 0, bytes: 6 * 1024, folders, missing: [], links, errors: 0, unreadable: [], truncated: false } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const folders = page.getByLabel("What to back up");
+  await folders.fill("/srv/docs\n/srv/films/");
+  const told = page.locator(".folder-count .banner");
+  await expect(told).toContainText("/srv/films is a link: a backup has the link alone, and nothing of what it leads to, /srv/disk/films.");
+  expect(await overflows(page)).toEqual([]);
+  await told.getByRole("button", { name: "Back up that folder" }).click();
+  await expect(folders).toHaveValue("/srv/docs\n/srv/disk/films");
+  await expect(told).toHaveCount(0);
+  await expect(page.locator(".folder-count .total")).toContainText("12 files");
+  expect(asked).toEqual([["/srv/docs", "/srv/films/"], ["/srv/docs", "/srv/disk/films"]]);
+});
+
 test("a count that is no longer waited for is given up, and one can be stopped", async ({ page }) => {
   // The server never answers: what is given up shows as a request that failed.
   const given = [];

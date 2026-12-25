@@ -76,9 +76,11 @@ function countTotal(data, chosen) {
 // opening a plan to change something else must not walk its folders. onchange runs when an
 // answer comes, onproblems(answer) with one that says what is wrong with a field.
 //
+// onfollow(path, to) puts what a link leads to in the place of the link, as the person asked.
+//
 // update() follows the draft; size(preset) is how much of the folders a preset matches, in
 // bytes (null: not known); bytes() what a backup would take (0: not known), total() in words.
-function folderCount(draft, auto, onchange, onproblems) {
+function folderCount(draft, auto, onchange, onproblems, onfollow) {
   const node = el("div", { class: "folder-count", "aria-live": "polite" });
   // The answer there is and what it was asked for ("": nothing to count, null: not looked at
   // yet); the count that runs, if one does.
@@ -114,6 +116,7 @@ function folderCount(draft, auto, onchange, onproblems) {
       row(el("strong", { text: t("dry_run.takes") }), words(data.truncated ? "dry_run.total_cut" : "dry_run.total", countTotal(data, chosen)), "total"),
       data.truncated ? banner("warning", t("dry_run.cut")) : null,
       data.missing.length ? banner("warning", t("dry_run.missing", { paths: data.missing.join(", ") })) : null,
+      (data.links || []).map(({ path, to }) => banner("warning", t("dry_run.link", { path, to }), button(t("dry_run.follow"), () => onfollow(path, to), "secondary small"))),
       data.errors ? banner("warning", t("dry_run.unreadable", { count: data.errors, n: number(data.errors) })) : null,
       data.errors ? el("ul", { class: "mono small muted" }, data.unreadable.map((item) => el("li", { text: `${item.item}: ${item.error}` }))) : null,
     ].flat().filter(Boolean);

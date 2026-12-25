@@ -213,6 +213,32 @@ pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, 
 }
 
 // ---------------------------
+//   links_alone
+// ---------------------------
+/// Of what a plan backs up, what is a link to something that nothing else of the plan holds: each
+/// with where it leads, as far as it does. restic saves a link as a link: a backup of one goes
+/// well, and has nothing of the folder that was meant.
+pub fn links_alone(paths: &[String]) -> Vec<(String, String)> {
+    let text = |path: &Path| path.to_string_lossy().into_owned();
+    let is_link = |path: &&String| fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink());
+    let (links, others): (Vec<&String>, Vec<&String>) = paths.iter().partition(is_link);
+    let held: Vec<String> = others.into_iter().map(|path| text(&realpath(Path::new(path)))).collect();
+    let target = |path: &String| {
+        let path = Path::new(path);
+        // One that leads nowhere says at least what is missing.
+        fs::canonicalize(path).map_or_else(
+            |_| {
+                let named = fs::read_link(path).unwrap_or_default();
+                text(&path.parent().map_or_else(|| named.clone(), |folder| folder.join(&named)))
+            },
+            |real| text(&real),
+        )
+    };
+    let all = links.into_iter().map(|path| (path.clone(), target(path)));
+    all.filter(|(_, to)| !within(to, &held)).collect()
+}
+
+// ---------------------------
 //   readable_source
 // ---------------------------
 /// Whether path is a regular file (not a link) inside the backup roots, as a real path: one a
@@ -786,6 +812,38 @@ mod tests {
             check_sources(&["/etc".to_string()], &roots).unwrap_err().code,
             "path_outside_roots"
         );
+    }
+
+    /// What a plan names that is a link, with where it leads, unless the plan has that too.
+    #[test]
+    fn links_that_are_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = fs::canonicalize(dir.path()).unwrap();
+        let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+        fs::create_dir_all(base.join("disk/films/new")).unwrap();
+        fs::create_dir_all(base.join("docs")).unwrap();
+        for (to, link) in [
+            ("disk/films", "films"),
+            ("films", "again"),
+            ("away/music", "music"),
+            ("disk/films/new", "docs/new"),
+        ] {
+            symlink(to, base.join(link)).unwrap();
+        }
+        symlink(at("disk/films/new"), base.join("latest")).unwrap();
+        let of = |names: &[&str]| links_alone(&names.iter().map(|name| at(name)).collect::<Vec<_>>());
+        assert_eq!(of(&["docs", "disk/films"]), [], "folders, one of them with a link in it");
+        assert_eq!(of(&["docs", "films"]), [(at("films"), at("disk/films"))]);
+        assert_eq!(
+            of(&["again"]),
+            [(at("again"), at("disk/films"))],
+            "a link to a link, to its end"
+        );
+        assert_eq!(of(&["music"]), [(at("music"), at("away/music"))], "to nothing that is there");
+        assert_eq!(of(&["films", "disk", "latest"]), [], "the plan has what they lead to");
+        assert_eq!(of(&["films", "latest"]).len(), 2, "of two links, neither holds the other");
+        assert_eq!(of(&["films/new"]), [], "a folder reached through a link is backed up");
+        assert_eq!(of(&["gone"]), []);
     }
 
     #[test]
