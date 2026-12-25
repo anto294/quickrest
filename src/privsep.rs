@@ -531,6 +531,14 @@ pub fn command_socket(config_dir: &Path) -> io::Result<(tokio::net::UnixListener
 }
 
 // ---------------------------
+//   is_alone
+// ---------------------------
+/// Whether no other core answers for config_dir on its command line's socket.
+pub fn is_alone(config_dir: &Path) -> bool {
+    std::os::unix::net::UnixStream::connect(config_dir.join(COMMAND_SOCKET)).is_err()
+}
+
+// ---------------------------
 //   gateway_env
 // ---------------------------
 /// The environment of the gateway: GATEWAY_ENV, where to find the core and its folder, and the TLS pair to use.

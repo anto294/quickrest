@@ -15,25 +15,31 @@ use tokio_util::sync::CancellationToken;
 
 use crate::alerts::Notifier;
 use crate::api::{self, Parts};
+use crate::certs::CERTS_DIR;
 use crate::config::Roots;
 use crate::consts::{
     CACHE_DIR, COMMAND_SOCKET, CONFIG_FILE, DEFAULT_CONFIG_DIR, ENGINE_NAME, Env, HISTORY_DB, HOME_DIR, HOOKS_DIR,
-    RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, env_flag,
-    env_text,
+    RCLONE_CONFIG, SECRETS_FILE, SOURCE_GATEWAY, SOURCE_QUICKREST, SOURCE_RESTIC, STAGING_DIR, TMP_DIR, VERSION, WEB_DIR,
+    env_flag, env_text,
 };
 use crate::containers::{Containers, Here};
 use crate::engine::Engine;
 use crate::history::History;
 use crate::paths::{self, ProgramFault};
-use crate::privsep::{self, SOCKET_FILE, WebUser};
+use crate::privsep::{self, GIVEN_TLS_DIR, SOCKET_FILE, WebUser};
 use crate::procs::{Daemon, LogBuffer};
 use crate::rclone::Rclone;
 use crate::restic::Restic;
 use crate::scheduler::Scheduler;
+use crate::selfbackup::COPIES_DIR;
 use crate::store::Store;
+use crate::tls::TLS_DIR;
 use crate::updates::Updates;
 use crate::vault::Vault;
 
+/// The folders of CONFIG_DIR, itself first, where files are written whole: what a stop left halfway
+/// is looked for there.
+const WRITTEN: [&str; 8] = ["", CERTS_DIR, COPIES_DIR, GIVEN_TLS_DIR, "rclone", TLS_DIR, TMP_DIR, WEB_DIR];
 /// The oldest restic quickrest works with.
 pub const MIN_RESTIC: (u32, u32) = (0, 17);
 /// The hours deletions wait when DELETE_DELAY_HOURS is set to something that is not a number.
@@ -143,6 +149,16 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     let config_dir = folder(config_dir, logs);
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
     privsep::tighten_config(&config_dir, &log);
+    // Before anything is written: what a stop left halfway is of nobody.
+    if privsep::is_alone(&config_dir) {
+        let left: usize = WRITTEN.iter().map(|name| crate::storage::tidy(&config_dir.join(name))).sum();
+        if left > 0 {
+            log(&format!(
+                "Removed {left} files of a moment that a stop left in {}",
+                config_dir.display()
+            ));
+        }
+    }
     let roots = Roots::from_env(env);
     let protect = env_flag(env, "PROTECT_SNAPSHOTS", false);
     let cache = folder(path_of(env, "CACHE_DIR", config_dir.join(CACHE_DIR)), logs);
@@ -657,8 +673,20 @@ mod tests {
             json!({"storages": [{"id": "rrrr0000", "name": "Rest", "kind": "rest", "location": "https://me:its-pw@b.lan/"}]});
         std::fs::write(config.join(CONFIG_FILE), older.to_string()).unwrap();
         let logs = LogBuffer::new(500, false);
+        // Files that a stop left halfway: not removed while another core answers there, then so.
+        let halves =
+            [".secrets.json.2Yz3pQ.tmp", "tmp/.key-t9l9Vm", "backups/.restore-a1B2c3.db"].map(|name| config.join(name));
+        for path in &halves {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "a secret").unwrap();
+        }
+        let other = std::os::unix::net::UnixListener::bind(config.join(COMMAND_SOCKET)).unwrap();
+        drop(build(&env, &logs, Path::new("/bin/true")).await.unwrap());
+        assert!(halves.iter().all(|path| path.exists()));
+        drop(other);
         // The gateway's program: one that exits at once (the real one is this binary, run with "gateway").
         let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
+        assert!(!halves.iter().any(|path| path.exists()));
         assert_eq!(core.parts.host, "box");
         let socket = core.socket.clone().unwrap();
         assert!(config.join("web").is_dir());

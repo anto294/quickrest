@@ -51,6 +51,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - The count of what a backup would take counted twice the files of a folder that is inside another one of the plan, in the page and with `quickrest dry-run`.
 - A folder that is not allowed, or an exclusion that is not valid, is named in its error: with many of them in the list, one had to guess.
 - The compliance report, in the page and with `quickrest report`, said that a copy in a folder that is a share of a NAS was not off this machine, and that one on a REST server of this very machine was.
+- A power cut while QuickRest was writing left a temporary file in its folder, for good: of `secrets.json`, or with the key just given to a repository. Only root can read them, and nobody would have looked for them. They are removed at the next start.
 - The page of a plan went back to its top each time a backup started or ended, also from the middle of its snapshots. It stays where one reads it, and so does a long table that scrolls in a box of its own.
 - With a screen reader, some controls had no name: the search button on a phone, the lists of choices in the settings, the bar of the first steps. The compliance table could not be scrolled with the keyboard in Safari, and a few titles skipped a level.
 - The browser's **Back** with a dialog open changed the page under it, and left the dialog there: on a phone, where one closes things that way, a question about a storage could stay over another page. It closes now.
