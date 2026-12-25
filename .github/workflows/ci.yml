@@ -122,6 +122,8 @@ jobs:
           shellcheck --shell=sh packaging/install.sh packaging/get.sh packaging/test-get.sh \
             packaging/test-install.sh \
             packaging/first-start packaging/scripts/*.sh e2e/serve.sh
+      - name: The documentation site asks GitHub again when it is refused once
+        run: python3 -I packaging/test-docs-site.py
       - name: The install script checks what it downloads
         run: packaging/test-get.sh
       - name: The install script installs, updates and removes
