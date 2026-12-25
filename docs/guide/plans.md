@@ -141,6 +141,9 @@ When something is not as you expect:
 - **A folder is not backed up, though it is inside one of the plan's.** Either a link is on the way,
   or it is on another disk and the plan has **Stay on the same disk**: **Back it up too** puts the
   folder itself in the list.
+- **A volume is mounted only while its container runs.** It has a disk or a share of its own: start the
+  container to choose it, and [keep it running](databases-snapshots-hooks.md#example-stop-the-containers-of-a-project)
+  while it is backed up.
 - **The folders are said not to be on this machine.** Docker Desktop runs the containers in a virtual
   machine of its own, and their volumes are there: only the folders you give them are here.
 - **A volume may not be backed up.** Docker keeps them in `/var/lib/docker/volumes`, which the

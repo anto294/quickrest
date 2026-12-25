@@ -44,17 +44,31 @@ impl Engine {
         let result = async {
             // Before the plan's own hook, which may take them away (docker compose down).
             let gaps = self.look_at_containers(&plan).await;
+            let mut gone = Vec::new();
             if !plan.hooks.before.is_empty() {
                 self.start(op);
                 op.phase("before_hook");
+                let before = self.mounted_in(&plan).await;
                 self.hook(op, &plan, &repo, &plan.hooks.before, "before", "", &op.cancel, HOOK_TIMEOUT)
                     .await?;
+                let after = self.mounted_in(&plan).await;
+                gone.extend(before.into_iter().filter(|point| !after.contains(point)));
             }
             let backed = self.backup_with_retries(op, &plan, &repo, &target).await;
             if !plan.source.is_empty() && !plan.source_keep {
                 self.tidy_copies(Some(&plan.id)).await;
             }
             backed?;
+            let gone: Vec<String> = gone
+                .iter()
+                .map(|point| format!("{point} was mounted before the command, and is not any more"))
+                .collect();
+            for point in &gone {
+                self.log(op, point, SOURCE_QUICKREST);
+            }
+            if !gone.is_empty() {
+                op.warn("mounts_gone", &gone.join("; "));
+            }
             for gap in &gaps {
                 self.log(op, gap, SOURCE_QUICKREST);
             }
@@ -106,6 +120,21 @@ impl Engine {
         let told = containers.look().await;
         let gaps = crate::containers::uncovered(plan, &self.store.config(), &told);
         gaps.iter().map(crate::containers::Gap::text).collect()
+    }
+
+    /// Where something is mounted that a backup of a plan would hold. Looked at before and after the
+    /// hook that comes before it: one that stops containers takes away the volumes that are mounted
+    /// only while they run, and leaves their folders there, empty.
+    async fn mounted_in(&self, plan: &Plan) -> Vec<String> {
+        let Some(disks) = self.disks.get() else {
+            return Vec::new();
+        };
+        let (disks, paths) = (Arc::clone(disks), plan.paths.clone());
+        let found = tokio::task::spawn_blocking(move || disks.mounted_in(&paths)).await;
+        let held = |point: &String| {
+            !crate::containers::left_out(plan, point) && (!plan.one_file_system || plan.paths.contains(point))
+        };
+        found.unwrap_or_default().into_iter().filter(held).collect()
     }
 
     /// Before a backup: note a resumed one in its log and summary, and set the estimate of the

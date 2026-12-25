@@ -232,6 +232,54 @@ async fn looks_after_the_containers_of_a_plan() {
     assert!(!fake.socket.exists());
 }
 
+/// A hook that stops containers takes away the volumes that are mounted only while they run: the
+/// folder is there, and empty. The backup says so; not of what the hook mounts, nor of memory.
+#[tokio::test]
+async fn what_a_hook_unmounts_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    let docs = std::fs::canonicalize(dir.path().join("data/docs")).unwrap();
+    let line = |name: &str, kind: &str| format!("40 1 8:1 / {}/{name} rw - {kind} /dev/sdz1 rw\n", docs.display());
+    let after = dir.path().join("after");
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let text = format!("#!/bin/sh\ncp {} {}\n", after.display(), mountinfo.display());
+    program(&hooks.join("down.sh"), &text);
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["hooks"] = json!({"before": "down.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let before = [
+        line("films", "ext4"),
+        line("music", "nfs4"),
+        line("shm", "tmpfs"),
+        line("stays", "ext4"),
+    ]
+    .concat();
+    std::fs::write(&mountinfo, &before).unwrap();
+    std::fs::write(&after, [line("stays", "ext4"), line("more", "ext4")].concat()).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let told = op.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("mounts_gone")),
+        "{told}"
+    );
+    let gone = |name: &str| {
+        format!(
+            "{}/{name} was mounted before the command, and is not any more",
+            docs.display()
+        )
+    };
+    assert_eq!(told["error"], [gone("films"), gone("music")].join("; "));
+    assert!(told["log"].to_string().contains(&gone("music")), "{told}");
+    std::fs::write(&mountinfo, line("stays", "ext4")).unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+}
+
 /// The dump of a database asked of the daemon of its container, where there is no program for it.
 #[tokio::test]
 async fn backs_up_a_dump_asked_of_a_container() {

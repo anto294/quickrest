@@ -25,10 +25,11 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::api::Parts;
-use crate::config::{Config, Storage};
+use crate::config::{Config, Storage, within};
 use crate::consts::SOURCE_QUICKREST;
 use crate::engine::{BACKUP, SubmitError};
 use crate::ground::{self, Ground};
+use crate::paths::realpath;
 
 /// How often the disks are looked at.
 const POLL: Duration = Duration::from_secs(5);
@@ -51,6 +52,34 @@ const NOT_FOLDERS: [&str; 9] = [
     "ceph",
     "iso9660",
     "udf",
+];
+/// Filesystems that keep nothing: the kernel's own, memory, the layers of a container.
+const NOT_KEPT: [&str; 25] = [
+    "autofs",
+    "aufs",
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nsfs",
+    "overlay",
+    "proc",
+    "pstore",
+    "ramfs",
+    "rpc_pipefs",
+    "securityfs",
+    "selinuxfs",
+    "sysfs",
+    "tmpfs",
+    "tracefs",
 ];
 /// Block devices that are never a disk to plug: loop, RAM and compressed RAM, optical.
 const NOT_DISKS: [&str; 4] = ["loop", "ram", "zram", "sr"];
@@ -472,6 +501,23 @@ impl Watch {
     /// Whether a filesystem (not an automount waiting) is mounted at folder.
     pub fn mounted(&self, folder: &str) -> bool {
         mounted(&self.paths, folder)
+    }
+
+    /// Where a disk, a share or another folder is mounted in one of folders, or at it; blocking.
+    pub fn mounted_in(&self, folders: &[String]) -> Vec<String> {
+        let real = |folder: &String| {
+            if self.told_by_path(folder) {
+                folder.clone()
+            } else {
+                realpath(Path::new(folder)).to_string_lossy().into_owned()
+            }
+        };
+        let folders: Vec<String> = folders.iter().map(real).collect();
+        let kept = mounts(&read(&self.paths.mountinfo));
+        let kept = kept.into_iter().filter(|mount| !NOT_KEPT.contains(&mount.fs_type.as_str()));
+        kept.map(|mount| mount.point)
+            .filter(|point| within(point, &folders))
+            .collect()
     }
 
     /// What folder stands on.

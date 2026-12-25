@@ -153,10 +153,11 @@ their repositories' snapshots and operations, and nothing else.
   null for a folder of the machine and `""` for a volume without a name; `inside` is where the
   container has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
   (something it was lent: a socket, the time zone); `problem` is `""`, `outside` (of
-  `BACKUP_ROOTS`), `missing` or `unseen` (not given to QuickRest's container); `plans` are those
+  `BACKUP_ROOTS`), `missing`, `away` (a disk or a share that is mounted only while the container
+  runs, and is not now) or `unseen` (not given to QuickRest's container); `plans` are those
   that back it up;
 - `uncovered`: for each plan with `containers`, what these keep that no plan backs up:
-  `{"container", "code", "what"}`, with `code` `folder`, `dump`, `gone` or `silent`;
+  `{"container", "code", "what"}`, with `code` `folder`, `away`, `dump`, `gone` or `silent`;
 - `leads`: of the `paths` of the plans, those with a link in them and where each leads, `""` for one
   that is a link itself, which is backed up as such.
 

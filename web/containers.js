@@ -341,10 +341,11 @@ function containerChoice(draft, onpick, dump) {
       const folders = (ones) => ones.flatMap((one) => one.folders).filter((folder) => folder.holds === "data");
       const open = folders(all).some((folder) => !folder.problem);
       const those = (problem) => [...new Set(folders(chosen.length || open ? chosen : all).filter((folder) => folder.problem === problem && !leftOutByName(draft, folder.path)).map((folder) => folder.path))];
-      const [outside, unseen, missing] = ["outside", "unseen", "missing"].map(those);
+      const [outside, unseen, missing, away] = ["outside", "unseen", "missing", "away"].map(those);
       clear(box).append(...[
         outside.length ? containerStep(t("containers.outside", { paths: outside.join(", ") }), rootsLine(outside)) : null,
         missing.length ? el("p", { class: "warning small", text: t("containers.missing", { paths: missing.join(", ") }) }) : null,
+        away.length ? el("p", { class: "warning small", text: t("containers.away", { paths: away.join(", ") }) }) : null,
         unseen.length ? containerStep(t("containers.unseen", { paths: unseen.join(", ") }), unseen.map((path) => `- ${path}:/source${path}:ro`).join("\n")) : null,
       ].filter(Boolean));
       box.hidden = !box.childElementCount;

@@ -329,8 +329,9 @@ pub struct Folder {
     pub inside: String,
     /// What it is.
     pub holds: Holds,
-    /// Why a plan cannot back it up, "" when it can: outside (of BACKUP_ROOTS), missing, unseen
-    /// (this service runs in a container that was not given it).
+    /// Why a plan cannot back it up, "" when it can: outside (of BACKUP_ROOTS), missing, away (a
+    /// disk or a share that is mounted only while the container runs, and is not now), unseen (this
+    /// service runs in a container that was not given it).
     pub problem: &'static str,
 }
 
@@ -424,8 +425,8 @@ impl Told {
 pub struct Gap {
     /// The container, as a plan names it; for gone and silent, what the plan names.
     pub container: String,
-    /// folder (it keeps data there), dump (it runs a database), gone (there is no such container
-    /// any more), silent (its daemon did not tell).
+    /// folder (it keeps data there), away (there too, and nothing is mounted there now), dump (it
+    /// runs a database), gone (there is no such container any more), silent (its daemon did not tell).
     pub code: &'static str,
     /// The folder; the kind of the database; what the daemon said.
     pub what: String,
@@ -441,6 +442,9 @@ impl Gap {
         let (runtime, what) = (runtime_name(runtime), &self.what);
         match (self.code, name.strip_suffix("/*")) {
             ("folder", _) => format!("{name} keeps data in {what}, and no plan backs it up"),
+            ("away", _) => {
+                format!("{name} keeps data in {what}, which is mounted only while it runs, and is not now")
+            }
             ("dump", _) => {
                 format!("{name} runs a database ({}), and no plan makes its dump", database_name(what))
             }
@@ -465,6 +469,45 @@ struct Mounted {
     inside: String,
     /// Whether the container may only read it.
     read_only: bool,
+    /// Whether it is mounted on the machine only while a container that has it runs.
+    passing: bool,
+}
+
+/// What a volume made with options of its own is (docker volume create --opt, driver_opts in
+/// compose.yaml): its daemon mounts it at its place when a container that has it starts, and takes
+/// it away when that stops.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kept {
+    /// A folder of the machine, that is always there.
+    Folder(String),
+    /// A disk, a share, or what a driver that is not the daemon's own brings.
+    Passing,
+    /// Memory, which is nowhere to back up.
+    Memory,
+}
+
+// ---------------------------
+//   Kept impl
+// ---------------------------
+impl Kept {
+    /// What each of the volumes a daemon tells is, by its place on the machine: those with nothing
+    /// of their own are not there.
+    fn of(told: &Value) -> BTreeMap<String, Self> {
+        let volumes = told["Volumes"].as_array().into_iter().flatten();
+        let read = |volume: &Value| {
+            let option = |name: &str| volume["Options"][name].as_str().unwrap_or_default();
+            let binds = option("o").split(',').any(|word| ["bind", "rbind"].contains(&word));
+            let own = volume["Driver"].as_str() == Some("local");
+            let kept = match option("type") {
+                "tmpfs" | "ramfs" => Self::Memory,
+                _ if binds => clean_path(option("device")).map_or(Self::Passing, Self::Folder),
+                _ if !own || !option("device").is_empty() => Self::Passing,
+                _ => return None,
+            };
+            Some((clean_path(volume["Mountpoint"].as_str()?)?, kept))
+        };
+        volumes.filter_map(read).collect()
+    }
 }
 
 /// A container as its daemon tells it.
@@ -528,6 +571,19 @@ impl Raw {
             recipe: recipe.iter().filter_map(|path| clean_path(path)).collect(),
             keeps: Vec::new(),
         })
+    }
+
+    /// Note of its volumes what they are, of those with options of their own.
+    fn place(&mut self, kept: &BTreeMap<String, Kept>) {
+        self.mounts.retain_mut(|mount| {
+            match kept.get(&mount.source).filter(|_| mount.volume.is_some()) {
+                Some(Kept::Memory) => return false,
+                Some(Kept::Folder(folder)) => mount.source.clone_from(folder),
+                Some(Kept::Passing) => mount.passing = true,
+                None => {}
+            }
+            true
+        });
     }
 
     /// The kind of the database it seems to run, "" for none: by its image, or by where it keeps
@@ -605,6 +661,7 @@ impl Mounted {
             source: clean_path(told["Source"].as_str()?)?,
             inside: clean_path(told["Destination"].as_str()?)?,
             read_only: told["RW"].as_bool() == Some(false),
+            passing: false,
         })
     }
 }
@@ -756,6 +813,14 @@ impl Containers {
             .take(MAX_CONTAINERS)
             .filter_map(|told| Raw::read(runtime, told))
             .collect();
+        if raws.iter().flat_map(|raw| &raw.mounts).any(|mount| mount.volume.is_some()) {
+            // A daemon that does not tell them has told where they are all the same.
+            let volumes = daemon::ask(socket, Method::GET, "/volumes", None).await;
+            let kept = Kept::of(&volumes.map(|(_, volumes)| volumes).unwrap_or_default());
+            for raw in &mut raws {
+                raw.place(&kept);
+            }
+        }
         let databases = raws.iter_mut().filter_map(|raw| {
             let kind = raw.seems();
             (!kind.is_empty()).then_some((raw, kind))
@@ -936,6 +1001,8 @@ impl<'a> Machine<'a> {
         };
         let problem = if seen.is_none() {
             "unseen"
+        } else if mount.passing && !self.disks.mounted(&path) {
+            "away"
         } else if missing {
             "missing"
         } else {
@@ -1043,7 +1110,7 @@ pub fn pattern_of(path: &str) -> String {
 }
 
 /// Whether a plan leaves path out by name, or something it is in.
-fn left_out(plan: &Plan, path: &str) -> bool {
+pub fn left_out(plan: &Plan, path: &str) -> bool {
     let named = |pattern: &String| exact_path(pattern).is_some_and(|folder| within(path, &[folder]));
     plan.excludes.iter().any(named)
 }
@@ -1118,12 +1185,15 @@ pub fn uncovered(plan: &Plan, config: &Config, told: &Told) -> Vec<Gap> {
                 code,
                 what: what.to_string(),
             };
-            let data = one
-                .folders
-                .iter()
-                .filter(|folder| folder.holds == Holds::Data && folder.problem != "missing");
-            for folder in data.filter(|folder| !known(folder)) {
-                add(of("folder", &folder.path));
+            for folder in one.folders.iter().filter(|folder| folder.holds == Holds::Data) {
+                match folder.problem {
+                    "missing" => {}
+                    // Whoever has the folder has nothing of it.
+                    "away" if leaves_out(plan, folder, told) => {}
+                    "away" => add(of("away", &folder.path)),
+                    _ if known(folder) => {}
+                    _ => add(of("folder", &folder.path)),
+                }
             }
             let Some(database) = &one.database else { continue };
             let files: Vec<&Folder> = one.folders.iter().filter(|folder| folder.holds == Holds::Database).collect();
@@ -1307,9 +1377,73 @@ pub(crate) mod tests {
         );
         assert_eq!(
             fake.paths(),
-            ["/containers/json?all=1"],
+            ["/containers/json?all=1", "/volumes"],
             "nothing more is asked where there is no database"
         );
+    }
+
+    /// A volume made with options of its own: a folder of the machine, which is what a plan backs up;
+    /// a disk or a share, mounted only while a container that has it runs; memory, which is nowhere.
+    #[tokio::test]
+    async fn volumes_with_options() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+        let of = |name: &str| at(&format!("volumes/{name}/_data"));
+        for name in ["plain", "bound", "odd", "disk", "memory", "plugin"] {
+            std::fs::create_dir_all(of(name)).unwrap();
+        }
+        std::fs::create_dir_all(at("app")).unwrap();
+        let names = ["plain", "bound", "odd", "disk", "memory", "plugin"];
+        let sources: Vec<String> = names.iter().map(|name| of(name)).collect();
+        let inside: Vec<String> = names.iter().map(|name| format!("/{name}")).collect();
+        let mounts: Vec<_> = (0..names.len())
+            .map(|n| ("volume", names[n], sources[n].as_str(), inside[n].as_str(), true))
+            .collect();
+        let volume = |name: &str, driver: &str, options: Value| json!({"Name": name, "Driver": driver, "Mountpoint": of(name), "Options": options, "Scope": "local"});
+        let fake = Fake::start(dir.path(), "docker.sock", json!([told('a', "app", "nginx", "", &mounts)]));
+        fake.set(|answers| {
+            answers.volumes = json!([
+                volume("plain", "local", Value::Null),
+                volume("bound", "local", json!({"type": "none", "o": "rw,bind", "device": at("app")})),
+                volume("odd", "local", json!({"type": "none", "o": "bind", "device": "app"})),
+                volume("disk", "local", json!({"type": "ext4", "device": "/dev/sdz1"})),
+                volume("memory", "local", json!({"type": "tmpfs", "device": "tmpfs", "o": "size=10m"})),
+                volume("plugin", "rclone:latest", json!({})),
+                {"Name": 7}, null
+            ]);
+        });
+        let looker = containers(&store, dir.path(), &fake, Here::Machine);
+        let base = format!("{}/data/", dir.path().display());
+        let look = looker.look().await;
+        assert_eq!(
+            folders(&look, "app", &base),
+            [
+                ("app", Some("bound"), Holds::Data, ""),
+                ("volumes/disk/_data", Some("disk"), Holds::Data, "away"),
+                ("volumes/odd/_data", Some("odd"), Holds::Data, "away"),
+                ("volumes/plain/_data", Some("plain"), Holds::Data, ""),
+                ("volumes/plugin/_data", Some("plugin"), Holds::Data, "away"),
+            ]
+        );
+        // Though a plan has the folder: there is nothing in it now.
+        let plan = json!({"paths": [at("volumes"), at("app")], "containers": ["docker:app"], "excludes": [of("odd")]});
+        let plan = plan_on(&store, dir.path(), &disk, "app", plan).await;
+        let gaps = uncovered(&plan, &store.config(), &look);
+        let gone = |name: &str| {
+            format!(
+                "app keeps data in {}, which is mounted only while it runs, and is not now",
+                of(name)
+            )
+        };
+        assert_eq!(gaps.iter().map(Gap::text).collect::<Vec<_>>(), [gone("disk"), gone("plugin")]);
+        // While it runs they are there.
+        let paths = crate::disks::tests::paths_in(dir.path());
+        let line = |name: &str| format!("40 1 8:1 / {} rw - ext4 /dev/sdz1 rw\n", of(name));
+        std::fs::write(&paths.mountinfo, [line("disk"), line("plugin")].concat()).unwrap();
+        let look = looker.look().await;
+        assert_eq!(uncovered(&plan, &store.config(), &look), []);
     }
 
     /// The kind of database that an image seems to be, with nothing told of where it keeps it.
