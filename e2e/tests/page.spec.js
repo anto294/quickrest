@@ -302,6 +302,55 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a restore where the disk is not mounted is refused, and goes on only if one says so", async ({ page }) => {
+  const asked = [];
+  const refused = { error: "restore_unmounted", problems: [{ field: "", code: "restore_unmounted", params: { text: "nas.lan:/a-share-with-a-long-name is not mounted at /mnt/nas" } }] };
+  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 20, free: 5e9, changes: [], truncated: false, partial: false, spared: [] };
+  await page.route("**/api/v1/repos/*/restore**", (route) => {
+    const body = route.request().postDataJSON();
+    asked.push([route.request().url().endsWith("/preview") ? "preview" : "restore", body.into, Boolean(body.without_disk)]);
+    if (!body.without_disk) return route.fulfill({ status: 409, json: refused });
+    return asked.at(-1)[0] === "preview" ? route.fulfill({ json: seen }) : route.fulfill({ status: 202, json: { id: 1, kind: "restore", status: "queued" } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
+  const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
+  const folder = path.join(root, "data", "docs");
+  await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, folder]);
+  const box = page.getByRole("dialog").locator(".restore-box");
+  const button = (name) => box.getByRole("button", { name, exact: true });
+  const notice = box.locator(".banner");
+  // Over files the preview comes first: it says so, and there is nothing to press but that.
+  await box.getByRole("radio", { name: "Where they were" }).click();
+  await button("Preview").click();
+  await expect(notice).toContainText("not mounted: they would be written on the disk under it");
+  await expect(notice).toContainText("nas.lan:/a-share-with-a-long-name is not mounted at /mnt/nas");
+  await expect(button("Restore")).toHaveCount(0);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".restore-box .banner")).toEqual([]);
+  // Asked so: the preview, with what it means still in sight, then the restore.
+  await button("Write there all the same").click();
+  await expect(notice).toHaveText("The disk or the share is not mounted: the files go on the disk under it.");
+  await expect(box.locator(".restore-preview")).toBeVisible();
+  // Another choice is another restore: one says it again.
+  await box.getByRole("radio", { name: "Replace the older" }).click();
+  await expect(notice).toHaveCount(0);
+  await button("Preview").click();
+  await expect(button("Write there all the same")).toBeVisible();
+  // A new folder is restored at once, and says it then.
+  await box.getByRole("radio", { name: "A new folder" }).click();
+  await button("Restore").click();
+  await button("Write there all the same").click();
+  await expect(box.locator(".restore-preview")).toBeVisible();
+  await button("Restore").click();
+  await expect(box).toBeHidden();
+  expect(asked).toEqual([
+    ["preview", "in_place", false], ["preview", "in_place", true], ["preview", "in_place", false],
+    ["restore", "new", false], ["preview", "new", true], ["restore", "new", true],
+  ]);
+});
+
 test("a file downloaded from a backup is in the audit log, with who took it", async ({ page }) => {
   // The log is of advanced mode; the server saves nothing.
   await answerWith(page, "/api/v1/config", (config) => {

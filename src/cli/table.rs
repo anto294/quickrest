@@ -169,6 +169,12 @@ pub const BACKUP_FIRST: Choice = Choice {
     value: "",
     does: "with --in-place, back the plan up before",
 };
+/// --without-disk.
+pub const WITHOUT_DISK: Choice = Choice {
+    name: "without-disk",
+    value: "",
+    does: "write there though its disk, or its share, is not mounted",
+};
 /// --new.
 pub const NEW: Choice = Choice {
     name: "new",
@@ -459,6 +465,7 @@ pub const COMMANDS: &[Command] = &[
             &IN_PLACE,
             &EXISTING,
             &BACKUP_FIRST,
+            &WITHOUT_DISK,
             &AS,
             &PASSWORD,
             &CODE,

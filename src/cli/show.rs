@@ -133,14 +133,19 @@ pub fn error_text(data: &Value) -> String {
     if !problems.iter().any(again) {
         lines.insert(0, text_of(&format!("error.{code}"), &data["params"]));
     }
-    if code == "repo_locked" {
-        lines.push(UNLOCK_HINT.into());
-    }
+    lines.extend(here(code));
     lines.join("\n")
 }
 
-/// How the command line removes a lock, after the page's words on it.
-const UNLOCK_HINT: &str = "Here: quickrest unlock PLAN";
+/// How the command line does what the page has a button for, after the page's words on an error.
+fn here(code: &str) -> Option<String> {
+    let how = match code {
+        "repo_locked" => "Here: quickrest unlock PLAN",
+        "restore_unmounted" => "To write there all the same: --without-disk",
+        _ => return None,
+    };
+    Some(how.into())
+}
 
 /// One problem in words, with the field it is about.
 fn problem_text(problem: &Value) -> String {
@@ -418,9 +423,7 @@ fn why(op: &Value) -> Vec<String> {
             .filter(|error| !error.is_empty() && *error != code)
             .map(str::to_string),
     );
-    if code == "repo_locked" {
-        lines.push(UNLOCK_HINT.into());
-    }
+    lines.extend(here(code));
     lines
 }
 

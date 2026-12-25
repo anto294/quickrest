@@ -190,7 +190,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 |---|---|
 | `quickrest delete-snapshots PLAN SNAPSHOT...` | deletes snapshots; with a delay before a deletion, they wait first |
 | `quickrest unpin PLAN SNAPSHOT` | lets the retention remove a pinned snapshot again |
-| `quickrest restore PLAN PATH... --in-place` | puts files back where they were, inside [`RESTORE_INPLACE_ROOTS`](../guide/restore.md); `--existing` says what to do with a file that is there (`keep` unless set, `newer`, `replace`, `rollback`), `--backup-first` backs the plan up before. `--preview` asks nothing |
+| `quickrest restore PLAN PATH... --in-place` | puts files back where they were, inside [`RESTORE_INPLACE_ROOTS`](../guide/restore.md); `--existing` says what to do with a file that is there (`keep` unless set, `newer`, `replace`, `rollback`), `--backup-first` backs the plan up before, `--without-disk` writes also where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted). `--preview` asks nothing |
 | `quickrest restic PLAN COMMAND...` | a command of restic, as the console of the page takes it; one that only reads asks nothing |
 | `quickrest adopt PLAN` | makes the snapshots of an imported repository [the plan's](../guide/restore.md#make-imported-snapshots-the-plans) |
 | `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete |

@@ -298,6 +298,20 @@ async fn a_backup_and_a_restore() {
     let (code, _, err) = bench.run(&["restore", "Data", &docs, "--to", &docs]).await;
     assert_eq!(code, EXIT_FAILED);
     assert!(err.contains("RESTORE_ROOTS") && err.contains(&bench.path("restore")), "{err}");
+    // Where a disk is not mounted, it says which, and how to go on all the same.
+    let crate::disks::Paths { fstab, mountinfo, .. } = crate::disks::tests::paths_in(bench.dir.path());
+    std::fs::write(&mountinfo, "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    std::fs::write(&fstab, format!("nas:/share {} nfs4 nofail 0 0\n", bench.path("restore"))).unwrap();
+    for more in [&["--preview"][..], &[]] {
+        let (code, _, err) = bench.run(&[&["restore", "Data", &docs, "--to", "away"], more].concat()).await;
+        assert_eq!(code, EXIT_FAILED, "{err}");
+        let says = ["nas:/share is not mounted at", "To write there all the same: --without-disk"];
+        assert!(says.iter().all(|one| err.contains(one)), "{err}");
+    }
+    assert!(!bench.dir.path().join("restore/away").exists());
+    bench.ok(&["restore", "Data", &docs, "--to", "away", "--without-disk"]).await;
+    assert!(bench.dir.path().join("restore/away").exists());
+    std::fs::remove_file(&fstab).unwrap();
 
     // The upkeep, and who asked, in the audit log.
     for command in ["check", "verify", "retention", "prune", "unlock"] {

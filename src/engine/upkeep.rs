@@ -332,8 +332,11 @@ impl Engine {
             return self.restore_runs(op, &request, plan.as_ref(), &repo, &target).await;
         }
         let plan = plan.ok_or_else(|| OpError::failed("restore_in_place_unsupported", ""))?;
-        // Refused before the backup and the hooks when it cannot run at all.
+        // Refused before the backup and the hooks when it cannot run at all; a hook may mount what is away.
         self.restore_plan(&request, Some(&plan), false).await?;
+        if plan.hooks.restore_before.is_empty() && !request.without_disk {
+            self.refuse_away(op, &request, Some(&plan)).await?;
+        }
         self.start(op);
         if request.backup_first {
             op.phase("backup_first");
@@ -376,6 +379,23 @@ impl Engine {
             .await;
         // The restore's own failure is the one to tell; the hook's is in the log.
         result.and(hooked)
+    }
+
+    /// Refuse a restore that would write in the place of a disk or a share that is not mounted, unless it
+    /// was asked so: then its log says it.
+    async fn refuse_away(&self, op: &Operation, request: &Request, plan: Option<&Plan>) -> OpResult<()> {
+        let Some(words) = self.restore_away(request, plan).await else {
+            return Ok(());
+        };
+        if !request.without_disk {
+            return Err(OpError::failed("restore_unmounted", &words));
+        }
+        self.log(
+            op,
+            &format!("{words}: written there all the same, as asked"),
+            SOURCE_QUICKREST,
+        );
+        Ok(())
     }
 
     /// The runs of restic a restore needs (restoring::runs, off the async threads).
@@ -442,6 +462,7 @@ impl Engine {
         repo: &Repo,
         target: &Target,
     ) -> OpResult<()> {
+        self.refuse_away(op, request, plan).await?;
         let runs = self.restore_plan(request, plan, true).await?;
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         let target = &self.with_key_now(target, &repo.id);

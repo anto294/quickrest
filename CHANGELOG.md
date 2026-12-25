@@ -35,6 +35,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - **The plan editor is the list of the plan's parts, each with what it is now, and one part open beside it**, in place of the steps of a new plan and of the tabs of a saved one. A new plan can be saved as soon as it says what to back up and where: the rest starts from good defaults, and **Next** still leads through the parts. On a phone the folders to back up are on the first screen (they came after a screen and a half of other choices), and the whole plan fits in one. See [Plans](docs/guide/plans.md#create-a-plan).
 - The folder of a copy follows the name of a new plan, as the folder of the plan does, until it is written: it stayed as it was when the copy was added.
 - The name of a new plan is proposed from what it backs up, until one is written. A template (**Start from**) adds its folders and what it leaves out to what is there, a second click takes them away, and more than one can be chosen.
+- A restore whose files would go where a disk or a share is not mounted is refused. They were written on the disk under it, could fill it, and were out of sight once the other was mounted. The page and `quickrest restore` say what is missing and where; **Write there all the same**, or `--without-disk`, goes on. See [When the disk is not mounted](docs/guide/restore.md#when-the-disk-is-not-mounted).
 
 ### Fixed
 

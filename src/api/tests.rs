@@ -1033,6 +1033,35 @@ async fn repositories_plans_and_operations() {
     let (status, _, body) = call(socket, "POST", &restore_path, &[], &back).await;
     assert_eq!((status, parsed(&body)["error"].clone()), (403, json!("reauth_required")));
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed");
+    // Where a disk is not mounted, neither a preview nor a restore, unless asked so; but with a command of
+    // the plan before a restore, which may mount it: then the restore looks when it runs.
+    let crate::disks::Paths { fstab, mountinfo, .. } = crate::disks::tests::paths_in(dir.path());
+    std::fs::write(&mountinfo, "36 1 8:1 / / rw - ext4 /dev/sda1 rw\n").unwrap();
+    let real = std::fs::canonicalize(&data).unwrap();
+    std::fs::write(&fstab, format!("nas:/share {} nfs4 nofail 0 0\n", real.display())).unwrap();
+    let words = format!("nas:/share is not mounted at {}", real.display());
+    let problem = json!([{"field": "", "code": "restore_unmounted", "params": {"text": words}}]);
+    for (path, headers) in [(&preview_path, &[][..]), (&restore_path, &[(HEADER_REAUTH, "1")][..])] {
+        let (status, _, body) = call(socket, "POST", path, headers, &back).await;
+        let said = parsed(&body);
+        assert_eq!(
+            (status, &said["error"], &said["problems"]),
+            (409, &json!("restore_unmounted"), &problem),
+            "{path}"
+        );
+    }
+    let mut asked = parsed(back.as_bytes());
+    asked["without_disk"] = json!(true);
+    assert_eq!(call(socket, "POST", &preview_path, &[], &asked.to_string()).await.0, 200);
+    document["hooks"] = json!({"restore_before": "mount.sh"});
+    let open = std::os::unix::fs::PermissionsExt::from_mode(0o755);
+    std::fs::set_permissions(dir.path().join("hooks"), open).unwrap();
+    crate::procs::tests::program(&dir.path().join("hooks/mount.sh"), "#!/bin/sh\n");
+    core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(call(socket, "POST", &preview_path, &[], &back).await.0, 200);
+    document["hooks"] = json!({});
+    core.parts.store.save_plan(Some(&plan), &document).await.unwrap();
+    std::fs::remove_file(&fstab).unwrap();
     // What is refused is refused before the password is asked for, and in a preview too.
     for (document, code) in [
         (

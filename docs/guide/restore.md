@@ -143,6 +143,18 @@ fit in the free space is not offered.
 A preview of a very large restore may stop after 90 seconds: it then says its numbers are
 partial, and asks you to agree before going on. A new folder can be previewed too.
 
+### When the disk is not mounted
+
+A restore whose files go on a disk or a share that is not mounted is refused, with what is missing and
+where: the files would be written on the disk under it, fill it perhaps, and be out of sight once it is
+mounted. It is known from `/etc/fstab` and, for **Where they were**, from what the files were on at the
+last good backup: the volume of a container too, when Docker mounts it only while the container runs.
+
+Mount it, and ask again. When the disk is gone for good and its files are to go where it was, **Write
+there all the same**, or `--without-disk` from a terminal: the preview then says how much room there is.
+A plan with a [command before a restore](databases-snapshots-hooks.md#hooks) is looked at after that
+command, which may mount it.
+
 ### Safeguards of a restore over files
 
 - **The password again**, and with [four eyes](../admin/safeguards.md) on, the approval of a

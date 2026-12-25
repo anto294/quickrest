@@ -152,6 +152,8 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     fullPaths: false,
     backupFirst: true,
     keepCurrent: preset.keepCurrent !== false,
+    // Asked for where the disk is not mounted, once the page said so.
+    withoutDisk: false,
     previewed: null,
     understood: false,
   };
@@ -183,12 +185,14 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
       const keeps = state.keepCurrent && ["newer", "replace"].includes(state.existing) && oneFile();
       Object.assign(data, { existing: state.existing, backup_first: state.backupFirst, keep_current: Boolean(keeps) });
     }
+    if (state.withoutDisk) data.without_disk = true;
     return data;
   };
   // Any change of a choice makes the preview seen stale.
   const changed = () => {
     state.previewed = null;
     state.understood = false;
+    state.withoutDisk = false;
     error.textContent = "";
     clear(result);
     drawActions();
@@ -254,12 +258,26 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     if (sent !== JSON.stringify(body())) return;
     clear(result);
     if (!answer.ok) {
-      error.textContent = errorText(answer.data);
+      refused(answer.data);
       return;
     }
     state.previewed = answer.data;
+    if (state.withoutDisk) result.append(banner("warning", t("restore.without_disk_note")));
     result.append(restorePreviewNode(answer.data, writesOver()));
     drawActions();
+  };
+
+  // Say why the server refused. Where the disk is not mounted one may go on all the same, after a
+  // preview that says how much room there is on the disk under it.
+  const refused = (data) => {
+    if (data.error !== "restore_unmounted") {
+      error.textContent = errorText(data);
+      return;
+    }
+    clear(result).append(banner("warning", errorText(data), button(t("restore.without_disk"), () => {
+      state.withoutDisk = true;
+      preview();
+    }, "secondary small")));
   };
 
   // Queue the restore; over files, with the password (and a second admin, with four eyes on).
@@ -269,9 +287,9 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     if (answer.ok) {
       queuedToast(answer.data.id);
       done();
-      return "";
+      return;
     }
-    return errorText(answer.data);
+    refused(answer.data);
   };
 
   // The buttons: a new folder is restored at once (a preview is offered); a restore over
@@ -282,7 +300,10 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     if (!writesOver()) {
       actions.append(el("div", { class: "actions" },
         button(t("action.preview"), preview, "secondary", "search"),
-        button(t("action.restore"), async () => (error.textContent = await run()), "", "restore")));
+        button(t("action.restore"), () => {
+          error.textContent = "";
+          return run();
+        }, "", "restore")));
       return;
     }
     const seen = state.previewed;
@@ -299,7 +320,8 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     const box = reauthBox();
     const go_ = button(t(state.existing === "rollback" ? "action.roll_back" : "action.restore"), async () => {
       go_.disabled = true;
-      error.textContent = await run(box.headers());
+      error.textContent = "";
+      await run(box.headers());
       go_.disabled = false;
     }, state.existing === "rollback" || seen.delete ? "danger" : "", "restore");
     // A preview that was stopped did not see everything: said, and agreed to, before going on.
