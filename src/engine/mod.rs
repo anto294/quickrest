@@ -150,8 +150,10 @@ const WRITTEN_WAIT: Duration = Duration::from_secs(10);
 const HEAVY: &[&str] = &[BACKUP, PRUNE, CHECK, VERIFY];
 /// The files a restore test reads back.
 const VERIFY_FILES: usize = 5;
-/// A file larger than this is not chosen by a restore test.
-const VERIFY_MAX_SIZE: u64 = 256 * 1024 * 1024;
+/// Of a file larger than this a restore test reads back the start alone, VERIFY_PART.
+const VERIFY_MAX_SIZE: u64 = if cfg!(test) { 100_000 } else { 256 * 1024 * 1024 };
+/// The start of a large file that a restore test reads back.
+const VERIFY_PART: u64 = if cfg!(test) { 40_000 } else { 64 * 1024 * 1024 };
 /// A hook that runs longer than this is stopped (its process group killed), and counts as failed.
 const HOOK_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How long the rest of a hook's output is read after it ended, when something still holds it open.
@@ -1552,18 +1554,20 @@ fn pick(data: &Value, keys: &[&str]) -> Map<String, Value> {
 //   unchanged_source_hash
 // ---------------------------
 /// The SHA-256 of a source file that a restore test may read and that did not change since the
-/// snapshot (the same size, and the time restic recorded); None otherwise. Blocking.
-fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str) -> Option<[u8; 32]> {
+/// snapshot (the same size, and the time restic recorded), or of its first part; None otherwise.
+/// Blocking.
+fn unchanged_source_hash(path: &str, roots: &[String], size: u64, mtime: &str, part: Option<u64>) -> Option<[u8; 32]> {
     use sha2::{Digest, Sha256};
     use std::io::Read as _;
     if !paths::readable_source(path, roots) {
         return None;
     }
-    let mut file = std::fs::File::open(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     if metadata.len() != size || !crate::clock::same_instant(mtime, metadata.modified().ok()?) {
         return None;
     }
+    let mut file = file.take(part.unwrap_or(u64::MAX));
     let mut hasher = Sha256::new();
     let mut buffer = vec![0u8; 64 * 1024];
     loop {

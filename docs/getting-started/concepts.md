@@ -100,7 +100,7 @@ in the history (Activity):
 | Retention (forget) | Removes the snapshots the retention does not keep (the files stay until a prune) |
 | Prune | Frees the space of removed snapshots; locks the repository |
 | Check | Proves the repository is sound; may read a slice of the data each time |
-| Restore test | Restores a few random files of the newest snapshot aside and compares them with the source |
+| Restore test | Reads a few random files of the newest snapshot back and compares them with the source |
 | Restore | Writes files of a snapshot into a new folder or, where root allows it, into a folder chosen or back where they were |
 | Size | Measures the repository |
 | Unlock | Removes the locks of runs that did not end, without waiting for the 30 minutes after which they go by themselves |

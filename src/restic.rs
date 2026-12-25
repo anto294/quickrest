@@ -582,11 +582,13 @@ impl Restic {
     }
 
     /// restic dump of one file of a snapshot, read as it comes: its size and SHA-256. Nothing
-    /// is kept; restic checks every piece it reads against the repository's own hashes.
+    /// is kept; restic checks every piece it reads against the repository's own hashes. With part,
+    /// those of so many bytes from its start: restic is stopped there.
     pub async fn dump_hash(
         &self,
         target: &Target,
         args: &[String],
+        part: Option<u64>,
         cancel: &CancellationToken,
     ) -> Result<(u64, [u8; 32]), ResticError> {
         use sha2::{Digest, Sha256};
@@ -611,9 +613,16 @@ impl Restic {
             match read {
                 Ok(0) | Err(_) => break,
                 Ok(count) => {
+                    let left = part.map_or(u64::MAX, |part| part - size);
+                    let count = count.min(usize::try_from(left).unwrap_or(usize::MAX));
                     hasher.update(&buffer[..count]);
                     size += count as u64;
                 }
+            }
+            if part == Some(size) {
+                running.stop(Signal::SIGINT).await;
+                errors.abort();
+                return Ok((size, hasher.finalize().into()));
             }
         }
         let status = tokio::select! {
@@ -2020,12 +2029,19 @@ exit 3
             assert!(crate::clock::same_instant(node["mtime"].as_str().unwrap(), actual), "{url}");
             let mut dump = DUMP.map(String::from).to_vec();
             dump.extend(["--".into(), "latest".into(), node["path"].as_str().unwrap().to_string()]);
-            let (size, hash) = restic.dump_hash(&to, &dump, &cancel).await.unwrap();
+            let (size, hash) = restic.dump_hash(&to, &dump, None, &cancel).await.unwrap();
             assert_eq!(size, 7);
             assert_eq!(
                 hex::encode(hash),
                 "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73"
             );
+            // The start alone: "con", of "content". It leaves no lock behind.
+            let (size, hash) = restic.dump_hash(&to, &dump, Some(3), &cancel).await.unwrap();
+            let start = <sha2::Sha256 as sha2::Digest>::digest(&std::fs::read(data.join("f.txt")).unwrap()[..3]);
+            assert_eq!((size, hash.as_slice()), (3, start.as_slice()));
+            let locks = ["list".to_string(), "locks".into(), "--no-lock".into()];
+            let locks = restic.run(&to, &locks, None, None, None, true, &cancel).await.unwrap();
+            assert!(locks.stdout.iter().all(u8::is_ascii_whitespace), "{url}");
             // What the configuration's snapshots need: stdin, a tag filter, dump, forget by tag.
             let args: Vec<String> = ["backup", "--stdin", "--stdin-filename=c.json", "--tag=qr-config"]
                 .map(str::to_string)

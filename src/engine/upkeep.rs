@@ -6,8 +6,8 @@ use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
     Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RESTIC,
-    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING,
-    code_of, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
+    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH,
+    WARNING, code_of, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
     progress_of, prune_args, random, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
@@ -789,8 +789,7 @@ impl Engine {
         let mut seen: u64 = 0;
         let mut chosen: Vec<Value> = Vec::new();
         let mut on_json = |node: &Value| {
-            let size = node.get("size").and_then(Value::as_u64).unwrap_or(0);
-            if node.get("type").and_then(Value::as_str) != Some("file") || size > VERIFY_MAX_SIZE {
+            if node.get("type").and_then(Value::as_str) != Some("file") {
                 return;
             }
             seen += 1;
@@ -814,8 +813,12 @@ impl Engine {
                 &listed.error_text(),
             ));
         }
+        // Nothing is proved by reading nothing.
+        if chosen.is_empty() {
+            return Err(OpError::failed("restore_test_empty", "the newest snapshot has no file"));
+        }
         let roots = self.store.roots.backup.clone();
-        let mut compared = 0;
+        let (mut compared, mut in_part) = (0, 0);
         for (index, node) in chosen.iter().enumerate() {
             let path = node.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
             let size = node.get("size").and_then(Value::as_u64).unwrap_or(0);
@@ -827,16 +830,20 @@ impl Engine {
             );
             let mut args = DUMP.map(String::from).to_vec();
             args.extend(["--".into(), snapshot.clone(), path.clone()]);
-            let (read, hash) = self.restic.dump_hash(&target, &args, &op.cancel).await?;
-            if read != size {
+            // Of a large one, the start.
+            let part = (size > VERIFY_MAX_SIZE).then_some(VERIFY_PART);
+            in_part += usize::from(part.is_some());
+            let wanted = part.unwrap_or(size);
+            let (read, hash) = self.restic.dump_hash(&target, &args, part, &op.cancel).await?;
+            if read != wanted {
                 return Err(OpError::failed(
                     "restore_mismatch",
-                    &format!("{path}: {read} bytes read back, {size} in the snapshot"),
+                    &format!("{path}: {read} bytes read back, {wanted} in the snapshot"),
                 ));
             }
             let mtime = node.get("mtime").and_then(Value::as_str).unwrap_or_default().to_string();
             let source = (path.clone(), roots.clone());
-            let live = tokio::task::spawn_blocking(move || unchanged_source_hash(&source.0, &source.1, size, &mtime))
+            let live = tokio::task::spawn_blocking(move || unchanged_source_hash(&source.0, &source.1, size, &mtime, part))
                 .await
                 .map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
             if let Some(live) = live {
@@ -859,12 +866,23 @@ impl Engine {
         op.summary(|s| {
             s.extend(summary.as_object().cloned().unwrap_or_default());
         });
+        let large = if in_part > 0 {
+            let mib = |size: u64| size / (1024 * 1024);
+            format!(
+                " (of {in_part} over {} MiB, the first {})",
+                mib(VERIFY_MAX_SIZE),
+                mib(VERIFY_PART)
+            )
+        } else {
+            String::new()
+        };
+        let read = match chosen.len() {
+            1 => "1 file".to_string(),
+            count => format!("{count} files"),
+        };
         self.log(
             op,
-            &format!(
-                "Restore test: {} files read back, {compared} compared with their source",
-                chosen.len()
-            ),
+            &format!("Restore test: {read} read back{large}, {compared} compared with the source"),
             SOURCE_RESTIC,
         );
         let history = Arc::clone(&self.history);

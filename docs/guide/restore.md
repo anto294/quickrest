@@ -230,8 +230,9 @@ other. The containers must not run meanwhile.
 
 ## Restore tests
 
-A **restore test** reads a few random files of the newest snapshot back into a temporary place
-and compares them with the source. It proves the backups can be read back, not only written.
+A **restore test** reads a few random files of the newest snapshot back and compares them with the
+source: whole, or the first 64 MiB of one larger than 256 MiB. It proves the backups can be read back,
+not only written. With no file in the snapshot there is nothing to prove, and the test fails.
 
 - Each plan runs one weekly by default (the page's new plans on Sundays at 06:00); set or turn
   it off in the **Maintenance** part of the plan's editor.

@@ -19,7 +19,7 @@ function planHead(plan) {
   return el("div", { class: "plan-head" },
     stateChip(plan.id),
     verified
-      ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), files: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
+      ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), count: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
       : el("span", { class: "state warn", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
     el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
     el("span", { class: "spacer" }),

@@ -526,7 +526,14 @@ def main():
             print(f'Fatal: cannot dump file: path "{pos[1]}" not found in snapshot', file=sys.stderr)
             sys.exit(1)
         else:
-            sys.stdout.buffer.write(source.read_bytes())
+            # With a file dump-short in FAKE_RESTIC_STATE, no more bytes than it says; with one dump-hangs,
+            # it goes on after them.
+            state = Path(os.environ.get("FAKE_RESTIC_STATE", "."))
+            content, short = source.read_bytes(), state / "dump-short"
+            sys.stdout.buffer.write(content[:int(short.read_text())] if short.exists() else content)
+            if (state / "dump-hangs").exists():
+                sys.stdout.buffer.flush()
+                time.sleep(60)
     elif command == "restore":
         # As restic: "snapshot:folder" starts from a folder of the snapshot; --overwrite
         # says what happens to a file that is there (always: when it differs), --delete

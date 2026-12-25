@@ -3325,6 +3325,74 @@ async fn restore_tests_read_back_and_compare() {
     assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"), "{:?}", op.with_log());
 }
 
+/// Of a large file the start is read back, and compared: a plan of films or of the disks of virtual
+/// machines is tested like any other. A snapshot without files proves nothing, and says so.
+#[tokio::test]
+async fn restore_tests_of_large_files_and_of_none() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::remove_file(docs.join("a.txt")).unwrap();
+    let verified = || engine.history.get_meta(&format!("verified:{repo}")).unwrap();
+    let verify = async || run(&engine, VERIFY, &repo, None, Value::Null).await;
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let op = verify().await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (FAILED, Some("restore_test_empty"))
+    );
+    assert!(verified().is_none(), "nothing was tested");
+    // One over the limit alone, that changes after its start: what is read back is the start.
+    let film = docs.join("film.mkv");
+    let mut bytes: Vec<u8> = (0..150_000u32).map(|n| (n % 251) as u8).collect();
+    std::fs::write(&film, &bytes).unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    // Stopped there: the rest of the file does not come, which may be all of a disk.
+    let hangs = dir.path().join("dump-hangs");
+    std::fs::write(&hangs, "").unwrap();
+    let op = tokio::time::timeout(Duration::from_secs(30), verify())
+        .await
+        .expect("stopped");
+    std::fs::remove_file(&hangs).unwrap();
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let summary = op.row().summary.unwrap();
+    assert_eq!((&summary["files"], &summary["compared"]), (&json!(1), &json!(1)));
+    let log = op.with_log()["log"].to_string();
+    assert!(
+        log.contains("Restore test: 1 file read back (of 1 over 0 MiB, the first 0), 1 compared with the source"),
+        "{log}"
+    );
+    assert!(verified().unwrap().contains("\"files\":1"));
+    let stored = std::fs::read_dir(dir.path().join("repos/disk/main/data"))
+        .unwrap()
+        .map(|e| e.unwrap().path().join(film.strip_prefix("/").unwrap()))
+        .find(|p| p.exists())
+        .unwrap();
+    let times = std::fs::metadata(&stored).unwrap().modified().unwrap();
+    let store = |bytes: &[u8]| {
+        std::fs::write(&stored, bytes).unwrap();
+        let file = std::fs::File::options().write(true).open(&stored).unwrap();
+        file.set_modified(times).unwrap();
+    };
+    for (at, code) in [(120_000, None), (39_999, Some("restore_mismatch"))] {
+        bytes[at] ^= 1;
+        store(&bytes);
+        let op = verify().await;
+        assert_eq!(op.error_code().as_deref(), code, "changed at {at}");
+        let compared = op.row().summary.map(|summary| summary["compared"].clone());
+        assert_eq!(compared, code.is_none().then_some(json!(1)), "changed at {at}");
+    }
+    // Shorter than its size says: not all of it is there.
+    std::fs::write(dir.path().join("dump-short"), "1000").unwrap();
+    let op = verify().await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"));
+    assert!(
+        op.with_log()["error"]
+            .to_string()
+            .contains("1000 bytes read back, 40000 in the snapshot")
+    );
+}
+
 #[test]
 fn sources_compared_only_when_unchanged() {
     let dir = tempfile::tempdir().unwrap();
@@ -3334,18 +3402,21 @@ fn sources_compared_only_when_unchanged() {
     std::fs::write(&file, "abc").unwrap();
     let stamp = crate::clock::rfc3339_nanos(std::fs::metadata(&file).unwrap().modified().unwrap());
     let path = file.to_string_lossy().into_owned();
-    let hash = unchanged_source_hash(&path, &roots, 3, &stamp).unwrap();
+    let hash = unchanged_source_hash(&path, &roots, 3, &stamp, None).unwrap();
     assert_eq!(
         hex::encode(hash),
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
     );
-    assert!(unchanged_source_hash(&path, &roots, 4, &stamp).is_none());
-    assert!(unchanged_source_hash(&path, &roots, 3, "2001-01-01T00:00:00Z").is_none());
-    assert!(unchanged_source_hash(&path, &roots, 3, "yesterday").is_none());
-    assert!(unchanged_source_hash(&path, &["/elsewhere".to_string()], 3, &stamp).is_none());
+    // The start of it: "ab".
+    let start = unchanged_source_hash(&path, &roots, 3, &stamp, Some(2)).unwrap();
+    assert_eq!(start.as_slice(), <sha2::Sha256 as sha2::Digest>::digest(b"ab").as_slice());
+    assert!(unchanged_source_hash(&path, &roots, 4, &stamp, None).is_none());
+    assert!(unchanged_source_hash(&path, &roots, 3, "2001-01-01T00:00:00Z", None).is_none());
+    assert!(unchanged_source_hash(&path, &roots, 3, "yesterday", None).is_none());
+    assert!(unchanged_source_hash(&path, &["/elsewhere".to_string()], 3, &stamp, None).is_none());
     let link = dir.path().join("data/link");
     std::os::unix::fs::symlink(&file, &link).unwrap();
-    assert!(unchanged_source_hash(&link.to_string_lossy(), &roots, 3, &stamp).is_none());
+    assert!(unchanged_source_hash(&link.to_string_lossy(), &roots, 3, &stamp, None).is_none());
 }
 
 #[test]
