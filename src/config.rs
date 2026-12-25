@@ -44,7 +44,7 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 
 use crate::consts::Env;
-use crate::{cron, notify, providers, random, text};
+use crate::{containers, cron, notify, providers, random, text};
 
 /// The secret options of a REST server storage: restic reads them from its environment.
 pub const REST_ENV: &[&str] = &["RESTIC_REST_USERNAME", "RESTIC_REST_PASSWORD"];
@@ -99,6 +99,8 @@ const MAX_NAME: usize = 80;
 const MAX_PATHS: usize = 100;
 /// The longest path.
 pub const MAX_PATH: usize = 4096;
+/// Containers and projects a plan names, at most.
+const MAX_CONTAINERS: usize = 100;
 /// Exclude patterns of a plan, at most.
 const MAX_EXCLUDES: usize = 500;
 /// The longest exclude pattern.
@@ -188,6 +190,15 @@ static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
 static HOST: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?"));
 /// A database, a database user, a container: what a dump names, never an option (no leading -).
 static DB_NAME: LazyLock<Regex> = LazyLock::new(|| whole(r"[A-Za-z0-9_][A-Za-z0-9_.@-]{0,127}"));
+/// What a plan names of the containers of this machine: docker:NAME, or docker:PROJECT/* for all
+/// those of a project of docker compose; the same with podman.
+static CONTAINER: LazyLock<Regex> = LazyLock::new(|| {
+    whole(&format!(
+        r"(?:{}):{}(?:/\*)?",
+        containers::RUNTIMES.join("|"),
+        containers::NAME
+    ))
+});
 /// A user of this machine a dump runs as (runuser).
 static OS_USER: LazyLock<Regex> = LazyLock::new(|| whole("[a-z_][a-z0-9_-]{0,31}"));
 /// Where a database server is: a host name, an IPv4 or IPv6 address, or the folder of its socket.
@@ -979,6 +990,10 @@ pub struct Plan {
     pub resume: bool,
     /// What to back up (folders of this machine); empty when source is set.
     pub paths: Vec<String>,
+    /// The containers of this machine whose folders these are: docker:NAME, or docker:PROJECT/*
+    /// for all those of a project; the same with podman. What is backed up is in paths; each
+    /// backup looks whether these keep something that no plan backs up (containers::uncovered).
+    pub containers: Vec<String>,
     /// The rclone storage the plan backs up from, empty for folders of this machine. A backup
     /// first brings that folder into the plan's local copy (in STAGING_DIR), then backs up the copy.
     pub source: String,
@@ -1958,6 +1973,25 @@ fn folders_of(check: &mut Checker<'_>, roots: Option<&Roots>) -> Vec<String> {
 }
 
 // ---------------------------
+//   containers_of
+// ---------------------------
+/// The containers a plan's document names, none twice (Plan::containers).
+fn containers_of(check: &mut Checker<'_>) -> Vec<String> {
+    let mut containers: Vec<String> = Vec::new();
+    for raw in check.items("containers", MAX_CONTAINERS) {
+        match raw.as_str() {
+            Some(name) if CONTAINER.is_match(name) => {
+                if !containers.iter().any(|known| known == name) {
+                    containers.push(name.to_string());
+                }
+            }
+            _ => check.problem("containers", "container_invalid", json!({"container": short(raw, 64)})),
+        }
+    }
+    containers
+}
+
+// ---------------------------
 //   patterns_of
 // ---------------------------
 /// The patterns a plan's document leaves out (excludes, then iexcludes), each a short printable text.
@@ -2103,10 +2137,10 @@ pub fn plan_from_json(
     }
     // A plan backing up a storage or a database has no folders of this machine: its paths are not read.
     let no_folders = from_storage || database.is_set();
-    let paths = if no_folders {
-        Vec::new()
+    let (paths, containers) = if no_folders {
+        (Vec::new(), Vec::new())
     } else {
-        folders_of(&mut check, roots)
+        (folders_of(&mut check, roots), containers_of(&mut check))
     };
     let patterns = patterns_of(&mut check);
     let mut tags: Vec<String> = Vec::new();
@@ -2186,6 +2220,7 @@ pub fn plan_from_json(
         },
         resume: check.flag("resume", true),
         paths,
+        containers,
         source,
         source_path,
         source_keep: check.flag("source_keep", true),
@@ -3894,6 +3929,65 @@ mod tests {
         assert_eq!(check_web_url("https://a b/"), Some("url_invalid"));
         assert!(check_secret("pässwörd"));
         assert!(!check_secret(&"x".repeat(MAX_SECRET + 1)));
+    }
+
+    /// A plan names containers and projects of this machine; one of folders alone, each once.
+    #[test]
+    fn containers_of_a_plan() {
+        let storages = vec![local("ssss0000")];
+        let plan = |containers: Value, more: Value| {
+            let mut document =
+                json!({"name": "p", "storage": "ssss0000", "path": "a", "paths": ["/x"], "containers": containers});
+            document.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            plan_from_json(&document, "pppp0000", None, &storages, &[], None)
+        };
+        let good = json!(["docker:cloud/*", "podman:wiki_db.1", "docker:cloud/*", "docker:cloud"]);
+        assert_eq!(
+            plan(good.clone(), json!({})).unwrap().containers,
+            ["docker:cloud/*", "podman:wiki_db.1", "docker:cloud"]
+        );
+        assert!(
+            plan_from_json(
+                &json!({"name": "p", "storage": "ssss0000", "path": "a", "paths": ["/x"]}),
+                "pppp0000",
+                None,
+                &storages,
+                &[],
+                None
+            )
+            .unwrap()
+            .containers
+            .is_empty()
+        );
+        // A dump is of the container it names.
+        let dump = json!({"database": {"kind": "mysql", "runtime": "docker", "container": "db-1"}});
+        assert!(plan(good, dump).unwrap().containers.is_empty());
+        for wrong in [
+            "cloud",
+            "docker:",
+            "docker:-x",
+            "docker:a/b",
+            "docker:a/*/*",
+            "lxc:a",
+            "docker:a b",
+            "docker:a\n",
+            "docker:*",
+        ] {
+            let problems = plan(json!([wrong]), json!({})).unwrap_err();
+            assert_eq!(
+                (problems[0].field.as_str(), problems[0].code.as_str()),
+                ("containers", "container_invalid"),
+                "{wrong:?}"
+            );
+        }
+        assert_eq!(plan(json!([7]), json!({})).unwrap_err()[0].code, "container_invalid");
+        assert_eq!(plan(json!("docker:a"), json!({})).unwrap_err()[0].code, "not_list");
+        let many: Vec<String> = (0..=MAX_CONTAINERS).map(|n| format!("docker:c{n}")).collect();
+        assert_eq!(plan(json!(many), json!({})).unwrap_err()[0].code, "too_many");
+        // Read back from the file as it was written.
+        let whole = plan(json!(["docker:cloud/*"]), json!({})).unwrap();
+        let config = Config::new(Settings::default(), storages.clone(), vec![whole]);
+        assert_eq!(from_json(&config.to_json()), (config, Vec::new()));
     }
 
     #[test]

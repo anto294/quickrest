@@ -425,10 +425,7 @@ function diskSetup(storage) {
   ];
   return el("div", { class: "stack" },
     el("p", { class: "muted", text: t("disk.setup_intro") }),
-    ...steps.map(([text, command]) => el("div", { class: "stack" },
-      el("p", { text }),
-      el("pre", { class: "log", text: command }),
-      el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")))),
+    ...steps.map(([text, command]) => commandStep(text, command)),
     el("p", { class: "muted small", text: t("disk.setup_after") }));
 }
 

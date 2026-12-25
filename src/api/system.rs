@@ -214,6 +214,17 @@ pub(super) async fn get_disks(State(app): State<App>) -> Response {
 }
 
 // ---------------------------
+//   get_containers
+// ---------------------------
+/// The containers of this machine that Docker and Podman tell, with the folders each keeps its
+/// data in, the plans that back them up, and what the plans made for some of them leave out
+/// (containers::document).
+pub(super) async fn get_containers(State(app): State<App>) -> Response {
+    let told = app.parts.containers.look().await;
+    Json(crate::containers::document(&told, &app.parts.store.config())).into_response()
+}
+
+// ---------------------------
 //   get_declared_export
 // ---------------------------
 /// The configuration in force as the YAML of a file of configuration as code (no secret).

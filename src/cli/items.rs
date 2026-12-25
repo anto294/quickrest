@@ -9,6 +9,7 @@ use super::fields::{self, Given, Kind};
 use super::show::{self, Names, clean};
 use super::table::{Asked, EVERY, JSON, KEY, PASSWORD, YES};
 use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Service, Step, escaped, item, names, people, person, protected};
+use crate::config::within;
 use crate::declared::MAX_SECRET_FILE;
 
 /// What the API adds to a plan or a storage it gives: how it is, not what it is.
@@ -126,6 +127,7 @@ pub(super) async fn add(
         Kind::Storage | Kind::Settings => json!({"name": name, "secrets": {}}),
     };
     fields::apply(kind, &mut document, &given, &names).map_err(Halt::Failed)?;
+    let taken = take_containers(&mut document, &given, service, &names).await?;
     // What is asked of a person first, and the service would say in the words of a form.
     let missing = match kind {
         Kind::Plan if document["storage"] == "" => Some(show::which_storage(&names)),
@@ -135,11 +137,103 @@ pub(super) async fn add(
     if let Some(missing) = missing {
         return Err(Halt::Failed(missing));
     }
+    // Nothing but databases was chosen, or containers that keep nothing.
+    if kind == Kind::Plan && !taken.is_empty() && document["paths"].as_array().is_none_or(Vec::is_empty) {
+        return Err(Halt::Failed(taken.join("\n")));
+    }
     let path = format!("/api/v1/{}", kind.list());
     match save(asked, service, "POST", &path, &document, SAVING, console, stop).await? {
-        (201, answer) => saved(kind, None, &answer, names, asked, service, console).await,
+        (201, answer) => {
+            let code = saved(kind, None, &answer, names, asked, service, console).await;
+            for line in &taken {
+                console.note(line);
+            }
+            code
+        }
         (_, data) => Err(Halt::Failed(show::not_saved(&data, &names))),
     }
+}
+
+// ---------------------------
+//   take_containers
+// ---------------------------
+/// Take into a plan the folders of the containers that a command names, as the page does: what they
+/// keep now, and what they were made from. Nothing is taken when the command says what to back up
+/// (paths). What is said of what was not: a folder that may not be backed up, a database, whose
+/// dump takes a plan of its own.
+async fn take_containers(document: &mut Value, given: &[Given], service: &Service, names: &Names) -> Step<Vec<String>> {
+    let added = fields::put_in(given, "containers");
+    if added.is_empty() || fields::has(given, "paths") {
+        return Ok(Vec::new());
+    }
+    let told = service.ask("GET", "/api/v1/containers", None).await?;
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let all = told["containers"].as_array().map_or(&[][..], Vec::as_slice);
+    let storage = names.name("storages", document["storage"].as_str().unwrap_or_default());
+    let mut paths: Vec<String> = document["paths"].as_array().into_iter().flatten().map(text).collect();
+    let mut said = Vec::new();
+    for wanted in added {
+        let its = |one: &&Value| {
+            let [runtime, name, project] = ["runtime", "name", "project"].map(|key| text(&one[key]));
+            crate::containers::is_named(wanted, &runtime, &name, &project)
+        };
+        let found: Vec<&Value> = all.iter().filter(its).collect();
+        if found.is_empty() {
+            let mut why = vec![format!(
+                "there is no container {}: quickrest containers lists those there are",
+                clean(wanted)
+            )];
+            if told["runtimes"][wanted.split(':').next().unwrap_or_default()]["state"] != "ok" {
+                why.extend(show::silent_runtimes(&told));
+            }
+            return Err(Halt::Failed(why.join("\n")));
+        }
+        for one in &found {
+            // Of a whole project, that one of them keeps nothing is no matter.
+            let alone = found.len() == 1;
+            said.extend(take_folders(one, &mut paths, alone));
+            if one["database"]["plans"].as_array().is_some_and(Vec::is_empty) {
+                said.push(format!(
+                    "{} runs a database: its dump is what to back up, in a plan of its own. To make it:\n  {}",
+                    clean(&text(&one["name"])),
+                    show::dump_command(one, &storage)
+                ));
+            }
+        }
+    }
+    document["paths"] = json!(paths);
+    Ok(said)
+}
+
+/// Take into paths what a container keeps, and with it what it was made from, which alone is no
+/// backup of it; what is said of the rest, and alone also that it keeps nothing.
+fn take_folders(one: &Value, paths: &mut Vec<String>, alone: bool) -> Vec<String> {
+    fn text(value: &Value) -> &str {
+        value.as_str().unwrap_or_default()
+    }
+    let name = clean(text(&one["name"]));
+    let folders = one["folders"].as_array().map_or(&[][..], Vec::as_slice);
+    let of = |holds: &str| folders.iter().filter(|folder| folder["holds"] == holds).collect::<Vec<_>>();
+    let (data, recipe) = (of("data"), of("recipe"));
+    if data.is_empty() && one["database"].is_null() && alone {
+        return vec![format!("{name} {}", show::text("containers.nothing", &[]))];
+    }
+    let recipe = if data.iter().any(|folder| folder["problem"] == "") {
+        recipe
+    } else {
+        Vec::new()
+    };
+    let mut said = Vec::new();
+    for folder in data.into_iter().chain(recipe) {
+        let (path, problem) = (text(&folder["path"]), text(&folder["problem"]));
+        if !problem.is_empty() {
+            let why = show::text(&format!("containers.short_{problem}"), &[]);
+            said.push(format!("{name} keeps data in {}, which is not backed up: {why}", clean(path)));
+        } else if !within(path, paths) {
+            paths.push(path.to_string());
+        }
+    }
+    said
 }
 
 /// A new plan as the page proposes it (editor.js, newPlanDocument): every night at three, a week
@@ -216,6 +310,7 @@ pub(super) async fn change(
             document["secrets"] = kept_secrets(&before);
         }
         let secrets = fields::apply(kind, &mut document, &given, &names).map_err(Halt::Failed)?;
+        let taken = take_containers(&mut document, &given, service, &names).await?;
         // The secrets of a kind of storage are not those of another.
         if ["kind", "rclone_type"].iter().any(|field| before[*field] != document[*field])
             && let Some(secrets) = document["secrets"].as_object_mut()
@@ -240,7 +335,11 @@ pub(super) async fn change(
             {
                 changes.push(show::left_behind(&before, &names));
             }
-            return saved(kind, Some(changes), &answer, names, asked, service, console).await;
+            let code = saved(kind, Some(changes), &answer, names, asked, service, console).await;
+            for line in &taken {
+                console.note(line);
+            }
+            return code;
         }
         // Changed by somebody else between the two requests: what was written holds for it too.
         if answer["error"] != "changed_elsewhere" || std::mem::replace(&mut again, true) {

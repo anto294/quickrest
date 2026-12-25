@@ -144,6 +144,120 @@ async fn wakes_the_storage_of_a_replica() {
     assert!(!log.contains("Waking disk"), "{log}");
 }
 
+/// A plan made for some containers ends its backup with a warning when they keep something that no
+/// plan backs up, and says what; the backup is made all the same. One made for none asks nobody.
+#[tokio::test]
+async fn looks_after_the_containers_of_a_plan() {
+    use crate::containers::daemon::tests::Fake;
+    use crate::containers::tests::told;
+    use crate::containers::{Containers, Here, Sockets};
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let at = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(at("more")).unwrap();
+    let (docs, more) = (at("data/docs"), at("more"));
+    let known = [("volume", "docs", docs.as_str(), "/docs", true)];
+    let fake = Fake::start(dir.path(), "docker.sock", json!([told('a', "app", "nginx", "", &known)]));
+    engine.store.set_sockets(Sockets::of(&[("docker", &fake.socket)]));
+    let disks = Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path())));
+    let looker = Containers::new(Arc::clone(&engine.store), disks, Here::Machine);
+    engine.set_containers(Arc::new(looker));
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS);
+    assert!(fake.paths().is_empty(), "a plan made for no container");
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["containers"] = json!(["docker:app"]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "all it keeps is backed up: {:?}", op.with_log());
+    fake.set(|answers| {
+        let mounts = [known[0], ("bind", "", more.as_str(), "/more", true)];
+        answers.list = json!([told('a', "app", "nginx", "", &mounts)]);
+    });
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let told = op.with_log();
+    let gap = format!("app keeps data in {more}, and no plan backs it up");
+    assert_eq!(
+        (&told["status"], &told["error_code"], &told["error"]),
+        (&json!(WARNING), &json!("containers_uncovered"), &json!(gap))
+    );
+    assert!(told["log"].to_string().contains(&gap), "{told}");
+    assert!(told["summary"]["snapshot_id"].is_string(), "backed up all the same: {told}");
+    // Something worse of the same backup is what it says.
+    document["paths"] = json!([docs, at("data/gone")]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    let told = op.with_log();
+    assert_eq!(told["error_code"], "backup_incomplete");
+    assert!(told["log"].to_string().contains(&gap), "{told}");
+    // Looked at before the plan's own hook, which may take them away (docker compose down).
+    let hooks = dir.path().join("hooks");
+    std::fs::set_permissions(&hooks, std::fs::Permissions::from_mode(0o755)).unwrap();
+    program(&hooks.join("down.sh"), &format!("#!/bin/sh\nrm {}\n", fake.socket.display()));
+    document["paths"] = json!([docs]);
+    document["excludes"] = json!([more]);
+    document["hooks"] = json!({"before": "down.sh"});
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert!(!fake.socket.exists());
+}
+
+/// The dump of a database asked of the daemon of its container, where there is no program for it.
+#[tokio::test]
+async fn backs_up_a_dump_asked_of_a_container() {
+    use crate::containers::Sockets;
+    use crate::containers::daemon::tests::Fake;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let fake = Fake::start(dir.path(), "podman.sock", json!([]));
+    fake.set(|answers| answers.output = vec![(1, b"CREATE ROLE wiki;\n".to_vec())]);
+    engine.store.set_dump_programs(crate::dbdump::Programs::default());
+    engine.store.set_sockets(Sockets::of(&[("podman", &fake.socket)]));
+    let disk = engine.store.config().storages[0].id.clone();
+    let database = json!({"database": {"kind": "postgresql", "runtime": "podman", "container": "wiki-db", "user": "wiki"}, "db_password": "db-pw-123", "retries": 0});
+    let plan = crate::store::tests::plan_on(&engine.store, dir.path(), &disk, "db", database).await;
+    let target = engine
+        .store
+        .target(engine.store.config().repo(&plan.id).unwrap(), None)
+        .unwrap();
+    let init = ["init".to_string()];
+    let made = engine
+        .restic
+        .run(&target, &init, None, None, None, false, &CancellationToken::new())
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let op = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let stored = || {
+        let snapshots = std::fs::read_dir(dir.path().join("repos/disk/db/data")).unwrap();
+        snapshots
+            .filter_map(|entry| std::fs::read(entry.unwrap().path().join("postgresql-wiki-db-all-databases.sql")).ok())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stored(), [b"CREATE ROLE wiki;\n"]);
+    // One that fails half-way, once restic reads it: nothing saved, and no password in its error.
+    fake.set(|answers| {
+        answers.output = vec![
+            (1, vec![b'x'; 300_000]),
+            (2, b"FATAL: no pg_hba.conf entry (db-pw-123)\n".to_vec()),
+        ];
+        answers.code = 1;
+    });
+    let op = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await;
+    let told = op.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("dump_failed"))
+    );
+    assert!(
+        told["error"].as_str().unwrap().starts_with("FATAL: no pg_hba.conf entry"),
+        "{told}"
+    );
+    assert!(!told.to_string().contains("db-pw-123"), "{told}");
+    assert_eq!(stored().len(), 1);
+}
+
 /// A plan of a database streams its dump into the repository as one file, with the
 /// password in the dump's environment only; a dump that fails saves nothing.
 #[tokio::test]
@@ -1678,6 +1792,30 @@ async fn failures_hooks_and_replicas() {
         std::fs::read_to_string(dir.path().join("hooks.log")).unwrap(),
         "before running\nafter warning\n"
     );
+    // Until its last hook ended it was under way, warning or not: who waits for it still does, and
+    // another one is not refused after it was told as over.
+    let (waits, go) = (hooks.join("waits.sh"), dir.path().join("go"));
+    let script = format!(
+        "#!/bin/sh\necho waiting\nfor _ in $(seq 400); do [ -e {} ] && break; sleep 0.05; done\n",
+        go.display()
+    );
+    program(&waits, &script);
+    document["hooks"] = json!({"after": "waits.sh"});
+    store.save_plan(Some(&plan), &document).await.unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    while !op.with_log()["log"].to_string().contains("[waits.sh] waiting") {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (RUNNING, Some("replica_failed"))
+    );
+    std::fs::write(&go, "").unwrap();
+    op.finished().await;
+    assert_eq!(op.status(), WARNING);
     // Now the replica exists: the copy works.
     let replica_target = store.target(&replica, None).unwrap();
     engine

@@ -109,8 +109,8 @@ use self::storages::{
 #[cfg(test)]
 use self::system::storage_space;
 use self::system::{
-    disk_space, get_browse, get_calendar, get_calendar_past, get_cron, get_dashboard, get_declared_export, get_disks,
-    get_report, get_system, post_declared_apply, post_declared_check, post_update_check, post_update_install,
+    disk_space, get_browse, get_calendar, get_calendar_past, get_containers, get_cron, get_dashboard, get_declared_export,
+    get_disks, get_report, get_system, post_declared_apply, post_declared_check, post_update_check, post_update_install,
 };
 
 /// What a command may do (command_router), besides command_may.
@@ -213,6 +213,8 @@ pub struct Parts {
     pub declared: Arc<crate::declared::Declared>,
     /// The disks plugged in when needed.
     pub disks: Arc<crate::disks::Watch>,
+    /// Looks at the containers of this machine.
+    pub containers: Arc<crate::containers::Containers>,
     /// The turns of what goes one at a time.
     pub turns: Turns,
 }
@@ -576,7 +578,7 @@ fn command_may(method: &Method, template: &str, path: &str) -> bool {
             | "/api/v1/operations/remove"
             | "/api/v1/update/check",
         )
-        | ("GET", "/api/v1/state/copies" | "/api/v1/storages/{storage}/folders")
+        | ("GET", "/api/v1/state/copies" | "/api/v1/storages/{storage}/folders" | "/api/v1/containers")
         | ("PUT", "/api/v1/settings")
         | ("PUT" | "DELETE", "/api/v1/plans/{plan}" | "/api/v1/storages/{storage}") => true,
         ("POST", "/api/v1/plans/{plan}/{op}") => matches!(last, "pause" | "resume" | "command"),
@@ -722,6 +724,7 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/report", get(get_report))
         .route("/api/v1/declared/export", get(get_declared_export))
         .route("/api/v1/disks", get(get_disks))
+        .route("/api/v1/containers", get(get_containers))
         .route("/api/v1/calendar", get(get_calendar))
         .route("/api/v1/calendar/past", get(get_calendar_past))
         .route("/api/v1/browse", get(get_browse))
@@ -898,7 +901,7 @@ async fn get_config(State(app): State<App>) -> Response {
     data["snapshots_possible"] = json!(possible);
     data["snapshots_problem"] = json!(problem);
     // What this install lacks to dump a database inside a Podman container, "" when nothing.
-    data["podman_problem"] = json!(crate::dbdump::podman_problem());
+    data["podman_problem"] = json!(crate::dbdump::podman_problem(&parts.store.sockets(), false));
     // Where the local copies of storage folders go, and the room there, for the plan editor.
     data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
         Some(path) => {

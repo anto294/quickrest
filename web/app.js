@@ -393,6 +393,8 @@ function closeNav() {
 // The page being drawn (its promise), and whether another was asked for meanwhile.
 let drawing = null;
 let drawAgain = false;
+// How many pages were drawn until now.
+let drawn = 0;
 // How long a new page waits for the one still being drawn. A view that reads from the API
 // before it draws (the report) would else write its title, its buttons and its banners
 // into the page that came after it. Past this the new page is drawn anyway: a view whose
@@ -442,6 +444,7 @@ async function draw() {
     view.append(banner("error", t("offline.not_read"), button(t("action.try_now"), refresh, "secondary small", "refresh")));
     return;
   }
+  drawn += 1;
   STATE.pageLabel = "";
   await VIEWS[STATE.route.name](view);
   // Another page was drawn meanwhile: what follows is that page's to do.
@@ -761,10 +764,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     closePanel();
     // Another page, or another plan, starts at its top; a tab of the same one keeps the place.
     const fresh = pageOf(new URL(event.oldURL).hash) !== pageOf(location.hash);
-    // The keyboard and a screen reader start on the new page's title.
+    const before = drawn;
     crossFade(async () => {
       if (fresh) window.scrollTo(0, 0);
-      await render();
+      if (drawn === before) await render();
+      // The status, read before the old page began to fade, drew the new one already: once more
+      // would take away what somebody writes in it.
+      else if (view.contains(document.activeElement)) return;
+      // The keyboard and a screen reader start on the new page's title.
       document.getElementById("title").focus({ preventScroll: true });
     });
   });

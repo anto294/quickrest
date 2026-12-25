@@ -5,8 +5,9 @@
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, HOOK_TIMEOUT, OpError, OpResult, Operation, PathBuf, Plan,
-    QUEUED, Redactor, Repo, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, code_of, config,
-    config_mark, download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of, recovery,
+    QUEUED, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Target, Value, WARNING,
+    code_of, config, config_mark, download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of,
+    recovery,
 };
 
 impl Engine {
@@ -41,6 +42,8 @@ impl Engine {
         self.prepare_backup(op, &plan).await;
         self.ping_start(op).await;
         let result = async {
+            // Before the plan's own hook, which may take them away (docker compose down).
+            let gaps = self.look_at_containers(&plan).await;
             if !plan.hooks.before.is_empty() {
                 self.start(op);
                 op.phase("before_hook");
@@ -52,6 +55,12 @@ impl Engine {
                 self.tidy_copies(Some(&plan.id)).await;
             }
             backed?;
+            for gap in &gaps {
+                self.log(op, gap, SOURCE_QUICKREST);
+            }
+            if !gaps.is_empty() {
+                op.warn("containers_uncovered", &gaps.join("; "));
+            }
             self.after_backup(op, &plan, &repo, &target).await
         }
         .await;
@@ -85,6 +94,18 @@ impl Engine {
                 .await?;
         }
         Ok(())
+    }
+
+    /// What the containers a plan was made for keep that no plan backs up, a volume added since for
+    /// example, and those that are gone, in words. The backup is made all the same, and ends with a
+    /// warning: what is written in the plan is backed up, and nobody would look otherwise.
+    async fn look_at_containers(&self, plan: &Plan) -> Vec<String> {
+        let Some(containers) = self.containers.get().filter(|_| !plan.containers.is_empty()) else {
+            return Vec::new();
+        };
+        let told = containers.look().await;
+        let gaps = crate::containers::uncovered(plan, &self.store.config(), &told);
+        gaps.iter().map(crate::containers::Gap::text).collect()
     }
 
     /// Before a backup: note a resumed one in its log and summary, and set the estimate of the
@@ -393,7 +414,7 @@ impl Engine {
         let db = &plan.database;
         let password = self.store.vault().db_password(&plan.id).to_string();
         let redact = Redactor::new(vec![password.clone()]);
-        let dump = crate::dbdump::command(db, &password, &self.store.dump_programs())
+        let dump = crate::dbdump::dump(db, &password, &self.store.dump_programs(), &self.store.sockets())
             .map_err(|err| OpError::failed(err.code, &err.text))?;
         let what = if db.name.is_empty() {
             "every database".to_string()

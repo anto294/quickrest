@@ -811,7 +811,7 @@ impl Restic {
         args: &[String],
         mut on_json: Option<OnJson<'_>>,
         mut on_text: Option<OnText<'_>>,
-        dump: &crate::dbdump::Command,
+        dump: &crate::dbdump::Dump,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut seen, mut last) = (Vec::new(), false);
@@ -838,7 +838,7 @@ impl Restic {
         args: &[String],
         on_json: Option<OnJson<'_>>,
         on_text: Option<OnText<'_>>,
-        dump: &crate::dbdump::Command,
+        dump: &crate::dbdump::Dump,
         cancel: &CancellationToken,
     ) -> Result<Outcome, ResticError> {
         let (mut running, redact) = self

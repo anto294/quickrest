@@ -201,6 +201,33 @@ restic restore latest --target /tmp/restore
 To bring QuickRest itself back after losing the machine, see
 [Keys and recovery](../admin/keys-and-recovery.md#after-losing-the-machine).
 
+### The data of a container
+
+What a [plan of containers](plans.md#containers) backs up are folders, and they are restored as any
+other. The containers must not run meanwhile.
+
+1. **On a new machine**, install Docker, restore the folder of `compose.yaml` where it was, and make
+   the containers without starting them: `docker compose create`. Their volumes are then there,
+   empty.
+2. **Stop them**, if they run: `docker compose stop`.
+3. **Restore each folder where it was**: a volume is `/var/lib/docker/volumes/NAME/_data`. In place,
+   where [`RESTORE_INPLACE_ROOTS`](#restore) allows it; else into a new folder, then copied with its
+   owners: `sudo cp -a /srv/quickrest/restore/…/_data/. /var/lib/docker/volumes/NAME/_data/`.
+4. **A database**: download its dump from the snapshot, start its container alone and load it:
+
+   ```bash
+   docker compose start db
+   # PostgreSQL, whose user is cloud
+   docker exec -i cloud-db-1 psql -U cloud -d postgres < postgresql-cloud-db-1-all-databases.sql
+   # MySQL, MariaDB: the password typed here, not in the command, which others can read
+   read -rs MYSQL_PWD && export MYSQL_PWD
+   docker exec -i -e MYSQL_PWD wiki-db mariadb -u root < mariadb-wiki-db-all-databases.sql
+   ```
+
+   PostgreSQL says that the role and the database that the new container made by itself exist
+   already: that is as it should be.
+5. **Start them**: `docker compose start`.
+
 ## Restore tests
 
 A **restore test** reads a few random files of the newest snapshot back into a temporary place

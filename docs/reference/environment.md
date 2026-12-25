@@ -26,6 +26,8 @@ which when they do. A sample file with comments: [packaging/env.example](../../p
 | `RESTIC_HOME` | `home/` in `CONFIG_DIR` | the home of restic, rclone and ssh (`known_hosts` for the SFTP storages without a host key of their own) |
 | `ENGINE_BIN` | `quickrest-engine` next to `quickrest` (packages: `/usr/libexec/quickrest/quickrest-engine`) | the engine: an absolute path, root's |
 | `BACKUP_HOST` | the machine's host name | the host name written in the snapshots |
+| `DOCKER_SOCKET` | `/var/run/docker.sock` | where Docker is asked for the [containers](../guide/plans.md#containers) of this machine: the path of its socket, or `none` to ask nobody. When it is set, the dumps in Docker go there too, and not through the `docker` program |
+| `PODMAN_SOCKET` | `/run/podman/podman.sock` | the same for Podman |
 
 A folder of `RESTORE_ROOTS`, `RESTORE_INPLACE_ROOTS` or `REPO_ROOTS` (or one above it) that
 another user can change lets that user make root write anywhere: QuickRest names such folders

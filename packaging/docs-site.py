@@ -225,8 +225,9 @@ def sections_of(tree: Tree) -> list[tuple[str, list[dict]]]:
 def github(url: str, token: str, body: bytes | None, what: str) -> bytes:
     """GitHub's answer to a request of its API: a POST of body when given, else a GET; with token when not empty.
 
-    Tried three times, since a secondary rate limit says to wait. When the answer cannot be
-    had the run ends, and the message says what GitHub could not do (what).
+    Tried three times: a secondary rate limit says to wait, and some refusals pass by
+    themselves. When the answer cannot be had the run ends, and the message says what GitHub
+    could not do (what).
     """
     headers = {
         "Accept": "application/vnd.github+json",
@@ -243,8 +244,9 @@ def github(url: str, token: str, body: bytes | None, what: str) -> bytes:
             with urllib.request.urlopen(request, timeout=60) as answer:
                 return answer.read()
         except urllib.error.HTTPError as err:
-            # A secondary rate limit says to wait; anything else is final.
-            if err.code not in (403, 429, 502, 503) or attempt == 2:
+            # A secondary rate limit says to wait, and now and then a page that was rendered many
+            # times is refused, or fails on GitHub's side; anything else is final.
+            if err.code not in (400, 403, 429, 500, 502, 503, 504) or attempt == 2:
                 sys.exit(f"docs-site: GitHub could not {what}: HTTP {err.code} {err.reason}")
         except urllib.error.URLError as err:
             if attempt == 2:

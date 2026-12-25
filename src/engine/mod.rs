@@ -316,6 +316,8 @@ pub enum SubmitError {
 struct OpState {
     /// The row history.db keeps.
     row: OpRow,
+    /// Whether it ends with a warning (warn), when it does not fail.
+    warned: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
     /// What it is doing ("backup", "retention", "replicas", a hook...), empty before it starts.
@@ -459,10 +461,11 @@ impl Operation {
         }
     }
 
-    /// End with a warning (the first reason is kept).
+    /// End with a warning (the first reason is kept). Until then it runs: a backup still has its
+    /// retention and its copies to make.
     fn warn(&self, code: &str, text: &str) {
         let mut state = lock(&self.state);
-        state.row.status = WARNING.to_string();
+        state.warned = true;
         state.row.error_code.get_or_insert_with(|| code.to_string());
         state.row.error.get_or_insert_with(|| text.to_string());
     }
@@ -538,6 +541,8 @@ pub struct Engine {
     woken: Mutex<HashMap<String, std::time::Instant>>,
     /// Which disks plugged in when needed are there; unset, every storage is.
     disks: OnceLock<Arc<crate::disks::Watch>>,
+    /// Looks at the containers of this machine; unset, no plan is looked after for its own.
+    containers: OnceLock<Arc<crate::containers::Containers>>,
 }
 
 // ---------------------------
@@ -605,6 +610,7 @@ impl Engine {
             lists: Arc::new(Mutex::new(0)),
             woken: Mutex::new(HashMap::new()),
             disks: OnceLock::new(),
+            containers: OnceLock::new(),
         })
     }
 
@@ -771,6 +777,11 @@ impl Engine {
         let _ = self.disks.set(disks);
     }
 
+    /// Look at each backup at the containers its plan was made for.
+    pub fn set_containers(&self, containers: Arc<crate::containers::Containers>) {
+        let _ = self.containers.set(containers);
+    }
+
     /// The name of the storage of a repository when it is on a disk that is not plugged in.
     pub fn waits_for_disk(&self, repo_id: &str) -> Option<String> {
         let disks = self.disks.get()?;
@@ -863,6 +874,7 @@ impl Engine {
             params: Mutex::new(params),
             state: Mutex::new(OpState {
                 row,
+                warned: false,
                 progress: Map::new(),
                 phase: String::new(),
                 extra: Map::new(),
@@ -1061,8 +1073,7 @@ impl Engine {
         {
             let mut state = lock(&op.state);
             match &result {
-                Ok(()) if state.row.status != WARNING => state.row.status = SUCCESS.to_string(),
-                Ok(()) => {}
+                Ok(()) => state.row.status = if state.warned { WARNING } else { SUCCESS }.to_string(),
                 Err(OpError::Cancelled) => {
                     state.row.status = CANCELLED.to_string();
                     state.row.error_code = Some("cancelled".into());

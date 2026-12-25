@@ -126,6 +126,8 @@ function planFacts(plan) {
     : plan.source
       ? el("span", {}, el("span", { class: "mono", text: sourceText(plan) }), el("small", { class: "muted block", text: t("source.through_copy", { path: copyPath(plan) }) }))
       : el("span", { class: "mono" }, plan.paths.join("\n") || "—");
+  // Those of its containers, by name first; and what of them is left out, for who can change it.
+  const ofContainers = (plan.containers || []).length > 0;
   const schedule = plan.enabled ? (plan.schedule ? describeSchedule(plan.schedule) : t("plan.manual")) : t("plan.paused_short");
   // The objective, and whether it is kept now (a backup started within it).
   // Out of it is said in amber, as the plans' list says it.
@@ -147,7 +149,8 @@ function planFacts(plan) {
   const sizeNote = [saved ? t("plan.size_saved_note", { saved, raw: bytes(board.uncompressed) }) : null, mode].filter(Boolean).join(" · ");
   const files = el("span");
   const grid = el("div", { class: "facts-grid" },
-    factCard(plan, "what", t("plan.what"), whatValue, [files, whatNote]),
+    factCard(plan, "what", t("plan.what"), ofContainers ? [el("span", { text: containersText(plan) }), el("small", { class: "muted mono block" }, whatValue)] : whatValue,
+      [files, whatNote, ofContainers && can("admin") ? uncoveredNote(plan) : null]),
     factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), keptAll && plan.forget ? t("plan.retention_append_only") : null),

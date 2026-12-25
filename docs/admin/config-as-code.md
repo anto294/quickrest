@@ -94,6 +94,9 @@ plans:
   `check_schedule` its repository is never pruned nor checked.
 - **Cron schedules go in quotes** (`"0 3 * * *"`): one starting with `*` would be read as
   an alias, and refused.
+- **`containers`** say whose folders the `paths` of a plan are (`containers: ["docker:cloud/*"]`), and
+  each backup [looks at them](../guide/plans.md#containers): the folders are written in `paths` all
+  the same.
 - **Settings** not named in the file are left alone; those named can no longer be changed
   from the page.
 - Anchors and aliases (`&`, `*`), several documents in a file and files over 1 MiB are

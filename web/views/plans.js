@@ -20,6 +20,7 @@ function planWhere(plan) {
 function planWhat(plan, short = false) {
   if (dumpsDatabase(plan)) return databaseText(plan);
   if (plan.source) return sourceText(plan);
+  if ((plan.containers || []).length) return containersText(plan, true);
   if (!plan.paths.length) return "—";
   const paths = short ? plan.paths.map((p) => shortPath(p)) : plan.paths;
   return paths.length > 2 ? `${paths.slice(0, 2).join(", ")} ${t("plan.and_more", { count: paths.length - 2 })}` : paths.join(", ");

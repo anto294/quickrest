@@ -3674,13 +3674,14 @@ button.outline-row:hover {
   content: "!";
 }
 
-/* The buttons: at the foot of the screen while what is over them scrolls. */
+/* The buttons: at the foot of the screen while what is over them scrolls, and two pixels under
+   it (.actions.sticky says why). */
 .editor-foot {
   position: sticky;
-  bottom: 0;
+  bottom: -2px;
   z-index: 3;
   margin: auto -1.4rem -1.25rem;
-  padding: 0.8rem 1.4rem;
+  padding: 0.8rem 1.4rem calc(0.8rem + 2px);
   background: var(--surface);
   border-top: 1px solid var(--border);
   border-end-start-radius: var(--radius);
@@ -3730,7 +3731,7 @@ button.outline-row:hover {
   }
 
   .plan-outline .editor-foot {
-    bottom: -1.25rem;
+    bottom: calc(-1.25rem - 2px);
     margin-inline: -1rem;
     padding-inline: 1rem;
   }
@@ -3895,6 +3896,13 @@ button.outline-row:hover {
     flex: 1 1 auto;
     padding-inline: 0.25rem;
     font-size: 0.8rem;
+  }
+
+  /* Four of them are two rows of two: in one they would not fit, and the last would be alone. */
+  .segmented.fill:has(> :nth-child(4)) {
+    align-self: stretch;
+    display: grid;
+    grid-template-columns: 1fr 1fr;
   }
 }
 
@@ -4071,6 +4079,153 @@ button.outline-row:hover {
 
 .chip:not(.on) .chip-size {
   color: var(--muted);
+}
+
+/* The containers of this machine to choose from: project by project, a row each with what it
+   keeps; many of them scroll. */
+.container-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 1rem;
+  font-weight: 600;
+  font-size: 0.9rem;
+}
+
+.container-list {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.container-list.many {
+  max-height: 32rem;
+  overflow-y: auto;
+}
+
+.container-group {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: clip;
+}
+
+.container-group > p {
+  margin: 0;
+  padding: 0.6rem 0.8rem 0;
+}
+
+.container-group > ul {
+  gap: 0;
+}
+
+.container-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.6rem;
+  padding: 0.6rem 0.8rem;
+  cursor: pointer;
+}
+
+.container-head > input {
+  flex: none;
+  margin-top: 0.2rem;
+}
+
+.container-project {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+}
+
+.container-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0 0.5rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.container-row:not(:last-child) {
+  border-bottom: 1px solid var(--border);
+}
+
+.container-row.on {
+  background: color-mix(in srgb, var(--accent) 7%, transparent);
+}
+
+/* Under the name, not under the box to tick. */
+.container-more {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  padding: 0 0.8rem 0.7rem 2.4rem;
+  margin-top: -0.35rem;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.container-more p {
+  margin: 0;
+}
+
+.container-recipe {
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  margin-top: 0;
+  padding-top: 0.6rem;
+}
+
+.container-recipe[hidden] {
+  display: none;
+}
+
+.container-more .chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  text-align: start;
+}
+
+.container-database {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem 0.75rem;
+}
+
+/* A folder left out by name. */
+.chip.left-out {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+/* What the containers of a plan keep that no plan backs up, on its page. */
+.uncovered {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-top: 0.5rem;
+  color: var(--warn-text);
+}
+
+.uncovered[hidden] {
+  display: none;
+}
+
+.uncovered-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.35rem 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+.uncovered-line > .icon {
+  flex: none;
+}
+
+.uncovered-line > span {
+  flex: 1 1 12rem;
+  min-width: 0;
 }
 
 /* What is set in a folded part, in the place of what it is for. */

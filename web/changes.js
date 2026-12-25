@@ -79,6 +79,7 @@ function retentionMeans(was, now, times) {
 const PLAN_CHANGES = [
   [["name"], "plan.name", (plan) => plan.name],
   [["paths", "source", "source_path", "database"], "plan.paths", sourceWords, sourceMeans],
+  [["containers"], "containers.title", (plan) => containerNames(plan) || t("value.none")],
   [["source_keep"], "source.keep", (plan) => onOff(plan.source_keep)],
   [["exclude_caches"], "plan.exclude_caches", (plan) => onOff(plan.exclude_caches)],
   [["one_file_system"], "plan.one_file_system", (plan) => onOff(plan.one_file_system)],

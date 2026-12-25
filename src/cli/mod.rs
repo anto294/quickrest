@@ -564,6 +564,17 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
                 (false, _) => console.say(&show::storages(&names)),
             }
         }
+        "containers" => {
+            let told = service.ask("GET", "/api/v1/containers", None).await?;
+            if json {
+                console.say_json(&told);
+            } else {
+                console.say(&show::containers(&told, &names(service).await?));
+            }
+            let mut left = told["uncovered"].as_object().into_iter().flatten();
+            let whole = left.all(|(_, gaps)| gaps.as_array().is_none_or(Vec::is_empty));
+            return Ok(if whole { EXIT_OK } else { EXIT_WARNING });
+        }
         "operations" => {
             let limit = number(asked, &LIMIT, OPERATIONS, OPERATIONS_MAX)?;
             let names = names(service).await?;

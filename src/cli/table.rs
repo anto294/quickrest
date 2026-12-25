@@ -289,6 +289,17 @@ pub const COMMANDS: &[Command] = &[
         more: "",
     },
     Command {
+        name: "containers",
+        group: "",
+        takes: "",
+        words: (0, 0),
+        choices: &[&JSON],
+        does: "the containers of this machine, what each keeps, and the plans that back it up",
+        more: "Those of Docker and Podman, as a plan names them: docker:NAME, or docker:PROJECT/* for all those of a\n\
+               project. quickrest add-plan NAME containers=docker:PROJECT/* makes a plan of what they keep. The exit\n\
+               code is 3 when a plan made for some of them leaves something out.",
+    },
+    Command {
         name: "operations",
         group: "",
         takes: "[PLAN]",
@@ -578,8 +589,11 @@ pub const COMMANDS: &[Command] = &[
                \u{20} quickrest add-plan Photos paths=/srv/photos paths=/srv/raw storage='Backup disk' \\\n\
                \u{20}     schedule='30 2 * * *' excludes='*.tmp' retention.keep_daily=14 replicas=Offsite\n\
                \n\
-               quickrest plan PLAN --all shows the fields there are. A list (paths, excludes, tags, replicas) has one\n\
-               FIELD=VALUE for each of its own. A copy is STORAGE, or STORAGE:FOLDER.",
+               containers=docker:NAME, or docker:PROJECT/* for a whole project, takes the folders and volumes that\n\
+               containers keep their data in: quickrest containers lists them.\n\
+               \n\
+               quickrest plan PLAN --all shows the fields there are. A list (paths, containers, excludes, tags,\n\
+               replicas) has one FIELD=VALUE for each of its own. A copy is STORAGE, or STORAGE:FOLDER.",
     },
     Command {
         name: "change-plan",

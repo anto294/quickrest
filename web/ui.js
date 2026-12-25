@@ -244,13 +244,13 @@ function relative(seconds) {
 // A node that says how long ago (or in how long) a time is: its words follow the clock
 // (app.js moves them on every half minute, without drawing the page again).
 function ticking(node, seconds) {
-  if (seconds) node.dataset.at = String(seconds);
+  if (seconds) node.dataset.since = String(seconds);
   return node;
 }
 
 // Move on the words of every node that says how long ago a time is.
 function tickTimes() {
-  for (const node of document.querySelectorAll("[data-at]")) node.textContent = relative(Number(node.dataset.at));
+  for (const node of document.querySelectorAll("[data-since]")) node.textContent = relative(Number(node.dataset.since));
 }
 
 // A size in bytes, binary units.
@@ -483,6 +483,14 @@ function banner(kind, text, ...actions) {
     actions.length ? el("div", { class: "banner-actions" }, actions) : null);
 }
 
+// Something to do on the machine: what it is for, then its commands with a copy button.
+function commandStep(text, command) {
+  return el("div", { class: "stack" },
+    el("p", { text }),
+    el("pre", { class: "log", text: command }),
+    el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")));
+}
+
 // ---------------------------
 //   Dialog and side panel
 // ---------------------------
@@ -662,17 +670,21 @@ function formSaved(root) {
   delete root.dataset.dirty;
 }
 
+// The forms of the page that hold changes not saved, but for those given up (leaveView()).
+const UNSAVED = "#view [data-dirty]:not([data-left])";
+
 // Whether a form of the page holds changes not saved.
 function viewDirty() {
-  return Boolean(document.querySelector("#view [data-dirty]"));
+  return Boolean(document.querySelector(UNSAVED));
 }
 
 // Leave the page's forms: with changes not saved, once the person confirms to lose them.
-// Whether one may go.
+// Whether one may go. A form given up is still there until the next page is drawn, and an answer
+// that comes to it meanwhile marks it as changed again: nobody is asked twice.
 async function leaveView() {
   if (!viewDirty()) return true;
   if (!(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
-  for (const node of document.querySelectorAll("#view [data-dirty]")) formSaved(node);
+  for (const node of document.querySelectorAll(UNSAVED)) node.dataset.left = "1";
   return true;
 }
 
@@ -681,7 +693,7 @@ async function leaveView() {
 // or a page that is all one draft: data-editing). The view is then drawn once that is over.
 function busy() {
   return document.getElementById("dialog").open || !document.getElementById("panel").hidden
-    || Boolean(document.querySelector(".menu-list:popover-open, #view [data-dirty], #view [data-editing]"));
+    || Boolean(document.querySelector(`.menu-list:popover-open, ${UNSAVED}, #view [data-editing]`));
 }
 
 // Draw the view again once nothing is in the way, when that was held back meanwhile.
@@ -838,14 +850,16 @@ function chips(values, selected, onchange, multiple = true) {
 function segmented(values, value, onchange) {
   const box = el("div", { class: "segmented", role: "radiogroup" });
   let current = value;
+  // choose(v) does what a click on it does.
+  box.choose = (v) => {
+    current = v;
+    draw();
+    onchange(v);
+  };
   const draw = () => {
     clear(box);
     for (const [v, label] of values) {
-      box.append(el("button", { type: "button", role: "radio", "aria-checked": String(v === current), class: v === current ? "on" : "", onclick: () => {
-        current = v;
-        draw();
-        onchange(v);
-      } }, label));
+      box.append(el("button", { type: "button", role: "radio", "aria-checked": String(v === current), class: v === current ? "on" : "", onclick: () => box.choose(v) }, label));
     }
   };
   draw();

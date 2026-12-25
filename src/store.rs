@@ -175,6 +175,8 @@ pub struct Store {
     snapshot_tools: std::sync::OnceLock<crate::fssnap::Tools>,
     /// The programs of database dumps, when not the system's (tests).
     dump_programs: std::sync::OnceLock<crate::dbdump::Programs>,
+    /// Where Docker and Podman are asked, once told (set_sockets).
+    sockets: std::sync::OnceLock<crate::containers::Sockets>,
 }
 
 // ---------------------------
@@ -247,6 +249,7 @@ impl Store {
             swaps: AtomicU64::new(0),
             snapshot_tools: std::sync::OnceLock::new(),
             dump_programs: std::sync::OnceLock::new(),
+            sockets: std::sync::OnceLock::new(),
         }
     }
 
@@ -373,6 +376,16 @@ impl Store {
     /// Dump databases with other programs (tests).
     pub fn set_dump_programs(&self, programs: crate::dbdump::Programs) {
         let _ = self.dump_programs.set(programs);
+    }
+
+    /// Where Docker and Podman are asked; nobody is until set_sockets.
+    pub fn sockets(&self) -> crate::containers::Sockets {
+        self.sockets.get().cloned().unwrap_or_default()
+    }
+
+    /// Ask Docker and Podman at these sockets: what the environment says.
+    pub fn set_sockets(&self, sockets: crate::containers::Sockets) {
+        let _ = self.sockets.set(sockets);
     }
 
     /// The file of the certificates a storage trusts besides the system's, "" for none.
@@ -1069,7 +1082,7 @@ impl Store {
         // A dump inside a Podman container needs what the service's sandbox may forbid: said
         // now, not at the first backup.
         if plan.as_ref().is_some_and(|p| p.database.runtime == "podman") {
-            let problem = crate::dbdump::podman_problem();
+            let problem = crate::dbdump::podman_problem(&self.sockets(), true);
             if !problem.is_empty() {
                 problems.push(Problem::new("database.runtime", problem, Value::Null));
             }

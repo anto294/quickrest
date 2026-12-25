@@ -451,11 +451,43 @@ mod tests {
         (listener, Destination::parse(&format!("tcp://127.0.0.1:{port}")).unwrap())
     }
 
-    /// The next connection to a server, whose reads do not wait for ever.
+    /// Wait until something is so, for a few seconds.
+    fn wait_until(what: &str, mut so: impl FnMut() -> bool) {
+        let begun = Instant::now();
+        while !so() {
+            assert!(begun.elapsed() < Duration::from_secs(10), "not in time: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// The next connection to a server: neither it nor its reads are waited for for ever.
     fn taken(listener: &std::net::TcpListener) -> TcpStream {
-        let (stream, _) = listener.accept().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut came = None;
+        wait_until("a connection", || {
+            came = listener.accept().ok();
+            came.is_some()
+        });
+        let (stream, _) = came.unwrap();
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         stream
+    }
+
+    /// Close a connection, and wait until the other end knows: on a busy machine that takes a
+    /// moment, and a line sent meanwhile is lost without a word.
+    fn close(stream: &TcpStream) {
+        let port = |at: SocketAddr| format!(":{:04X}", at.port());
+        let (own, other) = (port(stream.local_addr().unwrap()), port(stream.peer_addr().unwrap()));
+        stream.shutdown(std::net::Shutdown::Write).unwrap();
+        wait_until("the end of a connection told", || {
+            let table = std::fs::read_to_string("/proc/net/tcp").unwrap();
+            table.lines().any(|line| {
+                let fields: Vec<&str> = line.split_whitespace().take(4).collect();
+                // 05 (FIN_WAIT2): the other end answered that it knows.
+                matches!(fields[..], [_, from, to, "05"] if from.ends_with(&own) && to.ends_with(&other))
+            })
+        });
     }
 
     #[test]
@@ -499,6 +531,7 @@ mod tests {
             stream.write_all(b"hello").unwrap();
             let got = next_message(&mut stream);
             assert!(got.ends_with(&format!(" audit - line {round}")), "{got}");
+            close(&stream);
         }
     }
 
@@ -540,7 +573,7 @@ mod tests {
             assert!(open.is_open());
             closed.send(()).unwrap();
             assert_eq!(peer.join().unwrap(), "over TLS");
-            assert!(!open.is_open(), "goodbye: {goodbye}");
+            wait_until(&format!("the end noticed, goodbye: {goodbye}"), || !open.is_open());
         }
         // A server whose certificate nobody signed is not a connection.
         let own = std::thread::spawn(move || {

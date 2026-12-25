@@ -1,5 +1,6 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
+use crate::containers::{Containers, Here};
 use crate::procs::LogBuffer;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::store_in;
@@ -74,6 +75,9 @@ pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, de
     // The disks of a test: none plugged in, until a test says so (crate::disks::tests).
     let disks = Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir)));
     engine.set_disks(Arc::clone(&disks));
+    let containers = Containers::new(Arc::clone(&store), Arc::clone(&disks), Here::Machine);
+    let containers = Arc::new(containers);
+    engine.set_containers(Arc::clone(&containers));
     let notifier = Notifier::start(Arc::clone(&store), Arc::clone(&logs));
     let parts = Arc::new(Parts {
         rclone: Arc::clone(&store.rclone),
@@ -98,6 +102,7 @@ pub async fn start_with(dir: &FsPath, peers: Option<Vec<u32>>, protect: bool, de
         started: history::now(),
         declared: Arc::new(crate::declared::Declared::new(declared, crate::declared::Secrets::default())),
         disks,
+        containers,
         turns: Turns::default(),
     });
     let socket = dir.join("core.sock");
@@ -4137,6 +4142,8 @@ fn what_a_command_may_do() {
     }
     let folders = "/api/v1/storages/{storage}/folders";
     assert!(may("GET", folders, folders) && !may("POST", folders, folders));
+    let containers = "/api/v1/containers";
+    assert!(may("GET", containers, containers) && !may("POST", containers, containers));
     let copies = "/api/v1/state/copies";
     assert!(may("GET", copies, copies) && may("POST", copies, copies) && !may("DELETE", copies, copies));
     let operation = "/api/v1/plans/{plan}/{op}";
@@ -4172,4 +4179,74 @@ fn what_a_command_may_do() {
         let method = if method.is_empty() { "POST" } else { method };
         assert!(!may(method, template, template), "{method} {template}");
     }
+}
+
+/// The containers of the machine are told to an administrator alone, with who backs up what; a
+/// plan that names one that is no name is refused with the field it is in.
+#[tokio::test]
+async fn containers_are_told() {
+    use crate::containers::Sockets;
+    use crate::containers::daemon::tests::Fake;
+    use crate::containers::tests::{id, told};
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let list = json!([
+        told(
+            'a',
+            "app",
+            "nginx:alpine",
+            "cloud",
+            &[("volume", "html", &data, "/html", true)]
+        ),
+        told('b', "db", "postgres:17", "cloud", &[]),
+    ]);
+    let fake = Fake::start(dir.path(), "docker.sock", list);
+    fake.set(|answers| {
+        let given = json!({"Config": {"Env": ["POSTGRES_USER=cloud", "POSTGRES_PASSWORD=never-told"]}});
+        answers.whole.insert(id('b'), given);
+    });
+    core.parts.store.set_sockets(Sockets::of(&[("docker", &fake.socket)]));
+    let get = async |role: &str| {
+        let (status, _, body) = call(&core.socket, "GET", "/api/v1/containers", &[(HEADER_ROLES, role)], "").await;
+        (status, serde_json::from_slice::<Value>(&body).unwrap())
+    };
+    for role in ["viewer", "operator", "restorer", "operator,restorer"] {
+        assert_eq!(get(role).await.0, 403, "{role}");
+    }
+    assert!(fake.paths().is_empty(), "nobody was asked for them");
+    let disk = crate::store::tests::local_storage(&core.parts.store, dir.path(), "disk").await;
+    let plan = json!({"name": "Cloud", "storage": disk, "path": "cloud", "paths": [data], "containers": ["docker:cloud/*"]});
+    let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
+    assert_eq!(status, 201);
+    let plan_id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    assert_eq!(parsed(&body)["plan"]["containers"], json!(["docker:cloud/*"]));
+    let (status, told) = get("admin").await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        told["runtimes"],
+        json!({"docker": {"state": "ok", "text": ""}, "podman": {"state": "unset", "text": "root wants it not asked"}})
+    );
+    assert_eq!(
+        told["containers"][0],
+        json!({
+            "runtime": "docker", "name": "app", "image": "nginx:alpine", "state": "running", "project": "cloud", "database": null,
+            "folders": [{"path": data, "volume": "html", "inside": "/html", "holds": "data", "problem": "", "plans": [plan_id]}],
+        })
+    );
+    assert_eq!(
+        told["containers"][1]["database"],
+        json!({"kind": "postgresql", "user": "cloud", "password": "", "plans": []})
+    );
+    let gap = json!([{"container": "docker:db", "code": "dump", "what": "postgresql"}]);
+    assert_eq!(told["uncovered"], json!({plan_id: gap}));
+    assert!(!told.to_string().contains("never-told"));
+    let mut wrong = plan;
+    wrong["containers"] = json!(["cloud"]);
+    let (status, _, body) = call(&core.socket, "POST", "/api/v1/plans", &[], &wrong.to_string()).await;
+    let problem = parsed(&body)["problems"][0].clone();
+    assert_eq!(
+        (status, &problem["field"], &problem["code"]),
+        (400, &json!("containers"), &json!("container_invalid"))
+    );
 }

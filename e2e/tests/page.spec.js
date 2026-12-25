@@ -115,6 +115,22 @@ async function twoStatuses(page) {
   for (let turn = 0; turn < 2; turn += 1) await page.waitForResponse("**/api/v1/status");
 }
 
+/** Hold the pages that come next, as a machine with much to do does: count() says how many wait,
+ * release() draws them, and those after them as they come. */
+async function holdPages(page) {
+  await page.evaluate(() => {
+    const held = Object.assign(window, { held: [] }).held;
+    document.startViewTransition = (draw) => held.push(draw);
+  });
+  return {
+    count: () => page.evaluate(() => /** @type {any} */ (window).held.length),
+    release: () => page.evaluate(() => {
+      document.startViewTransition = undefined;
+      return Promise.all(/** @type {any} */ (window).held.splice(0).map((draw) => draw()));
+    }),
+  };
+}
+
 /** The names of values left in the texts of the page ("{address}"): their value was not given. */
 function placeholders(page) {
   return page.evaluate(() => document.body.innerText.match(/\{[a-z_]+\}/g) || []);
@@ -1072,6 +1088,58 @@ test("a plan being written, or a repository being imported, stays when an operat
       await page.reload();
     }
   }
+});
+
+test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
+  // An operation starts while the page that one goes to is still to come: the status has it drawn.
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  await twoStatuses(page);
+  const pages = await holdPages(page);
+  await page.goto("/#/plans/import");
+  await expect.poll(pages.count).toBe(1);
+  elsewhere.running = true;
+  const typed = page.locator('[data-field="path"]').locator("input, textarea");
+  await typed.fill("some/folder");
+  await pages.release();
+  await expect(typed).toHaveValue("some/folder");
+  await expect(typed).toBeFocused();
+});
+
+test("the times shown move on by themselves, and nothing else of a page does", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  /** What a page is made of and its words, but for the times, are the same once these moved on. */
+  const same = async (what) => {
+    const [before, after] = await page.evaluate(() => {
+      const parts = () => {
+        const nodes = [...document.querySelectorAll("#view *, #panel *")];
+        const words = nodes.filter((node) => !node.childElementCount && !node.closest("[data-since]")).map((node) => node.textContent);
+        return { nodes: nodes.length, words: words.join("|") };
+      };
+      const were = parts();
+      tickTimes();
+      return [were, parts()];
+    });
+    expect(before.nodes, what).toBeGreaterThan(5);
+    expect(after, what).toEqual(before);
+  };
+  for (const [turn, name] of PAGES.entries()) {
+    await page.goto(`/?page=${turn}#/${name}`, { waitUntil: "networkidle" });
+    await expect(page.locator("#view > *").first()).toBeVisible();
+    await expect(page.locator("#view .skeleton")).toHaveCount(0);
+    await same(`#/${name}`);
+  }
+  // A plan being changed, in the panel: what is written stays, whichever part shows.
+  await openPlan(page);
+  await page.getByRole("button", { name: "Edit", exact: true }).first().click();
+  const panel = page.locator("#panel");
+  await openPart(panel, "When");
+  await same("a part of a plan");
+  await openList(panel);
+  await panel.getByLabel("Name", { exact: true }).fill("Papers");
+  await same("the list of a plan");
+  await expect(panel.getByLabel("Name", { exact: true })).toHaveValue("Papers");
 });
 
 test("what changes under a dialog is drawn once the dialog is closed", async ({ page }) => {
@@ -2321,6 +2389,43 @@ test("a plan is duplicated with its choices, and without what is its own", async
   await expect(name).toHaveValue("documents 3");
 });
 
+test("changes given up are not asked about again while the next page is still to come", async ({ page }) => {
+  // What shares a disk with the files is told once the plan was given up, and the next page is
+  // drawn when the test says so: on a machine with much to do both take their time.
+  let tell = () => {};
+  const told = new Promise((resolve) => (tell = () => resolve(null)));
+  let asked = 0;
+  await page.route("**/api/v1/plans/same-disk", async (route) => {
+    asked += 1;
+    await told;
+    return route.fulfill({ json: { offsite: false, storages: {} } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await openPart(view, "What");
+  await view.getByLabel("What to back up").fill("/home");
+  await expect.poll(() => asked).toBeGreaterThan(0);
+  const pages = await holdPages(page);
+  await leaveHalfWritten(page, "/#/plans");
+  await expect.poll(pages.count).toBe(1);
+  const answer = page.waitForResponse("**/api/v1/plans/same-disk");
+  tell();
+  await answer;
+  // The editor that was given up hears the answer, in the frame after it.
+  await page.evaluate(() => new Promise((heard) => setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(heard)), 50)));
+  await expect(view.locator(".plan-editor")).toHaveCount(1);
+  await page.goto("/#/plans/new");
+  await expect.poll(pages.count).toBe(2);
+  await pages.release();
+  await expect(view.getByLabel("What to back up")).toHaveValue("");
+  await expect(page.locator("#dialog")).toBeHidden();
+  // What is written in this one is asked about as ever.
+  await openPart(view, "What");
+  await view.getByLabel("What to back up").fill("/home");
+  await leaveHalfWritten(page, "/#/plans");
+});
+
 test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });
@@ -2669,6 +2774,314 @@ test("among many storages one is found by its name or its kind", async ({ page }
   expect(await overflows(page)).toEqual([]);
 });
 
+/** The containers the service tells, made up: a project of two, one of them a database, and two on
+ * their own. more changes the answer; asked counts the questions. */
+async function someContainers(page, more = () => {}) {
+  const one = (runtime, project, name, image, folders, database = null) => ({ runtime, project, name, image, state: "running", database: database && { password: "", plans: [], ...database },
+    folders: folders.map(([path, volume, holds = "data", problem = ""]) => ({ path, volume, inside: "/inside", holds, problem, plans: [] })) });
+  const state = { asked: 0 };
+  await page.route("**/api/v1/containers", (route) => {
+    state.asked += 1;
+    const told = {
+      inside: false,
+      runtimes: { docker: { state: "ok", text: "" }, podman: { state: "none", text: "" } },
+      containers: [
+        one("docker", "shop", "shop-app-1", "nginx:alpine", [["/srv/volumes/shop_html/_data", "shop_html"], ["/srv/shop/config", null], ["/mnt/photos", null, "data", "outside"], ["/etc/localtime", null, "machine", "outside"], ["/srv/shop/compose.yaml", null, "recipe"]]),
+        one("docker", "shop", "shop-db-1", "postgres:17", [["/srv/volumes/shop_db/_data", "shop_db", "database"], ["/srv/shop/compose.yaml", null, "recipe"]], { kind: "postgresql", user: "shop" }),
+        one("docker", "", "ledger", "mariadb:11", [["/srv/volumes/ledger/_data", "ledger", "database"], ["/srv/ledger/my.cnf", null]], { kind: "mariadb", user: "root", password: "MARIADB_ROOT_PASSWORD" }),
+        one("docker", "", "wiki", "wiki:2", [["/srv/volumes/abc/_data", ""], ["/srv/shop/config", null]]),
+      ],
+      uncovered: {},
+    };
+    more(told);
+    return route.fulfill({ json: told });
+  });
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    config.roots.backup = ["/srv"];
+  });
+  await page.route("**/api/v1/plans/dry-run", (route) => route.fulfill({ status: 409, json: { error: "dry_run_unavailable" } }));
+  return state;
+}
+
+test("containers are chosen by name, and what they keep goes into the plan", async ({ page }) => {
+  await someContainers(page);
+  const sent = [];
+  await page.route("**/api/v1/plans", (route) => {
+    if (route.request().method() !== "POST") return route.fallback();
+    sent.push(route.request().postDataJSON());
+    return route.fulfill({ status: 400, json: { error: "invalid_config", problems: [] } });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  const row = (name) => view.locator(".container-row", { has: page.getByText(name, { exact: true }) });
+  const box = (name) => view.getByRole("checkbox", { name: new RegExp(`^${name} `) });
+  const paths = view.getByLabel("What to back up");
+  // Not chosen, each says what it keeps: a volume by its name, a folder by its last ones, and
+  // nothing of what it was lent of the machine.
+  await expect(row("shop-app-1").locator(".container-more > small")).toHaveText("shop_html · /srv/shop/config · /mnt/photos");
+  await expect(row("wiki").locator(".container-more > small")).toHaveText("unnamed volume (/inside) · /srv/shop/config");
+  await expect(view.getByText("localtime")).toHaveCount(0);
+
+  // The project whole: what may be backed up is, but the files of the database.
+  await box("shop").check();
+  await expect(paths).toHaveValue("/srv/volumes/shop_html/_data\n/srv/shop/config\n/srv/shop/compose.yaml");
+  for (const name of ["shop-app-1", "shop-db-1"]) await expect(box(name)).toBeChecked();
+  // What the project was made from is said once, with it; a click leaves it out as any other.
+  const recipe = view.getByRole("button", { name: "/srv/shop/compose.yaml" });
+  await expect(recipe).toHaveCount(1);
+  await expect(view.locator(".container-group").first().locator(".container-recipe").getByRole("button")).toHaveText(["/srv/shop/compose.yaml"]);
+  await recipe.click();
+  await expect(paths).toHaveValue("/srv/volumes/shop_html/_data\n/srv/shop/config");
+  await recipe.click();
+  await expect(recipe).toHaveAttribute("aria-pressed", "true");
+  await expect.poll(async () => (await outline(page)).What).toContain("Containers shop");
+  await expect(page.locator('[data-field="name"] input')).toHaveValue("Shop");
+  await expect(row("shop-db-1")).toContainText("PostgreSQL: its dump is backed up, not its files, and takes a plan of its own.");
+  // One of which nobody wants the dump is left out by the name of its files, and taken back.
+  await row("shop-db-1").getByRole("button", { name: "Leave it out" }).click();
+  await expect(row("shop-db-1")).toContainText("PostgreSQL: left out, its dump and its files.");
+  await row("shop-db-1").getByRole("button", { name: "Take it back" }).click();
+  await expect(row("shop-db-1").getByRole("button", { name: "Leave it out" })).toBeVisible();
+  await expect(row("ledger")).toContainText("MariaDB: its dump is what to back up, not its files.");
+  await expect(row("ledger").getByRole("button", { name: "Leave it out" })).toBeHidden();
+  // What is outside the roots is said, with the line that opens it, until it is left out by name.
+  const loose = row("shop-app-1").locator(".container-loose");
+  await expect(loose).toContainText("Not backed up: /mnt/photos");
+  await expect(loose.getByRole("button", { name: "Back it up too" })).toBeHidden();
+  await expect(view.locator(".source-how pre")).toHaveText("BACKUP_ROOTS=/srv:/mnt/photos");
+  await expect(row("shop-app-1").getByRole("button", { name: "/mnt/photos" })).toBeDisabled();
+  expect(await overflows(page)).toEqual([]);
+  await loose.getByRole("button", { name: "Leave it out" }).click();
+  await expect(loose).toBeHidden();
+  await expect(view.locator(".source-how pre")).toHaveCount(0);
+
+  // One more, that has a folder of the first: it is there once, and stays when the other goes.
+  await box("wiki").check();
+  await expect(paths).toHaveValue("/srv/volumes/shop_html/_data\n/srv/shop/config\n/srv/shop/compose.yaml\n/srv/volumes/abc/_data");
+  await expect(page.locator('[data-field="name"] input')).toHaveValue("Shop and 1 more");
+  // One taken out of the project: the other stays, by its own name.
+  await box("shop-app-1").uncheck();
+  await expect(paths).toHaveValue("/srv/shop/config\n/srv/volumes/abc/_data");
+  await expect(box("shop")).not.toBeChecked();
+  expect(await box("shop").evaluate((node) => node.indeterminate)).toBe(true);
+  await expect.poll(async () => (await outline(page)).What).toContain("Containers wiki, shop-db-1");
+  await box("shop-app-1").check();
+
+  // A folder left out, and taken again; and one left out, saved so.
+  const config = row("shop-app-1").getByRole("button", { name: "/srv/shop/config" });
+  await expect(config).toHaveAttribute("aria-pressed", "true");
+  await config.click();
+  await expect(config).toHaveAttribute("aria-pressed", "false");
+  await expect(paths).toHaveValue("/srv/volumes/abc/_data\n/srv/volumes/shop_html/_data\n/srv/shop/compose.yaml");
+  await config.click();
+  await expect(config).toHaveAttribute("aria-pressed", "true");
+  await config.click();
+  // Written by hand, a folder is one of theirs too.
+  await paths.fill("/srv/volumes/abc/_data\n/srv/shop/compose.yaml\n/srv/more");
+  await expect(row("shop-app-1").locator(".container-loose")).toContainText("Not backed up: /srv/volumes/shop_html/_data, /mnt/photos");
+  await row("shop-app-1").getByRole("button", { name: "Back it up too" }).click();
+  await expect(paths).toHaveValue("/srv/volumes/abc/_data\n/srv/shop/compose.yaml\n/srv/more\n/srv/volumes/shop_html/_data");
+  expect(await overflows(page)).toEqual([]);
+  await openList(view);
+  await view.getByRole("button", { name: "Save", exact: true }).click();
+  await expect.poll(() => sent.length).toBe(1);
+  expect(sent[0]).toMatchObject({
+    name: "Wiki and 2 more", source: "", database: { kind: "" },
+    containers: ["docker:wiki", "docker:shop-db-1", "docker:shop-app-1"],
+    paths: ["/srv/volumes/abc/_data", "/srv/shop/compose.yaml", "/srv/more", "/srv/volumes/shop_html/_data"],
+    excludes: ["/srv/shop/config"],
+  });
+});
+
+test("the database of a container is backed up by its dump, filled in by itself", async ({ page }) => {
+  await someContainers(page);
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  const row = (name) => view.locator(".container-row", { has: page.getByText(name, { exact: true }) });
+  // Offered while there is no folder to back up: a plan is of files or of a dump.
+  await view.getByRole("checkbox", { name: /^wiki / }).check();
+  await expect(row("ledger").getByRole("button", { name: "Back up its dump" })).toBeHidden();
+  await view.getByRole("checkbox", { name: /^wiki / }).uncheck();
+  // One of a project chosen alone brings nothing, not even the file the project was made from.
+  await view.getByRole("checkbox", { name: /^shop-db-1 / }).check();
+  await expect(view.getByLabel("What to back up")).toHaveValue("");
+  await expect(row("shop-db-1").getByRole("button", { name: "Back up its dump" })).toBeVisible();
+  await view.getByRole("checkbox", { name: /^shop-db-1 / }).uncheck();
+  // One that keeps something besides brings that, and not the files of its database.
+  await view.getByRole("checkbox", { name: /^ledger / }).check();
+  await expect(view.getByLabel("What to back up")).toHaveValue("/srv/ledger/my.cnf");
+  await view.getByRole("checkbox", { name: /^ledger / }).uncheck();
+  await row("ledger").getByRole("button", { name: "Back up its dump" }).click();
+  await expect(view.getByRole("radio", { name: "A database", exact: true })).toHaveAttribute("aria-checked", "true");
+  for (const name of ["MariaDB", "Docker"]) await expect(view.getByRole("radio", { name, exact: true })).toHaveAttribute("aria-checked", "true");
+  const container = view.getByLabel("Container", { exact: true });
+  await expect(container).toHaveValue("ledger");
+  await expect(view.locator('[data-field="database.user"] input')).toHaveValue("root");
+  // Its password has to be typed: where it goes is in sight.
+  await expect(view.locator('[data-field="db_password"] input')).toBeVisible();
+  await expect(view.locator('[data-field="db_password"]')).toContainText("ledger needs it, and was given it as MARIADB_ROOT_PASSWORD.");
+  await expect(page.locator('[data-field="name"] input')).toHaveValue("Ledger");
+  await expect.poll(async () => (await outline(page)).What).toContain("MariaDB every database in ledger");
+  expect(await overflows(page)).toEqual([]);
+  // Another of the databases there are, with a click; one that is typed is known too.
+  await view.getByRole("button", { name: /^shop-db-1/ }).click();
+  await expect(container).toHaveValue("shop-db-1");
+  await expect(view.getByRole("radio", { name: "PostgreSQL", exact: true })).toHaveAttribute("aria-checked", "true");
+  await expect(view.getByText(/was given it as/)).toBeHidden();
+  await container.fill("ledger");
+  await expect(view.getByRole("button", { name: /^ledger/ })).toHaveAttribute("aria-pressed", "true");
+  // Back to the containers: none is chosen, and nothing was lost.
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  await expect(row("ledger").getByRole("button", { name: "Back up its dump" })).toBeVisible();
+});
+
+test("the page of a plan says what its containers keep that no plan backs up, and plans a dump", async ({ page }) => {
+  const gaps = [
+    { container: "docker:shop-app-1", code: "folder", what: "/mnt/photos" },
+    { container: "docker:shop-db-1", code: "dump", what: "postgresql" },
+    { container: "docker:old/*", code: "gone", what: "" },
+    { container: "podman:", code: "silent", what: "nobody answers at its socket" },
+  ];
+  let own = "";
+  const state = await someContainers(page, (told) => (told.uncovered = { [own]: gaps }));
+  await answerWith(page, "/api/v1/config", (config) => {
+    config.settings.ui_mode = "advanced";
+    const [plan] = config.plans;
+    own = plan.id;
+    Object.assign(plan, { containers: ["docker:shop/*", "docker:old/*", "podman:pod"], paths: ["/srv/shop/config"], excludes: ["*.iso"], hooks: { ...plan.hooks, before: "x" }, schedule: "15 4 * * 1" });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const what = page.locator(".fact").first();
+  await expect(what).toContainText("Containers shop, old, pod");
+  await expect(what).toContainText("/srv/shop/config");
+  await expect(what.locator(".uncovered-line > span")).toHaveText([
+    "shop-app-1 keeps data in /mnt/photos, and no plan backs it up.",
+    "shop-db-1 runs a database (PostgreSQL), and no plan makes its dump.",
+    "Docker has no container of old any more: what they kept is backed up as long as it is there.",
+    "Podman did not tell its containers, so nobody knows whether they keep something else: nobody answers at its socket",
+  ]);
+  expect(await overflows(page)).toEqual([]);
+
+  // Opened to be changed, it is on its containers; what is not there any more can be taken out.
+  await what.getByRole("button", { name: "Change" }).click();
+  const panel = page.locator("#panel");
+  await expect(panel.getByRole("radio", { name: "Containers", exact: true })).toHaveAttribute("aria-checked", "true");
+  await expect(panel.locator(".container-row").first()).toBeVisible();
+  await expect(panel.getByRole("button", { name: "old is not there any more" })).toBeVisible();
+  await panel.getByRole("button", { name: "pod, not told now" }).click();
+  await expect(panel.getByRole("button", { name: "pod, not told now" })).toBeHidden();
+  await openList(panel);
+  await expect(panel.locator(".outline-row .badge:not([hidden])")).toHaveText("Changed");
+  await panel.getByRole("button", { name: "One change to save" }).click();
+  await expect(page.locator("#dialog .changes")).toContainText("Containers");
+  await expect(page.locator("#dialog .changes del")).toHaveText("shop, old, pod");
+  await expect(page.locator("#dialog .changes ins")).toHaveText("shop, old");
+  await page.locator("#dialog").getByRole("button", { name: "Keep editing" }).click();
+  await panel.getByRole("button", { name: "Cancel" }).click();
+  await page.getByRole("button", { name: "Discard" }).click();
+
+  // The dump, with the choices of this plan that are not about files.
+  await what.getByRole("button", { name: "Plan its dump" }).click();
+  await expect(page.getByRole("heading", { name: "New plan", level: 1 })).toBeVisible();
+  await expect(page.locator(".plan-editor > .banner")).toHaveText("The dump of shop-db-1, stored, scheduled and kept as in Documents. Change what differs, and save.");
+  await expect(page.locator('[data-field="name"] input')).toHaveValue("Shop-db-1");
+  await expect.poll(async () => (await outline(page)).What).toContain("PostgreSQL every database in shop-db-1");
+  expect((await outline(page)).When).toContain("Monday");
+  expect((await outline(page)).Advanced).toBe("The defaults");
+  expect(state.asked).toBe(2);
+  // Nothing was written: left without a question. And that was once: the same plan duplicated after
+  // it is the plan, with its containers.
+  await openPlan(page);
+  await page.getByRole("button", { name: "More", exact: true }).first().click();
+  await page.getByRole("menuitem", { name: "Duplicate", exact: true }).click();
+  await expect(page.locator(".plan-editor > .banner")).toContainText("A new plan with the choices of Documents");
+  await expect.poll(async () => (await outline(page)).What).toContain("Containers shop, old, pod");
+  // Who may not change it reads the names, and asks for nothing.
+  await answerWith(page, "/api/v1/auth", (auth) => (auth.roles = ["viewer"]));
+  const before = state.asked;
+  await page.goto("/#/plans");
+  await page.reload();
+  await openPlan(page);
+  await expect(what).toContainText("Containers shop, old, pod");
+  await expect(what.locator(".uncovered-line")).toHaveCount(0);
+  expect(state.asked).toBe(before);
+});
+
+test("where no container is told, the page says why and what to do", async ({ page }) => {
+  let told = {};
+  await someContainers(page, (answer) => Object.assign(answer, { containers: [] }, told));
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const runtimes = (docker, podman, text = "") => ({ docker: { state: docker, text }, podman: { state: podman, text } });
+  const said = view.locator('[data-field="containers"]');
+  let first = true;
+  for (const [answer, words, command] of [
+    [{ runtimes: runtimes("none", "none") }, "Neither Docker nor Podman is on this machine. QuickRest lists the containers of the machine it runs on: to back up those of another one, install it there."],
+    [{ runtimes: runtimes("none", "none"), inside: true }, "QuickRest runs in a container itself, and was not given the socket of Docker or Podman."],
+    [{ runtimes: runtimes("unset", "unset") }, "Root wants neither Docker nor Podman asked for their containers (DOCKER_SOCKET, PODMAN_SOCKET)."],
+    [{ runtimes: runtimes("off", "none") }, "Docker is on this machine and does not answer: is it running?"],
+    [{ runtimes: runtimes("denied", "none") }, "QuickRest may not open the socket of Docker."],
+    [{ runtimes: runtimes("silent", "none", "it did not answer in 10 seconds") }, "Docker did not tell its containers: it did not answer in 10 seconds"],
+    [{ runtimes: runtimes("none", "off") }, "Podman is on this machine, and does not listen.", "sudo systemctl enable --now podman.socket"],
+    [{ runtimes: runtimes("ok", "off") }, "There is no container on this machine.", "sudo systemctl enable --now podman.socket"],
+    [{ runtimes: runtimes("ok", "none") }, "There is no container on this machine."],
+  ]) {
+    told = answer;
+    if (first) await view.getByRole("radio", { name: "Containers", exact: true }).click();
+    else await said.getByRole("button", { name: "Read again" }).click();
+    first = false;
+    await expect(said).toContainText(words);
+    if (command) await expect(said.locator("pre")).toHaveText(command);
+    else await expect(said.locator("pre")).toHaveCount(0);
+    expect(await overflows(page), words).toEqual([]);
+  }
+  // One whose folders are in another machine, as with Docker Desktop.
+  const folder = { path: "/var/lib/docker/volumes/x/_data", volume: "x", inside: "/x", holds: "data", problem: "missing", plans: [] };
+  told = { runtimes: runtimes("ok", "none"), containers: [{ runtime: "docker", name: "far", project: "", image: "x", state: "running", database: null, folders: [folder] }] };
+  await said.getByRole("button", { name: "Read again" }).click();
+  await expect(said).toContainText("Not on this machine, where they are said to be: /var/lib/docker/volumes/x/_data. Docker Desktop keeps its volumes in a virtual machine of its own.");
+  await said.getByRole("checkbox", { name: /^far / }).check();
+  await expect(said.getByRole("button", { name: "x", exact: true })).toBeDisabled();
+  // An answer that is none.
+  await page.route("**/api/v1/containers", (route) => route.fulfill({ status: 500, json: { error: "internal_error" } }));
+  await said.getByRole("button", { name: "Read again" }).click();
+  await expect(said.locator(".error")).toBeVisible();
+  await expect(said.locator(".container-row")).toHaveCount(0);
+});
+
+test("among many containers one is found by its name, its image or its project", async ({ page }) => {
+  await someContainers(page, (told) => {
+    const [app] = told.containers;
+    for (let n = 1; n < 12; n += 1) told.containers.unshift({ ...app, name: `media-${n}`, project: "media", image: `site/player-${n}:latest` });
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  const seen = view.locator(".container-row:visible strong");
+  await expect(seen).toHaveCount(15);
+  const search = view.getByRole("searchbox", { name: "Find a container" });
+  for (const [words, names] of [["wiki", ["wiki"]], ["POSTGRES", ["shop-db-1"]], ["player-11", ["media-11"]], ["shop", ["shop-app-1", "shop-db-1"]]]) {
+    await search.fill(words);
+    await expect(seen).toHaveText(names);
+  }
+  // Only the projects that have one of them.
+  await expect(view.locator(".container-group:visible")).toHaveCount(1);
+  await search.fill("nothing of the sort");
+  await expect(seen).toHaveCount(0);
+  await expect(view.getByText("No container has that name.")).toBeVisible();
+  await search.fill("");
+  await expect(seen).toHaveCount(15);
+  expect(await overflows(page)).toEqual([]);
+});
+
 test("every part of the plan editor stays in the screen, in the page and in the panel", async ({ page }) => {
   // All of it shown: every option, a long folder, two copies, the kinds of source.
   await answerWith(page, "/api/v1/config", (config) => {
@@ -2678,6 +3091,14 @@ test("every part of the plan editor stays in the screen, in the page and in the 
     config.storages.push({ ...config.storages[0], id: "cloudsto", name: "A cloud with a long name of its own", kind: "rclone", rclone_type: "s3" });
     const copy = { storage: "cloudsto", path: "a/folder/with/a/rather/long/path/in/the/storage" };
     Object.assign(config.plans[0], { paths: [LONG_ROOT, "/etc"], replicas: [{ id: "copyone1", ...copy }, { id: "copytwo2", ...copy }], tags: ["family"], hooks: { ...config.plans[0].hooks, before: config.hooks[0] } });
+  });
+  // Containers with long names, that keep something outside the roots.
+  await page.route("**/api/v1/containers", (route) => {
+    const long = "a-container-with-a-name-longer-than-the-screen-of-a-phone-is-wide";
+    const folder = (path, volume, problem) => ({ path, volume, inside: "/inside", holds: "data", problem, plans: [] });
+    const one = (name, project, database) => ({ runtime: "docker", name, project, image: `registry.example.com/${long}/image:1.2.3-with-a-long-tag`, state: "exited", database, folders: [folder(LONG_ROOT, null, ""), folder(`/var/lib/docker/volumes/${long}/_data`, long, "outside"), folder(`/mnt/${long}/${long}`, null, "unseen")] });
+    const database = { kind: "postgresql", user: "x", password: "", plans: [] };
+    return route.fulfill({ json: { inside: true, runtimes: { docker: { state: "ok", text: "" }, podman: { state: "off", text: "" } }, containers: [one(`${long}-1`, long, null), one(`${long}-2`, "", database)], uncovered: {} } });
   });
   /** What sticks out of the editor on either side, but for what scrolls or is cut on purpose. */
   const outside = (editor) => editor.evaluate((node) => [...node.querySelectorAll(".plan-outline, .plan-outline *, .plan-part, .plan-part *")].filter((one) => {
@@ -2704,8 +3125,9 @@ test("every part of the plan editor stays in the screen, in the page and in the 
       }
     }
     await openPart(editor, "What");
-    for (const source of ["A storage", "A database", "This machine"]) {
+    for (const source of ["Containers", "A storage", "A database", "This machine"]) {
       await editor.getByRole("radio", { name: source, exact: true }).click();
+      if (source === "Containers") for (const box of await editor.locator(".container-head input").all()) await box.check();
       expect(await outside(editor), `${source}, ${where}`).toEqual([]);
     }
     await openList(editor);
@@ -2754,6 +3176,7 @@ function faintWords(page, root) {
 }
 
 test("every word of the plan editor reads on what is behind it, and of what changes in a plan", async ({ page }) => {
+  await someContainers(page);
   await answerWith(page, "/api/v1/config", (config) => {
     config.settings.ui_mode = "advanced";
     config.roots.backup = ["/home", "/srv"];
@@ -2790,6 +3213,15 @@ test("every word of the plan editor reads on what is behind it, and of what chan
     if (name === "Where") await expect(view.getByText(/they may not fit/)).toBeVisible();
     await words("#view", name);
   }
+  // The containers: chosen or not, with a folder left out and one that cannot be backed up.
+  await openPart(view, "What");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  await words("#view", "the containers");
+  await view.getByRole("checkbox", { name: /^shop / }).check();
+  await view.getByRole("button", { name: "/srv/shop/config" }).click();
+  await page.mouse.move(0, 0);
+  await page.waitForTimeout(400);
+  await words("#view", "the containers chosen");
   // On a phone the list, with what it warns of, is another screen.
   await openList(view);
   await words("#view", "a part warned of");
@@ -2913,7 +3345,7 @@ test("every field of a plan that changes is told, and a secret only that it does
     const other = (value) => (typeof value === "boolean" ? !value : typeof value === "number" ? value + 1 : typeof value === "string" ? `${value}x` : value);
     const special = {
       compression: "max", check_subset: "10%", schedule: "", prune_schedule: "", check_schedule: "", verify_schedule: "", source: "abcd1234",
-      paths: ["/srv/other"], excludes: ["*.iso"], iexcludes: ["*.ISO"], tags: ["x"], database: { kind: "mysql", name: "shop" },
+      paths: ["/srv/other"], containers: ["docker:shop/*"], excludes: ["*.iso"], iexcludes: ["*.ISO"], tags: ["x"], database: { kind: "mysql", name: "shop" },
       retention: { ...plan.retention, keep_daily: 1 }, hooks: { ...plan.hooks, before: "dump.sh" }, replicas: [{ storage: plan.storage, path: "copy" }],
     };
     const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "declared"];
@@ -3006,11 +3438,11 @@ test("the dots of a retention stay over its line, not on the words under it", as
   expect(highest).toBeGreaterThanOrEqual(top - 1);
 });
 
-/** The rows of the screen's last lines, inside the side panel, with something else than its background. */
-async function underTheButtons(page) {
-  const panel = await page.locator("#panel").boundingBox();
+/** The rows of the screen's last lines, inside box, with something else than its background. */
+async function underTheButtons(page, box = "#panel") {
+  const at = await page.locator(box).boundingBox();
   const { height } = page.viewportSize();
-  const shot = await page.screenshot({ clip: { x: panel.x + 2, y: height - 4, width: panel.width - 4, height: 4 } });
+  const shot = await page.screenshot({ clip: { x: at.x + 2, y: height - 4, width: at.width - 4, height: 4 } });
   return page.evaluate(async (data) => {
     const image = new Image();
     image.src = `data:image/png;base64,${data}`;
@@ -3033,24 +3465,42 @@ async function underTheButtons(page) {
   }, shot.toString("base64"));
 }
 
-test("nothing of a panel shows under its buttons, wherever it is scrolled", async ({ page }) => {
-  await logIn(page);
-  await page.goto("/#/storages");
-  await page.locator("article.storage").first().getByRole("button", { name: "Edit" }).click();
-  const body = page.locator("#panel-body");
-  await expect(body.locator(".actions.sticky")).toBeVisible();
-  // As long as it takes to scroll, with words on every line.
-  await body.evaluate((node) => {
-    const words = Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) });
-    node.querySelector(".actions.sticky").parentElement.prepend(words);
+// A screen whose pixels are not those of the page rounds elsewhere.
+for (const scale of [1, 1.5]) {
+  test.describe(`on a screen of ${scale} pixels a point`, () => {
+    test.use({ deviceScaleFactor: scale });
+
+    test("nothing of a panel shows under its buttons, wherever it is scrolled", async ({ page }) => {
+      await logIn(page);
+      await page.goto("/#/storages");
+      await page.locator("article.storage").first().getByRole("button", { name: "Edit" }).click();
+      const body = page.locator("#panel-body");
+      await expect(body.locator(".actions.sticky")).toBeVisible();
+      // As long as it takes to scroll, with words on every line.
+      await body.evaluate((node) => {
+        const words = Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) });
+        node.querySelector(".actions.sticky").parentElement.prepend(words);
+      });
+      // The panel has slid in.
+      await expect.poll(() => page.locator("#panel").evaluate((node) => getComputedStyle(node).transform)).toBe("none");
+      for (const top of [0, 7, 13, 24, 31, 101]) {
+        await body.evaluate((node, y) => node.scrollTo(0, y), top);
+        expect(await underTheButtons(page), `scrolled by ${top}`).toEqual([]);
+      }
+    });
+
+    test("nothing of a new plan shows under its buttons, wherever the page is scrolled", async ({ page }) => {
+      await logIn(page);
+      await page.goto("/#/plans/new");
+      await openPart(page.locator("#view"), "What");
+      await page.locator(".plan-part .part-body").first().evaluate((node) => node.prepend(Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) })));
+      for (const top of [0, 7, 13, 24, 31, 101]) {
+        await page.evaluate((y) => window.scrollTo(0, y), top);
+        expect(await underTheButtons(page, ".plan-part"), `scrolled by ${top}`).toEqual([]);
+      }
+    });
   });
-  // The panel has slid in.
-  await expect.poll(() => page.locator("#panel").evaluate((node) => getComputedStyle(node).transform)).toBe("none");
-  for (const top of [0, 7, 13, 24, 31, 101]) {
-    await body.evaluate((node, y) => node.scrollTo(0, y), top);
-    expect(await underTheButtons(page), `scrolled by ${top}`).toEqual([]);
-  }
-});
+}
 
 test("a schedule is said in words only when they are true", async ({ page }) => {
   await logIn(page);
