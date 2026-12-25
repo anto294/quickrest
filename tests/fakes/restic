@@ -29,9 +29,13 @@ def wrong(data):
 
 
 def fault(item, err):
-    """What a backup cannot read, said twice as restic does: by the look that counts the files, and by the backup."""
+    """What a backup cannot read, said twice as restic does: by the look that counts the files, and by the backup.
+
+    With a file disk-fails in FAKE_RESTIC_STATE it is the disk that cannot be read.
+    """
+    fails = (Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "disk-fails").exists()
     for during in ("scan", "archival"):
-        message = f"open {item}: {(err.strerror or str(err)).lower()}"
+        message = f"open {item}: {'input/output error' if fails else (err.strerror or str(err)).lower()}"
         wrong({"message_type": "error", "error": {"message": message}, "during": during, "item": str(item)})
 
 

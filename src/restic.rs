@@ -342,6 +342,11 @@ impl FileError {
             why: after.map_or(message, |(_, why)| why).to_string(),
         })
     }
+
+    /// Whether who reads may not; a disk that fails, or a share that dropped, says something else.
+    pub fn denied(&self) -> bool {
+        ["permission denied", "operation not permitted"].contains(&self.why.as_str())
+    }
 }
 
 /// Called with each line restic writes that is not a JSON object (redacted).

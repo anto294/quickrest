@@ -91,7 +91,8 @@ Other common cases:
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
-| The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others |
+| The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
+| The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
 
 ## Configuration as code

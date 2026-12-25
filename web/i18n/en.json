@@ -757,6 +757,7 @@
   "error.restore_test_failed": "The restore test failed.",
   "error.retention_empty": "The retention keeps nothing: set at least one value.",
   "error.retention_forever": "This plan keeps every snapshot forever: there is no retention to apply.",
+  "error.retention_waits": "The last backup lacks something that older ones may have, so nothing is removed: its reason says what. Put it right, or take it out of the plan, and back up again.",
   "error.role_forbidden": "Your roles do not allow this.",
   "error.roles_invalid": "Choose at least one role.",
   "error.save_failed": "The change could not be saved.",

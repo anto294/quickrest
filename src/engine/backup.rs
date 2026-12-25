@@ -4,15 +4,16 @@
 
 use std::collections::BTreeMap;
 
-use super::stands::{Looked, stood};
+use super::stands::{INCOMPLETE, Looked, stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
-    Operation, PathBuf, Plan, QUEUED, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS,
-    Target, Value, WARNING, code_of, config, config_mark, download_progress, estimate_of_summary, history, json, lock, paths,
-    pick, progress_of, recovery,
+    Operation, PathBuf, Plan, QUEUED, RETENTION_WAITS, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
+    SUCCESS, SUMMARY_KEYS, Target, Value, WARNING, code_of, config, config_mark, download_progress, estimate_of_summary,
+    history, json, lock, paths, pick, progress_of, recovery,
 };
 use crate::ground::Stand;
+use crate::restic::FileError;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
@@ -369,10 +370,11 @@ impl Engine {
         // An empty folder in the place of a disk is not what the plan is for.
         if let Some(looked) = &looked {
             present.retain(|path| !looked.absent.contains_key(path));
-            if present.is_empty() {
+            if let Some(lack) = looked.lacks(0, true, &[]).filter(|_| present.is_empty()) {
+                self.remember(op, plan, looked, looked.leaves_unmade()).await;
                 return Err(OpError::Failed {
                     code: "paths_unmounted".into(),
-                    text: looked.words(),
+                    text: lack.words,
                     retry: true,
                 });
             }
@@ -411,12 +413,14 @@ impl Engine {
         };
         args.push("--".into());
         args.extend(present.iter().cloned());
-        let mut unread = FileErrors::default();
+        // What cannot be read; and which folders among it the older backups may have: those that held
+        // something at the last good one, and those of the plan whose disk fails, known or not.
+        let (mut unread, mut closed) = (FileErrors::default(), Vec::new());
+        let known = looked.as_ref().map(Looked::known).unwrap_or_default();
+        let had = |error: &FileError| known.contains(&error.item) || !error.denied() && plan.paths.contains(&error.item);
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
-            Some("error") => {
-                unread.add(self, op, "read", data);
-            }
+            Some("error") => closed.extend(unread.add(self, op, "read", data).filter(had).map(|error| error.item)),
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };
@@ -447,15 +451,33 @@ impl Engine {
                 summary.insert("missing_paths".into(), json!(missing.len()));
             }
         });
-        if exit_code == EXIT_INCOMPLETE || !missing.is_empty() {
-            op.warn("backup_incomplete", &incomplete(&missing, &unread));
+        let read = exit_code != EXIT_INCOMPLETE;
+        let files = op.counted("total_files_processed");
+        let lack = looked.as_ref().and_then(|looked| looked.lacks(files, read, &closed));
+        if let Some(lack) = &lack {
+            self.log(op, &lack.words, SOURCE_QUICKREST);
+        }
+        // One reason is told, the first: a folder that is not as it was, then what says where the files
+        // went, then what is so at each backup perhaps.
+        if let Some(lack) = lack.as_ref().filter(|lack| lack.folder) {
+            op.warn(lack.code, &lack.words);
         }
         if !links.is_empty() {
             op.warn("paths_are_links", &links.join("; "));
         }
+        if let Some(lack) = &lack {
+            op.warn(lack.code, &lack.words);
+        }
+        if !read || !missing.is_empty() {
+            op.warn(INCOMPLETE, &incomplete(&missing, &unread));
+        }
+        let gone = !missing.is_empty() && plan.forget;
+        let waits = lack.is_some() || gone && self.older_have(op, plan, target, &missing, &present).await;
+        lock(&op.state).holds_old = waits;
         if let Some(looked) = &looked {
-            let whole = exit_code == EXIT_OK && missing.is_empty();
-            self.settle(op, plan, looked, whole).await;
+            let whole = read && missing.is_empty();
+            let stood = looked.leaves(files, lack.as_ref(), whole, waits);
+            self.remember(op, plan, looked, stood).await;
         }
         Ok(())
     }
@@ -560,11 +582,7 @@ impl Engine {
     pub(super) async fn after_backup(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<()> {
         let held = lock(&op.state).holds_old;
         if held && plan.forget {
-            self.log(
-                op,
-                "Retention not applied: the older backups may have what this one lacks",
-                SOURCE_QUICKREST,
-            );
+            self.log(op, RETENTION_WAITS, SOURCE_QUICKREST);
         }
         let forget = plan.forget && !self.protect_snapshots && !held;
         let mut end = Ok(());

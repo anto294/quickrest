@@ -282,7 +282,7 @@ async fn a_disk_that_is_not_mounted_makes_no_empty_backup() {
     mount(&[]);
     let (status, code, told) = backup().await;
     assert_eq!((status.as_str(), code.as_str()), (FAILED, "paths_unmounted"), "{told}");
-    let words = format!("{nas} is empty, and {share} is not mounted there, as it was at the last backup");
+    let words = format!("{nas} is empty, and {share} is not mounted there, as it was at the last good backup");
     assert_eq!(told["error"], words);
     assert!(told["summary"]["snapshot_id"].is_null(), "{told}");
     // Nor the night after: what is remembered is the last good one.
@@ -376,7 +376,7 @@ async fn what_is_under_a_disk_is_told() {
     fill(3);
     let (code, told) = backup().await;
     assert_eq!(code, "other_disk", "{told}");
-    let words = format!("{docs} is on another disk than at the last backup, and there are 3 files where there were 30");
+    let words = format!("{docs} is on another disk than at the last good backup, and there are 3 files where there were 30");
     assert_eq!(told["error"], words);
     // Not mounted: as many files as before, but from under it.
     std::fs::write(&mountinfo, mounted_now(&[])).unwrap();
@@ -386,7 +386,7 @@ async fn what_is_under_a_disk_is_told() {
         assert_eq!(code, "other_disk", "{told}");
         assert!(told["log"].to_string().contains("Retention not applied"), "{told}");
         assert!(told["summary"]["snapshot_id"].is_string(), "{told}");
-        let words = format!("{docs} is not empty, and /dev/sdc1 is not mounted there, as it was at the last backup");
+        let words = format!("{docs} is not empty, and /dev/sdc1 is not mounted there, as it was at the last good backup");
         assert_eq!(told["error"], words);
     }
     // Saved again by somebody, it is as it is now; and a disk of its own then is no matter.
@@ -422,23 +422,25 @@ async fn a_plan_left_without_files_is_told() {
         assert_eq!((code.as_str(), &told["status"]), ("no_files", &json!(WARNING)), "{told}");
         assert_eq!(
             told["error"],
-            "there is no file to back up, where there was 1 at the last backup"
+            "there is no file to back up, where there was 1 at the last good backup"
         );
         assert!(told["log"].to_string().contains("Retention not applied"), "{told}");
     }
     engine.accept_stands(&plan).await;
     assert_eq!(backup().await.0, "");
-    // One that was not whole is not what the next is compared with.
+    // One that was not whole takes nothing away from what the next is compared with.
     let stood = || engine.history.get_meta(&format!("stood:{plan}")).unwrap().unwrap();
-    std::fs::write(&file, "hello").unwrap();
+    for text in ["hello", "more"] {
+        std::fs::write(dir.path().join(format!("data/docs/{text}.txt")), text).unwrap();
+    }
     assert_eq!(backup().await.0, "");
-    assert!(stood().contains("\"files\":1"), "{}", stood());
+    assert!(stood().contains("\"files\":2"), "{}", stood());
     let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
     document["paths"] = json!([dir.path().join("data/docs"), dir.path().join("data/gone")]);
     engine.store.save_plan(Some(&plan), &document).await.unwrap();
-    std::fs::write(dir.path().join("data/docs/b.txt"), "more").unwrap();
+    std::fs::remove_file(dir.path().join("data/docs/more.txt")).unwrap();
     assert_eq!(backup().await.0, "backup_incomplete");
-    assert!(stood().contains("\"files\":1"), "{}", stood());
+    assert!(stood().contains("\"files\":2"), "{}", stood());
 }
 
 /// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with
@@ -501,6 +503,279 @@ async fn what_cannot_be_read_is_named() {
     assert_eq!(log.iter().filter(|line| line.starts_with("Cannot read /")).count(), 50);
     assert!(log.contains(&"Cannot read 10 more"), "{log:?}");
     assert_eq!(told["summary"]["file_errors"], 60);
+}
+
+/// A folder of a plan that is not there any more, as one inside a disk that is not mounted: the
+/// others are backed up, with a warning, and the retention waits as long as an older backup has it.
+/// One that no backup ever had holds nothing.
+#[tokio::test]
+async fn the_retention_waits_for_a_folder_that_is_gone() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+    let fill = |name: &str| {
+        std::fs::create_dir_all(at(name)).unwrap();
+        std::fs::write(format!("{}/a.txt", at(name)), "x").unwrap();
+    };
+    let store = Arc::clone(&engine.store);
+    let change = async |paths: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = paths;
+        document["retries"] = json!(0);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+    };
+    // The code, the snapshots removed (None: the retention waited) and the reason.
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let waits = told["log"].to_string().contains("Retention not applied");
+        let forgot = told["summary"]["forgot"].as_u64();
+        assert_eq!(waits, forgot.is_none(), "{told}");
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), forgot, text("error"))
+    };
+    let incomplete =
+        |forgot: Option<u64>, name: &str| ("backup_incomplete".to_string(), forgot, format!("Missing: {}", at(name)));
+    let fine = |forgot: u64| (String::new(), Some(forgot), String::new());
+    fill("nas/photos");
+    change(json!([at("docs"), at("nas/photos"), at("never")])).await;
+    for forgot in [0, 0, 1] {
+        assert_eq!(backup().await, incomplete(Some(forgot), "never"), "no backup ever had it");
+    }
+    change(json!([at("docs"), at("nas/photos")])).await;
+    assert_eq!(backup().await, fine(1));
+    std::fs::remove_dir_all(at("nas")).unwrap();
+    for _ in 0..4 {
+        assert_eq!(backup().await, incomplete(None, "nas/photos"));
+    }
+    let snapshots = async || {
+        let target = engine.repo(&repo).unwrap().1;
+        let of_plan = format!("--tag={}", store.config().plan(&plan).unwrap().tag());
+        let listed = engine
+            .restic
+            .json(&target, &["snapshots", &of_plan], &CancellationToken::new())
+            .await
+            .unwrap();
+        let listed = listed.as_array().unwrap().clone();
+        let photos = json!(at("nas/photos"));
+        let with = |one: &&Value| one["paths"].as_array().unwrap().contains(&photos);
+        (listed.len(), listed.iter().filter(with).count())
+    };
+    // Not even for who asks for it, or for what a failed backup leaves.
+    let retention = async || {
+        let op = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+        op.error_code().unwrap_or_default()
+    };
+    assert!(engine.retention_waits(&plan).await);
+    assert_eq!(retention().await, "retention_waits");
+    assert_eq!(snapshots().await, (6, 2), "the two that have it are still there");
+    // Back again: the retention goes on by itself.
+    fill("nas/photos");
+    assert_eq!(backup().await, fine(5));
+    assert!(!engine.retention_waits(&plan).await);
+    assert_eq!(retention().await, "");
+    // One inside a folder that the plan had, and one over a folder that it had: either is had.
+    std::fs::remove_dir_all(at("nas")).unwrap();
+    for (paths, waits) in [("nas", true), ("nas/photos/2025", true), ("nas2", false)] {
+        change(json!([at("docs"), at(paths)])).await;
+        assert_eq!(backup().await.1.is_none(), waits, "{paths}");
+    }
+    // Inside another folder of the plan, which every backup has: only by its own name.
+    fill("docs/inner");
+    change(json!([at("docs"), at("docs/never")])).await;
+    assert!(backup().await.1.is_some());
+    change(json!([at("docs"), at("docs/inner")])).await;
+    assert_eq!(backup().await.0, "");
+    std::fs::remove_dir_all(at("docs/inner")).unwrap();
+    assert!(backup().await.1.is_none());
+    // Out of the plan, it goes with the backups that had it.
+    change(json!([at("docs")])).await;
+    assert!(backup().await.1.is_some());
+}
+
+/// A folder that could be read at the last good backup, and cannot now: a disk pulled out without being
+/// unmounted, whose point is still there. It is told, and the retention waits. So it does when some
+/// files cannot be read and fewer than half of them are left, until somebody saves the plan so. Not
+/// for root, who reads them all.
+#[tokio::test]
+async fn the_retention_waits_for_what_cannot_be_read() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let fill = |name: &str, files: usize| {
+        let _ = std::fs::remove_dir_all(at(name));
+        std::fs::create_dir_all(at(name)).unwrap();
+        for n in 0..files {
+            std::fs::write(at(&format!("{name}/f{n}")), "x").unwrap();
+        }
+    };
+    let mode = |name: &str, mode: u32| std::fs::set_permissions(at(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    let usb = at("usb");
+    let mounted = |is: bool| {
+        let mounts = [(usb.as_str(), "ext4", "/dev/sdq1")];
+        std::fs::write(&mountinfo, mounted_now(if is { &mounts } else { &[] })).unwrap();
+    };
+    let store = Arc::clone(&engine.store);
+    let change = async |paths: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = paths;
+        document["retries"] = json!(0);
+        store.save_plan(Some(&plan), &document).await.unwrap();
+        engine.accept_stands(&plan).await;
+    };
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let waits = told["log"].to_string().contains("Retention not applied");
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), waits, text("error"))
+    };
+    let told = |code: &str, waits: bool, words: &str| (code.to_string(), waits, words.to_string());
+    let cannot = |name: &str| format!("Cannot read {}: permission denied", at(name));
+    mounted(true);
+    fill("docs", 20);
+    fill("usb", 20);
+    // Never read until now: nothing is known of it.
+    change(json!([at("docs"), usb])).await;
+    mode("usb", 0);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("usb")));
+    // Unless it is the disk that fails: the older ones may have it, though nothing says so.
+    let words = format!("{usb} cannot be read any more");
+    std::fs::write(dir.path().join("disk-fails"), "").unwrap();
+    assert_eq!(backup().await, told("backup_incomplete", true, &words));
+    std::fs::remove_file(dir.path().join("disk-fails")).unwrap();
+    // Read once, it is waited for; another file that cannot be read is no matter.
+    mode("usb", 0o755);
+    mode("docs/f1", 0);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("docs/f1")));
+    mode("usb", 0);
+    for _ in 0..2 {
+        assert_eq!(backup().await, told("backup_incomplete", true, &words));
+        // To save the plan as it is does not put it right.
+        engine.accept_stands(&plan).await;
+    }
+    mode("usb", 0o755);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("docs/f1")));
+    // Of a plan that no backup has whole, the disk that is not mounted is told all the same, and
+    // before what is so every night.
+    fill("usb", 0);
+    mounted(false);
+    let words = format!("{usb} is empty, and /dev/sdq1 is not mounted there, as it was at the last good backup");
+    assert_eq!(backup().await, told("part_unmounted", true, &words));
+    fill("usb", 20);
+    mounted(true);
+    assert!(!backup().await.1);
+    // Fewer than half of the files, and some that cannot be read: a disk that fails.
+    fill("docs", 0);
+    fill("usb", 5);
+    assert_eq!(
+        backup().await,
+        told("", false, ""),
+        "5 of 39 are left, and all are read: somebody deleted them"
+    );
+    fill("docs", 20);
+    fill("usb", 20);
+    assert_eq!(backup().await.0, "");
+    fill("docs", 1);
+    fill("usb", 9);
+    mode("docs/f0", 0);
+    let words = "there are 9 files where there were 40 at the last good backup, and not all could be read";
+    for _ in 0..2 {
+        assert_eq!(backup().await, told("backup_incomplete", true, words));
+    }
+    // Saved so by somebody, it is so; the disk is still known.
+    assert!(engine.retention_waits(&plan).await);
+    engine.accept_stands(&plan).await;
+    assert!(!engine.retention_waits(&plan).await);
+    assert_eq!(backup().await, told("backup_incomplete", false, &cannot("docs/f0")));
+    fill("usb", 0);
+    mounted(false);
+    assert_eq!(backup().await.0, "part_unmounted");
+    engine.accept_stands(&plan).await;
+    assert_eq!(backup().await.0, "part_unmounted", "a save does not mount it");
+}
+
+/// What is taken as it is, when a plan is saved after a warning, is what the warning was of: another
+/// disk of the same plan, which goes the night after, is known all the same.
+#[tokio::test]
+async fn a_save_accepts_only_what_was_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let base = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| base.join(name).to_string_lossy().into_owned();
+    let (one, other) = (at("one"), at("other"));
+    let mount = |points: &[&str]| {
+        let mounts: Vec<_> = points.iter().map(|point| (*point, "nfs4", "nas:/share")).collect();
+        std::fs::write(&mountinfo, mounted_now(&mounts)).unwrap();
+    };
+    for folder in [&one, &other] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(format!("{folder}/a.txt"), "x").unwrap();
+    }
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([one, other]);
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        let text = |name: &str| told[name].as_str().unwrap_or_default().to_string();
+        (text("error_code"), text("error"))
+    };
+    mount(&[&one, &other]);
+    assert_eq!(backup().await.0, "");
+    // The first one has something under it: told, and taken as it is.
+    mount(&[&other]);
+    let (code, words) = backup().await;
+    assert_eq!(code, "other_disk");
+    assert!(
+        words.starts_with(&format!("{one} is not empty")) && !words.contains(&other),
+        "{words}"
+    );
+    engine.accept_stands(&plan).await;
+    // The other one goes.
+    std::fs::remove_file(format!("{other}/a.txt")).unwrap();
+    mount(&[]);
+    let (code, words) = backup().await;
+    assert_eq!(code, "part_unmounted", "{words}");
+    assert!(
+        words.starts_with(&format!("{other} is empty")) && !words.contains(&one),
+        "{words}"
+    );
+    // With nothing else, there is no backup; and a save after that forgets nothing.
+    std::fs::remove_file(format!("{one}/a.txt")).unwrap();
+    mount(&[&one]);
+    std::fs::write(format!("{one}/b.txt"), "x").unwrap();
+    assert_eq!(backup().await.0, "part_unmounted");
+    std::fs::remove_file(format!("{one}/b.txt")).unwrap();
+    mount(&[]);
+    for _ in 0..2 {
+        assert_eq!(backup().await.0, "part_unmounted", "the first one was emptied by somebody");
+        engine.accept_stands(&plan).await;
+    }
+    // One folder alone: told as another disk, then empty, and the backup is not made. To save the plan
+    // after that accepts nothing, not what was told the night before.
+    document["paths"] = json!([other]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    mount(&[&other]);
+    std::fs::write(format!("{other}/a.txt"), "x").unwrap();
+    assert_eq!(backup().await.0, "");
+    mount(&[]);
+    assert_eq!(backup().await.0, "other_disk");
+    std::fs::remove_file(format!("{other}/a.txt")).unwrap();
+    for _ in 0..2 {
+        assert_eq!(backup().await.0, "paths_unmounted");
+        engine.accept_stands(&plan).await;
+        assert!(engine.retention_waits(&plan).await, "nothing is as it was yet");
+    }
 }
 
 /// A hook that stops containers takes away the volumes that are mounted only while they run: the
@@ -2775,14 +3050,23 @@ async fn maintains_append_only_storages() {
     )
     .await;
     assert_eq!(op.status(), crate::history::FAILED);
-    let op = run(
-        &engine,
-        MAINTAIN,
-        &repo.id,
-        None,
-        maintain(json!({"user": "admin", "password": "secret-typed"})),
-    )
-    .await;
+    let admin = maintain(json!({"user": "admin", "password": "secret-typed"}));
+    // While the retention waits, the prune alone.
+    let kept = format!("stood:{}", plan.id);
+    engine
+        .history
+        .set_meta(&kept, &json!({"files": 9, "on": {}, "waits": true}).to_string())
+        .unwrap();
+    let op = run(&engine, MAINTAIN, &repo.id, None, admin.clone()).await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (WARNING, Some("retention_waits"))
+    );
+    let told = op.with_log();
+    assert!(told["summary"]["forgot"].is_null(), "{told}");
+    assert!(told["log"].to_string().contains("prune done"), "{told}");
+    engine.history.delete_meta(&kept).unwrap();
+    let op = run(&engine, MAINTAIN, &repo.id, None, admin).await;
     assert_eq!(op.status(), SUCCESS, "{}", op.with_log());
     assert_eq!(op.row().summary.unwrap()["forgot"], json!(1));
     let log = op.with_log()["log"].to_string();

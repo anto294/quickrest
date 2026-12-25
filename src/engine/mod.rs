@@ -166,6 +166,8 @@ const FILE_ERRORS_LOGGED: u64 = 50;
 const REASON_LIMIT: usize = 300;
 /// The folders of a plan that are not there, named in the reason of a warning; the rest are counted.
 const MISSING_NAMED: usize = 5;
+/// What the log says when the retention waits (stands.rs).
+const RETENTION_WAITS: &str = "Retention not applied: the older backups may have what the last one lacks";
 /// How often the progress of a running operation is saved in history.db.
 #[cfg(not(test))]
 const PROGRESS_SAVE: Duration = Duration::from_secs(5);
@@ -323,8 +325,8 @@ struct OpState {
     row: OpRow,
     /// Whether it ends with a warning (warn), when it does not fail.
     warned: bool,
-    /// Whether the older backups are to stay, whatever the retention: this one lacks a disk that
-    /// they had (stands.rs).
+    /// Whether the older backups are to stay, whatever the retention: this one lacks something that
+    /// they had, a disk that is not mounted for example (stands.rs).
     holds_old: bool,
     /// The last status line of restic.
     progress: Map<String, Value>,
@@ -1491,10 +1493,10 @@ struct FileErrors {
 //   FileErrors impl
 // ---------------------------
 impl FileErrors {
-    /// Add the one that an object of restic's tells of, that it could not verb ("read"): its path.
-    fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<String> {
-        let FileError { item, why } = FileError::of(data)?;
-        let words = format!("Cannot {verb} {item}: {why}");
+    /// Add the one that an object of restic's tells of, that it could not verb ("read").
+    fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<FileError> {
+        let error = FileError::of(data)?;
+        let words = format!("Cannot {verb} {}: {}", error.item, error.why);
         self.count += 1;
         if self.count <= FILE_ERRORS_LOGGED {
             engine.log(op, &words, SOURCE_RESTIC);
@@ -1502,7 +1504,7 @@ impl FileErrors {
         if self.count == 1 {
             self.first = words;
         }
-        Some(item)
+        Some(error)
     }
 
     /// Say in the log, at the end, how many were not named.

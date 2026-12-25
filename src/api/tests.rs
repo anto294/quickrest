@@ -1300,6 +1300,14 @@ async fn repositories_plans_and_operations() {
     let listed = parsed(&body);
     assert!(listed.as_array().unwrap().iter().all(|s| s["pinned"] == false), "{listed}");
     let snapshot = listed[0]["id"].as_str().unwrap().to_string();
+    // Nor by the retention, asked for while the last backup lacks something that the older ones have.
+    let retention = format!("/api/v1/plans/{plan}/forget");
+    let kept = format!("stood:{plan}");
+    let waits = json!({"files": 9, "on": {}, "waits": true}).to_string();
+    core.parts.history.set_meta(&kept, &waits).unwrap();
+    let (status, _, body) = call(socket, "POST", &retention, &[], "").await;
+    assert_eq!((status, parsed(&body)["error"].clone()), (409, json!("retention_waits")));
+    core.parts.history.delete_meta(&kept).unwrap();
     // On a storage that refuses deletions, nothing is forgotten nor pruned from here.
     core.parts.store.edit_config(|config| {
         for s in &mut config.storages {
@@ -1739,8 +1747,8 @@ fn what_needs_the_password_again() {
     }
 }
 
-/// A plan whose last backup had far fewer files, or none, is as it is once somebody saves it; what a
-/// disk that is away had is not forgotten so.
+/// A plan whose last backup had far fewer files, or none, or was on another disk, is as it is once
+/// somebody saves it: of that folder alone. What a disk that is away had is not forgotten so.
 #[tokio::test]
 async fn a_save_takes_the_files_as_they_are() {
     let dir = tempfile::tempdir().unwrap();
@@ -1754,29 +1762,29 @@ async fn a_save_takes_the_files_as_they_are() {
     let (status, _, body) = call(socket, "POST", "/api/v1/plans", &[], &plan.to_string()).await;
     assert_eq!(status, 201);
     let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
-    let history = &core.parts.history;
     let key = format!("stood:{id}");
-    for (code, stays) in [
-        (Some("part_unmounted"), true),
-        (None, true),
-        (Some("other_disk"), false),
-        (Some("no_files"), false),
+    let stand = |point: &str| json!({"point": point, "source": "nas:/share", "uuid": ""});
+    let told = |files: u64, folders: &[&str], waits: bool| {
+        let on: serde_json::Map<String, Value> = folders.iter().map(|folder| ((*folder).to_string(), stand(folder))).collect();
+        json!({"files": files, "on": on, "waits": waits})
+    };
+    let both = told(40, &["/srv/a", "/srv/b"], true);
+    for (doubt, after) in [
+        (Value::Null, both.clone()),
+        (json!([]), told(0, &["/srv/a", "/srv/b"], false)),
+        (json!(["/srv/a"]), told(0, &["/srv/b"], false)),
     ] {
-        history.set_meta(&key, "{\"files\": 40, \"on\": {}}").unwrap();
-        let mut row = crate::history::OpRow {
-            kind: BACKUP.into(),
-            plan: Some(id.clone()),
-            repo: Some(id.clone()),
-            trigger: "schedule".into(),
-            status: "running".into(),
-            ..Default::default()
-        };
-        let op = history.add(&row).unwrap();
-        (row.status, row.error_code) = (crate::history::WARNING.into(), code.map(str::to_string));
-        history.update(op, &row, None).unwrap();
+        let mut before = both.clone();
+        before["doubt"] = doubt.clone();
+        core.parts.history.set_meta(&key, &before.to_string()).unwrap();
         let (status, ..) = call(socket, "PUT", &format!("/api/v1/plans/{id}"), &[], &plan.to_string()).await;
         assert_eq!(status, 200);
-        assert_eq!(history.get_meta(&key).unwrap().is_some(), stays, "{code:?}");
+        let mut kept: Value = serde_json::from_str(&core.parts.history.get_meta(&key).unwrap().unwrap()).unwrap();
+        // One that nobody was told of stays as it was written.
+        if doubt.is_null() {
+            kept.as_object_mut().unwrap().remove("doubt");
+        }
+        assert_eq!(kept, after, "{doubt}");
     }
 }
 

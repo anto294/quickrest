@@ -366,6 +366,9 @@ pub(super) async fn plan_operation(State(app): State<App>, Path((id, op)): Path<
     if kind == FORGET && append_only(&config, &plan.id) {
         return error(409, "storage_append_only");
     }
+    if kind == FORGET && app.parts.engine.retention_waits(&plan.id).await {
+        return error(409, "retention_waits");
+    }
     submit(&app.parts, kind, &plan.id, Some(&plan.id), Value::Null).await
 }
 

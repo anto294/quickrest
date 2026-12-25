@@ -5,10 +5,10 @@
 use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
     EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
-    Operation, PRUNE, Plan, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal,
-    SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark,
-    history, json, keys, lock, maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random,
-    unchanged_source_hash,
+    Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RESTIC,
+    SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING,
+    code_of, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
+    progress_of, prune_args, random, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use std::io::Write as _;
@@ -116,7 +116,10 @@ impl Engine {
             &format!("Maintenance of {} with a login typed now", repo.name),
             SOURCE_RESTIC,
         );
-        if retention {
+        if retention && self.retention_waits(&plan.id).await {
+            self.log(op, RETENTION_WAITS, SOURCE_QUICKREST);
+            op.warn("retention_waits", RETENTION_WAITS);
+        } else if retention {
             op.phase("retention");
             let removed = self.forget(op, &plan, &repo, &target).await?;
             op.summary(|s| {

@@ -303,18 +303,24 @@ A network or disk hiccup often passes: QuickRest tries again before reporting th
 
 ### When a disk is not mounted
 
-A disk or a share that is not mounted leaves its folder there, empty. A backup of it would look as if
-all had been deleted, and the retention would keep that in the place of the good backups. So QuickRest
-remembers what each folder was on at the last whole backup, and reads `/etc/fstab`:
+A disk or a share that is not mounted leaves its folder there, empty, and the folders inside it are
+gone. A backup of that would look as if all had been deleted, and the retention would keep it in the
+place of the good backups. So QuickRest remembers what each folder was on at the last whole backup, and
+reads `/etc/fstab`:
 
-- a folder that is empty, and whose disk is not mounted any more, is not backed up. The others are,
-  and the backup ends with a warning; with none left the backup fails, and is tried again;
+- a folder that is empty, and whose disk is not mounted any more, is not backed up, nor is one that is
+  not there at all. The others are, and the backup ends with a warning; with none left the backup
+  fails, and is tried again;
+- a folder that can no longer be read, as when a disk is pulled out without being unmounted, is a
+  warning. So it is when some files cannot be read, and fewer than half of them are left;
 - a folder that is not empty, though its disk is not mounted, is backed up with a warning: something
   may have written there meanwhile, or an older copy of the files may be under the disk. So is one
   that is on another disk than before, with fewer than half of the files;
 - a plan that had files and has none, wherever its folders are, is backed up with a warning too:
   emptied by a mistake, or by an exclusion that takes all;
-- in each of these cases the retention removes nothing.
+- in each of these cases the retention removes nothing, not even with **Apply the retention now** or in
+  a [maintenance with a login](storages.md#append-only-storages-ransomware-protection). For a folder that
+  is not there, it waits as long as an older backup has it.
 
 When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
 few, or none, because you want it so, open the plan and save it; from a terminal, any change of it
