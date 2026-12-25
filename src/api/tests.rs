@@ -124,6 +124,17 @@ impl Turns {
     }
 }
 
+impl Turn {
+    /// Wait until somebody has the place.
+    async fn taken(&self) {
+        let started = Instant::now();
+        while self.place.available_permits() > 0 {
+            assert!(started.elapsed() < Duration::from_secs(20), "nobody took the place");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
 /// The JSON of a body.
 fn parsed(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap_or(Value::Null)
@@ -1897,7 +1908,7 @@ async fn dry_run_of_a_plan() {
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [at("docs")]}).to_string();
     let (first, second) = tokio::join!(call(socket, "POST", dry, &[], &draft), async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        core.parts.turns.dry_run.taken().await;
         call(socket, "POST", dry, &[], &draft).await
     });
     assert_eq!((second.0, parsed(&second.2)["error"].clone()), (409, json!("dry_run_busy")));
@@ -2828,8 +2839,8 @@ async fn a_locked_repository_is_told_to_who_asks() {
     core.stop.cancel();
 }
 
-/// Send a POST over the Unix socket and go away after a while, without its answer.
-async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, after: Duration) {
+/// Send a POST over the Unix socket and go away without its answer, once begun has ended.
+async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], body: &str, begun: impl Future<Output = ()>) {
     use tokio::io::AsyncWriteExt;
     let mut stream = tokio::net::UnixStream::connect(socket).await.unwrap();
     let length = body.len().to_string();
@@ -2840,7 +2851,7 @@ async fn ask_and_leave(socket: &FsPath, uri: &str, headers: &[(&str, &str)], bod
         .collect();
     let request = format!("POST {uri} HTTP/1.1\r\n{}\r\n{body}", lines.concat());
     stream.write_all(request.as_bytes()).await.unwrap();
-    tokio::time::sleep(after).await;
+    begun.await;
 }
 
 /// A change is finished, and has its line in the audit log, though who asked went away; what
@@ -2868,7 +2879,13 @@ async fn changes_do_not_need_who_asked() {
     std::fs::write(dir.path().join("key-slow"), "0.6").unwrap();
     let headers = [(HEADER_REAUTH, "1"), (HEADER_USER, "anna"), (HEADER_CLIENT, "198.51.100.7")];
     let change = json!({"new": "second-global-1", "confirm": keys::CHANGE_PHRASE}).to_string();
-    ask_and_leave(socket, "/api/v1/key", &headers, &change, Duration::from_millis(400)).await;
+    let started = Instant::now();
+    ask_and_leave(socket, "/api/v1/key", &headers, &change, async {
+        while core.parts.engine.active_count() == 0 && started.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
     assert_eq!(core.parts.engine.active_count(), 1, "still at the first repository");
     let line = "POST /api/v1/key by \"anna\" from \"198.51.100.7\": 200";
     let audited = || {
@@ -2905,14 +2922,22 @@ async fn changes_do_not_need_who_asked() {
     );
     let (_, _, body) = call(socket, "POST", &format!("/api/v1/repos/{}/test", plans[0]), &[], "").await;
     assert_eq!(parsed(&body)["state"], "ok");
-    // A dry run left halfway: the next one finds the place free.
-    core.parts.turns.shorten(Duration::from_secs(3));
+    // A dry run left halfway: the next one has the place long before the time of the first is over.
+    // Not at once: a program that another test starts just then holds the connection too, until it
+    // is the program it is to be.
     std::fs::write(dir.path().join("scan-slow"), "").unwrap();
     let draft = json!({"paths": [data]}).to_string();
     let dry = "/api/v1/plans/dry-run";
-    ask_and_leave(socket, dry, &[], &draft, Duration::from_millis(400)).await;
-    tokio::time::sleep(Duration::from_millis(100)).await;
-    assert_eq!(call(socket, "POST", dry, &[], &draft).await.0, 200);
+    let turns = &core.parts.turns;
+    ask_and_leave(socket, dry, &[], &draft, turns.dry_run.taken()).await;
+    turns.shorten(Duration::from_secs(3));
+    let started = Instant::now();
+    let mut status = 409;
+    while status == 409 && started.elapsed() < Duration::from_secs(20) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        status = call(socket, "POST", dry, &[], &draft).await.0;
+    }
+    assert_eq!(status, 200);
 }
 
 #[tokio::test]
@@ -4070,9 +4095,15 @@ async fn previews_and_dry_runs_take_turns() {
         .iter()
         .zip(&other.1)
         .map(async |((path, body, busy), (theirs, their_body, _))| {
+            let turns = &one.0.parts.turns;
+            let turn = if *busy == "dry_run_busy" {
+                &turns.dry_run
+            } else {
+                &turns.preview
+            };
             let first = call(&one.0.socket, "POST", path, &[], body);
             let while_it_runs = async {
-                tokio::time::sleep(Duration::from_millis(700)).await;
+                turn.taken().await;
                 let elsewhere = call(&other.0.socket, "POST", theirs, &[], their_body);
                 tokio::join!(call(&one.0.socket, "POST", path, &[], body), elsewhere)
             };
