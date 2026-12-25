@@ -2552,6 +2552,18 @@ test("the last page one chose opens, however soon after another, with changes to
   await expect(page.getByLabel("What to back up")).toHaveValue("/home");
 });
 
+test("the browser's Back closes a dialog: it does not stay over another page", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/activity");
+  await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+  await page.goto("/#/storages");
+  await page.locator("article.storage").first().getByRole("button", { name: "Delete" }).click();
+  await expect(page.locator("#dialog")).toBeVisible();
+  await page.goBack();
+  await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+  await expect(page.locator("#dialog")).toBeHidden();
+});
+
 test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => {
     config.storages.push({ ...config.storages[0], id: "nasnasna", name: "NAS" });

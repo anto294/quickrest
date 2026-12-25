@@ -762,6 +762,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   window.addEventListener("hashchange", async (event) => {
     const mine = (turns += 1);
     const to = new URL(event.newURL).hash;
+    leaveDialog(to);
     if (panelDirty() || viewDirty()) {
       // Going to another page with changes not saved: asked first; kept, the address goes back.
       from ??= new URL(event.oldURL).hash;

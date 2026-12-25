@@ -532,6 +532,7 @@ function openDialog(title, body, onclose) {
     // Not when another takes its place: the view is drawn when that one closes.
     if (event) redrawIfStale();
   };
+  dialog.at = location.hash;
   if (!dialog.open) dialog.showModal();
 }
 
@@ -539,6 +540,12 @@ function openDialog(title, body, onclose) {
 function closeDialog() {
   const dialog = document.getElementById("dialog");
   if (dialog.open) dialog.close();
+}
+
+// Close the dialog that was opened over a page one leaves for another (to, its address): the
+// browser's Back would leave it over that one. What was opened for that page stays.
+function leaveDialog(to) {
+  if (document.getElementById("dialog").at !== to) closeDialog();
 }
 
 // Ask a yes or no question in the dialog: true when confirmed.
