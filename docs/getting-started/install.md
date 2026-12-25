@@ -173,6 +173,31 @@ safest for a backup, they can only be restored into `/restore`.
   no mount namespace), updating from the page, listing USB disks (type the disk's UUID
   instead).
 
+### The other containers of the machine
+
+A container sees nothing of the others. To [choose them in a plan](../guide/plans.md#containers), and
+to dump the databases that run in them, give QuickRest the socket of Docker and the folders they
+keep their data in:
+
+```yaml
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/lib/docker/volumes:/source/var/lib/docker/volumes:ro
+      - /srv/apps:/source/srv/apps:ro
+```
+
+**Who can write to that socket is root on the machine**, whatever else the container was denied, and
+`:ro` on it changes nothing. QuickRest's core can then do anything there, as it can when it is
+installed on the machine; the part that talks to the network runs as another user and cannot open
+it. Everything else works without: leave it out if you do not need it, or
+[install QuickRest on the machine](#the-install-script-recommended), where it asks Docker with
+nothing to set up.
+
+QuickRest shows each folder where it was given it (`/source/srv/apps/…`), and says which ones it was
+not given. With Podman the socket is `/run/podman/podman.sock`, once `podman.socket` is enabled, at
+the same place in the container. Where SELinux is on, as on Fedora, it keeps a container from that
+socket unless its labels are off for it (`security_opt: [label=disable]`): one protection less.
+
 ## Package files (.deb, .rpm, Arch)
 
 Download the package for your architecture from the

@@ -901,7 +901,7 @@ async fn get_config(State(app): State<App>) -> Response {
     data["snapshots_possible"] = json!(possible);
     data["snapshots_problem"] = json!(problem);
     // What this install lacks to dump a database inside a Podman container, "" when nothing.
-    data["podman_problem"] = json!(crate::dbdump::podman_problem());
+    data["podman_problem"] = json!(crate::dbdump::podman_problem(&parts.store.sockets(), false));
     // Where the local copies of storage folders go, and the room there, for the plan editor.
     data["staging"] = match parts.engine.staging().map(|p| p.to_string_lossy().into_owned()) {
         Some(path) => {

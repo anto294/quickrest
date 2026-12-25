@@ -56,14 +56,21 @@ socket without a password.
 
 ### In a container
 
-- **Docker:** the dump runs inside the container with the container's own tools (`docker
-  exec`, through Docker's daemon). Nothing more is needed.
-- **Podman:** `podman exec` enters the container's namespaces itself, which the packaged
-  service's sandbox forbids (no `CAP_SYS_ADMIN`, `RestrictNamespaces=true`). The plan editor
-  says so when Podman is chosen, and the plan is not saved. Lifting it would take most of the
-  sandbox away, so no drop-in is given for it. Instead, publish the database's port on
-  `127.0.0.1`, install the dump program of the same major version on the machine, and choose
-  **On this machine**.
+The dump runs inside the container, with the container's own tools and of its own version.
+
+- **Docker:** nothing more is needed.
+- **Podman:** open its socket, which is root's alone: `sudo systemctl enable --now podman.socket`.
+  The dump is asked there. `podman exec` would enter the container's namespaces itself, which the
+  packaged service's sandbox forbids (no `CAP_SYS_ADMIN`, `RestrictNamespaces=true`): without the
+  socket the plan editor says so when Podman is chosen, and the plan is not saved.
+
+A dump that is cancelled or cut halfway saves nothing. Its program goes on inside the container
+until it ends by itself: neither Docker nor Podman stops it.
+
+The official images of PostgreSQL let their own user in from inside the container without a
+password: **Database user** is then `postgres`, or what `POSTGRES_USER` says. Those of MySQL and
+MariaDB ask for one: type it. The page says in which variable the container has it
+(`MARIADB_ROOT_PASSWORD`), and QuickRest does not take it from there.
 
 ## Filesystem snapshots (ZFS, btrfs)
 

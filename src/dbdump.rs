@@ -5,16 +5,18 @@
 //! restic's environment, the repository's password with it): its environment holds PATH and
 //! the database's password only (PGPASSWORD, MYSQL_PWD), never on a command line. It runs on
 //! this machine (as root, or as a user of it with runuser: PostgreSQL lets its own user in
-//! without a password), or inside a container with docker or podman exec. restic's stdin is
-//! closed only once the dump ended well: a dump that fails stops restic first, so no
-//! snapshot ever holds half a database.
+//! without a password), or inside a container. restic's stdin is closed only once the dump
+//! ended well: a dump that fails stops restic first, so no snapshot ever holds half a database.
 //!
 //! No shell: the programs are at fixed paths, every value is checked by config.rs and is
 //! one argument.
 //!
-//! `podman exec` enters the container's namespaces itself (docker asks its daemon to), which
-//! the packaged service's sandbox forbids. Whether this service may is tried once
-//! (podman_problem), so the plan editor and a plan's save say it, not the first backup.
+//! In a container, the dump is started with docker or podman exec, or asked of the daemon over
+//! its socket (containers/daemon.rs) where the program cannot do it: the container image of
+//! QuickRest has neither program, and `podman exec` enters the container's namespaces itself
+//! (docker asks its daemon to), which the packaged service's sandbox forbids. Whether this
+//! service may is tried once; with no socket of Podman's either, the plan editor and a plan's
+//! save say it (podman_problem), not the first backup.
 
 use std::path::Path;
 use std::time::Duration;
@@ -23,6 +25,8 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::process::ChildStdin;
 
 use crate::config::Database;
+use crate::containers::Sockets;
+use crate::containers::daemon::{Exec, Output};
 
 /// The PATH a dump runs with.
 const DUMP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -30,23 +34,26 @@ const DUMP_PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin
 const ERROR_LIMIT: usize = 16 * 1024;
 /// The size of one read of the dump.
 const CHUNK: usize = 256 * 1024;
+/// The most kept of what a dump gives, to say why it could not start: Docker says it there.
+const START_LIMIT: usize = 1024;
+/// The exit codes of a program that a container could not start.
+const NOT_STARTED: [i64; 2] = [126, 127];
 /// How long a dump that wrote its last may take to end, and then what it said to be read.
 const EXIT_WAIT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
 /// Whether this service may enter a namespace, as podman exec does: tried once.
 static ENTERS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
 // ---------------------------
-//   podman_problem
+//   enters
 // ---------------------------
-/// Why no dump can run inside a Podman container here, "" when one can:
-/// podman_no_namespace when the service, as root, may not enter a namespace (no
-/// CAP_SYS_ADMIN, or RestrictNamespaces: the packaged service's sandbox has both). Tried
+/// Whether this service may enter a container's namespaces: as root it may not without
+/// CAP_SYS_ADMIN, or under RestrictNamespaces (the packaged service's sandbox has both). Tried
 /// once, by entering again the network, IPC and host name namespaces this process is
 /// already in, which changes nothing. Not tried without root: podman then runs the user's
 /// own containers, in a user namespace of its own.
-pub fn podman_problem() -> &'static str {
+fn enters() -> bool {
     use nix::sched::CloneFlags;
-    let enters = *ENTERS.get_or_init(|| {
+    *ENTERS.get_or_init(|| {
         if !nix::unistd::getuid().is_root() {
             return true;
         }
@@ -59,8 +66,24 @@ pub fn podman_problem() -> &'static str {
         .all(|(name, kind)| {
             std::fs::File::open(format!("/proc/self/ns/{name}")).is_ok_and(|own| nix::sched::setns(own, kind).is_ok())
         })
-    });
-    if enters { "" } else { "podman_no_namespace" }
+    })
+}
+
+// ---------------------------
+//   podman_problem
+// ---------------------------
+/// Why no dump can run inside a Podman container here, "" when one can: podman_no_namespace when
+/// this service may not enter its namespaces and Podman has no socket to ask it at. Whether
+/// somebody answers there is looked at when ask says so: for that Podman is started.
+pub fn podman_problem(sockets: &Sockets, ask: bool) -> &'static str {
+    let asked = || {
+        if ask {
+            sockets.answers("podman")
+        } else {
+            sockets.there("podman").is_some()
+        }
+    };
+    if enters() || asked() { "" } else { "podman_no_namespace" }
 }
 
 // ---------------------------
@@ -199,6 +222,11 @@ fn dump_args(db: &Database) -> (&'static str, Vec<String>) {
     }
 }
 
+/// The variable that the dump program of a database takes its password from.
+fn password_name(db: &Database) -> &'static str {
+    if db.kind == "postgresql" { "PGPASSWORD" } else { "MYSQL_PWD" }
+}
+
 // ---------------------------
 //   command
 // ---------------------------
@@ -207,7 +235,7 @@ fn dump_args(db: &Database) -> (&'static str, Vec<String>) {
 /// environment of docker).
 pub fn command(db: &Database, password: &str, programs: &Programs) -> Result<Command, DumpError> {
     let (name, args) = dump_args(db);
-    let password_name = if db.kind == "postgresql" { "PGPASSWORD" } else { "MYSQL_PWD" };
+    let password_name = password_name(db);
     let mut env = vec![("PATH".to_string(), DUMP_PATH.to_string())];
     if !password.is_empty() {
         env.push((password_name.to_string(), password.to_string()));
@@ -269,12 +297,121 @@ pub fn command(db: &Database, password: &str, programs: &Programs) -> Result<Com
 }
 
 // ---------------------------
+//   Dump
+// ---------------------------
+/// A dump to run, one way or the other.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Dump {
+    /// With a program of this machine: the dump's own, or docker or podman.
+    Program(Command),
+    /// Inside a container, asked of its daemon.
+    Asked(Exec),
+}
+
+// ---------------------------
+//   dump
+// ---------------------------
+/// The dump of a database as it runs here: with command, or asked of the daemon of its container
+/// where that is the only way, or the one root chose (a socket named by a variable: the program
+/// would go to another one).
+pub fn dump(db: &Database, password: &str, programs: &Programs, sockets: &Sockets) -> Result<Dump, DumpError> {
+    let runtime = db.runtime.as_str();
+    let by_program = !sockets.given(runtime)
+        && match runtime {
+            "docker" => !programs.docker.is_empty(),
+            "podman" => !programs.podman.is_empty() && enters(),
+            _ => true,
+        };
+    let Some(socket) = sockets.there(runtime).filter(|_| !by_program) else {
+        return command(db, password, programs).map(Dump::Program);
+    };
+    let (name, args) = dump_args(db);
+    let password = Some(password).filter(|password| !password.is_empty());
+    Ok(Dump::Asked(Exec {
+        socket: socket.to_path_buf(),
+        container: db.container.clone(),
+        user: db.os_user.clone(),
+        args: std::iter::once(name.to_string()).chain(args).collect(),
+        env: password
+            .map(|text| (password_name(db).to_string(), text.to_string()))
+            .into_iter()
+            .collect(),
+    }))
+}
+
+// ---------------------------
 //   feed
 // ---------------------------
+/// What comes of a dump: the bytes it gave, or its error; and restic's stdin, still open.
+type Fed = Result<(u64, ChildStdin), (DumpError, ChildStdin)>;
+
 /// Run the dump and write what it gives into stdin (restic's): the bytes written. stdin is
 /// closed (restic then saves the snapshot) only when the dump exited well; on any failure it
 /// is left open and the error returned, for the caller to stop restic first.
-pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin), (DumpError, ChildStdin)> {
+pub async fn feed(dump: &Dump, stdin: ChildStdin) -> Fed {
+    match dump {
+        Dump::Program(command) => feed_program(command, stdin).await,
+        Dump::Asked(exec) => feed_asked(exec, stdin).await,
+    }
+}
+
+/// The error of a dump that ended with a code, by the last line of what it said.
+fn ended_badly(code: &str, said: &str) -> DumpError {
+    let last = said.trim().lines().last().unwrap_or_default();
+    let text = if last.is_empty() {
+        format!("the dump exited with {code}")
+    } else {
+        last.to_string()
+    };
+    DumpError::new("dump_failed", text)
+}
+
+/// The same as feed, for a dump asked of the daemon of its container.
+async fn feed_asked(exec: &Exec, mut stdin: ChildStdin) -> Fed {
+    let failed = |text: String| DumpError::new("dump_failed", text);
+    let mut running = match exec.start().await {
+        Ok(running) => running,
+        Err(text) => return Err((failed(format!("{}: {text}", exec.container)), stdin)),
+    };
+    let (mut written, mut first, mut said) = (0, Vec::new(), Vec::new());
+    loop {
+        match running.next().await {
+            Ok(Some((Output::Out, piece))) => {
+                let room = START_LIMIT.saturating_sub(first.len()).min(piece.len());
+                first.extend_from_slice(&piece[..room]);
+                if let Err(err) = stdin.write_all(&piece).await {
+                    return Err((failed(format!("restic stopped reading: {err}")), stdin));
+                }
+                written += piece.len() as u64;
+            }
+            // The last of it is why it failed.
+            Ok(Some((Output::Err, piece))) => {
+                said.extend_from_slice(&piece);
+                said.drain(..said.len().saturating_sub(ERROR_LIMIT));
+            }
+            Ok(None) => break,
+            Err(text) => return Err((failed(format!("cannot read the dump: {text}")), stdin)),
+        }
+    }
+    match running.exit_code().await {
+        Ok(0) => {
+            let _ = stdin.flush().await;
+            Ok((written, stdin))
+        }
+        Ok(code) => {
+            let told = if said.is_empty() && NOT_STARTED.contains(&code) {
+                first
+            } else {
+                said
+            };
+            Err((ended_badly(&format!("code {code}"), &String::from_utf8_lossy(&told)), stdin))
+        }
+        Err(text) => Err((failed(format!("nobody knows how the dump ended: {text}")), stdin)),
+    }
+}
+
+/// The same as feed, for a dump that a program of this machine makes.
+async fn feed_program(dump: &Command, stdin: ChildStdin) -> Fed {
     let mut stdin = stdin;
     let spawned = tokio::process::Command::new(&dump.program)
         .args(&dump.args)
@@ -331,7 +468,6 @@ pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin)
         errors.abort();
         String::new()
     };
-    let last = said.trim().lines().last().unwrap_or_default().to_string();
     match status {
         Ok(Ok(status)) if status.success() => {
             let _ = stdin.flush().await;
@@ -339,12 +475,7 @@ pub async fn feed(dump: &Command, stdin: ChildStdin) -> Result<(u64, ChildStdin)
         }
         Ok(Ok(status)) => {
             let code = status.code().map_or_else(|| "a signal".to_string(), |c| format!("code {c}"));
-            let text = if last.is_empty() {
-                format!("the dump exited with {code}")
-            } else {
-                last
-            };
-            Err((DumpError::new("dump_failed", text), stdin))
+            Err((ended_badly(&code, &said), stdin))
         }
         _ => Err((DumpError::new("dump_failed", "the dump did not end"), stdin)),
     }
@@ -491,21 +622,148 @@ pub(crate) mod tests {
     }
 
     /// A shell running script, as a dump.
-    fn shell(script: &str) -> Command {
-        Command {
+    fn shell(script: &str) -> Dump {
+        Dump::Program(Command {
             program: "/bin/sh".into(),
             args: vec!["-c".into(), script.into()],
             env: vec![("PATH".into(), DUMP_PATH.into()), ("PGPASSWORD".into(), "pw".into())],
-        }
+        })
     }
 
     /// Without root nothing is tried: podman runs the user's own containers.
     #[test]
     fn podman_is_tried_as_root_only() {
+        let none = Sockets::default();
         if !nix::unistd::getuid().is_root() {
-            assert_eq!(podman_problem(), "");
+            assert_eq!(podman_problem(&none, true), "");
         }
-        assert_eq!(podman_problem(), podman_problem());
+        assert_eq!(podman_problem(&none, false), podman_problem(&none, true));
+    }
+
+    /// Where a dump in a container goes: with the program that is there, else to the socket.
+    #[test]
+    fn asked_of_the_daemon_where_no_program_can() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = dir.path().join("d.sock");
+        let _listens = std::os::unix::net::UnixListener::bind(&at).unwrap();
+        let usual = Sockets::of(&[("docker", &at), ("podman", &at)]);
+        let inside = db("postgresql", |d| {
+            d.runtime = "docker".into();
+            d.container = "db-1".into();
+            d.user = "cloud".into();
+        });
+        // Docker's own program goes on as it did.
+        let with = dump(&inside, "pw", &programs(), &usual).unwrap();
+        assert_eq!(with, Dump::Program(command(&inside, "pw", &programs()).unwrap()));
+        // The image of QuickRest has no program, and a socket when it is given one.
+        let none = Programs::default();
+        let asked = |user: &str, env: Vec<(String, String)>| {
+            Dump::Asked(Exec {
+                socket: at.clone(),
+                container: "db-1".into(),
+                user: user.into(),
+                args: ["pg_dumpall", "--username=cloud", "--no-password"].map(String::from).to_vec(),
+                env,
+            })
+        };
+        assert_eq!(dump(&inside, "", &none, &usual).unwrap(), asked("", Vec::new()));
+        let mut as_user = inside.clone();
+        as_user.os_user = "postgres".into();
+        assert_eq!(
+            dump(&as_user, "pw", &none, &usual).unwrap(),
+            asked("postgres", vec![("PGPASSWORD".into(), "pw".into())])
+        );
+        // Without either: the program is missing, as it was; so for a socket that is not there.
+        let missing = |sockets: &Sockets| dump(&inside, "", &none, sockets).unwrap_err().code;
+        assert_eq!(missing(&Sockets::default()), "dump_program_missing");
+        assert_eq!(
+            missing(&Sockets::of(&[("docker", &dir.path().join("none"))])),
+            "dump_program_missing"
+        );
+        // A socket that root named is the one to ask: the program would ask another.
+        let env = [("DOCKER_SOCKET".to_string(), at.to_string_lossy().into_owned())]
+            .into_iter()
+            .collect();
+        let named = Sockets::from_env(&env).unwrap();
+        assert_eq!(dump(&inside, "", &programs(), &named).unwrap(), asked("", Vec::new()));
+        // A dump on this machine asks nobody.
+        let here = db("postgresql", |_| {});
+        assert!(matches!(dump(&here, "", &programs(), &named), Ok(Dump::Program(_))));
+    }
+
+    #[tokio::test]
+    async fn feeds_restic_from_a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = crate::containers::daemon::tests::Fake::start(dir.path(), "d.sock", serde_json::json!([]));
+        let exec = |container: &str| {
+            Dump::Asked(Exec {
+                socket: fake.socket.clone(),
+                container: container.into(),
+                user: String::new(),
+                args: vec!["pg_dumpall".into()],
+                env: Vec::new(),
+            })
+        };
+        fake.set(|answers| answers.output = vec![(1, b"CREATE ROLE a;\n".to_vec()), (2, b"a warning\n".to_vec())]);
+        let (stdin, read, _cat) = pipe();
+        let (written, stdin) = feed(&exec("db-1"), stdin).await.unwrap();
+        drop(stdin);
+        assert_eq!((written, read.await.unwrap()), (15, b"CREATE ROLE a;\n".to_vec()));
+        // Its last words when it fails; its code when it says nothing; the daemon's words, that come
+        // with the dump, when it could not even start.
+        for (output, code, error) in [
+            (
+                vec![(1, &b"part"[..]), (2, b"a warning\nFATAL: no such role\n")],
+                1,
+                "FATAL: no such role",
+            ),
+            (vec![(1, b"part")], 3, "the dump exited with code 3"),
+            (
+                vec![(1, b"exec: pg_dumpall: not found\n")],
+                126,
+                "exec: pg_dumpall: not found",
+            ),
+        ] {
+            fake.set(|answers| {
+                answers.output = output.iter().map(|(kind, text)| (*kind, text.to_vec())).collect();
+                answers.code = code;
+            });
+            let (stdin, _read, _cat) = pipe();
+            assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, error);
+        }
+        // One that warns more than is kept: its last words all the same.
+        let noise = "WARNING: skipped\n".repeat(4000).into_bytes();
+        fake.set(|answers| {
+            answers.output = vec![(2, noise), (2, b"FATAL: the end\n".to_vec())];
+            answers.code = 1;
+        });
+        let (stdin, _read, _cat) = pipe();
+        assert_eq!(feed(&exec("db-1"), stdin).await.unwrap_err().0.text, "FATAL: the end");
+        // Cut before its end, with what it gave until then: no dump.
+        fake.set(|answers| {
+            answers.output = vec![(1, vec![b'x'; 1000])];
+            answers.code = 0;
+            answers.cut = Some(500);
+        });
+        let (stdin, _read, _cat) = pipe();
+        let cut = feed(&exec("db-1"), stdin).await.unwrap_err().0;
+        assert_eq!(
+            (cut.code, cut.text.as_str()),
+            ("dump_failed", "cannot read the dump: the connection was cut")
+        );
+        // A container that does not run, and restic that stops reading.
+        let (stdin, _read, _cat) = pipe();
+        let stopped = feed(&exec("stopped"), stdin).await.unwrap_err().0.text;
+        assert_eq!(stopped, "stopped: container stopped is not running");
+        fake.set(|answers| {
+            answers.output = vec![(1, vec![b'x'; 4_000_000])];
+            answers.cut = None;
+        });
+        let (stdin, read, mut cat) = pipe();
+        cat.kill().await.unwrap();
+        drop(read);
+        let (err, _stdin) = feed(&exec("db-1"), stdin).await.unwrap_err();
+        assert!(err.text.contains("restic stopped reading"), "{}", err.text);
     }
 
     #[tokio::test]
@@ -555,11 +813,11 @@ pub(crate) mod tests {
         assert!(err.text.contains("a signal"), "{}", err.text);
         // A program that is not there.
         let (stdin, _read, _cat) = pipe();
-        let missing = Command {
+        let missing = Dump::Program(Command {
             program: "/nonexistent/pg_dump".into(),
             args: Vec::new(),
             env: Vec::new(),
-        };
+        });
         assert!(feed(&missing, stdin).await.unwrap_err().0.text.contains("cannot run"));
         // restic stopped reading: the dump is stopped.
         let (stdin, read, mut cat) = pipe();

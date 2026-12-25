@@ -1082,7 +1082,7 @@ impl Store {
         // A dump inside a Podman container needs what the service's sandbox may forbid: said
         // now, not at the first backup.
         if plan.as_ref().is_some_and(|p| p.database.runtime == "podman") {
-            let problem = crate::dbdump::podman_problem();
+            let problem = crate::dbdump::podman_problem(&self.sockets(), true);
             if !problem.is_empty() {
                 problems.push(Problem::new("database.runtime", problem, Value::Null));
             }

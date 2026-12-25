@@ -650,7 +650,7 @@
   "error.pin_replica_failed": "Done here, but not in every copy of the plan: do it there too once the copy can be reached.",
   "error.plan_invalid": "The plan is no longer valid.",
   "error.plan_unknown": "Unknown plan.",
-  "error.podman_no_namespace": "This install cannot run a dump inside a Podman container: the service may not enter the container's namespaces (its sandbox does not allow it). Reach the database through its port or socket with “On this machine” instead; the README says more, under “Databases in containers”.",
+  "error.podman_no_namespace": "This install cannot run a dump inside a Podman container: Podman does not listen, and the service may not enter the container by itself (its sandbox does not allow it). Open Podman's socket, root's alone: systemctl enable --now podman.socket.",
   "error.preview_busy": "Another preview is running: try again in a moment.",
   "error.range_invalid": "The range of time is not valid.",
   "error.rclone_failed": "Rclone failed.",

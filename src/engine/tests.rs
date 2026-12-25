@@ -203,6 +203,61 @@ async fn looks_after_the_containers_of_a_plan() {
     assert!(!fake.socket.exists());
 }
 
+/// The dump of a database asked of the daemon of its container, where there is no program for it.
+#[tokio::test]
+async fn backs_up_a_dump_asked_of_a_container() {
+    use crate::containers::Sockets;
+    use crate::containers::daemon::tests::Fake;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let fake = Fake::start(dir.path(), "podman.sock", json!([]));
+    fake.set(|answers| answers.output = vec![(1, b"CREATE ROLE wiki;\n".to_vec())]);
+    engine.store.set_dump_programs(crate::dbdump::Programs::default());
+    engine.store.set_sockets(Sockets::of(&[("podman", &fake.socket)]));
+    let disk = engine.store.config().storages[0].id.clone();
+    let database = json!({"database": {"kind": "postgresql", "runtime": "podman", "container": "wiki-db", "user": "wiki"}, "db_password": "db-pw-123", "retries": 0});
+    let plan = crate::store::tests::plan_on(&engine.store, dir.path(), &disk, "db", database).await;
+    let target = engine
+        .store
+        .target(engine.store.config().repo(&plan.id).unwrap(), None)
+        .unwrap();
+    let init = ["init".to_string()];
+    let made = engine
+        .restic
+        .run(&target, &init, None, None, None, false, &CancellationToken::new())
+        .await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    let op = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    let stored = || {
+        let snapshots = std::fs::read_dir(dir.path().join("repos/disk/db/data")).unwrap();
+        snapshots
+            .filter_map(|entry| std::fs::read(entry.unwrap().path().join("postgresql-wiki-db-all-databases.sql")).ok())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(stored(), [b"CREATE ROLE wiki;\n"]);
+    // One that fails half-way, once restic reads it: nothing saved, and no password in its error.
+    fake.set(|answers| {
+        answers.output = vec![
+            (1, vec![b'x'; 300_000]),
+            (2, b"FATAL: no pg_hba.conf entry (db-pw-123)\n".to_vec()),
+        ];
+        answers.code = 1;
+    });
+    let op = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await;
+    let told = op.with_log();
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(FAILED), &json!("dump_failed"))
+    );
+    assert!(
+        told["error"].as_str().unwrap().starts_with("FATAL: no pg_hba.conf entry"),
+        "{told}"
+    );
+    assert!(!told.to_string().contains("db-pw-123"), "{told}");
+    assert_eq!(stored().len(), 1);
+}
+
 /// A plan of a database streams its dump into the repository as one file, with the
 /// password in the dump's environment only; a dump that fails saves nothing.
 #[tokio::test]

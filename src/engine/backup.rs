@@ -414,7 +414,7 @@ impl Engine {
         let db = &plan.database;
         let password = self.store.vault().db_password(&plan.id).to_string();
         let redact = Redactor::new(vec![password.clone()]);
-        let dump = crate::dbdump::command(db, &password, &self.store.dump_programs())
+        let dump = crate::dbdump::dump(db, &password, &self.store.dump_programs(), &self.store.sockets())
             .map_err(|err| OpError::failed(err.code, &err.text))?;
         let what = if db.name.is_empty() {
             "every database".to_string()

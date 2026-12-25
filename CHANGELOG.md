@@ -6,6 +6,7 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 
 ### Added
 
+- A database in a Podman container can be dumped by the packaged service, which refused such a plan: with Podman's socket open (`systemctl enable --now podman.socket`) the dump is asked there. So can one in Docker by QuickRest in a container, once it is given Docker's socket. See [In a container](docs/guide/databases-snapshots-hooks.md#in-a-container).
 - `GET /api/v1/containers` tells the containers of the machine, and the `containers` of a plan whose folders its `paths` are. `DOCKER_SOCKET` and `PODMAN_SOCKET` say where Docker and Podman are asked, or that they are not. See [API](docs/reference/api.md#containers).
 - `quickrest pause PLAN` and `quickrest resume PLAN` stop a plan's schedule and let it run again, from a terminal or a script. So does the API: `POST /api/v1/plans/{plan}/pause` and `/resume`.
 - `quickrest config apply` has the service apply the configuration as code now, waits for the end and says what came of it, a storage that does not answer included: `systemctl reload quickrest` says nothing, also when the file is refused. Where `CONFIG_AS_CODE` names no file, `quickrest config apply FILE` applies one once, to make or change plans and storages from a terminal; the page may change them after. See [Command line](docs/reference/cli.md#quickrest-config-apply-file).
