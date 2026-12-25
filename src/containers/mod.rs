@@ -552,7 +552,9 @@ impl Raw {
         let listed = |name: &str| label(name).split(',').map(str::to_string).collect::<Vec<_>>();
         let mut recipe = listed("com.docker.compose.project.config_files");
         recipe.extend(listed("com.docker.compose.project.environment_file"));
-        recipe.push(format!("{folder}/.env"));
+        if !folder.is_empty() {
+            recipe.push(format!("{folder}/.env"));
+        }
         // Docker gives them in no order, another one each time: the volumes first, that have a name.
         let mounts = told["Mounts"].as_array().into_iter().flatten().take(MAX_FOLDERS);
         let mut mounts: Vec<Mounted> = mounts.filter_map(Mounted::read).collect();
@@ -1497,6 +1499,16 @@ pub(crate) mod tests {
                 ("", "wiki"),
             ]
         );
+    }
+
+    /// Only what was made with compose has files it was made from.
+    #[test]
+    fn made_from_nothing() {
+        let raw = Raw::read("docker", &told('a', "wiki", "wiki", "", &[])).unwrap();
+        assert_eq!(raw.recipe, Vec::<String>::new());
+        let mut own = told('a', "wiki", "wiki", "cloud", &[]);
+        own["Labels"]["com.docker.compose.project.working_dir"] = json!("/srv/cloud");
+        assert_eq!(Raw::read("docker", &own).unwrap().recipe, ["/srv/cloud/.env"]);
     }
 
     /// The kind of database that an image seems to be, with nothing told of where it keeps it.
