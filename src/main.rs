@@ -85,10 +85,19 @@ async fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
-            eprintln!("quickrest: {err}");
+            eprintln!("quickrest: {}", shown(&err));
             ExitCode::FAILURE
         }
     }
+}
+
+// ---------------------------
+//   shown
+// ---------------------------
+/// Text as a terminal may show it, line by line: the name of a file, and what is in it, may hold
+/// what would move it.
+fn shown(text: &str) -> String {
+    text.lines().map(cli::clean).collect::<Vec<_>>().join("\n")
 }
 
 // ---------------------------
@@ -169,13 +178,14 @@ async fn config_check(env: &Env, file: &str) -> Result<(), String> {
     if told.is_empty() && problems.is_empty() {
         told.push(format!("{file}: no change"));
     }
-    told.push(String::new());
-    print_all(&told.join("\n"))?;
+    if !told.is_empty() {
+        print_all(&format!("{}\n", shown(&told.join("\n"))))?;
+    }
     if problems.is_empty() {
         return Ok(());
     }
     for problem in &problems {
-        eprintln!("{problem}");
+        eprintln!("{}", shown(problem));
     }
     let many = if problems.len() == 1 { "" } else { "s" };
     Err(format!("{file}: {} problem{many}", problems.len()))
