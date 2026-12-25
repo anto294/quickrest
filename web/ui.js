@@ -642,7 +642,7 @@ function setDensity(density) {
 // shows as a card of "name: value" lines (style.css).
 function labelCells(root) {
   for (const table of root.querySelectorAll("table.list")) {
-    const heads = [...table.querySelectorAll("thead th")].map((th) => th.textContent.trim());
+    const heads = [...table.querySelectorAll("thead th")].map((th) => (th.querySelector(".visually-hidden") ? "" : th.textContent.trim()));
     for (const row of table.querySelectorAll("tbody tr")) {
       [...row.children].forEach((cell, i) => {
         if (heads[i] && !cell.dataset.label) cell.dataset.label = heads[i];
@@ -993,10 +993,17 @@ function card(title, actions, ...content) {
     ...content);
 }
 
+// The head of a column of a table. One of buttons, or of boxes to tick, shows none: what it is
+// (key) is said to a screen reader alone.
+function headCell(text, key = "table.actions", cls = null) {
+  return el("th", { class: cls }, text || el("span", { class: "visually-hidden", text: t(key) }));
+}
+
 // A long table in a box of its own height: its header stays on top while its rows scroll,
 // with a shade under it once they did.
 function stickyHead(table) {
-  const box = el("div", { class: "table-scroll long" }, table);
+  // Scrolled with the keyboard too: it is stopped at, by the name of the page.
+  const box = el("div", { class: "table-scroll long", tabindex: "0", role: "region", "aria-labelledby": "title" }, table);
   box.addEventListener("scroll", () => box.classList.toggle("scrolled", box.scrollTop > 0), { passive: true });
   return box;
 }

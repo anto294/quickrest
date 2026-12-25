@@ -323,7 +323,7 @@ async function snapshotsPane(pane, plan) {
     // The snapshots of the page shown.
     const onPage = () => newest.slice(place.first, place.first + savedPageSize());
     const table = () => el("table", { class: "list" },
-      el("thead", {}, el("tr", {}, choosing ? el("th") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => el("th", { text: h })))),
+      el("thead", {}, el("tr", {}, choosing ? headCell("", "table.choose") : null, [t("snapshot.time"), t("snapshot.id"), t("snapshot.changes"), t("snapshot.added"), t("snapshot.size"), ""].map((h) => headCell(h)))),
       el("tbody", {}, onPage().map((snap) => {
         const s = snap.summary || {};
         const box = el("input", { type: "checkbox", "aria-label": snap.short_id, onchange: (e) => {

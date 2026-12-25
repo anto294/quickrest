@@ -208,6 +208,32 @@ test("no page runs out of the screen", async ({ page }) => {
   }
 });
 
+/** What somebody who does not see the page is told only the kind of: a button, a field, the head of a
+ * column with no name; and the titles that come after one more than a level above them. */
+async function nameless(page) {
+  const tree = await page.locator("body").ariaSnapshot();
+  const kinds = /^(button|link|textbox|searchbox|combobox|listbox|checkbox|radio|switch|spinbutton|slider|progressbar|tab|menuitem|dialog|region|columnheader)(?=:| \[|$)/;
+  const without = tree.split("\n").map((line) => line.trim().replace(/^- /, "")).filter((line) => kinds.test(line));
+  const skipped = await page.evaluate(() => {
+    const titles = [...document.querySelectorAll("h1, h2, h3, h4, h5, h6")].filter((node) => node.checkVisibility()).map((node) => [Number(node.tagName[1]), node.textContent]);
+    return titles.filter(([level], at) => at && level > titles[at - 1][0] + 1).map(([level, text]) => `h${level} "${text}"`);
+  });
+  return [...without, ...skipped];
+}
+
+test("everything one can press, fill in or read by columns has a name, on every page", async ({ page }) => {
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  await openPlan(page);
+  const plan = new URL(page.url()).hash.replace("#/", "");
+  for (const [turn, name] of [...PAGES, plan, `${plan}/runs`, "activity/calendar", "activity/log", "settings/general", "settings/system", "settings/people", "settings/access", "plans/import"].entries()) {
+    await page.goto(`/?page=${turn}#/${name}`, { waitUntil: "networkidle" });
+    await expect(page.locator("#view > *").first()).toBeVisible();
+    await expect(page.locator("#view .skeleton")).toHaveCount(0);
+    expect(await nameless(page), `#/${name}`).toEqual([]);
+  }
+});
+
 test("the dates under a chart do not run into each other", async ({ page }) => {
   await logIn(page);
   await page.goto("/#/plans");
@@ -3262,9 +3288,13 @@ function faintWords(page, root) {
       const text = words.currentNode.textContent.trim();
       const node = words.currentNode.parentElement;
       if (!text || !node.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true }) || node.closest(":disabled, [aria-disabled=true]")) continue;
-      let behind = node;
-      while (behind.parentElement && color(getComputedStyle(behind).backgroundColor)[3] < 255) behind = behind.parentElement;
-      const ground = color(getComputedStyle(behind).backgroundColor);
+      // What is behind it, down to the first that lets nothing through: a tint is one more layer.
+      const layers = [];
+      for (let up = node; up; up = up.parentElement) {
+        layers.push(color(getComputedStyle(up).backgroundColor));
+        if (layers.at(-1)[3] === 255) break;
+      }
+      const ground = layers.reduceRight((under, [r, g, b, a]) => [r, g, b].map((value, i) => (value * a) / 255 + under[i] * (1 - a / 255)), [255, 255, 255]);
       let whole = 1;
       for (let up = node; up !== box; up = up.parentElement) whole *= Number(getComputedStyle(up).opacity);
       const ink = color(getComputedStyle(node).color).map((value, i) => value * whole + ground[i] * (1 - whole));

@@ -617,7 +617,7 @@ function updateAlerts() {
   if (!list.length) {
     // Only messages: a plain bell, without a count.
     bell.title = t("alerts.recent");
-    bell.setAttribute("aria-label", t("alerts.recent"));
+    for (const node of [bell, popover]) node.setAttribute("aria-label", t("alerts.recent"));
     if (bell.hidden && !drawing && popover.matches(":popover-open")) popover.hidePopover();
     return;
   }
@@ -625,7 +625,7 @@ function updateAlerts() {
   bell.classList.add(worst);
   const label = t("alerts.count", { count: list.length });
   bell.title = label;
-  bell.setAttribute("aria-label", label);
+  for (const node of [bell, popover]) node.setAttribute("aria-label", label);
   const seen = seenAlerts();
   const fresh = list.map((n) => n.textContent).filter((text) => !seen.has(text));
   if (fresh.length) {
@@ -690,7 +690,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   pageAfterLogin();
   await loadI18n();
   applyIcons(document);
-  for (const [id, label] of [["menu", "nav.menu"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
+  for (const [id, label] of [["menu", "nav.menu"], ["search-button", "palette.button"], ["panel-close", "action.close"], ["dialog-close", "action.close"], ["logout", "action.logout"]]) {
     const node = document.getElementById(id);
     node.title = t(label);
     node.setAttribute("aria-label", t(label));

@@ -199,7 +199,7 @@ async function calendarPane(pane) {
     };
     clear(head).append(
       iconButton("arrow_left", t("calendar.previous"), () => step(-1), "ghost"),
-      el("h3", { text: first.toLocaleDateString(I18N.locale, { month: "long", year: "numeric" }) }),
+      el("h2", { text: first.toLocaleDateString(I18N.locale, { month: "long", year: "numeric" }) }),
       iconButton("arrow_right", t("calendar.next"), () => step(1), "ghost"),
       button(t("calendar.today"), () => {
         const now = new Date();

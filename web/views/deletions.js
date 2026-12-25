@@ -66,7 +66,7 @@ function deletionsTable(list, done) {
     ? button(t("action.keep"), () => keepDeletions([d.id], done), "secondary small", "shield")
     : null;
   return el("div", { class: "table-scroll" }, el("table", { class: "list" },
-    el("thead", {}, el("tr", {}, [t("deletions.where"), t("snapshot.id"), t("deletions.by"), t("deletions.state"), ""].map((h) => el("th", { text: h })))),
+    el("thead", {}, el("tr", {}, [t("deletions.where"), t("snapshot.id"), t("deletions.by"), t("deletions.state"), ""].map((h) => headCell(h)))),
     el("tbody", {}, list.map((d) => el("tr", {},
       el("td", { text: deletionWhere(d) }),
       el("td", { class: "mono", text: d.snapshot.slice(0, 8) }),
