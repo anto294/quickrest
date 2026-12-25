@@ -556,8 +556,9 @@ function confirmDialog(title, text, confirmLabel, danger = false) {
   });
 }
 
-// Open the side panel with a title and a body; onclose runs when it closes. wide: with room for
-// two columns, where the screen has it.
+// Open the side panel with a title and a body; onclose(goes) runs when it closes: goes is true when
+// one leaves for another page, which has an address of its own. wide: with room for two columns,
+// where the screen has it.
 function openPanel(title, body, onclose, wide = false) {
   const panel = document.getElementById("panel");
   panel.classList.toggle("wide", wide);
@@ -572,8 +573,8 @@ function openPanel(title, body, onclose, wide = false) {
   panel.querySelector("#panel-close").focus();
 }
 
-// Close the side panel.
-function closePanel() {
+// Close the side panel; goes: true when one leaves for another page.
+function closePanel(goes) {
   const panel = document.getElementById("panel");
   if (panel.hidden) return;
   panel.classList.remove("open");
@@ -586,7 +587,8 @@ function closePanel() {
   panel.opener = null;
   const done = panel.onclose;
   panel.onclose = null;
-  if (done) done();
+  // As the handler of a button it is given the press.
+  if (done) done(goes === true);
   redrawIfStale();
 }
 
@@ -604,9 +606,9 @@ function panelDirty() {
 
 // Close the side panel as a person asks to (its close button, Escape, Cancel, another page):
 // with changes not saved, once they confirm to lose them. Whether it closed.
-async function leavePanel() {
+async function leavePanel(goes) {
   if (panelDirty() && !(await confirmDialog(t("panel.discard_title"), t("panel.discard_text"), t("action.discard"), true))) return false;
-  closePanel();
+  closePanel(goes);
   return true;
 }
 

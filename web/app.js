@@ -755,15 +755,30 @@ document.addEventListener("DOMContentLoaded", async () => {
     await api("POST", "/api/v1/logout");
     location.href = "/login";
   });
+  // How many times one went to another page, and the address one was at while it is asked whether
+  // the changes there may be lost.
+  let turns = 0;
+  let from = null;
   window.addEventListener("hashchange", async (event) => {
-    // Going to another page with changes not saved: asked first; kept, the address goes back.
+    const mine = (turns += 1);
+    const to = new URL(event.newURL).hash;
     if (panelDirty() || viewDirty()) {
-      const to = location.hash;
-      history.replaceState(null, "", new URL(event.oldURL).hash);
-      if (!(await leavePanel()) || !(await leaveView())) return;
+      // Going to another page with changes not saved: asked first; kept, the address goes back.
+      from ??= new URL(event.oldURL).hash;
+      history.replaceState(null, "", from);
+      const may = (await leavePanel(true)) && (await leaveView());
+      // Another page was chosen meanwhile: it is that one's to open, or to ask.
+      if (mine !== turns) return;
+      from = null;
+      if (!may) return;
       history.pushState(null, "", to);
+    } else {
+      from = null;
+      // The page one leaves may have written its own address over this one in the meantime (a
+      // section of the settings, once the changes in another were given up).
+      if (location.hash !== to) history.replaceState(null, "", to);
     }
-    closePanel();
+    closePanel(true);
     // Another page, or another plan, starts at its top; a tab of the same one keeps the place.
     const fresh = pageOf(new URL(event.oldURL).hash) !== pageOf(location.hash);
     const before = drawn;

@@ -1127,6 +1127,15 @@ test("from the panel of a new storage one goes where one chose to, and back", as
     await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
     await expect(page).toHaveURL(/#\/activity$/);
   }
+  // So it is once what was written in it is given up.
+  await open();
+  await panel.getByRole("button", { name: /^Local folder/ }).first().click();
+  await panel.getByLabel("Name", { exact: true }).fill("Attic");
+  await page.evaluate(() => (location.hash = "#/activity"));
+  await page.getByRole("dialog", { name: "Discard the changes?" }).getByRole("button", { name: "Discard" }).click();
+  await expect(panel).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+  await expect(page).toHaveURL(/#\/activity$/);
 });
 
 test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
@@ -2463,6 +2472,58 @@ test("changes given up are not asked about again while the next page is still to
   await openPart(view, "What");
   await view.getByLabel("What to back up").fill("/home");
   await leaveHalfWritten(page, "/#/plans");
+});
+
+test("the last page one chose opens, however soon after another, with changes to give up", async ({ page }) => {
+  await logIn(page);
+  const written = async () => {
+    await page.goto("/#/plans/new");
+    await openPart(page.locator("#view"), "What");
+    await page.getByLabel("What to back up").fill("/home");
+  };
+  /** Give up the changes as long as it is asked, and see which page opens. */
+  const opens = async (name, address) => {
+    await expect(async () => {
+      await page.evaluate(() => /** @type {any} */ (document.querySelector("#dialog[open] .danger"))?.click());
+      await expect(page.getByRole("heading", { name, level: 1 })).toBeVisible({ timeout: 300 });
+    }).toPass();
+    await expect(page.locator("#dialog")).toBeHidden();
+    await expect(page).toHaveURL(new RegExp(`#/${address}$`));
+  };
+  // Two in the same moment.
+  await written();
+  await page.evaluate(() => ["#/activity", "#/storages"].forEach((to) => (location.hash = to)));
+  await opens("Storages", "storages");
+  // One in the moment the changes to go to another are given up.
+  await written();
+  await page.evaluate(() => (location.hash = "#/activity"));
+  await expect(page.getByRole("dialog", { name: "Discard the changes?" })).toBeVisible();
+  await page.evaluate(() => {
+    /** @type {any} */ (document.querySelector("#dialog .danger")).click();
+    location.hash = "#/report";
+  });
+  await opens("Report", "report");
+  // So it is where a part of the page has an address of its own: a section of the settings, asked
+  // for before the changes in another are given up, and written over the page's after.
+  for (const first of ["the page", "the answer"]) {
+    await page.goto("/#/settings/notifications");
+    await page.locator('[data-field="notify_url"] input').fill("https://ntfy.sh/made-up");
+    await page.evaluate((order) => {
+      const press = (one) => /** @type {any} */ (document.querySelector(one)).click();
+      press('.settings-item[data-key="general"]');
+      if (order === "the answer") press("#dialog .danger");
+      location.hash = "#/storages";
+      if (order === "the page") press("#dialog .danger");
+    }, first);
+    await opens("Storages", "storages");
+  }
+  // Kept, one stays where one was, whichever was asked for last.
+  await written();
+  await page.evaluate(() => ["#/activity", "#/storages"].forEach((to) => (location.hash = to)));
+  await page.getByRole("dialog", { name: "Discard the changes?" }).getByRole("button", { name: "Cancel" }).click();
+  await expect(page.locator("#dialog")).toBeHidden();
+  await expect(page).toHaveURL(/#\/plans\/new$/);
+  await expect(page.getByLabel("What to back up")).toHaveValue("/home");
 });
 
 test("the folder of a copy follows the name of a new plan, as that of the plan does", async ({ page }) => {
