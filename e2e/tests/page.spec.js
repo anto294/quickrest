@@ -120,7 +120,7 @@ async function twoStatuses(page) {
 async function holdPages(page) {
   await page.evaluate(() => {
     const held = Object.assign(window, { held: [] }).held;
-    document.startViewTransition = (draw) => held.push(draw);
+    document.startViewTransition = (draw) => /** @type {any} */ ({ ready: Promise.resolve(held.push(draw)) });
   });
   return {
     count: () => page.evaluate(() => /** @type {any} */ (window).held.length),
@@ -178,8 +178,22 @@ async function openPlan(page) {
   await expect(page.getByRole("heading", { name: "Documents", level: 1 })).toBeVisible();
 }
 
+/** What went wrong in the scripts of the page during a test: nothing may. */
+let wrong = [];
+test.beforeEach(({ page }) => {
+  wrong = [];
+  page.on("pageerror", (error) => wrong.push(String(error)));
+});
 test.afterEach(async ({ page }) => {
   expect(await placeholders(page), "texts whose values were not given").toEqual([]);
+  expect(wrong, "errors of the page's scripts").toEqual([]);
+});
+
+test("one goes from page to page faster than they fade in, and nothing goes wrong", async ({ page }) => {
+  await logIn(page);
+  await page.evaluate(() => ["plans", "storages", "activity", "report", "settings", "plans"].forEach((name) => (location.hash = `#/${name}`)));
+  await expect(page.getByRole("heading", { name: "Plans", level: 1 })).toBeVisible();
+  await expect(page.locator("#view > .view-page")).toHaveCount(1);
 });
 
 test("no page runs out of the screen", async ({ page }) => {

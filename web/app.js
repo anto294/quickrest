@@ -466,10 +466,12 @@ const FADE_WAIT_MS = 80;
 function crossFade(draw) {
   if (!document.startViewTransition || document.hidden) return draw();
   let done;
-  document.startViewTransition(() => {
+  const fade = document.startViewTransition(() => {
     done = draw();
     return Promise.race([done, new Promise((resolve) => setTimeout(resolve, FADE_WAIT_MS))]);
   });
+  // Cut short by the next one, or by a window that changes size: the page is drawn all the same.
+  fade.ready.catch(() => {});
   return done;
 }
 
