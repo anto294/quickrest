@@ -490,6 +490,12 @@ impl Watch {
         ground::told_by_path(&self.paths, Path::new(folder))
     }
 
+    /// Where the filesystem of a folder begins, going up from it (ground::filesystem_of).
+    pub fn filesystem(&self, folder: &str) -> String {
+        let top = ground::filesystem_of(&self.paths, Path::new(folder));
+        top.to_string_lossy().into_owned()
+    }
+
     /// Whether a storage is off this machine. Neither its folder nor the network is looked at.
     pub fn offsite(&self, storage: &Storage) -> bool {
         ground::offsite(&self.paths, storage)

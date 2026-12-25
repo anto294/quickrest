@@ -3136,6 +3136,42 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
   });
 });
 
+test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
+  // The volumes are on a disk of their own; one folder of a saved plan is a link, another leads elsewhere.
+  await someContainers(page, (told) => {
+    for (const { folders } of told.containers) for (const folder of folders) folder.filesystem = folder.path.startsWith("/srv/volumes/") ? "/srv/volumes" : "/";
+    told.leads = { "/srv/link": "", "/srv/apps": "/srv/volumes" };
+  });
+  await logIn(page);
+  await page.goto("/#/plans/new");
+  const view = page.locator("#view");
+  const paths = view.getByLabel("What to back up");
+  await paths.fill("/srv");
+  await view.getByRole("radio", { name: "Containers", exact: true }).click();
+  await view.getByRole("checkbox", { name: /^wiki / }).check();
+  const row = view.locator(".container-row", { has: page.getByText("wiki", { exact: true }) });
+  const loose = row.locator(".container-loose");
+  const volume = row.getByRole("button", { name: "unnamed volume (/inside)" });
+  // Under a folder of the plan: nothing more to take, until the plan stays on one disk.
+  await expect(paths).toHaveValue("/srv");
+  await expect(loose).toBeHidden();
+  await page.locator("summary", { hasText: "Filters" }).click();
+  await view.getByText("Stay on the same disk", { exact: true }).click();
+  await expect(loose).toContainText("Not backed up: /srv/volumes/abc/_data");
+  await expect(volume).toHaveAttribute("aria-pressed", "false");
+  expect(await overflows(page)).toEqual([]);
+  await loose.getByRole("button", { name: "Back it up too" }).click();
+  await expect(paths).toHaveValue("/srv\n/srv/volumes/abc/_data");
+  await expect(loose).toBeHidden();
+  await expect(volume).toHaveAttribute("aria-pressed", "true");
+  // From the top of its disk it gets there; a link gets nowhere, one halfway where it leads.
+  for (const [written, told] of [["/srv/volumes", true], ["/srv/link", false], ["/srv/apps", true]]) {
+    await paths.fill(`${written}\n/srv/shop/config`);
+    if (told) await expect(loose).toBeHidden();
+    else await expect(loose).toContainText("Not backed up: /srv/volumes/abc/_data");
+  }
+});
+
 test("the database of a container is backed up by its dump, filled in by itself", async ({ page }) => {
   await someContainers(page);
   await logIn(page);

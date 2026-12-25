@@ -138,7 +138,7 @@ their repositories' snapshots and operations, and nothing else.
 #### Containers
 
 `GET /api/v1/containers` asks Docker and Podman, and answers
-`{"inside", "runtimes", "containers", "uncovered"}`:
+`{"inside", "runtimes", "containers", "uncovered", "leads"}`:
 
 - `inside`: whether QuickRest runs in a container itself, and sees only the folders it was given;
 - `runtimes`: for `docker` and `podman`, `{"state", "text"}`: `ok`, `none` (not on this machine),
@@ -147,14 +147,18 @@ their repositories' snapshots and operations, and nothing else.
 - `containers`: each `{"runtime", "name", "image", "state", "project", "database", "folders"}`.
   `database` is null, or `{"kind", "user", "password", "plans"}`: `password` is the name of the
   variable the container has it in, never the password, and `plans` those that make its dump. Of
-  `folders` each is `{"path", "volume", "inside", "holds", "problem", "plans"}`: `volume` is null
-  for a folder of the machine and `""` for a volume without a name; `inside` is where the container
-  has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
+  `folders` each is `{"path", "filesystem", "volume", "inside", "holds", "problem", "plans"}`:
+  `path` is where it is with its links followed, since a backup follows none; `filesystem` is where
+  the filesystem it is on begins, from which a plan with `one_file_system` gets to it; `volume` is
+  null for a folder of the machine and `""` for a volume without a name; `inside` is where the
+  container has it; `holds` is `data`, `database` (its files), `recipe` (`compose.yaml`, `.env`) or `machine`
   (something it was lent: a socket, the time zone); `problem` is `""`, `outside` (of
   `BACKUP_ROOTS`), `missing` or `unseen` (not given to QuickRest's container); `plans` are those
   that back it up;
 - `uncovered`: for each plan with `containers`, what these keep that no plan backs up:
-  `{"container", "code", "what"}`, with `code` `folder`, `dump`, `gone` or `silent`.
+  `{"container", "code", "what"}`, with `code` `folder`, `dump`, `gone` or `silent`;
+- `leads`: of the `paths` of the plans, those with a link in them and where each leads, `""` for one
+  that is a link itself, which is backed up as such.
 
 A plan's `containers` (`["docker:cloud/*", "podman:wiki"]`) say whose folders its `paths` are. They
 back up nothing by themselves: each backup looks at them as it begins, and ends with a warning, its

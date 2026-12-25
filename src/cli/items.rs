@@ -191,7 +191,9 @@ async fn take_containers(document: &mut Value, given: &[Given], service: &Servic
         for one in &found {
             // Of a whole project, that one of them keeps nothing is no matter.
             let alone = found.len() == 1;
-            said.extend(take_folders(one, &mut paths, alone));
+            let held =
+                |paths: &[String], folder: &Value| holds(paths, folder, document["one_file_system"] == true, &told["leads"]);
+            said.extend(take_folders(one, &mut paths, alone, &held));
             if one["database"]["plans"].as_array().is_some_and(Vec::is_empty) {
                 said.push(format!(
                     "{} runs a database: its dump is what to back up, in a plan of its own. To make it:\n  {}",
@@ -205,9 +207,21 @@ async fn take_containers(document: &mut Value, given: &[Given], service: &Servic
     Ok(said)
 }
 
+/// Whether a backup of paths has a folder of a container, as the service tells it: in one of them
+/// where it really is (leads), and from the filesystem it is on when it stays on one (stays); as
+/// the page looks at it (containers.js, holdsFolder).
+pub(super) fn holds(paths: &[String], folder: &Value, stays: bool, leads: &Value) -> bool {
+    let text = |key: &str| folder[key].as_str().unwrap_or_default();
+    paths.iter().any(|written| {
+        let real = leads[written].as_str().unwrap_or(written);
+        !real.is_empty() && within(text("path"), &[real]) && (!stays || within(real, &[text("filesystem")]))
+    })
+}
+
 /// Take into paths what a container keeps, and with it what it was made from, which alone is no
-/// backup of it; what is said of the rest, and alone also that it keeps nothing.
-fn take_folders(one: &Value, paths: &mut Vec<String>, alone: bool) -> Vec<String> {
+/// backup of it; what is said of the rest, and alone also that it keeps nothing. held tells whether
+/// the paths there are have a folder already.
+fn take_folders(one: &Value, paths: &mut Vec<String>, alone: bool, held: &dyn Fn(&[String], &Value) -> bool) -> Vec<String> {
     fn text(value: &Value) -> &str {
         value.as_str().unwrap_or_default()
     }
@@ -229,7 +243,7 @@ fn take_folders(one: &Value, paths: &mut Vec<String>, alone: bool) -> Vec<String
         if !problem.is_empty() {
             let why = show::text(&format!("containers.short_{problem}"), &[]);
             said.push(format!("{name} keeps data in {}, which is not backed up: {why}", clean(path)));
-        } else if !within(path, paths) {
+        } else if !held(paths, folder) {
             paths.push(path.to_string());
         }
     }

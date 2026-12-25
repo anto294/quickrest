@@ -394,7 +394,10 @@ function whatPart(draft, ctx) {
     shownOption(!draft.iexcludes.length) && named("iexcludes", field(t("plan.iexcludes"), iexcludes, t("plan.iexcludes_help"), true)),
     shownOption(!draft.exclude_larger_than) && named("exclude_larger_than", field(t("plan.exclude_larger_than"), larger, t("plan.exclude_larger_than_help"))),
     toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
-    shownOption(!draft.one_file_system) && toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
+    shownOption(!draft.one_file_system) && toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => {
+      draft.one_file_system = e.target.checked;
+      synced();
+    }));
   const presetPart = el("div", { class: "field wide" }, el("span", { text: t("plan.presets") }), presets, el("small", { class: "muted", text: t("plan.presets_help") }));
   const containersPart = el("div");
   const storagePart = el("div");

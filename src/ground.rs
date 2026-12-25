@@ -10,7 +10,7 @@
 
 use std::collections::BTreeSet;
 use std::net::{IpAddr, ToSocketAddrs, UdpSocket};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
@@ -184,6 +184,24 @@ fn holding(mounted: Vec<Mount>, folder: &Path) -> Option<Mount> {
 pub fn told_by_path(paths: &Paths, folder: &Path) -> bool {
     let holds = holding(mounts(&read(&paths.mountinfo)), folder);
     holds.is_some_and(|mount| mount.fs_type == WAITS || SHARES.contains(&mount.fs_type.as_str()))
+}
+
+// ---------------------------
+//   filesystem_of
+// ---------------------------
+/// Where the filesystem that holds folder begins, going up from it, as restic tells one from
+/// another (--one-file-system): by the device each folder is on, which a subvolume of a btrfs has
+/// of its own. Of a share, which is not looked into, where it is mounted.
+pub fn filesystem_of(paths: &Paths, folder: &Path) -> PathBuf {
+    use std::os::unix::fs::MetadataExt as _;
+    if told_by_path(paths, folder) {
+        let holds = holding(mounts(&read(&paths.mountinfo)), folder);
+        return holds.map_or_else(|| folder.to_path_buf(), |mount| PathBuf::from(mount.point));
+    }
+    let device = |path: &Path| std::fs::metadata(path).ok().map(|found| found.dev());
+    let own = device(folder);
+    let same = folder.ancestors().take_while(|above| device(above) == own);
+    same.last().unwrap_or(folder).to_path_buf()
 }
 
 // ---------------------------
@@ -565,6 +583,21 @@ mod tests {
             "elsewhere.lan" => of("192.0.2.20"),
             _ => Vec::new(),
         }
+    }
+
+    /// Where a filesystem begins: by the device of each folder, and of a share by its mount alone.
+    #[test]
+    fn where_a_filesystem_begins() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = crate::disks::tests::paths_in(dir.path());
+        assert_eq!(filesystem_of(&paths, Path::new("/proc/sys/kernel")), Path::new("/proc"));
+        assert_eq!(filesystem_of(&paths, Path::new("/proc")), Path::new("/proc"));
+        assert_eq!(filesystem_of(&paths, Path::new("/")), Path::new("/"));
+        let folder = std::fs::canonicalize(dir.path()).unwrap();
+        let top = filesystem_of(&paths, &folder);
+        assert!(folder.starts_with(&top), "{}", top.display());
+        std::fs::write(&paths.mountinfo, "40 1 0:40 / /mnt/nas rw - nfs4 nas.example.com:/films rw\n").unwrap();
+        assert_eq!(filesystem_of(&paths, Path::new("/mnt/nas/films")), Path::new("/mnt/nas"));
     }
 
     #[test]

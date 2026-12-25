@@ -136,6 +136,11 @@ or read from a [filesystem snapshot](databases-snapshots-hooks.md#filesystem-sna
 
 When something is not as you expect:
 
+- **A folder has another path than in `compose.yaml`.** It is behind a link, and a backup follows
+  none: the plan names where the folder really is.
+- **A folder is not backed up, though it is inside one of the plan's.** Either a link is on the way,
+  or it is on another disk and the plan has **Stay on the same disk**: **Back it up too** puts the
+  folder itself in the list.
 - **The folders are said not to be on this machine.** Docker Desktop runs the containers in a virtual
   machine of its own, and their volumes are there: only the folders you give them are here.
 - **A volume may not be backed up.** Docker keeps them in `/var/lib/docker/volumes`, which the

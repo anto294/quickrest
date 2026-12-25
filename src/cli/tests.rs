@@ -2531,6 +2531,35 @@ async fn a_notification_and_a_copy_from_the_terminal() {
     );
 }
 
+/// Whether the folders written for a plan have one of a container: as the service looks at it, and
+/// the page (page.spec.js, "a folder of a container that a backup does not get to...").
+#[test]
+fn what_the_folders_of_a_plan_hold() {
+    let folder = json!({"path": "/srv/volumes/wiki", "filesystem": "/srv/volumes"});
+    let leads = json!({"/srv/link": "", "/srv/apps": "/srv/volumes"});
+    for (written, whole, one) in [
+        ("/srv", true, false),
+        ("/srv/volumes", true, true),
+        ("/srv/volumes/wiki", true, true),
+        ("/srv/volumes/wiki/data", false, false),
+        ("/srv/vol", false, false),
+        ("/srv/link", false, false),
+        ("/srv/apps", true, true),
+    ] {
+        for (stays, held) in [(false, whole), (true, one)] {
+            let has = super::items::holds(&[written.to_string()], &folder, stays, &leads);
+            assert_eq!(has, held, "{written}, on one filesystem: {stays}");
+        }
+    }
+    assert!(super::items::holds(
+        &["/srv".into(), "/srv/volumes".into()],
+        &folder,
+        true,
+        &leads
+    ));
+    assert!(!super::items::holds(&[], &folder, false, &leads));
+}
+
 /// What a backup would hold is counted, as the plan is or with other folders and filters, and
 /// nothing is saved.
 #[tokio::test]
