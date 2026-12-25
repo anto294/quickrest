@@ -704,7 +704,8 @@ async function newStoragePanel() {
   };
   body.append(kindGrid(toForm));
   openPanel(t("storage.new_title"), body, () => {
-    if (STATE.route.name === "storages" && STATE.route.id === "new") history.replaceState(null, "", "#/storages");
+    // Closed by itself; when one goes to another page, the address is that page's already.
+    if (pageOf(location.hash) === "storages/new") history.replaceState(null, "", "#/storages");
   });
 }
 

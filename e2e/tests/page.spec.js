@@ -1104,6 +1104,31 @@ test("a plan being written, or a repository being imported, stays when an operat
   }
 });
 
+test("from the panel of a new storage one goes where one chose to, and back", async ({ page }) => {
+  await logIn(page);
+  await page.goto("/#/plans");
+  const panel = page.locator("#panel");
+  const open = async () => {
+    await page.evaluate(() => (location.hash = "#/storages/new"));
+    await expect(panel.getByRole("heading", { name: "New storage" })).toBeVisible();
+  };
+  // Closed, it leaves the page of the storages it is over.
+  await open();
+  await panel.getByRole("button", { name: "Close" }).first().click();
+  await expect(panel).toBeHidden();
+  await expect(page).toHaveURL(/#\/storages$/);
+  // Left for another page, that one opens; so does the one before, with the browser's button.
+  for (const leave of [() => page.evaluate(() => (location.hash = "#/activity")), () => page.goBack()]) {
+    await page.evaluate(() => (location.hash = "#/activity"));
+    await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+    await open();
+    await leave();
+    await expect(panel).toBeHidden();
+    await expect(page.getByRole("heading", { name: "Activity", level: 1 })).toBeVisible();
+    await expect(page).toHaveURL(/#\/activity$/);
+  }
+});
+
 test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
   // An operation starts while the page that one goes to is still to come: the status has it drawn.
   const elsewhere = await operationElsewhere(page);
