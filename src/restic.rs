@@ -290,23 +290,64 @@ impl Outcome {
 // ---------------------------
 //   plain_error
 // ---------------------------
-/// A line of restic's errors as a person reads it. Asked for JSON, restic writes its last
-/// error as an object ({"message_type": "exit_error", "code", "message"}): its message
-/// alone is kept. Any other line is kept as it is.
+/// A line of restic's errors as a person reads it. Asked for JSON, restic writes them as objects:
+/// one for each file it cannot read or write ({"message_type": "error", "error": {"message"}, ...}),
+/// and the last one ({"message_type": "exit_error", "code", "message"}). Their message alone is
+/// kept. Any other line is kept as it is.
 fn plain_error(line: &str) -> String {
-    if !line.starts_with('{') {
-        return line.to_string();
+    let told = line
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(line).ok())
+        .flatten();
+    let message = |data: &Value| {
+        let message = match data.get("message_type").and_then(Value::as_str) {
+            Some("exit_error") => data.get("message"),
+            Some("error") => data.pointer("/error/message"),
+            _ => None,
+        };
+        message.and_then(Value::as_str).map(str::to_string)
+    };
+    told.as_ref().and_then(message).unwrap_or_else(|| line.to_string())
+}
+
+// ---------------------------
+//   FileError
+// ---------------------------
+/// What restic says of a file, or of a folder, that it could not read or write.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileError {
+    /// Its path.
+    pub item: String,
+    /// Why, without the path once more.
+    pub why: String,
+}
+
+// ---------------------------
+//   FileError impl
+// ---------------------------
+impl FileError {
+    /// The one that an object of restic's tells of. None for any other object, and for what the look
+    /// that counts the files in advance found ("scan"): what cannot be read then is told again.
+    pub fn of(data: &Value) -> Option<Self> {
+        let text = |place: &str| data.pointer(place).and_then(Value::as_str).unwrap_or_default();
+        if text("/message_type") != "error" || text("/during") == "scan" {
+            return None;
+        }
+        let (item, message) = (text("/item"), text("/error/message"));
+        // "open /srv/a: permission denied", of /srv/a. A restore tells of a file by its path in the
+        // backup, and says where it was to go: that stays.
+        let after = message.rsplit_once(&format!(" {item}: ")).filter(|_| !item.is_empty());
+        Some(Self {
+            item: item.to_string(),
+            why: after.map_or(message, |(_, why)| why).to_string(),
+        })
     }
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .filter(|data| data.get("message_type").and_then(Value::as_str) == Some("exit_error"))
-        .and_then(|data| data.get("message").and_then(Value::as_str).map(str::to_string))
-        .unwrap_or_else(|| line.to_string())
 }
 
 /// Called with each line restic writes that is not a JSON object (redacted).
 pub type OnText<'a> = &'a mut (dyn FnMut(&str) + Send);
-/// Called with each JSON object restic writes on stdout.
+/// Called with each JSON object restic writes on stdout, and with those of the files it cannot read
+/// or write (FileError), which it writes on stderr.
 pub type OnJson<'a> = &'a mut (dyn FnMut(&Value) + Send);
 
 // ---------------------------
@@ -619,7 +660,7 @@ impl Restic {
         }
     }
 
-    /// Run restic to its end. Each JSON object of stdout goes to on_json, any other line (redacted) to on_text.
+    /// Run restic to its end. Each JSON object goes to on_json, any other line (redacted) to on_text.
     ///
     /// With keep_stdout, stdout is kept whole (at most OUTPUT_LIMIT) instead. A cancel stops
     /// restic (SIGINT: it removes its lock) and gives ResticError::cancelled.
@@ -897,26 +938,22 @@ impl Restic {
         let stdout = running.child().stdout.take().expect("piped");
         let stderr = running.child().stderr.take().expect("piped");
         let (lines_tx, mut lines_rx) = mpsc::unbounded_channel::<String>();
-        let errors_redact = redact.clone();
         let errors = tokio::spawn(async move {
             let mut lines = Lines::new(stderr, LINE_LIMIT);
             while let Ok(Some(line)) = lines.next().await {
                 if let Line::Text(text) = line
-                    && lines_tx.send(errors_redact.apply(&text)).is_err()
+                    && lines_tx.send(text).is_err()
                 {
                     break;
                 }
             }
         });
         let mut kept: VecDeque<String> = VecDeque::with_capacity(STDERR_LINES);
-        let mut keep = |text: String, on_text: &mut Option<OnText<'_>>| {
-            if let Some(callback) = on_text.as_mut() {
-                callback(&text);
-            }
+        let mut keep = |text: String| {
             if kept.len() >= STDERR_LINES {
                 kept.pop_front();
             }
-            kept.push_back(text);
+            kept.push_back(redact.apply(&text));
         };
         let mut output = Vec::new();
         let mut lines = Lines::new(stdout, LINE_LIMIT);
@@ -931,7 +968,10 @@ impl Restic {
                     return Err(ResticError::cancelled());
                 }
                 line = lines_rx.recv(), if stderr_open => match line {
-                    Some(text) => keep(text, &mut on_text),
+                    Some(text) => {
+                        dispatch_error(&text, &redact, on_json.as_mut(), on_text.as_mut());
+                        keep(text);
+                    }
                     None => stderr_open = false,
                 },
                 read = read_part(&mut lines, keep_stdout, &mut output), if stdout_open => match read {
@@ -1175,7 +1215,7 @@ fn hide_secrets(value: &mut Value, redact: &Redactor) {
 ///
 /// The objects hold the names of files, handed over as they are: the user of a REST server is
 /// often called as a folder is, and a file whose name had "***" in it could not be opened,
-/// restored or tested. Only those of an error, which are words for the log, are redacted.
+/// restored or tested. Of an error the words are redacted, which are for the log; not the name.
 fn dispatch(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
     if let Some(callback) = on_json
         && line.starts_with('{')
@@ -1183,7 +1223,11 @@ fn dispatch(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_
     {
         let kind = value.get("message_type").and_then(Value::as_str).unwrap_or_default();
         if kind.ends_with("error") {
+            let item = value.get("item").cloned();
             hide_secrets(&mut value, redact);
+            if let Some(item) = item {
+                value["item"] = item;
+            }
         }
         callback(&value);
         return;
@@ -1192,6 +1236,23 @@ fn dispatch(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_
         && !line.is_empty()
     {
         callback(&redact.apply(line));
+    }
+}
+
+// ---------------------------
+//   dispatch_error
+// ---------------------------
+/// Hand one line of stderr to on_json when it is about a file (what restic cannot read or write is
+/// told there, with --json, and not among the other objects); any other to on_text, in words.
+fn dispatch_error(line: &str, redact: &Redactor, on_json: Option<&mut OnJson<'_>>, on_text: Option<&mut OnText<'_>>) {
+    let about_a_file = || {
+        let told = serde_json::from_str::<Value>(line).unwrap_or_default();
+        told["message_type"] == "error" && told["item"].is_string()
+    };
+    if on_json.is_some() && line.starts_with('{') && about_a_file() {
+        dispatch(line, redact, on_json, on_text);
+    } else if let Some(callback) = on_text {
+        callback(&redact.apply(&plain_error(line)));
     }
 }
 
@@ -1343,21 +1404,27 @@ pub mod tests {
             ..Outcome::default()
         };
         assert_eq!(outcome.error_text(), "restic exited with code 1");
-        // restic's own last error, asked for JSON: its message alone; any other line as it is.
+        // restic's own errors, asked for JSON: their message alone; any other line as it is.
         let failed = Outcome {
             exit_code: 12,
             stdout: Vec::new(),
             stderr: vec![
                 "unable to open the cache".into(),
+                r#"{"message_type":"error","error":{"message":"open /x: read-only file system"},"during":"restore","item":"/x"}"#
+                    .into(),
                 r#"{"message_type":"exit_error","code":12,"message":"Fatal: wrong password or no key found"}"#.into(),
                 r#"{"message_type":"error","item":"/x"}"#.into(),
                 "{not json".into(),
             ],
         };
-        assert_eq!(
-            failed.error_text(),
-            "unable to open the cache\nFatal: wrong password or no key found\n{\"message_type\":\"error\",\"item\":\"/x\"}\n{not json"
-        );
+        let words = [
+            "unable to open the cache",
+            "open /x: read-only file system",
+            "Fatal: wrong password or no key found",
+            r#"{"message_type":"error","item":"/x"}"#,
+            "{not json",
+        ];
+        assert_eq!(failed.error_text(), words.join("\n"));
     }
 
     /// Put a lock in a repository of the fake, last written minutes ago; its file.
@@ -1616,6 +1683,93 @@ echo 'words with secret-password'
         assert_eq!(texts, vec!["a warning", "words with ***"]);
     }
 
+    /// What restic cannot read it tells on stderr, with --json too: that is an object like the others,
+    /// the name of the file as it is and what is said of it redacted. Any other line there is words.
+    #[tokio::test]
+    async fn the_errors_of_files_are_objects() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("restic");
+        let said = r#"#!/bin/sh
+{
+echo '{"message_type":"error","error":{"message":"open /srv/a: permission denied"},"during":"scan","item":"/srv/a"}'
+echo '{"message_type":"error","error":{"message":"open /srv/a: permission denied"},"during":"archival","item":"/srv/a"}'
+echo '{"message_type":"error","error":{"message":"no way to secret-password"},"during":"archival","item":"/secret-password"}'
+echo '{"message_type":"error","message":"of no file"}'
+echo '{"message_type":"exit_error","code":3,"message":"Warning: at least one source file could not be read"}'
+echo 'words with secret-password'
+} >&2
+exit 3
+"#;
+        crate::procs::tests::program(&script, said);
+        let restic = Restic::new(&script.to_string_lossy(), BTreeMap::new(), Arc::new(|_: &str| {}));
+        let never = CancellationToken::new();
+        let (mut objects, mut texts) = (Vec::new(), Vec::new());
+        let mut on_json = |value: &Value| objects.push(value.clone());
+        let mut on_text = |text: &str| texts.push(text.to_string());
+        let ran = restic
+            .run(
+                &target("/r"),
+                &[],
+                Some(&mut on_json),
+                Some(&mut on_text),
+                None,
+                false,
+                &never,
+            )
+            .await
+            .unwrap();
+        assert_eq!((ran.exit_code, ran.stderr.len()), (EXIT_INCOMPLETE, 6));
+        let files: Vec<Option<FileError>> = objects.iter().map(FileError::of).collect();
+        let error = |item: &str, why: &str| {
+            Some(FileError {
+                item: item.into(),
+                why: why.into(),
+            })
+        };
+        // What the look in advance found is told again by the backup.
+        assert_eq!(
+            files,
+            [
+                None,
+                error("/srv/a", "permission denied"),
+                error("/secret-password", "no way to ***")
+            ]
+        );
+        let rest = [
+            r#"{"message_type":"error","message":"of no file"}"#,
+            "Warning: at least one source file could not be read",
+            "words with ***",
+        ];
+        assert_eq!(texts, rest);
+        // Nobody to hand the objects to: words, all of them.
+        texts.clear();
+        let mut on_text = |text: &str| texts.push(text.to_string());
+        restic
+            .run(&target("/r"), &[], None, Some(&mut on_text), None, false, &never)
+            .await
+            .unwrap();
+        assert_eq!(
+            texts[..3],
+            [
+                "open /srv/a: permission denied",
+                "open /srv/a: permission denied",
+                "no way to ***"
+            ]
+        );
+        // Another object, and an error without a path or without words.
+        assert_eq!(FileError::of(&serde_json::json!({"message_type": "status"})), None);
+        let bare = serde_json::json!({"message_type": "error", "error": {"message": "a: b"}, "item": ""});
+        assert_eq!(FileError::of(&bare), error("", "a: b"));
+        assert_eq!(
+            FileError::of(&serde_json::json!({"message_type": "error", "item": "/x"})),
+            error("/x", "")
+        );
+        // One of a restore: the path in the backup, and where it was to go.
+        let there = "open /restore/docs/a.txt: permission denied";
+        let of_restore = serde_json::json!({"message_type": "error", "error": {"message": there}, "during": "restore", "item": "/docs/a.txt"});
+        assert_eq!(FileError::of(&of_restore), error("/docs/a.txt", there));
+    }
+
     /// The real engine, when QUICKREST_TEST_ENGINE names one (engine/build.sh makes it): a
     /// backup to a local repository and to one through the engine's own rclone. Skipped otherwise.
     #[tokio::test]
@@ -1753,6 +1907,46 @@ echo 'words with secret-password'
         std::fs::remove_dir_all(tree).unwrap();
     }
 
+    /// What the real engine says of a file and of a folder that it cannot read: each with its path and
+    /// why, once by the backup. Not for root, who reads them.
+    async fn unreadable(restic: &Restic, to: &Target, folder: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let _ = std::fs::create_dir_all(folder.join("inner"));
+        for name in ["open.txt", "closed.txt"] {
+            std::fs::write(folder.join(name), name).unwrap();
+        }
+        let closed = |mode: u32| {
+            for name in ["closed.txt", "inner"] {
+                std::fs::set_permissions(folder.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+            }
+        };
+        closed(0);
+        let (mut files, mut objects) = (Vec::new(), 0);
+        let mut on_json = |line: &Value| {
+            objects += usize::from(line["message_type"] == "error");
+            files.extend(FileError::of(line));
+        };
+        let args = ["--json", "backup", &folder.to_string_lossy()].map(str::to_string);
+        let mut texts = Vec::new();
+        let mut on_text = |text: &str| texts.push(text.to_string());
+        let never = CancellationToken::new();
+        restic.json(to, &["init"], &never).await.unwrap();
+        let ran = restic.run(to, &args, Some(&mut on_json), Some(&mut on_text), None, false, &never);
+        assert_eq!(ran.await.unwrap().exit_code, EXIT_INCOMPLETE);
+        closed(0o755);
+        files.sort_by(|a, b| a.item.cmp(&b.item));
+        let error = |name: &str| FileError {
+            item: folder.join(name).to_string_lossy().into_owned(),
+            why: "permission denied".into(),
+        };
+        assert_eq!(files, [error("closed.txt"), error("inner")]);
+        assert!(objects > 2, "the look in advance tells of the folder too: {objects}");
+        assert!(texts.iter().all(|text| !text.starts_with('{')), "{texts:?}");
+    }
+
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
@@ -1863,6 +2057,7 @@ echo 'words with secret-password'
             by_recovery.password = "recovery-key-1".into();
             restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
         }
+        unreadable(&restic, &target(&folder("apart")), &dir.path().join("closed")).await;
         // Read while another run holds the repository alone: restic waits, and what it says of
         // it is not in the file. The lock is that of a check stopped as soon as it is there.
         let (locks, to) = (dir.path().join("local/locks"), target(&folder("local")));

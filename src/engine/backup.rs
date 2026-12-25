@@ -7,16 +7,34 @@ use std::collections::BTreeMap;
 use super::stands::{Looked, stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
-    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, HOOK_TIMEOUT, OpError, OpResult, Operation, PathBuf, Plan,
-    QUEUED, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS, Target, Value, WARNING,
-    code_of, config, config_mark, download_progress, estimate_of_summary, history, json, lock, paths, pick, progress_of,
-    recovery,
+    EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
+    Operation, PathBuf, Plan, QUEUED, Redactor, Repo, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, SUCCESS, SUMMARY_KEYS,
+    Target, Value, WARNING, code_of, config, config_mark, download_progress, estimate_of_summary, history, json, lock, paths,
+    pick, progress_of, recovery,
 };
 use crate::ground::Stand;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
 type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>);
+
+/// Why a backup is not whole, in words: the folders of the plan that were not there, and what could
+/// not be read.
+fn incomplete(missing: &[String], unread: &FileErrors) -> String {
+    let mut said = Vec::new();
+    if !missing.is_empty() {
+        let named = missing.iter().take(MISSING_NAMED).cloned().collect::<Vec<_>>().join(", ");
+        said.push(match missing.len().saturating_sub(MISSING_NAMED) {
+            0 => format!("Missing: {named}"),
+            more => format!("Missing: {named} (and {more} more)"),
+        });
+    }
+    said.extend(Some(unread.words()).filter(|words| !words.is_empty()));
+    if said.is_empty() {
+        return "Some files could not be read".into();
+    }
+    said.join(". ")
+}
 
 impl Engine {
     // ---- backup ----
@@ -340,10 +358,10 @@ impl Engine {
         } else {
             self.look_at_sources(plan, stands).await?
         };
-        let missing: Vec<&String> = if copy.is_some() {
+        let missing: Vec<String> = if copy.is_some() {
             Vec::new()
         } else {
-            plan.paths.iter().filter(|p| !present.contains(p)).collect()
+            plan.paths.iter().filter(|p| !present.contains(p)).cloned().collect()
         };
         for path in &missing {
             self.log(op, &format!("Missing, left out: {path}"), SOURCE_RESTIC);
@@ -393,19 +411,11 @@ impl Engine {
         };
         args.push("--".into());
         args.extend(present.iter().cloned());
-        let mut file_errors: u64 = 0;
+        let mut unread = FileErrors::default();
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
             Some("error") => {
-                file_errors += 1;
-                if file_errors <= FILE_ERRORS_LOGGED {
-                    let message = data
-                        .pointer("/error/message")
-                        .and_then(Value::as_str)
-                        .map_or_else(|| data.get("error").map(Value::to_string).unwrap_or_default(), str::to_string);
-                    let item = data.get("item").and_then(Value::as_str).unwrap_or("?");
-                    self.log(op, &format!("Cannot read {item}: {message}"), SOURCE_RESTIC);
-                }
+                unread.add(self, op, "read", data);
             }
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
@@ -428,28 +438,23 @@ impl Engine {
                     .await?
             }
         };
-        let missing = missing.len();
+        unread.end(self, op, "read");
         op.summary(|summary| {
-            if file_errors > 0 {
-                summary.insert("file_errors".into(), json!(file_errors));
+            if unread.count > 0 {
+                summary.insert("file_errors".into(), json!(unread.count));
             }
-            if missing > 0 {
-                summary.insert("missing_paths".into(), json!(missing));
+            if !missing.is_empty() {
+                summary.insert("missing_paths".into(), json!(missing.len()));
             }
         });
-        if exit_code == EXIT_INCOMPLETE || missing > 0 {
-            let text = if file_errors > 0 {
-                format!("{file_errors} files could not be read")
-            } else {
-                "some paths are missing".to_string()
-            };
-            op.warn("backup_incomplete", &text);
+        if exit_code == EXIT_INCOMPLETE || !missing.is_empty() {
+            op.warn("backup_incomplete", &incomplete(&missing, &unread));
         }
         if !links.is_empty() {
             op.warn("paths_are_links", &links.join("; "));
         }
         if let Some(looked) = &looked {
-            let whole = exit_code == EXIT_OK && missing == 0;
+            let whole = exit_code == EXIT_OK && missing.is_empty();
             self.settle(op, plan, looked, whole).await;
         }
         Ok(())
@@ -457,6 +462,7 @@ impl Engine {
 
     /// The folders of a plan that are there, those among them that are links, and what they stand on.
     async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>) -> OpResult<Sources> {
+        let missing = incomplete(&plan.paths, &FileErrors::default());
         let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
         let (disks, history) = (self.disks.get().cloned(), Arc::clone(&self.history));
         let look = move || {
@@ -467,7 +473,16 @@ impl Engine {
             })
         };
         let looked = tokio::task::spawn_blocking(look).await;
-        Ok(looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))??)
+        let looked = looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))?;
+        looked.map_err(|err| match err.code {
+            // The folders inside a disk that is not mounted: it may be there ten minutes later.
+            "paths_missing" => OpError::Failed {
+                code: err.code.into(),
+                text: missing,
+                retry: true,
+            },
+            _ => err.into(),
+        })
     }
 
     /// One run of restic backup of a plan's database: its dump, streamed into the repository
@@ -502,8 +517,12 @@ impl Engine {
         ];
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
         args.extend(["--stdin".to_string(), format!("--stdin-filename={}", db.file_name())]);
+        let mut unread = FileErrors::default();
         let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
             Some("status") => op.progress(progress_of(data)),
+            Some("error") => {
+                unread.add(self, op, "read", data);
+            }
             Some("summary") => op.summary(|summary| summary.extend(pick(data, SUMMARY_KEYS))),
             _ => {}
         };

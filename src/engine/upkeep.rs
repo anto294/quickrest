@@ -4,10 +4,11 @@
 
 use super::{
     Arc, BTreeMap, CANCELLED_HOOK_TIMEOUT, CHECK, COMMAND, CancellationToken, Command, DUMP, Duration, EXIT_OK,
-    EXIT_WRONG_PASSWORD, Engine, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult, Operation,
-    PRUNE, Plan, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal, SubmitError,
-    Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark, history, json,
-    keys, lock, maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random, unchanged_source_hash,
+    EXIT_WRONG_PASSWORD, Engine, FileErrors, HOOK_LAST_WORDS, HOOK_TIMEOUT, KEY_WAIT, Line, Lines, Map, OpError, OpResult,
+    Operation, PRUNE, Plan, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_RESTIC, SPACE_EVERY, SUCCESS, Signal,
+    SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, Value, WAKE_FRESH, WARNING, code_of, config, config_mark,
+    history, json, keys, lock, maintenance_target, new_session, notify, paths, pick, progress_of, prune_args, random,
+    unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
 use std::io::Write as _;
@@ -509,11 +510,15 @@ impl Engine {
         runs: &[restoring::Run],
     ) -> OpResult<()> {
         let mut totals: Map<String, Value> = Map::new();
+        let mut unwritten = FileErrors::default();
         for run in runs {
             let run = self.sparing(op, request, repo, target, run).await?;
             let args = run.args(&request.snapshot, &repo.plan, false);
             let mut on_json = |data: &Value| match data.get("message_type").and_then(Value::as_str) {
                 Some("status") => op.progress(progress_of(data)),
+                Some("error") => {
+                    unwritten.add(self, op, "restore", data);
+                }
                 Some("summary") => {
                     for (key, value) in data.as_object().into_iter().flatten() {
                         if let Some(count) = value.as_u64() {
@@ -524,7 +529,17 @@ impl Engine {
                 }
                 _ => {}
             };
-            self.restic(op, target, &args, Some(&mut on_json), None).await?;
+            let ran = self.restic(op, target, &args, Some(&mut on_json), None).await;
+            unwritten.end(self, op, "restore");
+            // The first file says why; the last lines are often what came of it.
+            ran.map_err(|err| match err {
+                OpError::Failed { code, retry, .. } if unwritten.count > 0 => OpError::Failed {
+                    code,
+                    text: unwritten.words(),
+                    retry,
+                },
+                _ => err,
+            })?;
         }
         let count = |key: &str| totals.get(key).and_then(Value::as_u64).unwrap_or(0);
         let nothing = count("files_restored") + count("files_skipped") + count("files_deleted") == 0;

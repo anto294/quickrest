@@ -2860,6 +2860,16 @@ details > summary {
   color: var(--warn);
 }
 
+/* Which folder, or which file: a path has no spaces to break at, and many of them are cut after a
+   few lines (the details have them all). */
+.plan-error-which {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 4;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+
 /* The six facts of a plan in even rows: three by two, then two by three, then one column;
    never five and one left alone. */
 .facts-grid {

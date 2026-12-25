@@ -34,10 +34,14 @@ function planError(plan) {
   const warned = Boolean(last && last.status === "warning" && last.error_code && last.error_code !== "containers_uncovered");
   if (!warned && !(last && last.status === "failed" && boardPlan(plan.id).state === "failing")) return null;
   const error = last.error_code ? t(`error.${last.error_code}`) : t("status.failed");
+  // Which folder, or which file: a warning says it in a few words. Those of a failure are the engine's,
+  // many at times, and in its details.
+  const which = warned && last.error !== last.error_code ? last.error : "";
   return el("div", { class: `plan-error${warned ? " warned" : ""}`, role: warned ? "status" : "alert" },
     icon(warned ? "warning" : "error"),
     el("div", { class: "grow" },
       el("strong", { text: error }),
+      which ? el("span", { class: "small plan-error-which", title: which, text: which }) : null,
       el("span", { class: "muted small block", title: when(last.ended), text: t(warned ? "plan.warned_at" : "plan.failed_at", { time: relative(last.ended) }) })),
     button(t("action.details"), () => showOperation(last.id), "secondary small", "logs"),
     can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "small", "play") : null);

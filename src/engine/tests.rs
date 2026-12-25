@@ -441,6 +441,68 @@ async fn a_plan_left_without_files_is_told() {
     assert!(stood().contains("\"files\":1"), "{}", stood());
 }
 
+/// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with
+/// the reason, which says too which folders of the plan are not there. Not for root, who reads them all.
+#[tokio::test]
+async fn what_cannot_be_read_is_named() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    std::fs::create_dir(docs.join("inner")).unwrap();
+    let closed = |name: &str, mode: u32| {
+        std::fs::set_permissions(docs.join(name), std::fs::Permissions::from_mode(mode)).unwrap();
+    };
+    closed("a.txt", 0);
+    let backup = async || run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    let told = backup().await;
+    let file = format!("Cannot read {}: permission denied", docs.join("a.txt").display());
+    assert_eq!(
+        (
+            &told["status"],
+            &told["error_code"],
+            &told["error"],
+            &told["summary"]["file_errors"]
+        ),
+        (&json!(WARNING), &json!("backup_incomplete"), &json!(file), &json!(1))
+    );
+    // With a folder of the plan that is not there, and a folder that cannot be read.
+    closed("inner", 0);
+    let gone: Vec<String> = (0..7)
+        .map(|n| format!("{}/gone{n}", dir.path().join("data").display()))
+        .collect();
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([vec![docs.to_string_lossy().into_owned()], gone.clone()].concat());
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let told = backup().await;
+    closed("inner", 0o755);
+    let words = format!("Missing: {} (and 2 more). {file} (and 1 more)", gone[..5].join(", "));
+    assert_eq!(told["error"], words, "{told}");
+    assert_eq!(
+        (&told["summary"]["file_errors"], &told["summary"]["missing_paths"]),
+        (&json!(2), &json!(7))
+    );
+    let log: Vec<&str> = told["log"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    let folder = format!("Cannot read {}: permission denied", docs.join("inner").display());
+    for line in [&file, &folder] {
+        assert_eq!(log.iter().filter(|said| *said == line).count(), 1, "{line}: {log:?}");
+    }
+    assert!(log.iter().all(|line| !line.starts_with('{')), "{log:?}");
+    // Of many the first ones are named, and the others counted.
+    closed("a.txt", 0o644);
+    for n in 0..60 {
+        std::fs::write(docs.join(format!("f{n}")), "x").unwrap();
+        closed(&format!("f{n}"), 0);
+    }
+    let told = backup().await;
+    let log: Vec<&str> = told["log"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+    assert_eq!(log.iter().filter(|line| line.starts_with("Cannot read /")).count(), 50);
+    assert!(log.contains(&"Cannot read 10 more"), "{log:?}");
+    assert_eq!(told["summary"]["file_errors"], 60);
+}
+
 /// A hook that stops containers takes away the volumes that are mounted only while they run: the
 /// folder is there, and empty. It is not backed up so; what the hook mounts, and memory, are no matter.
 #[tokio::test]
@@ -1535,6 +1597,40 @@ async fn restores_into_a_new_folder() {
     assert_eq!(pattern.error_code().as_deref(), Some("restore_nothing"));
 }
 
+/// A restore that cannot write a file says which one and why, in its log and in its reason, in words.
+/// Not for root, who writes it.
+#[tokio::test]
+async fn what_cannot_be_restored_is_named() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    let names = ["a.txt", "b.txt", "c.txt"];
+    for name in names {
+        std::fs::write(docs.join(name), "x").unwrap();
+    }
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let mode = |mode: u32| std::fs::set_permissions(&docs, std::fs::Permissions::from_mode(mode)).unwrap();
+    for name in names {
+        std::fs::remove_file(docs.join(name)).unwrap();
+    }
+    mode(0o555);
+    let back = json!({"snapshot": "latest", "paths": [docs], "into": "in_place", "existing": "keep"});
+    let told = run(&engine, RESTORE, &repo, None, back).await.with_log();
+    mode(0o755);
+    assert_eq!(told["status"], FAILED, "{told}");
+    // Of the first one, and how many more: the last lines of restic are of what came of it.
+    let reason = told["error"].as_str().unwrap();
+    let there = format!(": open {}/", docs.display());
+    assert!(reason.starts_with("Cannot restore /") && reason.contains(&there), "{reason}");
+    assert!(reason.ends_with(".txt: permission denied (and 2 more)"), "{reason}");
+    let log = told["log"].as_array().unwrap().iter().filter_map(Value::as_str);
+    let said = log.filter(|line| line.starts_with("Cannot restore /") && line.ends_with(".txt: permission denied"));
+    assert_eq!(said.count(), 3, "{told}");
+}
+
 #[tokio::test]
 async fn restores_over_the_files_in_place() {
     let dir = tempfile::tempdir().unwrap();
@@ -2365,11 +2461,30 @@ async fn retries_and_cancels() {
     document["retries"] = json!(1);
     document["retry_delay"] = json!(1);
     store.save_plan(Some(&plan), &document).await.unwrap();
-    // Missing sources: no retry, a failure.
-    std::fs::remove_dir_all(dir.path().join("data/docs")).unwrap();
+    // No folder is there: a failure that names them, tried again, as a disk may come back.
     std::fs::remove_dir_all(dir.path().join("data")).unwrap();
+    let op = engine
+        .submit(BACKUP, &repo, Some(&plan), "manual", Value::Null)
+        .await
+        .unwrap();
+    let missing = format!("Missing: {}", dir.path().join("data").display());
+    let again = format!("Failed ({missing}); trying again in 1 min");
+    for _ in 0..500 {
+        if op.with_log()["log"].to_string().contains(&again) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(op.with_log()["log"].to_string().contains(&again), "{}", op.with_log());
+    assert!(engine.cancel(op.id).await);
+    op.finished().await;
+    document["retries"] = json!(0);
+    store.save_plan(Some(&plan), &document).await.unwrap();
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
     assert_eq!(op.error_code().as_deref(), Some("paths_missing"));
+    assert_eq!(op.with_log()["error"], missing);
+    document["retries"] = json!(1);
+    store.save_plan(Some(&plan), &document).await.unwrap();
     std::fs::create_dir_all(dir.path().join("data")).unwrap();
     // A failing restic is retried after a minute: cancel it while it waits.
     let locked = engine.repo_lock(&repo);

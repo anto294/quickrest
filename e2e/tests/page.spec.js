@@ -3153,14 +3153,27 @@ test("the page of a plan says why its last backup ended with a warning", async (
   const said = page.locator(".plan-error");
   await expect(said).toContainText("the disk or the share they are on is not mounted, and they are empty");
   await expect(said).toContainText("The last backup ended with a warning 2 hours ago");
+  await expect(said).toContainText("/srv/nas is empty");
   await expect(said.getByRole("button", { name: "Details" })).toBeVisible();
   expect(await overflows(page)).toEqual([]);
   expect(await faintWords(page, ".plan-error")).toEqual([]);
   // The words have the width of the page, not what the buttons beside them leave on a phone.
   const wide = (node) => node.evaluate((one) => one.getBoundingClientRect().width);
   expect(await wide(said.locator("strong"))).toBeGreaterThan((await wide(said)) * 0.6);
+  // Which folders, however long: cut after a few lines, and within the page.
+  Object.assign(last, { error_code: "backup_incomplete", error: `Missing: ${Array(12).fill(`/srv/${"a-long-name-".repeat(9)}`).join(", ")} (and 9 more)` });
+  await page.evaluate(() => refresh());
+  const which = said.locator(".plan-error-which");
+  await expect(said.locator("strong")).toHaveText("The backup is not complete: a folder was not there, or some files could not be read.");
+  await expect(which).toContainText("Missing: /srv/a-long-name-");
+  expect(await which.evaluate((node) => Math.round(node.clientHeight / parseFloat(getComputedStyle(node).lineHeight)))).toBe(4);
+  expect(await overflows(page)).toEqual([]);
+  // The words of a failure are in its details.
+  Object.assign(last, { status: "failed", error_code: "restic_failed", error: "Fatal: a line\nand another" });
+  await page.evaluate(() => refresh());
+  await expect(which).toHaveCount(0);
   // What the containers keep has a note of its own.
-  last.error_code = "containers_uncovered";
+  Object.assign(last, { status: "warning", error_code: "containers_uncovered" });
   await page.evaluate(() => refresh());
   await expect(said).toHaveCount(0);
   Object.assign(last, { status: "success", error_code: null });

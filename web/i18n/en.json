@@ -566,7 +566,7 @@
   "error.archive_invalid": "Unknown archive format.",
   "error.argument_not_allowed": "This argument is not allowed here.",
   "error.auth_from_env": "Set by the environment.",
-  "error.backup_incomplete": "Some files could not be read.",
+  "error.backup_incomplete": "The backup is not complete: a folder was not there, or some files could not be read.",
   "error.backup_roots_unset": "BACKUP_ROOTS is not set.",
   "error.bad_request": "Bad request.",
   "error.browse_too_large": "This folder holds too many entries to list.",

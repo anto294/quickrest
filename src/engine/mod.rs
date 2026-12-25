@@ -97,8 +97,8 @@ use crate::random;
 use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
-    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, Redactor, Restic, ResticError, Target, code_of,
-    snapshot_id,
+    DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, FileError, Redactor, Restic, ResticError, Target,
+    code_of, snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 
@@ -160,8 +160,12 @@ const HOOK_LAST_WORDS: Duration = Duration::from_secs(if cfg!(test) { 1 } else {
 const CANCELLED_HOOK_TIMEOUT: Duration = Duration::from_secs(60);
 /// The lines of an operation's log kept in memory.
 const OP_LOG_LINES: usize = history::LOG_LINES;
-/// Errors restic reports for single files during a backup: at most this many reach the log.
+/// Errors restic reports for single files during an operation: at most this many reach the log.
 const FILE_ERRORS_LOGGED: u64 = 50;
+/// The characters of the first of them that are told with the reason of a warning.
+const REASON_LIMIT: usize = 300;
+/// The folders of a plan that are not there, named in the reason of a warning; the rest are counted.
+const MISSING_NAMED: usize = 5;
 /// How often the progress of a running operation is saved in history.db.
 #[cfg(not(test))]
 const PROGRESS_SAVE: Duration = Duration::from_secs(5);
@@ -1467,6 +1471,56 @@ impl Engine {
         let store = Arc::clone(&self.store);
         let (id, code) = (repo.id.clone(), code.to_string());
         let _ = tokio::task::spawn_blocking(move || store.record_test("repo", &id, ok, &code, &Value::Null, None)).await;
+    }
+}
+
+// ---------------------------
+//   FileErrors
+// ---------------------------
+/// The files and the folders that restic could not read, or restore, in an operation: the first ones
+/// are named in its log, and all are counted.
+#[derive(Debug, Default)]
+struct FileErrors {
+    /// How many.
+    count: u64,
+    /// The first one, in words.
+    first: String,
+}
+
+// ---------------------------
+//   FileErrors impl
+// ---------------------------
+impl FileErrors {
+    /// Add the one that an object of restic's tells of, that it could not verb ("read"): its path.
+    fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<String> {
+        let FileError { item, why } = FileError::of(data)?;
+        let words = format!("Cannot {verb} {item}: {why}");
+        self.count += 1;
+        if self.count <= FILE_ERRORS_LOGGED {
+            engine.log(op, &words, SOURCE_RESTIC);
+        }
+        if self.count == 1 {
+            self.first = words;
+        }
+        Some(item)
+    }
+
+    /// Say in the log, at the end, how many were not named.
+    fn end(&self, engine: &Engine, op: &Operation, verb: &str) {
+        if self.count > FILE_ERRORS_LOGGED {
+            let more = self.count - FILE_ERRORS_LOGGED;
+            engine.log(op, &format!("Cannot {verb} {more} more"), SOURCE_RESTIC);
+        }
+    }
+
+    /// The first one and how many more, as the reason of a warning.
+    fn words(&self) -> String {
+        let first = crate::text::clip(&self.first, REASON_LIMIT);
+        match self.count {
+            0 => String::new(),
+            1 => first,
+            count => format!("{first} (and {} more)", count - 1),
+        }
     }
 }
 
