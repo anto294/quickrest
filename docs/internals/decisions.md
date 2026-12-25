@@ -115,6 +115,12 @@ Who asks the page for something in a repository (its snapshots, a folder, a file
 
 What restic says while it waits for a lock goes on its stdout, unless it writes JSON. `restic dump` writes there the bytes of the file too, so until 0.3.10 a file downloaded in that moment began with that line, and nothing told. Every `dump` now runs with `--quiet` (`DUMP`), and a test with the real engine reads a file while the repository is held, so a new restic that says something else there is found.
 
+## No room left: which disk
+
+restic has one exit code for whatever it did not expect, and a full disk is such a thing: the page said "Restic failed". What tells it is the text, and each storage has its own words for it, so `restic.rs` looks for those of the disks, the quotas, the servers and the clouds (`NO_ROOM`), and leaves alone the ones that a limit of requests uses too, such as "quota exceeded" with nothing else: "Restic failed" with the log is a smaller mistake than a full storage that is not.
+
+A disk that is full may be one of three, and each asks for something else of who reads. The storage's (`storage_full`); this machine's, with what restic writes here before it sends it, or in its cache (`machine_full`, told by the path); and in a restore the one where the files go (`restore_full`, when it is files that could not be written). With the storage full to the last byte restic does not even read, since it writes a lock first: the hint says it, because then neither a prune nor a restore can be the way out.
+
 ## Restore tests read back, never write
 
 `restic check` proves the repository is sound; it does not prove a file comes back as it was. Every week by default (`verify_schedule`), each repository of a plan reads back five files chosen at random in the plan's newest snapshot with `restic dump`, hashing them as they come: nothing is written to disk, so a test cannot fill it or overwrite anything. Of a file larger than 256 MiB it reads the first 64: until 0.3.12 such files were left out, and a plan of films or of the disks of virtual machines was said to be restorable with nothing read. restic checks every piece it reads; QuickRest checks the size against the snapshot and, when the source file has not changed since (same size, same time to the nanosecond), its SHA-256 against the source's. A source is read only if it is a regular file inside the backup roots, as a real path. The page shows when each plan was last verified.

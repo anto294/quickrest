@@ -411,7 +411,7 @@ pub(super) async fn get_download(
         let code = running.wait().await.ok().and_then(|s| s.code()).unwrap_or(-1);
         if code != EXIT_OK {
             let text = redact.apply(&String::from_utf8_lossy(&errors.await.unwrap_or_default()));
-            return restic_error(&code_of(code, "restic_failed"), text.trim());
+            return restic_error(&code_of(code, &text, "restic_failed"), text.trim());
         }
     }
     let repo = parts.store.config().repo(&id).map(|r| r.name.clone()).unwrap_or_default();

@@ -1818,6 +1818,12 @@ async fn backs_up_a_storage_folder_through_a_local_copy() {
     engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
     let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
     assert_eq!(op.error_code().as_deref(), Some("download_failed"));
+    // One that does not fit on the disk of the copies: it is this machine's that is full.
+    std::fs::create_dir(remote.join("TooMuch")).unwrap();
+    document["source_path"] = json!("TooMuch");
+    engine.store.save_plan(Some(&plan.id), &document).await.unwrap();
+    let op = run(&engine, BACKUP, &repo.id, Some(&plan.id), Value::Null).await;
+    assert_eq!(op.error_code().as_deref(), Some("machine_full"));
     // A copy not kept is gone after the backup.
     document["source_path"] = json!("Photos");
     document["source_keep"] = json!(false);
@@ -1874,6 +1880,49 @@ async fn restores_into_a_new_folder() {
     .await;
     // A name with pattern characters is asked for as itself; the snapshot holds none such.
     assert_eq!(pattern.error_code().as_deref(), Some("restore_nothing"));
+}
+
+/// With no room left, which disk is full: the storage, the one where the files of a restore go, or the
+/// one of this machine where the working files are.
+#[tokio::test]
+async fn what_is_full_is_told() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["retries"] = json!(0);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let says = |command: &str, words: &str| std::fs::write(dir.path().join(format!("says-{command}")), words).unwrap();
+    let code = async |kind: &str, params: Value| {
+        let op = run(&engine, kind, &repo, Some(&plan), params).await;
+        assert_eq!(op.status(), FAILED, "{}", op.with_log());
+        op.error_code().unwrap()
+    };
+    let full = "Save(<lock/aa>) failed: write /repo/locks/aa-tmp-1: no space left on device";
+    let root = dir.path().join("restore").to_string_lossy().into_owned();
+    let back = json!({"snapshot": "latest", "paths": [dir.path().join("data/docs")], "root": root, "name": "back"});
+    for (command, kind, params) in [
+        ("backup", BACKUP, Value::Null),
+        ("prune", PRUNE, Value::Null),
+        ("forget", FORGET, Value::Null),
+        ("ls", VERIFY, Value::Null),
+        // Not even a lock can be written there.
+        ("restore", RESTORE, back.clone()),
+    ] {
+        says(command, full);
+        assert_eq!(code(kind, params).await, "storage_full", "{command}");
+    }
+    says(
+        "backup",
+        "Fatal: write /var/lib/quickrest/tmp/restic-temp-pack-1: no space left on device",
+    );
+    assert_eq!(code(BACKUP, Value::Null).await, "machine_full");
+    let error = json!({"message": "write /back/a.txt: no space left on device"});
+    let file = json!({"message_type": "error", "error": error, "during": "restore", "item": "/docs/a.txt"});
+    says("restore", &format!("{file}\nFatal: There were 1 errors"));
+    let mut again = back;
+    again["name"] = json!("again");
+    assert_eq!(code(RESTORE, again).await, "restore_full");
 }
 
 /// A restore where a disk or a share is not mounted would write on the disk under it: refused, with

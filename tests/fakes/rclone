@@ -56,6 +56,9 @@ def sync(args):
     if remote not in parser or remote.startswith("bad") or not os.path.isdir(folder):
         log("error", "error reading source root directory: directory not found")
         sys.exit(3)
+    if path.endswith("TooMuch"):
+        log("error", f"Failed to copy: write {dest}/a.bin: no space left on device")
+        sys.exit(1)
     wanted = set()
     moved = 0
     total = sum(len(files) for _, _, files in os.walk(folder))

@@ -279,6 +279,11 @@ def main():
     if command == "version":
         print("restic 0.18.0 compiled with go1.24 on linux/amd64")
         return
+    # With a file says-COMMAND in FAKE_RESTIC_STATE, that command says what is in it, and fails.
+    says = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / f"says-{command}"
+    if says.exists():
+        print(says.read_text(), file=sys.stderr)
+        sys.exit(1)
     if os.environ.get("FAKE_RESTIC_FAIL") == command:
         print(f"Fatal: {command} failed on purpose", file=sys.stderr)
         sys.exit(1)

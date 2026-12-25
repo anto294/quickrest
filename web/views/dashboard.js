@@ -143,6 +143,9 @@ function errorHint(op) {
     closeDialog();
     go(`storages/${storage.id}`);
   }, "secondary small", "storage") : null;
+  // Which disk is full the service says by itself: the storage, or one that is not in the hints.
+  const full = { storage_full: "hint.storage_full", restore_full: "", machine_full: "" }[op.error_code];
+  if (full !== undefined) return full ? el("div", { class: "hint" }, icon("info"), el("p", { class: "grow", text: t(full) }), openStorage) : null;
   // The repository's place: the plan's own, or a replica's.
   const plan = repo ? (STATE.config.plans || []).find((p) => p.id === repo.plan) : null;
   const place = plan ? [plan, ...(plan.replicas || [])].find((p) => p.id === repo.id) : null;

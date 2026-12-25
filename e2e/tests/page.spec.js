@@ -302,6 +302,34 @@ test("a notice keeps a long setting inside its box", async ({ page }) => {
   expect(await overflows(page)).toEqual([]);
 });
 
+test("a failed operation says which disk is full, once, and what to do", async ({ page }) => {
+  const log = ["Started backup", "Save(<data/aa>) failed: write /repo/data/64/aa-tmp-596: no space left on device", "Fatal: unable to save snapshot"];
+  let code = "storage_full";
+  await answerWith(page, "/api/v1/operations/*", (op) => Object.assign(op, { status: "failed", error_code: code, error: log.at(-1), log }));
+  await logIn(page);
+  const { id } = await page.evaluate(async () => {
+    const plan = STATE.config.plans.find((one) => one.name === "Documents");
+    return (await api("GET", `/api/v1/operations?kind=backup&plan=${plan.id}&limit=1`)).data.at(-1);
+  });
+  const details = page.getByRole("dialog");
+  const open = async () => {
+    await page.evaluate((one) => showOperation(one), id);
+    await expect(details.locator("pre.log")).toContainText("no space left on device");
+  };
+  await open();
+  await expect(details.getByText("The storage is full")).toHaveCount(1);
+  await expect(details.locator(".hint")).toContainText("Free some room in it, or keep fewer snapshots and prune.");
+  await expect(details.locator(".hint").getByRole("button", { name: "Open the storage" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  // The disk of a restore, or this machine's own, is not the storage; an older one says it by its log alone.
+  for (const [now, words, hints] of [["restore_full", "The disk where the files go is full", 0], ["machine_full", "A disk of this machine is full", 0], ["restic_failed", "The storage is full: free some room, or prune the repository.", 1]]) {
+    code = now;
+    await open();
+    await expect(details.getByText(words)).toHaveCount(1);
+    await expect(details.locator(".hint")).toHaveCount(hints);
+  }
+});
+
 test("a restore where the disk is not mounted is refused, and goes on only if one says so", async ({ page }) => {
   const asked = [];
   const refused = { error: "restore_unmounted", problems: [{ field: "", code: "restore_unmounted", params: { text: "nas.lan:/a-share-with-a-long-name is not mounted at /mnt/nas" } }] };

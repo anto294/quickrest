@@ -3,8 +3,8 @@
 
 use super::{
     ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RETENTION_WAITS, Repo,
-    SOURCE_RESTIC, Target, Value, code_of, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds,
-    same_snapshot, snapshot_id,
+    SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds, same_snapshot,
+    snapshot_id,
 };
 
 impl Engine {
@@ -30,10 +30,7 @@ impl Engine {
             .run(target, &args, None, Some(&mut on_text), None, true, &op.cancel)
             .await?;
         if outcome.exit_code != EXIT_OK {
-            return Err(OpError::failed(
-                &code_of(outcome.exit_code, "forget_failed"),
-                &outcome.error_text(),
-            ));
+            return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
         let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
         let removed: u64 = groups.as_array().map_or(0, |groups| {
@@ -69,10 +66,7 @@ impl Engine {
         args.extend(plan.retention.args());
         let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
         if outcome.exit_code != EXIT_OK {
-            return Err(OpError::failed(
-                &code_of(outcome.exit_code, "forget_failed"),
-                &outcome.error_text(),
-            ));
+            return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
         let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
         let remove: Vec<String> = groups

@@ -142,6 +142,7 @@ fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "restore_unmounted" => "To write there all the same: --without-disk",
+        "storage_full" => return Some(text("hint.storage_full", &[])),
         _ => return None,
     };
     Some(how.into())

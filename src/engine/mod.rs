@@ -98,7 +98,7 @@ use crate::rclone::Rclone;
 use crate::recovery;
 use crate::restic::{
     DUMP, EXIT_INCOMPLETE, EXIT_NO_REPO, EXIT_OK, EXIT_WRONG_PASSWORD, FileError, Redactor, Restic, ResticError, Target,
-    code_of, snapshot_id,
+    snapshot_id,
 };
 use crate::store::{KeyMissing, Store};
 
@@ -1437,7 +1437,7 @@ impl Engine {
         };
         if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
             return Err(OpError::Failed {
-                code: code_of(outcome.exit_code, "restic_failed"),
+                code: outcome.code("restic_failed"),
                 text: outcome.error_text(),
                 retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
             });
@@ -1462,7 +1462,7 @@ impl Engine {
             .await?;
         if outcome.exit_code != EXIT_OK && outcome.exit_code != EXIT_INCOMPLETE {
             return Err(OpError::Failed {
-                code: code_of(outcome.exit_code, "restic_failed"),
+                code: outcome.code("restic_failed"),
                 text: outcome.error_text(),
                 retry: outcome.exit_code != EXIT_NO_REPO && outcome.exit_code != EXIT_WRONG_PASSWORD,
             });

@@ -83,18 +83,62 @@ static USERINFO: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"://[^/@\s]+@").
 /// How long a dump may still run once restic ended.
 const FEED_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// What is said where there is no room left: by a disk, a quota, a server or a cloud, each in its words.
+/// A limit of requests is not one of these: "quota exceeded" alone may be that.
+static NO_ROOM: LazyLock<Regex> = LazyLock::new(|| {
+    let words = [
+        "no space left on device",
+        "disk quota exceeded",
+        "insufficient[ _-]?(storage|space)",
+        "not enough (free |disk )?(space|storage)",
+        "(storage|space)[ _-]?(quota|cap|limit)( has been|_)? ?exceeded",
+        "quota ?limit ?reached",
+        "over quota",
+        "(disk|drive|storage|volume) (is|was) full",
+        "storage_?full",
+        "minimum free drive threshold",
+    ];
+    Regex::new(&format!("(?i){}", words.join("|"))).expect("a valid pattern")
+});
+/// A path of this machine among those that restic and rclone name: a pack before it is sent (TMPDIR), what is
+/// in restic's cache, rclone's configuration.
+static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
+    let cached = r"/[0-9a-f]{64}/(version|data|index|snapshots)\b";
+    Regex::new(&format!(r"restic-temp-pack-|CACHEDIR\.TAG|{cached}|/rclone\.conf")).expect("a valid pattern")
+});
+
 // ---------------------------
 //   code_of
 // ---------------------------
-/// The page's code for an exit code of restic.
-pub fn code_of(exit_code: i32, default: &str) -> String {
+/// The page's code for a run of restic that failed: by its exit code, else by what it said when there
+/// was no room left; default for anything else.
+pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
         EXIT_LOCKED => "repo_locked",
         EXIT_WRONG_PASSWORD => "repo_wrong_password",
-        _ => default,
+        _ => no_room(said).unwrap_or(default),
     }
     .to_string()
+}
+
+// ---------------------------
+//   no_room
+// ---------------------------
+/// The page's code when what was said is that there is no room left: on the disk of this machine where
+/// the working files are, else in the storage.
+fn no_room(said: &str) -> Option<&'static str> {
+    let line = said.lines().find(|line| NO_ROOM.is_match(line))?;
+    let own = OWN_FILE.is_match(line);
+    Some(if own { "machine_full" } else { "storage_full" })
+}
+
+// ---------------------------
+//   is_full
+// ---------------------------
+/// Whether what was said is that there is no room left where the files go.
+pub fn is_full(said: &str) -> bool {
+    NO_ROOM.is_match(said)
 }
 
 // ---------------------------
@@ -120,7 +164,7 @@ impl ResticError {
         Self {
             text: text.to_string(),
             exit_code: Some(exit_code),
-            code: code_of(exit_code, default),
+            code: code_of(exit_code, text, default),
         }
     }
 
@@ -274,6 +318,11 @@ pub struct Outcome {
 //   Outcome impl
 // ---------------------------
 impl Outcome {
+    /// The page's code for a run that failed (code_of).
+    pub fn code(&self, default: &str) -> String {
+        code_of(self.exit_code, &self.stderr.join("\n"), default)
+    }
+
     /// The last lines of stderr, for an error message.
     pub fn error_text(&self) -> String {
         let start = self.stderr.len().saturating_sub(10);
@@ -1328,8 +1377,8 @@ pub mod tests {
             redact.apply("bad secret-password and secret at rest:https://u:p@host/"),
             "bad *** and *** at rest:https://***@host/"
         );
-        assert_eq!(code_of(12, "x"), "repo_wrong_password");
-        assert_eq!(code_of(1, "x"), "x");
+        assert_eq!(code_of(12, "no space left on device", "x"), "repo_wrong_password");
+        assert_eq!(code_of(1, "Fatal: no", "x"), "x");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
@@ -1695,6 +1744,80 @@ echo 'words with secret-password'
         assert_eq!(objects[0], serde_json::json!({"message_type": "summary", "files_new": 3}));
         assert_eq!(objects[1]["error"]["message"], "no way to ***");
         assert_eq!(texts, vec!["a warning", "words with ***"]);
+    }
+
+    /// No room left, as each kind of storage says it: the storage is full, unless it is a file that restic
+    /// makes on this machine. A limit of requests, or a refusal, is not that.
+    #[test]
+    fn no_room_left_has_a_code() {
+        let id = "0a".repeat(32);
+        for (said, code) in [
+            (
+                "Save(<data/aa>) failed: write /repo/data/64/aa-tmp-596: no space left on device\nFatal: unable to save snapshot",
+                "storage_full",
+            ),
+            (
+                "Fatal: unable to save snapshot: sftp: no space left on device",
+                "storage_full",
+            ),
+            ("write /srv/aa-restic-temp-9f: disk quota exceeded", "storage_full"),
+            ("unexpected HTTP response (507): 507 Insufficient Storage", "storage_full"),
+            (
+                "rclone: googleapi: Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded",
+                "storage_full",
+            ),
+            ("rclone: quotaLimitReached: Insufficient space available", "storage_full"),
+            ("rclone: upload failed: path/insufficient_space/..", "storage_full"),
+            ("rclone: storage cap exceeded: 403 storage_cap_exceeded", "storage_full"),
+            (
+                "XMinioStorageFull: Storage backend has reached its minimum free drive threshold.",
+                "storage_full",
+            ),
+            ("rclone: error 2008: User is over quota.", "storage_full"),
+            (
+                "rclone: response error: An operation failed because the disk was full.",
+                "storage_full",
+            ),
+            (
+                "write /var/lib/quickrest/tmp/restic-temp-pack-12: no space left on device",
+                "machine_full",
+            ),
+            (
+                "unable to open cache: write /c/cache/CACHEDIR.TAG: no space left on device",
+                "machine_full",
+            ),
+            (
+                &format!("Copy: write /c/{id}/index/ab/tmp-12: no space left on device"),
+                "machine_full",
+            ),
+            (&format!("mkdir /c/{id}/data: no space left on device"), "machine_full"),
+            (
+                "rclone: Failed to save config: open /c/rclone/rclone.conf12: no space left on device",
+                "machine_full",
+            ),
+            // A pack is named as a repository is, and so is a volume of Docker: neither is the cache.
+            (
+                &format!("write /repo/data/ab/{id}-tmp-12: no space left on device"),
+                "storage_full",
+            ),
+            (
+                &format!("write /v/{id}/_data/index/x: no space left on device"),
+                "storage_full",
+            ),
+            (
+                "rclone: googleapi: Error 403: User rate limit exceeded., userRateLimitExceeded",
+                "x",
+            ),
+            (
+                "rclone: Quota exceeded for quota metric 'Queries' and limit 'Queries per minute'",
+                "x",
+            ),
+            ("open /repo/locks/aa-tmp: permission denied", "x"),
+            ("", "x"),
+        ] {
+            assert_eq!(code_of(1, said, "x"), code, "{said}");
+            assert_eq!(is_full(said), code != "x", "{said}");
+        }
     }
 
     /// What restic cannot read it tells on stderr, with --json too: that is an object like the others,

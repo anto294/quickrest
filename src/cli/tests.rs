@@ -350,6 +350,22 @@ async fn exit_codes() {
     let (code, out, _) = bench.run(&["backup", "Data", "--json"]).await;
     assert_eq!(code, EXIT_FAILED);
     assert_eq!(serde_json::from_str::<Value>(&out).unwrap()["error_code"], "hook_failed");
+    // With no room left in the storage it says so, and what to do.
+    let says = bench.dir.path().join("says-backup");
+    std::fs::write(
+        &says,
+        "Fatal: unable to save snapshot: write /r/data/a: no space left on device",
+    )
+    .unwrap();
+    bench.change(json!({"hooks": {}, "retries": 0})).await;
+    let (code, _, err) = bench.run(&["backup", "Data"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    let words = [
+        "The storage is full: nothing more can be written there.",
+        "Free some room in it, or keep fewer",
+    ];
+    assert!(words.iter().all(|one| err.contains(one)), "{err}");
+    std::fs::remove_file(&says).unwrap();
     // A copy whose repository is not there: the backup is good, with a warning.
     let copy = json!([{"storage": bench.disk, "path": "copy"}]);
     bench.change(json!({"hooks": {}, "replicas": copy})).await;
