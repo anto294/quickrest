@@ -1796,7 +1796,7 @@ async fn failures_hooks_and_replicas() {
     // another one is not refused after it was told as over.
     let (waits, go) = (hooks.join("waits.sh"), dir.path().join("go"));
     let script = format!(
-        "#!/bin/sh\necho waiting\nwhile [ ! -e {} ]; do sleep 0.05; done\n",
+        "#!/bin/sh\necho waiting\nfor _ in $(seq 400); do [ -e {} ] && break; sleep 0.05; done\n",
         go.display()
     );
     program(&waits, &script);
