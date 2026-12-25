@@ -1090,6 +1090,22 @@ test("a plan being written, or a repository being imported, stays when an operat
   }
 });
 
+test("a page that the status drew first is not drawn again by its cross-fade", async ({ page }) => {
+  // An operation starts while the page that one goes to is still to come: the status has it drawn.
+  const elsewhere = await operationElsewhere(page);
+  await logIn(page);
+  await twoStatuses(page);
+  const pages = await holdPages(page);
+  await page.goto("/#/plans/import");
+  await expect.poll(pages.count).toBe(1);
+  elsewhere.running = true;
+  const typed = page.locator('[data-field="path"]').locator("input, textarea");
+  await typed.fill("some/folder");
+  await pages.release();
+  await expect(typed).toHaveValue("some/folder");
+  await expect(typed).toBeFocused();
+});
+
 test("the times shown move on by themselves, and nothing else of a page does", async ({ page }) => {
   await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
   await logIn(page);
