@@ -199,8 +199,14 @@ pub fn check_sources(paths: &[String], roots: &[String]) -> Result<Vec<String>, 
     }
     let mut present = Vec::new();
     for path in paths {
-        if clean_path(path).as_deref() != Some(path.as_str()) || !within(path, roots) || !real_within(path, roots) {
+        if clean_path(path).as_deref() != Some(path.as_str()) || !within(path, roots) {
             return Err(PathError::new("path_outside_roots", path));
+        }
+        // Written inside them, and not there: a link leads out, and nobody would see why.
+        if !real_within(path, roots) {
+            let leads = realpath(Path::new(path));
+            let shown = format!("{path} → {}", leads.display());
+            return Err(PathError::new("path_outside_roots", &shown));
         }
         if fs::symlink_metadata(path).is_ok() {
             present.push(path.clone());
@@ -806,7 +812,11 @@ mod tests {
         );
         assert_eq!(check_sources(&[missing], &roots).unwrap_err().code, "paths_missing");
         let escape = root.join("escape").to_string_lossy().into_owned();
-        assert_eq!(check_sources(&[escape], &roots).unwrap_err().code, "path_outside_roots");
+        let refused = check_sources(std::slice::from_ref(&escape), &roots).unwrap_err();
+        assert_eq!(
+            (refused.code, refused.path),
+            ("path_outside_roots", format!("{escape} → /etc"))
+        );
         assert_eq!(check_sources(&[docs], &[]).unwrap_err().code, "backup_roots_unset");
         assert_eq!(
             check_sources(&["/etc".to_string()], &roots).unwrap_err().code,
