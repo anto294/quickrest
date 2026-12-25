@@ -77,7 +77,8 @@ Details, grades of each kind and limits: [Storages](../guide/storages.md).
 open is beside it (on a phone, one or the other). **Next** goes through them:
 
 1. **What**: folders and files, inside `BACKUP_ROOTS`, or start from a template (Home folders,
-   Server settings, Services and apps, Docker volumes). The page counts what a backup would take,
+   Server settings, Services and apps, Docker volumes); or [containers](../guide/plans.md#containers),
+   Docker's and Podman's, chosen by name. The page counts what a backup would take,
    and says how much of it are caches, downloaded packages and the like: a click leaves them out.
 2. **Where**: the storage and the folder that will hold the plan's repository. The page
    [says](../guide/plans.md#a-backup-on-the-disk-of-its-files) when the storage is on the disk of

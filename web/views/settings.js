@@ -719,19 +719,11 @@ function sealedText(source) {
   return t("sealing.with_vault", { key: `${source.mount}/${source.key}`, addr: source.addr });
 }
 
-// A step: its text, then its commands with a copy button.
-function sealingStep(text, command) {
-  return el("div", { class: "stack" },
-    el("p", { text }),
-    el("pre", { class: "log", text: command }),
-    el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")));
-}
-
 // How to seal the secrets at rest: one tab a method, each its steps.
 function sealingDialog() {
   const pane = (method) => (node) => node.append(el("div", { class: "stack" },
     el("p", { class: "muted", text: t(`sealing.${method}_intro`) }),
-    ...SEALING_STEPS[method].map((command, i) => sealingStep(t(`sealing.${method}_step${i + 1}`), command)),
+    ...SEALING_STEPS[method].map((command, i) => commandStep(t(`sealing.${method}_step${i + 1}`), command)),
     el("p", { class: "muted small", text: t(`sealing.${method}_after`) })));
   openDialog(t("sealing.how_title"), el("div", { class: "stack" },
     banner("warning", t("sealing.kit_first")),

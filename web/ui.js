@@ -483,6 +483,14 @@ function banner(kind, text, ...actions) {
     actions.length ? el("div", { class: "banner-actions" }, actions) : null);
 }
 
+// Something to do on the machine: what it is for, then its commands with a copy button.
+function commandStep(text, command) {
+  return el("div", { class: "stack" },
+    el("p", { text }),
+    el("pre", { class: "log", text: command }),
+    el("div", { class: "actions" }, button(t("action.copy"), () => copyText(command), "secondary small", "copy")));
+}
+
 // ---------------------------
 //   Dialog and side panel
 // ---------------------------
@@ -838,14 +846,16 @@ function chips(values, selected, onchange, multiple = true) {
 function segmented(values, value, onchange) {
   const box = el("div", { class: "segmented", role: "radiogroup" });
   let current = value;
+  // choose(v) does what a click on it does.
+  box.choose = (v) => {
+    current = v;
+    draw();
+    onchange(v);
+  };
   const draw = () => {
     clear(box);
     for (const [v, label] of values) {
-      box.append(el("button", { type: "button", role: "radio", "aria-checked": String(v === current), class: v === current ? "on" : "", onclick: () => {
-        current = v;
-        draw();
-        onchange(v);
-      } }, label));
+      box.append(el("button", { type: "button", role: "radio", "aria-checked": String(v === current), class: v === current ? "on" : "", onclick: () => box.choose(v) }, label));
     }
   };
   draw();

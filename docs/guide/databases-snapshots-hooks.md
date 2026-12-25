@@ -27,7 +27,7 @@ no snapshot ever holds half a database.
 |---|---|---|
 | Database | — | PostgreSQL, MySQL or MariaDB |
 | Where it runs | On this machine | or **in Docker**, or **in Podman** (see below) |
-| Container | — | its name or ID, as `docker ps` shows it |
+| Container | — | its name or ID, as `docker ps` shows it. The databases that containers of this machine run are under the field: a click fills in which one, where, and its user |
 | Host | the local socket | a path is a socket folder; a name or address goes over TCP |
 | Port | the program's own | |
 | Database user | the user the dump runs as | |
@@ -181,3 +181,21 @@ sqlite3 /srv/app/app.db ".backup /srv/app/app-backup.db"
 Choose `app-db` before the backup, and back up `/srv/app` with `app.db` left out (a pattern
 `/srv/app/app.db`). Keep hooks short and idempotent: a retry of the backup runs nothing
 again, but the next scheduled run does.
+
+### Example: stop the containers of a project
+
+```sh
+#!/bin/sh
+# /var/lib/quickrest/hooks/cloud: stop the containers of the project "cloud" before the backup, start them after.
+set -eu
+of_cloud=$(docker ps -aq --filter label=com.docker.compose.project=cloud)
+case "$QUICKREST_EVENT" in
+  before) docker stop $of_cloud ;;
+  *) docker start $of_cloud ;;
+esac
+```
+
+Choose `cloud` before the backup, after a backup and after a failure: the last one starts them again
+when the backup fails or is cancelled. They are down for as long as the backup runs, and the
+first one is the longest: make it once without the hook. A database that is stopped makes no dump,
+so its plan runs at another hour.

@@ -87,11 +87,12 @@ the new one is made in the page, and is not in the file.
 
 ## What: the sources
 
-**Back up from** one of three kinds:
+**Back up from** one of four kinds:
 
 | Source | What is backed up |
 |---|---|
 | **This machine** | folders and files inside `BACKUP_ROOTS` |
+| **Containers** | what the Docker and Podman containers you choose keep on this machine ([below](#containers)) |
 | **A storage** | a folder of an rclone storage (a cloud, a server): downloaded into a local copy first, then backed up; the storage is only read |
 | **A database** | the dump of a PostgreSQL, MySQL or MariaDB server, here or in a container ([details](databases-snapshots-hooks.md#database-dumps)) |
 
@@ -100,6 +101,49 @@ the new one is made in the page, and is not in the file.
 Type one folder or file per line, or **Choose in the folders**: a tree of the allowed
 folders, where ticking a folder backs it up whole and unticking something inside it leaves
 that out (it becomes an exclude). Up to 100 paths.
+
+### Containers
+
+**Containers** lists those of this machine, Docker's and Podman's, project by project. Tick one, or
+a whole project of docker compose, and what it keeps goes into **What to back up**: the folders
+written there are what is backed up, and you can add others.
+
+| Of a container | |
+|---|---|
+| Its volumes, and the folders and files it was given | backed up. A click on the name of one leaves it out |
+| The files it was made from: `compose.yaml` and its `.env` | backed up with what it keeps, where docker compose says which they are |
+| The files of a PostgreSQL, MySQL or MariaDB | not backed up: copied while the database runs, they may not open again. Its [dump](databases-snapshots-hooks.md#database-dumps) is, by a plan of its own: **Back up its dump** makes this plan that one, and once a plan of the other containers is saved its page offers **Plan its dump** |
+| What it was lent of the machine: Docker's socket, the time zone, `/proc` | not shown |
+
+**The plan remembers the containers**, and each of its backups looks at them again. It is made all
+the same, and ends with a warning when they keep something that no plan backs up: a volume added
+since, a database without a dump. So it does when a container is gone, or renamed: a project under
+another name has other volumes, and the plan would go on with the old ones. The plan's page says
+what is missing. Then **Change**, and **Back it up too**, or **Leave it out**: what is left out by
+name, a database by that of its files, is not told again. With a project ticked whole, the
+containers added to it later are looked at too. What is backed up never grows by itself, nor does
+what it costs on the storage.
+
+**The files are read while the containers run.** For an app that keeps a database in files, such as
+SQLite, stop it meanwhile with a [hook](databases-snapshots-hooks.md#example-stop-the-containers-of-a-project),
+or read from a [filesystem snapshot](databases-snapshots-hooks.md#filesystem-snapshots-zfs-btrfs).
+
+When something is not as you expect:
+
+- **The folders are said not to be on this machine.** Docker Desktop runs the containers in a virtual
+  machine of its own, and their volumes are there: only the folders you give them are here.
+- **A volume may not be backed up.** Docker keeps them in `/var/lib/docker/volumes`, which the
+  packages leave out of `BACKUP_ROOTS`. The page gives the line for `/etc/quickrest/env`, which is
+  root's to write; then `sudo systemctl restart quickrest`.
+- **Podman's containers are not there.** Podman tells them on a socket that is closed unless it is
+  opened: `sudo systemctl enable --now podman.socket`. It is root's alone.
+- **Those of a user are not there** (rootless Docker or Podman): only root's are asked. Choose their
+  volumes among the folders: `~/.local/share/docker/volumes`,
+  `~/.local/share/containers/storage/volumes`.
+- **QuickRest runs in a container itself**: it needs the socket, and to be given the folders
+  ([how, and what it means](../getting-started/install.md#the-other-containers-of-the-machine)).
+
+To bring one back, see [The data of a container](restore.md#the-data-of-a-container).
 
 ### A folder of a storage
 

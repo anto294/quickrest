@@ -116,9 +116,24 @@ function pruneBudgetField(draft) {
   return named("prune_budget", field(t("plan.prune_budget"), budget, t("plan.prune_budget_help")));
 }
 
+// The databases that the containers of a runtime are known to run, to choose one from; pick(one)
+// follows a click. Nothing where none is known: its name can be typed.
+function databaseChips(pick) {
+  const node = el("div", { class: "chips", hidden: true });
+  node.show = async (runtime, name) => {
+    if (runtime && !STATE.containers) await loadContainers();
+    const known = knownContainers().filter((one) => one.runtime === runtime && one.database);
+    clear(node).append(...known.map((one) => el("button", { type: "button", class: `chip${one.name === name ? " on" : ""}`, "aria-pressed": String(one.name === name), title: one.image, onclick: () => pick(one) },
+      one.name, el("span", { class: "chip-size", text: DB_KINDS[one.database.kind] }))));
+    node.hidden = !known.length;
+  };
+  return node;
+}
+
 // The database a plan dumps: which, where it runs, and how the dump logs in. Each field
 // edits draft.database; the password goes as draft.db_password when typed, "" when removed.
-function databaseSourcePart(draft) {
+// again() makes the part anew, from another database.
+function databaseSourcePart(draft, again) {
   const db = draft.database;
   const text = (key, attrs = {}) => textInput(db[key] || "", { class: "mono", spellcheck: "false", ...attrs, oninput: (e) => {
     db[key] = e.target.value.trim();
@@ -128,6 +143,14 @@ function databaseSourcePart(draft) {
   const drawFile = () => (file.textContent = t("db.file", { file: dumpFileName(db) }));
   const container = text("container", { placeholder: "postgres-1" });
   const containerField = named("database.container", field(t("db.container"), container, t("db.container_help")));
+  // What is known of the containers fills the fields: which database it is, and its user.
+  const known = databaseChips((one) => {
+    draft.database = databaseOf(one);
+    again();
+  });
+  container.after(known);
+  const drawKnown = () => known.show(db.runtime, db.container).then(drawPassword);
+  container.addEventListener("input", () => drawKnown());
   const osUser = text("os_user", { placeholder: "postgres" });
   const osUserField = named("database.os_user", field(t("db.os_user"), osUser, t("db.os_user_help")));
   // MySQL and MariaDB keep the scheduler's events apart from the rest: dumped when asked.
@@ -144,6 +167,7 @@ function databaseSourcePart(draft) {
   const podmanProblem = el("p", { class: "error small", text: STATE.config.podman_problem ? t(`error.${STATE.config.podman_problem}`) : "" });
   const drawWhere = () => {
     containerField.hidden = !db.runtime;
+    drawKnown();
     podmanProblem.hidden = db.runtime !== "podman" || !STATE.config.podman_problem;
   };
   const kind = segmented(Object.entries(DB_KINDS), db.kind, (value) => {
@@ -164,7 +188,24 @@ function databaseSourcePart(draft) {
     drawFile();
   });
   const password = secretField(t("db.password"), draft.db_password_set, { help: t("db.password_help"), removed: draft.db_password === "", onchange: (value) => (draft.db_password = value) });
+  // Where the container has it, for who has to type it: MySQL lets nobody in without one.
+  const given = el("small", { class: "warning", role: "status", hidden: true });
+  const drawPassword = () => {
+    const one = knownContainers().find((other) => other.runtime === db.runtime && other.name === db.container);
+    const name = one && one.database && one.database.kind === db.kind ? one.database.password : "";
+    given.textContent = name ? t("db.password_given", { container: db.container, name }) : "";
+    given.hidden = !name;
+    if (name && !draft.db_password_set) login.open = true;
+  };
+  password.querySelector(".field-error").before(given);
   const port = numberInput(db.port || "", 0, 65535, { placeholder: db.kind === "postgresql" ? "5432" : "3306", oninput: (e) => (db.port = Number(e.target.value) || 0) });
+  const login = more(t("db.login"), t("db.login_help"),
+    el("div", { class: "grid-fields" },
+      named("database.user", field(t("db.user"), text("user"), t("db.user_help"))),
+      named("db_password", password),
+      named("database.host", field(t("db.host"), text("host", { placeholder: "127.0.0.1" }), t("db.host_help"))),
+      named("database.port", field(t("db.port"), port)),
+      osUserField));
   const node = el("div", { class: "stack" },
     named("database.kind", field(t("db.kind"), kind)),
     named("database.runtime", field(t("db.runtime"), runtime, t("db.runtime_help"))),
@@ -173,13 +214,7 @@ function databaseSourcePart(draft) {
     named("database.name", field(t("db.name"), text("name", { placeholder: t("db.all") }), t("db.name_help"))),
     file,
     events,
-    more(t("db.login"), t("db.login_help"),
-      el("div", { class: "grid-fields" },
-        named("database.user", field(t("db.user"), text("user"), t("db.user_help"))),
-        named("db_password", password),
-        named("database.host", field(t("db.host"), text("host", { placeholder: "127.0.0.1" }), t("db.host_help"))),
-        named("database.port", field(t("db.port"), port)),
-        osUserField)));
+    login);
   drawWhere();
   drawEvents();
   drawFile();
@@ -266,8 +301,8 @@ function templateChips(draft, onpick) {
   return { node: el("div", { class: "field wide" }, el("span", { text: t("template.title") }), box, said), draw };
 }
 
-// What is backed up: folders of this machine, a folder of a storage or a database, then what is
-// left out of them.
+// What is backed up: folders of this machine, those of its containers, a folder of a storage or a
+// database, then what is left out of them.
 function whatPart(draft, ctx) {
   // The folders are one list, as text; the tree opens on demand and writes the same list, and
   // so do the templates. The presets and the filters edit the draft too: each redraws the others.
@@ -310,6 +345,8 @@ function whatPart(draft, ctx) {
       } }, t(`plan.preset_${key}`), size ? el("span", { class: "chip-size", text: bytes(size) }) : null);
     }));
   };
+  // The list of the containers, once it was opened.
+  let containers = null;
   const templates = ctx.fresh && !draft.like && PLAN_TEMPLATES.some(([, , values]) => values.paths.some(allowedPath)) ? templateChips(draft, () => {
     synced();
     ctx.remake("when", "retention");
@@ -317,6 +354,7 @@ function whatPart(draft, ctx) {
   // After a change in one place: the others show it.
   const synced = (from = null) => {
     if (from !== sources) sources.value = draft.paths.join("\n");
+    if (containers) containers.redraw();
     if (from !== excludes) excludes.value = draft.excludes.join("\n");
     drawLeftOut();
     drawPresets();
@@ -334,8 +372,10 @@ function whatPart(draft, ctx) {
     : null;
   if (snapshotToggle && snapshotProblem && !draft.fs_snapshot) snapshotToggle.input.disabled = true;
   // The list labeled as a field, the button and the line of what is left out under it.
-  const pathsField = named("paths", field(t("plan.paths"), sources,
-    STATE.config.roots.backup.length ? t("plan.paths_help", { roots: STATE.config.roots.backup.join(", ") }) : t("check.roots_unset", { name: "BACKUP_ROOTS" }), true));
+  const roots = STATE.config.roots.backup.join(", ");
+  const pathsHelp = () => t(!roots ? "check.roots_unset" : mode === "containers" ? "containers.paths_help" : "plan.paths_help", { roots, name: "BACKUP_ROOTS" });
+  const pathsField = named("paths", field(t("plan.paths"), sources, " ", true));
+  const pathsNote = pathsField.querySelector("small.muted");
   sources.after(el("div", { class: "actions start" }, browse), leftOut);
   const localPart = el("div", { class: "stack" }, pathsField, templates && templates.node, ctx.count.node);
   // Filters choose among files: a dump has none. Basic mode keeps the patterns and the caches;
@@ -356,27 +396,47 @@ function whatPart(draft, ctx) {
     toggle(t("plan.exclude_caches"), draft.exclude_caches, t("plan.exclude_caches_help"), (e) => (draft.exclude_caches = e.target.checked)),
     shownOption(!draft.one_file_system) && toggle(t("plan.one_file_system"), draft.one_file_system, t("plan.one_file_system_help"), (e) => (draft.one_file_system = e.target.checked)));
   const presetPart = el("div", { class: "field wide" }, el("span", { text: t("plan.presets") }), presets, el("small", { class: "muted", text: t("plan.presets_help") }));
+  const containersPart = el("div");
   const storagePart = el("div");
   const databasePart = el("div");
-  // The three sources keep their own choices, so going from one to another loses nothing. The
-  // choice is a property the document sent leaves out (draftOf): the core reads source.
-  let mode = dumpsDatabase(draft) ? "database" : draft.source ? "storage" : "local";
+  // The sources keep their own choices, so going from one to another loses nothing. The choice is
+  // a property the document sent leaves out (draftOf): the core reads source. The containers are
+  // another way to the same list of folders, this machine's.
+  let mode = dumpsDatabase(draft) ? "database" : draft.source ? "storage" : draft.containers.length ? "containers" : "local";
   let lastSource = draft.source || (sourceStorages()[0] || {}).id || "";
   let lastDatabase = dumpsDatabase(draft) ? { ...draft.database } : { kind: "postgresql", runtime: "", container: "", host: "", port: 0, user: "", name: "", os_user: "postgres", events: false };
   const kindHelp = el("p", { class: "muted small" });
   const drawKind = () => {
+    const here = ["local", "containers"].includes(mode);
     kindHelp.textContent = mode === "local" ? "" : t(`source.${mode}_help`);
     kindHelp.hidden = mode === "local";
-    localPart.hidden = mode !== "local";
+    containersPart.hidden = mode !== "containers";
+    pathsNote.textContent = pathsHelp();
+    localPart.hidden = !here;
+    if (templates) templates.node.hidden = mode !== "local";
     storagePart.hidden = mode !== "storage";
     databasePart.hidden = mode !== "database";
     filters.hidden = mode === "database";
     presetPart.hidden = mode === "database";
-    if (snapshotToggle) snapshotToggle.hidden = mode !== "local";
+    if (snapshotToggle) snapshotToggle.hidden = !here;
+    if (mode === "containers" && !containers) {
+      containers = containerChoice(draft, synced, ctx.fresh ? dump : null);
+      containersPart.append(containers);
+    }
     if (mode === "storage" && !storagePart.childElementCount) storagePart.append(storageSourcePart(draft));
-    if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft));
+    if (mode === "database" && !databasePart.childElementCount) databasePart.append(databaseSourcePart(draft, () => {
+      clear(databasePart);
+      drawKind();
+      ctx.changed();
+    }));
   };
-  const kinds = segmented([["local", t("source.local")], ["storage", t("source.storage")], ["database", t("source.database")]], mode, (key) => {
+  // The dump of a container's database, in the place of the containers.
+  const dump = (one) => {
+    lastDatabase = databaseOf(one);
+    kinds.choose("database");
+    ctx.changed();
+  };
+  const kinds = segmented([["local", t("source.local")], ["containers", t("source.containers")], ["storage", t("source.storage")], ["database", t("source.database")]], mode, (key) => {
     if (mode === key) return;
     if (draft.source) lastSource = draft.source;
     if (dumpsDatabase(draft)) lastDatabase = { ...draft.database };
@@ -394,6 +454,7 @@ function whatPart(draft, ctx) {
   drawKind();
   const node = el("div", { class: "stack" },
     el("div", { class: "field wide" }, el("span", { text: t("source.title") }), kinds, kindHelp),
+    containersPart,
     localPart,
     storagePart,
     databasePart,
@@ -688,7 +749,7 @@ function planParts() {
 // The part a problem's field belongs to; "" for the name, which stands over all of them.
 function partOf(fieldName) {
   const top = fieldName.split(".")[0];
-  const map = { name: "", paths: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
+  const map = { name: "", paths: "what", containers: "what", source: "what", source_path: "what", source_keep: "what", excludes: "what", iexcludes: "what", exclude_larger_than: "what", exclude_caches: "what", one_file_system: "what", fs_snapshot: "what", database: "what", db_password: "what", storage: "where", path: "where", own_key: "where", password: "where", compression: "where", replicas: "where", schedule: "when", start_delay: "when", rpo_hours: "when", retention: "retention", prune_schedule: "checks", prune_budget: "checks", check_schedule: "checks", check_subset: "checks", verify_schedule: "checks" };
   return map[top] ?? "advanced";
 }
 

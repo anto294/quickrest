@@ -22,6 +22,7 @@ function newPlanDocument(on = "") {
     compression: "auto",
     pack_size: 0,
     paths: [],
+    containers: [],
     source: "",
     source_path: "",
     source_keep: true,
@@ -98,10 +99,10 @@ function importedDocument(found) {
 // it: its snapshots and its keys (a key of its own is a new one here), the address that its
 // monitoring watches, the password of its database, which the page never reads. Its folders are
 // beside the other's, by the new name: like (not sent) is the plan, within the folder over them.
-function duplicateDocument(plan) {
+function duplicateDocument(plan, name = nextName(plan.name)) {
   const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set"];
   const draft = Object.fromEntries(Object.entries(structuredClone(plan)).filter(([name]) => !own.includes(name)));
-  draft.name = nextName(plan.name);
+  draft.name = name;
   draft.enabled = true;
   draft.replicas = plan.replicas.map(({ storage, path, own_key }) => ({ storage, path, own_key }));
   for (const place of [draft, ...draft.replicas]) {
@@ -132,12 +133,15 @@ function lastFolder(path) {
 }
 
 // A name for what a draft backs up, until somebody writes one: that of its template, of its
-// folders, of its storage or of its database. When a plan has it already, a number follows.
+// folders, of its containers, of its storage or of its database. When a plan has it already, a number follows.
 function proposedName(draft) {
   const capital = (text) => text.charAt(0).toLocaleUpperCase(I18N.locale) + text.slice(1);
   let name = "";
   if (dumpsDatabase(draft)) {
-    name = capital(draft.database.name || DB_KINDS[draft.database.kind] || "");
+    name = capital(draft.database.name || draft.database.container || DB_KINDS[draft.database.kind] || "");
+  } else if (draft.containers.length && !draft.from_storage) {
+    name = capital(containerNames({ containers: draft.containers.slice(0, 1) }));
+    if (draft.containers.length > 1) name = t("plan.name_and_more", { name, count: draft.containers.length - 1 });
   } else if (draft.from_storage) {
     name = capital(lastFolder(draft.source_path || "") || (storageOf(draft.source) || {}).name || "");
   } else if (draft.paths.length) {
@@ -554,18 +558,36 @@ function duplicateNotice(plan) {
   ].filter(Boolean).join(" "));
 }
 
+// A new plan for the dump of a container's database, with the storage, the schedule and the
+// retention of the plan that was made for the container.
+function dumpPlan(plan, one) {
+  STATE.planDump = one;
+  duplicatePlan(plan);
+}
+
+// Its document: like a duplicate, of nothing that is about files. The name comes from the container.
+function dumpDocument(plan, one) {
+  const { paths, containers, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks } = newPlanDocument();
+  const its = { paths, containers, excludes, iexcludes, exclude_larger_than, fs_snapshot, hooks, database: databaseOf(one) };
+  return Object.assign(duplicateDocument(plan, proposedName(its)), its);
+}
+
 // The page of a new plan: from nothing, from another plan, or from what the import page found.
 async function planEditorPage(view) {
   setHeader(t("plan.new_title"), ["plans", t("nav.plans")]);
   // What the import page found, the plan to make another one like, or the storage a new plan
   // was asked for on, is used once: going back to a new plan starts empty.
-  const { imported, planStorage } = STATE;
+  const { imported, planStorage, planDump } = STATE;
   const like = planOf(STATE.planLike);
-  Object.assign(STATE, { imported: null, planStorage: "", planLike: "" });
-  const draft = imported ? draftOf(importedDocument(imported)) : like ? draftOf(duplicateDocument(like)) : draftOf(newPlanDocument(planStorage), false);
+  Object.assign(STATE, { imported: null, planStorage: "", planLike: "", planDump: null });
+  const draft = imported ? draftOf(importedDocument(imported))
+    : like && planDump ? draftOf(dumpDocument(like, planDump), false)
+      : like ? draftOf(duplicateDocument(like)) : draftOf(newPlanDocument(planStorage), false);
   // Leaving it half written is asked about first.
   const page = guardForm(planEditor(draft, null, {
-    notice: imported ? banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) })) : like ? duplicateNotice(like) : null,
+    notice: imported ? banner("info", t("import.editing", { count: imported.snapshots, n: number(imported.snapshots) }))
+      : like && planDump ? banner("info", t("containers.dump_notice", { name: like.name, container: planDump.name }))
+        : like ? duplicateNotice(like) : null,
     done: async (plan, run) => {
       formSaved(page);
       await refresh();
