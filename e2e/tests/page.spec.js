@@ -3042,11 +3042,11 @@ test("the dots of a retention stay over its line, not on the words under it", as
   expect(highest).toBeGreaterThanOrEqual(top - 1);
 });
 
-/** The rows of the screen's last lines, inside the side panel, with something else than its background. */
-async function underTheButtons(page) {
-  const panel = await page.locator("#panel").boundingBox();
+/** The rows of the screen's last lines, inside box, with something else than its background. */
+async function underTheButtons(page, box = "#panel") {
+  const at = await page.locator(box).boundingBox();
   const { height } = page.viewportSize();
-  const shot = await page.screenshot({ clip: { x: panel.x + 2, y: height - 4, width: panel.width - 4, height: 4 } });
+  const shot = await page.screenshot({ clip: { x: at.x + 2, y: height - 4, width: at.width - 4, height: 4 } });
   return page.evaluate(async (data) => {
     const image = new Image();
     image.src = `data:image/png;base64,${data}`;
@@ -3069,24 +3069,42 @@ async function underTheButtons(page) {
   }, shot.toString("base64"));
 }
 
-test("nothing of a panel shows under its buttons, wherever it is scrolled", async ({ page }) => {
-  await logIn(page);
-  await page.goto("/#/storages");
-  await page.locator("article.storage").first().getByRole("button", { name: "Edit" }).click();
-  const body = page.locator("#panel-body");
-  await expect(body.locator(".actions.sticky")).toBeVisible();
-  // As long as it takes to scroll, with words on every line.
-  await body.evaluate((node) => {
-    const words = Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) });
-    node.querySelector(".actions.sticky").parentElement.prepend(words);
+// A screen whose pixels are not those of the page rounds elsewhere.
+for (const scale of [1, 1.5]) {
+  test.describe(`on a screen of ${scale} pixels a point`, () => {
+    test.use({ deviceScaleFactor: scale });
+
+    test("nothing of a panel shows under its buttons, wherever it is scrolled", async ({ page }) => {
+      await logIn(page);
+      await page.goto("/#/storages");
+      await page.locator("article.storage").first().getByRole("button", { name: "Edit" }).click();
+      const body = page.locator("#panel-body");
+      await expect(body.locator(".actions.sticky")).toBeVisible();
+      // As long as it takes to scroll, with words on every line.
+      await body.evaluate((node) => {
+        const words = Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) });
+        node.querySelector(".actions.sticky").parentElement.prepend(words);
+      });
+      // The panel has slid in.
+      await expect.poll(() => page.locator("#panel").evaluate((node) => getComputedStyle(node).transform)).toBe("none");
+      for (const top of [0, 7, 13, 24, 31, 101]) {
+        await body.evaluate((node, y) => node.scrollTo(0, y), top);
+        expect(await underTheButtons(page), `scrolled by ${top}`).toEqual([]);
+      }
+    });
+
+    test("nothing of a new plan shows under its buttons, wherever the page is scrolled", async ({ page }) => {
+      await logIn(page);
+      await page.goto("/#/plans/new");
+      await openPart(page.locator("#view"), "What");
+      await page.locator(".plan-part .part-body").first().evaluate((node) => node.prepend(Object.assign(document.createElement("div"), { textContent: "words ".repeat(4000) })));
+      for (const top of [0, 7, 13, 24, 31, 101]) {
+        await page.evaluate((y) => window.scrollTo(0, y), top);
+        expect(await underTheButtons(page, ".plan-part"), `scrolled by ${top}`).toEqual([]);
+      }
+    });
   });
-  // The panel has slid in.
-  await expect.poll(() => page.locator("#panel").evaluate((node) => getComputedStyle(node).transform)).toBe("none");
-  for (const top of [0, 7, 13, 24, 31, 101]) {
-    await body.evaluate((node, y) => node.scrollTo(0, y), top);
-    expect(await underTheButtons(page), `scrolled by ${top}`).toEqual([]);
-  }
-});
+}
 
 test("a schedule is said in words only when they are true", async ({ page }) => {
   await logIn(page);

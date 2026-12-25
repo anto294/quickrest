@@ -3674,13 +3674,14 @@ button.outline-row:hover {
   content: "!";
 }
 
-/* The buttons: at the foot of the screen while what is over them scrolls. */
+/* The buttons: at the foot of the screen while what is over them scrolls, and two pixels under
+   it (.actions.sticky says why). */
 .editor-foot {
   position: sticky;
-  bottom: 0;
+  bottom: -2px;
   z-index: 3;
   margin: auto -1.4rem -1.25rem;
-  padding: 0.8rem 1.4rem;
+  padding: 0.8rem 1.4rem calc(0.8rem + 2px);
   background: var(--surface);
   border-top: 1px solid var(--border);
   border-end-start-radius: var(--radius);
@@ -3730,7 +3731,7 @@ button.outline-row:hover {
   }
 
   .plan-outline .editor-foot {
-    bottom: -1.25rem;
+    bottom: calc(-1.25rem - 2px);
     margin-inline: -1rem;
     padding-inline: 1rem;
   }
