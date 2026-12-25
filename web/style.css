@@ -2838,11 +2838,26 @@ details > summary {
   background: color-mix(in srgb, var(--danger) 9%, var(--surface));
 }
 
+/* Where there is no room for both, on a phone, the buttons go under the words. */
+.plan-error > .grow {
+  flex-basis: 16rem;
+}
+
 .plan-error > .icon {
   color: var(--danger);
   width: 1.4rem;
   height: 1.4rem;
   flex: none;
+}
+
+/* Its last backup ended with a warning. */
+.plan-error.warned {
+  border-color: color-mix(in srgb, var(--warn) 45%, transparent);
+  background: color-mix(in srgb, var(--warn) 10%, var(--surface));
+}
+
+.plan-error.warned > .icon {
+  color: var(--warn);
 }
 
 /* The six facts of a plan in even rows: three by two, then two by three, then one column;

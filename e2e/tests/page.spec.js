@@ -3145,6 +3145,29 @@ test("containers are chosen by name, and what they keep goes into the plan", asy
   });
 });
 
+test("the page of a plan says why its last backup ended with a warning", async ({ page }) => {
+  const last = { id: 1, status: "warning", error_code: "part_unmounted", error: "/srv/nas is empty", ended: Math.floor(Date.now() / 1000) - 7200 };
+  await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { last }));
+  await logIn(page);
+  await openPlan(page);
+  const said = page.locator(".plan-error");
+  await expect(said).toContainText("the disk or the share they are on is not mounted, and they are empty");
+  await expect(said).toContainText("The last backup ended with a warning 2 hours ago");
+  await expect(said.getByRole("button", { name: "Details" })).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".plan-error")).toEqual([]);
+  // The words have the width of the page, not what the buttons beside them leave on a phone.
+  const wide = (node) => node.evaluate((one) => one.getBoundingClientRect().width);
+  expect(await wide(said.locator("strong"))).toBeGreaterThan((await wide(said)) * 0.6);
+  // What the containers keep has a note of its own.
+  last.error_code = "containers_uncovered";
+  await page.evaluate(() => refresh());
+  await expect(said).toHaveCount(0);
+  Object.assign(last, { status: "success", error_code: null });
+  await page.evaluate(() => refresh());
+  await expect(said).toHaveCount(0);
+});
+
 test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
   // The volumes are on a disk of their own; one folder of a saved plan is a link, another leads elsewhere.
   await someContainers(page, (told) => {

@@ -1403,6 +1403,7 @@
   "plan.verify_help": "Reads a few random files of the newest snapshot back and compares them with the source.",
   "plan.verify_off": "Restore tests off",
   "plan.verify_schedule": "Restore test",
+  "plan.warned_at": "The last backup ended with a warning {time}",
   "plan.what": "What",
   "plan.where": "Where",
   "plan_state.failing": "Failing",
