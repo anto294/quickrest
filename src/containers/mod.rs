@@ -48,6 +48,8 @@ const MAX_CONTAINERS: usize = 1000;
 const MAX_FOLDERS: usize = 100;
 /// The letters of an image's name shown at most.
 const IMAGE_SHOWN: usize = 120;
+/// The links followed from one folder of the machine to another, at most.
+const LINKS: usize = 8;
 /// The letters of an ID that Docker and Podman show.
 const SHORT_ID: usize = 12;
 
@@ -869,6 +871,20 @@ fn is_link(path: &str) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|found| found.is_symlink())
 }
 
+/// Where a path that is not there would be, when a link on its way leads to an absolute path.
+fn led_away(path: &str) -> Option<String> {
+    if std::fs::metadata(path).is_ok() {
+        return None;
+    }
+    // From the top: what comes after a link is behind it.
+    let mut parts: Vec<&Path> = Path::new(path).ancestors().collect();
+    parts.reverse();
+    let link = parts.into_iter().find(|part| part.to_str().is_some_and(is_link))?;
+    let target = std::fs::read_link(link).ok().filter(|target| target.is_absolute())?;
+    let whole = target.join(Path::new(path).strip_prefix(link).ok()?);
+    clean_path(whole.to_str()?)
+}
+
 /// A path with its links followed.
 fn real_path(path: &str) -> String {
     realpath(Path::new(path)).to_string_lossy().into_owned()
@@ -904,6 +920,8 @@ impl Runtime {
 // ---------------------------
 /// The machine as this service sees it, for the folders of its containers.
 struct Machine<'a> {
+    /// Whether this service runs in a container.
+    inside: bool,
     /// Its own container, when it runs in one: None when it does and nobody can tell which.
     given: Option<Vec<(String, String)>>,
     /// Its own ID, "" on the machine.
@@ -932,11 +950,25 @@ impl<'a> Machine<'a> {
             }),
         };
         Self {
+            inside: *here != Here::Machine,
             given,
             own,
             roots,
             disks,
         }
+    }
+
+    /// Where a path of the machine is for this service, and what it is on the machine: another one
+    /// when a link in a folder given to a container leads out of it, as the machine has it.
+    fn found(&self, path: &str) -> (Option<String>, String) {
+        let mut path = path.to_string();
+        for _ in 0..LINKS {
+            let seen = self.seen(&path);
+            let away = seen.as_deref().filter(|_| self.inside).and_then(led_away);
+            let Some(target) = away else { return (seen, path) };
+            path = target;
+        }
+        (self.seen(&path), path)
     }
 
     /// Where a path of the machine is for this service.
@@ -983,7 +1015,7 @@ impl<'a> Machine<'a> {
 
     /// A mount of a container as a folder to back up, or not.
     fn folder(&self, mount: &Mounted, raw: &Raw) -> Folder {
-        let seen = self.seen(&mount.source);
+        let (seen, source) = self.found(&mount.source);
         // What nobody can look into without waiting is a folder: only those are shared or mounted.
         let by_path = seen.as_deref().is_some_and(|path| self.disks.told_by_path(path));
         let there = seen.as_deref().filter(|_| !by_path).map(std::fs::metadata);
@@ -991,9 +1023,8 @@ impl<'a> Machine<'a> {
             .as_ref()
             .is_none_or(|found| found.as_ref().is_ok_and(|found| found.is_dir() || found.is_file()));
         let missing = matches!(there, Some(Err(_)));
-        let of_the_machine = OF_THE_MACHINE.contains(&mount.source.as_str())
-            || within(&mount.source, &TREES_OF_THE_MACHINE)
-            || (!is_data && !missing);
+        let of_the_machine =
+            OF_THE_MACHINE.contains(&source.as_str()) || within(&source, &TREES_OF_THE_MACHINE) || (!is_data && !missing);
         // Where the image keeps its database; or all it may write, when none of it is there.
         let of_the_database = |mount: &Mounted| {
             let related = |at: &String| within(&mount.inside, &[at]) || within(at, &[&mount.inside]);
@@ -1011,7 +1042,7 @@ impl<'a> Machine<'a> {
         let path = match &seen {
             Some(path) if !by_path && holds != Holds::Machine => real_path(path),
             Some(path) => path.clone(),
-            None => mount.source.clone(),
+            None => source,
         };
         let problem = if seen.is_none() {
             "unseen"
@@ -1909,6 +1940,62 @@ pub(crate) mod tests {
             assert_eq!(gaps, usize::from(!covered && excludes == json!([])), "{paths} {excludes}");
             store.delete_plan(&plan.id).await.unwrap();
         }
+    }
+
+    /// In a container a link in a folder it was given leads to where the machine has it: that may be
+    /// in another folder it was given, or in none.
+    #[tokio::test]
+    async fn a_link_seen_from_a_container() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(store_in(dir.path()));
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let at = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+        std::fs::create_dir_all(at("apps")).unwrap();
+        std::fs::create_dir_all(at("more/wiki/html")).unwrap();
+        for (to, link) in [
+            ("/machine/disk", "apps/away"),
+            ("/machine/more/wiki", "apps/wiki"),
+            ("gone", "apps/broken"),
+        ] {
+            std::os::unix::fs::symlink(to, at(link)).unwrap();
+        }
+        let own = told(
+            'a',
+            "quickrest",
+            "quickrest",
+            "",
+            &[
+                ("bind", "", "/machine/apps", &at("apps"), false),
+                ("bind", "", "/machine/more", &at("more"), false),
+            ],
+        );
+        let app = told(
+            'b',
+            "app",
+            "nginx",
+            "",
+            &[
+                ("bind", "", "/machine/apps/away/films", "/films", true),
+                ("bind", "", "/machine/apps/wiki/html", "/html", true),
+                ("bind", "", "/machine/apps/broken", "/broken", true),
+            ],
+        );
+        let fake = Fake::start(dir.path(), "docker.sock", json!([own, app]));
+        let looker = containers(&store, dir.path(), &fake, Here::Container(Some(id('a'))));
+        let look = looker.look().await;
+        let base = format!("{}/data/", dir.path().display());
+        assert_eq!(
+            folders(&look, "app", &base),
+            [
+                ("apps/broken", None, Holds::Data, "missing"),
+                ("/machine/disk/films", None, Holds::Data, "unseen"),
+                ("more/wiki/html", None, Holds::Data, ""),
+            ]
+        );
+        let plan = json!({"paths": [at("apps"), at("more")], "containers": ["docker:app"]});
+        let plan = plan_on(&store, dir.path(), &disk, "app", plan).await;
+        let gaps: Vec<String> = uncovered(&plan, &store.config(), &look).iter().map(Gap::text).collect();
+        assert_eq!(gaps, ["app keeps data in /machine/disk/films, and no plan backs it up"]);
     }
 
     /// A plan that stays on one filesystem gets to a folder on another one only from there.
