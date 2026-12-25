@@ -58,7 +58,7 @@ use crate::procs::{LogBuffer, lock};
 use crate::rclone::Rclone;
 use crate::rclone::{JOTTACLOUD, LOGIN_TOKEN};
 use crate::recovery::{self, SealError};
-use crate::restic::{DUMP, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, code_of, snapshot_id};
+use crate::restic::{DUMP, EXIT_NO_REPO, EXIT_OK, Outcome, Redactor, Restic, ResticError, Target, snapshot_id};
 use crate::roles;
 use crate::selfbackup::{self, STATE_SEAL};
 use crate::store::{Store, StoreError};

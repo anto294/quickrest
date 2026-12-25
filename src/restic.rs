@@ -113,6 +113,9 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
     let cached = r"/[0-9a-f]{64}/(version|data|index|snapshots)\b";
     Regex::new(&format!(r"restic-temp-pack-|CACHEDIR\.TAG|{cached}|/rclone\.conf")).expect("a valid pattern")
 });
+/// The second line of a call in the trace that restic adds to an error it did not expect; the first is the
+/// name of the function.
+static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$").expect("a valid pattern"));
 
 // ---------------------------
 //   code_of
@@ -138,6 +141,23 @@ fn no_room(said: &str) -> Option<&'static str> {
     let line = said.lines().find(|line| NO_ROOM.is_match(line))?;
     let own = OWN_FILE.is_match(line);
     Some(if own { "machine_full" } else { "storage_full" })
+}
+
+// ---------------------------
+//   without_calls
+// ---------------------------
+/// What restic said, without the trace of its calls: it says nothing to who reads, and the last lines
+/// of an error would be of it alone.
+fn without_calls(said: &str) -> String {
+    let mut words: Vec<&str> = Vec::new();
+    for line in said.lines() {
+        if CALL.is_match(line) {
+            words.pop();
+        } else {
+            words.push(line);
+        }
+    }
+    words.join("\n")
 }
 
 // ---------------------------
@@ -169,7 +189,7 @@ impl ResticError {
     /// An error of a run that exited with exit_code.
     pub fn exited(text: &str, exit_code: i32, default: &str) -> Self {
         Self {
-            text: text.to_string(),
+            text: without_calls(text.trim()),
             exit_code: Some(exit_code),
             code: code_of(exit_code, text, default),
         }
@@ -363,7 +383,8 @@ fn plain_error(line: &str) -> String {
         };
         message.and_then(Value::as_str).map(str::to_string)
     };
-    told.as_ref().and_then(message).unwrap_or_else(|| line.to_string())
+    let words = told.as_ref().and_then(message);
+    words.map_or_else(|| line.to_string(), |words| without_calls(&words))
 }
 
 // ---------------------------
@@ -1054,7 +1075,12 @@ impl Restic {
             }
         });
         let mut kept: VecDeque<String> = VecDeque::with_capacity(STDERR_LINES);
+        // Of a trace (without_calls) nothing is kept: it is longer than what is.
         let mut keep = |text: String| {
+            if CALL.is_match(&text) {
+                kept.pop_back();
+                return;
+            }
             if kept.len() >= STDERR_LINES {
                 kept.pop_front();
             }
@@ -1530,6 +1556,29 @@ pub mod tests {
             "{not json",
         ];
         assert_eq!(failed.error_text(), words.join("\n"));
+    }
+
+    /// The reason of a failure is what restic said, without the trace of its calls, which is longer than
+    /// what is kept: as lines, as the message of an object, as the text of a download.
+    #[tokio::test]
+    async fn the_calls_are_left_out() {
+        let calls = "main.call\n\tgithub.com/restic/main.go:7\n".repeat(60);
+        let said =
+            format!("unable to open cache: no\nno\n{calls}readVersion\n{calls}runtime.goexit\n\truntime/asm_amd64.s:1264");
+        let words = "unable to open cache: no\nno\nreadVersion";
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, _) = fake_restic(dir.path());
+        let (to, never) = (target("/r"), CancellationToken::new());
+        let object = serde_json::json!({"message_type": "exit_error", "code": 1, "message": said}).to_string();
+        for said in [&said, &object] {
+            std::fs::write(dir.path().join("says-check"), said).unwrap();
+            let outcome = restic
+                .run(&to, &["check".to_string()], None, None, None, false, &never)
+                .await
+                .unwrap();
+            assert_eq!((outcome.exit_code, outcome.error_text().as_str()), (1, words));
+        }
+        assert_eq!(ResticError::exited(&format!("{said}\n"), 1, "x").text, words);
     }
 
     /// The cache stops no run. A version that is no number, as a full disk or a power cut leaves it, is
