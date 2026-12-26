@@ -313,7 +313,7 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
     }
     const short = seen.free !== null && seen.free !== undefined && seen.bytes > seen.free;
     const nothing = !seen.add && !seen.replace && !seen.delete && !seen.partial;
-    if (short || nothing) {
+    if (nothing) {
       actions.append(el("div", { class: "actions" }, button(t("action.preview_again"), preview, "secondary", "refresh")));
       return;
     }
@@ -324,8 +324,9 @@ function restoreBox(repo, snap, paths, done = closeDialog, preset = {}) {
       await run(box.headers());
       go_.disabled = false;
     }, state.existing === "rollback" || seen.delete ? "danger" : "", "restore");
-    // A preview that was stopped did not see everything: said, and agreed to, before going on.
-    const agree = seen.partial ? toggle(t("restore.partial_agree"), false, "", (e) => (go_.disabled = !e.target.checked)) : null;
+    // A preview that was stopped did not see everything, and what does not seem to fit may be holes,
+    // which take no room: said, and agreed to, before going on.
+    const agree = seen.partial || short ? toggle(t(short ? "restore.short_agree" : "restore.partial_agree"), false, short ? t("restore.short_agree_help") : "", (e) => (go_.disabled = !e.target.checked)) : null;
     go_.disabled = Boolean(agree);
     actions.append(...[
       el("p", { class: "muted small", text: t("restore.reauth") }),

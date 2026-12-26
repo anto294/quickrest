@@ -1545,6 +1545,8 @@
   "restore.put_back_title": "Put back {name}",
   "restore.reauth": "Writing over files asks for your password again.",
   "restore.root": "Into",
+  "restore.short_agree": "Go on though it may not fit",
+  "restore.short_agree_help": "Files with holes, such as the disks of virtual machines, take less than their size. If there is no room, the restore stops there.",
   "restore.title": "Restore",
   "restore.without_disk": "Write there all the same",
   "restore.without_disk_note": "The disk or the share is not mounted: the files go on the disk under it.",

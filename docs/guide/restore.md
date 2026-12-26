@@ -144,8 +144,9 @@ Before anything is written over files, **Preview** shows what the restore would 
 files would be added, replaced, deleted and left as they are, the first 200 by name, the data
 to write and the space free there; for a rollback, also the folders it keeps though the
 backup does not hold them. Nothing is written by a preview. The restore button
-appears only after it, and any change of a choice asks for a new one. A restore that would not
-fit in the free space is not offered.
+appears only after it, and any change of a choice asks for a new one. When the data is more than
+the free space it says so, and asks you to agree before going on: a file with holes, as the thin
+disk of a virtual machine, comes back with them and takes less than its size.
 
 A preview of a very large restore may stop after 90 seconds: it then says its numbers are
 partial, and asks you to agree before going on. A new folder can be previewed too.

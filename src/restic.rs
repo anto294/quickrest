@@ -2310,6 +2310,45 @@ exit 3
         assert_eq!(std::fs::read_to_string(own).unwrap(), "1");
     }
 
+    /// A file with holes, as the thin disk of a virtual machine, takes on the disk what it took before,
+    /// restored anew and over one that is there; and it is the same.
+    async fn a_thin_disk(restic: &Restic, to: &Target, dir: &Path) {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let (data, back) = (dir.join("thin-data"), dir.join("thin-back"));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&back).unwrap();
+        let disk = std::fs::File::create(data.join("disk.img")).unwrap();
+        disk.set_len(256 << 20).unwrap();
+        disk.write_all_at(&crate::random::bytes(300_000), 100 << 20).unwrap();
+        disk.sync_all().unwrap();
+        let taken = |path: &Path| path.metadata().unwrap().blocks() * 512;
+        if taken(&data.join("disk.img")) > 16 << 20 {
+            return; // A filesystem without holes.
+        }
+        let never = CancellationToken::new();
+        restic.json(to, &["init"], &never).await.unwrap();
+        let at = data.to_string_lossy().into_owned();
+        let run = crate::restoring::Run {
+            target: back.to_string_lossy().into_owned(),
+            subfolder: at.clone(),
+            ..Default::default()
+        };
+        for args in [
+            vec!["backup".to_string(), "--tag=qr-plan-p".into(), at],
+            run.args("latest", "p", false),
+        ] {
+            let ran = restic.run(to, &args, None, None, None, false, &never).await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);
+        }
+        let restored = back.join("disk.img");
+        assert!(taken(&restored) < 16 << 20, "{} bytes on the disk", taken(&restored));
+        let same = std::process::Command::new("cmp")
+            .arg(&restored)
+            .arg(data.join("disk.img"))
+            .status();
+        assert!(same.unwrap().success());
+    }
+
     /// Names that are not UTF-8, as old shares have them: the engine tells of them with U+FFFD, does not
     /// find them by that name, and a restore takes what was shown and nothing that looks like it.
     async fn named_otherwise(restic: &Restic, to: &Target, dir: &Path) {
@@ -2489,6 +2528,7 @@ exit 3
         }
         unreadable(&restic, &target(&folder("apart")), &dir.path().join("closed")).await;
         named_otherwise(&restic, &target(&folder("names")), dir.path()).await;
+        a_thin_disk(&restic, &target(&folder("thin")), dir.path()).await;
         opens_its_cache(&restic, &target(&folder("local"))).await;
         // Read while another run holds the repository alone: restic waits, and what it says of
         // it is not in the file. The lock is that of a check stopped as soon as it is there.

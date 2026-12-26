@@ -328,7 +328,9 @@ impl Run {
     /// writes nothing and lists what would change.
     #[must_use]
     pub fn args(&self, snapshot: &str, plan_id: &str, dry_run: bool) -> Vec<String> {
-        let mut args = vec!["restore".to_string(), "--json".into()];
+        // The holes of a file come back as holes: the disk of a virtual machine has more of them than
+        // data, and written whole it may not fit where it was.
+        let mut args = vec!["restore".to_string(), "--json".into(), "--sparse".into()];
         if dry_run {
             args.extend(["--dry-run".to_string(), "-vv".into()]);
         }
@@ -1166,6 +1168,7 @@ mod tests {
             [
                 "restore",
                 "--json",
+                "--sparse",
                 "--target=/t",
                 "--overwrite=never",
                 "--include=/a",
@@ -1188,6 +1191,7 @@ mod tests {
             [
                 "restore",
                 "--json",
+                "--sparse",
                 "--dry-run",
                 "-vv",
                 "--target=/srv/docs",
@@ -1205,7 +1209,7 @@ mod tests {
         };
         assert_eq!(
             whole.args("abcd1234", "p", false),
-            ["restore", "--json", "--target=/t", "--", "abcd1234"]
+            ["restore", "--json", "--sparse", "--target=/t", "--", "abcd1234"]
         );
     }
 
@@ -1483,8 +1487,8 @@ mod tests {
         let data = json!({"snapshot": "abcd1234", "paths": [docs], "into": "in_place", "existing": "rollback"});
         let run = runs(&request(&data), Some(&plan), &roots, true).unwrap().remove(0);
         assert_eq!(
-            run.deletions_args("abcd1234", "pppp0000")[..4],
-            ["restore", "--json", "--dry-run", "-vv"]
+            run.deletions_args("abcd1234", "pppp0000")[..5],
+            ["restore", "--json", "--sparse", "--dry-run", "-vv"]
         );
         assert!(
             run.deletions_args("abcd1234", "pppp0000")

@@ -379,6 +379,35 @@ test("a restore where the disk is not mounted is refused, and goes on only if on
   ]);
 });
 
+test("a restore over files that does not seem to fit goes on once one agrees", async ({ page }) => {
+  // The thin disk of a virtual machine: 3 GiB in size, and most of it holes.
+  const GIB = 1024 ** 3;
+  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 3 * GIB, free: GIB, changes: [], truncated: false, partial: false, spared: [] };
+  let restored = 0;
+  await page.route("**/api/v1/repos/*/restore**", (route) => {
+    if (route.request().url().endsWith("/preview")) return route.fulfill({ json: seen });
+    restored += 1;
+    return route.fulfill({ status: 202, json: { id: 1, kind: "restore", status: "queued" } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const { id } = (await (await page.request.get("/api/v1/config")).json()).plans.find((plan) => plan.name === "Documents");
+  const [newest] = await (await page.request.get(`/api/v1/repos/${id}/snapshots`)).json();
+  await page.evaluate(([plan, snapshot, at]) => browseSnapshot(plan, planOf(plan), snapshot, at), [id, newest, path.join(root, "data", "docs")]);
+  const box = page.getByRole("dialog").locator(".restore-box");
+  const button = (name) => box.getByRole("button", { name, exact: true });
+  await box.getByRole("radio", { name: "Where they were" }).click();
+  await button("Preview").click();
+  await expect(box).toContainText("3 GiB to write, but only 1 GiB free there: not enough space.");
+  await expect(button("Restore")).toBeDisabled();
+  expect(await overflows(page)).toEqual([]);
+  await box.getByText("Go on though it may not fit").click();
+  await box.getByLabel("Password").fill("e2e-password-123");
+  await button("Restore").click();
+  await expect(box).toBeHidden();
+  expect(restored).toBe(1);
+});
+
 test("a file downloaded from a backup is in the audit log, with who took it", async ({ page }) => {
   // The log is of advanced mode; the server saves nothing.
   await answerWith(page, "/api/v1/config", (config) => {
