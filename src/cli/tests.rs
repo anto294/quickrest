@@ -433,6 +433,10 @@ async fn help_needs_no_service() {
         assert_eq!(code, EXIT_OK);
         assert!(out.starts_with(&usage(command)), "{out}");
         assert_eq!(run(&["help", command.name]).await.1, out);
+        // As it is typed, when its name is of two words.
+        let words: Vec<&str> = command.name.split(' ').collect();
+        assert_eq!(run(&[&["help"], &words[..]].concat()).await.1, out);
+        assert_eq!(run(&[&words[..], &["--help"]].concat()).await.1, out);
         for choice in command.choices {
             assert!(out.contains(choice.does), "{out}");
         }

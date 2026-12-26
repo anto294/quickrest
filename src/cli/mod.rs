@@ -466,12 +466,13 @@ fn who(env: &Env) -> String {
 // ---------------------------
 /// Run a command: its exit code.
 pub async fn run(arguments: &[String], service: &Service, console: &mut Console<'_>, stop: &CancellationToken) -> u8 {
-    // A command with a name of two words ("config apply").
+    // A command with a name of two words ("config apply"), also after "help".
     let joined: Vec<String>;
-    let two = arguments.get(..2).map(|words| words.join(" "));
+    let at = usize::from(arguments.first().is_some_and(|first| first == "help"));
+    let two = arguments.get(at..at + 2).map(|words| words.join(" "));
     let arguments = match two.filter(|two| COMMANDS.iter().any(|command| command.name == two)) {
         Some(name) => {
-            joined = std::iter::once(name).chain(arguments[2..].iter().cloned()).collect();
+            joined = [&arguments[..at], &[name], &arguments[at + 2..]].concat();
             joined.as_slice()
         }
         None => arguments,
