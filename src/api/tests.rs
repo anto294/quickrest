@@ -2912,11 +2912,14 @@ async fn a_kit_brings_the_configuration_back() {
     kit["repositories"].as_array_mut().unwrap().insert(0, more);
     let (status, done) = lost.bring_back(&kit).await;
     assert_eq!((status, done), (202, json!({"running": true})));
+    // The last thing it does is to save that the kit was put away; that save is over once another can be made.
+    let store = &lost.core.parts.store;
     let began = Instant::now();
-    while lost.names().is_empty() {
+    while store.vault().kit_saved().is_empty() {
         assert!(began.elapsed() < Duration::from_secs(60));
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    store.set_kit_saved("another").await.unwrap();
     assert_eq!(lost.names(), ["One", "Own", "Two", "Idle", "Later"]);
     let said = lost
         .core
