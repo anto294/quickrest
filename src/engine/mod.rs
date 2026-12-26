@@ -1723,12 +1723,15 @@ fn first_id(snapshot: &Value) -> &str {
 // ---------------------------
 //   config_mark
 // ---------------------------
-/// The history.db meta key of the configuration saved in a repository: the fingerprint of the
-/// bundle there. A change of the repository's key removes it, since the bundle is sealed with
-/// the key: up to 0.3.9 it stayed (as "config_saved:"), and a bundle no key of the recovery kit
-/// opened was taken for good. With another name, each repository is given its bundle again.
+/// Before the ID of a repository, the history.db meta key of the configuration saved in it: the
+/// fingerprint of the bundle there. A change of the repository's key removes it, since the bundle is
+/// sealed with the key: up to 0.3.9 it stayed (as "config_saved:"), and a bundle no key of the
+/// recovery kit opened was taken for good. With another name, each repository is given its bundle again.
+pub const CONFIG_SEALED: &str = "config_sealed:";
+
+/// CONFIG_SEALED of a repository.
 fn config_mark(repo: &str) -> String {
-    format!("config_sealed:{repo}")
+    format!("{CONFIG_SEALED}{repo}")
 }
 
 // ---------------------------

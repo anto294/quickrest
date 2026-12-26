@@ -42,8 +42,9 @@ const SINCE: &str = "since:";
 /// The meta key, before the ID of a repository, of when it was put in another place.
 const MOVED: &str = "moved:";
 /// What is kept of a repository from one operation to the next, before its ID: its last restore test,
-/// its size, the slice checked last. In another place there is another repository.
-const KEPT_OF_REPO: &[&str] = &["verified:", "stats:", "check_slice:"];
+/// its size, the slice checked last, the configuration saved in it. In another place, or made again in
+/// the same one, there is another repository.
+const KEPT_OF_REPO: &[&str] = &["verified:", "stats:", "check_slice:", crate::engine::CONFIG_SEALED];
 /// The codes of a check that found errors, and of a restore test that could not read a file back as it
 /// was. With any other the look itself was not made: its storage did not answer, or was locked.
 const DAMAGED: &[&str] = &["repo_damaged", "restore_mismatch", "restore_test_failed"];
@@ -105,8 +106,8 @@ fn changed(history: &History, id: &str, now: i64) -> rusqlite::Result<Option<Sin
 // ---------------------------
 //   repository_moved
 // ---------------------------
-/// Keep that a repository is in another place from now (blocking): what was seen of the one that was in
-/// the place before says nothing of it.
+/// Keep that a repository is in another place from now, or that it was made now (blocking): what was seen
+/// of the one before says nothing of it.
 pub fn repository_moved(history: &History, id: &str, now: f64) -> rusqlite::Result<()> {
     for kept in KEPT_OF_REPO {
         history.delete_meta(&format!("{kept}{id}"))?;

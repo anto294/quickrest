@@ -1528,6 +1528,58 @@ async fn repositories_plans_and_operations() {
     core.stop.cancel();
 }
 
+/// A repository made again where one was lost is a new one: it was never tested, and the configuration goes
+/// into it with the next backup. It was said to be restorable, and had no configuration to bring back.
+#[tokio::test]
+async fn a_repository_made_again_starts_afresh() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    std::fs::write(dir.path().join("data/a.txt"), "hello").unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let document = json!({"name": "R", "storage": storage, "path": "r", "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &document).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let make = async |what: &str| {
+        let (status, _, body) = call(socket, "POST", what, &[], "").await;
+        assert_eq!(status, 202, "{what}: {}", parsed(&body));
+        idle(&core).await;
+    };
+    let tested = async || {
+        let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+        status["plans"][0]["verified"].is_object()
+    };
+    let configurations = || {
+        let text = std::fs::read_to_string(dir.path().join("repos/disk/r/repo.json")).unwrap();
+        let repo: Value = serde_json::from_str(&text).unwrap();
+        let all = repo["snapshots"].as_array().unwrap().clone();
+        all.iter().filter(|one| one["tags"] == json!(["qr-config"])).count()
+    };
+    idle(&core).await;
+    let (backup, verify) = (format!("/api/v1/plans/{id}/run"), format!("/api/v1/repos/{id}/verify"));
+    make(&backup).await;
+    make(&verify).await;
+    assert!(tested().await);
+    assert_eq!(configurations(), 1);
+    std::fs::remove_dir_all(dir.path().join("repos/disk/r")).unwrap();
+    let path = format!("/api/v1/repos/{id}/test");
+    let (_, _, body) = call(socket, "POST", &path, &[], "").await;
+    assert_eq!(parsed(&body)["code"], "repo_missing");
+    assert!(tested().await, "it may be back");
+    let (_, _, body) = call(socket, "POST", &path, &[], &json!({"create": true}).to_string()).await;
+    assert_eq!(parsed(&body)["state"], "ok");
+    idle(&core).await;
+    assert!(!tested().await);
+    make(&backup).await;
+    assert_eq!(configurations(), 1);
+}
+
 /// The kit has the recovery key of the repository that a plan has now: of the one made where it was moved,
 /// and of one that was there already. It had that of the first, which does not open them.
 #[tokio::test]

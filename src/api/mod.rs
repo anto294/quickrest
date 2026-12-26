@@ -1095,6 +1095,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
             parts
                 .logs
                 .add(SOURCE_AUDIT, &format!("Repository {} created ({})", repo.name, repo.url));
+            // Where one was lost: what is kept of that one, its last restore test, the configuration that was
+            // saved in it, says nothing of this one, which has none.
+            let (history, id) = (Arc::clone(&parts.history), repo.id.clone());
+            let _ = blocking(move || dashboard::repository_moved(&history, &id, history::now())).await;
             // A new repository gets its recovery key at once; one that failed shows in the kit's state.
             let _ = parts.engine.submit(RECOVERY, &repo.id, None, "auto", Value::Null).await;
             result = parts.restic.run(&target, &cat, None, None, None, true, &cancel).await?;
