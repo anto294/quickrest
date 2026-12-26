@@ -646,6 +646,35 @@ async fn repositories_plans_and_operations() {
     let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
     assert_eq!(board["plans"][0]["state"], "warned");
     core.parts.history.remove(&[made]).unwrap();
+    // A check that found errors: said in the status, on the dashboard and in the metrics.
+    let mut look = crate::history::OpRow {
+        kind: "check".into(),
+        repo: Some(id.clone()),
+        trigger: "schedule".into(),
+        status: "failed".into(),
+        queued: history::now(),
+        error_code: Some("repo_damaged".into()),
+        ..Default::default()
+    };
+    let metric = async || {
+        let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+        let line = metrics.lines().find(|line| line.starts_with("quickrest_check_last_status{"));
+        line.map(|line| line.rsplit(' ').next().unwrap().to_string())
+    };
+    let was = metric().await;
+    let failed = core.parts.history.add(&look).unwrap();
+    core.parts.history.update(failed, &look, None).unwrap();
+    let status = parsed(&call(socket, "GET", "/api/v1/status", &[], "").await.2);
+    let told = &status["plans"][0]["doubts"][0];
+    assert_eq!((&told["id"], &told["damaged"]), (&json!(failed), &json!(true)), "{status}");
+    let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
+    assert_eq!(board["plans"][0]["state"], "damaged");
+    assert_eq!(metric().await.as_deref(), Some("2"));
+    look.status = SUCCESS.into();
+    core.parts.history.update(failed, &look, None).unwrap();
+    assert_eq!(metric().await.as_deref(), Some("0"));
+    core.parts.history.remove(&[failed]).unwrap();
+    assert_eq!(metric().await, was);
     // Snapshots, listing, download, restore.
     let (_, _, body) = call(socket, "GET", &format!("/api/v1/repos/{id}/snapshots?meta=1"), &[], "").await;
     let listed = parsed(&body);

@@ -1,6 +1,9 @@
 //! The metrics, in the Prometheus text format.
 
-use super::{App, Arc, BACKUP, DONE, IntoResponse, Response, SUCCESS, State, VERSION, Value, WARNING, blocking, header};
+use super::{
+    App, Arc, BACKUP, CHECK, DONE, IntoResponse, Response, SUCCESS, State, VERIFY, VERSION, Value, WARNING, blocking, header,
+};
+use crate::history::{FAILED, LOOKED};
 use std::fmt::Write as _;
 
 // ---------------------------
@@ -127,8 +130,14 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
             &added,
         );
         let (mut size, mut tested) = (Samples::new(), Samples::new());
+        let (mut checks, mut restores) = (Samples::new(), Samples::new());
         for repo in &config.repos {
             let tags = vec![("repo", repo.name.clone()), ("id", repo.id.clone())];
+            for (kind, samples) in [(CHECK, &mut checks), (VERIFY, &mut restores)] {
+                if let Ok(Some(last)) = parts.history.last(kind, None, Some(&repo.id), LOOKED) {
+                    samples.push((tags.clone(), if last.row.status == FAILED { 2.0 } else { 0.0 }));
+                }
+            }
             tested.push((
                 tags.clone(),
                 if parts.store.tested("repo", &repo.id)["state"] == "ok" {
@@ -153,6 +162,16 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
             "repo_tested",
             "1 when the repository was tested with its current configuration.",
             &tested,
+        );
+        metric(
+            "check_last_status",
+            "The last check of the repository: 0 success, 2 failed.",
+            &checks,
+        );
+        metric(
+            "restore_test_last_status",
+            "The last restore test of the repository: 0 success, 2 failed.",
+            &restores,
         );
         text
     })

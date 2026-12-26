@@ -101,6 +101,63 @@ async fn console_log_counts_what_it_drops() {
     assert!(!other.summary.contains_key("log_dropped"));
 }
 
+/// After a repair, restic reads again the files that the repository had lost parts of, and tells of each as
+/// of one it could not read: the backup is whole, and its warning says what happened. Not so when some
+/// file could not be read too.
+#[tokio::test]
+async fn files_stored_again_are_not_files_that_could_not_be_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let backup = async || run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+    std::fs::write(dir.path().join("stored-again"), "/srv/a /srv/b").unwrap();
+    let told = backup().await;
+    let summary = &told["summary"];
+    assert_eq!(
+        (&told["status"], &told["error_code"]),
+        (&json!(WARNING), &json!("backup_mended"))
+    );
+    assert_eq!(
+        (&told["error"], &summary["files_again"]),
+        (&json!("Files stored again: 2"), &json!(2))
+    );
+    assert!(
+        summary.get("file_errors").is_none() && summary.get("lacks").is_none(),
+        "{summary}"
+    );
+    let log = told["log"].to_string();
+    assert!(log.contains("Stored again, the repository had lost parts of it: /srv/a") && !log.contains("Cannot read"));
+    let closed = dir.path().join("data/closed.txt");
+    std::fs::write(&closed, "x").unwrap();
+    std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let told = backup().await;
+    assert_eq!(told["error_code"], "backup_incomplete");
+    assert_eq!(
+        (&told["summary"]["file_errors"], &told["summary"]["files_again"]),
+        (&json!(1), &json!(2))
+    );
+    std::fs::remove_file(dir.path().join("stored-again")).unwrap();
+    std::fs::remove_file(&closed).unwrap();
+    assert_eq!(backup().await["status"], SUCCESS);
+}
+
+/// A repair of packs from the console leaves a copy of each where it runs: that is a folder of its own
+/// in the one of the files of a moment, that goes with it, and not the root of the machine.
+#[tokio::test]
+async fn a_repair_of_packs_has_a_folder_of_its_own() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    for _ in 0..2 {
+        let args = json!({"args": ["repair", "packs", "8601c941", "918ce02d"]});
+        let op = run(&engine, COMMAND, &repo, Some(&plan), args).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.row());
+        let log = op.with_log()["log"].to_string();
+        let place = format!("saved 2 packs in {}/.packs-", engine.tmp_dir.display());
+        assert!(log.contains(&place), "{log}");
+    }
+    let left: Vec<_> = std::fs::read_dir(&engine.tmp_dir).unwrap().flatten().collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
 /// A storage with Wake-on-LAN is woken before an operation, then not again for WAKE_FRESH.
 #[tokio::test]
 async fn wakes_the_storage_first() {

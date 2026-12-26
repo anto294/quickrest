@@ -6,7 +6,8 @@
 //! - for each plan, its last RECENT backups (status, when) for the page's run strip;
 //! - the state of each plan: ok, late (a scheduled run is overdue, by the schedule it had when
 //!   the run was due), failing (its last backup failed), warned (it ended with a warning), never
-//!   (never backed up), manual (no schedule) or off (disabled);
+//!   (never backed up), damaged (the last check, or restore test, of one of its repositories found
+//!   something wrong), unproven (it could not be made), manual (no schedule) or off (disabled);
 //! - the calendar: every scheduled run in a range of time, for every schedule, and the runs
 //!   made in one.
 //!
@@ -21,7 +22,7 @@ use serde_json::{Value, json};
 use crate::config::{Config, Plan};
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, PRUNE, VERIFY};
-use crate::history::{CANCELLED, DONE, FAILED, History, Record, SUCCESS, WARNING};
+use crate::history::{CANCELLED, DONE, FAILED, History, LOOKED, Record, SUCCESS, WARNING};
 use crate::scheduler::schedules_of;
 
 /// The most days the dashboard looks back.
@@ -38,6 +39,14 @@ pub const LATE_GRACE: i64 = 3 * 3600;
 const ROWS: i64 = 50_000;
 /// The meta key, before the ID of a plan, of when its schedule was changed.
 const SINCE: &str = "since:";
+/// The meta key, before the ID of a repository, of when it was put in another place.
+const MOVED: &str = "moved:";
+/// What is kept of a repository from one operation to the next, before its ID: its last restore test,
+/// its size, the slice checked last. In another place there is another repository.
+const KEPT_OF_REPO: &[&str] = &["verified:", "stats:", "check_slice:"];
+/// The codes of a check that found errors, and of a restore test that could not read a file back as it
+/// was. With any other the look itself was not made: its storage did not answer, or was locked.
+const DAMAGED: &[&str] = &["repo_damaged", "restore_mismatch", "restore_test_failed"];
 
 // ---------------------------
 //   Since
@@ -66,6 +75,8 @@ pub struct Last {
     pub good: Option<Record>,
     /// When its schedule was changed, if it was.
     pub changed: Option<Since>,
+    /// The checks and the restore tests that leave its backups in doubt (doubts).
+    pub doubts: Vec<Record>,
 }
 
 // ---------------------------
@@ -89,6 +100,56 @@ fn changed(history: &History, id: &str, now: i64) -> rusqlite::Result<Option<Sin
     Ok(kept
         .and_then(|text| serde_json::from_str::<Since>(&text).ok())
         .filter(|since| since.at <= now))
+}
+
+// ---------------------------
+//   repository_moved
+// ---------------------------
+/// Keep that a repository is in another place from now (blocking): what was seen of the one that was in
+/// the place before says nothing of it.
+pub fn repository_moved(history: &History, id: &str, now: f64) -> rusqlite::Result<()> {
+    for kept in KEPT_OF_REPO {
+        history.delete_meta(&format!("{kept}{id}"))?;
+    }
+    history.set_meta(&format!("{MOVED}{id}"), &now.to_string())
+}
+
+// ---------------------------
+//   damaged
+// ---------------------------
+/// Whether a check or a restore test that failed found something wrong (DAMAGED).
+fn damaged(look: &Record) -> bool {
+    look.row.error_code.as_deref().is_some_and(|code| DAMAGED.contains(&code))
+}
+
+// ---------------------------
+//   doubts
+// ---------------------------
+/// The checks and the restore tests that leave the backups of a plan in doubt (blocking): each the last
+/// of its kind on one of its repositories, and it failed. Those that found something wrong before those
+/// that could not be made, then the newest first. None when the last of each went well.
+pub fn doubts(config: &Config, history: &History, plan: &str) -> rusqlite::Result<Vec<Record>> {
+    let mut found = Vec::new();
+    for repo in config.repos.iter().filter(|repo| repo.plan == plan) {
+        let moved = history.get_meta(&format!("{MOVED}{}", repo.id))?;
+        let moved = moved.and_then(|at| at.parse::<f64>().ok()).unwrap_or(0.0);
+        for kind in [CHECK, VERIFY] {
+            let last = history.last(kind, None, Some(&repo.id), LOOKED)?;
+            found.extend(last.filter(|last| last.row.status == FAILED && last.row.queued >= moved));
+        }
+    }
+    found.sort_by_key(|look| std::cmp::Reverse((damaged(look), look.id)));
+    Ok(found)
+}
+
+/// doubts for the page and the command line: each operation, with whether it found something wrong.
+pub fn doubts_told(config: &Config, history: &History, plan: &str) -> rusqlite::Result<Value> {
+    let told = |look: Record| {
+        let mut operation = json!(look);
+        operation["damaged"] = json!(damaged(&look));
+        operation
+    };
+    Ok(doubts(config, history, plan)?.into_iter().map(told).collect())
 }
 
 // ---------------------------
@@ -121,6 +182,7 @@ pub fn collect(config: &Config, history: &History, now: f64, days: i64) -> rusql
             made: history.last(BACKUP, Some(&plan.id), None, &[SUCCESS, WARNING])?,
             good: history.last_good(BACKUP, &plan.id)?,
             changed: changed(history, &plan.id, now as i64)?,
+            doubts: doubts(config, history, &plan.id)?,
         };
         last.insert(plan.id.clone(), found);
     }
@@ -292,22 +354,30 @@ fn sizes(config: &Config, backups: &[Record], days: &[String]) -> Value {
 // ---------------------------
 //   plan_state
 // ---------------------------
-/// off (disabled), failing (its last backup failed), never (never backed up), late (a scheduled
-/// run is overdue by LATE_GRACE), warned (its last backup ended with a warning), manual (no
-/// schedule) or ok.
+/// off (disabled), never (never backed up), damaged (the last check or restore test found something
+/// wrong), failing (its last backup failed), late (a scheduled run is overdue by LATE_GRACE), unproven
+/// (the last check or restore test could not be made), warned (its last backup ended with a warning),
+/// manual (no schedule) or ok: the worst first.
 fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static str {
     if !enabled {
         return "off";
     }
-    if last.ended.as_ref().is_some_and(|r| r.row.status == FAILED) {
+    let Some(ended) = &last.ended else {
+        return "never";
+    };
+    if last.doubts.iter().any(damaged) {
+        return "damaged";
+    }
+    if ended.row.status == FAILED {
         return "failing";
     }
-    if last.ended.is_none() {
-        return "never";
-    }
-    let warned = last.ended.as_ref().is_some_and(|r| r.row.status == WARNING);
+    let said = if last.doubts.is_empty() {
+        (ended.row.status == WARNING).then_some("warned")
+    } else {
+        Some("unproven")
+    };
     if schedule.is_empty() {
-        return if warned { "warned" } else { "manual" };
+        return said.unwrap_or("manual");
     }
     // A wall clock in seconds fits an i64.
     #[allow(clippy::cast_possible_truncation)]
@@ -324,10 +394,8 @@ fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static 
     } else if last.made.is_none() {
         // Only cancelled so far, and none was due yet.
         "never"
-    } else if warned {
-        "warned"
     } else {
-        "ok"
+        said.unwrap_or("ok")
     }
 }
 
@@ -420,7 +488,7 @@ mod tests {
                 ended: ended.cloned(),
                 made: good.cloned(),
                 good: good.cloned(),
-                changed: None,
+                ..Last::default()
             };
             plan_state(schedule, enabled, &last, now)
         };
@@ -440,9 +508,9 @@ mod tests {
         // One made on time that is not to go back to (it lacks a disk) is on time.
         let last = Last {
             ended: Some(warned.clone()),
-            made: Some(warned),
+            made: Some(warned.clone()),
             good: Some(before),
-            changed: None,
+            ..Last::default()
         };
         assert_eq!(plan_state(daily, true, &last, now), "warned");
         let cancelled = backup("p", CANCELLED, at(2030, 5, 10, 3, 0), None);
@@ -457,10 +525,108 @@ mod tests {
             state(daily, true, Some(&yesterday), Some(&yesterday), at(2030, 5, 10, 6, 1)),
             "late"
         );
+        // A check or a restore test that failed: the plan is not on time and nothing else. With errors
+        // found it is the worst there is; one that could not be made comes after a plan that is late.
+        let look = |code: &str| Record {
+            row: OpRow {
+                kind: CHECK.into(),
+                status: FAILED.into(),
+                error_code: Some(code.into()),
+                ..OpRow::default()
+            },
+            ..backup("p", FAILED, now, None)
+        };
+        let doubted = |schedule: &str, ended: Option<&Record>, codes: &[&str]| {
+            let last = Last {
+                ended: ended.cloned(),
+                made: ended.cloned(),
+                doubts: codes.iter().map(|code| look(code)).collect(),
+                ..Last::default()
+            };
+            plan_state(schedule, true, &last, now)
+        };
+        for ended in [&ok, &old, &failed, &warned] {
+            for code in ["repo_damaged", "restore_mismatch", "restore_test_failed"] {
+                assert_eq!(doubted(daily, Some(ended), &["repo_locked", code]), "damaged", "{code}");
+                assert_eq!(doubted("", Some(ended), &[code]), "damaged", "{code}");
+            }
+        }
+        for (ended, state) in [(&ok, "unproven"), (&warned, "unproven"), (&old, "late"), (&failed, "failing")] {
+            assert_eq!(doubted(daily, Some(ended), &["restic_failed"]), state);
+        }
+        assert_eq!(doubted("", Some(&ok), &["repo_locked"]), "unproven");
+        assert_eq!(doubted(daily, None, &["repo_damaged"]), "never");
         // Queued before the run due at 03:00 and still running then: it covers it.
         let mut long = backup("p", SUCCESS, at(2030, 5, 10, 0, 4), None);
         long.row.ended = Some(at(2030, 5, 10, 7, 15));
         assert_eq!(state(daily, true, Some(&long), Some(&long), now), "ok");
+    }
+
+    /// The last check and the last restore test of each repository of a plan, its copies' too: those that
+    /// failed leave it in doubt, until the same goes well there, or the repository is another one.
+    #[tokio::test]
+    async fn what_was_not_proven_leaves_a_doubt() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        store.set_global_key("global-key-123").await.unwrap();
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let copy = json!({"replicas": [{"storage": disk, "path": "copy"}]});
+        let plan = plan_on(&store, dir.path(), &disk, "one", copy).await;
+        let other = plan_on(&store, dir.path(), &disk, "two", json!({})).await;
+        let (config, history) = (store.config(), History::open(&dir.path().join("h.db")).unwrap());
+        let (main, copy) = (plan.id.as_str(), plan.replicas[0].id.as_str());
+        let add = |kind: &str, repo: &str, status: &str, code: &str, at: f64| {
+            let row = OpRow {
+                kind: kind.into(),
+                repo: Some(repo.into()),
+                status: status.into(),
+                queued: at,
+                ended: Some(at + 60.0),
+                error_code: (!code.is_empty()).then(|| code.to_string()),
+                ..OpRow::default()
+            };
+            let id = history.add(&row).unwrap();
+            history.update(id, &row, None).unwrap();
+            id
+        };
+        let told = |id: &str| -> Vec<(i64, bool)> {
+            let told = doubts_told(&config, &history, id).unwrap();
+            let of = |look: &Value| (look["id"].as_i64().unwrap(), look["damaged"] == true);
+            told.as_array().unwrap().iter().map(of).collect()
+        };
+        assert_eq!(told(main), []);
+        add(CHECK, main, SUCCESS, "", 1.0);
+        let unread = add(VERIFY, main, FAILED, "restic_failed", 2.0);
+        let found = add(CHECK, copy, FAILED, "repo_damaged", 3.0);
+        let locked = add(CHECK, main, FAILED, "repo_locked", 4.0);
+        assert_eq!(told(main), [(found, true), (locked, false), (unread, false)]);
+        // Somebody, or a stop, that ended one says nothing; nor does a prune, nor another plan's.
+        add(CHECK, main, CANCELLED, "cancelled", 5.0);
+        add(CHECK, copy, crate::history::INTERRUPTED, "", 5.0);
+        add(PRUNE, main, FAILED, "restic_failed", 6.0);
+        assert_eq!((told(main).len(), told(&other.id).len()), (3, 0));
+        // Each goes away when the same goes well, in the same repository.
+        add(VERIFY, copy, SUCCESS, "", 7.0);
+        add(CHECK, main, SUCCESS, "", 7.0);
+        assert_eq!(told(main), [(found, true), (unread, false)]);
+        // Or when the repository is in another place: nothing that was seen of the first one stays.
+        for kept in KEPT_OF_REPO {
+            history.set_meta(&format!("{kept}{copy}"), "{}").unwrap();
+            history.set_meta(&format!("{kept}{main}"), "{}").unwrap();
+        }
+        repository_moved(&history, copy, 8.0).unwrap();
+        assert_eq!(told(main), [(unread, false)]);
+        for kept in KEPT_OF_REPO {
+            assert_eq!(history.get_meta(&format!("{kept}{copy}")).unwrap(), None, "{kept}");
+            assert!(history.get_meta(&format!("{kept}{main}")).unwrap().is_some(), "{kept}");
+        }
+        let again = add(CHECK, copy, FAILED, "repo_damaged", 9.0);
+        assert_eq!(told(main), [(again, true), (unread, false)]);
+        let state = collect(&config, &history, 10.0, 1).unwrap();
+        assert_eq!(
+            state["plans"][0]["state"], "never",
+            "with no backup there is nothing to doubt of"
+        );
     }
 
     /// A plan whose schedule was changed owes the runs of the schedule it had then, and not the
@@ -485,6 +651,7 @@ mod tests {
                 made: good.clone(),
                 good,
                 changed: changed(&history, &old.id, time(d, h, mi)).unwrap(),
+                ..Last::default()
             };
             plan_state(schedule, true, &last, at(2030, 5, d, h, mi))
         };
@@ -548,7 +715,7 @@ mod tests {
             ended: Some(backups[4].clone()),
             made: Some(backups[3].clone()),
             good: Some(backups[3].clone()),
-            changed: None,
+            ..Last::default()
         };
         last.insert(first.id.clone(), known);
         let found = summary(&config, &backups, &last, now, 3);
@@ -576,7 +743,7 @@ mod tests {
                 ended: Some(backups[3].clone()),
                 made: Some(backups[3].clone()),
                 good: Some(backups[good].clone()),
-                changed: None,
+                ..Last::default()
             };
             let last = BTreeMap::from([(first.id.clone(), known)]);
             let found = summary(&config, backups, &last, now, 3);

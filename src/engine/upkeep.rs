@@ -11,6 +11,7 @@ use super::{
     progress_of, prune_args, random, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
+use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
 use tokio::io::AsyncRead;
 
@@ -163,7 +164,9 @@ impl Engine {
 
     /// A command of the restic console on a repository, alone on it. The words are checked
     /// again here, whoever queued them. Its output goes to the operation's log only (the
-    /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
+    /// last LOG_LINES lines), not to QuickRest's log: a listing can be long. One that writes packs
+    /// where it runs has a folder of its own, that goes with it: what could be read of them is in
+    /// the repository again by then.
     pub(super) async fn command(&self, op: &Operation) -> OpResult<()> {
         let words: Vec<String> = lock(&op.params)
             .get("args")
@@ -190,10 +193,21 @@ impl Engine {
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
         let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
-        let outcome = self
-            .restic
-            .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
-            .await?;
+        let outcome = if crate::console::writes_packs(&args) {
+            let failed = |err: std::io::Error| OpError::failed("save_failed", &err.to_string());
+            std::fs::create_dir_all(&self.tmp_dir).map_err(failed)?;
+            let packs = tempfile::Builder::new()
+                .prefix(PACKS_PREFIX)
+                .tempdir_in(&self.tmp_dir)
+                .map_err(failed)?;
+            self.restic
+                .run_in(packs.path(), &target, &args, None, Some(&mut on_text), &op.cancel)
+                .await?
+        } else {
+            self.restic
+                .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
+                .await?
+        };
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::Failed {
                 code: outcome.code("restic_failed"),

@@ -3284,6 +3284,59 @@ test("the dashboard is not green when a backup ended with a warning", async ({ p
   await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
 });
 
+test("errors that a check finds in the backups are said before anything else", async ({ page }) => {
+  const look = { id: 7, kind: "check", status: "failed", error_code: "repo_damaged", error: "Fatal: repository contains errors", ended: Math.floor(Date.now() / 1000) - 7200, damaged: true };
+  let state = "damaged";
+  await answerWith(page, "/api/v1/status", (status) => Object.assign(status.plans[0], { doubts: state === "ok" ? [] : [{ ...look, repo: status.plans[0].id }], verified: { time: look.ended - 90000, files: 5 } }));
+  await answerWith(page, "/api/v1/dashboard?*", (board) => board.plans.forEach((plan) => (plan.state = state)));
+  await logIn(page);
+  const hero = page.locator(".hero");
+  await expect(hero.getByRole("heading")).toHaveText("Errors were found in the backups");
+  await expect(hero).toHaveClass(/ bad( |$)/);
+  await expect(hero.locator(".hero-plans li").first()).toContainText(/^Documents.*Check: The check found errors in the repository.* · 2 hours ago$/);
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".hero-plans")).toEqual([]);
+  // The page of the plan says of which repository, and checks it again.
+  await openPlan(page);
+  const said = page.locator(".plan-error");
+  await expect(said).toContainText("some of the backups may not be restorable");
+  await expect(said).toContainText("The last check of Documents failed 2 hours ago");
+  await expect(said.getByRole("button", { name: "Details" })).toBeVisible();
+  await expect(page.locator(".plan-head")).toContainText("Errors found");
+  await expect(page.locator(".plan-head")).toContainText("Restorable");
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".plan-error")).toEqual([]);
+  let asked = "";
+  await page.route("**/api/v1/repos/*/check", (route) => {
+    asked = new URL(route.request().url()).pathname;
+    return route.fulfill({ status: 202, json: { operation: { id: 8 } } });
+  });
+  await said.getByRole("button", { name: "Run again" }).click();
+  await expect.poll(() => asked).toMatch(/^\/api\/v1\/repos\/[a-z0-9]{8}\/check$/);
+  // A restore test that failed is not told as restorable by the one before it.
+  Object.assign(look, { kind: "verify", error_code: "restore_test_failed" });
+  await page.evaluate(() => refresh());
+  await expect(said).toContainText("The last restore test of Documents failed 2 hours ago");
+  await expect(page.locator(".plan-head")).toContainText("Restore test failed");
+  await expect(page.locator(".plan-head")).not.toContainText("Restorable");
+  expect(await faintWords(page, ".plan-head")).toEqual([]);
+  // One that could not be made is a warning, and says so everywhere.
+  Object.assign(look, { kind: "check", error_code: "repo_locked", damaged: false });
+  state = "unproven";
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(hero.getByRole("heading")).toHaveText("A check or a restore test could not be made");
+  await expect(hero).toHaveClass(/ warn( |$)/);
+  await page.goto("/#/plans");
+  await expect(page.locator("#view .state.unproven").first()).toHaveText("Not proven");
+  expect(await faintWords(page, "#view .state.unproven")).toEqual([]);
+  await expect(page.getByLabel("Filter by state").locator("option", { hasText: "Errors found" })).toHaveCount(1);
+  state = "ok";
+  await page.goto("/#/");
+  await page.evaluate(() => refresh());
+  await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
+});
+
 test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
   // The volumes are on a disk of their own; one folder of a saved plan is a link, another leads elsewhere.
   await someContainers(page, (told) => {

@@ -46,6 +46,9 @@ pub const INTERRUPTED: &str = "interrupted";
 /// The states of an ended operation.
 pub const DONE: &[&str] = &[SUCCESS, WARNING, FAILED, CANCELLED, INTERRUPTED];
 
+/// The states of a check or a restore test that tell how it went: not of one that somebody or a stop ended.
+pub const LOOKED: &[&str] = &[SUCCESS, WARNING, FAILED];
+
 /// Every state.
 pub const STATES: &[&str] = &[QUEUED, RUNNING, SUCCESS, WARNING, FAILED, CANCELLED, INTERRUPTED];
 

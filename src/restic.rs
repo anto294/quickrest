@@ -116,18 +116,30 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
 /// The second line of a call in the trace that restic adds to an error it did not expect; the first is the
 /// name of the function.
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$").expect("a valid pattern"));
+/// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
+const ERRORS_FOUND: &str = "repository contains errors";
+/// Where restic sends who has a damaged repository: to its own list of bugs. A disk or a server is what
+/// damages one, and what to do is in the documentation.
+static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r" ?Please open an issue at https://github\.com/restic/\S+ for further troubleshooting!")
+        .expect("a valid pattern")
+});
 
 // ---------------------------
 //   code_of
 // ---------------------------
 /// The page's code for a run of restic that failed: by its exit code, else by what it said when there
-/// was no room left; default for anything else.
+/// was no room left, or when a check found errors; default for anything else.
 pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
         EXIT_LOCKED => "repo_locked",
         EXIT_WRONG_PASSWORD => "repo_wrong_password",
-        _ => no_room(said).unwrap_or(default),
+        _ => no_room(said).unwrap_or(if said.contains(ERRORS_FOUND) {
+            "repo_damaged"
+        } else {
+            default
+        }),
     }
     .to_string()
 }
@@ -423,6 +435,13 @@ impl FileError {
     /// Whether who reads may not; a disk that fails, or a share that dropped, says something else.
     pub fn denied(&self) -> bool {
         ["permission denied", "operation not permitted"].contains(&self.why.as_str())
+    }
+
+    /// Whether it is no error of the file: it was read, and stored once more, since the repository had
+    /// lost parts of it.
+    pub fn stored_again(&self) -> bool {
+        self.why
+            .ends_with("not found in the repository index; storing the file again")
     }
 }
 
@@ -1100,6 +1119,7 @@ impl Restic {
                 }
                 line = lines_rx.recv(), if stderr_open => match line {
                     Some(text) => {
+                        let text = ASK_RESTIC.replace(&text, "").into_owned();
                         dispatch_error(&text, &redact, on_json.as_mut(), on_text.as_mut());
                         keep(text);
                     }
@@ -1447,6 +1467,9 @@ pub mod tests {
         );
         assert_eq!(code_of(12, "no space left on device", "x"), "repo_wrong_password");
         assert_eq!(code_of(1, "Fatal: no", "x"), "x");
+        let found = "pack 8601c941: does not exist\nFatal: repository contains errors";
+        assert_eq!(code_of(1, found, "x"), "repo_damaged");
+        assert_eq!(code_of(1, &format!("no space left on device\n{found}"), "x"), "storage_full");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
@@ -1579,6 +1602,31 @@ pub mod tests {
             assert_eq!((outcome.exit_code, outcome.error_text().as_str()), (1, words));
         }
         assert_eq!(ResticError::exited(&format!("{said}\n"), 1, "x").text, words);
+    }
+
+    /// A check that finds errors says so with a code of its own, and does not send to restic's list of
+    /// bugs who has a disk that fails: neither in the log nor in the reason.
+    #[tokio::test]
+    async fn a_damaged_repository_is_told_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, _) = fake_restic(dir.path());
+        let said = "pack 8601c941: does not exist\n\nDamaged pack files can be caused by hardware problems. Please open an \
+                    issue at https://github.com/restic/restic/issues/new/choose for further troubleshooting!\n\
+                    Fatal: repository contains errors";
+        std::fs::write(dir.path().join("says-check"), said).unwrap();
+        let mut log = Vec::new();
+        let mut on_text = |line: &str| log.push(line.to_string());
+        let (to, never) = (target("/r"), CancellationToken::new());
+        let args = ["check".to_string()];
+        let outcome = restic.run(&to, &args, None, Some(&mut on_text), None, false, &never).await;
+        let outcome = outcome.unwrap();
+        let words = "pack 8601c941: does not exist\n\nDamaged pack files can be caused by hardware problems.\n\
+                     Fatal: repository contains errors";
+        assert_eq!(
+            (outcome.code("x").as_str(), outcome.error_text().as_str()),
+            ("repo_damaged", words)
+        );
+        assert_eq!(log.join("\n"), words);
     }
 
     /// The cache stops no run. A version that is no number, as a full disk or a power cut leaves it, is

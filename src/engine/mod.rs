@@ -1489,6 +1489,8 @@ struct FileErrors {
     count: u64,
     /// The first one, in words.
     first: String,
+    /// Those that were read well and stored again (FileError::stored_again), which are not errors.
+    again: u64,
 }
 
 // ---------------------------
@@ -1498,6 +1500,14 @@ impl FileErrors {
     /// Add the one that an object of restic's tells of, that it could not verb ("read").
     fn add(&mut self, engine: &Engine, op: &Operation, verb: &str, data: &Value) -> Option<FileError> {
         let error = FileError::of(data)?;
+        if error.stored_again() {
+            self.again += 1;
+            if self.again <= FILE_ERRORS_LOGGED {
+                let words = format!("Stored again, the repository had lost parts of it: {}", error.item);
+                engine.log(op, &words, SOURCE_RESTIC);
+            }
+            return None;
+        }
         let words = format!("Cannot {verb} {}: {}", error.item, error.why);
         self.count += 1;
         if self.count <= FILE_ERRORS_LOGGED {

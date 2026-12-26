@@ -124,8 +124,8 @@ pub fn message(kind: &str, status: &str, error_code: Option<&str>, error: Option
 //   summary_text
 // ---------------------------
 /// The summary of a week from the dashboard's summary of 7 days: the backups and how many
-/// went well, then the plans that need a look (failing, late, never backed up, or with a warning),
-/// each with why; and whether one is worse than a warning (sent as urgent).
+/// went well, then the plans that need a look (damaged, failing, late, never backed up, unproven, or
+/// with a warning), each with why; and whether one is worse than a warning (sent as urgent).
 pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &str) -> (String, bool) {
     let table = texts(language);
     let text = |key: &str| table.get(key).cloned().unwrap_or_else(|| key.to_string());
@@ -142,8 +142,8 @@ pub fn summary_text(board: &Value, names: &BTreeMap<String, String>, language: &
     let (mut bad, mut urgent) = (Vec::new(), false);
     for plan in board.get("plans").and_then(Value::as_array).into_iter().flatten() {
         let state = plan.get("state").and_then(Value::as_str).unwrap_or_default();
-        if matches!(state, "failing" | "late" | "never" | "warned") {
-            urgent |= state != "warned";
+        if matches!(state, "damaged" | "failing" | "late" | "never" | "unproven" | "warned") {
+            urgent |= !matches!(state, "unproven" | "warned");
             let id = plan.get("id").and_then(Value::as_str).unwrap_or_default();
             let name = names.get(id).map_or(id, String::as_str);
             bad.push(format!("- {name}: {}", text(&format!("notify.summary_{state}"))));
@@ -710,6 +710,15 @@ mod tests {
             ]
         );
         // One with a warning alone is said, and is not urgent.
+        for (state, words, wanted) in [
+            ("damaged", "a check or a restore test found errors in its backups", true),
+            ("unproven", "its last check or restore test could not be made", false),
+        ] {
+            let board = json!({"backups": 7, "success_rate": 1.0, "plans": [{"id": "a", "state": state}]});
+            let (text, urgent) = summary_text(&board, &names, "en");
+            assert!(text.contains(words), "{text}");
+            assert_eq!(urgent, wanted, "{state}");
+        }
         let warned = json!({"backups": 7, "success_rate": 1.0, "plans": [{"id": "a", "state": "warned"}]});
         let (text, urgent) = summary_text(&warned, &names, "en");
         assert!(

@@ -414,6 +414,59 @@ async fn exit_codes() {
     assert!(plans.contains(&bench.plan) && plans.contains("disk"), "{plans}");
 }
 
+/// A repository that a check finds damaged is told in the status, with what to do, and in the metrics,
+/// though its backups go well: until it is checked again, and well, or is in another place.
+#[tokio::test]
+async fn a_check_that_finds_errors() {
+    let bench = Bench::new().await;
+    bench.ok(&["backup", "Data"]).await;
+    bench.ok(&["verify", "Data"]).await;
+    let status = bench.ok(&["status"]).await;
+    assert!(!status.contains("Failed"), "{status}");
+    let says = |command: &str| bench.dir.path().join(format!("says-{command}"));
+    std::fs::write(
+        says("check"),
+        "pack 8601c941: does not exist\nFatal: repository contains errors",
+    )
+    .unwrap();
+    std::fs::write(says("dump"), "Fatal: cannot dump file: ciphertext verification failed").unwrap();
+    let (code, _, err) = bench.run(&["check", "Data"]).await;
+    assert_eq!(code, EXIT_FAILED);
+    for words in ["The check found errors in the repository", "Check it again first", "8601c941"] {
+        assert!(err.contains(words), "{err}");
+    }
+    assert_eq!(bench.run(&["verify", "Data"]).await.0, EXIT_FAILED);
+    bench.ok(&["backup", "Data"]).await;
+    let status = bench.ok(&["status"]).await;
+    let look: Vec<&str> = status.lines().filter(|line| line.contains("quickrest log")).collect();
+    assert_eq!(look.len(), 2, "{status}");
+    assert!(
+        look[0].contains("Restore test #4 of Data: Failed (The restore test failed.)"),
+        "{status}"
+    );
+    assert!(
+        look[1].contains("Check #3 of Data: Failed (The check found errors in the repository"),
+        "{status}"
+    );
+    // The column of the restore tests no longer says when the last good one was.
+    let row = status.lines().find(|line| line.contains("Data  ")).unwrap();
+    assert!(row.contains("Success") && row.contains("Failed, "), "{status}");
+    let doubts = |status: &Value| status["plans"][0]["doubts"].as_array().unwrap().len();
+    assert_eq!(doubts(&bench.json(&["status", "--json"]).await), 2);
+    // Checked again, and well.
+    std::fs::remove_file(says("check")).unwrap();
+    bench.ok(&["check", "Data"]).await;
+    let status = bench.json(&["status", "--json"]).await;
+    assert_eq!(
+        (doubts(&status), &status["plans"][0]["doubts"][0]["kind"]),
+        (1, &json!("verify"))
+    );
+    // In another place there is another repository, that nobody has looked at.
+    bench.ok(&["change-plan", "Data", "path=elsewhere"]).await;
+    let status = bench.json(&["status", "--json"]).await;
+    assert_eq!((doubts(&status), &status["plans"][0]["verified"]), (0, &Value::Null));
+}
+
 /// Ctrl+C leaves the backup going, one that runs is not run again nor taken for the one asked,
 /// and cancel stops it.
 #[tokio::test]

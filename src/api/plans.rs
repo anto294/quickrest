@@ -286,6 +286,7 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
     }
     // A plan back to folders of this machine needs its local copy no more.
     parts.engine.tidy_copies(None).await;
+    let elsewhere = |id: &str, url: &str| before.repo(id).map(|r| r.url.as_str()) != Some(url);
     let repos: Vec<(String, String)> = parts
         .store
         .config()
@@ -299,10 +300,28 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
         .engine
         .drop_snapshot_lists(repos.iter().map(|(id, _)| id.clone()).collect())
         .await;
+    // Nor does what a check or a restore test found in the other one say anything of it.
+    let moved: Vec<String> = repos
+        .iter()
+        .filter(|(id, url)| before.repo(id).is_some() && elsewhere(id, url))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !moved.is_empty() {
+        let history = Arc::clone(&parts.history);
+        let forget = move || {
+            moved
+                .iter()
+                .try_for_each(|id| dashboard::repository_moved(&history, id, history::now()))
+        };
+        if !matches!(blocking(forget).await, Ok(Ok(()))) {
+            parts
+                .logs
+                .add(SOURCE_SCHEDULER, "Cannot record that a repository is in another place");
+        }
+    }
     // All at the same time: servers that do not answer are waited for once, not one by one.
     let tests = repos.into_iter().map(|(repo_id, url)| async move {
-        let init = before.repo(&repo_id).map(|r| &r.url) != Some(&url);
-        let tested = test_and_record(parts, &repo_id, init).await;
+        let tested = test_and_record(parts, &repo_id, elsewhere(&repo_id, &url)).await;
         (repo_id, tested)
     });
     Value::Object(futures_util::future::join_all(tests).await.into_iter().collect())

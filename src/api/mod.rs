@@ -811,7 +811,8 @@ async fn get_status(State(app): State<App>) -> Response {
                     .ok()
                     .flatten()
                     .and_then(|v| serde_json::from_str::<Value>(&v).ok());
-                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified})
+                let doubts = dashboard::doubts_told(&config, &history, &plan.id).unwrap_or_else(|_| json!([]));
+                json!({"id": plan.id, "last": last, "last_good": good, "next": next, "verified": verified, "doubts": doubts})
             })
             .collect::<Vec<_>>();
         let kit = recovery::state(&store.config(), &store.vault(), &host);

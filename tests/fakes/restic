@@ -417,6 +417,12 @@ def main():
         for err in closed:
             errors += 1
             fault(err.filename, err)
+        # The files named in a file stored-again: the repository had lost parts of them.
+        lost = Path(os.environ.get("FAKE_RESTIC_STATE", ".")) / "stored-again"
+        for name in lost.read_text().split() if lost.exists() else []:
+            errors += 1
+            message = f"parts of {name} not found in the repository index; storing the file again"
+            wrong({"message_type": "error", "error": {"message": message}, "during": "archival", "item": name})
         data["snapshots"].append(snap)
         save(folder, data)
         out({"message_type": "status", "percent_done": 1, "total_files": files, "files_done": files, "total_bytes": size, "bytes_done": size})
@@ -710,6 +716,11 @@ def main():
         print(f"modified {changed} snapshots" if changed else "no snapshots were modified")
     elif command == "stats":
         out({"total_size": 1234, "total_uncompressed_size": 2000, "snapshots_count": len(data["snapshots"]), "compression_ratio": 1.6})
+    elif command == "repair" and pos[:1] == ["packs"]:
+        # A copy of each pack where it runs, as the real one, and where that was.
+        for ident in pos[1:]:
+            Path(f"pack-{ident}").write_text("a pack")
+        print(f"saved {len(list(Path().glob('pack-*')))} packs in {Path.cwd()}")
     elif command in ("prune", "check"):
         print(f"{command} done")
     else:

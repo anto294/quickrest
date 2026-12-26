@@ -8,6 +8,7 @@ use super::fields::{self, Kind};
 use crate::alerts::texts;
 use crate::clock::local_text;
 use crate::containers::{database_name, runtime_name};
+use crate::engine::VERIFY;
 use crate::history::{CANCELLED, DONE, FAILED, INTERRUPTED, WARNING};
 use crate::text::for_terminal;
 
@@ -142,7 +143,7 @@ fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "restore_unmounted" => "To write there all the same: --without-disk",
-        "storage_full" => return Some(text("hint.storage_full", &[])),
+        "repo_damaged" | "storage_full" => return Some(text(&format!("hint.{code}"), &[])),
         _ => return None,
     };
     Some(how.into())
@@ -913,6 +914,9 @@ pub fn status(status: &Value, names: &Names) -> String {
             let now = of(plan["id"].as_str().unwrap_or_default());
             let last = &now["last"];
             let verified = &now["verified"];
+            let failed = list(&now["doubts"])
+                .iter()
+                .find(|look| look["kind"] == VERIFY && look["repo"] == plan["id"]);
             vec![
                 plain(&plan["name"]),
                 if last.is_object() {
@@ -926,7 +930,9 @@ pub fn status(status: &Value, names: &Names) -> String {
                     (true, true) => when(&now["next"]),
                     (true, false) => "only by hand".into(),
                 },
-                if verified.is_object() {
+                if let Some(failed) = failed {
+                    format!("{}, {}", state(failed), when(&failed["ended"]))
+                } else if verified.is_object() {
                     when(&verified["time"])
                 } else {
                     "never".into()
@@ -976,6 +982,16 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
             let name = names.plan_name(plan["id"].as_str().unwrap_or_default());
             let why = why(last).first().map_or_else(String::new, |why| format!(" ({why})"));
             look.push(format!("{name}: {}{why}: quickrest log {}", state(last), last["id"]));
+        }
+        // The last check, or restore test, of its repository or of a copy, that did not go well.
+        for doubt in list(&plan["doubts"]) {
+            let why = why(doubt).first().map_or_else(String::new, |why| format!(" ({why})"));
+            look.push(format!(
+                "{}: {}{why}: quickrest log {}",
+                names.title(doubt),
+                state(doubt),
+                doubt["id"]
+            ));
         }
     }
     if names.config["settings"]["global_key_set"] == false {

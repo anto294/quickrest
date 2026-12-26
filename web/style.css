@@ -1378,6 +1378,7 @@ dl.facts dd {
 .badge.warn,
 .state.warn,
 .state.warned,
+.state.unproven,
 .state.late {
   color: var(--warn-text);
   background: color-mix(in srgb, var(--warn) 12%, transparent);
@@ -1385,6 +1386,7 @@ dl.facts dd {
 }
 
 .badge.bad,
+.state.damaged,
 .state.failing {
   color: var(--danger-text);
   background: color-mix(in srgb, var(--danger) 12%, transparent);

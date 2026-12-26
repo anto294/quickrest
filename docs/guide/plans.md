@@ -422,7 +422,8 @@ repositories, without typing "restic": QuickRest adds the repository, its passwo
 - Commands that only read run at once: `snapshots`, `ls`, `find`, `diff`, `stats`, `check`,
   `list`, `cat config`, `cat snapshot`, `key list`, `version`, and `unlock` (stale locks only).
 - Commands that change the repository ask for the password (and the one-time code) each time,
-  and are audited: `tag`, `forget`, `prune`, `repair index`, `repair snapshots`. With delayed
+  and are audited: `tag`, `forget`, `prune`, `repair index`, `repair packs`, `repair snapshots`
+  ([when they are needed](../admin/troubleshooting.md#a-damaged-repository)). With delayed
   deletions on, the console cannot delete snapshots.
 - Every command is an operation in Activity, with the last 400 lines of its output.
 

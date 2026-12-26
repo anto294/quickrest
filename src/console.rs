@@ -4,13 +4,13 @@
 //! The core runs as root, so the console is no shell and no free restic: the words come as
 //! a list (never through a shell), and each must be on a closed list. Most subcommands only
 //! read the repository, plus `unlock` (stale locks only). A few change it (`tag`, `forget`,
-//! `prune`, `repair index|snapshots`): check_command says so, and the API runs those only
+//! `prune`, `repair index|packs|snapshots`): check_command says so, and the API runs those only
 //! on a request whose password (and one-time code) the gateway checked again. No flag that
 //! starts a program (`--password-command`, `-o rclone.program=...`), names another
-//! repository or key, writes to the host (`restore`, `dump`, `mount`, `backup`,
-//! `repair packs`), changes a key, or is marked unsafe by restic (`--unsafe-*`) can get
-//! through. The repository, its password and its options are QuickRest's, as for every
-//! other operation.
+//! repository or key, writes to the host (`restore`, `dump`, `mount`, `backup`), changes a key,
+//! or is marked unsafe by restic (`--unsafe-*`) can get through; `repair packs`, which writes a copy
+//! of each damaged pack where it runs, does so in a folder of its own (writes_packs). The
+//! repository, its password and its options are QuickRest's, as for every other operation.
 
 // ---------------------------
 //   Constants
@@ -205,8 +205,7 @@ const COMMANDS: &[Command] = &[
             ("--forget", false),
         ],
         pick: false,
-        // Not "packs": it writes the packs it saves into the folder it runs in.
-        first: Some(&["index", "snapshots"]),
+        first: Some(&["index", "packs", "snapshots"]),
         writes: true,
     },
     Command {
@@ -347,6 +346,20 @@ pub fn is_heavy(args: &[String]) -> bool {
 }
 
 // ---------------------------
+//   writes_packs
+// ---------------------------
+/// Whether a command check_command let through writes packs in the folder it runs in: `repair packs`,
+/// which keeps there a copy of each one it takes out of the repository.
+#[must_use]
+pub fn writes_packs(args: &[String]) -> bool {
+    let words: Vec<&String> = args.iter().skip(1).collect();
+    let repair = COMMANDS
+        .iter()
+        .find(|c| c.name == "repair" && args.first().is_some_and(|name| name == c.name));
+    repair.is_some_and(|command| split(command, &words).is_ok_and(|(_, named)| named.first() == Some(&"packs")))
+}
+
+// ---------------------------
 //   deletes_snapshots
 // ---------------------------
 /// Whether a command check_command let through deletes snapshots: a forget that is not a
@@ -422,6 +435,7 @@ mod tests {
             "forget -H 24 --keep-within=1y --group-by host --tag daily",
             "prune --max-unused=10% --dry-run",
             "repair index --read-all-packs",
+            "repair packs 8601c941 918ce02d",
             "repair snapshots --forget -n",
         ] {
             assert_eq!(check_command(&words(line)).map(|(_, writes)| writes), Ok(true), "{line}");
@@ -441,7 +455,6 @@ mod tests {
             ("mount /mnt", "command_not_allowed"),
             ("forget --unsafe-allow-remove-all", "flag_not_allowed"),
             ("prune --unsafe-recover-no-free-space x", "flag_not_allowed"),
-            ("repair packs abc", "argument_not_allowed"),
             ("repair", "argument_not_allowed"),
             ("tag --add x -o rclone.program=sh", "flag_not_allowed"),
             ("key remove abc", "argument_not_allowed"),
@@ -516,5 +529,22 @@ mod tests {
         ] {
             assert_eq!(deletes_snapshots(&check_command(&words(line)).unwrap().0), deletes, "{line}");
         }
+    }
+
+    /// The one that leaves files where it runs is known, however it is written.
+    #[test]
+    fn writes_packs_only_when_it_repairs_them() {
+        for (line, writes) in [
+            ("repair packs 8601c941", true),
+            ("restic repair -v packs 8601c941", true),
+            ("repair -- packs 8601c941", true),
+            ("repair index packs", false),
+            ("repair snapshots", false),
+            ("find packs", false),
+            ("snapshots", false),
+        ] {
+            assert_eq!(writes_packs(&check_command(&words(line)).unwrap().0), writes, "{line}");
+        }
+        assert!(!writes_packs(&[]));
     }
 }

@@ -252,6 +252,8 @@ not only written. With no file in the snapshot there is nothing to prove, and th
   now**.
 - The plan then shows **Restorable · tested …** and the dashboard counts the plans restored in
   a test lately. The [report](monitoring.md#compliance-report) lists them for an audit.
+- One that fails turns the plan red until another goes well: see
+  [A damaged repository](../admin/troubleshooting.md#a-damaged-repository).
 
 ## Pin a snapshot
 

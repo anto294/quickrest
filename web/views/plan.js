@@ -15,10 +15,13 @@
 function planHead(plan) {
   const info = statusPlan(plan.id);
   const verified = info.verified;
+  const failed = restoreFailed(info);
   const last = info.last_good;
   return el("div", { class: "plan-head" },
     stateChip(plan.id),
-    verified
+    failed
+      ? el("span", { class: `state ${failed.damaged ? "damaged" : "unproven"}`, title: when(failed.ended), text: t("plan.restore_failed_on", { day: day(failed.ended) }) })
+      : verified
       ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), count: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
       : el("span", { class: "state warn", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
     el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
@@ -45,6 +48,18 @@ function planError(plan) {
       el("span", { class: "muted small block", title: when(last.ended), text: t(warned ? "plan.warned_at" : "plan.failed_at", { time: relative(last.ended) }) })),
     button(t("action.details"), () => showOperation(last.id), "secondary small", "logs"),
     can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "small", "play") : null);
+}
+
+// Under them, the checks and the restore tests that leave the backups of the plan in doubt: of which
+// repository, why, when, and a way to read the log and to make it again.
+function planDoubts(plan) {
+  return (statusPlan(plan.id).doubts || []).map((look) => el("div", { class: `plan-error${look.damaged ? "" : " warned"}`, role: look.damaged ? "alert" : "status" },
+    icon(look.damaged ? "error" : "warning"),
+    el("div", { class: "grow" },
+      el("strong", { text: look.error_code ? t(`error.${look.error_code}`) : t("status.failed") }),
+      el("span", { class: "muted small block", title: when(look.ended), text: t(`plan.doubt_${look.kind}`, { name: repoName(look.repo), time: relative(look.ended) }) })),
+    button(t("action.details"), () => showOperation(look.id), "secondary small", "logs"),
+    can("run") ? button(t("action.run_again"), () => queue(`/api/v1/repos/${look.repo}/${look.kind}`), "small", "play") : null));
 }
 
 // One fact of a plan in a card: what it is, its value and a note, and a link to change it
@@ -635,7 +650,7 @@ async function planPage(view, id, tab) {
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);
-  view.append(planHead(plan), planError(plan) || "", runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
+  view.append(planHead(plan), planError(plan) || "", ...planDoubts(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);

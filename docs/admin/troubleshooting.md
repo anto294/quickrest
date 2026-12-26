@@ -94,9 +94,53 @@ Other common cases:
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
+| The check found errors in the repository | [check it again, then repair it](#a-damaged-repository) |
+| The repository had lost parts of some files, and they were stored again | what a repair took away, or a lost index: the backup is whole. [Check the repository](#a-damaged-repository) for what else is missing |
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
+
+### A damaged repository
+
+A disk that fails, a server that loses files or a cable may damage what is in a storage. A backup does
+not see it: it does not read again what is there. The checks and the
+[restore tests](../guide/restore.md#restore-tests) do. When one of them finds something wrong the plan is
+**Errors found**, and the dashboard is red until the same goes well. The backups go on meanwhile: what
+they add is whole, and what is damaged stays so.
+
+1. **Check it again**, with **Check now** on the plan's page (Repositories) or `sudo quickrest check
+   PLAN`. A storage that stops answering in the middle of a check looks the same as a damaged one, and
+   a repair would then take away good data with the bad. Only errors that stay are damage.
+2. **Look at what is under it**, before anything else is written there: the disk
+   (`sudo smartctl -a /dev/sdX`), its cable, the server. If the disk is failing, first copy the whole
+   storage to another one, and give the storage its new address.
+3. **Read the whole of it once**, to know all that is wrong: `check --read-data` in the
+   [restic console](../guide/plans.md#restic-console), or `sudo quickrest restic PLAN check --read-data`.
+   It takes as long as downloading the repository.
+4. **Repair it**, in the console or as below. The log of the check names the packs that are damaged:
+
+   ```bash
+   # Files that are gone, or an index that is damaged:
+   sudo quickrest restic PLAN repair index
+   # Packs that the log names: what can still be read of them is kept.
+   sudo quickrest restic PLAN repair packs ID...
+   ```
+
+5. **Back up the plan.** The files that are still on this machine are stored again, and the older
+   snapshots that had them are whole again too. The backup ends with a warning that counts them.
+6. **Check it again.** What is still missing is of files that are only in older snapshots:
+
+   ```bash
+   sudo quickrest restic PLAN repair snapshots --forget
+   ```
+
+   writes those snapshots again without the parts that are lost: a file of them may then be shorter, or
+   empty, and the log names each one. A check after it goes well.
+
+A plan with a [copy](../guide/plans.md#where-storage-folder-key) has the same snapshots there: restore
+from the copy what is lost here, before the last step. An
+[append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
+its server, with restic.
 
 ## Configuration as code
 

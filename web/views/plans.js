@@ -129,7 +129,7 @@ function menu(label, items) {
 // The orders of the list: [key, label key].
 const PLAN_SORTS = [["name", "plan.sort_name"], ["state", "plan.sort_state"], ["last", "plan.sort_last"], ["next", "plan.sort_next"], ["size", "plan.sort_size"], ["tag", "plan.sort_tag"]];
 // The states a plan can be in, worst first: the order of sorting by state.
-const PLAN_STATES = ["failing", "late", "never", "warned", "ok", "manual", "off"];
+const PLAN_STATES = ["damaged", "failing", "late", "never", "unproven", "warned", "ok", "manual", "off"];
 
 // Whether a plan passes the filter: words in its name, paths, storage or tags; a state; a storage; a tag.
 function planMatches(plan, filter) {

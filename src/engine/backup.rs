@@ -449,11 +449,14 @@ impl Engine {
             if unread.count > 0 {
                 summary.insert("file_errors".into(), json!(unread.count));
             }
+            if unread.again > 0 {
+                summary.insert("files_again".into(), json!(unread.again));
+            }
             if !missing.is_empty() {
                 summary.insert("missing_paths".into(), json!(missing.len()));
             }
         });
-        let read = exit_code != EXIT_INCOMPLETE;
+        let read = exit_code != EXIT_INCOMPLETE || unread.count == 0 && unread.again > 0;
         let files = op.counted("total_files_processed");
         let lack = looked.as_ref().and_then(|looked| looked.lacks(files, read, &closed));
         if let Some(lack) = &lack {
@@ -472,6 +475,10 @@ impl Engine {
         }
         if !read || !missing.is_empty() {
             op.warn(INCOMPLETE, &incomplete(&missing, &unread));
+        }
+        // What was lost of files that are still here is there again; what was lost with it, a check says.
+        if unread.again > 0 {
+            op.warn("backup_mended", &format!("Files stored again: {}", unread.again));
         }
         let gone = !missing.is_empty();
         let waits = lack.is_some() || gone && self.older_have(op, plan, target, &missing, &present).await;

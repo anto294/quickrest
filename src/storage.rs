@@ -11,6 +11,9 @@ use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
+/// How the folder begins where the engine keeps the packs it takes out of a repository (engine/upkeep.rs).
+pub const PACKS_PREFIX: &str = ".packs-";
+
 // ---------------------------
 //   write_atomic
 // ---------------------------
@@ -40,19 +43,31 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 /// Remove from folder the files of a moment that a kill or a power cut left there, how many: nobody
 /// would look for them, and what they hold may be a secret. They are those of write_atomic, a key
 /// given to restic (engine/upkeep.rs), a history taken aside (api/state.rs); by their names, that
-/// end with six random letters, and only files. For who knows that nobody else is writing there.
+/// end with six random letters, and only files, but for the folder of the packs of a repair
+/// (PACKS_PREFIX). For who knows that nobody else is writing there.
 pub fn tidy(folder: &Path) -> usize {
     let entries = fs::read_dir(folder).into_iter().flatten().flatten();
-    let left = entries.filter(|entry| {
-        entry.file_name().to_str().is_some_and(is_of_a_moment) && entry.file_type().is_ok_and(|kind| kind.is_file())
-    });
-    left.filter(|entry| fs::remove_file(entry.path()).is_ok()).count()
+    let removed = |entry: &fs::DirEntry| {
+        let (name, Ok(kind)) = (entry.file_name(), entry.file_type()) else {
+            return false;
+        };
+        let name = name.to_string_lossy();
+        if kind.is_dir() {
+            return name.strip_prefix(PACKS_PREFIX).is_some_and(random) && fs::remove_dir_all(entry.path()).is_ok();
+        }
+        kind.is_file() && is_of_a_moment(&name) && fs::remove_file(entry.path()).is_ok()
+    };
+    entries.filter(removed).count()
+}
+
+/// Whether text is what makes the name of a file of a moment its own: six letters or digits.
+fn random(text: &str) -> bool {
+    text.len() == 6 && text.bytes().all(|letter| letter.is_ascii_alphanumeric())
 }
 
 /// Whether a file has the name of one of a moment: ".config.json.x7Kq2a.tmp", ".key-x7Kq2a",
 /// ".restore-x7Kq2a.db".
 fn is_of_a_moment(name: &str) -> bool {
-    let random = |text: &str| text.len() == 6 && text.bytes().all(|letter| letter.is_ascii_alphanumeric());
     let written = name.strip_prefix('.').and_then(|name| name.strip_suffix(".tmp"));
     written
         .and_then(|name| name.rsplit_once('.'))
@@ -111,8 +126,14 @@ mod tests {
             fs::write(at(name), "x").unwrap();
         }
         fs::create_dir(at(".config.json.aaaaaa.tmp")).unwrap();
+        // The folder of a repair goes with what is in it; no other folder does.
+        for folder in [".packs-x7Kq2a", ".packs-mine"] {
+            fs::create_dir(at(folder)).unwrap();
+            fs::write(at(folder).join("pack-1"), "x").unwrap();
+        }
         std::os::unix::fs::symlink(at("secrets.json"), at(".link.json.bbbbbb.tmp")).unwrap();
-        assert_eq!(tidy(dir.path()), left.len());
+        assert_eq!(tidy(dir.path()), left.len() + 1);
+        assert!(!at(".packs-x7Kq2a").exists() && at(".packs-mine/pack-1").exists());
         for name in left {
             assert!(!at(name).exists(), "{name}");
         }
