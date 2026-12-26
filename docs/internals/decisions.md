@@ -55,6 +55,18 @@ A future dashboard will drive many QuickRest nodes. To keep that possible withou
 - **Node identity.** Each installation has a name (Settings, General), told in its notifications and its report. A stable ID of its own, reported by the status endpoint, is still to come.
 - **Machine access.** A dashboard will not use browser sessions. The [API tokens](#api-tokens) are there for it: revocable, each with roles of its own, behind the network and host filters and through the gateway, never to the core directly.
 
+## A proxy to get out: the one of the environment, for every connection alike
+
+Many machines of a company reach the Internet through a proxy alone. Up to version 0.3.12 QuickRest read no proxy at all, and gave restic and rclone an environment without one: a cloud storage could not be used there. The names are those that every program reads, `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`, and not of our own: whoever runs such a network knows them, and Docker sets them in its containers by itself. They are in the environment and not in the page, as all that decides where the data goes on its way: a gateway that was taken over could otherwise have everything pass by a machine of its choice.
+
+What QuickRest asks by itself goes the way that restic and rclone go (`src/proxy.rs`): the test of a storage that took another way than its backups would say nothing of them. So the rules are those of their library (Go's `httpproxy`) to the letter, the odd ones too: a server that is written by name is not looked up to see whether it is in a network of `NO_PROXY`, and this machine is never asked of a proxy. The two were compared on some hundred thousand addresses and lists made up at random.
+
+A proxy may answer in the place of a server, and what it says is told as its own. The one that lets nobody through says to the question whether a storage is append-only just what such a storage says, 403: then something that is only read is asked too, which such a storage does not refuse.
+
+The names of the servers are given to the proxy as they are, since often no DNS on this side knows them. For the notifications that weakens a protection: the addresses that a name leads to are looked at before anything is sent there (this machine, a cloud's metadata), and here the proxy may find another one. What the DNS here can tell is still looked at, and refused, before the proxy is asked.
+
+A value that is no address stops the start. Going on without a proxy would be the easy way, and one that sends straight what somebody wanted to pass by a control.
+
 ## restic and rclone built from source, in a separate engine process
 
 Users should install QuickRest and nothing else. restic (BSD-2-Clause) and rclone (MIT) are compatible with the GPL-3.0, so they are built from pinned sources by our CI and shipped inside QuickRest; their notices go with every copy of the programs ([below](#the-licenses-of-what-is-in-the-programs)). They are written in Go and QuickRest in Rust: both go into one Go program, the engine (only one Go runtime fits in a process). The engine is restic's own command with rclone's packages added: restic's internal packages cannot be imported from outside its module, so the build adds one file to restic's source tree instead of patching it. The first argument picks the program (`restic` or `rclone`).

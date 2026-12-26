@@ -272,6 +272,8 @@ fn audit_syslog(env: &Env) -> Result<Option<quickrest::syslog::Destination>, Str
 // ---------------------------
 /// Build the core and serve it until stop.
 async fn run_core(env: &Env, stop: CancellationToken) -> Result<(), String> {
+    // Before anything is asked of a server: Vault, at the start, is one.
+    quickrest::proxy::settle(env)?;
     let program = std::env::current_exe().map_err(|err| format!("cannot find this program: {err}"))?;
     let logs = LogBuffer::standard(log_file(env)?);
     if let Some(destination) = audit_syslog(env)? {

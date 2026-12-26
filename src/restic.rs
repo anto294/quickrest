@@ -248,7 +248,8 @@ impl std::fmt::Display for ResticError {
 // ---------------------------
 //   Redactor
 // ---------------------------
-/// Hide the secrets of a run in any text: each value given, and the user and password of an address.
+/// Hide the secrets of a run in any text: each value given, the login of the proxy, and the user and
+/// password of an address.
 #[derive(Debug, Clone, Default)]
 pub struct Redactor {
     /// The values, longest first, so one that holds another is hidden whole.
@@ -264,6 +265,7 @@ impl Redactor {
         let mut list: Vec<String> = secrets
             .into_iter()
             .map(|s| s.as_ref().to_string())
+            .chain(crate::proxy::now().secrets())
             .filter(|s| s.chars().count() >= 4)
             .collect();
         list.sort_by_key(|s| std::cmp::Reverse(s.len()));

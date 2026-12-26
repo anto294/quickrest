@@ -42,8 +42,9 @@ pub(super) fn disk_space(folders: &[(&'static str, String)]) -> Vec<Value> {
 // ---------------------------
 //   get_system
 // ---------------------------
-/// The health of the install: the programs' versions, how long the core runs, the space
-/// of its folders' filesystems, the size of the history and the checks made at the start.
+/// The health of the install: the programs' versions, how long the core runs, the proxy it goes
+/// through, the space of its folders' filesystems, the size of the history and the checks made at
+/// the start.
 pub(super) async fn get_system(State(app): State<App>) -> Response {
     let parts = Arc::clone(&app.parts);
     let (restic, rclone) = tokio::join!(parts.restic.version(), parts.rclone.version());
@@ -80,6 +81,7 @@ pub(super) async fn get_system(State(app): State<App>) -> Response {
         "zone": zone,
         "started": parts.started,
         "config_dir": config_dir,
+        "proxy": crate::proxy::now().told(),
         "history_size": history_size,
         "disks": disks,
         "checks": checks_now(&parts),

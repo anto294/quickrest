@@ -853,10 +853,18 @@ async fn http(
         .body(Full::new(Bytes::from(body.unwrap_or_default())))
         .map_err(|_| "a request to the provider cannot be made".to_string())?;
     let work = async {
-        let stream = crate::reach::open(&bare, port)
+        let server = crate::reach::Server {
+            https: url.scheme() == "https",
+            host: bare.clone(),
+            port,
+        };
+        // http is for this machine alone (address_ok), which no proxy is asked for.
+        let opened = server
+            .open()
             .await
             .map_err(|err| format!("{host} cannot be reached: {err}"))?;
-        if url.scheme() == "https" {
+        let stream = opened.stream;
+        if server.https {
             let server = ServerName::try_from(bare.clone()).map_err(|_| format!("{host} is not a name"))?;
             let config = certs::client_config(ca).map_err(|(_, text)| text)?;
             let stream = tokio_rustls::TlsConnector::from(config)
@@ -1517,6 +1525,30 @@ pub(crate) mod tests {
         sso.keys.lock().await.as_mut().unwrap().2 = old;
         assert_eq!(sso.keys(&uri, "", "k1").await.unwrap().len(), 1);
         assert_eq!(asked(), 2);
+    }
+
+    /// A provider out of reach but through the proxy is asked through it; one on this machine never is.
+    #[tokio::test]
+    async fn a_provider_behind_a_proxy() {
+        use crate::proxy::tests::{https_behind, within};
+        let issuer = "https://id.invalid";
+        let at = |path: &str| format!("{issuer}/{path}");
+        let answer = json!({"issuer": issuer, "authorization_endpoint": at("auth"), "token_endpoint": at("token"), "jwks_uri": at("keys")});
+        let (proxy, pem, asked) = https_behind("id.invalid", answer).await;
+        let told = within(&[("HTTPS_PROXY", proxy.as_str())], Sso::test(issuer, &pem))
+            .await
+            .unwrap();
+        assert_eq!(told["token"], at("token"));
+        assert_eq!(*asked.lock().unwrap(), ["CONNECT id.invalid:443 HTTP/1.1"]);
+        let nobody = "http://127.0.0.1:1";
+        let failed = within(&[("HTTPS_PROXY", nobody)], Sso::test(issuer, &pem)).await.unwrap_err();
+        assert!(
+            failed.contains("id.invalid cannot be reached: the proxy http://127.0.0.1:1 cannot be reached"),
+            "{failed}"
+        );
+        let (here, _, _) = fake_provider(signer("k1")).await;
+        let both = [("HTTPS_PROXY", nobody), ("HTTP_PROXY", nobody)];
+        assert!(within(&both, Sso::test(&here, "")).await.is_ok());
     }
 
     #[tokio::test]

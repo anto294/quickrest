@@ -498,7 +498,7 @@ pub async fn run_update(env: &Env, kind: &str, programs: &Programs) -> Result<()
     let result = match kind {
         "dnf" => with_dnf(programs).await,
         "pacman" => with_pacman(programs).await,
-        _ => with_apt(&programs.apt).await,
+        _ => with_apt(&programs.apt, env).await,
     };
     let record = json!({
         "time": history::now(),
@@ -541,9 +541,17 @@ async fn output(program: &str, what: &str, args: &[&str]) -> Result<String, Stri
     String::from_utf8(done.stdout).map_err(|_| format!("{program} {what} printed something that is not text"))
 }
 
-/// apt: read the lists again, then upgrade quickrest alone, keeping the configuration files.
-async fn with_apt(apt: &str) -> Result<(), String> {
-    let quiet = [("DEBIAN_FRONTEND", "noninteractive")];
+/// apt: read the lists again, then upgrade quickrest alone, keeping the configuration files. The proxy
+/// of the environment is one for it too, under names in small letters: it reads no others, unlike dnf
+/// and pacman.
+async fn with_apt(apt: &str, env: &Env) -> Result<(), String> {
+    let proxies = crate::proxy::Proxies::from_env(env)?.environment();
+    let small: Vec<(String, String)> = proxies
+        .into_iter()
+        .map(|(name, value)| (name.to_lowercase(), value))
+        .collect();
+    let mut quiet = vec![("DEBIAN_FRONTEND", "noninteractive")];
+    quiet.extend(small.iter().map(|(name, value)| (name.as_str(), value.as_str())));
     run(apt, "update", &["update", "-q"], &quiet).await?;
     let install = [
         "install",
@@ -1196,6 +1204,21 @@ mod tests {
         let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
         assert!(calls.starts_with("update -q\ninstall -y -q --only-upgrade"), "{calls}");
         assert_eq!(up.status()["last_run"]["ok"], true);
+        // The proxy of the environment, under the names that apt reads.
+        script(
+            apt,
+            &format!(
+                "echo \"$https_proxy|$http_proxy|$no_proxy\" >> {}/through",
+                dir.path().display()
+            ),
+        );
+        let mut behind = env.clone();
+        for (name, value) in [("HTTPS_PROXY", "proxy.example:3128"), ("NO_PROXY", ".lan")] {
+            behind.insert(name.into(), value.into());
+        }
+        run_update(&behind, "apt", &programs).await.unwrap();
+        let through = std::fs::read_to_string(dir.path().join("through")).unwrap();
+        assert_eq!(through, "http://proxy.example:3128/||.lan\n".repeat(2));
 
         script(apt, "[ \"$1\" = update ] && exit 0; exit 3");
         let err = run_update(&env, "apt", &programs).await.unwrap_err();

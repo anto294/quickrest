@@ -1085,6 +1085,9 @@ pub fn system(system: &Value) -> String {
         ),
         (word("history_size"), size(&system["history_size"])),
     ]));
+    if !system["proxy"].is_null() {
+        shown.push_str(&facts(&[(word("proxy"), proxy(&system["proxy"]))]));
+    }
     let mut rows = Vec::new();
     for disk in list(&system["disks"]) {
         let (free, total) = (disk["free"].as_f64().unwrap_or(0.0), disk["total"].as_f64().unwrap_or(0.0));
@@ -1116,6 +1119,23 @@ pub fn system(system: &Value) -> String {
         shown.push_str(&looks(&look));
     }
     shown
+}
+
+/// The proxy that servers are reached through, and what is reached without; the page's proxyText.
+fn proxy(told: &Value) -> String {
+    let same = told["https"] == told["http"];
+    let one = |key: &str| {
+        let proxy = told[key].as_str()?.to_string();
+        Some(text(&format!("system.proxy_{key}"), &[("proxy", proxy)]))
+    };
+    let ways: Vec<String> = if same {
+        vec![plain(&told["https"])]
+    } else {
+        ["https", "http"].into_iter().filter_map(one).collect()
+    };
+    let straight = told["straight"].as_str().filter(|names| !names.is_empty());
+    let but = straight.map(|names| text("system.proxy_straight", &[("names", names.into())]));
+    ways.into_iter().chain(but).collect::<Vec<_>>().join(" · ")
 }
 
 /// What needs a look, as a list.

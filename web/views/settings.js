@@ -1082,6 +1082,12 @@ function diskRow(disk) {
       el("li", { class: "small" }, el("span", { class: "muted", text: t(`system.use_${folder.use}`) }), " ", el("span", { class: "mono", text: folder.path })))));
 }
 
+// The proxy that servers are reached through, and what is reached without, in words (the terminal's proxy).
+function proxyText(proxy) {
+  const ways = proxy.https === proxy.http ? [proxy.https] : ["https", "http"].filter((kind) => proxy[kind]).map((kind) => t(`system.proxy_${kind}`, { proxy: proxy[kind] }));
+  return [...ways, proxy.straight ? t("system.proxy_straight", { names: proxy.straight }) : null].filter(Boolean).join(" · ");
+}
+
 // The health of the install: what needs a look first, then programs, server and space.
 async function systemPane(pane) {
   const answer = await api("GET", "/api/v1/system");
@@ -1111,6 +1117,7 @@ async function systemPane(pane) {
         [t("system.uptime"), uptime(s.started)],
         [t("system.root"), s.root ? t("value.yes") : el("span", { class: "warning", text: t("value.no") })],
         [t("system.history_size"), s.history_size === null ? "—" : bytes(s.history_size)],
+        s.proxy ? [t("system.proxy"), proxyText(s.proxy)] : null,
       ]))),
     settingGroup("storage", t("system.space"), ...(s.disks.length ? s.disks.map(diskRow) : [el("p", { class: "muted", text: "—" })]))));
 }

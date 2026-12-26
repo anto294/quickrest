@@ -291,10 +291,18 @@ impl Settings {
             None => String::new(),
         };
         let work = async {
-            let stream = crate::reach::open(&bare, port)
+            let server = crate::reach::Server {
+                https: url.scheme() == "https",
+                host: bare.clone(),
+                port,
+            };
+            // http is for this machine alone (address_problem), which no proxy is asked for.
+            let opened = server
+                .open()
                 .await
                 .map_err(|err| format!("Vault at {} cannot be reached: {err}", self.addr))?;
-            if url.scheme() == "https" {
+            let stream = opened.stream;
+            if server.https {
                 let server = ServerName::try_from(bare.clone()).map_err(|_| "VAULT_ADDR's host is not a name".to_string())?;
                 let config = crate::certs::client_config(&pem).map_err(|(_, text)| text)?;
                 let stream = tokio_rustls::TlsConnector::from(config)
@@ -550,6 +558,28 @@ pub(crate) mod tests {
         ] {
             assert!(Settings::from_env(&env_of(&wrong)).is_err(), "{wrong:?}");
         }
+    }
+
+    /// A Vault that only the proxy reaches is asked through it.
+    #[tokio::test]
+    async fn a_vault_behind_a_proxy() {
+        use crate::proxy::tests::{https_behind, within};
+        let answer = json!({"data": {"ciphertext": "vault:v1:abc"}});
+        let (proxy, pem, asked) = https_behind("vault.invalid", answer).await;
+        let dir = tempfile::tempdir().unwrap();
+        let (token, authority) = (dir.path().join("token"), dir.path().join("ca.pem"));
+        std::fs::write(&token, "root-token").unwrap();
+        std::fs::write(&authority, pem).unwrap();
+        let settings = Settings::from_env(&env_of(&[
+            ("VAULT_ADDR", "https://vault.invalid:8200"),
+            ("VAULT_TOKEN_FILE", &token.to_string_lossy()),
+            ("VAULT_CACERT", &authority.to_string_lossy()),
+        ]));
+        let settings = settings.unwrap();
+        let wrapped = within(&[("HTTPS_PROXY", proxy.as_str())], settings.encrypt(b"key")).await;
+        assert_eq!(wrapped.unwrap(), "vault:v1:abc");
+        assert_eq!(*asked.lock().unwrap(), ["CONNECT vault.invalid:8200 HTTP/1.1"]);
+        assert!(settings.encrypt(b"key").await.unwrap_err().contains("cannot be reached"));
     }
 
     /// A key travels to Vault and back, with a token file or an AppRole whose token is revoked.

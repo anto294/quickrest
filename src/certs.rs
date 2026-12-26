@@ -29,7 +29,7 @@ pub const MAX_CERTS: usize = 10;
 /// The folder of the files, in the configuration folder.
 pub const CERTS_DIR: &str = "certs";
 /// How long the TLS handshake that takes or checks a server's certificate may take, once
-/// connected (the connection has the limit of reach::connect).
+/// connected (the connection has the limit of reach::Server::connect).
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// Where the system's bundle of certificate authorities is, the first found (as Go looks).
 const SYSTEM_BUNDLES: &[&str] = &[
@@ -428,12 +428,13 @@ fn host_and_port(address: &str) -> Result<(String, u16), &'static str> {
 //   handshake
 // ---------------------------
 /// Make a TLS handshake with the server of address under config: the code and text of its
-/// failure (reach::connect's when there is no connection).
+/// failure (that of reach::Server::connect when there is no connection).
 async fn handshake(address: &str, config: Arc<rustls::ClientConfig>) -> Result<(), (String, String)> {
     let (host, port) = host_and_port(address).map_err(|code| (code.to_string(), String::new()))?;
     let name = ServerName::try_from(host.clone()).map_err(|_| ("location_invalid".to_string(), String::new()))?;
-    let stream = crate::reach::connect(&host, port).await?;
-    let work = tokio_rustls::TlsConnector::from(config).connect(name, stream);
+    let server = crate::reach::Server { https: true, host, port };
+    let opened = server.connect().await?;
+    let work = tokio_rustls::TlsConnector::from(config).connect(name, opened.stream);
     match tokio::time::timeout(TIMEOUT, work).await {
         Ok(Ok(_)) => Ok(()),
         Ok(Err(err)) => {
@@ -644,6 +645,20 @@ pub(crate) mod tests {
         write_all(dir.path(), &[b]).unwrap();
         assert!(!file_of(dir.path(), "aaaaaaaa").exists());
         assert!(system_bundle().is_none_or(|f| Path::new(&f).is_file()));
+    }
+
+    /// The certificate of a server behind a proxy is the server's own, whose name the proxy alone may know.
+    #[tokio::test]
+    async fn a_certificate_through_a_proxy() {
+        use crate::proxy::tests::{https_behind, within};
+        let (proxy, pem, asked) = https_behind("backup.invalid", serde_json::json!({})).await;
+        let proxies = [("HTTPS_PROXY", proxy.as_str())];
+        let address = "https://backup.invalid:8443/";
+        assert_eq!(within(&proxies, fetch(address)).await.unwrap(), pem);
+        within(&proxies, check(address, &pem)).await.unwrap();
+        assert_eq!(within(&proxies, check(address, "")).await.unwrap_err().0, "cert_untrusted");
+        assert_eq!(*asked.lock().unwrap(), ["CONNECT backup.invalid:8443 HTTP/1.1"; 3]);
+        assert_eq!(check(address, &pem).await.unwrap_err().0, crate::reach::HOST_UNKNOWN);
     }
 
     #[tokio::test]

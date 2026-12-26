@@ -1016,6 +1016,29 @@ test("a server that refuses the connection is said so, with its address, and its
   }
 });
 
+test("the proxy that servers are reached through is told in Settings, System, and what fails at it", async ({ page }) => {
+  let proxy = null;
+  await answerWith(page, "/api/v1/system", (system) => (system.proxy = proxy));
+  await answerWith(page, "/api/v1/config", (config) => (config.settings.ui_mode = "advanced"));
+  await logIn(page);
+  const at = async (told) => {
+    proxy = told;
+    await page.goto("about:blank");
+    await page.goto("/#/settings/system");
+    await expect(page.getByText("Runs as root")).toBeVisible();
+    return page.locator("dl.facts dt", { hasText: /^Proxy$/ }).evaluateAll((names) => names.map((name) => name.nextElementSibling.textContent));
+  };
+  const [one, other] = ["http://a-proxy-with-a-rather-long-name.example.com:3128", "socks5://other.example.com:1080"];
+  expect(await at(null)).toEqual([]);
+  expect(await at({ https: one, http: one, straight: "nas.lan,.a-network-with-a-rather-long-name.example.com,10.0.0.0/8" })).toEqual([`${one} · not for nas.lan,.a-network-with-a-rather-long-name.example.com,10.0.0.0/8`]);
+  expect(await overflows(page)).toEqual([]);
+  expect(await at({ https: one, http: other, straight: "" })).toEqual([`${one}, for https · ${other}, for http`]);
+  expect(await at({ https: null, http: other, straight: "" })).toEqual([`${other}, for http`]);
+  // Where a storage fails at the proxy, its row says so, with the address of the proxy.
+  const words = await page.evaluate(() => ["proxy_unreachable", "proxy_refused", "proxy_login"].map((code) => testedText({ state: "failed", code, params: { address: "proxy.example.com:3128", server: "s3.example.com:443" } })));
+  for (const text of words) expect(text).toMatch(/^The proxy (at|does not answer at) proxy\.example\.com:3128\b/);
+});
+
 test("an error with the system's words is said once, with them", async ({ page }) => {
   // Nothing is saved. The host key of a server that is not there: the core's own answer.
   await logIn(page);

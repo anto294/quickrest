@@ -1414,6 +1414,28 @@ async fn calendar_report_and_system() {
     assert!(out.contains("Restic:") && out.contains("FREE"), "{out}");
     assert!(out.contains(&bench.path("restore")) && out.contains("To look at\n"), "{out}");
     assert_eq!(bench.json(&["system", "--json"]).await["host"], "testhost");
+    // The proxy, where there is one, and what is reached without.
+    assert!(!out.contains("Proxy:"), "{out}");
+    let (one, other) = ("http://p.example:3128", "socks5://o.example:1080");
+    for (https, http, straight, said) in [
+        (
+            json!(one),
+            json!(one),
+            ".lan, nas",
+            "http://p.example:3128 · not for .lan, nas",
+        ),
+        (json!(one), Value::Null, "", "http://p.example:3128, for https"),
+        (
+            json!(one),
+            json!(other),
+            "",
+            "http://p.example:3128, for https · socks5://o.example:1080, for http",
+        ),
+    ] {
+        let told = show::system(&json!({"proxy": {"https": https, "http": http, "straight": straight}}));
+        let line = told.lines().find_map(|line| line.trim().strip_prefix("Proxy:")).unwrap();
+        assert_eq!(line.trim(), said, "{told}");
+    }
     for (wrong, says) in [
         (&["calendar", "--days", "63"][..], "from 1 to 62"),
         (&["report", "--days", "366"], "from 1 to 365"),

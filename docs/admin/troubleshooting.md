@@ -68,6 +68,7 @@ Each failed operation shows its error, and a hint when QuickRest knows the cause
 | The key does not open the repository | **Change the key** on the plan's page (Repositories): when the repository has a recovery key, it is opened with that one and gets a new key ([how](keys-and-recovery.md#while-a-key-changes-and-after)). Otherwise the key was changed outside QuickRest |
 | The server did not answer | is it on and reachable from this machine? Test the storage; Wake-on-LAN for a machine that sleeps |
 | The server's certificate is not trusted | trust it in the storage's **Certificate**, or check its name and date |
+| The proxy does not answer, does not connect to the server, or asks for a login | [the proxy](network-and-https.md#getting-out-through-a-proxy) of the service's environment is what failed, not the storage. A server of your own network has to be in `NO_PROXY`, or the proxy is asked for it |
 | The storage is full | free some room, prune, keep fewer snapshots ([retention](../guide/schedules-and-retention.md)), or move the plan. With not a byte left restic cannot write its lock there, and without one it reads nothing either, not even for a restore: free a little from outside first |
 | Permission refused | the login's rights on the storage, or QuickRest's on the folders |
 | The address would be too many folders deep (REST server) | shorten the plan's folder in the storage, or the storage's address: [two folders at most](../guide/storages.md#rest-server-two-folders-at-most) |

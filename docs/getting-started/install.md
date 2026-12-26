@@ -56,6 +56,10 @@ sudo sh get.sh v0.3.12      # a given release
 With no release named it does nothing when the latest is already there, so no backup is
 stopped for nothing.
 
+Where the Internet is reached through a proxy, the script has to be told, since `sudo` takes the
+variable away: `sudo HTTPS_PROXY=http://proxy.example.com:3128 sh get.sh`. QuickRest itself reads it
+[from its settings](../admin/network-and-https.md#getting-out-through-a-proxy).
+
 `get.sh` downloads the release's tarball and checks it before it installs anything:
 
 - its **checksum**, always: the file arrived whole;

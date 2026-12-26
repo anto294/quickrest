@@ -97,7 +97,7 @@ their repositories' snapshots and operations, and nothing else.
 | `GET /healthz` | none | `ok` |
 | `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
 | `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found), and `lacks`: its last backup has less than the older ones ([what](../guide/plans.md#when-a-disk-is-not-mounted)); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
-| `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
+| `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime, and `proxy`: the one [servers are reached through](../admin/network-and-https.md#getting-out-through-a-proxy), `{"https", "http", "straight"}` without the logins, `null` for none |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
 | `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |
 | `GET /api/v1/calendar/past?from=&to=` | V | the backups, prunes, checks and restore tests that ran between two times: `{"runs": [{"id", "at", "kind", "plan", "repo", "status"}], "truncated"}`, newest first, 5,000 at most (past that, `truncated`, and the failed ones stay) |
@@ -187,6 +187,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `storage_no_answer` | nothing came back in 20 seconds, there is no way to the server, or it opened the connection and said nothing |
 | `storage_refused` | nothing listens on that port, or a firewall refuses the connection |
 | `storage_host_unknown` | the name is not known, or the DNS does not answer |
+| `proxy_unreachable`, `proxy_refused`, `proxy_login` | [the proxy](../admin/network-and-https.md#getting-out-through-a-proxy) does not answer, does not connect to the server, or wants a login or another one: `address` is the proxy's, and `server` the one asked for |
 | `tls_failed`, `cert_untrusted`, `test_timeout` | certificate: what answers there does not speak TLS, or does not finish the handshake in 10 seconds |
 | `host_key_not_ssh` | host key: something answers there, but not an SSH server |
 | `host_key_none` | host key: the SSH server has no key of a type QuickRest can keep |

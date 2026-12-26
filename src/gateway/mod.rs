@@ -1888,6 +1888,7 @@ fn follow_terminal(env: &Env, gateway: &Arc<Gateway>, log: &Log, stop: &tokio_ut
 
 /// Run the gateway as started by the core until stop: the socket of the core and the web folder come in env.
 pub async fn run(env: &Env, log: &Log, stop: tokio_util::sync::CancellationToken) -> Result<(), String> {
+    crate::proxy::settle(env)?;
     let built = build(env, log)?;
     tokio::spawn(follow_parent(
         std::os::unix::process::parent_id(),

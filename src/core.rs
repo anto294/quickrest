@@ -145,9 +145,13 @@ fn forced_delay(env: &Env, logs: &LogBuffer) -> Option<i64> {
 /// The secrets at rest are opened (and sealed, or unsealed, as SECRETS_KEY asks) before
 /// anything reads them: without their key the core does not start.
 pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<Core, String> {
+    let proxies = crate::proxy::Proxies::from_env(env)?;
     let config_dir = path_of(env, "CONFIG_DIR", PathBuf::from(DEFAULT_CONFIG_DIR));
     let config_dir = folder(config_dir, logs);
     let log = |text: &str| logs.add(SOURCE_QUICKREST, text);
+    if let Some(told) = proxies.words() {
+        log(&told);
+    }
     privsep::tighten_config(&config_dir, &log);
     // Before anything is written: what a stop left halfway is of nobody.
     if privsep::is_alone(&config_dir) {
@@ -194,6 +198,12 @@ pub async fn build(env: &Env, logs: &Arc<LogBuffer>, program: &Path) -> Result<C
     if let Some(tz) = env.get("TZ").filter(|t| !t.is_empty()) {
         base_env.insert("TZ".into(), tz.clone());
     }
+    base_env.extend(
+        proxies
+            .environment()
+            .into_iter()
+            .map(|(name, value)| (name.to_string(), value)),
+    );
     // rclone.conf encrypted with the data key: rclone reads it (restic's rclone too), never asks.
     let rclone_password = settled.sealer.as_ref().map(|s| s.rclone_password());
     if let Some(password) = &rclone_password {
@@ -663,6 +673,7 @@ mod tests {
             ("PROTECT_SNAPSHOTS", "1"),
             ("BACKUP_HOST", "box"),
             ("TZ", "UTC"),
+            ("HTTPS_PROXY", "http://me:hunter2@proxy.example:3128"),
         ]
         .iter()
         .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
@@ -692,6 +703,18 @@ mod tests {
         let core = build(&env, &logs, Path::new("/bin/true")).await.unwrap();
         assert!(!halves.iter().any(|path| path.exists()));
         assert_eq!(core.parts.host, "box");
+        // restic and rclone go through the proxy; the log says so, without its login. One that is none stops the start.
+        let given = core.parts.restic.base_env.get("HTTPS_PROXY").map(String::as_str);
+        assert_eq!(given, Some("http://me:hunter2@proxy.example:3128/"));
+        let said: Vec<String> = logs.since(0).into_iter().map(|line| line.text).collect();
+        assert!(
+            said.contains(&"Servers are reached by https through http://proxy.example:3128".to_string()),
+            "{said:?}"
+        );
+        let mut wrong = env.clone();
+        wrong.insert("HTTPS_PROXY".into(), "ftp://proxy.example".into());
+        let refused = build(&wrong, &logs, Path::new("/bin/true")).await.err().unwrap();
+        assert!(refused.starts_with("HTTPS_PROXY is not the address of a proxy"), "{refused}");
         let socket = core.socket.clone().unwrap();
         assert!(config.join("web").is_dir());
         let codes: Vec<String> = startup_checks(&core.parts)
