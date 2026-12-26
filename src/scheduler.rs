@@ -33,7 +33,6 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
-use crate::clock::SLACK;
 use crate::config::Config;
 use crate::consts::{HISTORY_DB, SOURCE_SCHEDULER};
 use crate::cron;
@@ -126,7 +125,9 @@ pub fn schedules_of(config: &Config) -> Vec<Schedule> {
 //   not_made
 // ---------------------------
 /// Whether what is done at the times of a cron expression was due at until or before, and not done since
-/// (blocking): None when the time of the last one, kept under key, is not known yet, or cannot be.
+/// (blocking): None when the time of the last one, kept under key, is not known yet. One that is later
+/// than now was made: on a board without a battery the clock is behind until the network is there
+/// (put_right is for one that stays so).
 fn not_made(history: &History, key: &str, expression: &str, until: i64) -> Option<bool> {
     let kept = history.get_meta(&format!("ran:{key}")).ok().flatten()?;
     // Older versions kept a float; what cannot be read is never made up.
@@ -134,12 +135,8 @@ fn not_made(history: &History, key: &str, expression: &str, until: i64) -> Optio
         return Some(false);
     };
     #[allow(clippy::cast_precision_loss)]
-    let (due, latest) = (cron.previous(until).map(|due| due as f64), (until + SLACK) as f64);
-    // By a clock that was wrong: nothing would be made up until that time came.
-    if last > latest {
-        return None;
-    }
-    Some(due.is_some_and(|due| due > last))
+    let missed = cron.previous(until).is_some_and(|due| due as f64 > last);
+    Some(missed)
 }
 
 // ---------------------------
@@ -193,6 +190,9 @@ pub struct Scheduler {
     clock: Clock,
     /// When the history was last purged.
     last_purge: AtomicI64,
+    /// Since when the clock has gone on by itself: the start, or the last time that it was set or that the
+    /// machine was suspended.
+    steady: AtomicI64,
     /// Whether a run was refused: the next minute looks for the runs missed.
     refused: AtomicBool,
     /// Whether the history could not be written at the last run, and it was told.
@@ -212,16 +212,19 @@ impl Scheduler {
     /// A scheduler queueing into engine; clock is the wall clock.
     pub fn new(engine: Arc<Engine>, clock: Option<Clock>) -> Arc<Self> {
         let clock = clock.unwrap_or_else(|| Arc::new(crate::history::now));
-        Arc::new(Self {
+        let scheduler = Self {
             engine,
             clock,
             last_purge: AtomicI64::new(0),
+            steady: AtomicI64::new(0),
             refused: AtomicBool::new(false),
             unwritten: AtomicBool::new(false),
             seen: Mutex::default(),
             late_summary: AtomicBool::new(false),
             notifier: std::sync::OnceLock::new(),
-        })
+        };
+        scheduler.steady.store(scheduler.now(), Ordering::SeqCst);
+        Arc::new(scheduler)
     }
 
     /// Send the summary of the week through notifier, when settings.summary_schedule says so.
@@ -279,6 +282,27 @@ impl Scheduler {
                 self.set_meta(key, (minute - 60).to_string()).await;
             }
             lock(&self.seen).insert(name.to_string());
+        }
+    }
+
+    /// Take a time that is later than now for one of now, of the schedules (each by the name of its time): it is
+    /// of a clock that was ahead, and no run that is missed would be made up until it comes. Not at once: on
+    /// a board without a battery it is this clock that is behind, until the network is there, and every
+    /// schedule would then be made up at each start.
+    async fn put_right(&self, keys: impl Iterator<Item = &str>, minute: i64) {
+        if minute - self.steady.load(Ordering::SeqCst) < HOUSEKEEPING_PERIOD {
+            return;
+        }
+        for name in keys {
+            let key = format!("ran:{name}");
+            let kept = self.get_meta(key.clone()).await.and_then(|at| at.parse::<f64>().ok());
+            #[allow(clippy::cast_precision_loss)]
+            if kept.is_some_and(|at| crate::clock::ahead(at, minute as f64)) {
+                self.log(&format!(
+                    "{name}: its last run was dated later than now: taken for one of now"
+                ));
+                self.set_meta(key, minute.to_string()).await;
+            }
         }
     }
 
@@ -473,6 +497,8 @@ impl Scheduler {
         self.queue_deletions(minute).await;
         if minute - self.last_purge.load(Ordering::SeqCst) >= HOUSEKEEPING_PERIOD {
             self.last_purge.store(minute, Ordering::SeqCst);
+            let keys = schedules.iter().map(|schedule| schedule.key.as_str());
+            self.put_right(keys.chain(own.iter().map(|(name, _)| *name)), minute).await;
             let history = Arc::clone(&self.engine.history);
             #[allow(clippy::cast_precision_loss)]
             let now = minute as f64;
@@ -599,11 +625,13 @@ impl Scheduler {
             let now_minute = self.now() / 60 * 60;
             if Self::set_back(last, now_minute) {
                 self.log("The clock was set back: the schedules follow it from this minute");
+                self.steady.store(now_minute, Ordering::SeqCst);
                 last = now_minute - 60;
             }
             // The runs due in the minutes that are not caught up are made as after a stop.
             if let Some(until) = Self::skipped(last, now_minute) {
                 self.log("More minutes went by than are caught up (a suspended host?): looking for missed runs");
+                self.steady.store(now_minute, Ordering::SeqCst);
                 tokio::select! {
                     () = self.missed_until(until) => {}
                     () = stop.cancelled() => return,
@@ -1083,23 +1111,44 @@ mod tests {
         scheduler.missed().await;
     }
 
-    /// A run made by a clock that was years ahead does not keep those of the years before from being made up:
-    /// from the next start on they are.
+    /// A run made by a clock that was years ahead does not keep those of the years before from being made up,
+    /// once the clock has gone on for an hour. Before that nothing is done of it: on a board without a battery
+    /// the clock is behind at each start, until the network is there, and what ran was not missed.
     #[tokio::test]
     async fn a_run_of_the_future_is_not_the_last_one() {
         let dir = tempfile::tempdir().unwrap();
         let (engine, repo, plan) = setup(dir.path()).await;
-        let (clock, now) = clock(at(2, 0));
+        let (clock, now) = clock(at(5, 0));
         let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
-        let ran = |key: &str| engine.history.get_meta(&format!("ran:{key}")).unwrap();
-        for key in [format!("plan:{plan}"), format!("prune:{repo}")] {
-            let later = (at(2, 0) + 86400 * 3650).to_string();
-            engine.history.set_meta(&format!("ran:{key}"), &later).unwrap();
-            scheduler.missed().await;
-            assert_eq!(ran(&key), Some(at(2, 0).to_string()), "{key}");
-        }
+        let keys = [
+            format!("ran:plan:{plan}"),
+            format!("ran:prune:{repo}"),
+            format!("ran:{STATE_COPY}"),
+        ];
+        let ran = || keys.clone().map(|key| engine.history.get_meta(&key).unwrap().unwrap());
+        let dated = |at: i64| {
+            for key in &keys {
+                engine.history.set_meta(key, &at.to_string()).unwrap();
+            }
+            keys.clone().map(|_| at.to_string())
+        };
+        // Behind by hours at the start, then right: the runs of this night are not missed.
+        let night = dated(at(4, 45));
+        *now.lock().unwrap() = at(2, 0);
+        scheduler.missed().await;
+        scheduler.tick(at(2, 0)).await;
+        *now.lock().unwrap() = at(5, 10);
+        scheduler.missed_until(at(5, 0)).await;
+        assert_eq!((ran(), engine.active_count()), (night, 0));
+        // Ahead by years when they ran.
+        let years = dated(at(5, 0) + 86400 * 3650);
+        scheduler.missed().await;
+        scheduler.tick(at(5, 10)).await;
+        assert_eq!(ran(), years);
+        scheduler.tick(at(6, 10)).await;
+        assert_eq!(ran(), keys.clone().map(|_| at(6, 10).to_string()));
         assert_eq!(engine.active_count(), 0);
-        *now.lock().unwrap() = at(5, 0);
+        *now.lock().unwrap() = at(6, 10) + 86400;
         scheduler.missed().await;
         assert_eq!(told(&engine), both_missed());
         engine.stop().await;

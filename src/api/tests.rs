@@ -666,6 +666,15 @@ async fn repositories_plans_and_operations() {
     let board = parsed(&call(socket, "GET", "/api/v1/dashboard", &[], "").await.2);
     assert_eq!(board["plans"][0]["state"], "warned");
     core.parts.history.remove(&[made]).unwrap();
+    // The clock set back while one ran: it took no time, not less than none.
+    let whole = core.parts.history.last_good(BACKUP, &plan).unwrap().unwrap();
+    let mut back = whole.row.clone();
+    back.ended = back.started.map(|at| at - 3600.0);
+    core.parts.history.update(whole.id, &back, None).unwrap();
+    let metrics = String::from_utf8(call(socket, "GET", "/metrics", &[], "").await.2).unwrap();
+    let took = format!("quickrest_backup_last_duration_seconds{{plan=\"Data\",id=\"{plan}\"}} 0");
+    assert!(metrics.lines().any(|line| line == took), "{metrics}");
+    core.parts.history.update(whole.id, &whole.row, None).unwrap();
     // A check that found errors: said in the status, on the dashboard and in the metrics.
     let mut look = crate::history::OpRow {
         kind: "check".into(),

@@ -14,7 +14,7 @@ use super::{Arc, BACKUP, Engine, Operation, Plan, Repo, Target, Value, history, 
 use crate::clock::SLACK;
 
 /// The history's key, before the ID of a repository, of one that had such a snapshot when it was last asked.
-const AHEAD: &str = "ahead:";
+pub const AHEAD: &str = "ahead:";
 
 // ---------------------------
 //   made_at

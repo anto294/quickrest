@@ -96,7 +96,8 @@ pub(super) async fn get_metrics(State(app): State<App>) -> Response {
             if let Ok(Some(good)) = parts.history.last_good(BACKUP, &plan.id) {
                 ok.push((tags.clone(), good.row.ended.unwrap_or(0.0)));
                 if let (Some(started), Some(ended)) = (good.row.started, good.row.ended) {
-                    duration.push((tags.clone(), ended - started));
+                    // Not less than none, when the clock was set back meanwhile.
+                    duration.push((tags.clone(), (ended - started).max(0.0)));
                 }
                 if let Some(bytes) = good
                     .row

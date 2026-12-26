@@ -137,7 +137,7 @@ So the retention looks at the newest snapshot first (`engine/ahead.rs`). When it
 
 The configurations saved in a repository, and the copies of the state, are kept by QuickRest's own count, not by restic's: there those dated later than now are the first to go, and a lost machine is brought back from the newest of the others. `quickrest restore` with no snapshot named stops and asks for one.
 
-What QuickRest itself keeps with a time, to do something again after a while, had the same fault in small: a run that was missed, the look for a new release, the room of a storage, a plan that is late, an approval that ends. What is dated later than now no longer counts as just done (`clock::younger`).
+What QuickRest itself keeps with a time, to do something again after a while, had the same fault in small: the look for a new release, the room of a storage, a plan that is late, an approval that ends. What is dated later than now no longer counts as just done (`clock::younger`). The last run of a schedule is another matter, since a run that was missed is made up: on a board without a battery the clock is behind at every start, until the network is there, and with all the runs taken for missed each start would make a backup, a prune and a check of every plan. There such a time is taken for one of now only after an hour in which the clock has gone on by itself.
 
 ## A lock left by a run that did not end goes by itself, after half an hour
 

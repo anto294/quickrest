@@ -115,7 +115,12 @@ pub fn repositories_swapped(history: &History, plan: &str, copy: &str) -> rusqli
     let kept: Vec<&str> = KEPT_OF_REPO
         .iter()
         .copied()
-        .chain([MOVED, crate::recovery::OPENS, crate::api::CREATE_ON_PLUG])
+        .chain([
+            MOVED,
+            crate::recovery::OPENS,
+            crate::api::CREATE_ON_PLUG,
+            crate::engine::ahead::AHEAD,
+        ])
         .chain(ran)
         .collect();
     history.swap_repos(plan, copy, &kept)
@@ -604,6 +609,7 @@ mod tests {
             "moved:",
             "recovery_opens:",
             "create_on_plug:",
+            "ahead:",
             "ran:prune:",
             "ran:check:",
             "ran:verify:",

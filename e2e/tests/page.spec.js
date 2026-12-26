@@ -1443,6 +1443,15 @@ test("what changes under a dialog is drawn once the dialog is closed", async ({ 
   await expect(rows).toHaveCount(1);
 });
 
+test("an operation in which the clock was set back took no time, not a day less", async ({ page }) => {
+  await answerWith(page, "/api/v1/operations?*", (told) => {
+    for (const op of Array.isArray(told) ? told : told.operations) op.started = op.ended + 3600;
+  });
+  await logIn(page);
+  await page.goto("/#/activity");
+  await expect(page.locator(".op-duration").first()).toHaveText("0s");
+});
+
 test("how an operation ended is told under the bell, and to a screen reader", async ({ page }) => {
   // The status, as the core gives it, has only what is under way: one that ends is no longer in it.
   const elsewhere = await operationElsewhere(page);
