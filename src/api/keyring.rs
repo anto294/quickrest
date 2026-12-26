@@ -1,6 +1,8 @@
 //! The keys: the global key, a repository's own, revealing one, and the recovery kit and
 //! what it brings back.
 
+use crate::store::KeyMissing;
+
 use super::{
     App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, DUMP, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
     Parts, Path, Response, SOURCE_AUDIT, State, StatusCode, Target, Value, blocking, check_local_repo, check_repo_path, error,
@@ -101,16 +103,18 @@ pub(super) async fn post_key_reveal(State(app): State<App>, body: Bytes) -> Resp
     };
     let repo_id = data.get("repo").and_then(Value::as_str).unwrap_or_default();
     let (config, vault) = parts.store.config_and_vault();
+    let mut missing = KeyMissing { own: false };
     let key = if repo_id.is_empty() {
         vault.global_password().to_string()
     } else {
         let Some(repo) = config.repo(repo_id) else {
             return error(404, "not_found");
         };
+        missing.own = repo.own_key;
         vault.key_of(&repo.id, repo.own_key).to_string()
     };
     if key.is_empty() {
-        return error(404, "global_key_unset");
+        return error(404, missing.code());
     }
     let which = if repo_id.is_empty() {
         "global".to_string()

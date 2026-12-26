@@ -119,7 +119,9 @@ On a **new, empty install** (no plans yet):
    Add the keys of repositories that have their own, one per line as
    `<repository ID>=<key>`, from the kit.
 4. Every plan and storage saved with it comes back. Repositories with keys of their own not
-   given are named: add their keys later on each plan's page.
+   given are named, and nothing is backed up there, nor can be restored, until their keys are
+   entered: **Enter the key** on the plan's page, or `sudo quickrest change-key PLAN --new @FILE`,
+   takes the one of the kit once it opens the repository.
 
 The schedules start again at once, and a plan whose time has passed runs: turn **Keep the
 schedules paused** on to have every plan come back with its schedule off instead (`paused:

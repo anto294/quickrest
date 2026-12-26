@@ -195,7 +195,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest adopt PLAN` | makes the snapshots of an imported repository [the plan's](../guide/restore.md#make-imported-snapshots-the-plans) |
 | `quickrest maintain PLAN login.NAME=VALUE...` | the retention and a prune on an [append-only storage](../guide/storages.md#append-only-storages-ransomware-protection), with a login that may delete |
 | `quickrest key [PLAN]` | shows the global key, or that of a plan's repository |
-| `quickrest change-key [PLAN]` | makes the first global key, or with `--yes` changes the one there is; for a plan, gives its repository a key of its own, or with `--global` the global one. A key made here is shown once |
+| `quickrest change-key [PLAN]` | makes the first global key, or with `--yes` changes the one there is; for a plan, gives its repository a key of its own, or with `--global` the global one. A key made here is shown once. For a repository [brought back without its key](../admin/keys-and-recovery.md#bring-a-configuration-back), `--new @FILE` enters it |
 | `quickrest recovery-kit FILE` | writes the [recovery kit](../admin/keys-and-recovery.md) in a new file. Once it is away from this machine, `--saved FILE` says so |
 | `quickrest config restore NAME` | goes back to a copy of the state (`--history`: with its history) |
 | `quickrest config delete-copy NAME` | deletes a copy |

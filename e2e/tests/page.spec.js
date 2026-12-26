@@ -3337,6 +3337,44 @@ test("errors that a check finds in the backups are said before anything else", a
   await expect(hero.getByRole("heading")).toHaveText("Everything is protected");
 });
 
+test("the key of a repository that is not here is asked for", async ({ page }) => {
+  let missing = true;
+  await answerWith(page, "/api/v1/config", (config) => {
+    const repo = config.repos.find((one) => one.name === "Documents");
+    if (missing) Object.assign(repo, { own_key: true, password_set: false });
+  });
+  let sent = null;
+  await page.route("**/api/v1/repos/*/key", (route) => {
+    sent = route.request().postDataJSON();
+    missing = sent.new !== "the-key-of-the-kit";
+    const repo = new URL(route.request().url()).pathname.split("/")[4];
+    return route.fulfill({ json: { generated: false, repos: [{ repo, ok: !missing, code: missing ? "repo_wrong_password" : "" }] } });
+  });
+  await logIn(page);
+  const words = "The key of Documents is not here: until it is entered nothing is backed up there, nor can be restored.";
+  await expect(page.locator("#banners .banner", { hasText: words }).getByRole("button", { name: "Enter the key" })).toBeVisible();
+  await openPlan(page);
+  const said = page.locator(".plan-error", { hasText: words });
+  expect(await overflows(page)).toEqual([]);
+  expect(await faintWords(page, ".plan-error")).toEqual([]);
+  await said.getByRole("button", { name: "Enter the key" }).click();
+  const dialog = page.getByRole("dialog");
+  await expect(dialog).toContainText("it is in the recovery kit");
+  const enter = dialog.getByRole("button", { name: "Enter the key" });
+  await enter.click();
+  await expect(dialog.getByRole("alert")).toHaveText("Enter the key.");
+  expect(sent).toBeNull();
+  await dialog.getByLabel("Its key").fill("another-key-altogether");
+  await enter.click();
+  await expect(dialog.getByRole("alert")).toHaveText("Wrong encryption key.");
+  await dialog.getByLabel("Its key").fill("the-key-of-the-kit");
+  await enter.click();
+  await expect(dialog).toBeHidden();
+  expect(sent).toEqual({ use_global: false, new: "the-key-of-the-kit" });
+  await expect(page.locator("#toasts").getByText("The key opens Documents, and is saved.")).toBeVisible();
+  await expect(said).toHaveCount(0);
+});
+
 test("a folder of a container that a backup does not get to is not told as backed up", async ({ page }) => {
   // The volumes are on a disk of their own; one folder of a saved plan is a link, another leads elsewhere.
   await someContainers(page, (told) => {

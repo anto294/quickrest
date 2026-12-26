@@ -654,14 +654,14 @@ impl Engine {
         let params = std::mem::take(&mut *lock(&op.params));
         let own = params.get("own").and_then(Value::as_bool).unwrap_or(true);
         let new = params.get("new").and_then(Value::as_str).unwrap_or_default().to_string();
-        let (repo, _) = self.repo(&op.repo)?;
+        let (repo, _) = self.repo_opened(&op.repo, &new)?;
         if new.is_empty() {
             return Err(OpError::failed("internal_error", "no new key"));
         }
         let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(&repo.id, &op.cancel))
             .await
             .map_err(|_| OpError::failed("repo_not_free", ""))??;
-        let (repo, old) = self.repo(&op.repo)?;
+        let (repo, old) = self.repo_opened(&op.repo, &new)?;
         self.start(op);
         // The key it has already (only where it is from may change, own or global): nothing to
         // add, once it is seen to open it.
@@ -725,6 +725,16 @@ impl Engine {
             op.warn("key_old_kept", err.text());
         }
         Ok(())
+    }
+
+    /// The repository of a change of its key (Engine::repo). When its own key is not here, since it was
+    /// brought back without it, the one given is taken for it: it opens the repository or it is not.
+    fn repo_opened(&self, id: &str, given: &str) -> OpResult<(Repo, Target)> {
+        self.repo(id).or_else(|err| {
+            let (config, vault) = self.store.config_and_vault();
+            let repo = config.repo(id).filter(|_| err.code() == "own_key_missing").ok_or(err)?;
+            Ok((repo.clone(), self.store.target_opened(repo, &vault, given)))
+        })
     }
 
     /// Save the key of a repository (own: its own, None: the global one), which holds it by

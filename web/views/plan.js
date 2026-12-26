@@ -62,6 +62,14 @@ function planDoubts(plan) {
     can("run") ? button(t("action.run_again"), () => queue(`/api/v1/repos/${look.repo}/${look.kind}`), "small", "play") : null));
 }
 
+// Above all of it, the repositories of the plan whose key is not here, with the way to enter it.
+function planKeys(plan) {
+  return STATE.config.repos.filter((repo) => repo.plan === plan.id && keyMissing(repo)).map((repo) => el("div", { class: "plan-error", role: "alert" },
+    icon("error"),
+    el("div", { class: "grow" }, el("strong", { text: t("key.missing", { name: repo.name }) })),
+    can("admin") ? button(t("action.enter_key"), () => missingKeyDialog(repo), "small", "key") : null));
+}
+
 // One fact of a plan in a card: what it is, its value and a note, and a link to change it
 // in the editor's section.
 function factCard(plan, section, label, value, note) {
@@ -534,7 +542,7 @@ function repositoriesPane(pane, plan) {
           appendOnlyRepo(repo.id) ? [t("action.maintain"), "key", () => maintenanceDialog(repo, plan)] : [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
           [t("action.stats_now"), "history", () => queue(`/api/v1/repos/${repo.id}/stats`)],
           [t("action.unlock"), "refresh", () => queue(`/api/v1/repos/${repo.id}/unlock`)],
-          [t("action.change_key"), "key", () => repoKeyDialog(repo)],
+          keyMissing(repo) ? [t("action.enter_key"), "key", () => missingKeyDialog(repo)] : [t("action.change_key"), "key", () => repoKeyDialog(repo)],
         ]))));
   }
 }
@@ -650,7 +658,7 @@ async function planPage(view, id, tab) {
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);
-  view.append(planHead(plan), planError(plan) || "", ...planDoubts(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
+  view.append(planHead(plan), ...planKeys(plan), planError(plan) || "", ...planDoubts(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);

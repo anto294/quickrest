@@ -1038,9 +1038,10 @@ async fn run_test(parts: &Arc<Parts>, repo_id: &str, init: bool) -> Result<(), F
     let Some(repo) = config.repo(repo_id) else {
         return Err(Failure::coded("not_found"));
     };
-    let Ok(mut target) = parts.store.target(repo, Some(&vault)) else {
-        return Err(Failure::coded("global_key_unset"));
-    };
+    let mut target = parts
+        .store
+        .target(repo, Some(&vault))
+        .map_err(|err| Failure::coded(err.code()))?;
     target.asked = true;
     let cancel = CancellationToken::new();
     let cat = ["cat".to_string(), "config".into()];
@@ -1259,7 +1260,7 @@ async fn repo_target(parts: &Parts, id: &str) -> Result<Target, Response> {
     blocking(move || check_local_repo(&url, &roots))
         .await?
         .map_err(|err| error(409, err.code))?;
-    parts.store.target(&repo, None).map_err(|_| error(409, "global_key_unset"))
+    parts.store.target(&repo, None).map_err(|err| error(409, err.code()))
 }
 
 // ---------------------------

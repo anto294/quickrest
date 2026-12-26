@@ -127,9 +127,23 @@ impl From<VaultError> for StoreError {
 // ---------------------------
 //   KeyMissing
 // ---------------------------
-/// A repository uses the global key, and none is set.
+/// A repository whose key is not here: the global one, which is not set, or its own, without which it was
+/// brought back.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyMissing;
+pub struct KeyMissing {
+    /// Whether it is its own.
+    pub own: bool,
+}
+
+// ---------------------------
+//   KeyMissing impl
+// ---------------------------
+impl KeyMissing {
+    /// error.<code> of the page.
+    pub fn code(self) -> &'static str {
+        if self.own { "own_key_missing" } else { "global_key_unset" }
+    }
+}
 
 // ---------------------------
 //   State
@@ -330,10 +344,15 @@ impl Store {
         };
         let password = vault.key_of(&repo.id, repo.own_key);
         if password.is_empty() {
-            return Err(KeyMissing);
+            return Err(KeyMissing { own: repo.own_key });
         }
+        Ok(self.target_opened(repo, vault, password))
+    }
+
+    /// target, opened with this key: one not known here yet.
+    pub fn target_opened(&self, repo: &Repo, vault: &Vault, password: &str) -> Target {
         let limits = config::limits_now(repo, minute_of_day());
-        Ok(Target {
+        Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
@@ -349,7 +368,7 @@ impl Store {
                 .unwrap_or_default(),
             low_priority: false,
             asked: false,
-        })
+        }
     }
 
     /// The programs and mount table filesystem snapshots are taken with.

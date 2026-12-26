@@ -143,6 +143,7 @@ fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "restore_unmounted" => "To write there all the same: --without-disk",
+        "own_key_missing" => "Here: quickrest change-key PLAN --new @FILE",
         "repo_damaged" | "storage_full" => return Some(text(&format!("hint.{code}"), &[])),
         _ => return None,
     };
@@ -340,7 +341,13 @@ impl Names {
             .to_string()
     }
 
-    /// The name of a plan.
+    /// Whether a repository was brought back without its own key, which is not here.
+    pub fn key_missing(&self, repo: &str) -> bool {
+        let mut repos = list(&self.config["repos"]).iter();
+        repos.any(|one| one["id"] == repo && one["own_key"] == true && one["password_set"] == false)
+    }
+
+    /// The name of a plan by its ID.
     pub fn plan_name(&self, id: &str) -> String {
         self.name("plans", id)
     }
@@ -992,6 +999,13 @@ fn to_look_at(status: &Value, names: &Names) -> Vec<String> {
                 state(doubt),
                 doubt["id"]
             ));
+        }
+    }
+    // Brought back without its key: nothing can be backed up there, nor read.
+    for repo in list(&names.config["repos"]) {
+        if names.key_missing(repo["id"].as_str().unwrap_or_default()) {
+            let what = format!("{}: {}", plain(&repo["name"]), text("error.own_key_missing", &[]));
+            look.push(format!("{what} quickrest change-key PLAN --new @FILE"));
         }
     }
     if names.config["settings"]["global_key_set"] == false {
@@ -2012,8 +2026,9 @@ pub fn key_change(repo: Option<&str>, names: &Names, words: &[String]) -> String
     format!("{what}\nTo do it: quickrest change-key{plan} --yes, with the other options as they are")
 }
 
-/// What became of a change of keys: the new one when it was made, and each repository.
-pub fn key_changed(report: &Value, names: &Names) -> String {
+/// What became of a change of keys: the new one when it was made, and each repository. entered: of one
+/// that was not here, and was given.
+pub fn key_changed(report: &Value, names: &Names, entered: bool) -> String {
     if report["running"] == true {
         return "It takes long, and goes on: quickrest operations shows when it ends. Then save the recovery kit again.\n"
             .into();
@@ -2027,12 +2042,18 @@ pub fn key_changed(report: &Value, names: &Names) -> String {
         let code = one["code"].as_str().unwrap_or_default();
         let why = |code: &str| text(&format!("error.{code}"), &[]);
         let _ = match (one["ok"] == true, code) {
+            (true, "") if entered => writeln!(told, "{}", text("key.entered", &[("name", name)])),
             (true, "") => writeln!(told, "  {name}: changed"),
             (true, code) => writeln!(told, "! {name}: {}", why(code)),
+            (false, code) if entered => writeln!(told, "! {name}: {}", why(code)),
             (false, code) => writeln!(told, "! {name}: it keeps the key it had. {}", why(code)),
         };
     }
-    told.push_str("Save the recovery kit, which holds it: quickrest recovery-kit FILE\n");
+    // None, when there was no repository to change: the key was set all the same.
+    let mut changed = list(&report["repos"]).iter();
+    if changed.len() == 0 || changed.any(|one| one["ok"] == true) {
+        told.push_str("Save the recovery kit, which holds it: quickrest recovery-kit FILE\n");
+    }
     told
 }
 

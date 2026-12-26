@@ -282,9 +282,14 @@ impl From<ResticError> for OpError {
 //   OpError From KeyMissing
 // ---------------------------
 impl From<KeyMissing> for OpError {
-    /// No global key.
-    fn from(_: KeyMissing) -> Self {
-        Self::failed("global_key_unset", "no global encryption key is set")
+    /// Which key is not here.
+    fn from(err: KeyMissing) -> Self {
+        let text = if err.own {
+            "the key of this repository is not here"
+        } else {
+            "no global encryption key is set"
+        };
+        Self::failed(err.code(), text)
     }
 }
 

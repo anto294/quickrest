@@ -16,6 +16,7 @@ function attentionBanners() {
   // A quiet check is one to know, not to act on at every visit: it stays in Settings, System.
   for (const check of status.checks || []) if (!check.quiet) list.push(banner("warning", t(`check.${check.code}`, check.params || {})));
   for (const problem of STATE.config.load_problems || []) list.push(banner("warning", problemText(problem)));
+  for (const repo of STATE.config.repos || []) if (keyMissing(repo)) list.push(missingKeyBanner(repo));
   const file = declared();
   if (file && ["refused", "failed", "missing"].includes(file.state)) {
     list.push(banner("error", t(`declared.dashboard_${file.state}`, { file: file.file }), button(t("action.open_settings"), () => go("settings/backup"), "secondary")));

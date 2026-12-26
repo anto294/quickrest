@@ -525,6 +525,58 @@ async fn a_file_found_by_a_name_with_brackets() {
     assert_eq!(told["found"].as_array().unwrap().len(), 1, "{told}");
 }
 
+/// A repository brought back without its own key: what is asked of it says which key is not here, and it
+/// is entered from the recovery kit, only if it is the one.
+#[tokio::test]
+async fn a_key_that_is_not_here_is_entered() {
+    let bench = Bench::new().await;
+    let _gateway = bench.gateway(&[("WEBUI_PASSWORD", "admin-pass")]);
+    let password = bench.file("password", "admin-pass");
+    let store = &bench.core.parts.store;
+    let key = bench.file("key", store.vault().global_password());
+    let other = bench.file("other", "not the key of it");
+    bench.ok(&["backup", "Data"]).await;
+    store.edit_config(|config| {
+        config.plans[0].own_key = true;
+        config.repos[0].own_key = true;
+    });
+    let missing = "The key of this repository is not here";
+    for command in ["backup", "check", "snapshots", "test"] {
+        let (code, _, err) = bench.run(&[command, "Data"]).await;
+        assert!(code == EXIT_FAILED && err.contains(missing), "{command}: {err}");
+    }
+    let status = bench.ok(&["status"]).await;
+    assert!(status.contains(&format!("Data: {missing}")), "{status}");
+    assert!(status.contains("quickrest change-key PLAN --new @FILE"), "{status}");
+    let enter = async |words: &[&str]| {
+        let words = [&["change-key", "Data", "--password", password.as_str()], words].concat();
+        bench.run(&words).await
+    };
+    let (code, _, err) = enter(&[]).await;
+    assert!(
+        code == EXIT_USAGE && err.contains("give the one of the recovery kit"),
+        "{err}"
+    );
+    let (code, out, _) = enter(&["--new", &other]).await;
+    assert_eq!(code, EXIT_WARNING);
+    assert_eq!(
+        out,
+        "! Data: Wrong encryption key.
+"
+    );
+    assert!(store.vault().repo_password(&bench.plan).is_empty());
+    let (code, out, _) = enter(&["--new", &key]).await;
+    assert_eq!(code, EXIT_OK, "{out}");
+    assert!(out.starts_with("The key opens Data, and is saved.\n"), "{out}");
+    bench.ok(&["backup", "Data"]).await;
+    // What is left to say is that its check failed meanwhile.
+    let status = bench.ok(&["status"]).await;
+    assert!(
+        !status.contains(&format!("Data: {missing}")) && status.contains("Check #"),
+        "{status}"
+    );
+}
+
 /// Ctrl+C leaves the backup going, one that runs is not run again nor taken for the one asked,
 /// and cancel stops it.
 #[tokio::test]
