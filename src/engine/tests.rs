@@ -2474,6 +2474,52 @@ async fn what_cannot_be_restored_is_named() {
     assert_eq!(said.count(), 3, "{told}");
 }
 
+/// The backup made before a restore in place does not take away the snapshot that is restored, the oldest
+/// that the retention keeps: the retention is left to the backup after it.
+#[tokio::test]
+async fn the_backup_before_a_restore_leaves_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let tag = format!("--tag=qr-plan-{plan}");
+    let ids = async || {
+        let listed = engine
+            .restic
+            .json(&target, &["snapshots", &tag], &CancellationToken::new())
+            .await
+            .unwrap();
+        let ids = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["id"].as_str().unwrap().to_string());
+        ids.collect::<Vec<_>>()
+    };
+    for words in ["hello", "since then"] {
+        std::fs::write(docs.join("a.txt"), words).unwrap();
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    }
+    let oldest = ids().await[0].clone();
+    let back = json!({"snapshot": oldest, "paths": [docs], "into": "in_place", "existing": "rollback", "backup_first": true});
+    let op = run(&engine, RESTORE, &repo, None, back).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(std::fs::read_to_string(docs.join("a.txt")).unwrap(), "hello");
+    let there = ids().await;
+    assert_eq!((there.len(), &there[0]), (3, &oldest));
+    let first = engine.history.get(op.id + 1).unwrap().unwrap();
+    assert!(
+        first
+            .log
+            .unwrap()
+            .iter()
+            .any(|line| line.contains("Retention left to the next backup"))
+    );
+    assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    let there = ids().await;
+    assert_eq!((there.len(), there.contains(&oldest)), (2, false));
+}
+
 #[tokio::test]
 async fn restores_over_the_files_in_place() {
     let dir = tempfile::tempdir().unwrap();

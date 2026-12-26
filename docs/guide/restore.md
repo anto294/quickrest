@@ -169,7 +169,8 @@ command, which may mount it.
   second admin who sees where the restore writes and how.
 - **Back up first** (ticked): the plan backs up the files as they are now before anything is
   written, so the restore itself can be undone from that snapshot. If that backup fails,
-  nothing is restored.
+  nothing is restored. It removes no snapshot, not even the oldest: the
+  [retention](schedules-and-retention.md) goes on with the backup after it.
 - **No backup of the same plan runs meanwhile**: it waits for the restore to end, so no
   snapshot holds files half written.
 - **Only under what the plan backs up now**, for **Where they were**: a path the plan no longer

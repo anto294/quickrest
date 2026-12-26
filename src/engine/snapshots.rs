@@ -2,7 +2,7 @@
 //! imported repository.
 
 use super::{
-    ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RETENTION_WAITS, Repo,
+    ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RESTORE, RETENTION_WAITS, Repo,
     SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds,
     same_snapshot, snapshot_id,
 };
@@ -20,10 +20,28 @@ fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
 }
 
 impl Engine {
+    /// Whether a restore of a plan's snapshots is queued or runs, from its repository or from a copy.
+    fn restores(&self, plan: &str) -> bool {
+        let config = self.store.config();
+        let of_it = |op: &Operation| config.repo(&op.repo).is_some_and(|repo| repo.plan == plan);
+        lock(&self.active).values().any(|op| op.kind == RESTORE && of_it(op))
+    }
+
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
     /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
     /// warning, while the newest snapshot is dated later than now (ahead.rs).
+    ///
+    /// None either while a restore of the plan waits or runs: the snapshot that it is of may be the next to
+    /// go, and the backup made before a restore in place would take it away from under it.
     pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        if self.restores(&plan.id) {
+            self.log(
+                op,
+                "Retention left to the next backup: a restore of this plan waits, or runs",
+                SOURCE_QUICKREST,
+            );
+            return Ok(0);
+        }
         if let Some(words) = self.ahead(op, plan, repo, target).await {
             self.log(op, &format!("Retention not applied: {words}"), SOURCE_QUICKREST);
             op.warn("clock_wrong", &words);
