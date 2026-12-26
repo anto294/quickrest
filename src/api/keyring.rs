@@ -533,23 +533,23 @@ fn same_place(storage: &Storage, wanted: &KitStorage, whole: bool) -> bool {
         && of_place(&storage["options"]) == of_place(&wanted.document["options"])
 }
 
-/// A storage of a kit here, and in its place, for when it cannot be used: the one that is equal to it, else
-/// it is added (and noted in added); then those at the same place with another login.
+/// A storage of a kit here, as the ones to try in their order: the one that is here and equal to it, with the
+/// password of now; the kit's own, which is added (and noted in added), also for when the other was left by an
+/// attempt that a power cut stopped; then those at the same place with another login.
 async fn have_storage(parts: &Parts, wanted: &KitStorage, added: &mut Vec<String>) -> Result<Vec<Storage>, StoreError> {
-    let config = parts.store.config();
-    let (mut whole, others): (Vec<Storage>, Vec<Storage>) = config
+    let (mut storages, others): (Vec<Storage>, Vec<Storage>) = parts
+        .store
+        .config()
         .storages
         .iter()
         .filter(|storage| same_place(storage, wanted, false))
         .cloned()
         .partition(|storage| same_place(storage, wanted, true));
-    if whole.is_empty() {
-        let storage = parts.store.save_storage(None, &wanted.document).await?;
-        added.push(storage.id.clone());
-        whole.push(storage);
-    }
-    whole.extend(others);
-    Ok(whole)
+    let own = parts.store.save_storage(None, &wanted.document).await?;
+    added.push(own.id.clone());
+    storages.push(own);
+    storages.extend(others);
+    Ok(storages)
 }
 
 /// Remove the storages that were added for a kit.
@@ -575,7 +575,12 @@ async fn look_into(
             usable = Some(storage);
             break;
         };
+        // Where the disk of the one that is here would be there is only its empty folder.
+        let away = problem["code"] == "disk_absent";
         problems.push(problem);
+        if away {
+            break;
+        }
     }
     let Some(storage) = usable else {
         // What the kit says is wrong with is told, once.
