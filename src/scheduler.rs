@@ -618,7 +618,7 @@ impl Scheduler {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::history::Filter;
+    use crate::history::{Filter, Record};
     use crate::procs::LogBuffer;
     use crate::restic::tests::fake_restic;
     use crate::store::tests::{local_storage, plan_on, store_in};
@@ -655,14 +655,17 @@ mod tests {
         crate::clock::local_stamp(&crate::clock::zone(), crate::clock::now().date(), hour, minute).unwrap()
     }
 
-    /// The operations of an engine as (kind, trigger), in order.
+    /// The operations that an engine was given, in order: also those that are over, as one may be by the time
+    /// that a busy machine looks.
+    fn given(engine: &Engine) -> Vec<Record> {
+        let mut all = engine.history.list(&Filter::default(), None, 100).unwrap();
+        all.reverse();
+        all
+    }
+
+    /// The same as (kind, trigger).
     fn told(engine: &Engine) -> Vec<(String, String)> {
-        let text = |value: &Value| value.as_str().unwrap().to_string();
-        engine
-            .status()
-            .iter()
-            .map(|op| (text(&op["kind"]), text(&op["trigger"])))
-            .collect()
+        given(engine).into_iter().map(|op| (op.row.kind, op.row.trigger)).collect()
     }
 
     /// What told gives for the backup and the prune of setup, both missed.
@@ -751,11 +754,14 @@ mod tests {
         db.execute_batch("DROP TRIGGER full").unwrap();
         *now.lock().unwrap() = at(3, 5);
         scheduler.tick(at(3, 5)).await;
-        let ops = engine.status();
+        let ops = given(&engine);
         assert_eq!(ops.len(), 1, "{ops:?}");
-        assert_eq!((&ops[0]["plan"], &ops[0]["trigger"]), (&json!(plan), &json!("missed")));
+        assert_eq!(
+            (ops[0].row.plan.as_deref(), ops[0].row.trigger.as_str()),
+            (Some(plan.as_str()), "missed")
+        );
         scheduler.tick(at(3, 6)).await;
-        assert_eq!(engine.status().len(), 1, "made once");
+        assert_eq!(given(&engine).len(), 1, "made once");
         notifier.stop().await;
         let count = |text: &str| engine.logs.since(0).iter().filter(|l| l.text.contains(text)).count();
         assert_eq!(
@@ -810,9 +816,12 @@ mod tests {
         drop(hold);
         *now.lock().unwrap() = at(3, 1);
         scheduler.tick(at(3, 1)).await;
-        let ops = engine.status();
+        let ops = given(&engine);
         assert_eq!(ops.len(), 1, "{ops:?}");
-        assert_eq!((&ops[0]["plan"], &ops[0]["trigger"]), (&json!(plan), &json!("missed")));
+        assert_eq!(
+            (ops[0].row.plan.as_deref(), ops[0].row.trigger.as_str()),
+            (Some(plan.as_str()), "missed")
+        );
         engine.stop().await;
     }
 
@@ -1058,7 +1067,7 @@ mod tests {
         *now.lock().unwrap() = at(5, 0);
         scheduler.missed().await;
         assert_eq!(told(&engine), both_missed());
-        assert_eq!(engine.status()[0]["plan"], plan);
+        assert_eq!(given(&engine)[0].row.plan.as_ref(), Some(&plan));
         engine.stop().await;
         // Recorded: no second run.
         let before = engine.history.list(&Filter::default(), None, 100).unwrap().len();
@@ -1097,7 +1106,7 @@ mod tests {
             let again = Scheduler::new(Arc::clone(&engine), Some(clock));
             again.missed().await;
             assert_eq!(told(&engine), both_missed());
-            assert_eq!(engine.status()[0]["plan"], plan);
+            assert_eq!(given(&engine)[0].row.plan.as_ref(), Some(&plan));
             assert_eq!(kept(), Some(at(5, 0).to_string()));
             engine.stop().await;
         }
@@ -1164,7 +1173,7 @@ mod tests {
         assert_eq!(until, at(4, 50));
         scheduler.missed_until(until).await;
         assert_eq!(told(&engine), both_missed());
-        assert_eq!(engine.status()[0]["plan"], plan);
+        assert_eq!(given(&engine)[0].row.plan.as_ref(), Some(&plan));
         engine.stop().await;
         let before = engine.history.list(&Filter::default(), None, 100).unwrap().len();
         scheduler.missed_until(until).await;

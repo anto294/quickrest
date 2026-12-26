@@ -2983,8 +2983,13 @@ async fn failures_hooks_and_replicas() {
     // A hook that starts something and ends (a service started again): what it started goes on,
     // and the backup does not wait for it.
     let starts = hooks.join("starts.sh");
-    let alive = dir.path().join("alive");
-    let script = format!("#!/bin/sh\n(sleep 4; echo yes > {}) &\necho started\n", alive.display());
+    let (alive, end) = (dir.path().join("alive"), dir.path().join("end"));
+    // It goes on until the test says so, for two minutes at most.
+    let script = format!(
+        "#!/bin/sh\n(n=0; while [ ! -e {} ] && [ $n -lt 1200 ]; do n=$((n + 1)); sleep 0.1; done; echo yes > {}) &\necho started\n",
+        end.display(),
+        alive.display()
+    );
     program(&starts, &script);
     document["hooks"] = json!({"before": "starts.sh"});
     store.save_plan(Some(&plan), &document).await.unwrap();
@@ -2996,7 +3001,8 @@ async fn failures_hooks_and_replicas() {
         said.contains("[starts.sh] started") && said.contains("goes on by itself"),
         "{said}"
     );
-    for _ in 0..100 {
+    std::fs::write(&end, "").unwrap();
+    for _ in 0..600 {
         if alive.exists() {
             break;
         }
