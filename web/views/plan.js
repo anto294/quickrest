@@ -663,7 +663,10 @@ async function planPage(view, id, tab) {
     const place = repo.id === plan.id ? plan : (plan.replicas || []).find((r) => r.id === repo.id) || {};
     const words = { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url };
     const why = restDepthText(place.storage, place.path);
-    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(repo.tested.code === "repo_missing" ? "repo.missing" : "repo.not_created", words),
+    // Its own, with a copy that has the snapshots: an empty one in its place is not what one wants.
+    const copied = (plan.replicas || []).some((copy) => ((STATE.config.repos.find((r) => r.id === copy.id) || {}).tested || {}).state === "ok");
+    const missing = repo.id === plan.id && copied ? "repo.missing_copied" : "repo.missing";
+    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(repo.tested.code === "repo_missing" ? missing : "repo.not_created", words),
       can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
   const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));

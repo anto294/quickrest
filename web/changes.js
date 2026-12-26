@@ -41,8 +41,10 @@ function onlyIn(list, other) {
 // Each gives { means, warn } for a change from was to now, or nothing: what follows from it,
 // and whether that takes something away that the person may count on.
 
-// The repository somewhere else: the snapshots made so far stay behind, if there are any.
+// The repository somewhere else: the snapshots made so far stay behind, if there are any. Where the plan
+// had a copy, that one is its repository now, with every snapshot that was copied.
 function movedMeans(was, now, times) {
+  if ((was.replicas || []).some((replica) => placeText(replica) === placeText(now))) return { means: t("changes.moved_to_copy", { where: placeText(was) }) };
   return times && !times.length ? {} : { means: t("changes.moved", { where: placeText(was) }), warn: true };
 }
 
@@ -137,7 +139,8 @@ function planChanges(was, now, times = null) {
   const copyOf = (list, id) => (list || []).find((replica) => replica.id && replica.id === id);
   for (const replica of was.replicas || []) {
     const same = copyOf(now.replicas, replica.id);
-    if (!same) add("plan.replica", placeText(replica), "", { means: t("changes.copy_gone", { where: placeText(replica) }), warn: true });
+    const main = placeText(replica) === placeText(now);
+    if (!same) add("plan.replica", placeText(replica), "", main ? { means: t("changes.copy_is_main") } : { means: t("changes.copy_gone", { where: placeText(replica) }), warn: true });
     else if (placeText(same) !== placeText(replica)) add("plan.replica", placeText(replica), placeText(same), movedMeans(replica, same, times));
   }
   for (const replica of now.replicas || []) if (!copyOf(was.replicas, replica.id)) add("plan.replica", "", placeText(replica));

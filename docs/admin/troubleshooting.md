@@ -95,6 +95,7 @@ Other common cases:
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
+| There is no repository at this address | its disk is not mounted, or its folder was emptied: mount it and test the plan again. If it is lost, [let a copy take its place](#a-storage-that-is-lost) |
 | The check found errors in the repository | [check it again, then repair it](#a-damaged-repository) |
 | The repository had lost parts of some files, and they were stored again | what a repair took away, or a lost index: the backup is whole. [Check the repository](#a-damaged-repository) for what else is missing |
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
@@ -142,6 +143,38 @@ A plan with a [copy](../guide/plans.md#where-storage-folder-key) has the same sn
 from the copy what is lost here, before the last step. An
 [append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
 its server, with restic.
+
+### A storage that is lost
+
+A disk that died or a server that is gone takes what was only there. A plan with a
+[copy](../guide/plans.md#copies-3-2-1) on another storage still has every snapshot in it, and restores
+from it at once: choose the copy over the list of the snapshots, or
+`sudo quickrest restore PLAN PATH --copy STORAGE`.
+
+To go on, put a new disk in the place of the old one, or add another storage, and **let the copy take
+the place of the repository**. Do not create the repository again, empty: it would have none of the
+snapshots, and the next backup would send every large file to the copy once more, beside the one it has,
+since a new repository cuts the files in other pieces.
+
+```bash
+# Cloud has the copy of the plan Documents, and Disk is the new storage, empty.
+sudo quickrest change-plan Documents storage=Cloud replicas=Disk
+sudo quickrest backup Documents
+# Now both have everything, and may change places again:
+sudo quickrest change-plan Documents storage=Disk replicas=Cloud
+```
+
+In the page: **Edit → Where**, choose the storage and the folder of the copy for the plan, remove that
+copy, **Add a copy** on the new storage and save, then **Run it**. The backup reads only what changed, and
+the copy that follows brings every snapshot to the new storage.
+
+- A copy in a folder that is not named as the plan's is written with it: `storage=Cloud path=copies/docs
+  replicas=Disk:Documents`.
+- The two need the same key. If the copy has one of its own, give it the global one first:
+  `sudo quickrest change-key Documents --copy Cloud --global --yes`.
+
+Without a copy the snapshots are gone. The files on this machine are not: **Create the repository**, on
+the plan's page, begins again from zero.
 
 ## Configuration as code
 

@@ -386,7 +386,8 @@ notified, and the [report](monitoring.md#compliance-report) counts it.
 copies). Each copy is a repository of its own, with the global key or a key of its own. The
 plan's retention applies to each copy too, and pinned snapshots stay pinned in them. When the
 retention of the plan's own repository fails, the copies are made all the same; the operation
-then ends as failed, with the retention's error.
+then ends as failed, with the retention's error. When the storage of the plan's own repository is lost, a
+copy [takes its place](../admin/troubleshooting.md#a-storage-that-is-lost).
 
 Over the copies, three marks fill as you choose:
 

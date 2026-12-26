@@ -3952,6 +3952,46 @@ test("what a change to a plan leaves behind is said before it is saved", async (
   expect(sent[1]).toMatchObject({ name: "Papers", storage: "nasnasna", paths: ["/srv/docs", "/srv/new"] });
 });
 
+test("with the storage of a plan lost the page says how a copy takes its place", async ({ page }) => {
+  // The plan's own repository is not there any more. Its copy is, or not even that.
+  let copy = "ok";
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    config.storages.push({ ...config.storages[0], id: "farfarfa", name: "Far" });
+    plan.replicas = [{ id: "copyone1", storage: "farfarfa", path: "copies/docs", own_key: false }];
+    const main = config.repos.find((repo) => repo.id === plan.id);
+    config.repos.push({ ...main, id: "copyone1", name: `${plan.name} → Far`, storage: "farfarfa", tested: { state: copy, at: 1, code: copy === "ok" ? "" : "repo_missing" } });
+    Object.assign(main, { tested: { state: "failed", at: 1, code: "repo_missing" } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  const place = page.getByText("do not create it again, empty: a copy of this plan has its snapshots, and can take its place");
+  await expect(place).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  copy = "failed";
+  await page.reload();
+  await expect(page.getByText("If its storage is reachable and the folder was emptied, create it again")).toHaveCount(2);
+  await expect(place).toHaveCount(0);
+  // The changes to save: the copy becomes the repository, and nothing starts from zero. With a place
+  // where there is none, it does, and the copy that is taken away stays behind.
+  const told = await page.evaluate(() => {
+    const [plan] = STATE.config.plans;
+    const [replica] = plan.replicas;
+    const means = (now) => planChanges(plan, { ...plan, ...now }).map((change) => [change.name, change.means || "", Boolean(change.warn)]);
+    const fresh = { storage: plan.storage, path: plan.path };
+    return { swapped: means({ storage: replica.storage, path: replica.path, replicas: [fresh] }), moved: means({ path: "elsewhere", replicas: [] }) };
+  });
+  expect(told.swapped).toEqual([
+    ["Where", expect.stringMatching(/^The copy that is there becomes the plan's repository.*nothing starts from zero/), false],
+    ["Copy", "It is the plan's own repository now, with every snapshot that was copied there.", false],
+    ["Copy", "", false],
+  ]);
+  expect(told.moved).toEqual([
+    ["Where", expect.stringMatching(/the next backup starts from zero there\.$/), true],
+    ["Copy", "The copies made so far stay in Far / copies/docs. No new one is made there.", true],
+  ]);
+});
+
 test("every field of a plan that changes is told, and a secret only that it does", async ({ page }) => {
   await logIn(page);
   await expect.poll(() => page.evaluate(() => Boolean(STATE.config))).toBe(true);
