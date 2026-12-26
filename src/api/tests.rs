@@ -1528,6 +1528,30 @@ async fn repositories_plans_and_operations() {
     core.stop.cancel();
 }
 
+/// A plan saved with other folders, or filters, is not compared with what the repository has, where nothing
+/// is remembered of its backups; saved with another schedule, it is.
+#[tokio::test]
+async fn other_files_are_not_measured_by_the_repository() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let store = &core.parts.store;
+    let disk = crate::store::tests::local_storage(store, dir.path(), "disk").await;
+    let plan = crate::store::tests::plan_on(store, dir.path(), &disk, "main", json!({})).await;
+    let kept = || store.history.get_meta(&format!("stood:{}", plan.id)).unwrap();
+    let save = async |change: Value| {
+        let mut document = serde_json::to_value(store.config().plan(&plan.id).unwrap()).unwrap();
+        document.as_object_mut().unwrap().extend(change.as_object().unwrap().clone());
+        let path = format!("/api/v1/plans/{}", plan.id);
+        let (status, _, body) = call(&core.socket, "PUT", &path, &[], &document.to_string()).await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+    };
+    save(json!({"schedule": "0 5 * * *"})).await;
+    assert_eq!(kept(), None);
+    save(json!({"excludes": ["*.iso"]})).await;
+    let stood: Value = serde_json::from_str(&kept().unwrap()).unwrap();
+    assert_eq!(stood["files"], 0);
+}
+
 /// A repository made again where one was lost is a new one: it was never tested, and the configuration goes
 /// into it with the next backup. It was said to be restorable, and had no configuration to bring back.
 #[tokio::test]

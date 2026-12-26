@@ -287,6 +287,9 @@ async fn links_now(parts: &Arc<Parts>, paths: &[String]) -> Vec<(String, String)
 pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: &crate::config::Config) -> Value {
     let old = before.plan(&plan.id);
     parts.engine.accept_stands(&plan.id).await;
+    if old.is_some_and(|old| old.sources() != plan.sources()) {
+        parts.engine.other_files(&plan.id).await;
+    }
     if old.map(|p| &p.schedule) != Some(&plan.schedule) {
         let (history, id, old) = (Arc::clone(&parts.history), plan.id.clone(), old.cloned());
         // A wall clock in seconds fits an i64.

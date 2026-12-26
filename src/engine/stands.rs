@@ -417,6 +417,17 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// A plan was saved with other folders, or other filters, than it had. Where nothing is remembered of its
+    /// backups, how many files the repository has says nothing of the next one: it is as it is.
+    pub async fn other_files(&self, plan: &str) {
+        let (history, plan) = (Arc::clone(&self.history), plan.to_string());
+        let keep = move || match remembered(&history, &plan) {
+            Some(_) => Ok(()),
+            None => history.set_meta(&format!("{STOOD}{plan}"), &json!(Stood::default()).to_string()),
+        };
+        let _ = tokio::task::spawn_blocking(keep).await;
+    }
+
     /// A plan was saved by somebody. When its last backup said that a folder is on another disk, or
     /// that the files are fewer, or none, that is what it is now.
     pub async fn accept_stands(&self, plan: &str) {

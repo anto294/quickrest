@@ -586,6 +586,19 @@ async fn a_backup_made_before_the_files_are_back_takes_no_place() {
     assert_eq!(backup().await.0, "fewer_files");
     engine.accept_stands(&plan).await;
     assert_eq!(backup().await.0, "");
+    // Or it was saved with other folders before the first backup here: what there was is no measure.
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    another_machine();
+    engine.other_files(&plan).await;
+    fill(3);
+    assert_eq!(backup().await.0, "");
+    // But not with something remembered, which says more.
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    engine.other_files(&plan).await;
+    fill(0);
+    assert_eq!(backup().await.0, "no_files");
     // A few files are too few to tell.
     another_machine();
     fill(1);
