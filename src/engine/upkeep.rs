@@ -821,11 +821,16 @@ impl Engine {
         else {
             return Err(OpError::failed("no_snapshot", ""));
         };
-        // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling).
-        let mut seen: u64 = 0;
+        // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling). Those with a
+        // name that is not UTF-8 cannot be asked for one by one: a restore finds them, this does not.
+        let (mut seen, mut untold): (u64, u64) = (0, 0);
         let mut chosen: Vec<Value> = Vec::new();
         let mut on_json = |node: &Value| {
             if node.get("type").and_then(Value::as_str) != Some("file") {
+                return;
+            }
+            if node.get("path").and_then(Value::as_str).is_some_and(restoring::untold) {
+                untold += 1;
                 return;
             }
             seen += 1;
@@ -846,7 +851,11 @@ impl Engine {
         if listed.exit_code != EXIT_OK {
             return Err(OpError::failed(&listed.code("restore_test_failed"), &listed.error_text()));
         }
-        // Nothing is proved by reading nothing.
+        // Nothing is proved by reading nothing: said, though nothing is known to be wrong with them.
+        if chosen.is_empty() && untold > 0 {
+            op.warn("restore_test_untold", &format!("Files with such a name: {untold}"));
+            return Ok(());
+        }
         if chosen.is_empty() {
             return Err(OpError::failed("restore_test_empty", "the newest snapshot has no file"));
         }

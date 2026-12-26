@@ -227,7 +227,7 @@ fn names_and_globs() {
         ("a\\b", "*a\\\\b*"),
         ("end\\", "*end\\\\*"),
     ] {
-        assert_eq!(find_pattern(typed).as_deref(), Some(pattern), "{typed}");
+        assert_eq!(find_patterns(typed).unwrap()[0], pattern, "{typed}");
     }
     for (typed, name) in [
         ("report [draft", "My report [draft 2].txt"),
@@ -236,10 +236,24 @@ fn names_and_globs() {
         ("a\\b", "xa\\bx"),
         ("end\\", "the end\\"),
     ] {
-        assert!(name_matches(&find_pattern(typed).unwrap(), name), "{typed} {name}");
+        assert!(name_matches(&find_patterns(typed).unwrap()[0], name), "{typed} {name}");
     }
-    for typed in ["", "  ", "-x", "a\nb"] {
-        assert_eq!(find_pattern(typed), None, "{typed}");
+    // A set that may be a part of the name is looked for as it is written too; nothing else is twice.
+    for (typed, plain) in [
+        ("photo[1].jpg", "*photo\\[1].jpg*"),
+        ("*[1].jpg", "*\\[1].jpg"),
+        ("/srv/[a-c]/x", "*/srv/\\[a-c]/x*"),
+    ] {
+        assert_eq!(find_patterns(typed).unwrap()[1..], [plain], "{typed}");
+    }
+    assert!(name_matches(&find_patterns("photo[1].jpg").unwrap()[1], "Photo[1].jpg"));
+    for typed in ["doc", "*.jpg", "a?c", "report [draft", "\\[1]"] {
+        assert_eq!(find_patterns(typed).unwrap().len(), 1, "{typed}");
+    }
+    // One that starts with a dash is no option: it comes after "--".
+    assert_eq!(find_patterns("-x").unwrap(), ["*-x*"]);
+    for typed in ["", "  ", "a\nb"] {
+        assert_eq!(find_patterns(typed), None, "{typed}");
     }
     // Many stars against a long name that never matches: at once.
     let started = Instant::now();
@@ -823,7 +837,7 @@ async fn repositories_plans_and_operations() {
         found["found"].as_array().unwrap().iter().all(|f| f["type"] == "dir"),
         "{found}"
     );
-    for pattern in ["", "-x", "%0A", &"a".repeat(201)] {
+    for pattern in ["", "%0A", &"a".repeat(201)] {
         assert_eq!(
             call(socket, "GET", &format!("/api/v1/repos/{id}/find?pattern={pattern}"), &[], "")
                 .await

@@ -36,7 +36,10 @@
 //!   is kept with the folder that holds it (Spared): the rollback then leaves that
 //!   folder as it is, and says so;
 //! - `--include` and `--exclude` cannot be used together, and both are patterns: a path
-//!   given as one has its pattern characters escaped.
+//!   given as one has its pattern characters escaped;
+//! - a name that is not UTF-8 (Latin-1, from an old share) is told by restic with U+FFFD in the
+//!   place of each byte that is not, and by that name it finds nothing. In a pattern the set of
+//!   that character alone takes such a byte, and nothing else: so what is asked is what was shown.
 //!
 //! Everything here is asked twice: when the restore is queued, to refuse it at once, and
 //! when it runs. runs() looks at the disk: call it with `spawn_blocking`.
@@ -788,12 +791,39 @@ fn below(path: &str, folder: &str) -> Option<String> {
 }
 
 // ---------------------------
+//   untold
+// ---------------------------
+/// Whether a path has a name that restic could not tell as it is: with a byte that is not UTF-8, or a
+/// U+FFFD of its own, which nobody can tell from it.
+pub fn untold(path: &str) -> bool {
+    path.contains(char::REPLACEMENT_CHARACTER)
+}
+
+// ---------------------------
+//   told_above
+// ---------------------------
+/// The deepest folder of a clean path, itself included, whose names are all told as they are: the one
+/// that restic can be asked for.
+pub fn told_above(path: &str) -> &str {
+    let mut folder = path;
+    while untold(folder) {
+        folder = parent(folder).unwrap_or("/");
+    }
+    folder
+}
+
+// ---------------------------
 //   literal
 // ---------------------------
-/// A path as a pattern that matches it alone: each pattern character escaped.
+/// A path as a pattern that matches it alone: each pattern character escaped, and a set for each
+/// that stands for a byte that is not UTF-8.
 fn literal(path: &str) -> String {
     let mut pattern = String::with_capacity(path.len());
     for c in path.chars() {
+        if c == char::REPLACEMENT_CHARACTER {
+            pattern.extend(['[', c, ']']);
+            continue;
+        }
         if PATTERN_CHARS.contains(&c) {
             pattern.push('\\');
         }
@@ -821,11 +851,12 @@ fn size_limit(text: &str) -> Option<u64> {
 //   laid_out
 // ---------------------------
 /// The subfolder and includes of a restore into a folder of its own choice: from the
-/// folder all the paths are in when they share one and full_paths is off, else from the
-/// snapshot's top with each whole path.
+/// folder all the paths are in when they share one and full_paths is off (or the one above it that
+/// restic can be asked for), else from the snapshot's top with each whole path.
 fn laid_out(request: &Request) -> (String, Vec<String>) {
     let whole = request.paths.iter().any(|p| p == "/");
     let shared = parent(&request.paths[0]).filter(|above| request.paths.iter().all(|p| parent(p) == Some(above)));
+    let shared = shared.map(told_above);
     let (subfolder, includes): (String, Vec<String>) = match shared {
         Some(above) if !request.full_paths && !whole && above != "/" => (
             above.to_string(),
@@ -920,6 +951,10 @@ fn in_place(request: &Request, plan: Option<&Plan>, roots: &Roots, mountinfo: &s
         // A folder that is there, itself and not through a link that leaves the roots: the
         // only kind restic may start from.
         let there = paths::real_folder(path) && paths::real_within(path, &roots.inplace);
+        // It cannot be found on the disk to see what it holds that the snapshot does not.
+        if request.existing == Existing::Rollback && untold(path) {
+            return Err(PathError::new("name_untold", path));
+        }
         if request.existing == Existing::Rollback && there {
             // The whole machine cannot be rolled back from inside itself.
             if path == "/" {
@@ -1218,6 +1253,15 @@ mod tests {
         assert_eq!((top[0].subfolder.as_str(), &top[0].includes), ("", &vec!["/srv".to_string()]));
         let whole = runs(&ask(json!({"paths": ["/"], "full_paths": false})), None, &roots, false).unwrap();
         assert!(whole[0].subfolder.is_empty() && whole[0].includes.is_empty());
+        // A name that is not UTF-8 is asked for as it was shown, from the folder above that has one.
+        let shown = json!({"paths": ["/srv/caf\u{fffd}/a.txt", "/srv/caf\u{fffd}/b\u{fffd}.txt"], "full_paths": false});
+        let told = runs(&ask(shown), None, &roots, false).unwrap();
+        assert_eq!(told[0].subfolder, "/srv");
+        assert_eq!(told[0].includes, ["/caf[\u{fffd}]/a.txt", "/caf[\u{fffd}]/b[\u{fffd}].txt"]);
+        assert_eq!(
+            (told_above("/a\u{fffd}/b"), told_above("/a/b"), told_above("/")),
+            ("/", "/a/b", "/")
+        );
         // An include is a pattern: a name with pattern characters is told as itself.
         let pattern = runs(&ask(json!({"paths": ["/srv/a[1]*"]})), None, &roots, false).unwrap();
         assert_eq!(pattern[0].includes, ["/srv/a\\[1\\]\\*"]);

@@ -467,6 +467,64 @@ async fn a_check_that_finds_errors() {
     assert_eq!((doubts(&status), &status["plans"][0]["verified"]), (0, &Value::Null));
 }
 
+/// Names that are not UTF-8, of an old share: the folders that have one open as the others, and what
+/// cannot be taken alone says how it can.
+#[tokio::test]
+async fn names_that_are_not_utf8() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let bench = Bench::new().await;
+    let data = bench.dir.path().join("data");
+    let folder = data.join(std::ffi::OsStr::from_bytes(b"cart\xe8lla"));
+    std::fs::create_dir_all(folder.join("deep")).unwrap();
+    std::fs::write(folder.join("in.txt"), "x").unwrap();
+    std::fs::write(folder.join("deep/er.txt"), "x").unwrap();
+    std::fs::write(data.join(std::ffi::OsStr::from_bytes(b"caf\xe9.txt")), "x").unwrap();
+    bench.ok(&["backup", "Data"]).await;
+    let at = |name: &str| format!("{}{name}", bench.path("data"));
+    let names = async |path: &str| {
+        let told = bench.json(&["ls", "Data", path, "--json"]).await;
+        let entries = told["entries"].as_array().unwrap_or_else(|| panic!("{told}"));
+        let name = |entry: &Value| entry["name"].as_str().unwrap().to_string();
+        entries.iter().map(name).collect::<Vec<_>>()
+    };
+    assert!(names(&at("")).await.contains(&"cart\u{fffd}lla".to_string()));
+    assert_eq!(names(&at("/cart\u{fffd}lla")).await, ["deep", "in.txt"]);
+    assert_eq!(names(&at("/cart\u{fffd}lla/deep")).await, ["er.txt"]);
+    for (command, name, says) in [
+        ("ls", "/cart\u{fffd}lla/none", "This path is not in the backup"),
+        ("ls", "/caf\u{fffd}.txt", "This is a file, not a folder"),
+        ("cat", "/caf\u{fffd}.txt", "is not written in UTF-8"),
+        ("cat", "/none.txt", "not found in snapshot"),
+    ] {
+        let (code, _, err) = bench.run(&[command, "Data", &at(name)]).await;
+        assert!(code == EXIT_FAILED && err.contains(says), "{command} {name}: {err}");
+    }
+}
+
+/// A name with what is a set in a pattern, as a browser gives to a second download, is found as it is
+/// written, and so is one that starts with a dash.
+#[tokio::test]
+async fn a_file_found_by_a_name_with_brackets() {
+    let bench = Bench::new().await;
+    for name in ["photo[1].jpg", "photo1.jpg", "photo2.jpg", "-draft.txt"] {
+        std::fs::write(bench.dir.path().join("data").join(name), "x").unwrap();
+    }
+    bench.ok(&["backup", "Data"]).await;
+    for (typed, found) in [
+        ("photo[1].jpg", &["photo1.jpg", "photo[1].jpg"][..]),
+        ("photo[2].jpg", &["photo2.jpg"]),
+        ("photo[3].jpg", &[]),
+    ] {
+        let told = bench.json(&["find", "Data", typed, "--json"]).await;
+        let name = |one: &Value| one["path"].as_str().unwrap().rsplit('/').next().unwrap().to_string();
+        let mut names: Vec<String> = told["found"].as_array().unwrap().iter().map(name).collect();
+        names.sort();
+        assert_eq!(names, found, "{typed}");
+    }
+    let told = bench.json(&["find", "Data", "--json", "--", "-draft"]).await;
+    assert_eq!(told["found"].as_array().unwrap().len(), 1, "{told}");
+}
+
 /// Ctrl+C leaves the backup going, one that runs is not run again nor taken for the one asked,
 /// and cancel stops it.
 #[tokio::test]

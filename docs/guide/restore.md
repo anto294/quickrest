@@ -40,13 +40,20 @@ program) are listed with a note: the plan's retention leaves them alone.
 
 Folders with more than 5,000 entries show the first 5,000.
 
-A file whose name holds a control character (a line break, a tab) cannot be downloaded alone:
-download its folder as an archive, or restore it.
+A file whose name holds a control character (a line break, a tab) cannot be taken alone: download its
+folder as an archive, or restore the folder.
+
+**Names that are not UTF-8**, as an old share may have them (`café.txt` written in Latin-1), are backed
+up as they are, and shown with `�` in the place of each byte that cannot be read. Such a file or folder
+is restored like the others, with its own name; a restore takes every one that is shown with the same
+name. It cannot be downloaded alone: restore it, or download the folder that holds it. The
+[restore tests](#restore-tests) leave these files out.
 
 ## Find a lost file
 
 **Find a file** (on the plan's page, or from the dashboard): type a part of the name, in any
-case, or a pattern such as `*.pdf`; choose the plan. Every version the backups hold is listed,
+case, or a pattern such as `*.pdf` or `IMG_[0-9]*`; choose the plan. A name that has brackets of its
+own (`photo[1].jpg`) is found as it is written too. Every version the backups hold is listed,
 newest first, with its size, modification time, and the backups it is in ("in the backups from
 … to …"). Download, restore or put back any version.
 

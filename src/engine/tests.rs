@@ -3547,6 +3547,35 @@ async fn restore_tests_read_back_and_compare() {
     assert_eq!(op.error_code().as_deref(), Some("restore_mismatch"), "{:?}", op.with_log());
 }
 
+/// A name that is not UTF-8 cannot be asked for one by one: a restore test chooses among the others, and
+/// does not take for damaged what it cannot name. With no other it says that nothing was tested.
+#[tokio::test]
+async fn restore_tests_leave_out_names_that_cannot_be_asked_for() {
+    use std::os::unix::ffi::OsStrExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let docs = dir.path().join("data/docs");
+    for n in 0..30u8 {
+        let name = [b"caf\xe9 ".as_slice(), n.to_string().as_bytes()].concat();
+        std::fs::write(docs.join(std::ffi::OsStr::from_bytes(&name)), "x").unwrap();
+    }
+    let ran = async |kind: &str| run(&engine, kind, &repo, (kind == BACKUP).then_some(plan.as_str()), Value::Null).await;
+    assert_eq!(ran(BACKUP).await.status(), SUCCESS);
+    let op = ran(VERIFY).await;
+    assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+    assert_eq!(op.row().summary.unwrap()["files"], 1);
+    let verified = || engine.history.get_meta(&format!("verified:{repo}")).unwrap();
+    let before = verified();
+    std::fs::remove_file(docs.join("a.txt")).unwrap();
+    assert_eq!(ran(BACKUP).await.status(), SUCCESS);
+    let op = ran(VERIFY).await;
+    assert_eq!(
+        (op.status().as_str(), op.error_code().as_deref()),
+        (WARNING, Some("restore_test_untold"))
+    );
+    assert_eq!(verified(), before, "nothing was tested");
+}
+
 /// Of a large file the start is read back, and compared: a plan of films or of the disks of virtual
 /// machines is tested like any other. A snapshot without files proves nothing, and says so.
 #[tokio::test]

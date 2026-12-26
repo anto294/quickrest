@@ -64,6 +64,8 @@ const STALE_LOCKS: usize = 50;
 /// without --quiet, a restic that finds the repository locked writes there that it waits, and
 /// the line would be the first of the file.
 pub const DUMP: [&str; 2] = ["dump", "--quiet"];
+/// What it says of a path that the snapshot does not hold.
+pub const NOT_IN_SNAPSHOT: &str = "not found in snapshot";
 /// The lines of stderr kept for the error message and the history.
 const STDERR_LINES: usize = 40;
 /// With less than this free where restic's cache is, a run goes without it: as much as the largest file
@@ -2308,6 +2310,66 @@ exit 3
         assert_eq!(std::fs::read_to_string(own).unwrap(), "1");
     }
 
+    /// Names that are not UTF-8, as old shares have them: the engine tells of them with U+FFFD, does not
+    /// find them by that name, and a restore takes what was shown and nothing that looks like it.
+    async fn named_otherwise(restic: &Restic, to: &Target, dir: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = |bytes: &'static [u8]| Path::new(std::ffi::OsStr::from_bytes(bytes)).to_path_buf();
+        let (data, back) = (dir.join("named"), dir.join("named-back"));
+        let (file, inner) = (name(b"caf\xe9.txt"), name(b"cart\xe8lla").join("in.txt"));
+        std::fs::create_dir_all(data.join(&inner).parent().unwrap()).unwrap();
+        std::fs::create_dir(&back).unwrap();
+        for one in [&file, &inner, &name(b"cafe.txt"), &name("caf\u{e9}.txt".as_bytes())] {
+            std::fs::write(data.join(one), "x").unwrap();
+        }
+        let never = CancellationToken::new();
+        let at = data.to_string_lossy().into_owned();
+        restic.json(to, &["init"], &never).await.unwrap();
+        for args in [
+            vec!["backup".to_string(), "--tag=qr-plan-p".into(), at.clone()],
+            vec![
+                "ls".into(),
+                "--json".into(),
+                "--recursive".into(),
+                "latest".into(),
+                at.clone(),
+            ],
+        ] {
+            let ran = restic.run(to, &args, None, None, None, true, &never).await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);
+            if args[0] == "ls" {
+                let told = String::from_utf8(ran.stdout).unwrap();
+                let shown = format!("\"path\":\"{at}/cart\u{fffd}lla/in.txt\"").replace('\u{fffd}', "\\ufffd");
+                assert!(
+                    told.contains(&shown) || told.contains(&shown.replace("\\ufffd", "\u{fffd}")),
+                    "{told}"
+                );
+            }
+        }
+        let shown = [format!("{at}/caf\u{fffd}.txt"), format!("{at}/cart\u{fffd}lla/in.txt")];
+        let dump = ["dump".to_string(), "latest".into(), shown[0].clone()];
+        let err = restic.dump_hash(to, &dump, None, &never).await.unwrap_err();
+        assert!(err.text.contains(NOT_IN_SNAPSHOT), "{err}");
+        let asked = serde_json::json!({"snapshot": "latest", "paths": shown, "root": back, "name": "r"});
+        let asked = crate::restoring::Request::parse(&asked).unwrap();
+        let roots = crate::config::Roots {
+            restore: vec![back.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let runs = crate::restoring::runs(&asked, None, &roots, true).unwrap();
+        let args = runs[0].args("latest", "p", false);
+        let ran = restic.run(to, &args, None, None, None, false, &never).await.unwrap();
+        assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);
+        let there = back.join("r").join(at.trim_start_matches('/'));
+        let mut found: Vec<_> = std::fs::read_dir(&there)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        found.sort();
+        assert_eq!(found, [file.as_os_str(), inner.parent().unwrap().as_os_str()]);
+        assert!(there.join(&inner).is_file());
+    }
+
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
@@ -2426,6 +2488,7 @@ exit 3
             restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
         }
         unreadable(&restic, &target(&folder("apart")), &dir.path().join("closed")).await;
+        named_otherwise(&restic, &target(&folder("names")), dir.path()).await;
         opens_its_cache(&restic, &target(&folder("local"))).await;
         // Read while another run holds the repository alone: restic waits, and what it says of
         // it is not in the file. The lock is that of a check stopped as soon as it is there.
