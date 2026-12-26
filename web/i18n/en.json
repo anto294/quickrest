@@ -998,7 +998,7 @@
   "kit.global_key": "Global key",
   "kit.help": "Every key, repository and storage, on one sheet: with it the backups can be read without this install. Keep it offline, printed or in a password manager.",
   "kit.key": "Key",
-  "kit.missing_recovery": "These repositories have no recovery key yet: {names}",
+  "kit.missing_recovery": "These repositories have no recovery key yet: {names}. Each gets one after its next backup.",
   "kit.outdated": "The recovery kit you saved is out of date: a key, a repository or a storage changed.",
   "kit.plan": "Plan",
   "kit.reauth": "The kit holds every key: enter your password again.",

@@ -321,6 +321,8 @@ impl From<paths::PathError> for OpError {
 
 /// The result of a step of an operation.
 type OpResult<T> = Result<T, OpError>;
+/// An operation being queued by another one.
+type Submitted<'a> = std::pin::Pin<Box<dyn Future<Output = Result<Arc<Operation>, SubmitError>> + Send + 'a>>;
 
 // ---------------------------
 //   SubmitError
@@ -934,11 +936,13 @@ impl Engine {
     ///
     /// Not an async fn: submit starts operations, and one of them calling submit back would
     /// make its future hold itself. The box ends that loop.
-    fn submit_backup<'a>(
-        self: &'a Arc<Self>,
-        plan: &'a str,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<Arc<Operation>, SubmitError>> + Send + 'a>> {
+    fn submit_backup<'a>(self: &'a Arc<Self>, plan: &'a str) -> Submitted<'a> {
         Box::pin(self.submit(BACKUP, plan, Some(plan), "restore", json!({})))
+    }
+
+    /// Queue the recovery key of a repository that a backup has just written; boxed as submit_backup is.
+    fn submit_recovery<'a>(self: &'a Arc<Self>, repo: &'a str) -> Submitted<'a> {
+        Box::pin(self.submit(RECOVERY, repo, None, "auto", Value::Null))
     }
 
     /// Stop new operations while the state is replaced, if none is queued or running (and
@@ -1143,6 +1147,9 @@ impl Engine {
         // finds in the history how it ended, and a stop waits for it to be there.
         self.record(&op).await;
         lock(&self.active).remove(&op.id);
+        if op.kind == BACKUP && result.is_ok() {
+            self.try_recovery_keys(&op).await;
+        }
         if let Some(on_done) = lock(&self.on_done).as_ref() {
             on_done(&op);
         }

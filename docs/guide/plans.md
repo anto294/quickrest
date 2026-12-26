@@ -466,7 +466,8 @@ program, or by a QuickRest that is gone, can become a plan:
    plan's own key (added to the recovery kit), and the folders and filters of its newest
    snapshot that `BACKUP_ROOTS` allows.
 
-Nothing in the repository changes until the plan's first backup. **The snapshots that were
+Nothing in the repository changes until the plan's first backup, after which it also gets a
+[recovery key](../admin/keys-and-recovery.md#recovery-kit). **The snapshots that were
 there are not the plan's**: its retention leaves them alone, so a short retention never
 removes years of history. To let the retention count them, use **Make them the plan's** on
 the plan's page (admin, password again; not on append-only storages nor with

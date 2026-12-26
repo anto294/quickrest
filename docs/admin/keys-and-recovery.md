@@ -64,6 +64,9 @@ with its secret options. With it, the backups can be read without this install.
 - **Download** or **Print** it; keep it offline, printed, or in a password manager.
 - Click **I saved it**: QuickRest keeps the kit's fingerprint, and says **Out of date** as soon
   as a key, a repository or a storage changes. Save it again then.
+- Each repository gets its recovery key when it is made, and one that has none, as a repository that was
+  imported, after its next backup. The key is tried: a plan moved to another storage, or a repository
+  made again where it was lost, gets a new one, and the kit is then out of date.
 - Anyone with the sheet can read every backup: keep it like the keys it holds.
 
 ## The configuration in the repositories

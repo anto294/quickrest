@@ -2,8 +2,8 @@
 
 use super::{
     App, Arc, BACKUP, Bytes, COMMAND, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse, Json, Parts, Path,
-    Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
-    history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
+    RECOVERY, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error,
+    error_with, history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
 };
 use crate::config::{clean_path, within};
 use crate::consts::SOURCE_SCHEDULER;
@@ -334,8 +334,14 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
         }
     }
     // All at the same time: servers that do not answer are waited for once, not one by one.
+    let known = |id: &str| before.repo(id).is_some();
     let tests = repos.into_iter().map(|(repo_id, url)| async move {
         let tested = test_and_record(parts, &repo_id, elsewhere(&repo_id, &url)).await;
+        // One that was there already, where the plan is now: the recovery key kept is of the other. (One
+        // that was made now has asked for its own.)
+        if known(&repo_id) && elsewhere(&repo_id, &url) && tested["state"] == "ok" {
+            let _ = parts.engine.submit(RECOVERY, &repo_id, None, "auto", Value::Null).await;
+        }
         (repo_id, tested)
     });
     Value::Object(futures_util::future::join_all(tests).await.into_iter().collect())

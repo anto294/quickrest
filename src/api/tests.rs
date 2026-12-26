@@ -1528,6 +1528,45 @@ async fn repositories_plans_and_operations() {
     core.stop.cancel();
 }
 
+/// The kit has the recovery key of the repository that a plan has now: of the one made where it was moved,
+/// and of one that was there already. It had that of the first, which does not open them.
+#[tokio::test]
+async fn the_kit_follows_a_plan_that_is_moved() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, false).await;
+    let socket = &core.socket;
+    let location = dir.path().join("repos/disk").to_string_lossy().into_owned();
+    std::fs::create_dir_all(&location).unwrap();
+    std::fs::create_dir_all(dir.path().join("data")).unwrap();
+    let document = json!({"name": "Disk", "kind": "local", "location": location}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/storages", &[], &document).await;
+    let storage = parsed(&body)["storage"]["id"].as_str().unwrap().to_string();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let at = |path: &str| json!({"name": "R", "storage": storage, "path": path, "paths": [data]}).to_string();
+    let (_, _, body) = call(socket, "POST", "/api/v1/plans", &[], &at("first")).await;
+    let id = parsed(&body)["plan"]["id"].as_str().unwrap().to_string();
+    let mut keys = Vec::new();
+    for (path, made) in [("first", 1), ("second", 2), ("first", 3), ("first", 3)] {
+        let (status, _, body) = call(socket, "PUT", &format!("/api/v1/plans/{id}"), &[], &at(path)).await;
+        assert_eq!(status, 200, "{}", parsed(&body));
+        idle(&core).await;
+        let (_, _, body) = call(socket, "POST", "/api/v1/recovery-kit", &[(HEADER_REAUTH, "1")], "").await;
+        let repo = &parsed(&body)["repositories"][0];
+        assert!(repo["url"].as_str().unwrap().ends_with(path));
+        let key = repo["recovery_key"].as_str().unwrap().to_string();
+        let place = core.parts.store.config().repo(&id).unwrap().clone();
+        let mut target = core.parts.store.target(&place, None).unwrap();
+        target.password.clone_from(&key);
+        let never = CancellationToken::new();
+        let opened = core.parts.restic.json(&target, &["cat", "config"], &never).await;
+        assert!(opened.is_ok(), "{path}: the key of the kit does not open it");
+        if !keys.contains(&key) {
+            keys.push(key);
+        }
+        assert_eq!(keys.len(), made, "{path}");
+    }
+}
+
 #[tokio::test]
 async fn recovery_kit() {
     let dir = tempfile::tempdir().unwrap();

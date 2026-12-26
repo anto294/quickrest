@@ -1585,6 +1585,15 @@ pub mod tests {
         )
     }
 
+    /// As if a repository had been given its recovery key when it was made, and that was seen to open it: a
+    /// backup asks for no other one.
+    pub async fn has_recovery_key(store: &Store, repo: &str) {
+        store.set_recovery_key(repo, "a-recovery-key").await.unwrap();
+        let opens = crate::recovery::opens(&store.config().repo(repo).unwrap().url, "a-recovery-key");
+        let mark = format!("{}{repo}", crate::recovery::OPENS);
+        store.history.set_meta(&mark, &opens).unwrap();
+    }
+
     /// A local storage in folder/repos/<name> (made); its ID.
     pub async fn local_storage(store: &Store, folder: &Path, name: &str) -> String {
         let location = folder.join("repos").join(name);
@@ -1599,7 +1608,8 @@ pub mod tests {
             .id
     }
 
-    /// A plan backing up folder/data to path in storage, with the fields of extra; the global key is set first.
+    /// A plan backing up folder/data to path in storage, with the fields of extra; the global key is set first,
+    /// and each repository has the recovery key that one gets when it is made (has_recovery_key).
     pub async fn plan_on(store: &Store, folder: &Path, storage: &str, path: &str, extra: Value) -> Plan {
         if store.vault().global_password().is_empty() {
             store.set_global_key("global-key-123").await.unwrap();
@@ -1609,7 +1619,11 @@ pub mod tests {
         if let (Some(object), Some(more)) = (document.as_object_mut(), extra.as_object()) {
             object.extend(more.clone());
         }
-        store.save_plan(None, &document).await.unwrap()
+        let plan = store.save_plan(None, &document).await.unwrap();
+        for repo in store.config().repos.iter().filter(|repo| repo.plan == plan.id) {
+            has_recovery_key(store, &repo.id).await;
+        }
+        plan
     }
 
     /// The codes of an error of problems.

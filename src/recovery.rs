@@ -283,6 +283,18 @@ fn hashed(document: &Value, without: &[&str]) -> String {
 }
 
 // ---------------------------
+//   opens
+// ---------------------------
+/// The meta key, before the ID of a repository, of what its recovery key was seen to open (opens).
+pub const OPENS: &str = "recovery_opens:";
+
+/// What is kept of a recovery key that was seen to open the repository at a place: the SHA-256 of both, in
+/// hex. Another place has another repository, which it does not open.
+pub fn opens(url: &str, key: &str) -> String {
+    hashed(&json!({"url": url, "recovery_key": key}), &[])
+}
+
+// ---------------------------
 //   is_of
 // ---------------------------
 /// Whether a fingerprint is that of a kit: also as it was made up to version 0.3.12, with the name of the
@@ -380,6 +392,9 @@ mod tests {
             json!({"name": "Own", "own_key": true, "password": "own-key-123456"}),
         )
         .await;
+        for repo in [&plan.id, &own.id] {
+            store.set_recovery_key(repo, "").await.unwrap();
+        }
         let (config, vault) = (store.config(), store.vault());
         let made = kit(&config, &vault, "h");
         assert_eq!(made["format"], KIT_FORMAT);

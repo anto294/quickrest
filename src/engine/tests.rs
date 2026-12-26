@@ -1,8 +1,9 @@
 use super::*;
+use crate::history::Filter;
 use crate::procs::tests::program;
 use crate::rclone::tests::fake_rclone_reading;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
-use crate::store::tests::{local_storage, plan_on, store_in};
+use crate::store::tests::{has_recovery_key, local_storage, plan_on, store_in};
 use std::os::unix::fs::PermissionsExt;
 
 /// An engine on a store in dir, with a global key, one local repository and one plan of data/.
@@ -1643,6 +1644,7 @@ async fn low_priority_plans() {
         .await
         .unwrap();
     assert_eq!(init.exit_code, 0);
+    has_recovery_key(&store, &replica.id).await;
     std::fs::write(&priorities, "").unwrap();
     // As saved: every restic at the niceness quickrest itself has.
     let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
@@ -2599,6 +2601,94 @@ async fn an_old_key_goes_or_is_told() {
         assert!(key_opens(&engine, &repo, key).await, "{key}");
     }
     assert_eq!(store.vault().repo_password(&repo), "fourth-key-123");
+}
+
+/// The recovery key that is kept is the one of the repository that there is: of a plan moved to another
+/// storage, of a copy, and of a repository made again where it was lost. The kit had that of the one
+/// before, which opens nothing. A backup has it tried once, and one that opens is left as it is.
+#[tokio::test]
+async fn a_recovery_key_is_of_the_repository_that_there_is() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let near = store.config().storages[0].id.clone();
+    let far = local_storage(&store, dir.path(), "far").await;
+    let extra = json!({"replicas": [{"storage": far, "path": "copy"}], "retries": 0});
+    let plan = plan_on(&store, dir.path(), &near, "kept", extra).await;
+    let copy = plan.replicas[0].id.clone();
+    let make = async |repo: &str| {
+        let target = store.target(store.config().repo(repo).unwrap(), None).unwrap();
+        let (init, never) = (["init".to_string()], CancellationToken::new());
+        let made = engine.restic.run(&target, &init, None, None, None, false, &never).await;
+        assert_eq!(made.unwrap().exit_code, 0);
+    };
+    let kept = |repo: &str| store.vault().recovery_key(repo).to_string();
+    let asked = || {
+        let filter = Filter {
+            kind: Some(RECOVERY.into()),
+            ..Filter::default()
+        };
+        engine.history.list(&filter, None, 100).unwrap()
+    };
+    let backup = async || {
+        let op = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await;
+        assert_eq!(op.status(), SUCCESS, "{:?}", op.with_log());
+        while engine.active_count() > 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    for repo in [&plan.id, &copy] {
+        make(repo).await;
+        assert_eq!(run(&engine, RECOVERY, repo, None, Value::Null).await.status(), SUCCESS);
+        assert!(key_opens(&engine, repo, &kept(repo)).await);
+    }
+    let (main_key, copy_key) = (kept(&plan.id), kept(&copy));
+    backup().await;
+    assert_eq!(asked().len(), 2, "both were seen to open them");
+    // An update from a version that did not look: tried once, and left.
+    engine.history.delete_meta_prefix(recovery::OPENS).unwrap();
+    backup().await;
+    let tried = asked();
+    assert_eq!(tried.len(), 4);
+    for op in &tried[..2] {
+        assert_eq!((op.row.status.as_str(), op.row.trigger.as_str()), (SUCCESS, "auto"));
+        assert_eq!(op.row.summary.as_ref().unwrap()["added"], false);
+    }
+    assert_eq!((kept(&plan.id), kept(&copy)), (main_key.clone(), copy_key.clone()));
+    // The plan and its copy change places with folders where there is another repository.
+    let mut document = serde_json::to_value(store.config().plan(&plan.id).unwrap()).unwrap();
+    document["path"] = json!("elsewhere");
+    document["replicas"][0]["path"] = json!("copy-elsewhere");
+    store.save_plan(Some(&plan.id), &document).await.unwrap();
+    engine.accept_stands(&plan.id).await;
+    for repo in [&plan.id, &copy] {
+        make(repo).await;
+        assert!(!key_opens(&engine, repo, &kept(repo)).await, "it is of the one before");
+    }
+    backup().await;
+    let made = asked();
+    assert_eq!(made.len(), 6);
+    assert!(made[..2].iter().all(|op| op.row.summary.as_ref().unwrap()["added"] == true));
+    for (repo, before) in [(&plan.id, &main_key), (&copy, &copy_key)] {
+        assert_ne!(&kept(repo), before);
+        assert!(key_opens(&engine, repo, &kept(repo)).await);
+    }
+    backup().await;
+    assert_eq!(asked().len(), 6, "each is tried once");
+    // Lost, and made again in the same place: who makes it asks at once.
+    let main_key = kept(&plan.id);
+    let folder = store.config().repo(&plan.id).unwrap().url.clone();
+    std::fs::remove_dir_all(&folder).unwrap();
+    make(&plan.id).await;
+    let op = run(&engine, RECOVERY, &plan.id, None, Value::Null).await;
+    assert_eq!(op.row().summary.unwrap()["added"], true);
+    assert_ne!(kept(&plan.id), main_key);
+    assert!(key_opens(&engine, &plan.id, &kept(&plan.id)).await);
+    // One that nobody can try is not taken for a wrong one.
+    let main_key = kept(&plan.id);
+    std::fs::remove_dir_all(&folder).unwrap();
+    assert_eq!(run(&engine, RECOVERY, &plan.id, None, Value::Null).await.status(), FAILED);
+    assert_eq!(kept(&plan.id), main_key);
 }
 
 /// A repository whose key the vault lost is opened with its recovery key, and gets the new
