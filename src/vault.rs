@@ -266,12 +266,12 @@ impl Vault {
 
     /// The own key of a repository, empty when none is saved.
     pub fn repo_password(&self, repo_id: &str) -> &str {
-        self.data.repos.get(repo_id).map_or("", |r| r.password.as_str())
+        self.data.repos.get(repo_id).map(|r| r.password.as_str()).unwrap_or_default()
     }
 
     /// The recovery key of a repository, empty when it has none.
     pub fn recovery_key(&self, repo_id: &str) -> &str {
-        self.data.repos.get(repo_id).map_or("", |r| r.recovery.as_str())
+        self.data.repos.get(repo_id).map(|r| r.recovery.as_str()).unwrap_or_default()
     }
 
     /// The fingerprint of the last recovery kit saved, empty for none.
