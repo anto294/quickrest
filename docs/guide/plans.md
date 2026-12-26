@@ -334,7 +334,7 @@ with `quickrest change-plan` does.
 | Option | Default | Meaning |
 |---|---|---|
 | Resume after a restart | on | a backup stopped by a restart of QuickRest starts again first; what was uploaded is not uploaded again |
-| Make up a missed run | on | a run missed while QuickRest was stopped, or the machine suspended, is made at the next start or when it wakes, within a day |
+| Make up a missed run | on | a run missed while QuickRest was stopped, or the machine suspended, is made at the next start or when it wakes: the backup, and the prune, the check and the restore test too |
 | Random start delay | none | each scheduled run waits a random time up to this (at most 120 minutes), so plans set for the same minute do not all start at once |
 | Low priority | off | the backup gives way to other programs for the processors and the disks (niceness 19, which also lowers its disk priority) |
 

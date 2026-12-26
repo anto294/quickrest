@@ -3544,6 +3544,50 @@ async fn disk_plugged_in_when_needed() {
             .iter()
             .any(|l| l.text.contains("Usb: 2 backups done, 0 failed; it can be unplugged"))
     );
+    // Away again when its restore tests are due: they are not made then, and are when it is back, of
+    // the copy too; those of the storage that was there all the time are not.
+    crate::disks::tests::unplug(&paths, "sdb1", 17);
+    assert!(core.parts.engine.waits_for_disk(&docs).is_some());
+    let copy = core.parts.store.config().plan(&mail).unwrap().replicas[0].id.clone();
+    let ran = |repo: &str| core.parts.history.get_meta(&format!("ran:verify:{repo}")).unwrap();
+    for repo in [&docs, &copy, &mail] {
+        core.parts.history.set_meta(&format!("ran:verify:{repo}"), "0").unwrap();
+    }
+    let scheduler = crate::scheduler::Scheduler::new(Arc::clone(&core.parts.engine), None);
+    scheduler.missed().await;
+    idle(&core).await;
+    assert_eq!((ran(&docs).as_deref(), ran(&copy).as_deref()), (Some("0"), Some("0")));
+    assert_ne!(ran(&mail).as_deref(), Some("0"), "its storage is here");
+    crate::disks::tests::usb(&paths, "sdb1", 17, "2f6c1b2e-9a7d");
+    std::fs::write(
+        &paths.mountinfo,
+        format!("81 1 8:17 / {} rw - ext4 /dev/sdb1 rw\n", location.to_string_lossy()),
+    )
+    .unwrap();
+    let last = core.parts.history.list(&history::Filter::default(), None, 1).unwrap()[0].id;
+    Arc::clone(&core.parts.disks).plug(&core.parts, &storage).await;
+    idle(&core).await;
+    let ops = parsed(&call(socket, "GET", "/api/v1/operations?limit=10", &[], "").await.2);
+    let mut made: Vec<(String, String)> = ops
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|op| op["id"].as_i64().unwrap() > last)
+        .map(|op| {
+            assert_eq!((&op["trigger"], &op["status"]), (&json!("plug"), &json!(SUCCESS)), "{ops}");
+            (op["kind"].as_str().unwrap().into(), op["repo"].as_str().unwrap().into())
+        })
+        .collect();
+    made.sort();
+    let mut wanted = vec![
+        ("backup".to_string(), docs.clone()),
+        ("backup".into(), mail.clone()),
+        ("verify".into(), docs.clone()),
+        ("verify".into(), copy.clone()),
+    ];
+    wanted.sort();
+    assert_eq!(made, wanted, "{ops}");
+    assert!([&docs, &copy].iter().all(|repo| ran(repo).as_deref() != Some("0")));
 }
 
 /// Roles: a viewer reads and changes nothing, an operator runs, a restorer browses, and a

@@ -55,6 +55,34 @@ pub fn local_stamp(zone: &TimeZone, date: Date, hour: i8, minute: i8) -> Option<
 }
 
 // ---------------------------
+//   run_stamp
+// ---------------------------
+/// The timestamp of what is to run at a local date and time in a zone: local_stamp or, for a time that
+/// daylight saving time skips, the moment the clocks go forward, which is the first there is after it.
+pub fn run_stamp(zone: &TimeZone, date: Date, hour: i8, minute: i8) -> Option<i64> {
+    let ambiguous = zone.to_ambiguous_timestamp(date.at(hour, minute, 0, 0));
+    let gap = matches!(ambiguous.offset(), AmbiguousOffset::Gap { .. });
+    // In a gap the earlier of the two readings is before the change.
+    let earlier = ambiguous.earlier().ok()?;
+    if gap {
+        return zone.following(earlier).next().map(|change| change.timestamp().as_second());
+    }
+    Some(earlier.as_second())
+}
+
+// ---------------------------
+//   gone_forward
+// ---------------------------
+/// The seconds of local time that the clocks of a zone skip at this very moment; 0 at any other.
+pub fn gone_forward(zone: &TimeZone, at: i64) -> i64 {
+    let offset = |at: i64| Timestamp::from_second(at).ok().map(|at| zone.to_offset(at).seconds());
+    match (offset(at - 1), offset(at)) {
+        (Some(before), Some(after)) => i64::from(after - before).max(0),
+        _ => 0,
+    }
+}
+
+// ---------------------------
 //   day_after
 // ---------------------------
 /// The day after a date (the same date at the end of the dates the library knows).

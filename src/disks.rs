@@ -745,8 +745,9 @@ impl Watch {
         }
     }
 
-    /// Back up each enabled plan that writes to storage (its repository or a copy there),
-    /// then, in the background, flush the disk, wait for the system to unmount it and notify.
+    /// Back up each enabled plan that writes to storage (its repository or a copy there), and make
+    /// the prunes, checks and restore tests that were due there while the disk was away; then, in
+    /// the background, flush the disk, wait for the system to unmount it and notify.
     pub async fn plug(self: &Arc<Self>, parts: &Arc<Parts>, storage: &Storage) {
         let config = parts.store.config();
         let plans: Vec<_> = config
@@ -785,10 +786,14 @@ impl Watch {
                     .add(SOURCE_QUICKREST, &format!("{}: not queued ({err:?})", plan.name)),
             }
         }
-        if ops.is_empty() {
+        // A wall clock in seconds fits an i64.
+        #[allow(clippy::cast_possible_truncation)]
+        let now = crate::history::now() as i64;
+        let made_up = crate::scheduler::made_up(&parts.engine, &storage.id, now).await;
+        if ops.is_empty() && made_up.is_empty() {
             return;
         }
-        let ids: Vec<i64> = ops.iter().map(|op| op.id).collect();
+        let ids: Vec<i64> = ops.iter().chain(&made_up).map(|op| op.id).collect();
         parts.logs.add(
             SOURCE_QUICKREST,
             &format!(
@@ -808,7 +813,7 @@ impl Watch {
             .clone_from(&ids);
         let (watch, parts, storage) = (Arc::clone(self), Arc::clone(parts), storage.clone());
         tokio::spawn(async move {
-            for op in &ops {
+            for op in ops.iter().chain(&made_up) {
                 op.finished().await;
             }
             let ok = ops
