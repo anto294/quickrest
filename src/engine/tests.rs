@@ -501,6 +501,97 @@ async fn a_plan_left_without_files_is_told() {
     assert!(stood().contains("\"files\":2"), "{}", stood());
 }
 
+/// On a machine where the configuration was brought back nothing is remembered of the backups, and the
+/// folders may be empty still. The repository says how many files there were: a backup with far fewer is
+/// told each night, and the older ones stay, until the files are back or somebody saves the plan so.
+#[tokio::test]
+async fn a_backup_made_before_the_files_are_back_takes_no_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    engine.set_disks(Arc::new(crate::disks::Watch::new(crate::disks::tests::paths_in(dir.path()))));
+    let docs = dir.path().join("data/docs");
+    let fill = |files: usize| {
+        std::fs::remove_dir_all(&docs).unwrap();
+        std::fs::create_dir(&docs).unwrap();
+        for n in 0..files {
+            std::fs::write(docs.join(format!("f{n}")), "x").unwrap();
+        }
+    };
+    let backup = async || {
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        (told["error_code"].as_str().unwrap_or_default().to_string(), told)
+    };
+    let another_machine = || engine.history.delete_meta(&format!("stood:{plan}")).unwrap();
+    let held = || {
+        let folder = engine.store.config().repo(&repo).unwrap().url.clone();
+        let text = std::fs::read_to_string(PathBuf::from(folder).join("repo.json")).unwrap();
+        serde_json::from_str::<Value>(&text).unwrap()["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|snapshot| snapshot["summary"]["total_files_processed"] == 30)
+            .count()
+    };
+    fill(30);
+    for _ in 0..3 {
+        assert_eq!(backup().await.0, "");
+    }
+    assert_eq!(held(), 2, "as many as the retention keeps");
+    // One of a machine with another name, older than the last: it is not what is compared with.
+    fill(12);
+    let (restic, _) = fake_restic(dir.path());
+    let logs = LogBuffer::new(100, false);
+    let older = Engine::new(
+        Arc::clone(&engine.store),
+        Arc::new(restic),
+        logs,
+        "older",
+        dir.path().join("tmp"),
+        false,
+    );
+    assert_eq!(run(&older, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    assert_eq!(held(), 1);
+    another_machine();
+    for (files, code) in [
+        (0, "no_files"),
+        (0, "no_files"),
+        (3, "fewer_files"),
+        (3, "fewer_files"),
+        (14, "fewer_files"),
+    ] {
+        fill(files);
+        let (found, told) = backup().await;
+        assert_eq!((found.as_str(), &told["status"]), (code, &json!(WARNING)), "{files}: {told}");
+        assert!(told["log"].to_string().contains("Retention not applied"), "{told}");
+        let words = if files == 0 {
+            "there is no file to back up, where there were 30 in the last backup that the repository has".to_string()
+        } else {
+            format!("there are {files} files where there were 30 in the last backup that the repository has")
+        };
+        assert_eq!(told["error"], words);
+        assert_eq!(held(), 1, "the good one stays");
+    }
+    // They are back; and from then on fewer files on the same disk are what somebody did here.
+    fill(20);
+    assert_eq!(backup().await.0, "");
+    fill(3);
+    assert_eq!(backup().await.0, "");
+    // Or somebody says that it is meant so.
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    another_machine();
+    fill(3);
+    assert_eq!(backup().await.0, "fewer_files");
+    engine.accept_stands(&plan).await;
+    assert_eq!(backup().await.0, "");
+    // A few files are too few to tell.
+    another_machine();
+    fill(1);
+    assert_eq!(backup().await.0, "");
+}
+
 /// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with
 /// the reason, which says too which folders of the plan are not there. Not for root, who reads them all.
 #[tokio::test]
@@ -2684,11 +2775,19 @@ async fn a_recovery_key_is_of_the_repository_that_there_is() {
     assert_eq!(op.row().summary.unwrap()["added"], true);
     assert_ne!(kept(&plan.id), main_key);
     assert!(key_opens(&engine, &plan.id, &kept(&plan.id)).await);
-    // One that nobody can try is not taken for a wrong one.
+    // One that nobody can try is not taken for a wrong one: the storage does not answer.
     let main_key = kept(&plan.id);
-    std::fs::remove_dir_all(&folder).unwrap();
+    let says = dir.path().join("says-cat");
+    std::fs::write(&says, "Fatal: unable to open config file: dial tcp: connection refused").unwrap();
     assert_eq!(run(&engine, RECOVERY, &plan.id, None, Value::Null).await.status(), FAILED);
     assert_eq!(kept(&plan.id), main_key);
+    std::fs::remove_file(says).unwrap();
+    // One without, as a repository that was imported, gets it after a backup.
+    store.set_recovery_key(&plan.id, "").await.unwrap();
+    let before = asked().len();
+    backup().await;
+    assert_eq!(asked().len(), before + 1);
+    assert!(key_opens(&engine, &plan.id, &kept(&plan.id)).await);
 }
 
 /// A repository whose key the vault lost is opened with its recovery key, and gets the new

@@ -133,6 +133,10 @@ when the folders of the new machine are to be checked first; then resume the pla
 one, or all at once from the list of plans. The history of operations starts empty (it is not
 in the repositories).
 
+**Then restore the files.** A backup that runs before they are back finds none, or a few: it ends with a
+warning, the retention removes nothing, and `quickrest restore` does not take that snapshot unless it is
+asked to. In the page choose the last one from before.
+
 ### Or: an exported file, or restic alone
 
 - With an **exported file** and its passphrase: Import (above), on any install.

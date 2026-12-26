@@ -632,6 +632,7 @@
   "error.dump_failed": "The dump of the database failed: nothing was backed up.",
   "error.dump_program_missing": "The dump's program (or docker, podman) is not on this machine.",
   "error.email_invalid": "Not a valid email address.",
+  "error.fewer_files": "Backed up, but with far fewer files than the last backup in the repository: are they all on this machine? None of the older backups was removed. If it is meant to be so, open the plan and save it.",
   "error.flag_not_allowed": "An option of this command is not allowed in the console, or misses its value.",
   "error.forbidden": "Forbidden.",
   "error.forget_failed": "The retention failed.",

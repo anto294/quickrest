@@ -89,6 +89,14 @@ A long first backup can take days, and a host restarts in the meantime. The prog
 
 While restic scans, it does not know the totals yet: the page shows the totals of the last backup, or of the interrupted run's scan, as an estimate.
 
+## A new machine asks the repository how many files there were
+
+What a backup is compared with, to tell an empty folder from a plan with nothing in it, is remembered in the history. On the day that it matters most there is no history: the machine is lost, the configuration was brought back on another one, its folders are still empty, and the schedules run. Before this, that first backup of nothing was a success, one a night, and a retention of seven days had put seven of them in the place of the last good ones by the time the files were looked for. So where nothing is remembered of a plan, the newest snapshot of the plan in its repository is asked for how many files it had (restic keeps the count in each). No file where there were some, or fewer than half of ten or more, is a warning, and the retention waits; so it is night after night, until the files are back or somebody saves the plan as it is. The question costs one reading of the snapshots, once for each plan.
+
+The same count serves after an update from a version that remembered nothing: a share that is not mounted on that very day is not learned as what the plan is.
+
+`quickrest restore` with no snapshot named takes the newest, which here would be the empty one, and a restore of nothing ends well. It stops, says what that snapshot lacks and asks for one by name; `--snapshot latest` is still there for who means it. The API is not changed: there the snapshot is always named.
+
 ## A missed run is made up, however long ago it was due
 
 A schedule at 04:00 on a machine that is off at night never comes. Up to version 0.3.12 a backup was made up at the next start, if it was due in the 24 hours before; the prune, the check and the restore test were not, and nothing said so. With the times that a new plan has, an office computer never freed any space, and nobody had ever tried its backups; a weekly backup missed over a holiday waited for the week after.

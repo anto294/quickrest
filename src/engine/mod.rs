@@ -111,6 +111,8 @@ mod stands;
 mod tests;
 mod upkeep;
 
+pub use stands::lacks;
+
 /// What QuickRest reads and writes while it runs, in its configuration folder: a restore of a folder above
 /// it leaves it as it is (Engine::in_use).
 const OWN: &[&str] = &[

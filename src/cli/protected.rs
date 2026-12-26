@@ -12,9 +12,11 @@ use super::people::secret_of;
 use super::show::{self, clean};
 use super::table::{
     ADDRESS, Asked, BACKUP_FIRST, COPY, EXISTING, FROM, GLOBAL, HISTORY, JSON, NEW, NO_PRUNE, NO_RETENTION, PASSPHRASE,
-    PREVIEW, SAVED, SNAPSHOT, WITHOUT_DISK, YES,
+    PREVIEW, SAVED, WITHOUT_DISK, YES,
 };
-use super::{Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, items, names, operate, person, place, preview};
+use super::{
+    Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, items, names, operate, person, place, preview, restored_from,
+};
 use crate::consts::STATE_MAX_BODY;
 use crate::keys::CHANGE_PHRASE;
 
@@ -84,7 +86,7 @@ pub(super) async fn restore_in_place(
     console: &mut Console<'_>,
     stop: &CancellationToken,
     names: &Names,
-    repo: &str,
+    (plan, repo): (&str, &str),
 ) -> Step<u8> {
     let existing = asked.choice(&EXISTING).unwrap_or("keep");
     if !EXISTING_KINDS.contains(&existing) {
@@ -96,7 +98,7 @@ pub(super) async fn restore_in_place(
         ));
     }
     let body = json!({
-        "snapshot": asked.choice(&SNAPSHOT).unwrap_or("latest"),
+        "snapshot": restored_from(asked, service, plan).await?,
         "paths": asked.words[1..],
         "into": "in_place",
         "existing": existing,

@@ -96,7 +96,7 @@ their repositories' snapshots and operations, and nothing else.
 |---|---|---|
 | `GET /healthz` | none | `ok` |
 | `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
-| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
+| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found), and `lacks`: its last backup has less than the older ones ([what](../guide/plans.md#when-a-disk-is-not-mounted)); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
 | `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
 | `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |

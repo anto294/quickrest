@@ -334,6 +334,10 @@ reads `/etc/fstab`:
   that is on another disk than before, with fewer than half of the files;
 - a plan that had files and has none, wherever its folders are, is backed up with a warning too:
   emptied by a mistake, or by an exclusion that takes all;
+- where QuickRest remembers nothing, as on a new machine where the
+  [configuration was brought back](../admin/keys-and-recovery.md#bring-a-configuration-back), the
+  repository says how many files the last backup had: one with fewer than half of them is a warning, each
+  time, until the files are back;
 - in each of these cases the retention removes nothing, not even with **Apply the retention now** or in
   a [maintenance with a login](storages.md#append-only-storages-ransomware-protection). For a folder that
   is not there, it waits as long as an older backup has it;

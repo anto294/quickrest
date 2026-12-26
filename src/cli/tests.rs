@@ -1564,6 +1564,58 @@ async fn deletions_seen_and_kept() {
     assert_eq!(kept.count(), 3);
 }
 
+/// A newest snapshot that lacks something, here all of the files, is not restored from unseen: who names
+/// none is told what is wrong with it, and how to choose. It can still be asked for.
+#[tokio::test]
+async fn a_newest_snapshot_that_lacks_something_is_not_taken_unseen() {
+    let bench = Bench::new().await;
+    let docs = bench.path("data/docs");
+    bench.ok(&["backup", "Data"]).await;
+    bench.ok(&["restore", "Data", &docs, "--to", "first"]).await;
+    assert!(bench.dir.path().join("data/docs/a.txt").is_file());
+    std::fs::remove_file(bench.dir.path().join("data/docs/a.txt")).unwrap();
+    assert_eq!(bench.run(&["backup", "Data"]).await.0, EXIT_WARNING);
+    for more in [&["--to", "second"][..], &["--preview"], &["--in-place"]] {
+        let (code, _, err) = bench.run(&[&["restore", "Data", &docs], more].concat()).await;
+        assert_eq!(code, EXIT_FAILED, "{more:?}: {err}");
+        for words in [
+            "lacks something that the older ones may have",
+            "where there was 1 at the last good backup",
+            "--snapshot ID",
+        ] {
+            assert!(err.contains(words), "{more:?}: {err}");
+        }
+    }
+    let list = bench.json(&["snapshots", "Data", "--json"]).await;
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|one| one["short_id"].as_str().unwrap())
+        .collect();
+    bench
+        .ok(&["restore", "Data", &docs, "--to", "second", "--snapshot", ids[1]])
+        .await;
+    let back = |name: &str| {
+        bench
+            .dir
+            .path()
+            .join("restore")
+            .join(name)
+            .join(docs.trim_start_matches('/'))
+            .join("a.txt")
+    };
+    assert!(back("first").is_file() && back("second").is_file());
+    let latest = ["restore", "Data", &docs, "--to", "third", "--snapshot", "latest"];
+    let (_, _, err) = bench.run(&latest).await;
+    assert!(err.contains("what was chosen is not in this snapshot"), "{err}");
+    // Whole again, it is the one again.
+    std::fs::write(bench.dir.path().join("data/docs/a.txt"), "hello").unwrap();
+    bench.ok(&["backup", "Data"]).await;
+    bench.ok(&["restore", "Data", &docs, "--to", "fourth"]).await;
+    assert!(back("fourth").is_file());
+}
+
 /// A preview says what a restore would write, and writes nothing.
 #[tokio::test]
 async fn a_restore_seen_before() {

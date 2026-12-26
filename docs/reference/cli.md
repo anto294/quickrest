@@ -250,7 +250,7 @@ that `WEBUI_PASSWORD` sets: it is changed there.
 | `--json` | every command but `cancel`, `keep` and `cat` | prints the service's own answer, as the [HTTP API](api.md) gives it |
 | `--no-wait` | those that start something | queues it and leaves, without waiting for the end |
 | `--copy STORAGE` | all of *Find and restore*, and `test`, `check`, `verify`, `size`, `prune`, `unlock` | the plan's copy on that storage (its name or ID), not the plan's own repository |
-| `--snapshot ID` | `ls`, `cat`, `restore` | that snapshot; the newest unless set |
+| `--snapshot ID` | `ls`, `cat`, `restore` | that snapshot; the newest unless set ([when it lacks nothing](#a-restore), for a restore) |
 
 ### A backup, and the wait for it
 
@@ -276,6 +276,11 @@ in it. `--to` names the folder (a name, or its whole path inside one of `RESTORE
 it is `restore-<plan>-<date>-<time>` in the first of them. A folder that exists is refused, so a
 command never writes over a file. `--preview` says how much it would write and how much is free
 there.
+
+Without `--snapshot` it is the newest one. When the backup that made it
+[lacks something that older ones have](../guide/plans.md#when-a-disk-is-not-mounted), a disk or all of
+the files, the command stops there and says what is wrong: choose one with `--snapshot ID`, or
+`--snapshot latest` for the newest all the same.
 
 ### A file to standard output
 

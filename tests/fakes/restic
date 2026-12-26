@@ -428,6 +428,7 @@ def main():
             errors += 1
             message = f"parts of {name} not found in the repository index; storing the file again"
             wrong({"message_type": "error", "error": {"message": message}, "during": "archival", "item": name})
+        snap["summary"] = {"total_files_processed": files, "total_bytes_processed": size}
         data["snapshots"].append(snap)
         save(folder, data)
         out({"message_type": "status", "percent_done": 1, "total_files": files, "files_done": files, "total_bytes": size, "bytes_done": size})
@@ -450,7 +451,12 @@ def main():
         tags = opts.get("tag", [])
         found = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
         if "latest" in opts:
-            found = found[-int(opts["latest"][0]):]
+            # As restic does: the last ones of each machine and set of folders.
+            groups = {}
+            for one in found:
+                groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
+            last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
+            found = [one for one in found if one["id"] in last]
         out(found)
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use super::stands::{INCOMPLETE, Looked, stood};
+use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
     EXIT_OK, EXIT_WRONG_PASSWORD, Engine, FILE_ERRORS_LOGGED, FileErrors, HOOK_TIMEOUT, MISSING_NAMED, OpError, OpResult,
@@ -399,7 +399,8 @@ impl Engine {
         let (mut present, links, looked) = if copy.is_some() {
             (vec![".".to_string()], Vec::new(), None)
         } else {
-            self.look_at_sources(plan, stands).await?
+            let before = self.compared_with(op, plan, target).await;
+            self.look_at_sources(plan, stands, before).await?
         };
         let missing: Vec<String> = if copy.is_some() {
             Vec::new()
@@ -584,15 +585,16 @@ impl Engine {
         let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &json!(before).to_string())).await;
     }
 
-    /// The folders of a plan that are there, those among them that are links, and what they stand on.
-    async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>) -> OpResult<Sources> {
+    /// The folders of a plan that are there, those among them that are links, and what they stand on, beside
+    /// what a backup is compared with (before).
+    async fn look_at_sources(&self, plan: &Plan, stands: &BTreeMap<String, Stand>, before: Stood) -> OpResult<Sources> {
         let missing = incomplete(&plan.paths, &FileErrors::default());
         let (plan, roots, stands) = (plan.clone(), self.store.roots.backup.clone(), stands.clone());
-        let (disks, history) = (self.disks.get().cloned(), Arc::clone(&self.history));
+        let disks = self.disks.get().cloned();
         let look = move || {
             paths::check_sources(&plan.paths, &roots).map(|present| {
                 let links = paths::links_alone(&present);
-                let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, stood(&history, &plan.id)));
+                let looked = disks.map(|disks| Looked::at(&disks, &plan, &present, &stands, before));
                 (present, links, looked)
             })
         };
