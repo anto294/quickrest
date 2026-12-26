@@ -2,12 +2,14 @@
 
 use super::{
     App, Arc, BACKUP, Bytes, COMMAND, FORGET, HEADER_REAUTH, HashMap, HeaderMap, ID, IntoResponse, Json, Parts, Path,
-    Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error, error_with,
-    history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
+    RECOVERY, Response, SOURCE_AUDIT, State, StatusCode, StoreError, Value, append_only, blocking, dashboard, error,
+    error_with, history, json, next_run, paths, read_json, restic_error, store_error, submit, test_and_record,
 };
 use crate::config::{clean_path, within};
 use crate::consts::SOURCE_SCHEDULER;
 use crate::ground::{self, Ground, Shared};
+use crate::held::Files;
+use crate::restoring;
 
 /// The folders of a plan whose disks are looked for, at most: those a plan may have.
 const GROUND_FOLDERS: usize = 100;
@@ -27,7 +29,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// and filters alone are read (checked as a saved plan's are), nothing is saved and no
 /// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
 /// others, bytes}], missing: the folders that are not there, links: [{path, to}], those that are
-/// links and would be backed up as such, with where they lead (paths::links_alone), errors,
+/// links and would be backed up as such, with where they lead (paths::links_alone), repositories:
+/// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), errors,
 /// unreadable: [{item, error}], truncated}. A folder that is in another one of the plan says so
 /// (inside) and is not counted twice in the total.
 ///
@@ -69,6 +72,16 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         return error(409, "dry_run_busy");
     };
     let mut args = sources.filter_args();
+    // Its own repository is left out, as by its backups; a new plan has none yet.
+    let files = Files {
+        id: data["id"].as_str().unwrap_or_default().to_string(),
+        folders: present.clone(),
+        excludes: sources.excludes.clone(),
+        iexcludes: sources.iexcludes.clone(),
+    };
+    let held = parts.engine.repositories_in(files).await;
+    let left_out = held.iter().filter(|held| held.left_out);
+    args.extend(left_out.map(|held| format!("--exclude={}", restoring::literal(&held.path))));
     args.extend(
         apart
             .iter()
@@ -98,6 +111,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "folders": scan.folders,
         "missing": missing,
         "links": links_told(&links),
+        "repositories": held,
         "errors": scan.errors,
         "unreadable": scan.unreadable,
         "truncated": scan.truncated,
@@ -273,6 +287,9 @@ async fn links_now(parts: &Arc<Parts>, paths: &[String]) -> Vec<(String, String)
 pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: &crate::config::Config) -> Value {
     let old = before.plan(&plan.id);
     parts.engine.accept_stands(&plan.id).await;
+    if old.is_some_and(|old| old.sources() != plan.sources()) {
+        parts.engine.other_files(&plan.id).await;
+    }
     if old.map(|p| &p.schedule) != Some(&plan.schedule) {
         let (history, id, old) = (Arc::clone(&parts.history), plan.id.clone(), old.cloned());
         // A wall clock in seconds fits an i64.
@@ -286,6 +303,7 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
     }
     // A plan back to folders of this machine needs its local copy no more.
     parts.engine.tidy_copies(None).await;
+    let elsewhere = |id: &str, url: &str| before.repo(id).map(|r| r.url.as_str()) != Some(url);
     let repos: Vec<(String, String)> = parts
         .store
         .config()
@@ -299,10 +317,34 @@ pub async fn plan_saved(parts: &Arc<Parts>, plan: &crate::config::Plan, before: 
         .engine
         .drop_snapshot_lists(repos.iter().map(|(id, _)| id.clone()).collect())
         .await;
+    // Nor does what a check or a restore test found in the other one say anything of it.
+    let moved: Vec<String> = repos
+        .iter()
+        .filter(|(id, url)| before.repo(id).is_some() && elsewhere(id, url))
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !moved.is_empty() {
+        let history = Arc::clone(&parts.history);
+        let forget = move || {
+            moved
+                .iter()
+                .try_for_each(|id| dashboard::repository_moved(&history, id, history::now()))
+        };
+        if !matches!(blocking(forget).await, Ok(Ok(()))) {
+            parts
+                .logs
+                .add(SOURCE_SCHEDULER, "Cannot record that a repository is in another place");
+        }
+    }
     // All at the same time: servers that do not answer are waited for once, not one by one.
+    let known = |id: &str| before.repo(id).is_some();
     let tests = repos.into_iter().map(|(repo_id, url)| async move {
-        let init = before.repo(&repo_id).map(|r| &r.url) != Some(&url);
-        let tested = test_and_record(parts, &repo_id, init).await;
+        let tested = test_and_record(parts, &repo_id, elsewhere(&repo_id, &url)).await;
+        // One that was there already, where the plan is now: the recovery key kept is of the other. (One
+        // that was made now has asked for its own.)
+        if known(&repo_id) && elsewhere(&repo_id, &url) && tested["state"] == "ok" {
+            let _ = parts.engine.submit(RECOVERY, &repo_id, None, "auto", Value::Null).await;
+        }
         (repo_id, tested)
     });
     Value::Object(futures_util::future::join_all(tests).await.into_iter().collect())

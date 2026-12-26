@@ -5,6 +5,9 @@ services:
   quickrest:
     image: ghcr.io/anto294/quickrest:latest
     container_name: quickrest
+    # The name of the machine in the snapshots. Without it each new container, so each update of the
+    # image, has a name of its own.
+    hostname: quickrest
     restart: unless-stopped
     ports:
       # On every address of the machine. For one only (the LAN's, or 127.0.0.1 behind a

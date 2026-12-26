@@ -293,7 +293,7 @@ function boardPlan(id) {
   return ((STATE.board && STATE.board.plans) || []).find((p) => p.id === id) || {};
 }
 
-// The status's entry of a plan (last, last good, next, verified).
+// The status's entry of a plan (last, last good, next, verified, doubts).
 function statusPlan(id) {
   return ((STATE.status && STATE.status.plans) || []).find((p) => p.id === id) || {};
 }

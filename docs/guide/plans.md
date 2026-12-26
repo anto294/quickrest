@@ -108,6 +108,11 @@ backed up as that link and nothing else. The page says so as it [counts](#dry-ru
 and **Back up that folder** puts the folder it leads to in its place; each backup of a plan saved so
 ends with a warning.
 
+**After the first backup only what changed is read**: the files that are new, or that have another size
+or other times than at the backup before. Each snapshot has all of them all the same, and is restored
+by itself. Of a FAT or an exFAT, as most cards and USB disks are, the size and the time of the last write
+decide, when all the folders of the plan are on such disks: they keep nothing more of a file.
+
 ### Containers
 
 **Containers** lists those of this machine, Docker's and Podman's, project by project. Tick one, or
@@ -255,6 +260,17 @@ groups that have only some of their disks in common, the files of a database.
 **No mark means that nothing in common was found, not that the two are apart for sure**: in a
 virtual machine two disks may be files on the same one, and QuickRest does not see under them.
 
+### When the repositories are among the folders
+
+With `/srv` in a plan and its storage in `/srv/quickrest/repositories`, where the packages put them, the
+plan's own repository is among its folders. It is left out by itself: each backup would hold what the one
+before it wrote, all the data once more every night. So is the repository of a plan that in turn backs up
+this one's. The plan's page and the log of each backup say it.
+
+The repositories of **other** plans there are backed up like any other file: somebody may take them off
+this machine so. The count under the folders names those plans, and **Leave them out** adds their
+repositories to what is left out.
+
 ## When
 
 The schedule picker: Off (manual only), Every day, Every week, Every month, Custom, or a cron
@@ -318,6 +334,10 @@ reads `/etc/fstab`:
   that is on another disk than before, with fewer than half of the files;
 - a plan that had files and has none, wherever its folders are, is backed up with a warning too:
   emptied by a mistake, or by an exclusion that takes all;
+- where QuickRest remembers nothing, as on a new machine where the
+  [configuration was brought back](../admin/keys-and-recovery.md#bring-a-configuration-back), the
+  repository says how many files the last backup had, of the plan or of the same folders: one with fewer
+  than half of them is a warning, each time, until the files are back;
 - in each of these cases the retention removes nothing, not even with **Apply the retention now** or in
   a [maintenance with a login](storages.md#append-only-storages-ransomware-protection). For a folder that
   is not there, it waits as long as an older backup has it;
@@ -327,14 +347,15 @@ reads `/etc/fstab`:
 
 When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
 few, or none, because you want it so, open the plan and save it; from a terminal, any change of it
-with `quickrest change-plan` does.
+with `quickrest change-plan` does, and so does any change in its file for a plan of the
+[configuration as code](../admin/config-as-code.md).
 
 ### Runs and restarts
 
 | Option | Default | Meaning |
 |---|---|---|
 | Resume after a restart | on | a backup stopped by a restart of QuickRest starts again first; what was uploaded is not uploaded again |
-| Make up a missed run | on | a run missed while QuickRest was stopped, or the machine suspended, is made at the next start or when it wakes, within a day |
+| Make up a missed run | on | a run missed while QuickRest was stopped, or the machine suspended, is made at the next start or when it wakes: the backup, and the prune, the check and the restore test too |
 | Random start delay | none | each scheduled run waits a random time up to this (at most 120 minutes), so plans set for the same minute do not all start at once |
 | Low priority | off | the backup gives way to other programs for the processors and the disks (niceness 19, which also lowers its disk priority) |
 
@@ -370,7 +391,8 @@ notified, and the [report](monitoring.md#compliance-report) counts it.
 copies). Each copy is a repository of its own, with the global key or a key of its own. The
 plan's retention applies to each copy too, and pinned snapshots stay pinned in them. When the
 retention of the plan's own repository fails, the copies are made all the same; the operation
-then ends as failed, with the retention's error.
+then ends as failed, with the retention's error. When the storage of the plan's own repository is lost, a
+copy [takes its place](../admin/troubleshooting.md#a-storage-that-is-lost).
 
 Over the copies, three marks fill as you choose:
 
@@ -422,7 +444,8 @@ repositories, without typing "restic": QuickRest adds the repository, its passwo
 - Commands that only read run at once: `snapshots`, `ls`, `find`, `diff`, `stats`, `check`,
   `list`, `cat config`, `cat snapshot`, `key list`, `version`, and `unlock` (stale locks only).
 - Commands that change the repository ask for the password (and the one-time code) each time,
-  and are audited: `tag`, `forget`, `prune`, `repair index`, `repair snapshots`. With delayed
+  and are audited: `tag`, `forget`, `prune`, `repair index`, `repair packs`, `repair snapshots`
+  ([when they are needed](../admin/troubleshooting.md#a-damaged-repository)). With delayed
   deletions on, the console cannot delete snapshots.
 - Every command is an operation in Activity, with the last 400 lines of its output.
 
@@ -449,7 +472,8 @@ program, or by a QuickRest that is gone, can become a plan:
    plan's own key (added to the recovery kit), and the folders and filters of its newest
    snapshot that `BACKUP_ROOTS` allows.
 
-Nothing in the repository changes until the plan's first backup. **The snapshots that were
+Nothing in the repository changes until the plan's first backup, after which it also gets a
+[recovery key](../admin/keys-and-recovery.md#recovery-kit). **The snapshots that were
 there are not the plan's**: its retention leaves them alone, so a short retention never
 removes years of history. To let the retention count them, use **Make them the plan's** on
 the plan's page (admin, password again; not on append-only storages nor with

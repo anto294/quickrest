@@ -25,6 +25,10 @@ const DEEPEST: usize = 12;
 const SHARES: [&str; 5] = ["nfs", "nfs4", "cifs", "smb3", "fuse.sshfs"];
 /// The filesystem of an automount: what it is for is mounted when something looks into it.
 const WAITS: &str = "autofs";
+/// The filesystems that keep no number of their files, nor when something other than what is in them
+/// changed. Linux makes both up when it reads a file from the disk: at each mount, and again once it has
+/// forgotten the file, they are others.
+const UNNUMBERED: [&str; 3] = ["vfat", "msdos", "exfat"];
 
 // ---------------------------
 //   Ground
@@ -229,6 +233,21 @@ pub fn stands(paths: &Paths, folder: &Path) -> Option<Stand> {
         source: mount.source,
         uuid: uuid.unwrap_or_default(),
     })
+}
+
+// ---------------------------
+//   unnumbered
+// ---------------------------
+/// Whether all that folder holds is on filesystems that do not number their files (UNNUMBERED): the one it
+/// is on, and those mounted inside it.
+pub fn unnumbered(paths: &Paths, folder: &Path) -> bool {
+    let table = read(&paths.mountinfo);
+    let numbered = |mount: &Mount| !UNNUMBERED.contains(&mount.fs_type.as_str());
+    let Some(own) = holding(mounts(&table), folder).filter(|own| !numbered(own)) else {
+        return false;
+    };
+    let inside = |mount: &Mount| mount.point != own.point && Path::new(&mount.point).starts_with(folder);
+    !mounts(&table).iter().any(|mount| inside(mount) && numbered(mount))
 }
 
 // ---------------------------
@@ -657,6 +676,51 @@ mod tests {
         assert!(!stand("/", "/dev/sda1", "").is(&usb));
         assert!(!stand("/mnt/usb", "/dev/sdc1", "").is(&stand("/mnt/usb", "/dev/sdb1", "")));
         assert!(stand("/", "/dev/sdb2", "").is(&stand("/", "/dev/sda2", "")));
+    }
+
+    /// Which folders hold nothing but files without a number of their own: those of a FAT or an exFAT, and
+    /// not one that has something else mounted inside, or that only an automount waits at.
+    #[test]
+    fn what_does_not_number_its_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = paths_in(dir.path());
+        let lines = [
+            ("/", "ext4"),
+            ("/boot/efi", "vfat"),
+            ("/media/card", "autofs"),
+            ("/media/card", "exfat"),
+            ("/media/old", "msdos"),
+            ("/media/old/more", "vfat"),
+            ("/media/disk", "exfat"),
+            ("/media/disk/docs", "ext4"),
+            ("/media/windows", "fuseblk"),
+            ("/media/later", "autofs"),
+        ];
+        let line = |(point, kind): &(&str, &str)| format!("30 1 8:1 / {point} rw - {kind} /dev/x rw\n");
+        std::fs::write(&paths.mountinfo, lines.iter().map(line).collect::<String>()).unwrap();
+        let is = |folder: &str| unnumbered(&paths, Path::new(folder));
+        for folder in [
+            "/media/card",
+            "/media/card/photos",
+            "/media/old",
+            "/boot/efi",
+            "/media/disk/films",
+        ] {
+            assert!(is(folder), "{folder}");
+        }
+        for folder in [
+            "/",
+            "/media",
+            "/media/cards",
+            "/media/disk",
+            "/media/disk/docs",
+            "/media/windows",
+            "/media/later",
+        ] {
+            assert!(!is(folder), "{folder}");
+        }
+        std::fs::write(&paths.mountinfo, "").unwrap();
+        assert!(!is("/media/card"), "nobody can tell");
     }
 
     /// Where a filesystem begins: by the device of each folder, and of a share by its mount alone.

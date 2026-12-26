@@ -34,6 +34,7 @@ function countRequest(draft) {
   const chosen = whole ? [] : presetsOf(draft);
   const apart = new Set(EXCLUDE_PRESETS.filter(([key]) => chosen.includes(key)).flatMap(([, patterns]) => patterns));
   const request = {
+    id: draft.id,
     paths: draft.paths,
     excludes: draft.excludes.filter((pattern) => !apart.has(pattern)),
     iexcludes: draft.iexcludes,
@@ -42,6 +43,18 @@ function countRequest(draft) {
     one_file_system: draft.one_file_system,
   };
   return whole ? request : { ...request, apart: Object.fromEntries(EXCLUDE_PRESETS) };
+}
+
+// The repositories of this machine among the folders of a plan: its own, which its backups leave out, and
+// those of other plans, which they take once more unless one leaves them out (onleave).
+function repositoriesTold(repos, onleave = null) {
+  const own = repos.filter((repo) => repo.left_out).map((repo) => repo.path);
+  const others = repos.filter((repo) => !repo.left_out);
+  const names = [...new Set(others.map((repo) => planName(repo.plan)))].join(", ");
+  return [
+    own.length ? el("p", { class: "muted small", text: t("held.own", { paths: own.join(", ") }) }) : null,
+    others.length ? banner("info", t("held.others", { names }), onleave ? button(t("held.leave_out"), () => onleave(others.map((repo) => repo.path)), "secondary small") : null) : null,
+  ];
 }
 
 // What is left of a folder counted once the presets chosen are left out: { files, bytes }.
@@ -76,11 +89,12 @@ function countTotal(data, chosen) {
 // opening a plan to change something else must not walk its folders. onchange runs when an
 // answer comes, onproblems(answer) with one that says what is wrong with a field.
 //
-// onfollow(path, to) puts what a link leads to in the place of the link, as the person asked.
+// onfollow(path, to) puts what a link leads to in the place of the link, as the person asked;
+// onleave(paths) leaves these folders out.
 //
 // update() follows the draft; size(preset) is how much of the folders a preset matches, in
 // bytes (null: not known); bytes() what a backup would take (0: not known), total() in words.
-function folderCount(draft, auto, onchange, onproblems, onfollow) {
+function folderCount(draft, auto, onchange, onproblems, onfollow, onleave) {
   const node = el("div", { class: "folder-count", "aria-live": "polite" });
   // The answer there is and what it was asked for ("": nothing to count, null: not looked at
   // yet); the count that runs, if one does.
@@ -117,6 +131,7 @@ function folderCount(draft, auto, onchange, onproblems, onfollow) {
       data.truncated ? banner("warning", t("dry_run.cut")) : null,
       data.missing.length ? banner("warning", t("dry_run.missing", { paths: data.missing.join(", ") })) : null,
       (data.links || []).map(({ path, to }) => banner("warning", t("dry_run.link", { path, to }), button(t("dry_run.follow"), () => onfollow(path, to), "secondary small"))),
+      repositoriesTold(data.repositories || [], onleave),
       data.errors ? banner("warning", t("dry_run.unreadable", { count: data.errors, n: number(data.errors) })) : null,
       data.errors ? el("ul", { class: "mono small muted" }, data.unreadable.map((item) => el("li", { text: `${item.item}: ${item.error}` }))) : null,
     ].flat().filter(Boolean);

@@ -472,6 +472,11 @@ function whatPart(draft, ctx) {
     draft.paths = [...new Set(draft.paths.map((other) => (other.replace(/\/+$/, "") === path ? to : other)))];
     synced();
   };
+  // Folders left out as they are, once each.
+  node.leaveOut = (paths) => {
+    draft.excludes = [...new Set([...draft.excludes, ...paths.map(globEscape)])];
+    synced();
+  };
   return node;
 }
 

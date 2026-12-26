@@ -88,15 +88,93 @@ Other common cases:
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
+| The history of the operations was damaged | `history.db` could not be read, as after a power cut or on a disk that is failing. QuickRest keeps it as `history.db.broken` and goes on with a new one: what is lost is the list of what ran, never a backup. Look at the health of that disk (`smartctl -a /dev/sda`), and at the plans once each has run |
 | Already queued or running | the same run is waiting or running: see Activity |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | This install cannot run a dump inside a Podman container | open Podman's socket: `sudo systemctl enable --now podman.socket` ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |
 | A plan's containers keep something that no plan backs up, or are gone | the plan's page and `quickrest containers` say what: back it up too, or leave it out by name ([how](../guide/plans.md#containers)) |
 | Backups from snapshots are not available | the service needs a drop-in ([how](../guide/databases-snapshots-hooks.md#allow-it)) |
 | The storage is append-only: nothing is deleted from here | intended: use **Maintenance with a login…** |
+| There is no repository at this address | its disk is not mounted, or its folder was emptied: mount it and test the plan again. If it is lost, [let a copy take its place](#a-storage-that-is-lost) |
+| The check found errors in the repository | [check it again, then repair it](#a-damaged-repository) |
+| The repository had lost parts of some files, and they were stored again | what a repair took away, or a lost index: the backup is whole. [Check the repository](#a-damaged-repository) for what else is missing |
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
-| A plan is late | its last scheduled run did not happen: QuickRest was stopped (missed runs are made within a day), the plan waited behind limits, or its disk was away |
+| A plan is late | its last scheduled run did not happen: QuickRest was stopped (a missed run is made when it starts again, with **Make up a missed run** on), the plan waited behind limits, or its disk was away |
+
+### A damaged repository
+
+A disk that fails, a server that loses files or a cable may damage what is in a storage. A backup does
+not see it: it does not read again what is there. The checks and the
+[restore tests](../guide/restore.md#restore-tests) do. When one of them finds something wrong the plan is
+**Errors found**, and the dashboard is red until the same goes well. The backups go on meanwhile: what
+they add is whole, and what is damaged stays so.
+
+1. **Check it again**, with **Check now** on the plan's page (Repositories) or `sudo quickrest check
+   PLAN`. A storage that stops answering in the middle of a check looks the same as a damaged one, and
+   a repair would then take away good data with the bad. Only errors that stay are damage.
+2. **Look at what is under it**, before anything else is written there: the disk
+   (`sudo smartctl -a /dev/sdX`), its cable, the server. If the disk is failing, first copy the whole
+   storage to another one, and give the storage its new address.
+3. **Read the whole of it once**, to know all that is wrong: `check --read-data` in the
+   [restic console](../guide/plans.md#restic-console), or `sudo quickrest restic PLAN check --read-data`.
+   It takes as long as downloading the repository.
+4. **Repair it**, in the console or as below. The log of the check names the packs that are damaged:
+
+   ```bash
+   # Files that are gone, or an index that is damaged:
+   sudo quickrest restic PLAN repair index
+   # Packs that the log names: what can still be read of them is kept.
+   sudo quickrest restic PLAN repair packs ID...
+   ```
+
+5. **Back up the plan.** The files that are still on this machine are stored again, and the older
+   snapshots that had them are whole again too. The backup ends with a warning that counts them.
+6. **Check it again.** What is still missing is of files that are only in older snapshots:
+
+   ```bash
+   sudo quickrest restic PLAN repair snapshots --forget
+   ```
+
+   writes those snapshots again without the parts that are lost: a file of them may then be shorter, or
+   empty, and the log names each one. A check after it goes well.
+
+A plan with a [copy](../guide/plans.md#where-storage-folder-key) has the same snapshots there: restore
+from the copy what is lost here, before the last step. An
+[append-only storage](safeguards.md#append-only-storages) refuses a repair from QuickRest: it is made on
+its server, with restic.
+
+### A storage that is lost
+
+A disk that died or a server that is gone takes what was only there. A plan with a
+[copy](../guide/plans.md#copies-3-2-1) on another storage still has every snapshot in it, and restores
+from it at once: choose the copy over the list of the snapshots, or
+`sudo quickrest restore PLAN PATH --copy STORAGE`.
+
+To go on, put a new disk in the place of the old one, or add another storage, and **let the copy take
+the place of the repository**. Do not create the repository again, empty: it would have none of the
+snapshots, and the next backup would send every large file to the copy once more, beside the one it has,
+since a new repository cuts the files in other pieces.
+
+```bash
+# Cloud has the copy of the plan Documents, and Disk is the new storage, empty.
+sudo quickrest change-plan Documents storage=Cloud replicas=Disk
+sudo quickrest backup Documents
+# Now both have everything, and may change places again:
+sudo quickrest change-plan Documents storage=Disk replicas=Cloud
+```
+
+In the page: **Edit → Where**, choose the storage and the folder of the copy for the plan, remove that
+copy, **Add a copy** on the new storage and save, then **Run it**. The backup reads only what changed, and
+the copy that follows brings every snapshot to the new storage.
+
+- A copy in a folder that is not named as the plan's is written with it: `storage=Cloud path=copies/docs
+  replicas=Disk:Documents`.
+- The two need the same key. If the copy has one of its own, give it the global one first:
+  `sudo quickrest change-key Documents --copy Cloud --global --yes`.
+
+Without a copy the snapshots are gone. The files on this machine are not: **Create the repository**, on
+the plan's page, begins again from zero.
 
 ## Configuration as code
 
@@ -117,7 +195,7 @@ A file or secret file that is not root's, or that others may write, is refused. 
 | The test fails with an address on this machine | notifications may not go to loopback (`localhost`, `127.0.0.1`): use the machine's LAN address or name |
 | Email: refused | the port and encryption must match (465 with TLS, 587 with STARTTLS); STARTTLS is required, never skipped |
 | Telegram: no chat | write to the bot first, or add it to the group; the chat of a group starts with `-100` |
-| Nothing arrives | **Notify** may be set to Never; the log (source Notifications) names failures. One that could not be sent is tried again for a day |
+| Nothing arrives | **Notify** may be set to Never; the dashboard and `quickrest status` say since when none has gone through, and why; the log (source Notifications) names each. One that could not be sent is tried again for a day |
 
 ## Updates
 

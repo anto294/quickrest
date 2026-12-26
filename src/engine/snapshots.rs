@@ -7,6 +7,18 @@ use super::{
     snapshot_id,
 };
 
+// ---------------------------
+//   ids_in
+// ---------------------------
+/// The IDs of the snapshots that restic forget (with --json) says to "keep" or to "remove", of every group.
+fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
+    let groups: Value = serde_json::from_slice(stdout).unwrap_or(Value::Null);
+    let groups = groups.as_array().into_iter().flatten();
+    let snapshots = groups.filter_map(|group| group.get(what).and_then(Value::as_array)).flatten();
+    let ids = snapshots.filter_map(|snapshot| snapshot.get("id").and_then(Value::as_str));
+    ids.map(str::to_string).collect()
+}
+
 impl Engine {
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
     /// With deletions that wait (or some written down before), delayed_forget does it.
@@ -43,6 +55,31 @@ impl Engine {
         Ok(removed)
     }
 
+    /// The IDs of the plan's snapshots that its retention keeps in a repository, asked without changing or
+    /// locking anything there: the one just made is among them.
+    pub(super) async fn kept_by_retention(&self, op: &Operation, plan: &Plan, target: &Target) -> OpResult<Vec<String>> {
+        let mut args = vec![
+            "forget".to_string(),
+            "--json".into(),
+            "--dry-run".into(),
+            "--no-lock".into(),
+            format!("--tag={}", plan.tag()),
+            "--group-by=".into(),
+            format!("--keep-tag={PIN_TAG}"),
+        ];
+        args.extend(plan.retention.args());
+        let outcome = self.restic.run(target, &args, None, None, None, true, &op.cancel).await?;
+        if outcome.exit_code != EXIT_OK {
+            return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
+        }
+        let kept = ids_in(&outcome.stdout, "keep");
+        // None would be every one of them for a copy.
+        if kept.is_empty() {
+            return Err(OpError::failed("no_snapshot", "the retention keeps nothing"));
+        }
+        Ok(kept)
+    }
+
     /// The retention when deletions wait: what restic would remove (a dry run) is written
     /// down, due delay hours from now; only what waited its time, and was not kept, is
     /// forgotten. How many were removed; the summary says how many wait.
@@ -68,16 +105,7 @@ impl Engine {
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::failed(&outcome.code("forget_failed"), &outcome.error_text()));
         }
-        let groups: Value = serde_json::from_slice(&outcome.stdout).unwrap_or(Value::Null);
-        let remove: Vec<String> = groups
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|g| g.get("remove").and_then(Value::as_array))
-            .flatten()
-            .filter_map(|s| s.get("id").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
+        let remove = ids_in(&outcome.stdout, "remove");
         let now = now_seconds();
         let marked = self
             .deletions

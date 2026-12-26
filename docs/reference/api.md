@@ -96,7 +96,7 @@ their repositories' snapshots and operations, and nothing else.
 |---|---|---|
 | `GET /healthz` | none | `ok` |
 | `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
-| `GET /api/v1/status` | V | version, operations running and queued, problems to look at |
+| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found), and `lacks`: its last backup has less than the older ones ([what](../guide/plans.md#when-a-disk-is-not-mounted)); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
 | `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
 | `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |
@@ -128,7 +128,7 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one |
+| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one. Of a plan, `repositories` (`[{"path", "plan", "left_out"}]`) are those of this machine among its folders: its backups leave out its own, and that of a plan that backs up its own |
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
@@ -197,7 +197,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 |---|---|---|
 | `POST /api/v1/plans` | A | create a plan: `{"plan", "tested", "links"}`, with the test of each of its repositories, and its folders that are links, as a dry run tells them |
 | `PUT /api/v1/plans/{plan}`, `DELETE` | A | change (P when it keeps fewer snapshots), delete it (its backups stay) |
-| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
+| `POST /api/v1/plans/dry-run` | A | count what a backup of a draft would take, folder by folder (one that is in another folder of the draft says so, `inside`, and is counted once in the total); `missing` are the folders that are not there, and `links` (`[{"path", "to"}]`) those that are links, of which a backup would have the link alone; `repositories` (`[{"path", "plan", "left_out"}]`) those of this machine that are among the folders: the draft's own is left out, with its `id`; with `apart: {"name": ["pattern", …]}` (up to 8 names) nothing more is left out, and each folder also says how much of it those patterns match: `apart: [{names, files, bytes}]`, a file that several names match being in the one line that has them all |
 | `POST /api/v1/plans/same-disk` | A | what the files of a draft have in common with each storage, and would take both away: `{"paths": ["/data/docs", …]}`, or `{"source": "<storage>"}` for those of a storage. The answer is `{"offsite", "storages": {"<storage>": {"same", "folders", "unknown"}}}`: `same` is `disk`, `disks` (a RAID, a pool), `server`, `storage` (the source itself), `none` or `unknown` (nobody can tell); `folders` are those of `paths` that make it so, `unknown` those of which nobody can tell; `offsite` says whether all the files are off this machine. Nothing is read of the folders. While another one is being told, or when a share does not answer in 5 seconds, `storages` is empty |
 | `POST /api/v1/plans/{plan}/run` | O | back up now |
 | `POST /api/v1/plans/{plan}/forget` | O | apply the retention now; 409 `retention_waits` while the last backup [lacks something that older ones may have](../guide/plans.md#when-a-disk-is-not-mounted) |
@@ -223,7 +223,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/diff?from=&to=` | R | compare two snapshots |
 | `GET /api/v1/repos/{repo}/download?snapshot=&path=&archive=` | R | a file, or a folder as `zip` or `tar`; each one is in the audit log |
 | `POST /api/v1/repos/{repo}/restore` | R, P when it writes over files | restore `paths` (1–100) of `snapshot`. `into`: `"new"` (the default; with `root`, `name`), `"folder"` (with `folder`, inside `RESTORE_INPLACE_ROOTS`) or `"in_place"`. `existing`: `keep` (the default), `newer`, `replace`, or `rollback` (in place only). `full_paths` (default `true`): `false` restores entries of one folder by name. In place: `backup_first`, and `keep_current` for one file. 409 `restore_unmounted` where [the disk is not mounted](../guide/restore.md#when-the-disk-is-not-mounted), here and in the preview, unless `without_disk` is `true` |
-| `POST /api/v1/repos/{repo}/restore/preview` | R | what that restore would do, nothing written: `{"add", "replace", "delete", "same", "bytes", "free", "changes": [{"action", "path"}], "truncated", "partial", "spared"}`; `spared` lists the folders a rollback keeps though the snapshot does not hold them, since they hold files the plan leaves out (the operation's summary has the same list). One at a time (`409 preview_busy`), 90 seconds at most |
+| `POST /api/v1/repos/{repo}/restore/preview` | R | what that restore would do, nothing written: `{"add", "replace", "delete", "same", "bytes", "free", "changes": [{"action", "path"}], "truncated", "partial", "spared", "untouched"}`; `spared` lists the folders a rollback keeps though the snapshot does not hold them, since they hold files the plan leaves out (the operation's summary has the same list). One at a time (`409 preview_busy`), 90 seconds at most |
 | `GET /api/v1/restore/folders?path=` | R | the folders inside one of `RESTORE_INPLACE_ROOTS` (without `path`: the roots) |
 
 ### Operations and deletions

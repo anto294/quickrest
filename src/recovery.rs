@@ -265,14 +265,42 @@ pub fn unseal_as(kind: &Seal, raw: &[u8], secret: &str) -> Result<Value, SealErr
 // ---------------------------
 //   fingerprint
 // ---------------------------
-/// The SHA-256 of a kit's or bundle's content (without its fingerprint and date), in hex.
+/// The SHA-256 of a kit's or bundle's content, in hex: without its fingerprint and date, nor the name of
+/// the machine, which opens nothing and is another one at each update of a container.
 pub fn fingerprint(kit: &Value) -> String {
-    let mut content = kit.clone();
+    hashed(kit, &["fingerprint", "created", "host"])
+}
+
+/// The SHA-256 of a document without some of its fields, in hex.
+fn hashed(document: &Value, without: &[&str]) -> String {
+    let mut content = document.clone();
     if let Some(object) = content.as_object_mut() {
-        object.remove("fingerprint");
-        object.remove("created");
+        for field in without {
+            object.remove(*field);
+        }
     }
     hex::encode(Sha256::digest(content.to_string().as_bytes()))
+}
+
+// ---------------------------
+//   opens
+// ---------------------------
+/// The meta key, before the ID of a repository, of what its recovery key was seen to open (opens).
+pub const OPENS: &str = "recovery_opens:";
+
+/// What is kept of a recovery key that was seen to open the repository at a place: the SHA-256 of both, in
+/// hex. Another place has another repository, which it does not open.
+pub fn opens(url: &str, key: &str) -> String {
+    hashed(&json!({"url": url, "recovery_key": key}), &[])
+}
+
+// ---------------------------
+//   is_of
+// ---------------------------
+/// Whether a fingerprint is that of a kit: also as it was made up to version 0.3.12, with the name of the
+/// machine, so that a kit saved then is not asked for again.
+pub fn is_of(given: &str, kit: &Value) -> bool {
+    kit["fingerprint"] == given || hashed(kit, &["fingerprint", "created"]) == given
 }
 
 // ---------------------------
@@ -284,7 +312,7 @@ pub fn state(config: &Config, vault: &Vault, host: &str) -> Value {
     let saved = vault.kit_saved();
     let state = if saved.is_empty() {
         "unsaved"
-    } else if kit(config, vault, host)["fingerprint"] == saved {
+    } else if is_of(saved, &kit(config, vault, host)) {
         "saved"
     } else {
         "outdated"
@@ -364,6 +392,9 @@ mod tests {
             json!({"name": "Own", "own_key": true, "password": "own-key-123456"}),
         )
         .await;
+        for repo in [&plan.id, &own.id] {
+            store.set_recovery_key(repo, "").await.unwrap();
+        }
         let (config, vault) = (store.config(), store.vault());
         let made = kit(&config, &vault, "h");
         assert_eq!(made["format"], KIT_FORMAT);
@@ -391,6 +422,13 @@ mod tests {
         // Saved, then a recovery key is added: out of date.
         store.set_kit_saved(made["fingerprint"].as_str().unwrap()).await.unwrap();
         assert_eq!(state(&store.config(), &store.vault(), "h")["state"], "saved");
+        // On a machine of another name it is the same kit; and so is one saved by a version that counted
+        // the name, while that is the same.
+        assert_eq!(state(&store.config(), &store.vault(), "3f2a9c81d0be")["state"], "saved");
+        let whole = kit(&store.config(), &store.vault(), "h");
+        let older = hashed(&whole, &["fingerprint", "created"]);
+        assert!(older != whole["fingerprint"] && is_of(&older, &whole));
+        assert!(!is_of(&older, &kit(&store.config(), &store.vault(), "other")) && !is_of("", &whole));
         store.set_recovery_key(&plan.id, "recovery-key-1").await.unwrap();
         let after = state(&store.config(), &store.vault(), "h");
         assert_eq!(after["state"], "outdated");

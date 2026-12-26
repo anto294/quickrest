@@ -8,9 +8,10 @@ use super::{
     Operation, PRUNE, Plan, RETENTION_WAITS, Redactor, Repo, Running, SAME_KEYS, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RESTIC,
     SPACE_EVERY, SUCCESS, Signal, SubmitError, Target, VERIFY, VERIFY_FILES, VERIFY_MAX_SIZE, VERIFY_PART, Value, WAKE_FRESH,
     WARNING, config, config_mark, history, json, keys, lock, maintenance_target, new_session, notify, paths, pick,
-    progress_of, prune_args, random, unchanged_source_hash,
+    progress_of, prune_args, random, recovery, unchanged_source_hash,
 };
 use crate::restoring::{self, Request};
+use crate::storage::PACKS_PREFIX;
 use std::io::Write as _;
 use tokio::io::AsyncRead;
 
@@ -163,7 +164,9 @@ impl Engine {
 
     /// A command of the restic console on a repository, alone on it. The words are checked
     /// again here, whoever queued them. Its output goes to the operation's log only (the
-    /// last LOG_LINES lines), not to QuickRest's log: a listing can be long.
+    /// last LOG_LINES lines), not to QuickRest's log: a listing can be long. One that writes packs
+    /// where it runs has a folder of its own, that goes with it: what could be read of them is in
+    /// the repository again by then.
     pub(super) async fn command(&self, op: &Operation) -> OpResult<()> {
         let words: Vec<String> = lock(&op.params)
             .get("args")
@@ -190,10 +193,21 @@ impl Engine {
         self.start(op);
         self.log(op, &format!("$ restic {}", args.join(" ")), SOURCE_RESTIC);
         let mut on_text = |text: &str| lock(&op.state).push_log(text, true);
-        let outcome = self
-            .restic
-            .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
-            .await?;
+        let outcome = if crate::console::writes_packs(&args) {
+            let failed = |err: std::io::Error| OpError::failed("save_failed", &err.to_string());
+            std::fs::create_dir_all(&self.tmp_dir).map_err(failed)?;
+            let packs = tempfile::Builder::new()
+                .prefix(PACKS_PREFIX)
+                .tempdir_in(&self.tmp_dir)
+                .map_err(failed)?;
+            self.restic
+                .run_in(packs.path(), &target, &args, None, Some(&mut on_text), &op.cancel)
+                .await?
+        } else {
+            self.restic
+                .run(&target, &args, None, Some(&mut on_text), None, false, &op.cancel)
+                .await?
+        };
         if outcome.exit_code != EXIT_OK {
             return Err(OpError::Failed {
                 code: outcome.code("restic_failed"),
@@ -401,7 +415,8 @@ impl Engine {
     /// The runs of restic a restore needs (restoring::runs, off the async threads).
     async fn restore_plan(&self, request: &Request, plan: Option<&Plan>, make: bool) -> OpResult<Vec<restoring::Run>> {
         let (request, plan, roots) = (request.clone(), plan.cloned(), self.store.roots.clone());
-        let runs = tokio::task::spawn_blocking(move || restoring::runs(&request, plan.as_ref(), &roots, make))
+        let held = self.in_use().await?;
+        let runs = tokio::task::spawn_blocking(move || restoring::runs(&request, plan.as_ref(), &roots, &held, make))
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
         Ok(runs)
@@ -464,6 +479,15 @@ impl Engine {
     ) -> OpResult<()> {
         self.refuse_away(op, request, plan).await?;
         let runs = self.restore_plan(request, plan, true).await?;
+        let untouched: Vec<&String> = runs.iter().flat_map(|run| &run.apart).collect();
+        for repo in &untouched {
+            self.log(op, &format!("Not touched, since QuickRest uses it: {repo}"), SOURCE_QUICKREST);
+        }
+        if !untouched.is_empty() {
+            op.summary(|s| {
+                s.insert("untouched".into(), json!(untouched));
+            });
+        }
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         let target = &self.with_key_now(target, &repo.id);
         self.start(op);
@@ -640,14 +664,14 @@ impl Engine {
         let params = std::mem::take(&mut *lock(&op.params));
         let own = params.get("own").and_then(Value::as_bool).unwrap_or(true);
         let new = params.get("new").and_then(Value::as_str).unwrap_or_default().to_string();
-        let (repo, _) = self.repo(&op.repo)?;
+        let (repo, _) = self.repo_opened(&op.repo, &new)?;
         if new.is_empty() {
             return Err(OpError::failed("internal_error", "no new key"));
         }
         let _alone = tokio::time::timeout(KEY_WAIT, self.exclusive(&repo.id, &op.cancel))
             .await
             .map_err(|_| OpError::failed("repo_not_free", ""))??;
-        let (repo, old) = self.repo(&op.repo)?;
+        let (repo, old) = self.repo_opened(&op.repo, &new)?;
         self.start(op);
         // The key it has already (only where it is from may change, own or global): nothing to
         // add, once it is seen to open it.
@@ -711,6 +735,16 @@ impl Engine {
             op.warn("key_old_kept", err.text());
         }
         Ok(())
+    }
+
+    /// The repository of a change of its key (Engine::repo). When its own key is not here, since it was
+    /// brought back without it, the one given is taken for it: it opens the repository or it is not.
+    fn repo_opened(&self, id: &str, given: &str) -> OpResult<(Repo, Target)> {
+        self.repo(id).or_else(|err| {
+            let (config, vault) = self.store.config_and_vault();
+            let repo = config.repo(id).filter(|_| err.code() == "own_key_missing").ok_or(err)?;
+            Ok((repo.clone(), self.store.target_opened(repo, &vault, given)))
+        })
     }
 
     /// Save the key of a repository (own: its own, None: the global one), which holds it by
@@ -807,11 +841,16 @@ impl Engine {
         else {
             return Err(OpError::failed("no_snapshot", ""));
         };
-        // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling).
-        let mut seen: u64 = 0;
+        // Choose VERIFY_FILES files at random as restic lists them (reservoir sampling). Those with a
+        // name that is not UTF-8 cannot be asked for one by one: a restore finds them, this does not.
+        let (mut seen, mut untold): (u64, u64) = (0, 0);
         let mut chosen: Vec<Value> = Vec::new();
         let mut on_json = |node: &Value| {
             if node.get("type").and_then(Value::as_str) != Some("file") {
+                return;
+            }
+            if node.get("path").and_then(Value::as_str).is_some_and(restoring::untold) {
+                untold += 1;
                 return;
             }
             seen += 1;
@@ -832,7 +871,11 @@ impl Engine {
         if listed.exit_code != EXIT_OK {
             return Err(OpError::failed(&listed.code("restore_test_failed"), &listed.error_text()));
         }
-        // Nothing is proved by reading nothing.
+        // Nothing is proved by reading nothing: said, though nothing is known to be wrong with them.
+        if chosen.is_empty() && untold > 0 {
+            op.warn("restore_test_untold", &format!("Files with such a name: {untold}"));
+            return Ok(());
+        }
         if chosen.is_empty() {
             return Err(OpError::failed("restore_test_empty", "the newest snapshot has no file"));
         }
@@ -916,34 +959,73 @@ impl Engine {
 
     /// Add a recovery key to a repository that has none (restic key add), then save it in the
     /// vault. A key added whose save failed is a random one nobody knows: it opens nothing.
+    ///
+    /// One that is kept is tried: with the plan moved to another storage, or the repository made again
+    /// where it was lost, it is of the one before, and the recovery kit would have a key that opens nothing.
     pub(super) async fn recovery(&self, op: &Operation) -> OpResult<()> {
-        let repo = self
-            .store
-            .config()
-            .repo(&op.repo)
-            .cloned()
-            .ok_or_else(|| OpError::failed("repo_unknown", ""))?;
-        if !self.store.vault().recovery_key(&repo.id).is_empty() {
-            op.summary(|s| {
-                s.insert("added".into(), json!(false));
-            });
-            return Ok(());
-        }
-        let key = random::token(keys::GENERATED_LENGTH);
+        let repo = self.store.config().repo(&op.repo).cloned();
+        let repo = repo.ok_or_else(|| OpError::failed("repo_unknown", ""))?;
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         // Opened with the key in force once the lock is held: a key change may have ended meanwhile.
         let (repo, target) = self.repo(&op.repo)?;
         self.start(op);
-        self.add_key(op, &target, &key, Some("recovery")).await?;
-        self.store
-            .set_recovery_key(&repo.id, &key)
-            .await
-            .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))?;
-        self.log(op, "Recovery key added", SOURCE_RESTIC);
+        let mut key = self.store.vault().recovery_key(&repo.id).to_string();
+        let added = key.is_empty() || !self.is_opened_by(op, &target, &key).await?;
+        if added {
+            if !key.is_empty() {
+                let text = "The recovery key kept for it does not open it: it was of the repository before this one";
+                self.log(op, text, SOURCE_QUICKREST);
+            }
+            key = random::token(keys::GENERATED_LENGTH);
+            self.add_key(op, &target, &key, Some("recovery")).await?;
+            self.store
+                .set_recovery_key(&repo.id, &key)
+                .await
+                .map_err(|err| OpError::failed("save_failed", &format!("{err:?}")))?;
+            self.log(op, "Recovery key added", SOURCE_RESTIC);
+        }
+        let (history, mark) = (Arc::clone(&self.history), format!("{}{}", recovery::OPENS, repo.id));
+        let opens = recovery::opens(&repo.url, &key);
+        // Not kept, it is only tried again after the next backup.
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&mark, &opens)).await;
         op.summary(|s| {
-            s.insert("added".into(), json!(true));
+            s.insert("added".into(), json!(added));
         });
         Ok(())
+    }
+
+    /// Whether a key opens a repository. An error when nobody can tell: it does not answer.
+    async fn is_opened_by(&self, op: &Operation, target: &Target, key: &str) -> OpResult<bool> {
+        let with = Target {
+            password: key.to_string(),
+            ..target.clone()
+        };
+        match self.restic.json(&with, &["cat", "config", "--no-lock"], &op.cancel).await {
+            Ok(_) => Ok(true),
+            Err(err) if err.exit_code == Some(EXIT_WRONG_PASSWORD) => Ok(false),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// After a backup, queue the recovery key of each repository that it wrote and that has none, as one that
+    /// was imported, or whose kept one was never seen to open it (recovery::opens).
+    pub(super) async fn try_recovery_keys(self: &Arc<Self>, op: &Operation) {
+        let summary = op.row().summary.unwrap_or_default();
+        let written = |repo: &str| {
+            let to_it = |copy: &Value| copy["repo"] == repo && copy["ok"] == true && copy["waiting"].is_null();
+            repo == op.repo || summary["replicas"].as_array().is_some_and(|copies| copies.iter().any(to_it))
+        };
+        let (config, vault) = self.store.config_and_vault();
+        for repo in config.repos.iter().filter(|repo| written(&repo.id)) {
+            let key = vault.recovery_key(&repo.id);
+            let (history, mark) = (Arc::clone(&self.history), format!("{}{}", recovery::OPENS, repo.id));
+            let seen = tokio::task::spawn_blocking(move || history.get_meta(&mark)).await;
+            let seen = seen.ok().and_then(Result::ok).flatten();
+            if key.is_empty() || seen.as_deref() != Some(recovery::opens(&repo.url, key).as_str()) {
+                // Already queued, or refused by a stop: the next backup asks again.
+                let _ = self.submit_recovery(&repo.id).await;
+            }
+        }
     }
 
     // ---- hooks and pings ----

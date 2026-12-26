@@ -161,6 +161,37 @@ function keyChangeTold(report) {
   return false;
 }
 
+// Whether the key of a repository is not here: its own, without which it was brought back.
+function keyMissing(repo) {
+  return Boolean(repo && repo.own_key && repo.password_set === false);
+}
+
+// Enter the key of a repository that is not here, the one that opens it; then call done.
+function missingKeyDialog(repo) {
+  const key = textInput("", { class: "mono", autocomplete: "off", spellcheck: "false" });
+  withReauth(t("key.missing_title", { name: repo.name }), el("div", { class: "stack" },
+    el("p", { class: "muted small", text: t("key.missing_help") }), field(t("key.missing_field"), key)), t("action.enter_key"), async (headers) => {
+    if (!key.value) return t("error.key_required");
+    const answer = await api("POST", `/api/v1/repos/${repo.id}/key`, { use_global: false, new: key.value }, headers);
+    if (!answer.ok) return errorText(answer.data);
+    if (keyChangeTold(answer.data)) {
+      closeDialog();
+      return "";
+    }
+    const result = answer.data.repos[0];
+    if (!result.ok) return t(`error.${result.code}`);
+    closeDialog();
+    toast(t("key.entered", { name: repo.name }), "ok");
+    await refresh();
+    return "";
+  });
+}
+
+// The banner of a repository whose key is not here, with the way to enter it.
+function missingKeyBanner(repo) {
+  return banner("error", t("key.missing", { name: repo.name }), can("admin") ? button(t("action.enter_key"), () => missingKeyDialog(repo), "secondary", "key") : null);
+}
+
 // Change the key of a repository: back to the global key, or a key of its own.
 function repoKeyDialog(repo) {
   const useGlobal = toggle(t("key.use_global"), !repo.own_key, t("key.use_global_help"));
@@ -1012,9 +1043,11 @@ function bringBackFromRepository(pane) {
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
     const result = answer.data;
+    // The plans that came back, for their names.
+    await loadConfig();
     toast(t("bring_back.done", stateCounts(result.plans, result.storages)), "ok");
     if (result.paused) toast(t("bring_back.paused_done"), "warning");
-    if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.join(", ") }), "warning");
+    if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.map((id) => repoName(id)).join(", ") }), "warning");
     for (const problem of result.problems || []) toast(problemText(problem), "warning");
     await refresh();
     go("plans");

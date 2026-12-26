@@ -8,9 +8,10 @@ check pings, metrics, the audit log.
 
 The first page. From top to bottom:
 
-- **The headline**: "Everything is protected", or what is wrong first (a backup failing, a
-  plan late, one with no backup yet, one whose last backup ended with a warning, one paused), with
-  "N of M plans on time" and how many were restored in a test lately.
+- **The headline**: "Everything is protected", or what is wrong first (errors found in the backups, a
+  backup failing, a plan late, one with no backup yet, a check or a restore test that could not be
+  made, a last backup that ended with a warning, a plan paused), with "N of M plans on time" and how
+  many were restored in a test lately.
 - **Needs attention**: problems to act on (a storage full soon, a plan out of its objective,
   snapshots waiting to be deleted, approvals waiting, a newer release, a configuration as code
   refused).
@@ -21,7 +22,9 @@ The first page. From top to bottom:
 - **Plans**: each plan's state, last backup, size, when a restore was last tested, and its last
   days as a row of squares (one a day, colored by its worst backup). A plan is **Late** when a
   run was due more than three hours ago and was not made; a schedule just changed counts from
-  its change on.
+  its change on. It is **Errors found** when the last check, or the last restore test, of its
+  repository or of a copy found something wrong, and **Not proven** when it could not be made: until
+  the same goes well ([what to do](../admin/troubleshooting.md#a-damaged-repository)).
 - **Space used**: what the repositories take at the end of each day, per storage, with the
   pace ("grows about 3 GiB a month") and a forecast ("full in about 40 days at this pace")
   once a week has been measured.
@@ -139,8 +142,10 @@ Name), to tell several installs apart. The payload of each service is in
 ### Summary of the week
 
 On Mondays at 08:00 by default (**Summary of the week**, any schedule, or off): how the last 7
-days went, the number of backups and how many went well, and the plans that need a look (last
-backup failed or ended with a warning, late, never backed up). Sent unless notifications are set to Never.
+days went, the number of backups and how many went well, and the plans that need a look (errors found
+in the backups, last backup failed or ended with a warning, late, never backed up, not proven). Sent unless
+notifications are set to Never. When the machine was off at that time it goes at the next start, once the
+runs that were missed too are over.
 
 ## Health check pings
 

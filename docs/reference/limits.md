@@ -122,7 +122,7 @@ Two kinds of default appear below:
 | The audit sent to a syslog server | 8,192 bytes a line; up to 1,000 lines wait; a server that cannot be reached is tried again after 30 seconds |
 | Test of a storage reached through rclone | the connection given up after 20 seconds; the whole test after a minute |
 | Test of a REST server | the connection given up after 20 seconds; then 10 seconds for the TLS handshake (https) and 15 for the check of deletions |
-| Missed runs made up | within a day |
+| Missed runs made up | the last one of each schedule, however long ago |
 | The error passed to a failure hook | 2,000 characters |
 | Operations listed per request (API) | 1–500, default 100 |
 | Compliance report | 1–365 days |

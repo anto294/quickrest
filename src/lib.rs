@@ -34,6 +34,7 @@ pub mod engine;
 pub mod fssnap;
 pub mod gateway;
 pub mod ground;
+pub mod held;
 pub mod history;
 pub mod hostkeys;
 pub mod keys;

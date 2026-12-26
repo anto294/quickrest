@@ -9,6 +9,11 @@
 //! Of the others only the mounts are read, and whether a folder is empty. One that is not there, or
 //! that restic can no longer read, is told by the backup itself: what is looked for here is whether
 //! the older ones have it, so that the retention waits.
+//!
+//! What the last whole backup had is remembered in the history. A machine where the configuration was
+//! brought back remembers nothing, and its folders may be empty still: there the repository is asked how
+//! many files its newest snapshot of the plan has, and far fewer of them are told, night after night,
+//! until they are back or somebody saves the plan as it is.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -34,6 +39,8 @@ const UNMOUNTED: &str = "part_unmounted";
 const OTHER: &str = "other_disk";
 /// That of a plan that has no file any more.
 const NONE: &str = "no_files";
+/// That of one with far fewer than its newest snapshot, where nothing is remembered of its backups.
+const FEWER: &str = "fewer_files";
 /// That of what could not be read, or was not there.
 pub(super) const INCOMPLETE: &str = "backup_incomplete";
 
@@ -56,6 +63,10 @@ pub(super) struct Stood {
     /// also when somebody asks for it.
     #[serde(default)]
     waits: bool,
+    /// Whether the files are those of the newest snapshot of the repository, with nothing remembered of a
+    /// backup made here that lacks nothing (Engine::compared_with).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    there: bool,
 }
 
 // ---------------------------
@@ -93,6 +104,8 @@ pub(super) struct Looked {
     before: Stood,
     /// What is there now.
     now: BTreeMap<String, Stand>,
+    /// Those whose files have no number of their own (Watch::unnumbered).
+    unnumbered: BTreeSet<String>,
 }
 
 // ---------------------------
@@ -110,6 +123,7 @@ impl Looked {
     ) -> Self {
         let mut looked = Self {
             now: standing(disks, plan, present),
+            unnumbered: present.iter().filter(|folder| disks.unnumbered(folder)).cloned().collect(),
             ..Self::default()
         };
         let fstab = disks.wanted_in(&plan.paths);
@@ -147,6 +161,11 @@ impl Looked {
         }
         looked.before = before;
         looked
+    }
+
+    /// Whether none of these folders has files with a number of their own.
+    pub(super) fn unnumbered(&self, folders: &[String]) -> bool {
+        !folders.is_empty() && folders.iter().all(|folder| self.unnumbered.contains(folder))
     }
 
     /// The folders that held something at the last whole backup, and what was mounted in them.
@@ -191,16 +210,21 @@ impl Looked {
                 doubt: Some(Vec::new()),
             })
         };
+        let then = if self.before.there {
+            "in the last backup that the repository has"
+        } else {
+            "at the last good backup"
+        };
         if files == 0 && had > 0 {
             let were = if had == 1 { "was" } else { "were" };
-            let words = format!("there is no file to back up, where there {were} {had} at the last good backup");
+            let words = format!("there is no file to back up, where there {were} {had} {then}");
             return count(NONE, words);
         }
         if fewer && !read {
-            return count(
-                INCOMPLETE,
-                format!("{where_there_were} at the last good backup, and not all could be read"),
-            );
+            return count(INCOMPLETE, format!("{where_there_were} {then}, and not all could be read"));
+        }
+        if fewer && self.before.there {
+            return count(FEWER, format!("{where_there_were} {then}"));
         }
         None
     }
@@ -221,6 +245,7 @@ impl Looked {
                 on: self.now.clone(),
                 doubt: None,
                 waits,
+                there: false,
             },
             // What is not there, or could not be read, may still be: of a plan with a file that
             // nobody can read no backup is ever whole.
@@ -229,6 +254,7 @@ impl Looked {
                 on: before.on.into_iter().chain(self.now.clone()).collect(),
                 doubt: None,
                 waits,
+                there: false,
             },
         }
     }
@@ -267,10 +293,20 @@ fn standing(disks: &Watch, plan: &Plan, present: &[String]) -> BTreeMap<String, 
         .collect()
 }
 
-/// What is remembered of the last whole backup of a plan. Blocking.
-pub(super) fn stood(history: &History, plan: &str) -> Stood {
-    let kept = history.get_meta(&format!("{STOOD}{plan}")).ok().flatten();
-    kept.and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+/// What is remembered of the last whole backup of a plan, None when nothing is. Blocking.
+fn remembered(history: &History, plan: &str) -> Option<Stood> {
+    let kept = history.get_meta(&format!("{STOOD}{plan}")).ok().flatten()?;
+    serde_json::from_str(&kept).ok()
+}
+
+/// Whether the last backup of a plan lacks something that the older ones may have. Blocking.
+pub fn lacks(history: &History, plan: &str) -> bool {
+    stood(history, plan).waits
+}
+
+/// The same, with nothing in it when nothing is. Blocking.
+fn stood(history: &History, plan: &str) -> Stood {
+    remembered(history, plan).unwrap_or_default()
 }
 
 impl Engine {
@@ -282,6 +318,48 @@ impl Engine {
         let plan = plan.clone();
         let look = move || standing(&disks, &plan, &plan.paths);
         tokio::task::spawn_blocking(look).await.unwrap_or_default()
+    }
+
+    /// What a backup is to be compared with: what is remembered of the last whole one here, or else how many
+    /// files the newest snapshot of the plan has in its repository or, when it has none, that of the same
+    /// folders.
+    pub(super) async fn compared_with(&self, op: &Operation, plan: &Plan, target: &Target) -> Stood {
+        let (history, id) = (Arc::clone(&self.history), plan.id.clone());
+        let kept = tokio::task::spawn_blocking(move || remembered(&history, &id)).await;
+        if let Ok(Some(kept)) = kept {
+            return kept;
+        }
+        let tag = format!("--tag={}", plan.tag());
+        let time = |snapshot: &&Value| {
+            snapshot["time"]
+                .as_str()
+                .and_then(|time| time.parse::<jiff::Timestamp>().ok())
+        };
+        // The same folders, whatever plan they were of: on a machine that was set up again by its file
+        // (declared.rs), or where the repository was imported, this plan is another one with another ID.
+        let folders = |snapshot: &&Value| {
+            let of: Option<BTreeSet<&str>> = snapshot["paths"].as_array()?.iter().map(Value::as_str).collect();
+            Some(of? == plan.paths.iter().map(String::as_str).collect())
+        };
+        let mut files = None;
+        for own in [true, false] {
+            // Of each machine and set of folders there have been. A lock is not waited for, nor taken away:
+            // that is the backup's, which says so; and it tells why when nothing can be read.
+            let asked = ["snapshots", "--latest=1", "--no-lock", &tag];
+            let asked = if own { &asked[..] } else { &asked[..3] };
+            let listed = self.restic.json(target, asked, &op.cancel).await.unwrap_or_default();
+            let all = listed.as_array().into_iter().flatten();
+            let newest = all.filter(|one| own || folders(one) == Some(true)).max_by_key(time);
+            files = newest.and_then(|snapshot| snapshot["summary"]["total_files_processed"].as_u64());
+            if newest.is_some() {
+                break;
+            }
+        }
+        Stood {
+            files: files.unwrap_or(0),
+            there: files.is_some(),
+            ..Stood::default()
+        }
     }
 
     /// Remember, after a backup, what the next one is to be compared with (Looked::leaves).
@@ -348,9 +426,20 @@ impl Engine {
     /// have, and who asks for the retention would lose it.
     pub async fn retention_waits(&self, plan: &str) -> bool {
         let (history, plan) = (Arc::clone(&self.history), plan.to_string());
-        tokio::task::spawn_blocking(move || stood(&history, &plan).waits)
+        tokio::task::spawn_blocking(move || lacks(&history, &plan))
             .await
             .unwrap_or_default()
+    }
+
+    /// A plan was saved with other folders, or other filters, than it had. Where nothing is remembered of its
+    /// backups, how many files the repository has says nothing of the next one: it is as it is.
+    pub async fn other_files(&self, plan: &str) {
+        let (history, plan) = (Arc::clone(&self.history), plan.to_string());
+        let keep = move || match remembered(&history, &plan) {
+            Some(_) => Ok(()),
+            None => history.set_meta(&format!("{STOOD}{plan}"), &json!(Stood::default()).to_string()),
+        };
+        let _ = tokio::task::spawn_blocking(keep).await;
     }
 
     /// A plan was saved by somebody. When its last backup said that a folder is on another disk, or

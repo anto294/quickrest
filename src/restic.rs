@@ -64,6 +64,8 @@ const STALE_LOCKS: usize = 50;
 /// without --quiet, a restic that finds the repository locked writes there that it waits, and
 /// the line would be the first of the file.
 pub const DUMP: [&str; 2] = ["dump", "--quiet"];
+/// What it says of a path that the snapshot does not hold.
+pub const NOT_IN_SNAPSHOT: &str = "not found in snapshot";
 /// The lines of stderr kept for the error message and the history.
 const STDERR_LINES: usize = 40;
 /// With less than this free where restic's cache is, a run goes without it: as much as the largest file
@@ -116,18 +118,36 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
 /// The second line of a call in the trace that restic adds to an error it did not expect; the first is the
 /// name of the function.
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$").expect("a valid pattern"));
+/// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
+const ERRORS_FOUND: &str = "repository contains errors";
+/// What restic says that has a code of the page: with a check, with "latest" where a plan has no
+/// snapshot, and with the ID of one that is not there.
+const SAID: &[(&str, &str)] = &[
+    (ERRORS_FOUND, "repo_damaged"),
+    ("no snapshot found", "no_snapshot"),
+    ("no matching ID found", "snapshot_unknown"),
+];
+/// Where restic sends who has a damaged repository: to its own list of bugs. A disk or a server is what
+/// damages one, and what to do is in the documentation.
+static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r" ?Please open an issue at https://github\.com/restic/\S+ for further troubleshooting!")
+        .expect("a valid pattern")
+});
 
 // ---------------------------
 //   code_of
 // ---------------------------
-/// The page's code for a run of restic that failed: by its exit code, else by what it said when there
-/// was no room left; default for anything else.
+/// The page's code for a run of restic that failed: by its exit code, else by what it said (SAID, or that
+/// there was no room left); default for anything else.
 pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
         EXIT_LOCKED => "repo_locked",
         EXIT_WRONG_PASSWORD => "repo_wrong_password",
-        _ => no_room(said).unwrap_or(default),
+        _ => {
+            let known = || SAID.iter().find(|(words, _)| said.contains(words)).map(|(_, code)| *code);
+            no_room(said).or_else(known).unwrap_or(default)
+        }
     }
     .to_string()
 }
@@ -423,6 +443,13 @@ impl FileError {
     /// Whether who reads may not; a disk that fails, or a share that dropped, says something else.
     pub fn denied(&self) -> bool {
         ["permission denied", "operation not permitted"].contains(&self.why.as_str())
+    }
+
+    /// Whether it is no error of the file: it was read, and stored once more, since the repository had
+    /// lost parts of it.
+    pub fn stored_again(&self) -> bool {
+        self.why
+            .ends_with("not found in the repository index; storing the file again")
     }
 }
 
@@ -1100,6 +1127,7 @@ impl Restic {
                 }
                 line = lines_rx.recv(), if stderr_open => match line {
                     Some(text) => {
+                        let text = ASK_RESTIC.replace(&text, "").into_owned();
                         dispatch_error(&text, &redact, on_json.as_mut(), on_text.as_mut());
                         keep(text);
                     }
@@ -1447,6 +1475,13 @@ pub mod tests {
         );
         assert_eq!(code_of(12, "no space left on device", "x"), "repo_wrong_password");
         assert_eq!(code_of(1, "Fatal: no", "x"), "x");
+        let found = "pack 8601c941: does not exist\nFatal: repository contains errors";
+        assert_eq!(code_of(1, found, "x"), "repo_damaged");
+        assert_eq!(code_of(1, &format!("no space left on device\n{found}"), "x"), "storage_full");
+        let none = "Fatal: failed to find snapshot: snapshot filter (Paths:[] Tags:[[qr-plan-x]] Hosts:[]): no snapshot found";
+        assert_eq!(code_of(1, none, "x"), "no_snapshot");
+        let unknown = "Fatal: failed to find snapshot: no matching ID found for prefix \"deadbeef\"";
+        assert_eq!(code_of(1, unknown, "x"), "snapshot_unknown");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
@@ -1579,6 +1614,31 @@ pub mod tests {
             assert_eq!((outcome.exit_code, outcome.error_text().as_str()), (1, words));
         }
         assert_eq!(ResticError::exited(&format!("{said}\n"), 1, "x").text, words);
+    }
+
+    /// A check that finds errors says so with a code of its own, and does not send to restic's list of
+    /// bugs who has a disk that fails: neither in the log nor in the reason.
+    #[tokio::test]
+    async fn a_damaged_repository_is_told_as_such() {
+        let dir = tempfile::tempdir().unwrap();
+        let (restic, _) = fake_restic(dir.path());
+        let said = "pack 8601c941: does not exist\n\nDamaged pack files can be caused by hardware problems. Please open an \
+                    issue at https://github.com/restic/restic/issues/new/choose for further troubleshooting!\n\
+                    Fatal: repository contains errors";
+        std::fs::write(dir.path().join("says-check"), said).unwrap();
+        let mut log = Vec::new();
+        let mut on_text = |line: &str| log.push(line.to_string());
+        let (to, never) = (target("/r"), CancellationToken::new());
+        let args = ["check".to_string()];
+        let outcome = restic.run(&to, &args, None, Some(&mut on_text), None, false, &never).await;
+        let outcome = outcome.unwrap();
+        let words = "pack 8601c941: does not exist\n\nDamaged pack files can be caused by hardware problems.\n\
+                     Fatal: repository contains errors";
+        assert_eq!(
+            (outcome.code("x").as_str(), outcome.error_text().as_str()),
+            ("repo_damaged", words)
+        );
+        assert_eq!(log.join("\n"), words);
     }
 
     /// The cache stops no run. A version that is no number, as a full disk or a power cut leaves it, is
@@ -2260,6 +2320,148 @@ exit 3
         assert_eq!(std::fs::read_to_string(own).unwrap(), "1");
     }
 
+    /// A file with holes, as the thin disk of a virtual machine, takes on the disk what it took before,
+    /// restored anew and over one that is there; and it is the same.
+    async fn a_thin_disk(restic: &Restic, to: &Target, dir: &Path) {
+        use std::os::unix::fs::{FileExt as _, MetadataExt as _};
+        let (data, back) = (dir.join("thin-data"), dir.join("thin-back"));
+        std::fs::create_dir(&data).unwrap();
+        std::fs::create_dir(&back).unwrap();
+        let disk = std::fs::File::create(data.join("disk.img")).unwrap();
+        disk.set_len(256 << 20).unwrap();
+        disk.write_all_at(&crate::random::bytes(300_000), 100 << 20).unwrap();
+        disk.sync_all().unwrap();
+        let taken = |path: &Path| path.metadata().unwrap().blocks() * 512;
+        if taken(&data.join("disk.img")) > 16 << 20 {
+            return; // A filesystem without holes.
+        }
+        let never = CancellationToken::new();
+        restic.json(to, &["init"], &never).await.unwrap();
+        let at = data.to_string_lossy().into_owned();
+        let run = crate::restoring::Run {
+            target: back.to_string_lossy().into_owned(),
+            subfolder: at.clone(),
+            ..Default::default()
+        };
+        for args in [
+            vec!["backup".to_string(), "--tag=qr-plan-p".into(), at],
+            run.args("latest", "p", false),
+        ] {
+            let ran = restic.run(to, &args, None, None, None, false, &never).await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);
+        }
+        let restored = back.join("disk.img");
+        assert!(taken(&restored) < 16 << 20, "{} bytes on the disk", taken(&restored));
+        let same = std::process::Command::new("cmp")
+            .arg(&restored)
+            .arg(data.join("disk.img"))
+            .status();
+        assert!(same.unwrap().success());
+    }
+
+    /// Names that are not UTF-8, as old shares have them: the engine tells of them with U+FFFD, does not
+    /// find them by that name, and a restore takes what was shown and nothing that looks like it.
+    async fn named_otherwise(restic: &Restic, to: &Target, dir: &Path) {
+        use std::os::unix::ffi::OsStrExt as _;
+        let name = |bytes: &'static [u8]| Path::new(std::ffi::OsStr::from_bytes(bytes)).to_path_buf();
+        let (data, back) = (dir.join("named"), dir.join("named-back"));
+        let (file, inner) = (name(b"caf\xe9.txt"), name(b"cart\xe8lla").join("in.txt"));
+        std::fs::create_dir_all(data.join(&inner).parent().unwrap()).unwrap();
+        std::fs::create_dir(&back).unwrap();
+        for one in [&file, &inner, &name(b"cafe.txt"), &name("caf\u{e9}.txt".as_bytes())] {
+            std::fs::write(data.join(one), "x").unwrap();
+        }
+        let never = CancellationToken::new();
+        let at = data.to_string_lossy().into_owned();
+        restic.json(to, &["init"], &never).await.unwrap();
+        for args in [
+            vec!["backup".to_string(), "--tag=qr-plan-p".into(), at.clone()],
+            vec![
+                "ls".into(),
+                "--json".into(),
+                "--recursive".into(),
+                "latest".into(),
+                at.clone(),
+            ],
+        ] {
+            let ran = restic.run(to, &args, None, None, None, true, &never).await.unwrap();
+            assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);
+            if args[0] == "ls" {
+                let told = String::from_utf8(ran.stdout).unwrap();
+                let shown = format!("\"path\":\"{at}/cart\u{fffd}lla/in.txt\"").replace('\u{fffd}', "\\ufffd");
+                assert!(
+                    told.contains(&shown) || told.contains(&shown.replace("\\ufffd", "\u{fffd}")),
+                    "{told}"
+                );
+            }
+        }
+        let shown = [format!("{at}/caf\u{fffd}.txt"), format!("{at}/cart\u{fffd}lla/in.txt")];
+        let dump = ["dump".to_string(), "latest".into(), shown[0].clone()];
+        let err = restic.dump_hash(to, &dump, None, &never).await.unwrap_err();
+        assert!(err.text.contains(NOT_IN_SNAPSHOT), "{err}");
+        let asked = serde_json::json!({"snapshot": "latest", "paths": shown, "root": back, "name": "r"});
+        let asked = crate::restoring::Request::parse(&asked).unwrap();
+        let roots = crate::config::Roots {
+            restore: vec![back.to_string_lossy().into_owned()],
+            ..Default::default()
+        };
+        let runs = crate::restoring::runs(&asked, None, &roots, &[], true).unwrap();
+        let args = runs[0].args("latest", "p", false);
+        let ran = restic.run(to, &args, None, None, None, false, &never).await.unwrap();
+        assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);
+        let there = back.join("r").join(at.trim_start_matches('/'));
+        let mut found: Vec<_> = std::fs::read_dir(&there)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+        found.sort();
+        assert_eq!(found, [file.as_os_str(), inner.parent().unwrap().as_os_str()]);
+        assert!(there.join(&inner).is_file());
+    }
+
+    /// What the backup of a FAT asks the real engine for (ground::unnumbered): a file that is only another
+    /// one by its number is not read again, as it is otherwise; one written since is.
+    async fn not_by_number(restic: &Restic, dir: &std::path::Path) {
+        let (card, never) = (dir.join("card"), CancellationToken::new());
+        let (file, other) = (card.join("photo.jpg"), dir.join("other"));
+        std::fs::create_dir(&card).unwrap();
+        std::fs::write(&file, "first").unwrap();
+        let to = target(&dir.join("card-repo").to_string_lossy());
+        restic.json(&to, &["init"], &never).await.unwrap();
+        let backup = async |more: &[&str]| {
+            let mut found = Value::Null;
+            let mut on_json = |line: &Value| {
+                if line["message_type"] == "summary" {
+                    found = line.clone();
+                }
+            };
+            let mut args: Vec<String> = ["backup", "--json"].iter().chain(more).map(ToString::to_string).collect();
+            args.push(card.to_string_lossy().into_owned());
+            let ran = restic.run(&to, &args, Some(&mut on_json), None, None, false, &never);
+            assert_eq!(ran.await.unwrap().exit_code, EXIT_OK);
+            ["files_new", "files_changed", "files_unmodified"].map(|key| found[key].as_u64().unwrap())
+        };
+        // The same file with another number, as after another mount.
+        let mounted_again = || {
+            let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+            std::fs::copy(&file, &other).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&other)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            std::fs::rename(&other, &file).unwrap();
+        };
+        assert_eq!(backup(&[]).await, [1, 0, 0]);
+        mounted_again();
+        assert_eq!(backup(&["--ignore-inode"]).await, [0, 0, 1]);
+        mounted_again();
+        assert_eq!(backup(&[]).await, [0, 1, 0]);
+        std::fs::write(&file, "other").unwrap();
+        assert_eq!(backup(&["--ignore-inode"]).await, [0, 1, 0]);
+    }
+
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
@@ -2296,6 +2498,7 @@ exit 3
         assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
         assert_eq!(scan.folders[0].apart, []);
         counts_apart(&restic, &data).await;
+        not_by_number(&restic, dir.path()).await;
         std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();
         for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {
@@ -2356,6 +2559,15 @@ exit 3
             let dump = ["dump".to_string(), id, "/c.json".into()];
             let outcome = restic.run(&to, &dump, None, None, None, true, &cancel).await.unwrap();
             assert_eq!(outcome.stdout, b"{\"a\": 1}", "{url}: {:?}", outcome.stderr);
+            // One that is not there, and the latest of a plan that has none: each has its code.
+            for (asked, code) in [
+                (["ls", "--json", "deadbeef"], "snapshot_unknown"),
+                (["ls", "--tag=qr-plan-none", "latest"], "no_snapshot"),
+                (["restore", "--target=/nonexistent", "deadbeef"], "snapshot_unknown"),
+            ] {
+                let failed = restic.json(&to, &asked, &cancel).await.unwrap_err();
+                assert_eq!(failed.code, code, "{asked:?}: {failed:?}");
+            }
             // "latest" with the plan's tag is not the configuration's snapshot.
             let ls = ["ls".to_string(), "--json".into(), "--tag=qr-config".into(), "latest".into()];
             let listed = restic.run(&to, &ls, None, None, None, true, &cancel).await.unwrap();
@@ -2378,6 +2590,8 @@ exit 3
             restic.json(&by_recovery, &["snapshots"], &cancel).await.unwrap();
         }
         unreadable(&restic, &target(&folder("apart")), &dir.path().join("closed")).await;
+        named_otherwise(&restic, &target(&folder("names")), dir.path()).await;
+        a_thin_disk(&restic, &target(&folder("thin")), dir.path()).await;
         opens_its_cache(&restic, &target(&folder("local"))).await;
         // Read while another run holds the repository alone: restic waits, and what it says of
         // it is not in the file. The lock is that of a check stopped as soon as it is there.

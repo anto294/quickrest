@@ -127,9 +127,41 @@ impl From<VaultError> for StoreError {
 // ---------------------------
 //   KeyMissing
 // ---------------------------
-/// A repository uses the global key, and none is set.
+/// Why the key of a repository is not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyMissing;
+pub enum KeyMissing {
+    /// No global key is set.
+    Global,
+    /// It has a key of its own, and was brought back without it.
+    Own,
+    /// The secrets cannot be read (Vault::error): nobody can tell which there are.
+    Unread,
+}
+
+// ---------------------------
+//   KeyMissing impl
+// ---------------------------
+impl KeyMissing {
+    /// Of a repository, whose key vault does not have; own: whether it is one of its own.
+    pub fn of(vault: &Vault, own: bool) -> Self {
+        if vault.error.is_some() {
+            Self::Unread
+        } else if own {
+            Self::Own
+        } else {
+            Self::Global
+        }
+    }
+
+    /// error.<code> of the page.
+    pub fn code(self) -> &'static str {
+        match self {
+            Self::Global => "global_key_unset",
+            Self::Own => "own_key_missing",
+            Self::Unread => "config_broken",
+        }
+    }
+}
 
 // ---------------------------
 //   State
@@ -330,10 +362,15 @@ impl Store {
         };
         let password = vault.key_of(&repo.id, repo.own_key);
         if password.is_empty() {
-            return Err(KeyMissing);
+            return Err(KeyMissing::of(vault, repo.own_key));
         }
+        Ok(self.target_opened(repo, vault, password))
+    }
+
+    /// target, opened with this key: one not known here yet.
+    pub fn target_opened(&self, repo: &Repo, vault: &Vault, password: &str) -> Target {
         let limits = config::limits_now(repo, minute_of_day());
-        Ok(Target {
+        Target {
             url: repo.url.clone(),
             password: password.to_string(),
             env: vault.storage_secrets(&repo.storage, &repo.env_names),
@@ -349,7 +386,7 @@ impl Store {
                 .unwrap_or_default(),
             low_priority: false,
             asked: false,
-        })
+        }
     }
 
     /// The programs and mount table filesystem snapshots are taken with.
@@ -1226,6 +1263,14 @@ impl Store {
             _ => return Err(StoreError::problems(problems)),
         };
         let mut next = (*self.config()).clone();
+        // Whether notifications go somewhere else from now: that they did not get through is of before.
+        let goes = |settings: &Settings| {
+            let told = serde_json::to_value(settings).unwrap_or_default();
+            let where_to = |name: &str| name == "notify_format" || name.starts_with("email_");
+            let fields = told.as_object().cloned().unwrap_or_default().into_iter();
+            fields.filter(|(name, _)| where_to(name)).collect::<Vec<_>>()
+        };
+        let elsewhere = url.is_some() || email_password.is_some() || goes(&next.settings) != goes(&settings);
         next.settings = settings.clone();
         self.save(
             next,
@@ -1237,6 +1282,10 @@ impl Store {
             None,
         )
         .await?;
+        if elsewhere {
+            let history = Arc::clone(&self.history);
+            let _ = tokio::task::spawn_blocking(move || history.delete_meta(crate::alerts::UNDELIVERED)).await;
+        }
         Ok(settings)
     }
 
@@ -1520,6 +1569,11 @@ pub mod tests {
             inplace: [root("data"), root("inplace")].concat(),
             repo: root("repos"),
         };
+        store_with(folder, roots)
+    }
+
+    /// A store in folder, with these roots and the fake rclone.
+    pub fn store_with(folder: &Path, roots: Roots) -> Store {
         let history = Arc::new(History::open(&folder.join("history.db")).unwrap());
         Store::new(
             &folder.join("config.json"),
@@ -1529,6 +1583,15 @@ pub mod tests {
             history,
             Arc::new(fake_rclone(folder)),
         )
+    }
+
+    /// As if a repository had been given its recovery key when it was made, and that was seen to open it: a
+    /// backup asks for no other one.
+    pub async fn has_recovery_key(store: &Store, repo: &str) {
+        store.set_recovery_key(repo, "a-recovery-key").await.unwrap();
+        let opens = crate::recovery::opens(&store.config().repo(repo).unwrap().url, "a-recovery-key");
+        let mark = format!("{}{repo}", crate::recovery::OPENS);
+        store.history.set_meta(&mark, &opens).unwrap();
     }
 
     /// A local storage in folder/repos/<name> (made); its ID.
@@ -1545,7 +1608,8 @@ pub mod tests {
             .id
     }
 
-    /// A plan backing up folder/data to path in storage, with the fields of extra; the global key is set first.
+    /// A plan backing up folder/data to path in storage, with the fields of extra; the global key is set first,
+    /// and each repository has the recovery key that one gets when it is made (has_recovery_key).
     pub async fn plan_on(store: &Store, folder: &Path, storage: &str, path: &str, extra: Value) -> Plan {
         if store.vault().global_password().is_empty() {
             store.set_global_key("global-key-123").await.unwrap();
@@ -1555,7 +1619,11 @@ pub mod tests {
         if let (Some(object), Some(more)) = (document.as_object_mut(), extra.as_object()) {
             object.extend(more.clone());
         }
-        store.save_plan(None, &document).await.unwrap()
+        let plan = store.save_plan(None, &document).await.unwrap();
+        for repo in store.config().repos.iter().filter(|repo| repo.plan == plan.id) {
+            has_recovery_key(store, &repo.id).await;
+        }
+        plan
     }
 
     /// The codes of an error of problems.

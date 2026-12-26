@@ -15,10 +15,13 @@
 function planHead(plan) {
   const info = statusPlan(plan.id);
   const verified = info.verified;
+  const failed = restoreFailed(info);
   const last = info.last_good;
   return el("div", { class: "plan-head" },
     stateChip(plan.id),
-    verified
+    failed
+      ? el("span", { class: `state ${failed.damaged ? "damaged" : "unproven"}`, title: when(failed.ended), text: t("plan.restore_failed_on", { day: day(failed.ended) }) })
+      : verified
       ? el("span", { class: "state ok", title: t("plan.verified_on", { time: when(verified.time), count: verified.files }) }, icon("shield"), t("plan.restorable_on", { day: day(verified.time) }))
       : el("span", { class: "state warn", text: plan.verify_schedule ? t("plan.not_verified_yet") : t("plan.verify_off") }),
     el("span", { class: "muted small", text: last ? t("plan.last_good_was", { time: relative(last.ended) }) : t("plan.never_run_long") }),
@@ -45,6 +48,26 @@ function planError(plan) {
       el("span", { class: "muted small block", title: when(last.ended), text: t(warned ? "plan.warned_at" : "plan.failed_at", { time: relative(last.ended) }) })),
     button(t("action.details"), () => showOperation(last.id), "secondary small", "logs"),
     can("run") ? button(t("action.run_now"), () => queue(`/api/v1/plans/${plan.id}/run`), "small", "play") : null);
+}
+
+// Under them, the checks and the restore tests that leave the backups of the plan in doubt: of which
+// repository, why, when, and a way to read the log and to make it again.
+function planDoubts(plan) {
+  return (statusPlan(plan.id).doubts || []).map((look) => el("div", { class: `plan-error${look.damaged ? "" : " warned"}`, role: look.damaged ? "alert" : "status" },
+    icon(look.damaged ? "error" : "warning"),
+    el("div", { class: "grow" },
+      el("strong", { text: look.error_code ? t(`error.${look.error_code}`) : t("status.failed") }),
+      el("span", { class: "muted small block", title: when(look.ended), text: t(`plan.doubt_${look.kind}`, { name: repoName(look.repo), time: relative(look.ended) }) })),
+    button(t("action.details"), () => showOperation(look.id), "secondary small", "logs"),
+    can("run") ? button(t("action.run_again"), () => queue(`/api/v1/repos/${look.repo}/${look.kind}`), "small", "play") : null));
+}
+
+// Above all of it, the repositories of the plan whose key is not here, with the way to enter it.
+function planKeys(plan) {
+  return STATE.config.repos.filter((repo) => repo.plan === plan.id && keyMissing(repo)).map((repo) => el("div", { class: "plan-error", role: "alert" },
+    icon("error"),
+    el("div", { class: "grow" }, el("strong", { text: t("key.missing", { name: repo.name }) })),
+    can("admin") ? button(t("action.enter_key"), () => missingKeyDialog(repo), "small", "key") : null));
 }
 
 // One fact of a plan in a card: what it is, its value and a note, and a link to change it
@@ -126,6 +149,13 @@ function planFacts(plan) {
     plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
     plan.fs_snapshot && !plan.source ? t("plan.fs_snapshot_short") : null,
   ].filter(Boolean).join(" · ");
+  // The repositories among them: its own, which it leaves out, and those it takes once more.
+  const repos = plan.repositories || [];
+  const taken = [...new Set(repos.filter((repo) => !repo.left_out).map((repo) => planName(repo.plan)))].join(", ");
+  const reposNote = [
+    repos.some((repo) => repo.left_out) ? t("held.own_short") : null,
+    taken ? t("held.others_short", { names: taken }) : null,
+  ].filter(Boolean).join(" · ");
   // A storage's folder is backed up through its local copy: the card says where that is.
   const whatValue = dumpsDatabase(plan)
     ? el("span", {}, el("span", { text: databaseText(plan) }), el("small", { class: "muted block", text: t("db.file", { file: dumpFileName(plan.database) }) }))
@@ -156,7 +186,7 @@ function planFacts(plan) {
   const files = el("span");
   const grid = el("div", { class: "facts-grid" },
     factCard(plan, "what", t("plan.what"), ofContainers ? [el("span", { text: containersText(plan) }), el("small", { class: "muted mono block" }, whatValue)] : whatValue,
-      [files, whatNote, ofContainers && can("admin") ? uncoveredNote(plan) : null]),
+      [files, whatNote, reposNote ? el("span", { class: "block", title: repos.map((repo) => repo.path).join("\n"), text: reposNote }) : null, ofContainers && can("admin") ? uncoveredNote(plan) : null]),
     factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), keptAll && plan.forget ? t("plan.retention_append_only") : null),
@@ -277,7 +307,12 @@ async function snapshotsPane(pane, plan) {
       const text = delay
         ? t("snapshot.forget_text_delayed", { count: chosen.size, delay: delayText(delay) })
         : t("snapshot.forget_text", { count: chosen.size });
-      withReauth(t("snapshot.forget_title"), text, t("action.delete"), async (headers) => {
+      // The same backups in the other repositories of the plan: these are deleted here alone.
+      const others = STATE.config.repos.filter((one) => one.plan === plan.id && one.id !== repo).map((one) => one.name);
+      const elsewhere = !others.length ? null
+        : repo === plan.id ? t("snapshot.forget_copies", { names: others.join(", ") }) : t("snapshot.forget_from_copy", { name: repoName(plan.id) });
+      const said = el("div", { class: "stack" }, el("p", { class: "muted", text }), elsewhere ? el("p", { class: "muted", text: elsewhere }) : null);
+      withReauth(t("snapshot.forget_title"), said, t("action.delete"), async (headers) => {
         const answer = await api("POST", `/api/v1/repos/${repo}/snapshots/forget`, { snapshots: [...chosen] }, headers);
         if (!answer.ok) return errorText(answer.data);
         closeDialog();
@@ -519,7 +554,7 @@ function repositoriesPane(pane, plan) {
           appendOnlyRepo(repo.id) ? [t("action.maintain"), "key", () => maintenanceDialog(repo, plan)] : [t("action.prune_now"), "trash", () => queue(`/api/v1/repos/${repo.id}/prune`)],
           [t("action.stats_now"), "history", () => queue(`/api/v1/repos/${repo.id}/stats`)],
           [t("action.unlock"), "refresh", () => queue(`/api/v1/repos/${repo.id}/unlock`)],
-          [t("action.change_key"), "key", () => repoKeyDialog(repo)],
+          keyMissing(repo) ? [t("action.enter_key"), "key", () => missingKeyDialog(repo)] : [t("action.change_key"), "key", () => repoKeyDialog(repo)],
         ]))));
   }
 }
@@ -628,14 +663,17 @@ async function planPage(view, id, tab) {
     const place = repo.id === plan.id ? plan : (plan.replicas || []).find((r) => r.id === repo.id) || {};
     const words = { name: repo.id === plan.id ? t("plan.main_repo") : t("plan.replica"), url: repo.url };
     const why = restDepthText(place.storage, place.path);
-    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(repo.tested.code === "repo_missing" ? "repo.missing" : "repo.not_created", words),
+    // Its own, with a copy that has the snapshots: an empty one in its place is not what one wants.
+    const copied = (plan.replicas || []).some((copy) => ((STATE.config.repos.find((r) => r.id === copy.id) || {}).tested || {}).state === "ok");
+    const missing = repo.id === plan.id && copied ? "repo.missing_copied" : "repo.missing";
+    banners.append(banner("error", why ? `${t("repo.not_created", words)} ${why}` : t(repo.tested.code === "repo_missing" ? missing : "repo.not_created", words),
       can("admin") ? button(t("action.create_repo"), () => createRepo(repo), "secondary", "plus") : null));
   }
   const charts = el("div", { class: "grid two" }, card(null, null, loading(1, t("message.loading"), true)), card(null, null, loading(1, t("message.loading"), true)));
   // What the plan is doing now: its backups, and the work on its repositories.
   const repos = new Set(STATE.config.repos.filter((r) => r.plan === plan.id).map((r) => r.id));
   const facts = planFacts(plan);
-  view.append(planHead(plan), planError(plan) || "", runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
+  view.append(planHead(plan), ...planKeys(plan), planError(plan) || "", ...planDoubts(plan), runningCard((op) => op.plan === plan.id || repos.has(op.repo)), facts, charts);
   const panes = el("div");
   view.append(card(null, null, panes));
   const ops = await api("GET", `/api/v1/operations?plan=${plan.id}&limit=200`);
