@@ -645,6 +645,15 @@ impl History {
         self.db().query_row(&sql, params_from_iter(values), record).optional()
     }
 
+    /// Whether an operation of a kind that ended with a success or a warning began later than a time, for a
+    /// plan: the clock was wrong then, or it went back since.
+    pub fn began_after(&self, kind: &str, plan: &str, time: i64) -> rusqlite::Result<bool> {
+        let sql = "SELECT EXISTS(SELECT 1 FROM operations WHERE kind = ?1 AND plan = ?2 AND status IN (?3, ?4)
+                   AND COALESCE(started, queued) > ?5)";
+        self.db()
+            .query_row(sql, params![kind, plan, SUCCESS, WARNING, time], |row| row.get(0))
+    }
+
     /// The newest good backup of a plan (GOOD).
     pub fn last_good(&self, kind: &str, plan: &str) -> rusqlite::Result<Option<Record>> {
         let sql =
@@ -855,6 +864,34 @@ mod tests {
         let reopened = History::open(&dir.path().join("h.db")).unwrap();
         assert_eq!(reopened.get(second).unwrap().unwrap().row.status, INTERRUPTED);
         assert!(reopened.get(second).unwrap().unwrap().log.unwrap().is_empty());
+    }
+
+    /// A backup that began later than a time is known, when it is there to go back to.
+    #[test]
+    fn what_began_after_a_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let history = History::open(&dir.path().join("h.db")).unwrap();
+        for (kind, plan, started, status) in [
+            ("backup", "one", 100.0, SUCCESS),
+            ("backup", "one", 900.0, FAILED),
+            ("check", "one", 900.0, SUCCESS),
+            ("backup", "two", 700.0, WARNING),
+        ] {
+            let row = OpRow {
+                kind: kind.into(),
+                plan: Some(plan.into()),
+                queued: started,
+                started: Some(started),
+                status: status.into(),
+                ..OpRow::default()
+            };
+            history.add(&row).unwrap();
+        }
+        let after = |plan: &str, time: i64| history.began_after("backup", plan, time).unwrap();
+        assert_eq!(
+            [after("one", 99), after("one", 100), after("two", 699), after("two", 700)],
+            [true, false, true, false]
+        );
     }
 
     /// Two repositories that change place take what ran on each other, and what is kept of each other under the

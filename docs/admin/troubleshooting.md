@@ -102,6 +102,7 @@ Other common cases:
 | The repository had lost parts of some files, and they were stored again | what a repair took away, or a lost index: the backup is whole. [Check the repository](#a-damaged-repository) for what else is missing |
 | The backup is not complete | files that vanished or could not be read during the backup, or folders of the plan that are not there: the reason names the first ones, the log the others. While an older backup has such a folder, the retention removes nothing ([why](../guide/plans.md#when-a-disk-is-not-mounted)) |
 | The last backup lacks something that older ones may have, so nothing is removed | the retention was asked for while the last backup has no disk, folder or files that were there: put it right and back up again, or [say that it is so](../guide/plans.md#when-a-disk-is-not-mounted) |
+| The newest snapshot is dated later than now, so none was removed | the clock of the machine is wrong (`timedatectl`), or it was when that snapshot was made: the reason names both times. With the clock right, delete the snapshots dated so, on the plan's page or with `quickrest delete-snapshots`: until then each new backup would be older than they are, and the first to go |
 | A plan is late | its last scheduled run did not happen: QuickRest was stopped (a missed run is made when it starts again, with **Make up a missed run** on), the plan waited behind limits, or its disk was away |
 
 ### A damaged repository

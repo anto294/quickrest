@@ -11,7 +11,9 @@ use super::{
     history, json, latest_filter, paths, query, read_json, read_repo, repo_plan, repo_target, restic_error, run_error,
     snapshot_id, submit, utf8_percent_encode,
 };
+use crate::clock::younger;
 use crate::deletions::SHORT_ID;
+use crate::engine::ahead::made_at;
 use crate::restoring::{self, Request};
 
 // ---------------------------
@@ -51,7 +53,7 @@ pub(super) async fn get_snapshots(
         && let Some(kept) = parts.engine.cached_snapshot_list(&id).await
         && kept["at"]
             .as_f64()
-            .is_some_and(|at| history::now() - at < SNAPSHOT_LIST_MAX_AGE.as_secs_f64())
+            .is_some_and(|at| younger(at, history::now(), SNAPSHOT_LIST_MAX_AGE.as_secs_f64()))
     {
         return answer(kept, true);
     }
@@ -82,20 +84,10 @@ pub(super) async fn get_snapshots(
         })
         .map(snapshot_view)
         .collect();
-    snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    snapshots.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     let list = json!({"snapshots": snapshots, "at": at});
     parts.engine.keep_snapshot_list(&id, generation, list.clone()).await;
     answer(list, false)
-}
-
-// ---------------------------
-//   made
-// ---------------------------
-/// When a snapshot of restic's list was made, to order them. Not its text: that is in the time
-/// zone of the machine that made it, and two of the hour that comes twice when the daylight
-/// saving time ends, or of machines in two zones, have texts in another order.
-pub(super) fn made(snapshot: &Value) -> Option<jiff::Timestamp> {
-    snapshot["time"].as_str()?.parse().ok()
 }
 
 // ---------------------------
@@ -1263,7 +1255,7 @@ pub(super) async fn get_find(
         .into_iter()
         .flatten()
         .filter(|s| !s["tags"].as_array().is_some_and(|tags| tags.iter().any(|t| t == CONFIG_TAG)))
-        .filter_map(|s| Some((made(s), s["id"].as_str()?.to_string())))
+        .filter_map(|s| Some((made_at(s), s["id"].as_str()?.to_string())))
         .collect();
     snapshots.sort_unstable_by(|a, b| b.cmp(a));
     let own_name = !patterns[0].contains('/');
@@ -1335,6 +1327,6 @@ pub(super) async fn get_find(
         .filter(|s| s["id"].as_str().is_some_and(|id| seen.binary_search(&id).is_ok()))
         .map(snapshot_view)
         .collect();
-    matched.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    matched.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     Json(json!({"found": found, "snapshots": matched, "truncated": truncated})).into_response()
 }

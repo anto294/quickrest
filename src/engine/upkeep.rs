@@ -312,7 +312,7 @@ impl Engine {
             .and_then(|text| serde_json::from_str::<Value>(&text).ok());
         if last
             .and_then(|l| l.get("at").and_then(Value::as_f64))
-            .is_some_and(|at| history::now() - at < SPACE_EVERY)
+            .is_some_and(|at| crate::clock::younger(at, history::now(), SPACE_EVERY))
         {
             return;
         }

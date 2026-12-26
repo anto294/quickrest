@@ -80,6 +80,154 @@ async fn an_operation_that_breaks_ends_and_is_told() {
     );
 }
 
+/// A snapshot dated ten years from now, as a clock that was wrong leaves it, is the newest for restic: a
+/// retention of the last two would keep it and remove every other backup but one, with a success each night.
+/// It waits and says why, asked for by hand too, in the repository and in its copy, until that one is gone.
+#[tokio::test]
+async fn a_snapshot_of_the_future_stops_the_retention() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let far = local_storage(&engine.store, dir.path(), "far").await;
+    let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+    document["replicas"] = json!([{"storage": far, "path": "copy"}]);
+    engine.store.save_plan(Some(&plan), &document).await.unwrap();
+    let copy = engine.store.config().plan(&plan).unwrap().replicas[0].id.clone();
+    let stop = CancellationToken::new();
+    let target = |repo: &str| engine.store.target(engine.store.config().repo(repo).unwrap(), None).unwrap();
+    let restic = async |repo: &str, arguments: &[&str]| {
+        let arguments: Vec<String> = arguments.iter().map(ToString::to_string).collect();
+        let done = engine
+            .restic
+            .run(&target(repo), &arguments, None, None, None, false, &stop)
+            .await;
+        assert_eq!(done.unwrap().exit_code, 0, "{arguments:?}");
+    };
+    restic(&copy, &["init"]).await;
+    let tag = format!("--tag=qr-plan-{plan}");
+    let years = async |repo: &str| {
+        let listed = engine.restic.json(&target(repo), &["snapshots", &tag], &stop).await.unwrap();
+        let mut years: Vec<String> = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["time"].as_str().unwrap()[..4].into())
+            .collect();
+        years.sort();
+        let now = years.iter().filter(|year| *year != "2096").count();
+        (now, years.len() - now)
+    };
+    let backup = async || run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(backup().await.status(), SUCCESS);
+    // The clock is wrong for one night.
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    restic(&repo, &["backup", "--time=2096-01-01 00:00:00", &tag, "--", &data]).await;
+    let db = rusqlite::Connection::open(dir.path().join("history.db")).unwrap();
+    let when = |at: f64| db.execute("UPDATE operations SET started = ?1 WHERE id = 1", [at]).unwrap();
+    when(3_976_214_400.0);
+    for made in 2..5 {
+        let op = backup().await;
+        assert_eq!(
+            (op.status(), op.error_code()),
+            (WARNING.to_string(), Some("clock_wrong".into()))
+        );
+        let told = op.with_log();
+        let why = told["error"].as_str().unwrap();
+        assert!(
+            why.contains(" is dated 2096-01-01 ") || why.contains(" is dated 2095-12-31 "),
+            "{why}"
+        );
+        assert_eq!((years(&repo).await, years(&copy).await), ((made, 1), (made, 1)));
+        // Once seen, it is looked for until it is gone, whatever the history still has.
+        when(1.0);
+    }
+    let asked = run(&engine, FORGET, &repo, Some(&plan), Value::Null).await;
+    assert_eq!(
+        (asked.status(), asked.error_code()),
+        (WARNING.to_string(), Some("clock_wrong".into()))
+    );
+    assert_eq!(years(&repo).await, (4, 1));
+    // Deleted in the repository alone: the copy still has it, and says so.
+    let gone = async |repo: &str| {
+        let listed = engine.restic.json(&target(repo), &["snapshots", &tag], &stop).await.unwrap();
+        let listed = listed.as_array().unwrap().iter();
+        let one = listed
+            .clone()
+            .find(|one| one["time"].as_str().unwrap().starts_with("2096"))
+            .unwrap();
+        restic(repo, &["forget", "--", one["id"].as_str().unwrap()]).await;
+    };
+    gone(&repo).await;
+    let op = backup().await;
+    assert_eq!(
+        (op.status(), op.error_code()),
+        (WARNING.to_string(), Some("clock_wrong".into()))
+    );
+    assert!(
+        op.with_log()["error"].as_str().unwrap().contains("far"),
+        "{}",
+        op.with_log()["error"]
+    );
+    assert_eq!((years(&repo).await, years(&copy).await), ((2, 0), (5, 1)));
+    gone(&copy).await;
+    assert_eq!(backup().await.status(), SUCCESS);
+    assert_eq!((years(&repo).await, years(&copy).await), ((2, 0), (2, 0)));
+    let marks = [&repo, &copy].map(|repo| engine.history.get_meta(&format!("ahead:{repo}")).unwrap());
+    assert_eq!(marks, [None, None]);
+}
+
+/// The configuration saved ten times by a clock that was years ahead: each new one stays, and one of those
+/// goes in its place. By a count of the newest the new one would go as soon as it is saved.
+#[tokio::test]
+async fn configurations_of_the_future_make_room() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let target = || engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let (tag, stop) = (format!("--tag={CONFIG_TAG}"), CancellationToken::new());
+    for day in 1..=CONFIG_KEEP {
+        let time = format!("--time=2096-01-{day:02} 00:00:00");
+        let arguments = ["backup", "--stdin", "--stdin-filename=c.json", &tag, &time].map(str::to_string);
+        let made = engine.restic.run_input(&target(), &arguments, b"{}".to_vec(), &stop).await;
+        assert_eq!(made.unwrap().exit_code, 0);
+    }
+    for changes in 1..=2 {
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["name"] = json!(format!("main {changes}"));
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), SUCCESS);
+        let saved = engine.restic.json(&target(), &["snapshots", &tag], &stop).await.unwrap();
+        let mut times: Vec<String> = saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|one| one["time"].as_str().unwrap()[..10].into())
+            .collect();
+        times.sort();
+        assert_eq!(times.len(), CONFIG_KEEP);
+        // The oldest of the others is the one that goes.
+        assert_eq!(times[changes], format!("2096-01-{:02}", changes + 1), "{times:?}");
+    }
+}
+
+/// On a machine that knows nothing of the plan's backups, the repository is asked at the first one.
+#[tokio::test]
+async fn a_new_machine_looks_for_snapshots_of_the_future() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, repo, plan) = setup(dir.path()).await;
+    let target = engine.store.target(engine.store.config().repo(&repo).unwrap(), None).unwrap();
+    let data = dir.path().join("data").to_string_lossy().into_owned();
+    let (tag, stop) = (format!("--tag=qr-plan-{plan}"), CancellationToken::new());
+    let arguments = ["backup", "--time=2096-01-01 00:00:00", &tag, "--", &data].map(str::to_string);
+    let made = engine.restic.run(&target, &arguments, None, None, None, false, &stop).await;
+    assert_eq!(made.unwrap().exit_code, 0);
+    for _ in 0..2 {
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!(
+            (op.status(), op.error_code()),
+            (WARNING.to_string(), Some("clock_wrong".into()))
+        );
+    }
+}
+
 /// The operations of a plan can be kept from starting for a moment, when none of them is queued or runs:
 /// those of another plan are no reason, and what is asked for meanwhile runs after.
 #[tokio::test]

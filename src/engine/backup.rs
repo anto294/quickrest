@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
+use super::ahead::older;
 use super::stands::{INCOMPLETE, Looked, Stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
@@ -896,15 +897,18 @@ impl Engine {
             if self.keeps_all(repo).is_none() {
                 let _alone = self.exclusive(&repo.id, &op.cancel).await?;
                 let target = self.with_key_now(target, &repo.id);
-                let args = vec![
-                    "forget".to_string(),
-                    format!("--tag={CONFIG_TAG}"),
-                    "--group-by=".into(),
-                    format!("--keep-last={CONFIG_KEEP}"),
-                ];
-                let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
-                if outcome.exit_code != EXIT_OK {
-                    return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
+                // Not by a count of restic's, which goes by the dates: those of a clock that was ahead would
+                // take the place of each new one.
+                let asked = ["snapshots", &format!("--tag={CONFIG_TAG}")];
+                let mut all = self.restic.json(&target, &asked, &op.cancel).await?;
+                let all = all.as_array_mut().map(std::mem::take).unwrap_or_default();
+                let old = older(all, CONFIG_KEEP);
+                if !old.is_empty() {
+                    let args: Vec<String> = ["forget", "--"].map(str::to_string).into_iter().chain(old).collect();
+                    let outcome = self.restic.run(&target, &args, None, None, None, true, &op.cancel).await?;
+                    if outcome.exit_code != EXIT_OK {
+                        return Err(OpError::failed(&outcome.code("config_backup_failed"), &outcome.error_text()));
+                    }
                 }
             }
             Ok(true)

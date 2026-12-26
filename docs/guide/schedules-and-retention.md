@@ -138,6 +138,8 @@ the snapshots there now: "N of M stay, K removed".
 - Anything on an **append-only** storage: there it runs only as a maintenance with a login
   that may delete.
 - Anything at all with `PROTECT_SNAPSHOTS=true`.
+- Anything while the newest snapshot is dated later than now, as a clock that was wrong
+  leaves it: the backup ends with a warning ([what to do](../admin/troubleshooting.md#backups-and-other-operations)).
 
 With **delayed deletions** on, what the retention would remove waits the delay first, with a
 notification, and can be kept until then. See [Safeguards](../admin/safeguards.md#delayed-deletions).

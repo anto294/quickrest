@@ -33,6 +33,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
+use crate::clock::SLACK;
 use crate::config::Config;
 use crate::consts::{HISTORY_DB, SOURCE_SCHEDULER};
 use crate::cron;
@@ -125,7 +126,7 @@ pub fn schedules_of(config: &Config) -> Vec<Schedule> {
 //   not_made
 // ---------------------------
 /// Whether what is done at the times of a cron expression was due at until or before, and not done since
-/// (blocking): None when the time of the last one, kept under key, is not known yet.
+/// (blocking): None when the time of the last one, kept under key, is not known yet, or cannot be.
 fn not_made(history: &History, key: &str, expression: &str, until: i64) -> Option<bool> {
     let kept = history.get_meta(&format!("ran:{key}")).ok().flatten()?;
     // Older versions kept a float; what cannot be read is never made up.
@@ -133,8 +134,12 @@ fn not_made(history: &History, key: &str, expression: &str, until: i64) -> Optio
         return Some(false);
     };
     #[allow(clippy::cast_precision_loss)]
-    let missed = cron.previous(until).is_some_and(|due| due as f64 > last);
-    Some(missed)
+    let (due, latest) = (cron.previous(until).map(|due| due as f64), (until + SLACK) as f64);
+    // By a clock that was wrong: nothing would be made up until that time came.
+    if last > latest {
+        return None;
+    }
+    Some(due.is_some_and(|due| due > last))
 }
 
 // ---------------------------
@@ -1076,6 +1081,28 @@ mod tests {
         // A broken value is ignored.
         engine.history.set_meta(&format!("ran:plan:{plan}"), "x").unwrap();
         scheduler.missed().await;
+    }
+
+    /// A run made by a clock that was years ahead does not keep those of the years before from being made up:
+    /// from the next start on they are.
+    #[tokio::test]
+    async fn a_run_of_the_future_is_not_the_last_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        let (clock, now) = clock(at(2, 0));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        let ran = |key: &str| engine.history.get_meta(&format!("ran:{key}")).unwrap();
+        for key in [format!("plan:{plan}"), format!("prune:{repo}")] {
+            let later = (at(2, 0) + 86400 * 3650).to_string();
+            engine.history.set_meta(&format!("ran:{key}"), &later).unwrap();
+            scheduler.missed().await;
+            assert_eq!(ran(&key), Some(at(2, 0).to_string()), "{key}");
+        }
+        assert_eq!(engine.active_count(), 0);
+        *now.lock().unwrap() = at(5, 0);
+        scheduler.missed().await;
+        assert_eq!(told(&engine), both_missed());
+        engine.stop().await;
     }
 
     /// The run of a night when QuickRest was stopping is made at the next start, and so is the

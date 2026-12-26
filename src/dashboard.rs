@@ -151,7 +151,9 @@ pub fn doubts(config: &Config, history: &History, plan: &str) -> rusqlite::Resul
     let mut found = Vec::new();
     for repo in config.repos.iter().filter(|repo| repo.plan == plan) {
         let moved = history.get_meta(&format!("{MOVED}{}", repo.id))?;
-        let moved = moved.and_then(|at| at.parse::<f64>().ok()).unwrap_or(0.0);
+        let moved = moved.and_then(|at| at.parse::<f64>().ok());
+        // By a clock that was ahead nothing would be in doubt for years.
+        let moved = moved.filter(|at| *at <= crate::history::now()).unwrap_or(0.0);
         for kind in [CHECK, VERIFY] {
             let last = history.last(kind, None, Some(&repo.id), LOOKED)?;
             found.extend(last.filter(|last| last.row.status == FAILED && last.row.queued >= moved));
@@ -276,7 +278,10 @@ pub fn summary(config: &Config, backups: &[Record], last: &BTreeMap<String, Last
                 #[allow(clippy::cast_precision_loss)]
                 let objective = plan.rpo_hours as f64 * 3600.0;
                 let rpo_met = (objective > 0.0)
-                    .then(|| last.good.as_ref().map(|g| now - g.row.started.unwrap_or(g.row.queued) <= objective))
+                    .then(|| {
+                        let good = last.good.as_ref().map(|good| good.row.started.unwrap_or(good.row.queued));
+                        good.map(|at| !clock::ahead(at, now) && now - at <= objective)
+                    })
                     .flatten();
                 json!({
                     "id": plan.id,
@@ -402,11 +407,12 @@ fn plan_state(schedule: &str, enabled: bool, last: &Last, now: f64) -> &'static 
     #[allow(clippy::cast_possible_truncation)]
     let due = last_due(schedule, last.changed, now as i64 - LATE_GRACE);
     // A backup that was still running when the run was due covers it: that run would have
-    // found the plan busy. So the end counts, not when the backup was queued.
+    // found the plan busy. So the end counts, not when the backup was queued. One that ended
+    // later than now, by a clock that was wrong, covers none: the plan would not be late for years.
     #[allow(clippy::cast_precision_loss)]
     let late = due.is_some_and(|due| {
-        let made = last.made.as_ref();
-        made.is_none_or(|m| m.row.ended.unwrap_or(m.row.queued) < due as f64)
+        let ended = last.made.as_ref().map(|made| made.row.ended.unwrap_or(made.row.queued));
+        ended.is_none_or(|ended| ended < due as f64 || clock::ahead(ended, now))
     });
     if late {
         "late"
@@ -524,6 +530,9 @@ mod tests {
         assert_eq!(state(daily, false, Some(&warned), Some(&warned), now), "off");
         let before = backup("p", WARNING, at(2030, 5, 8, 3, 0), None);
         assert_eq!(state(daily, true, Some(&before), Some(&before), now), "late");
+        // One dated ten years later, by a clock that was wrong, is not the one that was due.
+        let ahead = backup("p", SUCCESS, at(2040, 5, 10, 3, 0), None);
+        assert_eq!(state(daily, true, Some(&ahead), Some(&ahead), now), "late");
         // One made on time that is not to go back to (it lacks a disk) is on time.
         let last = Last {
             ended: Some(warned.clone()),
@@ -676,6 +685,9 @@ mod tests {
             assert!(history.get_meta(&format!("{kept}{main}")).unwrap().is_some(), "{kept}");
         }
         let again = add(CHECK, copy, FAILED, "repo_damaged", 9.0);
+        assert_eq!(told(main), [(again, true), (unread, false)]);
+        // Nor does it hide what comes after it when it was done by a clock ten years ahead.
+        repository_moved(&history, copy, crate::history::now() + 86400.0 * 3650.0).unwrap();
         assert_eq!(told(main), [(again, true), (unread, false)]);
         let state = collect(&config, &history, 10.0, 1).unwrap();
         assert_eq!(

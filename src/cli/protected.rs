@@ -99,7 +99,7 @@ pub(super) async fn restore_in_place(
         ));
     }
     let body = json!({
-        "snapshot": restored_from(asked, service, plan).await?,
+        "snapshot": restored_from(asked, service, (plan, repo)).await?,
         "paths": asked.words[1..],
         "into": "in_place",
         "existing": existing,

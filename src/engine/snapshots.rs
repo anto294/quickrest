@@ -3,8 +3,8 @@
 
 use super::{
     ADOPT_CHUNK, CONFIG_TAG, EXIT_OK, Engine, OpError, OpResult, Operation, PIN_TAG, Plan, RETENTION_WAITS, Repo,
-    SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds, same_snapshot,
-    snapshot_id,
+    SOURCE_QUICKREST, SOURCE_RESTIC, Target, Value, config, first_id, has_tag, is_pinned, json, local_time, lock, now_seconds,
+    same_snapshot, snapshot_id,
 };
 
 // ---------------------------
@@ -21,8 +21,14 @@ fn ids_in(stdout: &[u8], what: &str) -> Vec<String> {
 
 impl Engine {
     /// restic forget with the plan's retention, on its snapshots only; how many were removed.
-    /// With deletions that wait (or some written down before), delayed_forget does it.
+    /// With deletions that wait (or some written down before), delayed_forget does it. None is, with a
+    /// warning, while the newest snapshot is dated later than now (ahead.rs).
     pub(super) async fn forget(&self, op: &Operation, plan: &Plan, repo: &Repo, target: &Target) -> OpResult<u64> {
+        if let Some(words) = self.ahead(op, plan, repo, target).await {
+            self.log(op, &format!("Retention not applied: {words}"), SOURCE_QUICKREST);
+            op.warn("clock_wrong", &words);
+            return Ok(0);
+        }
         let delay = self.delete_delay();
         if delay > 0 || self.deletions.has(&repo.id) {
             return self.delayed_forget(op, plan, repo, target, delay).await;

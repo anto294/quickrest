@@ -105,6 +105,7 @@ use crate::restic::{
 };
 use crate::store::{KeyMissing, Store};
 
+pub mod ahead;
 mod backup;
 mod snapshots;
 mod stands;
@@ -196,7 +197,7 @@ const PROGRESS_SAVE: Duration = Duration::from_secs(5);
 #[cfg(test)]
 const PROGRESS_SAVE: Duration = Duration::from_millis(100);
 /// The configuration snapshots kept in each repository.
-const CONFIG_KEEP: u32 = 10;
+const CONFIG_KEEP: usize = 10;
 /// How long a key change waits for a repository another operation holds, before it fails with
 /// repo_not_free and nothing changed: whoever asked waits for the answer, and a long backup does not end soon.
 const KEY_WAIT: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 20 });

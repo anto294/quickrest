@@ -9,6 +9,29 @@ use jiff::civil::{Date, DateTime};
 use jiff::tz::{AmbiguousOffset, TimeZone};
 use jiff::{Timestamp, ZonedDateTime};
 
+/// How many seconds later than now something may be dated: the clocks of two machines differ a little, and
+/// one is put right now and then. Later than that, a clock was wrong when it was dated, or is now.
+pub const SLACK: i64 = 600;
+
+// ---------------------------
+//   ahead
+// ---------------------------
+/// Whether a time is later than now, by more than two clocks may differ (SLACK).
+pub fn ahead(at: f64, now: f64) -> bool {
+    #[allow(clippy::cast_precision_loss)]
+    let slack = SLACK as f64;
+    at > now + slack
+}
+
+// ---------------------------
+//   younger
+// ---------------------------
+/// Whether something done at a time is less than span seconds old. What is dated later than now is not: it
+/// would be just done for years.
+pub fn younger(at: f64, now: f64, span: f64) -> bool {
+    !ahead(at, now) && now - at < span
+}
+
 // ---------------------------
 //   zone
 // ---------------------------
@@ -222,6 +245,22 @@ pub fn rfc3339_nanos(time: std::time::SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was just done is young for its span, and what a clock that was ahead dated never is.
+    #[test]
+    fn young_and_ahead() {
+        let now = 1_800_000_000.0;
+        assert!([0.0, 3599.0, -600.0].iter().all(|ago| younger(now - ago, now, 3600.0)));
+        assert!(
+            [3600.0, 86400.0, -601.0, -86400.0 * 3650.0]
+                .iter()
+                .all(|ago| !younger(now - ago, now, 3600.0))
+        );
+        assert_eq!(
+            [-3600.0, 600.0, 601.0].map(|later| ahead(now + later, now)),
+            [false, false, true]
+        );
+    }
 
     #[test]
     fn local_times_across_daylight_saving() {

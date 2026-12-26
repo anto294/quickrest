@@ -5,10 +5,10 @@ use futures_util::StreamExt as _;
 use tokio::time::Instant;
 
 use crate::config::Storage;
+use crate::engine::ahead::newest_first;
 use crate::recovery::{Keys, KitStorage, RepoKeys};
 use crate::store::KeyMissing;
 
-use super::snapshots::made;
 use super::storages::test_storage_now;
 use super::{
     App, Arc, Bytes, CONFIG_TAG, CancellationToken, DUMP, Duration, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
@@ -381,14 +381,11 @@ async fn last_saved(
         .map_err(|_| Unread::coded(500, "internal_error"))?
         .map_err(|err| Unread::coded(409, err.code))?;
     let tag = format!("--tag={CONFIG_TAG}");
-    let mut found = parts
-        .restic
-        .json(&target, &["snapshots", &tag, "--latest=1", "--no-lock"], cancel)
-        .await?;
-    // One for each machine that saved it there, the oldest first.
-    let last = found.as_array_mut().and_then(Vec::pop);
-    let snapshot = last
+    let mut found = parts.restic.json(&target, &["snapshots", &tag, "--no-lock"], cancel).await?;
+    let all = found.as_array_mut().map(std::mem::take).unwrap_or_default().into_iter();
+    let snapshot = all
         .filter(|snapshot| snapshot["id"].is_string())
+        .min_by_key(newest_first)
         .ok_or_else(|| Unread::coded(404, NOT_SAVED))?;
     Ok(Saved {
         storage: storage.name.clone(),
@@ -492,7 +489,7 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
             Err(problem) => unread.push(problem),
         }
     }
-    found.sort_by_cached_key(|saved| std::cmp::Reverse(made(&saved.snapshot)));
+    found.sort_by_cached_key(|saved| newest_first(&saved.snapshot));
     for saved in &found {
         let bundle = match read_saved(parts, saved, &keys.global).await {
             Ok(bundle) => bundle,

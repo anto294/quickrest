@@ -257,7 +257,7 @@ fn local_when(at: &Value, format: &str) -> String {
 }
 
 /// A time restic wrote as a local date and time.
-fn when_text(at: &Value) -> String {
+pub fn when_text(at: &Value) -> String {
     local_when(at, WHEN)
 }
 

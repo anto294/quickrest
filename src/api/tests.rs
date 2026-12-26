@@ -1,6 +1,7 @@
 //! Tests, and a client over a Unix socket the gateway's tests use too.
 use super::*;
 use crate::containers::{Containers, Here};
+use crate::engine::ahead::made_at;
 use crate::procs::LogBuffer;
 use crate::restic::tests::{fake_restic, leave_lock, leave_lock_until};
 use crate::store::tests::store_in;
@@ -2040,10 +2041,10 @@ async fn snapshots_go_by_the_instant_they_were_made() {
     assert_eq!((&found["first"], &found["last"]), (&json!(times[0].1), &json!(times[3].1)));
     assert_eq!(found["paths"], json!(["dddddddd"]), "of the newest");
     let mut newest_first = listed;
-    newest_first.sort_by_cached_key(|s| std::cmp::Reverse(made(s)));
+    newest_first.sort_by_cached_key(|s| std::cmp::Reverse(made_at(s)));
     let ids: Vec<_> = newest_first.iter().filter_map(|s| s["short_id"].as_str()).collect();
     assert_eq!(ids, ["dddddddd", "cccccccc", "bbbbbbbb", "aaaaaaaa"]);
-    assert_eq!(made(&json!({"time": "yesterday"})), None);
+    assert_eq!(made_at(&json!({"time": "yesterday"})), None);
 }
 
 #[test]
@@ -2736,17 +2737,19 @@ struct Lost {
     recovery_key: String,
 }
 
-/// Save something that is no configuration where one is looked for, as from a machine.
-async fn save_garbage(core: &Core, plan: &str, host: &str) {
+/// Save something that is no configuration where one is looked for, as from a machine, at a time ("now", or
+/// one that restic takes).
+async fn save_garbage(core: &Core, plan: &str, host: &str, time: &str) {
     let store = &core.parts.store;
     let target = store.target(store.config().repo(plan).unwrap(), None).unwrap();
-    let host = format!("--host={host}");
+    let (host, time) = (format!("--host={host}"), format!("--time={time}"));
     let arguments = [
         "backup",
         "--stdin",
         "--stdin-filename=quickrest-config.json",
         "--tag=qr-config",
         &host,
+        &time,
     ];
     let (arguments, stop) = (arguments.map(String::from), CancellationToken::new());
     let made = core.parts.restic.run_input(&target, &arguments, b"{}".to_vec(), &stop).await;
@@ -2786,7 +2789,9 @@ impl Lost {
             idle(&core).await;
         }
         // Another machine wrote there before.
-        save_garbage(&core, &plans[2], "machine-of-before").await;
+        save_garbage(&core, &plans[2], "machine-of-before", "now").await;
+        // Nor is it one of the same machine, on a day when its clock was wrong.
+        save_garbage(&core, &plans[2], "testhost", "2096-01-01 00:00:00").await;
         for plan in [0, 2] {
             let run = format!("/api/v1/plans/{}/run", plans[plan]);
             assert_eq!(call(&core.socket, "POST", &run, &[], "").await.0, 202);
@@ -2938,7 +2943,7 @@ async fn a_kit_brings_the_configuration_back() {
     }
     std::fs::remove_file(lost.at("far/two/never-answers")).unwrap();
     // Nor one whose configuration cannot be read.
-    save_garbage(&lost.core, &lost.plans[2], "testhost").await;
+    save_garbage(&lost.core, &lost.plans[2], "testhost", "now").await;
     lost.again().await;
     let (status, done) = lost.bring_back(&lost.kit).await;
     assert_eq!((status, &done["from"]["path"]), (200, &json!("one")), "{done}");

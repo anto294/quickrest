@@ -224,8 +224,9 @@ def refuse_if_locked(folder, command, opts):
 
 def find(data, ident, tags=()):
     if ident == "latest":
+        # By its date, as restic: one of the future is the last.
         mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
-        return mine[-1] if mine else None
+        return max(mine, key=lambda s: s["time"], default=None)
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
@@ -397,6 +398,8 @@ def main():
             "paths": pos,
             "tags": opts.get("tag", []),
         }
+        if opts.get("time", ["now"]) != ["now"]:
+            snap["time"] = opts["time"][0].replace(" ", "T") + "+00:00"
         snap["short_id"] = snap["id"][:8]
         target = folder / "data" / snap["id"]
         files, size, errors = 0, 0, 0
@@ -468,7 +471,7 @@ def main():
         if "latest" in opts:
             # As restic does: the last ones of each machine and set of folders.
             groups = {}
-            for one in found:
+            for one in sorted(found, key=lambda s: s["time"]):
                 groups.setdefault((one["hostname"], tuple(one["paths"])), []).append(one["id"])
             last = {id for ids in groups.values() for id in ids[-int(opts["latest"][0]):]}
             found = [one for one in found if one["id"] in last]

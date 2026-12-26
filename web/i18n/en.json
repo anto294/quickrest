@@ -613,6 +613,7 @@
   "error.cert_untrusted": "The server's certificate is not trusted, or not for this name: add it under Certificate.",
   "error.changed_elsewhere": "Changed elsewhere since this page read it: nothing was saved, so that the other change is not lost. Open it again to see it as it is now.",
   "error.choice_invalid": "Not one of the choices.",
+  "error.clock_wrong": "The newest snapshot is dated later than now, so none was removed: the retention would keep that one, and remove each new backup. Is the clock of this machine right? If it is, it was not when that snapshot was made: delete that one.",
   "error.code_locked": "Too many wrong codes for this account: its one-time codes are refused for a while. A recovery code still works.",
   "error.command_empty": "Type a command.",
   "error.command_not_allowed": "This restic command does not run in the console: those that read the repository do, and unlock, tag, forget, prune and repair.",

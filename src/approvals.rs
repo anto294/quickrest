@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::auth::{Identity, Kind};
+use crate::clock::SLACK;
 use crate::consts::Env;
 use crate::{random, storage, text};
 
@@ -317,10 +318,12 @@ impl Approvals {
 
     /// End what waited or was approved too long, and forget what was decided long ago.
     fn tidy(list: &mut Vec<Approval>, now: i64) {
+        // One dated later than now, by a clock that was wrong, would last for years.
+        let over = |at: i64, span: i64| !(-SLACK..=span).contains(&(now - at));
         for approval in list.iter_mut() {
             let ended = match approval.status {
-                Status::Pending => now - approval.asked_at > PENDING_FOR,
-                Status::Approved => approval.decided_at.is_some_and(|at| now - at > APPROVED_FOR),
+                Status::Pending => over(approval.asked_at, PENDING_FOR),
+                Status::Approved => approval.decided_at.is_some_and(|at| over(at, APPROVED_FOR)),
                 _ => false,
             };
             if ended {
@@ -563,6 +566,29 @@ mod tests {
         let id = asked["id"].as_str().unwrap();
         assert_eq!(approvals.approve(id, &after, "").unwrap_err(), "approval_own");
         assert_eq!(approvals.waiting(&after), 0);
+    }
+
+    /// A request, and an approval, made by a clock that was years ahead does not last for years.
+    #[test]
+    fn a_wrong_clock_does_not_make_them_last() {
+        let dir = tempfile::tempdir().unwrap();
+        let approvals = Approvals::new(dir.path(), &Env::new());
+        let (anna, bob) = (someone("anna", Kind::Local, true), someone("bob", Kind::Local, true));
+        let years = 3650 * 86400;
+        for approved in [false, true] {
+            let Gate::Asked(asked, true) = approvals.gate(&anna, "POST", "/api/v1/key", b"{}", "") else {
+                panic!("asked")
+            };
+            let id = asked["id"].as_str().unwrap();
+            if approved {
+                approvals.approve(id, &bob, "").unwrap();
+            }
+            for approval in lock(&approvals.list).iter_mut().filter(|a| a.id == id) {
+                approval.asked_at += years;
+                approval.decided_at = approval.decided_at.map(|at| at + years);
+            }
+            assert_eq!(approvals.get(id, &anna).unwrap()["status"], "expired");
+        }
     }
 
     #[test]
