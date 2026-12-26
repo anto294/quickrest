@@ -3343,59 +3343,70 @@ async fn a_copy_does_not_take_again_what_it_forgot() {
     assert_eq!(held(&copy).len(), held(&plan.id).len());
 }
 
-/// The parent of a backup is one that has all its folders, which restic finds by itself, a folder that is
-/// back after a night away among them. With a new folder in the plan there is none: then it is the last
-/// one of the plan, and the other folders are not read again.
+/// The parent of a backup is one of this machine that has all its folders, which restic finds by itself, a
+/// folder that is back after a night away among them. With a new folder in the plan there is none: then
+/// it is the last one of the plan, and the other folders are not read again. Nor are they when the
+/// machine has another name, as a container at each update.
 #[tokio::test]
 async fn a_backup_goes_on_from_the_last_of_its_plan() {
     let dir = tempfile::tempdir().unwrap();
     let (before, repo, plan) = setup(dir.path()).await;
-    let (restic, commands) = fake_restic(dir.path());
-    let logs = LogBuffer::new(1000, false);
-    let tmp = dir.path().join("tmp");
-    let engine = Engine::new(Arc::clone(&before.store), Arc::new(restic), logs, "h", tmp, false);
-    let grouped = async |status: &str| {
-        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), status);
-        let told = commands.lock().unwrap();
-        let mut of_plan = told.iter().rev().filter(|line| line.contains("backup --json"));
-        of_plan.next().unwrap().contains("--group-by=tags")
+    let named = |host: &str| {
+        let (restic, commands) = fake_restic(dir.path());
+        let logs = LogBuffer::new(1000, false);
+        let tmp = dir.path().join("tmp");
+        let engine = Engine::new(Arc::clone(&before.store), Arc::new(restic), logs, host, tmp, false);
+        (engine, commands)
     };
     let folder = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
     let plan_of = async |names: &[&str]| {
         for name in names {
             std::fs::create_dir_all(folder(name)).unwrap();
         }
-        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        let mut document = serde_json::to_value(before.store.config().plan(&plan).unwrap()).unwrap();
         document["paths"] = names.iter().map(|name| folder(name)).collect();
         document["retries"] = json!(0);
-        engine.store.save_plan(Some(&plan), &document).await.unwrap();
-        engine.accept_stands(&plan).await;
+        before.store.save_plan(Some(&plan), &document).await.unwrap();
+        before.accept_stands(&plan).await;
     };
-    let held = || {
-        let kept = engine.history.get_meta(&format!("held:{plan}")).unwrap().unwrap();
-        serde_json::from_str::<Vec<Vec<String>>>(&kept).unwrap()
+    let by = async |host: &str, status: &str| {
+        let (engine, commands) = named(host);
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), status);
+        let told = commands.lock().unwrap();
+        let line = told.iter().rev().find(|line| line.contains("backup --json")).unwrap();
+        let by = line.split(' ').find_map(|word| word.strip_prefix("--group-by="));
+        by.unwrap_or("its own way").to_string()
+    };
+    let sets = || {
+        let kept = before.history.get_meta(&format!("backed_up:{plan}")).unwrap().unwrap();
+        serde_json::from_str::<Value>(&kept).unwrap()["sets"].clone()
     };
     plan_of(&["docs", "films"]).await;
-    assert!(!grouped(SUCCESS).await, "nothing is known of the backups there were");
-    assert!(!grouped(SUCCESS).await);
+    assert_eq!(
+        by("nas", SUCCESS).await,
+        "paths",
+        "nothing is known of the backups there were"
+    );
+    assert_eq!(by("nas", SUCCESS).await, "its own way");
     // One more folder: once, then there is one that has them all.
     plan_of(&["docs", "films", "mail"]).await;
-    assert!(grouped(SUCCESS).await);
-    assert!(!grouped(SUCCESS).await);
-    assert_eq!(
-        held(),
-        [vec![folder("docs"), folder("films"), folder("mail")]],
-        "one with fewer is no use"
-    );
+    assert_eq!(by("nas", SUCCESS).await, "tags");
+    assert_eq!(by("nas", SUCCESS).await, "its own way");
+    let all = json!([[folder("docs"), folder("films"), folder("mail")]]);
+    assert_eq!(sets(), all, "one with fewer is no use");
     // One away for a night, then back: the backup of before has them all.
     std::fs::remove_dir(folder("films")).unwrap();
-    assert!(!grouped(WARNING).await);
+    assert_eq!(by("nas", WARNING).await, "its own way");
     std::fs::create_dir(folder("films")).unwrap();
-    assert!(!grouped(SUCCESS).await);
-    // Another in the place of one: the last backup has most of them.
+    assert_eq!(by("nas", SUCCESS).await, "its own way");
+    // Another name: once for each.
+    assert_eq!(by("3f2a9c81d0be", SUCCESS).await, "paths");
+    assert_eq!(by("3f2a9c81d0be", SUCCESS).await, "its own way");
+    assert_eq!(sets(), all);
+    // Another folder in the place of one: the last backup has most of them.
     plan_of(&["docs", "mail", "photos"]).await;
-    assert!(grouped(SUCCESS).await);
-    assert_eq!(held().len(), 2);
+    assert_eq!(by("8c41e77a02d9", SUCCESS).await, "tags");
+    assert_eq!(sets().as_array().unwrap().len(), 2);
 }
 
 /// On a storage that refuses deletions, a backup leaves the retention to it, and a forget,

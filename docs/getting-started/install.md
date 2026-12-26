@@ -135,6 +135,7 @@ services:
   quickrest:
     image: ghcr.io/anto294/quickrest:latest
     container_name: quickrest
+    hostname: quickrest                  # the name of the machine in the snapshots
     restart: unless-stopped
     ports:
       - "28470:28470"

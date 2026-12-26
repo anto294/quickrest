@@ -100,7 +100,7 @@ function importedDocument(found) {
 // monitoring watches, the password of its database, which the page never reads. Its folders are
 // beside the other's, by the new name: like (not sent) is the plan, within the folder over them.
 function duplicateDocument(plan, name = nextName(plan.name)) {
-  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set"];
+  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "repositories"];
   const draft = Object.fromEntries(Object.entries(structuredClone(plan)).filter(([name]) => !own.includes(name)));
   draft.name = name;
   draft.enabled = true;
@@ -195,6 +195,7 @@ function folderByName(place, name) {
 function planDocument(draft) {
   const documentToSend = { ...draft, retention: { ...draft.retention } };
   delete documentToSend.problems;
+  delete documentToSend.repositories;
   delete documentToSend.healthcheck_set;
   if ((documentToSend.healthcheck_url ?? null) === null) delete documentToSend.healthcheck_url;
   delete documentToSend.db_password_set;

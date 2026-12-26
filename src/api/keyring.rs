@@ -152,7 +152,7 @@ pub(super) async fn post_recovery_kit_saved(State(app): State<App>, body: Bytes)
     };
     let given = data.get("fingerprint").and_then(Value::as_str).unwrap_or_default();
     let current = recovery::kit(&parts.store.config(), &parts.store.vault(), &parts.host);
-    if given.is_empty() || current["fingerprint"] != given {
+    if given.is_empty() || !recovery::is_of(given, &current) {
         return error(409, "kit_changed");
     }
     if let Err(err) = parts.store.set_kit_saved(given).await {

@@ -4,6 +4,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::stands::{INCOMPLETE, Looked, stood};
 use super::{
     Arc, BACKUP, CANCELLED_HOOK_TIMEOUT, CONFIG_KEEP, CONFIG_TAG, CancellationToken, Duration, EXIT_INCOMPLETE, EXIT_NO_REPO,
@@ -16,10 +18,10 @@ use crate::ground::Stand;
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
 
-/// The meta key, before the ID of a plan, of the sets of folders its backups were made of (folders_held).
-const HELD: &str = "held:";
-/// The sets kept: more than the disks of a plan that come and go.
-const HELD_SETS: usize = 8;
+/// The meta key, before the ID of a plan, of what its backups were made of (Before).
+const BACKED_UP: &str = "backed_up:";
+/// The sets of folders kept: more than the disks of a plan that come and go.
+const SETS_KEPT: usize = 8;
 
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
@@ -44,11 +46,36 @@ fn incomplete(missing: &[String], unread: &FileErrors) -> String {
 }
 
 // ---------------------------
-//   covered
+//   Before
 // ---------------------------
-/// Whether one of the sets of folders that backups were made of has all these.
-fn covered(held: &[Vec<String>], folders: &[String]) -> bool {
-    held.iter().any(|set| folders.iter().all(|folder| set.contains(folder)))
+/// What the backups of a plan were made of (the meta BACKED_UP): by which of them restic finds the one that
+/// a new backup goes on from, and does not read again what did not change since.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct Before {
+    /// The name the machine had at the last one.
+    host: String,
+    /// The sets of folders they were made of, the last one at the end.
+    sets: Vec<Vec<String>>,
+}
+
+// ---------------------------
+//   Before impl
+// ---------------------------
+impl Before {
+    /// Whether one of them has all these folders.
+    fn covers(&self, folders: &[String]) -> bool {
+        self.sets.iter().any(|set| folders.iter().all(|folder| set.contains(folder)))
+    }
+
+    /// What restic is to look for it by: None for its own way, the last one of this machine that has all
+    /// these folders. Of any machine when its name is another one, as that of a container is at each
+    /// update; and with a new folder, of which there is none yet, the last one of the plan.
+    fn found_by(&self, host: &str, folders: &[String]) -> Option<&'static str> {
+        if !self.sets.is_empty() && !self.covers(folders) {
+            return Some("tags");
+        }
+        (self.host != host).then_some("paths")
+    }
 }
 
 impl Engine {
@@ -409,13 +436,9 @@ impl Engine {
             format!("--compression={}", repo.compression),
         ];
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
-        // What did not change since the last backup is not read again: restic looks for one that has all
-        // these folders. With a new one in the plan there is none yet, and it would read them all: then
-        // the last one of the plan will do, whatever folders it has.
-        let held = self.folders_held(plan).await;
-        if copy.is_none() && !held.is_empty() && !covered(&held, &present) {
-            args.push("--group-by=tags".into());
-        }
+        // What did not change since the last backup is not read again.
+        let before = self.backed_up(plan).await;
+        args.extend(before.found_by(&self.host, &present).map(|by| format!("--group-by={by}")));
         args.extend(plan.sources().filter_args());
         // Not its own repository, nor one that grows with it.
         for held in self
@@ -480,9 +503,7 @@ impl Engine {
             }
         };
         unread.end(self, op, "read");
-        if copy.is_none() && !covered(&held, &present) {
-            self.keep_folders_held(plan, held, present.clone()).await;
-        }
+        self.keep_backed_up(plan, before, &present).await;
         op.summary(|summary| {
             if unread.count > 0 {
                 summary.insert("file_errors".into(), json!(unread.count));
@@ -534,22 +555,28 @@ impl Engine {
         Ok(())
     }
 
-    /// The sets of folders that the backups of a plan were made of, the last ones: none when nobody knows.
-    async fn folders_held(&self, plan: &Plan) -> Vec<Vec<String>> {
-        let (history, key) = (Arc::clone(&self.history), format!("{HELD}{}", plan.id));
+    /// What the backups of a plan were made of: nothing when nobody knows.
+    async fn backed_up(&self, plan: &Plan) -> Before {
+        let (history, key) = (Arc::clone(&self.history), format!("{BACKED_UP}{}", plan.id));
         let kept = tokio::task::spawn_blocking(move || history.get_meta(&key)).await;
         let text = kept.ok().and_then(Result::ok).flatten().unwrap_or_default();
         serde_json::from_str(&text).unwrap_or_default()
     }
 
-    /// Add to them the folders that a backup was just made of, in the place of the sets with some of them
-    /// alone. One that cannot be written costs a backup that reads what it had not to.
-    async fn keep_folders_held(&self, plan: &Plan, mut held: Vec<Vec<String>>, folders: Vec<String>) {
-        held.retain(|set| !set.iter().all(|folder| folders.contains(folder)));
-        held.push(folders);
-        held.drain(..held.len().saturating_sub(HELD_SETS));
-        let (history, key) = (Arc::clone(&self.history), format!("{HELD}{}", plan.id));
-        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &json!(held).to_string())).await;
+    /// Add to it a backup just made of these folders, in the place of the sets with some of them alone. When
+    /// it cannot be written a later backup reads what it had not to.
+    async fn keep_backed_up(&self, plan: &Plan, mut before: Before, folders: &[String]) {
+        if before.host == self.host && before.covers(folders) {
+            return;
+        }
+        before.host.clone_from(&self.host);
+        if !before.covers(folders) {
+            before.sets.retain(|set| !set.iter().all(|folder| folders.contains(folder)));
+            before.sets.push(folders.to_vec());
+            before.sets.drain(..before.sets.len().saturating_sub(SETS_KEPT));
+        }
+        let (history, key) = (Arc::clone(&self.history), format!("{BACKED_UP}{}", plan.id));
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &json!(before).to_string())).await;
     }
 
     /// The folders of a plan that are there, those among them that are links, and what they stand on.
