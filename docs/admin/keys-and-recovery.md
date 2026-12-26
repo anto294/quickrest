@@ -137,9 +137,12 @@ in the repositories).
 warning, the retention removes nothing, and `quickrest restore` does not take that snapshot unless it is
 asked to. In the page choose the last one from before.
 
-### Or: an exported file, or restic alone
+### Or: an exported file, another key, or restic alone
 
 - With an **exported file** and its passphrase: Import (above), on any install.
+- With **only the recovery key** of a repository, or its own key: the configuration does not open with
+  it, the backups do. [Import the repository](../guide/plans.md#import-an-existing-repository) with that
+  key, make its snapshots the plan's, and restore.
 - **Without QuickRest**: restic with the repository's address and key from the kit reads every
   snapshot ([how](../guide/restore.md#restore-without-quickrest)).
 

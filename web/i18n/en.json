@@ -598,7 +598,7 @@
   "error.config_backup_invalid": "The configuration in this repository cannot be read.",
   "error.config_backup_missing": "There is no QuickRest configuration in this repository.",
   "error.config_broken": "The configuration cannot be read.",
-  "error.config_key_wrong": "This key does not open the configuration saved there.",
+  "error.config_key_wrong": "This key does not open the configuration saved there, which only the global key opens. With the recovery key, or the own key of a repository, import that repository instead: Plans, Import a repository.",
   "error.config_not_empty": "This install already has plans.",
   "error.confirm_phrase": "Type the confirmation phrase exactly.",
   "error.container_invalid": "{container} does not name a container: write docker:NAME or podman:NAME, or docker:PROJECT/* for all those of a project.",
