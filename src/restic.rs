@@ -120,6 +120,13 @@ static OWN_FILE: LazyLock<Regex> = LazyLock::new(|| {
 static CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\t\S+\.(go|s):\d+$").expect("a valid pattern"));
 /// How restic's check ends when it found something wrong: in the data, the index or the snapshots.
 const ERRORS_FOUND: &str = "repository contains errors";
+/// What restic says that has a code of the page: with a check, with "latest" where a plan has no
+/// snapshot, and with the ID of one that is not there.
+const SAID: &[(&str, &str)] = &[
+    (ERRORS_FOUND, "repo_damaged"),
+    ("no snapshot found", "no_snapshot"),
+    ("no matching ID found", "snapshot_unknown"),
+];
 /// Where restic sends who has a damaged repository: to its own list of bugs. A disk or a server is what
 /// damages one, and what to do is in the documentation.
 static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
@@ -130,18 +137,17 @@ static ASK_RESTIC: LazyLock<Regex> = LazyLock::new(|| {
 // ---------------------------
 //   code_of
 // ---------------------------
-/// The page's code for a run of restic that failed: by its exit code, else by what it said when there
-/// was no room left, or when a check found errors; default for anything else.
+/// The page's code for a run of restic that failed: by its exit code, else by what it said (SAID, or that
+/// there was no room left); default for anything else.
 pub fn code_of(exit_code: i32, said: &str, default: &str) -> String {
     match exit_code {
         EXIT_NO_REPO => "repo_missing",
         EXIT_LOCKED => "repo_locked",
         EXIT_WRONG_PASSWORD => "repo_wrong_password",
-        _ => no_room(said).unwrap_or(if said.contains(ERRORS_FOUND) {
-            "repo_damaged"
-        } else {
-            default
-        }),
+        _ => {
+            let known = || SAID.iter().find(|(words, _)| said.contains(words)).map(|(_, code)| *code);
+            no_room(said).or_else(known).unwrap_or(default)
+        }
     }
     .to_string()
 }
@@ -1472,6 +1478,10 @@ pub mod tests {
         let found = "pack 8601c941: does not exist\nFatal: repository contains errors";
         assert_eq!(code_of(1, found, "x"), "repo_damaged");
         assert_eq!(code_of(1, &format!("no space left on device\n{found}"), "x"), "storage_full");
+        let none = "Fatal: failed to find snapshot: snapshot filter (Paths:[] Tags:[[qr-plan-x]] Hosts:[]): no snapshot found";
+        assert_eq!(code_of(1, none, "x"), "no_snapshot");
+        let unknown = "Fatal: failed to find snapshot: no matching ID found for prefix \"deadbeef\"";
+        assert_eq!(code_of(1, unknown, "x"), "snapshot_unknown");
         assert_eq!(snapshot_id(Some("latest")).as_deref(), Some("latest"));
         assert_eq!(snapshot_id(Some("abc")), None);
         assert_eq!(snapshot_id(Some("--x")), None);
@@ -2549,6 +2559,15 @@ exit 3
             let dump = ["dump".to_string(), id, "/c.json".into()];
             let outcome = restic.run(&to, &dump, None, None, None, true, &cancel).await.unwrap();
             assert_eq!(outcome.stdout, b"{\"a\": 1}", "{url}: {:?}", outcome.stderr);
+            // One that is not there, and the latest of a plan that has none: each has its code.
+            for (asked, code) in [
+                (["ls", "--json", "deadbeef"], "snapshot_unknown"),
+                (["ls", "--tag=qr-plan-none", "latest"], "no_snapshot"),
+                (["restore", "--target=/nonexistent", "deadbeef"], "snapshot_unknown"),
+            ] {
+                let failed = restic.json(&to, &asked, &cancel).await.unwrap_err();
+                assert_eq!(failed.code, code, "{asked:?}: {failed:?}");
+            }
             // "latest" with the plan's tag is not the configuration's snapshot.
             let ls = ["ls".to_string(), "--json".into(), "--tag=qr-config".into(), "latest".into()];
             let listed = restic.run(&to, &ls, None, None, None, true, &cancel).await.unwrap();

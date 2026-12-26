@@ -684,7 +684,7 @@
   "error.name_untold": "Its name, or that of a folder above it, is not written in UTF-8, and it cannot be asked for alone: restore it, or download the folder that holds it.",
   "error.network": "The server cannot be reached.",
   "error.no_files": "Backed up, but there is no file in it, where there were some before. None of the older backups was removed. If it is meant to be so, open the plan and save it.",
-  "error.no_snapshot": "There is no snapshot to test yet.",
+  "error.no_snapshot": "There is no snapshot of this plan in the repository yet.",
   "error.not_append_only": "The storage is not append-only: its maintenance runs on its own.",
   "error.not_bool": "Yes or no expected.",
   "error.not_found": "Not found.",
