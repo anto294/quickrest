@@ -219,8 +219,12 @@ address and its key, or the recovery key), restic alone can read them anywhere:
 ```bash
 export RESTIC_REPOSITORY=<address from the kit> RESTIC_PASSWORD=<key from the kit>
 restic snapshots
-restic restore latest --target /tmp/restore
+restic restore <ID of a snapshot> --target /tmp/restore
 ```
+
+Take the ID of a snapshot of the plan: its tag begins with `qr-plan-`, and its folders are beside it. The
+one tagged `qr-config` is QuickRest's [own configuration](../admin/keys-and-recovery.md#the-configuration-in-the-repositories),
+sealed, and it is often the newest of all: `latest` would bring back that one file.
 
 To bring QuickRest itself back after losing the machine, see
 [Keys and recovery](../admin/keys-and-recovery.md#after-losing-the-machine).
