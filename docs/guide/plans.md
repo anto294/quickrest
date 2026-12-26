@@ -336,8 +336,8 @@ reads `/etc/fstab`:
   emptied by a mistake, or by an exclusion that takes all;
 - where QuickRest remembers nothing, as on a new machine where the
   [configuration was brought back](../admin/keys-and-recovery.md#bring-a-configuration-back), the
-  repository says how many files the last backup had: one with fewer than half of them is a warning, each
-  time, until the files are back;
+  repository says how many files the last backup had, of the plan or of the same folders: one with fewer
+  than half of them is a warning, each time, until the files are back;
 - in each of these cases the retention removes nothing, not even with **Apply the retention now** or in
   a [maintenance with a login](storages.md#append-only-storages-ransomware-protection). For a folder that
   is not there, it waits as long as an older backup has it;
@@ -347,7 +347,8 @@ reads `/etc/fstab`:
 
 When the disk is away for good, take its folder out of the plan, or leave it out. When the files are
 few, or none, because you want it so, open the plan and save it; from a terminal, any change of it
-with `quickrest change-plan` does.
+with `quickrest change-plan` does, and so does any change in its file for a plan of the
+[configuration as code](../admin/config-as-code.md).
 
 ### Runs and restarts
 

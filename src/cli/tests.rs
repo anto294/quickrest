@@ -1586,6 +1586,10 @@ async fn a_newest_snapshot_that_lacks_something_is_not_taken_unseen() {
             assert!(err.contains(words), "{more:?}: {err}");
         }
     }
+    assert!(
+        !bench.ok(&["snapshots", "Data"]).await.contains("adopt"),
+        "both are the plan's"
+    );
     let list = bench.json(&["snapshots", "Data", "--json"]).await;
     let ids: Vec<&str> = list
         .as_array()
@@ -3607,6 +3611,17 @@ async fn the_small_ones_from_the_terminal() {
     let made = bench.ok(&words).await;
     assert!(made.starts_with("Again is made: on disk, in main."), "{made}");
     assert!(bench.ok(&["snapshots", "Again"]).await.lines().count() > 1);
+    // Until then they are listed as what they are; and the newest of the plan is none of them.
+    let listed = bench.ok(&["snapshots", "Again"]).await;
+    assert!(
+        listed.contains("not made by this plan") && listed.ends_with("To make them the plan's: quickrest adopt PLAN\n"),
+        "{listed}"
+    );
+    let (code, _, err) = bench.run(&["ls", "Again"]).await;
+    assert!(
+        code == EXIT_FAILED && err.contains("There is no snapshot of this plan") && err.contains("then --snapshot ID"),
+        "{err}"
+    );
     let (code, _, err) = bench.run(&["adopt", "Again"]).await;
     assert!(
         code == EXIT_FAILED && err.starts_with("The retention of the plan will count"),

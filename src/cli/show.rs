@@ -144,6 +144,7 @@ fn here(code: &str) -> Option<String> {
         "repo_locked" => "Here: quickrest unlock PLAN",
         "restore_unmounted" => "To write there all the same: --without-disk",
         "own_key_missing" => "Here: quickrest change-key PLAN --new @FILE",
+        "no_snapshot" => "Those that another plan made there: quickrest snapshots PLAN, then --snapshot ID",
         "repo_damaged" | "storage_full" => return Some(text(&format!("hint.{code}"), &[])),
         _ => return None,
     };
@@ -1377,8 +1378,8 @@ pub fn deletions(deletions: &Value, names: &Names) -> String {
 // ---------------------------
 //   Snapshots in words
 // ---------------------------
-/// The snapshots of a repository.
-pub fn snapshots(snapshots: &Value) -> String {
+/// The snapshots of the repository of a plan, and that some of them are not the plan's.
+pub fn snapshots(snapshots: &Value, plan: &str) -> String {
     let rows: Vec<Vec<String>> = list(snapshots)
         .iter()
         .map(|snapshot| {
@@ -1402,7 +1403,14 @@ pub fn snapshots(snapshots: &Value) -> String {
     if rows.is_empty() {
         return "No snapshot.\n".into();
     }
-    table(&["ID", "MADE", ">FILES", ">SIZE", "HOST", ""], &rows)
+    let mut shown = table(&["ID", "MADE", ">FILES", ">SIZE", "HOST", ""], &rows);
+    let foreign = list(snapshots).iter().filter(|snapshot| snapshot["plan"] != plan).count();
+    if foreign > 0 {
+        let count = foreign.to_string();
+        let said = text("snapshot.foreign", &[("count", count.clone()), ("n", count)]);
+        let _ = writeln!(shown, "{said} To make them the plan's: quickrest adopt PLAN");
+    }
+    shown
 }
 
 /// The size, the time and the path of an entry: a folder has no size, and ends with a "/".

@@ -603,6 +603,49 @@ async fn a_backup_made_before_the_files_are_back_takes_no_place() {
     another_machine();
     fill(1);
     assert_eq!(backup().await.0, "");
+    // Set up again by its file the plan has another ID, and none of the snapshots is its own: those of the
+    // same folders say how many files there were. Those of other folders say nothing.
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    let file = PathBuf::from(engine.store.config().repo(&repo).unwrap().url.clone()).join("repo.json");
+    let of_another_plan = |folders: Option<Value>| {
+        let mut told: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let newest = told["snapshots"].as_array().unwrap().last().unwrap().clone();
+        let mut newest = newest;
+        newest["tags"] = json!(["qr-plan-otherpla"]);
+        if let Some(folders) = folders {
+            newest["paths"] = folders;
+        }
+        told["snapshots"] = json!([newest]);
+        std::fs::write(&file, told.to_string()).unwrap();
+        another_machine();
+    };
+    of_another_plan(None);
+    fill(0);
+    let (code, told) = backup().await;
+    assert_eq!(code, "no_files", "{told}");
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    // With some of its own, a newer one of another plan is not what it is measured by.
+    let mut told: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let own = told["snapshots"].as_array().unwrap().last().unwrap().clone();
+    let mut other = own.clone();
+    other["id"] = json!("f".repeat(64));
+    other["time"] = json!("2100-01-01T00:00:00+00:00");
+    other["tags"] = json!(["qr-plan-otherpla"]);
+    other["summary"]["total_files_processed"] = json!(12);
+    told["snapshots"] = json!([own, other]);
+    std::fs::write(&file, told.to_string()).unwrap();
+    another_machine();
+    fill(0);
+    let (code, told) = backup().await;
+    let said = told["error"].as_str().unwrap_or_default().to_string();
+    assert!(code == "no_files" && said.contains("where there were 30"), "{told}");
+    fill(30);
+    assert_eq!(backup().await.0, "");
+    of_another_plan(Some(json!(["/srv/elsewhere"])));
+    fill(0);
+    assert_eq!(backup().await.0, "");
 }
 
 /// Files, and a folder, that cannot be read: each is named in the log once, in words, and the first with

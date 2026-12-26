@@ -621,12 +621,12 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         }
         "snapshots" => {
             let names = names(service).await?;
-            let (_, repo) = place(&names, asked)?;
+            let (plan, repo) = place(&names, asked)?;
             let list = service.ask("GET", &format!("/api/v1/repos/{repo}/snapshots"), None).await?;
             if json {
                 console.say_json(&list);
             } else {
-                console.say(&show::snapshots(&list));
+                console.say(&show::snapshots(&list, &plan));
             }
         }
         "ls" => {

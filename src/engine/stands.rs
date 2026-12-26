@@ -321,7 +321,8 @@ impl Engine {
     }
 
     /// What a backup is to be compared with: what is remembered of the last whole one here, or else how many
-    /// files the newest snapshot of the plan has in its repository.
+    /// files the newest snapshot of the plan has in its repository or, when it has none, that of the same
+    /// folders.
     pub(super) async fn compared_with(&self, op: &Operation, plan: &Plan, target: &Target) -> Stood {
         let (history, id) = (Arc::clone(&self.history), plan.id.clone());
         let kept = tokio::task::spawn_blocking(move || remembered(&history, &id)).await;
@@ -329,18 +330,31 @@ impl Engine {
             return kept;
         }
         let tag = format!("--tag={}", plan.tag());
-        // Of each machine and set of folders there have been. A lock is not waited for, nor taken away: that
-        // is the backup's, which says so; and it tells why when nothing can be read.
-        let asked = ["snapshots", &tag, "--latest=1", "--no-lock"];
-        let listed = self.restic.json(target, &asked, &op.cancel).await;
-        let listed = listed.unwrap_or_default();
         let time = |snapshot: &&Value| {
             snapshot["time"]
                 .as_str()
                 .and_then(|time| time.parse::<jiff::Timestamp>().ok())
         };
-        let newest = listed.as_array().into_iter().flatten().max_by_key(time);
-        let files = newest.and_then(|snapshot| snapshot["summary"]["total_files_processed"].as_u64());
+        // The same folders, whatever plan they were of: on a machine that was set up again by its file
+        // (declared.rs), or where the repository was imported, this plan is another one with another ID.
+        let folders = |snapshot: &&Value| {
+            let of: Option<BTreeSet<&str>> = snapshot["paths"].as_array()?.iter().map(Value::as_str).collect();
+            Some(of? == plan.paths.iter().map(String::as_str).collect())
+        };
+        let mut files = None;
+        for own in [true, false] {
+            // Of each machine and set of folders there have been. A lock is not waited for, nor taken away:
+            // that is the backup's, which says so; and it tells why when nothing can be read.
+            let asked = ["snapshots", "--latest=1", "--no-lock", &tag];
+            let asked = if own { &asked[..] } else { &asked[..3] };
+            let listed = self.restic.json(target, asked, &op.cancel).await.unwrap_or_default();
+            let all = listed.as_array().into_iter().flatten();
+            let newest = all.filter(|one| own || folders(one) == Some(true)).max_by_key(time);
+            files = newest.and_then(|snapshot| snapshot["summary"]["total_files_processed"].as_u64());
+            if newest.is_some() {
+                break;
+            }
+        }
         Stood {
             files: files.unwrap_or(0),
             there: files.is_some(),

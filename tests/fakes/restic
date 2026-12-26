@@ -229,6 +229,16 @@ def find(data, ident, tags=()):
     return next((s for s in data["snapshots"] if s["id"].startswith(ident)), None)
 
 
+
+def missing(ident, tags):
+    """What restic says of a snapshot that find did not find."""
+    if ident == "latest":
+        said = f"snapshot filter (Paths:[] Tags:[[{' '.join(tags)}]] Hosts:[]): no snapshot found"
+    else:
+        said = f'no matching ID found for prefix "{ident}"'
+    return "Fatal: failed to find snapshot: " + said
+
+
 def scan(opts, pos):
     """Count the files of each folder as the engine's scan does: --exclude patterns are matched on names
     alone, and so are those of --apart=NAME=PATTERN, counted apart for each combination of names.
@@ -461,7 +471,7 @@ def main():
     elif command == "ls":
         snap = find(data, pos[0], opts.get("tag", []))
         if snap is None:
-            print("Fatal: no matching ID found", file=sys.stderr)
+            print(missing(pos[0], opts.get("tag", [])), file=sys.stderr)
             sys.exit(1)
         if len(pos) == 1:
             # The whole snapshot, every file with its size and time (nanoseconds, UTC).
@@ -490,7 +500,7 @@ def main():
         # The changes from the first snapshot to the second, then the statistics.
         first, second = find(data, pos[0]), find(data, pos[1])
         if first is None or second is None:
-            print("Fatal: no matching ID found", file=sys.stderr)
+            print(missing(pos[0], opts.get("tag", [])), file=sys.stderr)
             sys.exit(1)
 
         def files(snap):

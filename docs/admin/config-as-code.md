@@ -102,6 +102,21 @@ plans:
 - Anchors and aliases (`&`, `*`), several documents in a file and files over 1 MiB are
   refused.
 
+### After losing the machine
+
+Install QuickRest again with the same file and the same secrets, the global key among them: the storages
+and the plans are made again, and open the repositories that are there. The snapshots in them are of the
+plans of before, whose IDs were others: they are listed, and the retention leaves them alone. To go on
+with them, make them the plan's, on its page or here, then restore the files:
+
+```sh
+sudo quickrest adopt Documents
+sudo quickrest restore Documents /srv/documents --in-place
+```
+
+A backup that runs before the files are back [ends with a warning](../guide/plans.md#when-a-disk-is-not-mounted),
+and nothing is removed.
+
 ### Secrets
 
 A secret (a storage's `secrets`, a plan's `password`, `db_password`, `healthcheck_url`, a
