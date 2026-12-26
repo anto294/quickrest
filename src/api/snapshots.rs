@@ -511,7 +511,8 @@ async fn restore_asked(parts: &Parts, id: &str, body: &Bytes) -> Result<Request,
     };
     let request = Request::parse(&read_json(body)?).map_err(|code| error(400, code))?;
     let (asked, plan, roots) = (request.clone(), config.plan(&repo.plan).cloned(), parts.store.roots.clone());
-    let looked = blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await?;
+    let held = parts.engine.in_use().await.map_err(|err| error(500, err.code()))?;
+    let looked = blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, &held, false)).await?;
     looked.map_err(|err| error(400, err.code))?;
     // The plan's own command may mount what is away: then the restore itself looks, after it.
     let plan = config.plan(&repo.plan);
@@ -597,7 +598,10 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
     let config = parts.store.config();
     let plan_id = repo_plan(parts, &id);
     let (asked, plan, roots) = (request.clone(), config.plan(&plan_id).cloned(), parts.store.roots.clone());
-    let runs = match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, false)).await {
+    let Ok(held) = parts.engine.in_use().await else {
+        return error(500, "internal_error");
+    };
+    let runs = match blocking(move || restoring::runs(&asked, plan.as_ref(), &roots, &held, false)).await {
         Ok(Ok(runs)) => runs,
         Ok(Err(err)) => return error(400, err.code),
         Err(response) => return response,
@@ -679,6 +683,7 @@ pub(super) async fn post_restore_preview(State(app): State<App>, Path(id): Path<
         "truncated": seen.truncated,
         "partial": partial,
         "spared": spared_all,
+        "untouched": runs.iter().flat_map(|run| &run.apart).collect::<Vec<_>>(),
     }))
     .into_response()
 }

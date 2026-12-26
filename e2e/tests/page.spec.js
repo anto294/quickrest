@@ -382,7 +382,7 @@ test("a restore where the disk is not mounted is refused, and goes on only if on
 test("a restore over files that does not seem to fit goes on once one agrees", async ({ page }) => {
   // The thin disk of a virtual machine: 3 GiB in size, and most of it holes.
   const GIB = 1024 ** 3;
-  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 3 * GIB, free: GIB, changes: [], truncated: false, partial: false, spared: [] };
+  const seen = { add: 1, replace: 0, delete: 0, same: 0, bytes: 3 * GIB, free: GIB, changes: [], truncated: false, partial: false, spared: [], untouched: ["/srv/repos/documents"] };
   let restored = 0;
   await page.route("**/api/v1/repos/*/restore**", (route) => {
     if (route.request().url().endsWith("/preview")) return route.fulfill({ json: seen });
@@ -400,6 +400,8 @@ test("a restore over files that does not seem to fit goes on once one agrees", a
   await button("Preview").click();
   await expect(box).toContainText("3 GiB to write, but only 1 GiB free there: not enough space.");
   await expect(button("Restore")).toBeDisabled();
+  // A repository inside what is restored is left alone, and named.
+  await expect(box.locator(".restore-preview")).toContainText("or a file of its own./srv/repos/documents");
   expect(await overflows(page)).toEqual([]);
   await box.getByText("Go on though it may not fit").click();
   await box.getByLabel("Password").fill("e2e-password-123");
@@ -2661,7 +2663,7 @@ test("a plan is duplicated with its choices, and without what is its own", async
   expect(plan.replicas[0].password).not.toBe(plan.password);
   expect(plan).toMatchObject({ name: "Old papers", path: "family/Old-papers", enabled: true });
   // Every other field as the plan has it, and none that only the page knows of.
-  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "name", "path", "password", "replicas", "enabled"];
+  const own = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "repositories", "name", "path", "password", "replicas", "enabled"];
   const rest = (document) => Object.fromEntries(Object.entries(document).filter(([field]) => !own.includes(field)));
   expect(rest(plan)).toEqual(rest(original));
   const fields = await page.evaluate(() => Object.keys(newPlanDocument()));
@@ -3382,6 +3384,40 @@ test("notifications that do not get through are said on the dashboard", async ({
   await expect(said).toHaveCount(0);
 });
 
+test("the repositories among the folders of a plan are told, and those of others can be left out", async ({ page }) => {
+  let held = [];
+  await answerWith(page, "/api/v1/config", (config) => {
+    const [plan] = config.plans;
+    config.plans.push({ ...plan, id: "photosxx", name: "Photos", replicas: [] });
+    held = [{ path: "/srv/repos/documents", plan: plan.id, left_out: true }, { path: "/srv/repos/[p]hotos", plan: "photosxx", left_out: false }];
+    plan.repositories = held;
+  });
+  const asked = [];
+  await page.route("**/api/v1/plans/dry-run", (route) => {
+    const body = route.request().postDataJSON();
+    asked.push(body);
+    const left = held.filter((repo) => repo.left_out || !body.excludes.length);
+    return route.fulfill({ json: { files: 3, dirs: 1, others: 0, bytes: 9, folders: [{ path: "/srv", files: 3, dirs: 1, others: 0, bytes: 9, inside: "", apart: [] }], missing: [], links: [], repositories: left, errors: 0, unreadable: [], truncated: false } });
+  });
+  await logIn(page);
+  await openPlan(page);
+  await expect(page.locator(".fact-note").first()).toContainText("Its own repository left out · With the repositories of Photos");
+  expect(await overflows(page)).toEqual([]);
+  await page.locator(".fact").first().getByRole("button", { name: "Change" }).click();
+  const panel = page.getByRole("dialog");
+  await panel.getByRole("button", { name: "Count" }).click();
+  await expect(panel).toContainText("Not backed up, since it would grow by itself at each backup: /srv/repos/documents");
+  const others = panel.locator(".banner", { hasText: "The backups of other plans are in these folders, and are backed up once more: Photos" });
+  expect(await faintWords(page, ".count-row, .banner")).toEqual([]);
+  await others.getByRole("button", { name: "Leave them out" }).click();
+  await expect(panel.getByLabel("Leave out, by pattern", { exact: true })).toHaveValue("/srv/repos/\\[p]hotos");
+  await panel.getByRole("button", { name: "Count" }).click();
+  await expect(panel).toContainText("Not backed up, since it would grow by itself");
+  await expect(others).toHaveCount(0);
+  expect(asked.map((body) => body.excludes.length)).toEqual([0, 1]);
+  expect(asked[0].id).toMatch(/^[a-z0-9]{8}$/);
+});
+
 test("the key of a repository that is not here is asked for", async ({ page }) => {
   let missing = true;
   await answerWith(page, "/api/v1/config", (config) => {
@@ -3912,7 +3948,7 @@ test("every field of a plan that changes is told, and a secret only that it does
       paths: ["/srv/other"], containers: ["docker:shop/*"], excludes: ["*.iso"], iexcludes: ["*.ISO"], tags: ["x"], database: { kind: "mysql", name: "shop" },
       retention: { ...plan.retention, keep_daily: 1 }, hooks: { ...plan.hooks, before: "dump.sh" }, replicas: [{ storage: plan.storage, path: "copy" }],
     };
-    const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "declared"];
+    const outside = ["id", "rev", "problems", "healthcheck_set", "db_password_set", "repositories", "declared"];
     const silent = Object.keys(plan).filter((name) => !outside.includes(name) && !(name === "source_path"))
       .filter((name) => !planChanges(plan, { ...plan, [name]: special[name] ?? other(plan[name]) }).length);
     const secret = planChanges({ ...plan, healthcheck_set: true }, { ...plan, healthcheck_url: "https://hc.example/ping/very-secret", db_password: "very-secret" });

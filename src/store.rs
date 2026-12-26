@@ -1551,6 +1551,11 @@ pub mod tests {
             inplace: [root("data"), root("inplace")].concat(),
             repo: root("repos"),
         };
+        store_with(folder, roots)
+    }
+
+    /// A store in folder, with these roots and the fake rclone.
+    pub fn store_with(folder: &Path, roots: Roots) -> Store {
         let history = Arc::new(History::open(&folder.join("history.db")).unwrap());
         Store::new(
             &folder.join("config.json"),

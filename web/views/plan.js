@@ -149,6 +149,13 @@ function planFacts(plan) {
     plan.one_file_system && !plan.source ? t("plan.one_file_system_short") : null,
     plan.fs_snapshot && !plan.source ? t("plan.fs_snapshot_short") : null,
   ].filter(Boolean).join(" · ");
+  // The repositories among them: its own, which it leaves out, and those it takes once more.
+  const repos = plan.repositories || [];
+  const taken = [...new Set(repos.filter((repo) => !repo.left_out).map((repo) => planName(repo.plan)))].join(", ");
+  const reposNote = [
+    repos.some((repo) => repo.left_out) ? t("held.own_short") : null,
+    taken ? t("held.others_short", { names: taken }) : null,
+  ].filter(Boolean).join(" · ");
   // A storage's folder is backed up through its local copy: the card says where that is.
   const whatValue = dumpsDatabase(plan)
     ? el("span", {}, el("span", { text: databaseText(plan) }), el("small", { class: "muted block", text: t("db.file", { file: dumpFileName(plan.database) }) }))
@@ -179,7 +186,7 @@ function planFacts(plan) {
   const files = el("span");
   const grid = el("div", { class: "facts-grid" },
     factCard(plan, "what", t("plan.what"), ofContainers ? [el("span", { text: containersText(plan) }), el("small", { class: "muted mono block" }, whatValue)] : whatValue,
-      [files, whatNote, ofContainers && can("admin") ? uncoveredNote(plan) : null]),
+      [files, whatNote, reposNote ? el("span", { class: "block", title: repos.map((repo) => repo.path).join("\n"), text: reposNote }) : null, ofContainers && can("admin") ? uncoveredNote(plan) : null]),
     factCard(plan, "where", t("plan.where"), whereValue(plan), null),
     factCard(plan, "when", t("plan.schedule"), schedule, whenNote),
     factCard(plan, "retention", t("plan.retention"), describeRetention(plan.retention, plan.forget), keptAll && plan.forget ? t("plan.retention_append_only") : null),

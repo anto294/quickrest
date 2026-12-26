@@ -129,6 +129,9 @@ function restorePreviewNode(seen, writesOver) {
     spared.length ? el("div", { class: "stack" },
       el("p", { class: "muted small", text: t("restore.preview_spared") }),
       el("ul", { class: "mono small" }, spared.slice(0, RESTORE_CHANGES_SHOWN).map((path) => el("li", { text: path })))) : null,
+    (seen.untouched || []).length ? el("div", { class: "stack" },
+      el("p", { class: "muted small", text: t("restore.preview_untouched") }),
+      el("ul", { class: "mono small" }, seen.untouched.map((path) => el("li", { text: path })))) : null,
     nothing && !seen.partial ? el("p", { class: "muted", text: t("restore.preview_nothing") }) : null,
     rows.length ? el("div", { class: "table-scroll tall" }, el("table", { class: "list" }, el("tbody", {}, rows))) : null,
     seen.truncated || seen.changes.length > RESTORE_CHANGES_SHOWN ? el("p", { class: "muted small", text: t("restore.preview_more", { shown: Math.min(seen.changes.length, RESTORE_CHANGES_SHOWN) }) }) : null);

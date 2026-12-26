@@ -3177,6 +3177,102 @@ async fn protected_snapshots_are_never_forgotten() {
     assert_eq!(op.status(), SUCCESS);
 }
 
+/// A plan of a folder that holds its own repository leaves it out, and no restore goes over it: not even
+/// from the snapshots of before, which have it (the fake engine takes all, as every version did), and
+/// not when the folder is rolled back, which deleted the snapshots made since.
+#[tokio::test]
+async fn the_repository_among_the_files_is_left_alone() {
+    let dir = tempfile::tempdir().unwrap();
+    let srv = dir.path().join("srv");
+    let at = |name: &str| srv.join(name).to_string_lossy().into_owned();
+    std::fs::create_dir_all(at("docs")).unwrap();
+    std::fs::create_dir_all(at("backups")).unwrap();
+    std::fs::write(at("docs/a.txt"), "first").unwrap();
+    let whole = vec![srv.to_string_lossy().into_owned()];
+    let roots = crate::config::Roots {
+        backup: whole.clone(),
+        restore: vec![dir.path().to_string_lossy().into_owned()],
+        inplace: whole.clone(),
+        repo: whole.clone(),
+    };
+    let store = Arc::new(crate::store::tests::store_with(dir.path(), roots));
+    store.set_global_key("global-key-123").await.unwrap();
+    let disk = json!({"name": "disk", "kind": "local", "location": at("backups")});
+    let disk = store.save_storage(None, &disk).await.unwrap().id;
+    let extra = json!({"paths": whole, "forget": false, "retries": 0});
+    let plan = plan_on(&store, dir.path(), &disk, "own", extra).await.id;
+    let (restic, commands) = fake_restic(dir.path());
+    let logs = LogBuffer::new(1000, false);
+    let engine = Engine::new(Arc::clone(&store), Arc::new(restic), logs, "h", dir.path().join("tmp"), false);
+    let (made, never) = (["init".to_string()], CancellationToken::new());
+    let target = store.target(store.config().repo(&plan).unwrap(), None).unwrap();
+    let ran = engine.restic.run(&target, &made, None, None, None, false, &never).await;
+    assert_eq!(ran.unwrap().exit_code, 0);
+    let own = at("backups/own");
+    let snapshots = || {
+        let text = std::fs::read_to_string(format!("{own}/repo.json")).unwrap();
+        let told: Value = serde_json::from_str(&text).unwrap();
+        told["snapshots"].as_array().unwrap().clone()
+    };
+    let mut first = Value::Null;
+    for text in ["first", "second", "third"] {
+        std::fs::write(at("docs/a.txt"), text).unwrap();
+        let told = run(&engine, BACKUP, &plan, Some(&plan), Value::Null).await.with_log();
+        assert_eq!(told["status"], SUCCESS, "{told}");
+        let said = format!("Left out, the repository of this plan: {own}");
+        assert!(told["log"].to_string().contains(&said), "{told}");
+        if first.is_null() {
+            first = told["summary"]["snapshot_id"].clone();
+        }
+    }
+    let excluded = format!("--exclude={own}");
+    let backups = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|line| line.contains("backup --json"))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        backups.len() == 3 && backups.iter().all(|line| line.contains(&excluded)),
+        "{backups:?}"
+    );
+    let before = snapshots();
+    for existing in ["rollback", "replace"] {
+        std::fs::write(at("docs/a.txt"), "last").unwrap();
+        std::fs::write(at("docs/new.txt"), "x").unwrap();
+        let asked = json!({"snapshot": first, "paths": whole, "into": "in_place", "existing": existing});
+        let told = run(&engine, RESTORE, &plan, None, asked).await.with_log();
+        assert_eq!(told["status"], SUCCESS, "{told}");
+        assert_eq!(std::fs::read_to_string(at("docs/a.txt")).unwrap(), "first", "{existing}");
+        assert_eq!(srv.join("docs/new.txt").exists(), existing == "replace");
+        assert_eq!(snapshots(), before, "{existing}: the repository is as it was");
+        assert_eq!(told["summary"]["untouched"], json!([own]));
+        assert!(
+            told["log"]
+                .to_string()
+                .contains(&format!("Not touched, since QuickRest uses it: {own}"))
+        );
+    }
+    let asked = json!({"snapshot": first, "paths": [format!("{own}/repo.json")], "into": "in_place", "existing": "replace"});
+    let op = run(&engine, RESTORE, &plan, None, asked).await;
+    assert_eq!(op.error_code().as_deref(), Some("restore_over_repository"));
+    assert_eq!(snapshots(), before);
+    // Nor over what QuickRest has open.
+    let state = std::fs::canonicalize(dir.path()).unwrap();
+    for name in [
+        "config.json",
+        "secrets.json",
+        "history.db",
+        "history.db-wal",
+        "rclone.conf",
+        "backups",
+    ] {
+        let path = state.join(name).to_string_lossy().into_owned();
+        assert!(engine.in_use().await.unwrap().contains(&path), "{name}");
+    }
+}
+
 /// A copy of a repository that lets nothing go takes the snapshots that its own retention keeps, those
 /// that are pinned too, and not each night all those that it has forgotten. While the retention
 /// waits, and in a plan that keeps everything, it takes them all.

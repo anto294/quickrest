@@ -2395,7 +2395,7 @@ exit 3
             restore: vec![back.to_string_lossy().into_owned()],
             ..Default::default()
         };
-        let runs = crate::restoring::runs(&asked, None, &roots, true).unwrap();
+        let runs = crate::restoring::runs(&asked, None, &roots, &[], true).unwrap();
         let args = runs[0].args("latest", "p", false);
         let ran = restic.run(to, &args, None, None, None, false, &never).await.unwrap();
         assert_eq!(ran.exit_code, EXIT_OK, "{:?}", ran.stderr);

@@ -415,7 +415,8 @@ impl Engine {
     /// The runs of restic a restore needs (restoring::runs, off the async threads).
     async fn restore_plan(&self, request: &Request, plan: Option<&Plan>, make: bool) -> OpResult<Vec<restoring::Run>> {
         let (request, plan, roots) = (request.clone(), plan.cloned(), self.store.roots.clone());
-        let runs = tokio::task::spawn_blocking(move || restoring::runs(&request, plan.as_ref(), &roots, make))
+        let held = self.in_use().await?;
+        let runs = tokio::task::spawn_blocking(move || restoring::runs(&request, plan.as_ref(), &roots, &held, make))
             .await
             .map_err(|err| OpError::failed("internal_error", &err.to_string()))??;
         Ok(runs)
@@ -478,6 +479,15 @@ impl Engine {
     ) -> OpResult<()> {
         self.refuse_away(op, request, plan).await?;
         let runs = self.restore_plan(request, plan, true).await?;
+        let untouched: Vec<&String> = runs.iter().flat_map(|run| &run.apart).collect();
+        for repo in &untouched {
+            self.log(op, &format!("Not touched, since QuickRest uses it: {repo}"), SOURCE_QUICKREST);
+        }
+        if !untouched.is_empty() {
+            op.summary(|s| {
+                s.insert("untouched".into(), json!(untouched));
+            });
+        }
         let _shared = self.shared(&[&repo.id], &op.cancel).await?;
         let target = &self.with_key_now(target, &repo.id);
         self.start(op);

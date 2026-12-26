@@ -2839,13 +2839,26 @@ async fn a_dry_run_from_the_terminal() {
     // Cut after its time, and what cannot be read: in words.
     let counted = json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": true, "errors": 2,
         "unreadable": [{"item": "/a\u{1b}b", "error": "permission denied"}]});
-    let told = show::dry_run("Data", &counted, None);
+    let names = Names {
+        config: json!({"plans": [{"id": "photos00", "name": "Photos"}]}),
+    };
+    let told = show::dry_run("Data", &counted, None, &names);
     assert!(
         told.starts_with("A backup of Data: At least 1 file, 5 B\n! The count was stopped")
             && told.contains("\n! 2 items cannot be read"),
         "{told}"
     );
     assert!(told.ends_with(": permission denied\n") && !told.contains('\u{1b}'), "{told}");
+    // The repositories in the folders: its own, left out, and that of another plan.
+    let held = json!([{"path": "/srv/r/data", "plan": "data0000", "left_out": true}, {"path": "/srv/r/photos", "plan": "photos00", "left_out": false}]);
+    let counted =
+        json!({"files": 1, "bytes": 5, "folders": [], "missing": [], "truncated": false, "errors": 0, "repositories": held});
+    assert_eq!(
+        show::dry_run("Data", &counted, None, &names),
+        "A backup of Data: 1 file, 5 B\n  Not backed up, since it would grow by itself at each backup: /srv/r/data, the repository of \
+         the backups themselves.\n! The backups of other plans are in these folders, and are backed up once more: Photos \
+         (/srv/r/photos)\n"
+    );
 }
 
 /// Who is locked out comes back in: a password made and shown once, or one of theirs; and no second

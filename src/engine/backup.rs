@@ -417,6 +417,21 @@ impl Engine {
             args.push("--group-by=tags".into());
         }
         args.extend(plan.sources().filter_args());
+        // Not its own repository, nor one that grows with it.
+        for held in self
+            .repositories_in(plan.into())
+            .await
+            .iter()
+            .filter(|held| held.left_out && copy.is_none())
+        {
+            args.push(format!("--exclude={}", crate::restoring::literal(&held.path)));
+            let whose = if held.plan == plan.id {
+                "the repository of this plan"
+            } else {
+                "a repository that holds this plan's"
+            };
+            self.log(op, &format!("Left out, {whose}: {}", held.path), SOURCE_QUICKREST);
+        }
         // The folders read from snapshots of their filesystems, taken now (not for a local copy).
         let taken = if plan.fs_snapshot && copy.is_none() {
             op.phase("snapshot");

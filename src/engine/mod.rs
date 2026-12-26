@@ -86,7 +86,9 @@ use tokio::sync::{
 use tokio_util::sync::CancellationToken;
 
 use crate::config::{self, CONFIG_TAG, PIN_TAG, Plan, Repo};
-use crate::consts::{SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC};
+use crate::consts::{
+    CACHE_DIR, CONFIG_FILE, HISTORY_DB, SECRETS_FILE, SOURCE_HOOK, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC, WEB_DIR,
+};
 use crate::deletions::{Deletions, MAX_DELAY_HOURS, local_time, now as now_seconds, same_snapshot};
 use crate::history::{self, CANCELLED, FAILED, History, OpRow, QUEUED, RUNNING, SUCCESS, WARNING};
 use crate::keys;
@@ -108,6 +110,20 @@ mod stands;
 #[cfg(test)]
 mod tests;
 mod upkeep;
+
+/// What QuickRest reads and writes while it runs, in its configuration folder: a restore of a folder above
+/// it leaves it as it is (Engine::in_use).
+const OWN: &[&str] = &[
+    CONFIG_FILE,
+    SECRETS_FILE,
+    HISTORY_DB,
+    "history.db-wal",
+    "history.db-shm",
+    "rclone.conf",
+    crate::selfbackup::COPIES_DIR,
+    CACHE_DIR,
+    WEB_DIR,
+];
 
 /// A backup of a plan.
 pub const BACKUP: &str = "backup";
@@ -1312,6 +1328,35 @@ impl Engine {
                 return Ok((permits, guard));
             }
         }
+    }
+
+    /// How a path really is (Watch::real).
+    fn real(disks: Option<&crate::disks::Watch>, path: &str) -> PathBuf {
+        disks.map_or_else(
+            || paths::realpath(std::path::Path::new(path)),
+            |disks| PathBuf::from(disks.real(path)),
+        )
+    }
+
+    /// What no restore goes over, as it really is: the folders of all the repositories of this machine
+    /// (held::repositories), and the files of QuickRest's own state, which it has open (OWN).
+    pub async fn in_use(&self) -> OpResult<Vec<String>> {
+        let (config, disks, own) = (self.store.config(), self.disks.get().cloned(), self.store.dir());
+        let look = move || {
+            let mut found = crate::held::repositories(&config, &|path| Self::real(disks.as_deref(), path));
+            let own = paths::realpath(&own);
+            found.extend(OWN.iter().map(|name| own.join(name).to_string_lossy().into_owned()));
+            found
+        };
+        let looked = tokio::task::spawn_blocking(look).await;
+        looked.map_err(|err| OpError::failed("internal_error", &err.to_string()))
+    }
+
+    /// The repositories of this machine among the files of a plan (held::Places).
+    pub async fn repositories_in(&self, files: crate::held::Files) -> Vec<crate::held::Held> {
+        let (config, disks) = (self.store.config(), self.disks.get().cloned());
+        let look = move || crate::held::Places::look(&config, &|path| Self::real(disks.as_deref(), path)).among(&files);
+        tokio::task::spawn_blocking(look).await.unwrap_or_default()
     }
 
     /// The semaphore of a storage, made again when its max_concurrent changed (for the operations from now on).

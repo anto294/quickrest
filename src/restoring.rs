@@ -318,6 +318,8 @@ pub struct Run {
     /// What the plan's backups leave out, for a run that deletes: asked of each path
     /// restic would delete before it deletes any (Spared).
     pub guard: Option<Guard>,
+    /// The repositories inside the target that are left as they are, among the excludes too.
+    pub apart: Vec<String>,
 }
 
 // ---------------------------
@@ -513,7 +515,7 @@ impl Pattern {
     /// A pattern of a plan; None for one that cannot be followed: "!" takes back what an
     /// earlier pattern left out (only restic can tell what remains), and a part that is not
     /// well formed is one restic itself refuses.
-    fn parse(text: &str, any_case: bool) -> Option<Self> {
+    pub fn parse(text: &str, any_case: bool) -> Option<Self> {
         if text.starts_with('!') {
             return None;
         }
@@ -819,7 +821,7 @@ pub fn told_above(path: &str) -> &str {
 // ---------------------------
 /// A path as a pattern that matches it alone: each pattern character escaped, and a set for each
 /// that stands for a byte that is not UTF-8.
-fn literal(path: &str) -> String {
+pub fn literal(path: &str) -> String {
     let mut pattern = String::with_capacity(path.len());
     for c in path.chars() {
         if c == char::REPLACEMENT_CHARACTER {
@@ -874,8 +876,9 @@ fn laid_out(request: &Request) -> (String, Vec<String>) {
 //   rollback_of
 // ---------------------------
 /// The run that rolls folder back to the snapshot: restic starts from it and deletes in it,
-/// leaving alone what the plan's backups leave out. mountinfo is /proc/self/mountinfo.
-fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str) -> Result<Run, PathError> {
+/// leaving alone what the plan's backups leave out, and the repositories in it (apart). mountinfo
+/// is /proc/self/mountinfo.
+fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str, apart: Vec<String>) -> Result<Run, PathError> {
     let mut run = Run {
         target: folder.to_string(),
         subfolder: folder.to_string(),
@@ -899,12 +902,15 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str) -> Result<Run, PathEr
             guard.patterns.push(pattern);
         }
     }
-    // The filesystems mounted inside, which a plan that stays on one never read.
-    let mounted = if plan.one_file_system {
+    // The filesystems mounted inside, which a plan that stays on one never read; and the
+    // repositories, kept the same way.
+    let mut mounted = if plan.one_file_system {
         paths::mounts_inside(folder, mountinfo)
     } else {
         Vec::new()
     };
+    mounted.extend(apart.iter().cloned());
+    run.apart = apart;
     let inner = mounted.iter().filter_map(|point| below(point, folder));
     run.excludes.extend(inner.map(|p| literal(&p)));
     // What the plan leaves out by a cache's mark or by size has no pattern: restic is told
@@ -933,8 +939,15 @@ fn rollback_of(folder: &str, plan: &Plan, mountinfo: &str) -> Result<Run, PathEr
 // ---------------------------
 //   in_place
 // ---------------------------
-/// The runs that put each path back where it was.
-fn in_place(request: &Request, plan: Option<&Plan>, roots: &Roots, mountinfo: &str) -> Result<Vec<Run>, PathError> {
+/// The runs that put each path back where it was. None goes over a folder of held, a repository, which are
+/// where they really are: one inside a folder that is put back stays as it is.
+fn in_place(
+    request: &Request,
+    plan: Option<&Plan>,
+    roots: &Roots,
+    held: &[String],
+    mountinfo: &str,
+) -> Result<Vec<Run>, PathError> {
     if roots.inplace.is_empty() {
         return Err(PathError::new("restore_inplace_unset", ""));
     }
@@ -950,6 +963,13 @@ fn in_place(request: &Request, plan: Option<&Plan>, roots: &Roots, mountinfo: &s
         if !within(path, &roots.inplace) {
             return Err(PathError::new("restore_outside_inplace", path));
         }
+        let real = paths::realpath(Path::new(path)).to_string_lossy().into_owned();
+        if within(&real, held) {
+            return Err(PathError::new("restore_over_repository", path));
+        }
+        let apart = held.iter().filter_map(|repo| below(repo, &real));
+        let mut apart: Vec<String> = apart.map(|inner| format!("{}{inner}", path.trim_end_matches('/'))).collect();
+        apart.sort();
         // A folder that is there, itself and not through a link that leaves the roots: the
         // only kind restic may start from.
         let there = paths::real_folder(path) && paths::real_within(path, &roots.inplace);
@@ -962,10 +982,23 @@ fn in_place(request: &Request, plan: Option<&Plan>, roots: &Roots, mountinfo: &s
             if path == "/" {
                 return Err(PathError::new("restore_path_invalid", path));
             }
-            runs.push(rollback_of(path, plan, mountinfo)?);
+            runs.push(rollback_of(path, plan, mountinfo, apart)?);
             continue;
         }
         let overwrite = Some(request.existing.overwrite());
+        // Includes and excludes do not go together: restic starts from the folder itself.
+        if there && !apart.is_empty() {
+            let excludes = apart.iter().filter_map(|repo| below(repo, path)).map(|inner| literal(&inner));
+            runs.push(Run {
+                target: path.clone(),
+                subfolder: if path == "/" { String::new() } else { path.clone() },
+                excludes: excludes.collect(),
+                overwrite,
+                apart,
+                ..Run::default()
+            });
+            continue;
+        }
         let Some(above) = paths::folder_above(path, &roots.inplace) else {
             // A root itself: restic starts from it, when it is there.
             if !there {
@@ -1006,8 +1039,15 @@ fn in_place(request: &Request, plan: Option<&Plan>, roots: &Roots, mountinfo: &s
 /// disk now. make creates the destination folder (a restore); without it nothing is
 /// written (a preview), and a new folder is only checked not to be there.
 ///
-/// plan is the plan of the repository, None when it is gone. Blocking.
-pub fn runs(request: &Request, plan: Option<&Plan>, roots: &Roots, make: bool) -> Result<Vec<Run>, PathError> {
+/// plan is the plan of the repository, None when it is gone; held the folders that no restore goes over,
+/// the repositories of this machine first of all (Engine::in_use). Blocking.
+pub fn runs(
+    request: &Request,
+    plan: Option<&Plan>,
+    roots: &Roots,
+    held: &[String],
+    make: bool,
+) -> Result<Vec<Run>, PathError> {
     match &request.destination {
         Destination::New { root, name } => {
             let target = if make {
@@ -1024,8 +1064,16 @@ pub fn runs(request: &Request, plan: Option<&Plan>, roots: &Roots, make: bool) -
             }])
         }
         Destination::Folder(folder) => {
-            let target = paths::restore_folder(folder, &roots.inplace, make)?;
             let (subfolder, includes) = laid_out(request);
+            let place = paths::realpath(Path::new(folder)).to_string_lossy().into_owned();
+            let from = if subfolder.is_empty() { "/" } else { &subfolder };
+            for path in &request.paths {
+                let lands = format!("{}{}", place.trim_end_matches('/'), below(path, from).unwrap_or_default());
+                if held.iter().any(|repo| within(repo, &[&lands]) || within(&lands, &[repo])) {
+                    return Err(PathError::new("restore_over_repository", &lands));
+                }
+            }
+            let target = paths::restore_folder(folder, &roots.inplace, make)?;
             writable(vec![Run {
                 target: target.to_string_lossy().into_owned(),
                 subfolder,
@@ -1036,7 +1084,7 @@ pub fn runs(request: &Request, plan: Option<&Plan>, roots: &Roots, make: bool) -
         }
         Destination::InPlace => {
             let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap_or_default();
-            writable(in_place(request, plan, roots, &mountinfo)?)
+            writable(in_place(request, plan, roots, held, &mountinfo)?)
         }
     }
 }
@@ -1213,6 +1261,62 @@ mod tests {
         );
     }
 
+    /// A folder that holds a repository is put back around it, whatever is asked of the files there; what is
+    /// a repository, or in one, is not; nor is a folder of one's choice where the files would go over it.
+    #[test]
+    fn no_restore_goes_over_a_repository() {
+        let shown = |path: &Path| path.to_string_lossy().into_owned();
+        let dir = tempfile::tempdir().unwrap();
+        let srv = std::fs::canonicalize(dir.path()).unwrap().join("srv");
+        let (own, other) = (srv.join("backups/own"), srv.join("backups/[other]"));
+        for folder in [&own, &other, &srv.join("docs")] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        let roots = roots(&[&srv], &[]);
+        let plan = plan_of(&[&shown(&srv)]);
+        let held = [shown(&own), shown(&other)];
+        let ask = |data: Value| {
+            let mut whole = json!({"snapshot": "latest", "into": "in_place"});
+            whole.as_object_mut().unwrap().extend(data.as_object().unwrap().clone());
+            runs(&request(&whole), Some(&plan), &roots, &held, false)
+        };
+        for existing in ["keep", "newer", "replace", "rollback"] {
+            let run = ask(json!({"paths": [srv], "existing": existing})).unwrap().remove(0);
+            assert_eq!((run.target.as_str(), run.subfolder.as_str()), (&*shown(&srv), &*shown(&srv)));
+            assert!(run.includes.is_empty() && run.delete == (existing == "rollback"));
+            assert_eq!(run.excludes, ["/backups/\\[other\\]", "/backups/own"], "{existing}");
+            assert_eq!(run.apart, [shown(&other), shown(&own)]);
+        }
+        // Nor is it deleted with a folder that the snapshot does not hold.
+        let run = ask(json!({"paths": [srv], "existing": "rollback"})).unwrap().remove(0);
+        let mut spared = Spared::of(&run).unwrap();
+        spared.pass();
+        for path in [own.join("config"), own.clone(), srv.join("backups")] {
+            spared.line(&json!({"message_type": "verbose_status", "action": "deleted", "item": path}));
+        }
+        assert_eq!(spared.paths(), [shown(&srv.join("backups"))]);
+        // Beside it nothing changes.
+        let run = ask(json!({"paths": [srv.join("docs")], "existing": "replace"}))
+            .unwrap()
+            .remove(0);
+        assert!(run.excludes.is_empty() && run.apart.is_empty() && run.includes == ["/docs"]);
+        for path in [&own, &own.join("data/ab"), &other] {
+            let refused = ask(json!({"paths": [path], "existing": "keep"})).unwrap_err();
+            assert_eq!((refused.code, refused.path), ("restore_over_repository", shown(path)));
+        }
+        // Into a folder: refused where the files land on it, around it or in it.
+        let into = |paths: Value, folder: &Path| {
+            let data = json!({"paths": paths, "into": "folder", "folder": folder, "existing": "keep", "full_paths": false});
+            ask(data).map(|_| ()).map_err(|err| err.code)
+        };
+        let over = Err("restore_over_repository");
+        assert_eq!(into(json!(["/old/backups"]), &srv), over);
+        assert_eq!(into(json!(["/old/a"]), &own), over);
+        assert_eq!(into(json!(["/"]), &srv), over);
+        assert_eq!(into(json!(["/old/docs"]), &srv), Ok(()));
+        assert_eq!(into(json!(["/old/backups"]), &srv.join("docs")), Ok(()));
+    }
+
     #[test]
     fn a_folder_of_ones_choice_is_laid_out() {
         let dir = tempfile::tempdir().unwrap();
@@ -1227,7 +1331,14 @@ mod tests {
             request(&data)
         };
         // As before: the whole paths, from the top of the snapshot.
-        let full = runs(&ask(json!({"paths": ["/srv/docs/a", "/srv/docs/b"]})), None, &roots, false).unwrap();
+        let full = runs(
+            &ask(json!({"paths": ["/srv/docs/a", "/srv/docs/b"]})),
+            None,
+            &roots,
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!(full[0].subfolder, "");
         assert_eq!(full[0].includes, ["/srv/docs/a", "/srv/docs/b"]);
         assert_eq!(full[0].overwrite, None);
@@ -1237,6 +1348,7 @@ mod tests {
             &ask(json!({"paths": ["/srv/docs/a", "/srv/docs/b"], "full_paths": false})),
             None,
             &roots,
+            &[],
             false,
         )
         .unwrap();
@@ -1249,17 +1361,25 @@ mod tests {
             &ask(json!({"paths": ["/srv/docs/a", "/home/b"], "full_paths": false})),
             None,
             &roots,
+            &[],
             false,
         )
         .unwrap();
         assert_eq!((apart[0].subfolder.as_str(), apart[0].includes.len()), ("", 2));
-        let top = runs(&ask(json!({"paths": ["/srv"], "full_paths": false})), None, &roots, false).unwrap();
+        let top = runs(
+            &ask(json!({"paths": ["/srv"], "full_paths": false})),
+            None,
+            &roots,
+            &[],
+            false,
+        )
+        .unwrap();
         assert_eq!((top[0].subfolder.as_str(), &top[0].includes), ("", &vec!["/srv".to_string()]));
-        let whole = runs(&ask(json!({"paths": ["/"], "full_paths": false})), None, &roots, false).unwrap();
+        let whole = runs(&ask(json!({"paths": ["/"], "full_paths": false})), None, &roots, &[], false).unwrap();
         assert!(whole[0].subfolder.is_empty() && whole[0].includes.is_empty());
         // A name that is not UTF-8 is asked for as it was shown, from the folder above that has one.
         let shown = json!({"paths": ["/srv/caf\u{fffd}/a.txt", "/srv/caf\u{fffd}/b\u{fffd}.txt"], "full_paths": false});
-        let told = runs(&ask(shown), None, &roots, false).unwrap();
+        let told = runs(&ask(shown), None, &roots, &[], false).unwrap();
         assert_eq!(told[0].subfolder, "/srv");
         assert_eq!(told[0].includes, ["/caf[\u{fffd}]/a.txt", "/caf[\u{fffd}]/b[\u{fffd}].txt"]);
         assert_eq!(
@@ -1267,24 +1387,28 @@ mod tests {
             ("/", "/a/b", "/")
         );
         // An include is a pattern: a name with pattern characters is told as itself.
-        let pattern = runs(&ask(json!({"paths": ["/srv/a[1]*"]})), None, &roots, false).unwrap();
+        let pattern = runs(&ask(json!({"paths": ["/srv/a[1]*"]})), None, &roots, &[], false).unwrap();
         assert_eq!(pattern[0].includes, ["/srv/a\\[1\\]\\*"]);
         // The restore itself makes the folder, once.
-        let made = runs(&ask(json!({"paths": ["/srv"]})), None, &roots, true).unwrap();
+        let made = runs(&ask(json!({"paths": ["/srv"]})), None, &roots, &[], true).unwrap();
         assert_eq!(made[0].target, new.join("r1").to_string_lossy());
         assert!(new.join("r1").is_dir());
         assert_eq!(
-            runs(&ask(json!({"paths": ["/srv"]})), None, &roots, true).unwrap_err().code,
+            runs(&ask(json!({"paths": ["/srv"]})), None, &roots, &[], true)
+                .unwrap_err()
+                .code,
             "restore_exists"
         );
         assert_eq!(
-            runs(&ask(json!({"paths": ["/srv"]})), None, &roots, false).unwrap_err().code,
+            runs(&ask(json!({"paths": ["/srv"]})), None, &roots, &[], false)
+                .unwrap_err()
+                .code,
             "restore_exists"
         );
         // A folder chosen: inside RESTORE_INPLACE_ROOTS only, made when missing, never through a link.
         let into = |folder: &Path, make: bool| {
             let data = json!({"snapshot": "latest", "paths": ["/srv/docs/a"], "into": "folder", "folder": folder, "existing": "replace", "full_paths": false});
-            runs(&request(&data), None, &roots, make)
+            runs(&request(&data), None, &roots, &[], make)
         };
         let chosen = into(&over.join("x/y"), false).unwrap();
         assert_eq!(
@@ -1304,7 +1428,7 @@ mod tests {
         let unset = Roots::default();
         let data = json!({"snapshot": "latest", "paths": ["/a"], "into": "folder", "folder": over});
         assert_eq!(
-            runs(&request(&data), None, &unset, true).unwrap_err().code,
+            runs(&request(&data), None, &unset, &[], true).unwrap_err().code,
             "restore_inplace_unset"
         );
     }
@@ -1320,7 +1444,7 @@ mod tests {
         let plan = plan_of(&[&shown(&docs)]);
         let ask = |paths: Vec<String>, existing: &str| {
             let data = json!({"snapshot": "abcd1234", "paths": paths, "into": "in_place", "existing": existing});
-            runs(&request(&data), Some(&plan), &roots, true)
+            runs(&request(&data), Some(&plan), &roots, &[], true)
         };
         // A file and a folder of the same folder: one run, from the folder above them.
         let both = ask(vec![shown(&docs.join("a/f.txt")), shown(&docs.join("a/b"))], "replace").unwrap();
@@ -1361,7 +1485,7 @@ mod tests {
         let wider = plan_of(&[&shown(dir.path())]);
         let data = json!({"snapshot": "abcd1234", "paths": [outside.join("f")], "into": "in_place"});
         assert_eq!(
-            runs(&request(&data), Some(&wider), &roots, true).unwrap_err().code,
+            runs(&request(&data), Some(&wider), &roots, &[], true).unwrap_err().code,
             "restore_outside_inplace"
         );
         assert_eq!(
@@ -1371,7 +1495,7 @@ mod tests {
         // No plan, a database's plan, a plan that backs up a storage, no root set.
         let data = json!({"snapshot": "abcd1234", "paths": [docs.join("a")], "into": "in_place"});
         assert_eq!(
-            runs(&request(&data), None, &roots, true).unwrap_err().code,
+            runs(&request(&data), None, &roots, &[], true).unwrap_err().code,
             "restore_in_place_unsupported"
         );
         let mut dump = plan.clone();
@@ -1380,17 +1504,19 @@ mod tests {
             ..Database::default()
         };
         assert_eq!(
-            runs(&request(&data), Some(&dump), &roots, true).unwrap_err().code,
+            runs(&request(&data), Some(&dump), &roots, &[], true).unwrap_err().code,
             "restore_in_place_unsupported"
         );
         let mut remote = plan.clone();
         remote.source = "ssss0000".into();
         assert_eq!(
-            runs(&request(&data), Some(&remote), &roots, true).unwrap_err().code,
+            runs(&request(&data), Some(&remote), &roots, &[], true).unwrap_err().code,
             "restore_in_place_unsupported"
         );
         assert_eq!(
-            runs(&request(&data), Some(&plan), &Roots::default(), true).unwrap_err().code,
+            runs(&request(&data), Some(&plan), &Roots::default(), &[], true)
+                .unwrap_err()
+                .code,
             "restore_inplace_unset"
         );
     }
@@ -1485,7 +1611,7 @@ mod tests {
         plan.excludes = vec!["*.tmp".into()];
         plan.exclude_larger_than = "2K".into();
         let data = json!({"snapshot": "abcd1234", "paths": [docs], "into": "in_place", "existing": "rollback"});
-        let run = runs(&request(&data), Some(&plan), &roots, true).unwrap().remove(0);
+        let run = runs(&request(&data), Some(&plan), &roots, &[], true).unwrap().remove(0);
         assert_eq!(
             run.deletions_args("abcd1234", "pppp0000")[..5],
             ["restore", "--json", "--sparse", "--dry-run", "-vv"]
@@ -1536,7 +1662,7 @@ mod tests {
         plan.excludes.clear();
         plan.exclude_larger_than = String::new();
         plan.exclude_caches = false;
-        let plain = runs(&request(&data), Some(&plan), &roots, true).unwrap().remove(0);
+        let plain = runs(&request(&data), Some(&plan), &roots, &[], true).unwrap().remove(0);
         assert!(Spared::of(&plain).is_none() && Spared::of(&Run::default()).is_none());
     }
 
@@ -1559,7 +1685,7 @@ mod tests {
         plan.iexcludes = vec![format!("{}/A/Thumbs", shown(&docs).to_uppercase())];
         let ask = |plan: &Plan, path: &Path| {
             let data = json!({"snapshot": "abcd1234", "paths": [path], "into": "in_place", "existing": "rollback"});
-            runs(&request(&data), Some(plan), &roots, true)
+            runs(&request(&data), Some(plan), &roots, &[], true)
         };
         // The folder is the target, and the plan's patterns are told from it.
         let run = &ask(&plan, &docs.join("a")).unwrap()[0];
@@ -1648,11 +1774,11 @@ mod tests {
         let mut one = plan.clone();
         one.one_file_system = true;
         assert_eq!(
-            rollback_of(&shown(&docs), &one, &mountinfo).unwrap().excludes,
+            rollback_of(&shown(&docs), &one, &mountinfo, Vec::new()).unwrap().excludes,
             ["*.tmp", "/a/cache", "/a/mnt"]
         );
         assert_eq!(
-            rollback_of(&shown(&docs), &plan, &mountinfo).unwrap().excludes,
+            rollback_of(&shown(&docs), &plan, &mountinfo, Vec::new()).unwrap().excludes,
             ["*.tmp", "/a/cache"]
         );
     }

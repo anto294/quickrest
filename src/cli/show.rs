@@ -1805,6 +1805,9 @@ pub fn preview(seen: &Value) -> String {
     for folder in list(&seen["spared"]) {
         let _ = writeln!(shown, "! {} {}", clean(&plain(folder)), text("restore.preview_spared", &[]));
     }
+    for repo in list(&seen["untouched"]) {
+        let _ = writeln!(shown, "! {} {}", clean(&plain(repo)), text("restore.preview_untouched", &[]));
+    }
     // The folders above them are made too, and counted.
     let count = |key: &str| seen[key].as_u64().unwrap_or(0);
     let files = count("add") + count("replace") + count("delete");
@@ -1857,7 +1860,7 @@ pub fn restore_name(plan: &str) -> String {
 // ---------------------------
 /// What a backup of a plan would hold. keep: the words of the command that would save the
 /// fields it was counted with, None when they are the plan's own.
-pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>) -> String {
+pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>, names: &Names) -> String {
     let words = |key: &str, of: &Value| {
         let count = plain(&of["files"]);
         text(key, &[("count", count.clone()), ("n", count), ("size", size(&of["bytes"]))])
@@ -1878,6 +1881,7 @@ pub fn dry_run(plan: &str, counted: &Value, keep: Option<&str>) -> String {
         let _ = writeln!(shown, "! {}", text("dry_run.missing", &[("paths", missing.join(", "))]));
     }
     shown.push_str(&links(counted));
+    shown.push_str(&repositories(counted, names));
     if counted["errors"].as_u64().is_some_and(|errors| errors > 0) {
         let errors = plain(&counted["errors"]);
         let _ = writeln!(
@@ -1901,6 +1905,22 @@ pub fn links(told: &Value) -> String {
     for link in list(&told["links"]) {
         let [path, to] = ["path", "to"].map(|key| clean(&plain(&link[key])));
         let _ = writeln!(shown, "! {}", text("dry_run.link", &[("path", path), ("to", to)]));
+    }
+    shown
+}
+
+/// The repositories among the files of a plan, of a dry run: its own, which is left out, and those of other
+/// plans, which are backed up once more.
+fn repositories(told: &Value, names: &Names) -> String {
+    let mut shown = String::new();
+    for repo in list(&told["repositories"]) {
+        let path = clean(&plain(&repo["path"]));
+        let _ = if repo["left_out"] == true {
+            writeln!(shown, "  {}", text("held.own", &[("paths", path)]))
+        } else {
+            let of = clean(&names.plan_name(repo["plan"].as_str().unwrap_or_default()));
+            writeln!(shown, "! {} ({path})", text("held.others", &[("names", of)]))
+        };
     }
     shown
 }

@@ -508,7 +508,7 @@ impl Watch {
     }
 
     /// The path of a folder with its links followed, but where one would have to look into a share.
-    fn real(&self, folder: &str) -> String {
+    pub fn real(&self, folder: &str) -> String {
         if self.told_by_path(folder) {
             folder.to_string()
         } else {

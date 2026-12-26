@@ -561,7 +561,7 @@ pub(super) async fn dry_run(asked: &Asked, service: &Service, console: &mut Cons
     } else {
         let changed: Vec<String> = asked.words.iter().map(|word| fields::quoted(word)).collect();
         let keep = (!given.is_empty()).then(|| changed.join(" "));
-        console.say(&show::dry_run(&show::name(&document), &counted, keep.as_deref()));
+        console.say(&show::dry_run(&show::name(&document), &counted, keep.as_deref(), &names));
     }
     Ok(code)
 }

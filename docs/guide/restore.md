@@ -174,6 +174,10 @@ command, which may mount it.
   snapshot holds files half written.
 - **Only under what the plan backs up now**, for **Where they were**: a path the plan no longer
   reads is restored into a folder instead.
+- **Never over a repository**, nor over the files of QuickRest's own state: those of this machine that
+  are inside a folder put back stay as they are, whatever is chosen for the files there, a rollback
+  included; the preview names them. A repository itself, or a part of one, is not restored over: choose
+  another folder.
 - **Hooks**: a plan may run a program [before and after](databases-snapshots-hooks.md#hooks) a
   restore in place, for example to stop a service and start it again.
 - **The audit log** names who asked, the snapshot, where it writes and what happens to the

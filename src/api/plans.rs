@@ -8,6 +8,8 @@ use super::{
 use crate::config::{clean_path, within};
 use crate::consts::SOURCE_SCHEDULER;
 use crate::ground::{self, Ground, Shared};
+use crate::held::Files;
+use crate::restoring;
 
 /// The folders of a plan whose disks are looked for, at most: those a plan may have.
 const GROUND_FOLDERS: usize = 100;
@@ -27,7 +29,8 @@ pub(super) async fn save_new_plan(State(app): State<App>, body: Bytes) -> Respon
 /// and filters alone are read (checked as a saved plan's are), nothing is saved and no
 /// repository is touched. {files, dirs, others, bytes, folders: [{path, files, dirs,
 /// others, bytes}], missing: the folders that are not there, links: [{path, to}], those that are
-/// links and would be backed up as such, with where they lead (paths::links_alone), errors,
+/// links and would be backed up as such, with where they lead (paths::links_alone), repositories:
+/// [{path, plan, left_out}], those of this machine that are in the folders (held.rs), errors,
 /// unreadable: [{item, error}], truncated}. A folder that is in another one of the plan says so
 /// (inside) and is not counted twice in the total.
 ///
@@ -69,6 +72,16 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         return error(409, "dry_run_busy");
     };
     let mut args = sources.filter_args();
+    // Its own repository is left out, as by its backups; a new plan has none yet.
+    let files = Files {
+        id: data["id"].as_str().unwrap_or_default().to_string(),
+        folders: present.clone(),
+        excludes: sources.excludes.clone(),
+        iexcludes: sources.iexcludes.clone(),
+    };
+    let held = parts.engine.repositories_in(files).await;
+    let left_out = held.iter().filter(|held| held.left_out);
+    args.extend(left_out.map(|held| format!("--exclude={}", restoring::literal(&held.path))));
     args.extend(
         apart
             .iter()
@@ -98,6 +111,7 @@ pub(super) async fn post_plan_dry_run(State(app): State<App>, body: Bytes) -> Re
         "folders": scan.folders,
         "missing": missing,
         "links": links_told(&links),
+        "repositories": held,
         "errors": scan.errors,
         "unreadable": scan.unreadable,
         "truncated": scan.truncated,

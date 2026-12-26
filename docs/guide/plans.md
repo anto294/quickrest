@@ -255,6 +255,17 @@ groups that have only some of their disks in common, the files of a database.
 **No mark means that nothing in common was found, not that the two are apart for sure**: in a
 virtual machine two disks may be files on the same one, and QuickRest does not see under them.
 
+### When the repositories are among the folders
+
+With `/srv` in a plan and its storage in `/srv/quickrest/repositories`, where the packages put them, the
+plan's own repository is among its folders. It is left out by itself: each backup would hold what the one
+before it wrote, all the data once more every night. So is the repository of a plan that in turn backs up
+this one's. The plan's page and the log of each backup say it.
+
+The repositories of **other** plans there are backed up like any other file: somebody may take them off
+this machine so. The count under the folders names those plans, and **Leave them out** adds their
+repositories to what is left out.
+
 ## When
 
 The schedule picker: Off (manual only), Every day, Every week, Every month, Custom, or a cron

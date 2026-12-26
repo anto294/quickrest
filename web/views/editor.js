@@ -323,7 +323,7 @@ function planEditor(draft, was, { section = "", notice = null, done, leave = nul
   ctx.count = folderCount(draft, ctx.fresh, () => {
     nodes.what.counted();
     answered();
-  }, (answer) => nodes.what.refused(answer), (path, to) => nodes.what.follow(path, to));
+  }, (answer) => nodes.what.refused(answer), (path, to) => nodes.what.follow(path, to), (paths) => nodes.what.leaveOut(paths));
   ctx.ground = filesGround(draft, answered);
 
   // The name, over all the parts: until somebody writes one, it follows what is backed up; and

@@ -885,6 +885,13 @@ async fn get_config(State(app): State<App>) -> Response {
             let storage = config.storage(item["id"].as_str().unwrap_or_default());
             item["offsite"] = json!(storage.is_some_and(|storage| disks.offsite(storage)));
         }
+        // The repositories among the files of each plan: its own, which it leaves out, and others.
+        let real = |path: &str| PathBuf::from(disks.real(path));
+        let places = crate::held::Places::look(&config, &real);
+        for item in data["plans"].as_array_mut().into_iter().flatten() {
+            let plan = config.plan(item["id"].as_str().unwrap_or_default());
+            item["repositories"] = json!(plan.map(|plan| places.among(&plan.into())).unwrap_or_default());
+        }
         data
     };
     let Ok(mut data) = blocking(read).await else {
