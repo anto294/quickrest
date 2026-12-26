@@ -3021,6 +3021,42 @@ async fn a_kit_that_leads_nowhere_leaves_nothing() {
     lost.core.stop.cancel();
 }
 
+/// The login of a server changed after the kit was saved, or its host key: the storage that is here as it is
+/// now is looked into in the place of the kit's, which is refused, and one of another server is not.
+#[tokio::test]
+async fn a_storage_with_the_login_of_now_is_used_in_the_place_of_the_kits() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = start(dir.path(), None, true).await;
+    let store = &core.parts.store;
+    let server = |name: &str, host: &str, user: &str| json!({"name": name, "kind": "rclone", "location": "", "rclone_type": "sftp", "options": {"host": host, "user": user}, "secrets": {"pass": "x"}});
+    let mut nas = server("Nas", "nas.lan", "refused");
+    nas["id"] = json!("oldnas00");
+    let kit = json!({"format": recovery::KIT_FORMAT, "version": recovery::KIT_VERSION, "global_key": "global-key-123", "storages": [nas],
+        "repositories": [{"id": "planplan", "storage": "oldnas00", "url": "rclone:oldnas00:docs", "key": "global", "recovery_key": ""}]});
+    let ask = async || {
+        let body = json!({"kit": kit}).to_string();
+        let (status, _, body) = call(&core.socket, "POST", RECOVERY_PATH, &[(HEADER_REAUTH, "1")], &body).await;
+        assert_eq!((status, &parsed(&body)["error"]), (409, &json!("kit_leads_nowhere")));
+        unread(&parsed(&body)["problems"])
+    };
+    let why = |place: &str, code: &str| vec![(place.to_string(), code.to_string())];
+    let refused = why("Nas", "storage_auth");
+    assert_eq!(ask().await, refused);
+    let mut here = Vec::new();
+    for (name, host, user, told) in [
+        ("Another", "other.lan", "me", &refused),
+        ("Refused too", "nas.lan", "refused-again", &refused),
+        ("Nas now", "nas.lan", "me", &why("Nas now/docs", "repo_missing")),
+    ] {
+        here.push(store.save_storage(None, &server(name, host, user)).await.unwrap().id);
+        assert_eq!(&ask().await, told, "{name}");
+        // The kit's is never left behind.
+        let ids: Vec<String> = store.config().storages.iter().map(|one| one.id.clone()).collect();
+        assert_eq!(ids, here);
+    }
+    core.stop.cancel();
+}
+
 #[tokio::test]
 async fn storage_host_keys() {
     let dir = tempfile::tempdir().unwrap();

@@ -21,6 +21,17 @@ use super::{
 const NOT_SAVED: &str = "config_backup_missing";
 /// The code of a storage or a repository that did not answer in time.
 const TOO_LONG: &str = "test_timeout";
+/// The options of a storage that say who logs in and what is trusted there, and not where its repositories are.
+const OF_LOGIN: [&str; 8] = [
+    "account",
+    "client_id",
+    "email",
+    "host_keys",
+    "http_proxy",
+    "socks_proxy",
+    "user",
+    "username",
+];
 /// How many repositories of a storage of a kit are looked into at once.
 const KIT_AT_ONCE: usize = 3;
 /// How long the storages of a kit are looked into: a server that does not answer must not keep the
@@ -442,8 +453,8 @@ async fn bring_back(parts: &Parts, saved: &Saved, bundle: &Value, keys: &Keys, p
 ///
 /// The storages of the kit are added here for it, as somebody would in the page; the configuration
 /// that comes back takes their place, and when none does they are taken away again. A storage that
-/// is here already at the same place is used as it is: with a login or a certificate that changed
-/// after the kit was saved, it is the way to bring the configuration back.
+/// is here already at the same place is used too (same_place): with a login, a host key or a
+/// certificate that changed after the kit was saved, it is the way to bring the configuration back.
 async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Response, Response> {
     let (keys, storages) = recovery::read_kit(kit).ok_or_else(|| error(400, "kit_invalid"))?;
     if keys.global.is_empty() || storages.is_empty() {
@@ -455,7 +466,7 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
     for wanted in &storages {
         let name = wanted.document["name"].as_str().unwrap_or_default();
         match have_storage(parts, wanted, &mut added).await {
-            Ok(storage) => here.push((storage, wanted)),
+            Ok(storages) => here.push((storages, wanted)),
             Err(StoreError::Invalid(_, code, problems)) => {
                 let problem = problems.into_iter().next();
                 let (code, params) =
@@ -473,7 +484,7 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
     let until = Instant::now() + KIT_TIME;
     let looks = here
         .iter()
-        .map(|(storage, wanted)| look_into(parts, storage, wanted, &keys.global, until));
+        .map(|(storages, wanted)| look_into(parts, storages, wanted, &keys.global, until));
     let mut found = Vec::new();
     for looked in futures_util::future::join_all(looks).await.into_iter().flatten() {
         match looked {
@@ -507,20 +518,38 @@ async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Respo
     Err(error_with(409, "kit_leads_nowhere", &json!(unread)))
 }
 
-/// A storage of a kit here: the one at the same place, else added (and noted in added).
-async fn have_storage(parts: &Parts, wanted: &KitStorage, added: &mut Vec<String>) -> Result<Storage, StoreError> {
-    let same = |storage: &&Storage| {
-        let one = json!(storage);
-        ["kind", "location", "rclone_type", "options"]
-            .iter()
-            .all(|field| one[*field] == wanted.document[*field])
+/// Whether a storage is where one of a kit was: equal to it but for its login (OF_LOGIN), and in all with
+/// whole. Its secrets and its certificates are its own.
+fn same_place(storage: &Storage, wanted: &KitStorage, whole: bool) -> bool {
+    let of_place = |options: &Value| {
+        let mut options = options.as_object().cloned().unwrap_or_default();
+        options.retain(|name, _| whole || !OF_LOGIN.contains(&name.as_str()));
+        options
     };
-    if let Some(storage) = parts.store.config().storages.iter().find(same) {
-        return Ok(storage.clone());
+    let storage = json!(storage);
+    ["kind", "location", "rclone_type"]
+        .iter()
+        .all(|field| storage[*field] == wanted.document[*field])
+        && of_place(&storage["options"]) == of_place(&wanted.document["options"])
+}
+
+/// A storage of a kit here, and in its place, for when it cannot be used: the one that is equal to it, else
+/// it is added (and noted in added); then those at the same place with another login.
+async fn have_storage(parts: &Parts, wanted: &KitStorage, added: &mut Vec<String>) -> Result<Vec<Storage>, StoreError> {
+    let config = parts.store.config();
+    let (mut whole, others): (Vec<Storage>, Vec<Storage>) = config
+        .storages
+        .iter()
+        .filter(|storage| same_place(storage, wanted, false))
+        .cloned()
+        .partition(|storage| same_place(storage, wanted, true));
+    if whole.is_empty() {
+        let storage = parts.store.save_storage(None, &wanted.document).await?;
+        added.push(storage.id.clone());
+        whole.push(storage);
     }
-    let storage = parts.store.save_storage(None, &wanted.document).await?;
-    added.push(storage.id.clone());
-    Ok(storage)
+    whole.extend(others);
+    Ok(whole)
 }
 
 /// Remove the storages that were added for a kit.
@@ -530,27 +559,29 @@ async fn take_away(parts: &Parts, added: &[String]) {
     }
 }
 
-/// Test a storage and look for the configuration in its repositories, until a time: what was found in each,
-/// or the problem of a place that could not be read.
+/// Look for the configuration in the repositories of a storage of a kit, until a time, in the first of storages
+/// (have_storage) that can be used: what was found in each, or the problem of a place that could not be read.
 async fn look_into(
     parts: &Arc<Parts>,
-    storage: &Storage,
+    storages: &[Storage],
     wanted: &KitStorage,
     key: &str,
     until: Instant,
 ) -> Vec<Result<Saved, Value>> {
-    let tested = tokio::time::timeout_at(until, test_storage_now(parts, &storage.id)).await;
-    let tested = tested.unwrap_or_else(|_| json!({"code": TOO_LONG}));
-    let code = match (&tested["waiting"], tested["code"].as_str().unwrap_or_default()) {
-        (Value::String(waiting), _) => waiting,
-        // The kit does not say that a storage refuses deletions: nothing is deleted here.
-        (_, "append_only_unmarked") => "",
-        (_, code) => code,
-    };
-    if !code.is_empty() {
-        Unread::coded(409, code).log(parts, &storage.name);
-        return vec![Err(not_read(&storage.name, code, tested["params"].clone()))];
+    let mut problems = Vec::new();
+    let mut usable = None;
+    for storage in storages {
+        let Some(problem) = why_not(parts, storage, until).await else {
+            usable = Some(storage);
+            break;
+        };
+        problems.push(problem);
     }
+    let Some(storage) = usable else {
+        // What the kit says is wrong with is told, once.
+        problems.truncate(1);
+        return problems.into_iter().map(Err).collect();
+    };
     let cancel = CancellationToken::new();
     let looks: Vec<_> = wanted
         .folders(storage)
@@ -570,4 +601,21 @@ async fn look_into(
         .await;
     cancel.cancel();
     looked
+}
+
+/// Test a storage, until a time: the problem of one that cannot be used.
+async fn why_not(parts: &Arc<Parts>, storage: &Storage, until: Instant) -> Option<Value> {
+    let tested = tokio::time::timeout_at(until, test_storage_now(parts, &storage.id)).await;
+    let tested = tested.unwrap_or_else(|_| json!({"code": TOO_LONG}));
+    let code = match (&tested["waiting"], tested["code"].as_str().unwrap_or_default()) {
+        (Value::String(waiting), _) => waiting,
+        // The kit does not say that a storage refuses deletions: nothing is deleted here.
+        (_, "append_only_unmarked") => "",
+        (_, code) => code,
+    };
+    if code.is_empty() {
+        return None;
+    }
+    Unread::coded(409, code).log(parts, &storage.name);
+    Some(not_read(&storage.name, code, tested["params"].clone()))
 }
