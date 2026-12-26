@@ -4074,6 +4074,95 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   ]);
 });
 
+test("a configuration comes back with the file of the recovery kit, on an install without plans", async ({ page }) => {
+  // A new install, with nothing on it until the configuration is back; then one with a storage alone.
+  let [empty, storages] = [true, []];
+  await answerWith(page, "/api/v1/config", (config) => {
+    if (empty) Object.assign(config, { plans: [], storages, repos: [] });
+  });
+  const sent = [];
+  let answer = { status: 409, json: { error: "kit_leads_nowhere", problems: [
+    { field: "Nas", code: "storage_refused", params: { address: "nas.lan:22" } },
+    { field: "Cloud/documents", code: "config_backup_missing", params: {} },
+  ] } };
+  await page.route("**/api/v1/recovery/restore", (route) => {
+    sent.push(route.request().postDataJSON());
+    empty = answer.status !== 200;
+    return route.fulfill(answer);
+  });
+  await logIn(page);
+  // The first page says where it is, and no more: who starts anew has three steps to take.
+  const welcome = page.locator(".welcome");
+  await expect(welcome.getByText("Here after a machine was lost?")).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  await welcome.getByRole("link", { name: "Bring a configuration back" }).click();
+  const group = page.locator(".setting-group", { hasText: "Bring a configuration back" });
+  const byHand = group.getByText("Add the storage that holds the backups first.");
+  await expect(byHand).toBeHidden();
+  await group.getByText("Without the file of the kit").click();
+  await expect(byHand).toBeVisible();
+  expect(await overflows(page)).toEqual([]);
+  expect(await nameless(page)).toEqual([]);
+
+  // A file that is no kit is not sent.
+  const toasts = page.locator("#toasts");
+  const choose = (text) => group.locator('input[type="file"]').setInputFiles({ name: "kit.json", mimeType: "application/json", buffer: Buffer.from(text) });
+  for (const other of ["not a kit", "[]", '{"format": "quickrest-config-sealed"}']) {
+    await choose(other);
+    await expect(toasts).toContainText("This is not the file of a recovery kit");
+    await toasts.getByRole("button", { name: "Close" }).click();
+    await expect(toasts.locator(".toast")).toHaveCount(0);
+  }
+  const kit = { format: "quickrest-recovery-kit", version: 1, host: "old-server", created: 1766631600, global_key: "k", storages: [{ id: "a", name: "Nas" }, { id: "b", name: "Cloud" }], repositories: [] };
+  const paused = group.getByRole("switch", { name: /^Keep the schedules paused/ });
+  await group.getByText("Keep the schedules paused").click();
+  await expect(paused).toBeChecked();
+  await choose(JSON.stringify(kit));
+  const dialog = page.getByRole("dialog", { name: "Bring a configuration back" });
+  await expect(dialog.getByText(/^Recovery kit of old-server, saved .*2025.*: Nas, Cloud\.$/)).toBeVisible();
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByRole("button", { name: "Bring it back" }).click();
+  // Why of each place, one under the other.
+  const alert = dialog.getByRole("alert");
+  await expect(alert).toContainText("No configuration could be read with this kit.");
+  expect((await alert.innerText()).split("\n").slice(-2)).toEqual([
+    "Nas: The server refuses the connection at nas.lan:22: nothing listens on that port, or a firewall refuses it.",
+    "Cloud/documents: There is no QuickRest configuration in this repository.",
+  ]);
+  expect(await overflows(page)).toEqual([]);
+  answer = { status: 200, json: { plans: 1, storages: 1, paused: true, problems: [], own_keys_missing: [], unread: [{ field: "Nas", code: "test_timeout", params: {} }], from: { host: "old-server", time: "2025-12-25T03:00:00.123456789+01:00", storage: "Cloud", path: "documents" } } };
+  await dialog.getByRole("button", { name: "Bring it back" }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.getByRole("heading", { name: "Plans", level: 1 })).toBeVisible();
+  const saved = await page.evaluate(() => when(Date.parse("2025-12-25T03:00:00.123+01:00") / 1000));
+  await expect(toasts).toContainText(`Configuration brought back: 1 plan, 1 storage. It was saved on old-server, ${saved}, in Cloud (documents).`);
+  await expect(toasts).toContainText("The schedules are paused:");
+  await expect(toasts).toContainText("These could not be looked into, and a newer configuration may be there:");
+  await expect(toasts).toContainText("Nas: The test took too long.");
+  expect(sent).toEqual([{ kit, paused: true }, { kit, paused: true }]);
+  // With plans it is not offered.
+  await page.goto("/#/settings/backup");
+  await expect(group.getByText("This install already has plans, so it is not offered here")).toBeVisible();
+  await expect(group.getByRole("button")).toHaveCount(0);
+
+  // Without the file: from a repository of a storage that is here, with the global key and the others typed.
+  [empty, storages] = [true, [{ id: "nasnasna", name: "Nas", kind: "local", location: "/mnt/nas", options: {}, secret_set: {}, tested: { state: "ok", at: 1, code: "" } }]];
+  await page.reload();
+  await group.getByText("Without the file of the kit").click();
+  await group.getByLabel("Folder of a repository").fill("documents");
+  await group.getByLabel("Global key").fill("the-global-key");
+  await group.getByText("Keys of their own (optional)").click();
+  await group.getByRole("textbox", { name: "Keys of their own (optional)" }).fill("a1b2c3d4=one=two\n nothing\n");
+  expect(await overflows(page)).toEqual([]);
+  expect(await nameless(page)).toEqual([]);
+  answer = { status: 409, json: { error: "config_key_wrong", problems: [] } };
+  await group.getByRole("button", { name: "Bring it back" }).click();
+  await dialog.getByLabel("Current password").fill("e2e-password-123");
+  await dialog.getByRole("button", { name: "Bring it back" }).click();
+  await expect(alert).toContainText("This key does not open the configuration saved there");
+  expect(sent.pop()).toEqual({ storage: "nasnasna", path: "documents", key: "the-global-key", keys: { a1b2c3d4: "one=two" }, paused: false });
+});
+
 test("a copy is made the main repository from the notice or from its menu, once it is told what it has", async ({ page }) => {
   // The plan's own repository is lost, and has a snapshot that its first copy lacks; the second has none.
   const days = { main: [26, 25, 24], copyone1: [25, 24], copytwo2: [] };

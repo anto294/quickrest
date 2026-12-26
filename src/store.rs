@@ -27,6 +27,7 @@ use crate::config::{
 use crate::history::{self, History};
 use crate::paths;
 use crate::rclone::{Rclone, RcloneError, TOKEN};
+use crate::recovery;
 use crate::restic::Target;
 use crate::selfbackup;
 use crate::storage;
@@ -837,16 +838,10 @@ impl Store {
 
     /// Bring back a configuration bundle (recovery.rs) on an install without plans: its
     /// configuration replaces this one, the global key is the one it was opened with, and the
-    /// own keys given (from the recovery kit) go to their repositories. With paused, every
+    /// other keys given (from the recovery kit) go to their repositories. With paused, every
     /// plan comes back with its schedule off (a trial beside the install that still runs, or a
     /// machine whose folders are to be looked at first). What it holds, and what is still missing.
-    pub async fn restore_bundle(
-        &self,
-        bundle: &Value,
-        global_key: &str,
-        own_keys: &BTreeMap<String, String>,
-        paused: bool,
-    ) -> Result<Value, StoreError> {
+    pub async fn restore_bundle(&self, bundle: &Value, keys: &recovery::Keys, paused: bool) -> Result<Value, StoreError> {
         let _guard = self.save_lock.lock().await;
         let current = self.config();
         if !current.plans.is_empty() {
@@ -855,10 +850,10 @@ impl Store {
         let (mut restored, problems) = config::from_json(&bundle["config"]);
         // Its secrets come in whole: checked as the page checks each one, nothing saved otherwise.
         let mut refused = brought_secrets_problems(&restored, &bundle["secrets"]);
-        if !check_secret(global_key) {
-            refused.push(secret_problem("key", Some(global_key), MAX_SECRET));
+        if !check_secret(&keys.global) {
+            refused.push(secret_problem("key", Some(&keys.global), MAX_SECRET));
         }
-        for (id, key) in own_keys {
+        for (id, key) in keys.own.iter().chain(&keys.recovery) {
             if !check_secret(key) {
                 refused.push(secret_problem(
                     &format!("keys.{}", crate::text::clip(id, 64)),
@@ -877,7 +872,7 @@ impl Store {
         }
         let secrets = &bundle["secrets"];
         let mut change = Change {
-            global_password: Some(global_key.to_string()),
+            global_password: Some(keys.global.clone()),
             notify_url: Some(secrets["notify_url"].as_str().unwrap_or_default().to_string()),
             email_password: Some(secrets["email_password"].as_str().unwrap_or_default().to_string()),
             drop_storages: current
@@ -916,11 +911,17 @@ impl Store {
         }
         let mut missing = Vec::new();
         for repo in restored.repos.iter().filter(|r| r.own_key) {
-            match own_keys.get(&repo.id).filter(|k| !k.is_empty()) {
+            match keys.own.get(&repo.id).filter(|k| !k.is_empty()) {
                 Some(key) => {
                     change.repos.insert(repo.id.clone(), key.clone());
                 }
                 None => missing.push(repo.id.clone()),
+            }
+        }
+        // Each still opens its repository: the kit that they come from stays good.
+        for repo in &restored.repos {
+            if let Some(key) = keys.recovery.get(&repo.id).filter(|key| !key.is_empty()) {
+                change.recovery.insert(repo.id.clone(), key.clone());
             }
         }
         let summary = json!({
@@ -1741,8 +1742,16 @@ pub mod tests {
         // A new install, with a storage of its own made to reach the old one.
         let fresh = store_in(&dir.path().join("b"));
         let temporary = local_storage(&fresh, &dir.path().join("b"), "tmp").await;
-        let keys: BTreeMap<String, String> = [(own.id.clone(), "own-key-123456".to_string())].into_iter().collect();
-        let summary = fresh.restore_bundle(&bundle, "global-key-123", &keys, false).await.unwrap();
+        let keys = recovery::Keys {
+            global: "global-key-123".into(),
+            own: BTreeMap::from([(own.id.clone(), "own-key-123456".to_string())]),
+            recovery: BTreeMap::from([
+                (shared.id.clone(), "recovery-key-1".to_string()),
+                (db.id.clone(), String::new()),
+                ("a-plan-of-before".to_string(), "recovery-key-2".to_string()),
+            ]),
+        };
+        let summary = fresh.restore_bundle(&bundle, &keys, false).await.unwrap();
         assert_eq!(summary["plans"], 3);
         assert!(fresh.config().plans.iter().all(|plan| plan.enabled) && summary["paused"] == false);
         assert_eq!(summary["own_keys_missing"], json!([own.replicas[0].id]));
@@ -1754,14 +1763,17 @@ pub mod tests {
         assert_eq!(vault.global_password(), "global-key-123");
         assert_eq!(vault.key_of(&own.id, true), "own-key-123456");
         assert_eq!(vault.key_of(&own.replicas[0].id, true), "");
+        // The recovery keys go to the repositories that came back, and to no other.
+        let recovery_keys = [&shared.id, &db.id, &own.id, "a-plan-of-before"].map(|id| vault.recovery_key(id));
+        assert_eq!(recovery_keys, ["recovery-key-1", "", "", ""]);
         // Once it has plans, never again.
         assert!(matches!(
-            fresh.restore_bundle(&bundle, "global-key-123", &BTreeMap::new(), false).await,
+            fresh.restore_bundle(&bundle, &keys, false).await,
             Err(StoreError::Invalid(409, "config_not_empty", _))
         ));
         // Paused: every plan comes back with its schedule off, the rest the same.
         let trial = store_in(&dir.path().join("c"));
-        let summary = trial.restore_bundle(&bundle, "global-key-123", &keys, true).await.unwrap();
+        let summary = trial.restore_bundle(&bundle, &keys, true).await.unwrap();
         assert_eq!((summary["plans"].clone(), summary["paused"].clone()), (json!(3), json!(true)));
         let config = trial.config();
         assert!(config.plans.len() == 3 && config.plans.iter().all(|plan| !plan.enabled));
@@ -2431,11 +2443,15 @@ pub mod tests {
         let mut bundle = crate::recovery::bundle(&good.config(), &good.vault(), "h");
         bundle["secrets"]["storages"][&disk] = json!({"pass": "a\nssh = x"});
         let into = store_in(&dir.path().join("e"));
-        let own = BTreeMap::from([("r1".to_string(), "a\nb".to_string())]);
-        // Each said once: the storage's secret, the global key, the own key.
+        let keys = recovery::Keys {
+            global: "ok\nnope".into(),
+            own: BTreeMap::from([("r1".to_string(), "a\nb".to_string())]),
+            recovery: BTreeMap::from([("r2".to_string(), "c\nd".to_string())]),
+        };
+        // Each said once: the storage's secret, the global key, the own key, the recovery key.
         assert_eq!(
-            codes(into.restore_bundle(&bundle, "ok\nnope", &own, false).await.unwrap_err()),
-            vec!["secret_multiline"; 3]
+            codes(into.restore_bundle(&bundle, &keys, false).await.unwrap_err()),
+            vec!["secret_multiline"; 4]
         );
         // A storage's secret that is only too long is said as too long, with its limit.
         let mut document = good.state_document("h", "manual");

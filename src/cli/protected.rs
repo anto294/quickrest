@@ -11,13 +11,13 @@ use tokio_util::sync::CancellationToken;
 use super::people::secret_of;
 use super::show::{self, clean};
 use super::table::{
-    ADDRESS, Asked, BACKUP_FIRST, COPY, EXISTING, FROM, GLOBAL, HISTORY, JSON, NEW, NO_PRUNE, NO_RETENTION, PASSPHRASE,
-    PREVIEW, SAVED, WITHOUT_DISK, YES,
+    ADDRESS, Asked, BACKUP_FIRST, CONFIG_RECOVER, COPY, EXISTING, FROM, GLOBAL, HISTORY, JSON, KEY, NEW, NO_PRUNE,
+    NO_RETENTION, PASSPHRASE, PAUSED, PREVIEW, SAVED, WITHOUT_DISK, YES,
 };
 use super::{
-    Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, items, names, operate, person, place, preview, restored_from,
+    Console, EXIT_OK, EXIT_WARNING, Halt, Names, Service, Step, names, operate, person, place, preview, restored_from,
 };
-use crate::consts::STATE_MAX_BODY;
+use crate::consts::{RECOVERY_PATH, STATE_MAX_BODY};
 use crate::keys::CHANGE_PHRASE;
 
 /// What a restore does with a file that is there, as the page's choices.
@@ -41,6 +41,7 @@ pub(super) fn why(asked: &Asked) -> &'static str {
         "config import" | "config restore" => {
             "This replaces every plan, storage, setting and key. A copy of the present ones is made first."
         }
+        CONFIG_RECOVER => "This brings back every plan, storage and key of an install that was lost.",
         "config delete-copy" => "This deletes a copy of the configuration.",
         "install-update" => "This installs an update, and the service restarts.",
         "adopt" => "The retention of the plan will count these snapshots as its own, and may remove them.",
@@ -240,10 +241,9 @@ pub(super) async fn change_key(asked: &Asked, service: &Service, console: &mut C
 pub(super) async fn recovery_kit(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let file = asked.word(0);
     if asked.has(&SAVED) {
-        let text = items::read_file(file).map_err(Halt::Failed)?;
-        let kit: Value = serde_json::from_str(&text).unwrap_or_default();
+        let kit = document_of(file, "it is not a recovery kit", console).await?;
         if !kit["fingerprint"].is_string() {
-            return Err(Halt::Failed(format!("{file} is not a recovery kit")));
+            return Err(Halt::Failed(format!("{file}: it is not a recovery kit")));
         }
         let body = json!({"fingerprint": kit["fingerprint"]});
         let answer = service.ask("POST", "/api/v1/recovery-kit/saved", Some(&body)).await?;
@@ -311,16 +311,25 @@ pub(super) async fn seal(asked: &Asked, service: &Service, console: &mut Console
     Ok(EXIT_OK)
 }
 
-/// Bring in the state of a sealed file.
-pub(super) async fn import(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
-    let file = asked.word(0);
+/// The JSON document of a file, or of the standard input for "-", as a container is given a file of its
+/// host; other is what is said of one that holds none, or is too large to be sent.
+async fn document_of(file: &str, other: &str, console: &Console<'_>) -> Step<Value> {
     let cannot = |why: String| Halt::Failed(format!("{file}: {why}"));
+    if file == "-" {
+        let text = console.read_input(STATE_MAX_BODY as u64 - 1).await.map_err(Halt::Usage)?;
+        return serde_json::from_str(&text).map_err(|_| cannot(other.into()));
+    }
     let size = std::fs::metadata(file).map_err(|err| cannot(err.to_string()))?.len();
     if size >= STATE_MAX_BODY as u64 {
-        return Err(cannot("it is too large to be a state of QuickRest".into()));
+        return Err(cannot(other.into()));
     }
     let text = std::fs::read(file).map_err(|err| cannot(err.to_string()))?;
-    let sealed: Value = serde_json::from_slice(&text).map_err(|_| cannot(show::text("error.state_invalid", &[])))?;
+    serde_json::from_slice(&text).map_err(|_| cannot(other.into()))
+}
+
+/// Bring in the state of a sealed file.
+pub(super) async fn import(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let sealed = document_of(asked.word(0), &show::text("error.state_invalid", &[]), console).await?;
     let body = json!({"file": sealed, "passphrase": passphrase(asked, console, false).await?});
     brought_back(asked, service, console, "/api/v1/state/import", &body).await
 }
@@ -329,6 +338,51 @@ pub(super) async fn import(asked: &Asked, service: &Service, console: &mut Conso
 pub(super) async fn restore_copy(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
     let path = format!("/api/v1/state/copies/{}/restore", copy_name(asked)?);
     brought_back(asked, service, console, &path, &json!({"history": asked.has(&HISTORY)})).await
+}
+
+/// Bring back the configuration that a lost machine saved in its repositories: with the file of the
+/// recovery kit, or from a repository of a storage that is here with the global key.
+pub(super) async fn recover(asked: &Asked, service: &Service, console: &mut Console<'_>) -> Step<u8> {
+    let mut body = if asked.words.len() == 1 {
+        if asked.has(&KEY) {
+            return Err(Halt::Usage(
+                "--key goes with a storage and the folder of a repository: the kit holds the keys".into(),
+            ));
+        }
+        json!({"kit": document_of(asked.word(0), &show::text("error.kit_invalid", &[]), console).await?})
+    } else {
+        let storage = super::item(&names(service).await?, "storages", asked.word(0))?;
+        let key = match secret_of("key", asked.choice(&KEY), console).await? {
+            Some(key) => key,
+            None => console
+                .ask("Global key, from the recovery kit: ".into())
+                .await
+                .map_err(|no| {
+                    Halt::Failed(format!(
+                        "nothing was done: it needs the global key, and {no}. In a script: --key @FILE"
+                    ))
+                })?,
+        };
+        json!({"storage": storage, "path": asked.word(1), "key": key})
+    };
+    let paused = asked.has(&PAUSED);
+    body["paused"] = json!(paused);
+    console.progress("Looking for the configuration...");
+    let done = person::ask_for(asked, service, console, why(asked), "POST", RECOVERY_PATH, Some(&body)).await?;
+    let whole = ["own_keys_missing", "problems", "unread"]
+        .iter()
+        .all(|left| done[*left].as_array().is_none_or(Vec::is_empty));
+    if asked.has(&JSON) {
+        console.say_json(&done);
+    } else {
+        console.say(&show::recovered(&done, &names(service).await?, paused));
+        // Nobody can look at it in the page yet.
+        let people = service.send_to_gateway(None, "GET", "/api/v1/users", None).await?.1;
+        if people["owner"]["name"] == "" {
+            console.say(&format!("{}\n", show::capital(show::NO_ACCOUNT)));
+        }
+    }
+    Ok(if whole { EXIT_OK } else { EXIT_WARNING })
 }
 
 /// Replace the state, and say what came back.

@@ -1222,6 +1222,11 @@ button.menu {
   display: block;
 }
 
+/* A line for who comes back, apart from the steps of who starts. */
+.welcome > .actions + p {
+  margin-block-start: 1rem;
+}
+
 dl.facts {
   display: grid;
   grid-template-columns: minmax(110px, max-content) 1fr;
@@ -4608,7 +4613,8 @@ details.more > summary .more-title {
   border-top: 1px solid var(--border);
 }
 
-.setting-row + .setting-row {
+.setting-row + .setting-row,
+.setting-block + .setting-row {
   border-top: 1px solid var(--border);
 }
 

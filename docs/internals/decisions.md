@@ -255,11 +255,23 @@ A disk that is full, read-only or away damages nothing: there QuickRest waits, a
 
 ## The configuration travels inside the repositories, sealed, without keys
 
-A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only a storage set up on the new install, the path of one repository and the global key.
+A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only the recovery kit, or a storage set up on the new install, the path of one repository and the global key.
 
 It never holds a key. The global key opens the repository it is in; the own keys and the recovery keys stay out, or whoever has the global key would get into the repositories that were given their own key to keep them apart. They come from the recovery kit. Only repositories opened with the global key receive it, for the same reason.
 
 Its snapshot can be browsed in the page like any other, and it holds the storages' credentials: so it is sealed again (AES-256-GCM, its key derived from the global key with scrypt), and the page cannot read those credentials without the global key, which it only gets after the password is entered again. Tags starting with `qr-` are QuickRest's own, and "latest" always means a plan's newest snapshot, never the configuration's.
+
+## A lost machine comes back with the kit alone
+
+The kit has every storage with its login, every repository and every key: all that is needed to find the configuration. Up to version 0.3.12 a person had to do it from the sheet, with a machine just lost: add the storage field by field, type the folder and the key, then one line for each repository with a key of its own. Now the file of the kit is enough, in the page and in the terminal (`quickrest config recover`), and both ask the core for the same.
+
+The kit is a way to the configuration, not the configuration: it says nothing of schedules or folders, and it is as old as the day it was saved. So its storages are added for a moment, as somebody would in the page, each is tested, and the configuration is looked for in every repository on the global key. The one saved last is taken, by the time of its snapshot, whichever storage it is on: they differ, since each repository gets it after a backup of its own. That one replaces everything, the storages added for the search included; when none is found they are taken away, and the answer says why of each place. When some could not be looked into the answer names them too: a newer configuration may be there, and only who asks can tell whether that matters.
+
+A storage that is here already at the same address is used as it is. It is the way out when a password changed after the kit was saved, and needs no field to correct a kit by hand. The kit now has the certificates that a storage trusts, without which a server with one of its own could not be reached; they are not in its fingerprint, since they open nothing, and a certificate renewed must not ask for the kit again.
+
+It takes as long as the slowest storage lets it, so the search ends after 80 seconds with what was found, and the answer comes within 100: whatever is still to do goes on, and the log tells it. The recovery keys of the kit are kept, so that it is still the kit of the new install.
+
+**Without an account there is no password to ask for.** The gateway's socket for the command line lets root do this one thing before the first setup. Root could write the same files, and a machine that has to come back by itself, from a script, has nobody to open the page. It is refused as soon as there is an account, when there are plans, and where four eyes are on: there two people have to exist first. Nobody else reaches the new install meanwhile, since the first setup asks for the code of the log.
 
 ## QuickRest backs itself up: copies on the machine, a sealed file to take away
 

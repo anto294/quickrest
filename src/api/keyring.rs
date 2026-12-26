@@ -1,13 +1,34 @@
 //! The keys: the global key, a repository's own, revealing one, and the recovery kit and
 //! what it brings back.
 
+use futures_util::StreamExt as _;
+use tokio::time::Instant;
+
+use crate::config::Storage;
+use crate::recovery::{Keys, KitStorage};
 use crate::store::KeyMissing;
 
+use super::snapshots::made;
+use super::storages::test_storage_now;
 use super::{
-    App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, DUMP, EXIT_OK, IntoResponse, Json, KEY_ANSWER, KeyChangeError,
-    Parts, Path, Response, SOURCE_AUDIT, State, StatusCode, Target, Value, blocking, check_local_repo, check_repo_path, error,
-    history, json, keys, read_json, recovery, restic_error, run_error, store_error,
+    App, Arc, BTreeMap, Bytes, CONFIG_TAG, CancellationToken, DUMP, Duration, EXIT_OK, IntoResponse, Json, KEY_ANSWER,
+    KeyChangeError, Parts, Path, Response, ResticError, SOURCE_AUDIT, SOURCE_RESTIC, State, StatusCode, StoreError, Target,
+    Value, blocking, check_local_repo, check_repo_path, error, error_tail, error_with, history, json, keys, read_json,
+    recovery, restic_error, store_error,
 };
+
+/// The code of a repository in which no configuration was saved.
+const NOT_SAVED: &str = "config_backup_missing";
+/// The code of a storage or a repository that did not answer in time.
+const TOO_LONG: &str = "test_timeout";
+/// How many repositories of a storage of a kit are looked into at once.
+const KIT_AT_ONCE: usize = 3;
+/// How long the storages of a kit are looked into: a server that does not answer must not keep the
+/// configuration that another has.
+const KIT_TIME: Duration = Duration::from_secs(if cfg!(test) { 10 } else { 80 });
+/// How long a configuration that was found may take to be read: restic reads the whole index first, which of
+/// a large repository, over a slow line, takes minutes.
+const READ_TIME: Duration = Duration::from_secs(600);
 
 // ---------------------------
 //   key_error
@@ -166,10 +187,15 @@ pub(super) async fn post_recovery_kit_saved(State(app): State<App>, body: Bytes)
 //   post_recovery_restore
 // ---------------------------
 /// Bring back the configuration saved in a repository (re-authenticated), on an install without
-/// plans: {storage (one set up here), path, key (the global key), keys (own keys, from the kit),
-/// paused (true: every plan comes back with its schedule off)}.
+/// plans: {storage (one set up here), path, key (the global key), keys (own keys, from the kit)},
+/// or {kit: the whole recovery kit, which says where to look and opens what it finds}; and with
+/// either {paused (true: every plan comes back with its schedule off)}. What came back, and from:
+/// where it was, and when it was saved.
+///
+/// The work runs in a task of its own, to its end: one that takes longer than KEY_ANSWER goes on,
+/// and the answer says so (202, {"running": true}).
 pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -> Response {
-    let parts = &app.parts;
+    let parts = Arc::clone(&app.parts);
     let data = match read_json(&body) {
         Ok(data) => data,
         Err(response) => return response,
@@ -177,8 +203,31 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
     if !parts.store.config().plans.is_empty() {
         return error(409, "config_not_empty");
     }
-    let key = data.get("key").and_then(Value::as_str).unwrap_or_default().to_string();
-    let own_keys: Option<BTreeMap<String, String>> = match data.get("keys") {
+    let paused = match data.get("paused") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(paused)) => *paused,
+        Some(_) => return error(400, "invalid_json"),
+    };
+    let work = async move {
+        let back = match data.get("kit") {
+            None | Some(Value::Null) => from_repository(&parts, &data, paused).await,
+            Some(kit) => from_kit(&parts, kit, paused).await,
+        };
+        back.unwrap_or_else(|refused| refused)
+    };
+    match tokio::time::timeout(KEY_ANSWER, tokio::spawn(work)).await {
+        Ok(Ok(answer)) => answer,
+        Ok(Err(_)) => error(500, "internal_error"),
+        Err(_) => (StatusCode::ACCEPTED, Json(json!({"running": true}))).into_response(),
+    }
+}
+
+// ---------------------------
+//   from_repository
+// ---------------------------
+/// Bring the configuration back from the repository that a request names, else why not.
+async fn from_repository(parts: &Arc<Parts>, data: &Value, paused: bool) -> Result<Response, Response> {
+    let own = match data.get("keys") {
         None | Some(Value::Null) => Some(BTreeMap::new()),
         Some(Value::Object(map)) => map
             .iter()
@@ -186,93 +235,336 @@ pub(super) async fn post_recovery_restore(State(app): State<App>, body: Bytes) -
             .collect(),
         Some(_) => None,
     };
-    let Some(own_keys) = own_keys else {
-        return error(400, "keys_invalid");
+    let keys = Keys {
+        global: data.get("key").and_then(Value::as_str).unwrap_or_default().to_string(),
+        own: own.ok_or_else(|| error(400, "keys_invalid"))?,
+        ..Keys::default()
     };
-    if key.is_empty() {
-        return error(400, "key_required");
+    if keys.global.is_empty() {
+        return Err(error(400, "key_required"));
     }
-    let paused = match data.get("paused") {
-        None | Some(Value::Null) => false,
-        Some(Value::Bool(paused)) => *paused,
-        Some(_) => return error(400, "invalid_json"),
+    let config = parts.store.config();
+    let storage = data.get("storage").and_then(Value::as_str).and_then(|id| config.storage(id));
+    let storage = storage.ok_or_else(|| error(404, "storage_unknown"))?;
+    let path =
+        check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()).map_err(|code| error(400, code))?;
+    let place = format!("{}/{path}", storage.name);
+    let refused = |why: Unread| {
+        why.log(parts, &place);
+        why.answer()
     };
-    let Some(storage) = data
-        .get("storage")
-        .and_then(Value::as_str)
-        .and_then(|id| parts.store.config().storage(id).cloned())
-    else {
-        return error(404, "storage_unknown");
-    };
-    let path = match check_repo_path(data.get("path").and_then(Value::as_str).unwrap_or_default()) {
-        Ok(path) => path,
-        Err(code) => return error(400, code),
-    };
+    let saved = last_saved(parts, storage, path, &keys.global, &CancellationToken::new()).await;
+    let saved = saved.map_err(refused)?;
+    let bundle = read_saved(parts, &saved, &keys.global).await.map_err(refused)?;
+    let summary = bring_back(parts, &saved, &bundle, &keys, paused).await?;
+    Ok(Json(summary).into_response())
+}
+
+// ---------------------------
+//   Unread
+// ---------------------------
+/// Why the configuration is not read from a repository.
+struct Unread {
+    /// The HTTP status of the answer that says so.
+    status: u16,
+    /// The page's code.
+    code: String,
+    /// What restic said, "" when it is not restic that failed.
+    text: String,
+}
+
+impl Unread {
+    /// One that is not restic's.
+    fn coded(status: u16, code: &str) -> Self {
+        Self {
+            status,
+            code: code.to_string(),
+            text: String::new(),
+        }
+    }
+
+    /// Say in the log which place it is of: who asked may be gone when it is known.
+    fn log(&self, parts: &Parts, place: &str) {
+        let line = format!("Looking for the configuration in {place} failed: {} {}", self.code, self.text);
+        parts.logs.add(SOURCE_RESTIC, line.trim_end());
+    }
+
+    /// The problem of a place of a kit that could not be read.
+    fn of(&self, parts: &Parts, place: &str) -> Value {
+        self.log(parts, place);
+        let said = (!self.text.is_empty()).then(|| json!({"text": error_tail(&self.text)}));
+        not_read(place, &self.code, said.unwrap_or_default())
+    }
+
+    /// The answer for it.
+    fn answer(&self) -> Response {
+        if self.text.is_empty() {
+            error(self.status, &self.code)
+        } else {
+            restic_error(&self.code, &self.text)
+        }
+    }
+}
+
+impl From<ResticError> for Unread {
+    fn from(err: ResticError) -> Self {
+        Self {
+            status: 502,
+            code: err.code,
+            text: err.text,
+        }
+    }
+}
+
+/// The problem of a storage, or of one of its repositories, that could not be read.
+fn not_read(place: &str, code: &str, params: Value) -> Value {
+    let params = if params.is_object() { params } else { json!({}) };
+    json!({"field": place, "code": code, "params": params})
+}
+
+// ---------------------------
+//   Saved
+// ---------------------------
+/// The configuration that was saved last in a repository.
+struct Saved {
+    /// The name of its storage.
+    storage: String,
+    /// The folder of the repository.
+    path: String,
+    /// The repository.
+    target: Target,
+    /// The snapshot, as restic lists it.
+    snapshot: Value,
+}
+
+/// Find the configuration saved last in a repository.
+///
+/// Read without a lock: the machine that is no more may have left its own there, and no plan is
+/// here yet to unlock the repository from.
+async fn last_saved(
+    parts: &Parts,
+    storage: &Storage,
+    path: String,
+    key: &str,
+    cancel: &CancellationToken,
+) -> Result<Saved, Unread> {
     let target = Target {
         url: storage.repo_url(&path),
-        password: key.clone(),
+        password: key.to_string(),
         env: parts.store.vault().storage_secrets(&storage.id, &storage.env_names()),
         options: Vec::new(),
         limit_upload: storage.limit_upload,
         limit_download: storage.limit_download,
         pack_size: 0,
         bwlimit: String::new(),
-        ca_cert: parts.store.ca_file(&storage),
+        ca_cert: parts.store.ca_file(storage),
         low_priority: false,
         asked: true,
     };
     let (url, roots) = (target.url.clone(), parts.store.roots.repo.clone());
-    match blocking(move || check_local_repo(&url, &roots)).await {
-        Ok(Ok(())) => {}
-        Ok(Err(err)) => return error(409, err.code),
-        Err(response) => return response,
-    }
-    // Read without a lock: the machine that is no more may have left its own, and there is no
-    // plan here yet to unlock the repository from.
-    let cancel = CancellationToken::new();
+    let checked = blocking(move || check_local_repo(&url, &roots)).await;
+    checked
+        .map_err(|_| Unread::coded(500, "internal_error"))?
+        .map_err(|err| Unread::coded(409, err.code))?;
     let tag = format!("--tag={CONFIG_TAG}");
-    let find = ["snapshots", &tag, "--latest=1", "--no-lock"];
-    let found = parts.restic.json(&target, &find, &cancel).await;
-    let snapshot = match found {
-        Ok(list) => list
-            .as_array()
-            .and_then(|l| l.last())
-            .and_then(|s| s.get("id"))
-            .and_then(Value::as_str)
-            .map(str::to_string),
-        Err(err) => return restic_error(&err.code, &err.text),
-    };
-    let Some(snapshot) = snapshot else {
-        return error(404, "config_backup_missing");
-    };
-    let file = format!("/{}", recovery::BUNDLE_FILE);
+    let mut found = parts
+        .restic
+        .json(&target, &["snapshots", &tag, "--latest=1", "--no-lock"], cancel)
+        .await?;
+    // One for each machine that saved it there, the oldest first.
+    let last = found.as_array_mut().and_then(Vec::pop);
+    let snapshot = last
+        .filter(|snapshot| snapshot["id"].is_string())
+        .ok_or_else(|| Unread::coded(404, NOT_SAVED))?;
+    Ok(Saved {
+        storage: storage.name.clone(),
+        path,
+        target,
+        snapshot,
+    })
+}
+
+/// Read a configuration that was found, and open it with the global key.
+async fn read_saved(parts: &Parts, saved: &Saved, key: &str) -> Result<Value, Unread> {
+    let id = saved.snapshot["id"].as_str().unwrap_or_default().to_string();
     let mut args = DUMP.map(String::from).to_vec();
-    args.extend(["--no-lock".into(), snapshot, file]);
-    let dumped = match parts.restic.run(&target, &args, None, None, None, true, &cancel).await {
-        Ok(outcome) if outcome.exit_code == EXIT_OK => outcome.stdout,
-        Ok(outcome) => return run_error(&outcome),
-        Err(err) => return restic_error(&err.code, &err.text),
+    args.extend(["--no-lock".into(), id, format!("/{}", recovery::BUNDLE_FILE)]);
+    let cancel = CancellationToken::new();
+    let read = parts.restic.run(&saved.target, &args, None, None, None, true, &cancel);
+    let Ok(outcome) = tokio::time::timeout(READ_TIME, read).await else {
+        cancel.cancel();
+        return Err(Unread::coded(504, TOO_LONG));
     };
-    let opened = blocking(move || recovery::unseal(&dumped, &key).map(|bundle| (bundle, key))).await;
-    let (bundle, key) = match opened {
-        Ok(Ok(found)) => found,
-        Ok(Err(recovery::SealError::WrongKey)) => return error(409, "config_key_wrong"),
-        Ok(Err(recovery::SealError::Format)) => return error(409, "config_backup_invalid"),
-        Err(response) => return response,
-    };
-    match parts.store.restore_bundle(&bundle, &key, &own_keys, paused).await {
-        Ok(summary) => {
-            parts.engine.resize();
-            parts.logs.add(
-                SOURCE_AUDIT,
-                &format!(
-                    "Configuration restored from {} ({path}){}",
-                    storage.name,
-                    if paused { ", its schedules paused" } else { "" }
-                ),
-            );
-            Json(summary).into_response()
-        }
-        Err(err) => store_error(parts, err),
+    let outcome = outcome?;
+    if outcome.exit_code != EXIT_OK {
+        return Err(ResticError::exited(&outcome.error_text(), outcome.exit_code, "restic_failed").into());
     }
+    let key = key.to_string();
+    match blocking(move || recovery::unseal(&outcome.stdout, &key)).await {
+        Ok(Ok(bundle)) => Ok(bundle),
+        Ok(Err(recovery::SealError::WrongKey)) => Err(Unread::coded(409, "config_key_wrong")),
+        Ok(Err(recovery::SealError::Format)) => Err(Unread::coded(409, "config_backup_invalid")),
+        Err(_) => Err(Unread::coded(500, "internal_error")),
+    }
+}
+
+/// Put a configuration that was read in force: what came back, with where it was and when it was saved.
+async fn bring_back(parts: &Parts, saved: &Saved, bundle: &Value, keys: &Keys, paused: bool) -> Result<Value, Response> {
+    let restored = parts.store.restore_bundle(bundle, keys, paused).await;
+    let mut summary = restored.map_err(|err| store_error(parts, err))?;
+    parts.engine.resize();
+    parts.logs.add(
+        SOURCE_AUDIT,
+        &format!(
+            "Configuration restored from {} ({}){}",
+            saved.storage,
+            saved.path,
+            if paused { ", its schedules paused" } else { "" }
+        ),
+    );
+    summary["from"] = json!({
+        "storage": saved.storage,
+        "path": saved.path,
+        "time": saved.snapshot["time"],
+        "host": bundle["host"],
+    });
+    Ok(summary)
+}
+
+// ---------------------------
+//   from_kit
+// ---------------------------
+/// Bring the configuration back with the whole recovery kit, else why not: it is looked for in each
+/// repository that the global key opens (no other holds it), and the one saved last is taken.
+///
+/// The storages of the kit are added here for it, as somebody would in the page; the configuration
+/// that comes back takes their place, and when none does they are taken away again. A storage that
+/// is here already at the same place is used as it is: with a login or a certificate that changed
+/// after the kit was saved, it is the way to bring the configuration back.
+async fn from_kit(parts: &Arc<Parts>, kit: &Value, paused: bool) -> Result<Response, Response> {
+    let (keys, storages) = recovery::read_kit(kit).ok_or_else(|| error(400, "kit_invalid"))?;
+    if keys.global.is_empty() || storages.is_empty() {
+        return Err(error(409, "kit_without_config"));
+    }
+    let mut added = Vec::new();
+    let mut unread = Vec::new();
+    let mut here = Vec::new();
+    for wanted in &storages {
+        let name = wanted.document["name"].as_str().unwrap_or_default();
+        match have_storage(parts, wanted, &mut added).await {
+            Ok(storage) => here.push((storage, wanted)),
+            Err(StoreError::Invalid(_, code, problems)) => {
+                let problem = problems.into_iter().next();
+                let (code, params) =
+                    problem.map_or_else(|| (code.to_string(), Value::Null), |it| (it.code, Value::Object(it.params)));
+                Unread::coded(409, &code).log(parts, name);
+                unread.push(not_read(name, &code, params));
+            }
+            Err(err) => {
+                take_away(parts, &added).await;
+                return Err(store_error(parts, err));
+            }
+        }
+    }
+    // Each on its own: a server that does not answer takes nothing from the time of the others.
+    let until = Instant::now() + KIT_TIME;
+    let looks = here
+        .iter()
+        .map(|(storage, wanted)| look_into(parts, storage, wanted, &keys.global, until));
+    let mut found = Vec::new();
+    for looked in futures_util::future::join_all(looks).await.into_iter().flatten() {
+        match looked {
+            Ok(saved) => found.push(saved),
+            Err(problem) => unread.push(problem),
+        }
+    }
+    found.sort_by_cached_key(|saved| std::cmp::Reverse(made(&saved.snapshot)));
+    for saved in &found {
+        let bundle = match read_saved(parts, saved, &keys.global).await {
+            Ok(bundle) => bundle,
+            Err(why) => {
+                unread.push(why.of(parts, &format!("{}/{}", saved.storage, saved.path)));
+                continue;
+            }
+        };
+        let summary = bring_back(parts, saved, &bundle, &keys, paused).await;
+        if summary.is_err() {
+            take_away(parts, &added).await;
+        }
+        let mut summary = summary?;
+        // The kit was put away, or it would not have been here. Whether it is still the current one
+        // is told as for any other.
+        let _ = parts.store.set_kit_saved(&recovery::fingerprint(kit)).await;
+        // A repository without a configuration was looked into: what counts is where a newer one may be.
+        unread.retain(|problem| problem["code"] != NOT_SAVED);
+        summary["unread"] = json!(unread);
+        return Ok(Json(summary).into_response());
+    }
+    take_away(parts, &added).await;
+    Err(error_with(409, "kit_leads_nowhere", &json!(unread)))
+}
+
+/// A storage of a kit here: the one at the same place, else added (and noted in added).
+async fn have_storage(parts: &Parts, wanted: &KitStorage, added: &mut Vec<String>) -> Result<Storage, StoreError> {
+    let same = |storage: &&Storage| {
+        let one = json!(storage);
+        ["kind", "location", "rclone_type", "options"]
+            .iter()
+            .all(|field| one[*field] == wanted.document[*field])
+    };
+    if let Some(storage) = parts.store.config().storages.iter().find(same) {
+        return Ok(storage.clone());
+    }
+    let storage = parts.store.save_storage(None, &wanted.document).await?;
+    added.push(storage.id.clone());
+    Ok(storage)
+}
+
+/// Remove the storages that were added for a kit.
+async fn take_away(parts: &Parts, added: &[String]) {
+    for id in added {
+        let _ = parts.store.delete_storage(id).await;
+    }
+}
+
+/// Test a storage and look for the configuration in its repositories, until a time: what was found in each,
+/// or the problem of a place that could not be read.
+async fn look_into(
+    parts: &Arc<Parts>,
+    storage: &Storage,
+    wanted: &KitStorage,
+    key: &str,
+    until: Instant,
+) -> Vec<Result<Saved, Value>> {
+    let tested = tokio::time::timeout_at(until, test_storage_now(parts, &storage.id)).await;
+    let tested = tested.unwrap_or_else(|_| json!({"code": TOO_LONG}));
+    let code = match (&tested["waiting"], tested["code"].as_str().unwrap_or_default()) {
+        (Value::String(waiting), _) => waiting,
+        // The kit does not say that a storage refuses deletions: nothing is deleted here.
+        (_, "append_only_unmarked") => "",
+        (_, code) => code,
+    };
+    if !code.is_empty() {
+        Unread::coded(409, code).log(parts, &storage.name);
+        return vec![Err(not_read(&storage.name, code, tested["params"].clone()))];
+    }
+    let cancel = CancellationToken::new();
+    let looks: Vec<_> = wanted
+        .folders(storage)
+        .into_iter()
+        .map(|path| {
+            let place = format!("{}/{path}", storage.name);
+            let look = tokio::time::timeout_at(until, last_saved(parts, storage, path, key, &cancel));
+            async move {
+                let saved = look.await.unwrap_or_else(|_| Err(Unread::coded(504, TOO_LONG)));
+                saved.map_err(|why| why.of(parts, &place))
+            }
+        })
+        .collect();
+    let looked = futures_util::stream::iter(looks)
+        .buffer_unordered(KIT_AT_ONCE)
+        .collect()
+        .await;
+    cancel.cancel();
+    looked
 }

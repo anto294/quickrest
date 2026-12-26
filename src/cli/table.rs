@@ -193,6 +193,12 @@ pub const GLOBAL: Choice = Choice {
     value: "",
     does: "give the repository of the plan the global key again",
 };
+/// --paused.
+pub const PAUSED: Choice = Choice {
+    name: "paused",
+    value: "",
+    does: "leave the schedule of every plan off, until quickrest resume PLAN",
+};
 /// --saved.
 pub const SAVED: Choice = Choice {
     name: "saved",
@@ -1029,6 +1035,20 @@ pub const COMMANDS: &[Command] = &[
         more: "Every plan, storage, setting and key is replaced. A copy of the present state is made first.",
     },
     Command {
+        name: CONFIG_RECOVER,
+        group: "",
+        takes: "KIT",
+        words: (1, 2),
+        choices: &[&PAUSED, &KEY, &JSON, &AS, &PASSWORD, &CODE, &REASON],
+        does: "after a machine is lost: every plan, storage and key again, from its backups",
+        more: "On a new install, without plans. KIT is the file of the recovery kit: it says where the repositories are\n\
+               and opens them, and the configuration saved last in one of them comes back. Without that file, with the\n\
+               storage set up here (quickrest add-storage), the folder of one of its repositories, and the global key,\n\
+               which is asked: quickrest config recover STORAGE FOLDER. It asks for the password only when there is an\n\
+               account already. The files are not touched: quickrest restore brings them back. KIT can be -, the\n\
+               standard input, as for a container.",
+    },
+    Command {
         name: CONFIG_APPLY,
         group: "",
         takes: "[FILE]",
@@ -1043,6 +1063,8 @@ pub const COMMANDS: &[Command] = &[
 
 /// The name of the command that applies the configuration as code.
 pub const CONFIG_APPLY: &str = "config apply";
+/// The name of the command that brings back the configuration of a lost machine.
+pub const CONFIG_RECOVER: &str = "config recover";
 
 /// The commands that do not talk to the service (main.rs), for the help.
 pub const SETUP: &[(&str, &str)] = &[

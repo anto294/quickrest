@@ -36,8 +36,9 @@ use self::person::Person;
 pub use self::show::clean;
 use self::show::{Names, text};
 use self::table::{
-    ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING, FOLLOW, IN_PLACE,
-    JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help, setup_help, usage,
+    ALL, Asked, BACKUP_FIRST, COMMANDS, CONFIG_APPLY, CONFIG_RECOVER, COPY, CREATE, Choice, DAYS_AHEAD, DAYS_BACK, EXISTING,
+    FOLLOW, IN_PLACE, JSON, LIMIT, LINES, NO_WAIT, PREVIEW, SNAPSHOT, SOURCE, TO, WITHOUT_DISK, YES, ZIP, command_help, help,
+    setup_help, usage,
 };
 use crate::api::{DECLARED_APPLY_PATH, DECLARED_CHECK_PATH};
 use crate::consts::{
@@ -134,8 +135,8 @@ pub struct Console<'a> {
     secret: Secret,
 }
 
-/// What reads the standard input for a command that takes a value from there.
-type Input = fn() -> Result<String, String>;
+/// What reads the standard input for a command that takes a value from there: at most so many bytes.
+type Input = fn(u64) -> Result<String, String>;
 /// What asks a question on the terminal, and does not show the answer (keyboard.rs).
 type Secret = fn(&str) -> Result<String, String>;
 
@@ -152,7 +153,7 @@ impl<'a> Console<'a> {
             screen: false,
             shown: false,
             reader: Reader::There,
-            input: || Err("there is no standard input to read".into()),
+            input: |_| Err("there is no standard input to read".into()),
             secret: |_| Err("there is no terminal to ask it on".into()),
         }
     }
@@ -179,10 +180,11 @@ impl<'a> Console<'a> {
         self
     }
 
-    /// The standard input, to its end. In a thread of its own, which Ctrl+C does not wait for.
-    async fn read_input(&self) -> Result<String, String> {
+    /// The standard input, to its end, at most so many bytes. In a thread of its own, which Ctrl+C does not
+    /// wait for.
+    async fn read_input(&self, most: u64) -> Result<String, String> {
         let (input, (done, read)) = (self.input, tokio::sync::oneshot::channel());
-        std::thread::spawn(move || done.send(input()));
+        std::thread::spawn(move || done.send(input(most)));
         let text = read
             .await
             .unwrap_or_else(|_| Err("the standard input cannot be read".into()))?;
@@ -777,6 +779,7 @@ async fn command(asked: &Asked, service: &Service, console: &mut Console<'_>, st
         "config seal" => return protected::seal(asked, service, console).await,
         "config import" => return protected::import(asked, service, console).await,
         "config restore" => return protected::restore_copy(asked, service, console).await,
+        CONFIG_RECOVER => return protected::recover(asked, service, console).await,
         "config delete-copy" => return protected::delete_copy(asked, service, console).await,
         "install-update" => return protected::install_update(asked, service, console).await,
         "restore" => return restore(asked, service, console, stop).await,

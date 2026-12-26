@@ -202,6 +202,7 @@ What the page asks the password again for, a command asks too, on the terminal:
 | `quickrest config delete-copy NAME` | deletes a copy |
 | `quickrest config seal FILE` | writes the whole state in a new file, sealed with a passphrase, for another install |
 | `quickrest config import FILE` | brings in the state of such a file |
+| `quickrest config recover KIT` | after a machine is lost, on a new install: every plan, storage and key again, with the file of the recovery kit; or with a storage that is here and the global key, `quickrest config recover STORAGE FOLDER`. `--paused` leaves the schedules off. See [Bring a configuration back](../admin/keys-and-recovery.md#bring-a-configuration-back) |
 | `quickrest install-update` | installs the newest release, as **Update now** does |
 
 - **Who**: the main account, or the person of `--as NAME`. It counts as theirs: their roles, their
@@ -211,8 +212,12 @@ What the page asks the password again for, a command asks too, on the terminal:
 - **In a script**, `--password @FILE` takes the password from a file, `--password @-` from another
   program. A person with a second factor needs `--code` too, so make one without for a script, and
   with no more roles than it needs.
-- **In a container** the question needs a terminal: `docker exec -it quickrest quickrest key`.
+- **In a container** the question needs a terminal: `docker exec -it quickrest quickrest key`. `config recover`
+  and `config import` take `-` in the place of their file, for one of the host:
+  `docker exec -i quickrest quickrest config recover - < kit.json`.
 - Where only single sign-on logs in, there is no password to give: it is done in the page.
+- Where there is no account yet there is none either: of these, `config recover` alone goes on, and the
+  first setup can come after it.
 - A file is written new, readable by its owner alone; one that is there is never written over.
 
 ### People and tokens

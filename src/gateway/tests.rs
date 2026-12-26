@@ -1900,6 +1900,49 @@ async fn the_command_line_is_a_person() {
     drop(core);
 }
 
+/// An install that has no account yet lets root bring a configuration back, after its machine was lost: there
+/// is no password to ask for. Root alone, that alone, and only until there is an account.
+#[tokio::test]
+async fn a_new_install_is_brought_back_without_a_password() {
+    let dir = tempfile::tempdir().unwrap();
+    let (gateway, page, lines, core) = setup(dir.path(), &[]).await;
+    let app = terminal_router(&gateway, vec![0]);
+    // Larger than any other request: it is a whole kit.
+    let kit = json!({"kit": {"format": "x".repeat(2 * CLIENT_MAX_SIZE)}}).to_string();
+    let ask = async |uid: u32, method: &str, path: &str| {
+        let (status, told) = command(&app, Some(uid), method, path, &[], &kit).await;
+        (status, told["error"].as_str().unwrap_or_default().to_string())
+    };
+    let answer = |status: u16, code: &str| (status, code.to_string());
+    // It gets to the core, which reads it: by root, in its log.
+    assert_eq!(ask(0, "POST", RECOVERY_PATH).await, answer(400, "kit_invalid"));
+    let audit = core.parts.logs.since(0).into_iter().map(|line| line.text).collect::<Vec<_>>();
+    let by = format!("POST {RECOVERY_PATH} by \"root\" from \"the command line\"");
+    assert!(audit.iter().any(|line| line.contains(&by)), "{audit:?}");
+    assert_eq!(ask(1000, "POST", RECOVERY_PATH).await, answer(403, "forbidden"));
+    for (method, path) in [
+        ("PUT", RECOVERY_PATH),
+        ("POST", "/api/v1/recovery-kit"),
+        ("POST", "/api/v1/state/import"),
+        ("POST", "/api/v1/key/reveal"),
+    ] {
+        assert_eq!(ask(0, method, path).await, answer(403, "reauth_required"), "{method} {path}");
+    }
+    // Not from the network, where the first setup is all there is.
+    let (status, _, refused) = send(&page, "POST", RECOVERY_PATH, &[FETCH], "{}", LAN).await;
+    assert_eq!(status, 401, "{refused:?}");
+    // Where another admin approves what is protected, there has to be one first.
+    gateway.approvals.set_enabled(true).unwrap();
+    assert_eq!(ask(0, "POST", RECOVERY_PATH).await, answer(409, "setup_required"));
+    gateway.approvals.set_enabled(false).unwrap();
+    gateway.auth.set_credentials("boss", "the password", "").unwrap();
+    assert_eq!(ask(0, "POST", RECOVERY_PATH).await, answer(403, "reauth_required"));
+    let boss = [(PERSON, "boss"), (REAUTH_PASSWORD, "the password")];
+    let (status, told) = command(&app, Some(0), "POST", RECOVERY_PATH, &boss, &kit).await;
+    assert_eq!((status, &told["error"]), (400, &json!("kit_invalid")));
+    assert!(lines.lock().unwrap().iter().all(|line| !line.contains("xxx")));
+}
+
 /// Root lets the main account back in: another password, or no second factor. Its sessions end and
 /// the wrong passwords are forgotten; and only on the command line's socket.
 #[tokio::test]

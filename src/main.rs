@@ -119,20 +119,19 @@ async fn command(env: &Env, arguments: &[String], stop: &CancellationToken) -> u
 // ---------------------------
 //   standard_input
 // ---------------------------
-/// The standard input to its end, for a command that takes a secret from there. Not from a
-/// keyboard: what is typed would show.
-fn standard_input() -> Result<String, String> {
+/// The standard input to its end, most bytes at most, for a command that takes a secret or a file from
+/// there. Not from a keyboard: what is typed would show.
+fn standard_input(most: u64) -> Result<String, String> {
     use std::io::Read as _;
     let input = std::io::stdin();
     if input.is_terminal() {
         return Err(
-            "@- takes the value from another program, not from the keyboard, where it would show: \
+            "the standard input is taken from another program, not from the keyboard, where it would show: \
                     systemd-ask-password | quickrest ..."
                 .into(),
         );
     }
     let mut text = String::new();
-    let most = quickrest::declared::MAX_SECRET_FILE;
     match input.lock().take(most + 1).read_to_string(&mut text) {
         Err(err) => Err(format!("cannot read the standard input: {err}")),
         Ok(_) if text.len() as u64 > most => Err("what came from the standard input is too long".into()),

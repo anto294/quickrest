@@ -51,8 +51,8 @@ use crate::assets;
 use crate::auth::{AuthError, AuthStore, Code, Identity, Kind, SESSION_COOKIE, SESSION_LIFETIME};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, AUDIT_PREFIX, CORE_SOCKET_ENV, DEFAULT_PORT, Env, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS,
-    HEADER_REAUTH, HEADER_ROLES, HEADER_USER, REAUTH_PATTERN, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION, WEB_DIR_ENV,
-    env_flag, env_text,
+    HEADER_REAUTH, HEADER_ROLES, HEADER_USER, REAUTH_PATTERN, RECOVERY_PATH, STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
+    WEB_DIR_ENV, env_flag, env_text,
 };
 use crate::oidc::{self, Sso};
 use crate::procs::lock;
@@ -1547,8 +1547,9 @@ async fn forward(State(gateway): State<Arc<Gateway>>, request: Request) -> Respo
         }
         outgoing = outgoing.header(HEADER_REAUTH, "1");
     }
-    // A sealed state is larger than any other request; it comes after the password was checked.
-    let limit = if path == STATE_IMPORT_PATH {
+    // A sealed state and a recovery kit are larger than any other request; they come after the password
+    // was checked.
+    let limit = if [STATE_IMPORT_PATH, RECOVERY_PATH].contains(&path.as_str()) {
         STATE_MAX_BODY
     } else {
         CLIENT_MAX_SIZE

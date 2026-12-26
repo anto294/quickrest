@@ -248,7 +248,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `POST /api/v1/key/reveal` | A, P | show the global key, or that of `repo` |
 | `POST /api/v1/recovery-kit` | A, P | the recovery kit |
 | `POST /api/v1/recovery-kit/saved` | A | mark it saved |
-| `POST /api/v1/recovery/restore` | A, P | bring a configuration back from a repository |
+| `POST /api/v1/recovery/restore` | A, P | [bring a configuration back](#a-configuration-brought-back), on an install without plans |
 | `POST /api/v1/state/export` | A, P | the state, sealed with a passphrase |
 | `POST /api/v1/state/import` | A, P | bring a sealed state in (up to 8 MiB) |
 | `GET /api/v1/state/copies`, `POST` | A | the copies on this machine; make one |
@@ -273,6 +273,32 @@ Both key routes answer when the change is over, with what became of each reposit
 A change longer than 100 seconds answers `202` with `{"running": true}` and goes on: follow its
 operations, of kind `key`. One change goes on at a time: another one answers `409`
 `key_changing`.
+
+#### A configuration brought back
+
+`POST /api/v1/recovery/restore` takes one of:
+
+- `{"kit": {…}}`, the whole [recovery kit](../admin/keys-and-recovery.md#recovery-kit) (up to 8 MiB). Its
+  storages are looked into, and the configuration that was saved last in one of its repositories is taken;
+- `{"storage": ID, "path": FOLDER, "key": KEY}`, a repository of a storage that is here with the global
+  key, and in `keys` the keys of their own of other repositories, by their IDs.
+
+With `"paused": true` every plan comes back with its schedule off. The answer:
+
+```json
+{"plans": 4, "storages": 2, "paused": false,
+ "from": {"storage": "NAS", "path": "documents", "time": "2026-12-20T03:04:12.5+01:00", "host": "server1"},
+ "own_keys_missing": [], "problems": [], "unread": []}
+```
+
+`own_keys_missing` has the IDs of the repositories whose own key was not given, `problems` what of the
+configuration was not taken, and `unread`, with a kit, the storages and the repositories that could not be
+looked into, as problems with the name of each in `field`. After 100 seconds the answer is a 202 with
+`{"running": true}`: it goes on, and the log says what came of it.
+
+With a kit, `kit_invalid` (400) is a document that is no kit; `kit_without_config` (409) one without a
+repository that the global key opens; `kit_leads_nowhere` (409) says in `problems` why nothing was found in
+each place. The storages that were added to look are then taken away again.
 
 ## Examples
 

@@ -992,8 +992,6 @@ async function backupPane(pane) {
     file.value = "";
   });
   const bringIn = button(t("action.import_state"), () => file.click(), "secondary small", "upload");
-  const repository = el("div", { class: "stack" });
-  bringBackFromRepository(repository);
   const automatic = el("div", { class: "setting-row" },
     el("div", { class: "setting-text" }, el("span", { class: "setting-label", text: t("selfbackup.auto_title") }), auto),
     el("div", { class: "setting-control" }, inline(change, copyNow)));
@@ -1004,56 +1002,103 @@ async function backupPane(pane) {
     settingGroup("file", t("selfbackup.file_title"),
       settingRow(t("selfbackup.export_title"), t("selfbackup.export_help"), button(t("action.export_state"), () => exportState(), "secondary small", "download")),
       settingRow(t("selfbackup.import_title"), t("selfbackup.import_help"), [bringIn, file])),
-    settingGroup("restore", t("bring_back.title"), el("div", { class: "setting-block" }, repository)),
+    settingGroup("restore", t("bring_back.title"), ...bringBackRows()),
     // Configuration as code is of advanced mode, unless a file is in force.
     (advancedMode() || declared()) ? declaredGroup() : null));
   await redraw();
 }
 
-// Bring a configuration back from a repository on a storage (a new install).
-function bringBackFromRepository(pane) {
+// The rows that bring a configuration back on a new install: with the file of the recovery kit, which is
+// enough, or from one repository with the global key.
+function bringBackRows() {
   if (STATE.config.plans.length) {
-    pane.append(el("p", { class: "muted small", text: t("bring_back.not_empty") }));
+    return [el("div", { class: "setting-block" }, el("p", { class: "muted small", text: t("bring_back.not_empty") }))];
+  }
+  // For a trial beside the install that still runs, or to look at the folders first.
+  const paused = toggle(t("bring_back.paused"), false, t("bring_back.paused_help"));
+  // As the file of a state: the button opens the browser's own box, and choosing a file goes on.
+  const file = el("input", { type: "file", accept: "application/json,.json", hidden: "" });
+  file.addEventListener("change", async () => {
+    const [chosen] = file.files;
+    if (chosen) await bringBackWithKit(chosen, () => paused.input.checked);
+    file.value = "";
+  });
+  return [
+    el("div", { class: "setting-block stack" }, el("p", { class: "muted small", text: t("bring_back.help") }), paused),
+    settingRow(t("bring_back.kit"), t("bring_back.kit_help"), [button(t("action.choose_kit"), () => file.click(), "small", "upload"), file]),
+    el("div", { class: "setting-block" }, more(t("bring_back.by_hand"), t("bring_back.by_hand_help"), ...bringBackByHand(() => paused.input.checked))),
+  ];
+}
+
+// Bring a configuration back with the file of a recovery kit: say first which kit it is.
+async function bringBackWithKit(file, paused) {
+  let kit = null;
+  try {
+    kit = JSON.parse(await file.text());
+  } catch {
+    // Not a kit: said below.
+  }
+  if (!kit || kit.format !== "quickrest-recovery-kit" || !Array.isArray(kit.storages)) {
+    toast(t("error.kit_invalid"), "error");
     return;
   }
+  const names = kit.storages.map((storage) => storage.name).join(", ");
+  askToBringBack(el("div", { class: "stack-tight" },
+    el("p", { text: t("bring_back.kit_of", { host: kit.host, time: when(kit.created), storages: names }) }),
+    el("p", { class: "muted small", text: t("bring_back.kit_confirm") })), () => ({ kit, paused: paused() }));
+}
+
+// The form that brings a configuration back from a repository on a storage that is set up here.
+function bringBackByHand(paused) {
   if (!STATE.config.storages.length) {
-    pane.append(el("p", { class: "muted", text: t("bring_back.storage_first") }), el("div", { class: "actions start" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus")));
-    return;
+    return [el("p", { class: "muted", text: t("bring_back.storage_first") }), el("div", { class: "actions start" }, button(t("action.add_storage"), () => go("storages/new"), "secondary small", "plus"))];
   }
   const storage = select(STATE.config.storages.map((s) => [s.id, s.name]), STATE.config.storages[0].id);
   const path = textInput("", { class: "mono", placeholder: "documents" });
   const key = el("input", { type: "password", autocomplete: "off", class: "mono" });
-  const keys = listInput([], { class: "mono", placeholder: "a1b2c3d4=key" });
-  // For a trial beside the install that still runs, or to look at the folders first.
-  const paused = toggle(t("bring_back.paused"), false, t("bring_back.paused_help"));
-  const root = el("div", { class: "stack" },
-    el("p", { class: "muted small", text: t("bring_back.help") }),
-    settingRow(t("plan.storage"), "", storage),
-    settingRow(t("bring_back.path"), t("bring_back.path_help"), inline(path, iconButton("folder", t("action.browse_storage"), () => pickStoragePath(storage.value, "", (p) => (path.value = p))))),
-    settingRow(t("bring_back.key"), t("bring_back.key_help"), key),
-    paused,
-    more(t("bring_back.own_keys"), t("bring_back.own_keys_help"), keys));
-  root.append(el("div", { class: "actions" }, button(t("action.bring_back"), () => withReauth(t("bring_back.title"), "", t("action.bring_back"), async (headers) => {
+  const keys = listInput([], { class: "mono", placeholder: "a1b2c3d4=key", "aria-label": t("bring_back.own_keys") });
+  const where = () => {
     const own = {};
     for (const line of keys.values()) {
       const [id, ...rest] = line.split("=");
       if (id && rest.length) own[id.trim()] = rest.join("=").trim();
     }
-    const answer = await api("POST", "/api/v1/recovery/restore", { storage: storage.value, path: path.value, key: key.value, keys: own, paused: paused.input.checked }, headers);
+    return { storage: storage.value, path: path.value, key: key.value, keys: own, paused: paused() };
+  };
+  return [
+    el("div", { class: "grid-fields" },
+      field(t("plan.storage"), storage),
+      field(t("bring_back.path"), path, t("bring_back.path_help"))),
+    el("div", { class: "actions start" }, button(t("action.browse_storage"), () => pickStoragePath(storage.value, "", (picked) => (path.value = picked)), "secondary small", "folder")),
+    field(t("bring_back.key"), key, t("bring_back.key_help")),
+    more(t("bring_back.own_keys"), t("bring_back.own_keys_help"), keys),
+    el("div", { class: "actions" }, button(t("action.bring_back"), () => askToBringBack("", where), "", "restore")),
+  ];
+}
+
+// Ask for the password, bring a configuration back from what where() says, and tell what came.
+function askToBringBack(intro, where) {
+  withReauth(t("bring_back.title"), intro, t("action.bring_back"), async (headers) => {
+    const answer = await api("POST", "/api/v1/recovery/restore", where(), headers);
     if (!answer.ok) return errorText(answer.data);
     closeDialog();
     const result = answer.data;
+    if (result.running) {
+      toast(t("bring_back.running"), "warning", [t("nav.activity"), () => go("activity")]);
+      return "";
+    }
     // The plans that came back, for their names.
     await loadConfig();
-    toast(t("bring_back.done", stateCounts(result.plans, result.storages)), "ok");
+    const { host, time, storage, path } = result.from;
+    toast(`${t("bring_back.done", stateCounts(result.plans, result.storages))} ${t("bring_back.from", { host, time: when(Date.parse(time) / 1000), storage, path })}`, "ok");
     if (result.paused) toast(t("bring_back.paused_done"), "warning");
     if ((result.own_keys_missing || []).length) toast(t("bring_back.keys_missing", { names: result.own_keys_missing.map((id) => repoName(id)).join(", ") }), "warning");
     for (const problem of result.problems || []) toast(problemText(problem), "warning");
+    if ((result.unread || []).length) toast([t("bring_back.unread"), ...result.unread.map(problemText)].join("\n"), "warning");
     await refresh();
     go("plans");
     return "";
-  }), "", "restore")));
-  pane.append(root);
+  });
 }
 
 // ---------------------------

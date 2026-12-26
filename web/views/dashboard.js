@@ -758,7 +758,8 @@ VIEWS.dashboard = async (view) => {
         el("li", {}, el("strong", { text: t("welcome.step_storage") }), el("span", { class: "muted", text: t("welcome.step_storage_help") })),
         el("li", {}, el("strong", { text: t("welcome.step_plan") }), el("span", { class: "muted", text: t("welcome.step_plan_help") })),
         el("li", {}, el("strong", { text: t("welcome.step_kit") }), el("span", { class: "muted", text: t("welcome.step_kit_help") }))),
-      can("admin") ? el("div", { class: "actions" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus")) : null));
+      can("admin") ? el("div", { class: "actions" }, button(t("action.add_storage"), () => go("storages/new"), "", "plus")) : null,
+      can("admin") ? el("p", { class: "muted small" }, t("welcome.lost"), " ", link("#/settings/backup", t("bring_back.title"))) : null));
     return;
   }
   if (plans.length) view.append(statusHero(board));

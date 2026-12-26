@@ -142,9 +142,14 @@ pub fn error_text(data: &Value) -> String {
 fn here(code: &str) -> Option<String> {
     let how = match code {
         "repo_locked" => "Here: quickrest unlock PLAN",
+        "setup_required" => "Open the page and enter the setup code: quickrest log --source gateway shows it",
         "restore_unmounted" => "To write there all the same: --without-disk",
         "own_key_missing" => "Here: quickrest change-key PLAN --new @FILE",
         "no_snapshot" => "Those that another plan made there: quickrest snapshots PLAN, then --snapshot ID",
+        "config_not_empty" => {
+            "To have the state of another install in its place: quickrest config seal FILE there, then quickrest config import \
+             FILE here"
+        }
         "repo_damaged" | "storage_full" => return Some(text(&format!("hint.{code}"), &[])),
         _ => return None,
     };
@@ -390,6 +395,24 @@ impl Names {
         match named.as_slice() {
             [(id, _)] => Ok(id.clone()),
             _ => Err(named),
+        }
+    }
+
+    /// How a command names a repository: its plan, and for a copy the storage it is on.
+    fn words_of(&self, repo: &str) -> String {
+        let word = |kind: &str, id: &str| {
+            let name = self.name(kind, id);
+            let one = self.find(kind, &name).is_ok_and(|found| found == id);
+            clean(&fields::quoted(if one { &name } else { id }))
+        };
+        let Some(found) = list(&self.config["repos"]).iter().find(|one| one["id"] == repo) else {
+            return clean(repo);
+        };
+        let plan = word("plans", &plain(&found["plan"]));
+        if found["plan"] == repo {
+            plan
+        } else {
+            format!("{plan} --copy {}", word("storages", &plain(&found["storage"])))
         }
     }
 
@@ -2034,6 +2057,10 @@ pub fn password_reset(done: &Value, made: Option<&str>) -> String {
     told
 }
 
+/// What is said where the first setup was not done.
+pub const NO_ACCOUNT: &str =
+    "there is no account yet: open the page and enter the setup code, which quickrest log --source gateway shows";
+
 /// Why the main account was not let back in.
 pub fn not_recovered(data: &Value) -> String {
     match data["error"].as_str() {
@@ -2042,10 +2069,7 @@ pub fn not_recovered(data: &Value) -> String {
              container): change them there, then restart QuickRest"
                 .into()
         }
-        Some("setup_required") => {
-            "there is no account yet: open the page and enter the setup code, which quickrest log --source gateway shows"
-                .into()
-        }
+        Some("setup_required") => NO_ACCOUNT.into(),
         _ => error_text(data),
     }
 }
@@ -2157,6 +2181,56 @@ pub fn brought_back(done: &Value) -> String {
         "selfbackup.brought_back_broken"
     };
     format!("{}\n", text(key, &params))
+}
+
+/// What came back with a configuration found in a repository, where it was, and what is still to do.
+pub fn recovered(done: &Value, names: &Names, paused: bool) -> String {
+    if done["running"] == true {
+        return "It takes long, and goes on: quickrest plans lists the plans once they are back, and quickrest log says what \
+                came of it.\n"
+            .into();
+    }
+    let count = |key: &str| text(&format!("count.{key}"), &[("count", plain(&done[key]))]);
+    let from = &done["from"];
+    let params = [
+        ("host", clean(&plain(&from["host"]))),
+        ("time", when_text(&from["time"])),
+        ("storage", clean(&plain(&from["storage"]))),
+        ("path", clean(&plain(&from["path"]))),
+    ];
+    let mut told = format!(
+        "{}\n{}\n",
+        text(
+            "bring_back.done",
+            &[("plans", count("plans")), ("storages", count("storages"))]
+        ),
+        text("bring_back.from", &params)
+    );
+    for repo in list(&done["own_keys_missing"]) {
+        let id = plain(repo);
+        let _ = writeln!(
+            told,
+            "! {}: its own key is not here. With it, from the recovery kit: quickrest change-key {} --new @FILE",
+            clean(&names.name("repos", &id)),
+            names.words_of(&id)
+        );
+    }
+    for problem in list(&done["problems"]) {
+        let _ = writeln!(told, "! {}", problem_text(problem));
+    }
+    let unread = list(&done["unread"]);
+    if !unread.is_empty() {
+        let _ = writeln!(told, "! {}", text("bring_back.unread", &[]));
+        for problem in unread {
+            let _ = writeln!(told, "  {}", problem_text(problem));
+        }
+    }
+    told.push_str(if paused {
+        "The schedules are off. When the files are back: quickrest resume PLAN\n"
+    } else {
+        "The schedules are on: bring the files back before the next backup (quickrest calendar), or quickrest pause PLAN.\n"
+    });
+    told
 }
 
 // ---------------------------

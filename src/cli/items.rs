@@ -72,7 +72,7 @@ fn found(kind: Kind, asked: &Asked, names: &Names) -> Step<(String, Value)> {
 /// The fields written in some words, with the files they name read.
 pub(super) async fn given(kind: Kind, words: &[String], console: &Console<'_>) -> Step<Vec<Given>> {
     let mut input = if fields::from_input(kind, words) {
-        Some(console.read_input().await.map_err(Halt::Usage)?)
+        Some(console.read_input(MAX_SECRET_FILE).await.map_err(Halt::Usage)?)
     } else {
         None
     };

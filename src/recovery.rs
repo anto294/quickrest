@@ -5,7 +5,8 @@
 //! storage with its secret options (where the repositories are and how to reach them). The
 //! page shows it after a re-authentication, for download or print, and asks to confirm it was
 //! saved. The vault keeps the fingerprint of the kit confirmed: once a key, a repository or a
-//! storage changes, the kit saved is out of date and the page says so.
+//! storage changes, the kit saved is out of date and the page says so. With its file a new
+//! install finds the configuration by itself (read_kit).
 //!
 //! The configuration bundle is what a new install needs to bring every plan back: config.json,
 //! the secret options of the storages, the notification and health check addresses. After each
@@ -19,15 +20,16 @@
 //! key with scrypt): its snapshot can be browsed and downloaded in the page like any other, and
 //! the storages' secrets in it must not reach the page that way.
 
+use std::collections::BTreeMap;
+
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use crate::config::{Config, Storage, check_repo_path};
 use crate::random;
-
-use crate::config::Config;
 use crate::vault::Vault;
 
 /// What the kit is, for a program that reads it back.
@@ -131,8 +133,100 @@ pub fn kit(config: &Config, vault: &Vault, host: &str) -> Value {
         "storages": storages,
         "repositories": repositories,
     });
+    // Only when some storage trusts one: without it a new install could not reach that storage.
+    let certificates: serde_json::Map<String, Value> = config
+        .storages
+        .iter()
+        .filter(|s| !s.ca_cert.is_empty())
+        .map(|s| (s.id.clone(), json!(s.ca_cert)))
+        .collect();
+    if !certificates.is_empty() {
+        kit["certificates"] = Value::Object(certificates);
+    }
     kit["fingerprint"] = json!(fingerprint(&kit));
     kit
+}
+
+// ---------------------------
+//   Keys
+// ---------------------------
+/// The keys a configuration comes back with: its bundle holds none.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keys {
+    /// The global one, which opens the bundle.
+    pub global: String,
+    /// Those of the repositories that have one of their own, by their IDs.
+    pub own: BTreeMap<String, String>,
+    /// The recovery keys, by the IDs of their repositories.
+    pub recovery: BTreeMap<String, String>,
+}
+
+// ---------------------------
+//   KitStorage
+// ---------------------------
+/// A storage of a kit whose repositories may hold the configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KitStorage {
+    /// The ID it had, which the addresses of its repositories name when it is one of rclone's.
+    pub id: String,
+    /// As the page sends one to save, with its secrets and the certificates it trusts.
+    pub document: Value,
+    /// The addresses of its repositories that the global key opens: no other holds it.
+    pub urls: Vec<String>,
+}
+
+impl KitStorage {
+    /// The folders of its repositories in it: storage is what it is here, under another ID (Storage::repo_url,
+    /// the other way round).
+    pub fn folders(&self, storage: &Storage) -> Vec<String> {
+        let there = Storage {
+            id: self.id.clone(),
+            ..storage.clone()
+        };
+        let inside = there.repo_url("");
+        let folders = self.urls.iter().filter_map(|url| url.strip_prefix(&inside));
+        folders.filter_map(|path| check_repo_path(path).ok()).collect()
+    }
+}
+
+// ---------------------------
+//   read_kit
+// ---------------------------
+/// What a kit gives to bring the configuration back: the keys, and where to look for it. None for a
+/// document that is no kit, or one of a version to come.
+pub fn read_kit(kit: &Value) -> Option<(Keys, Vec<KitStorage>)> {
+    if kit["format"] != KIT_FORMAT || kit["version"] != KIT_VERSION {
+        return None;
+    }
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let list = |name: &str| kit[name].as_array().map_or(&[][..], Vec::as_slice);
+    let mut keys = Keys {
+        global: text(&kit["global_key"]),
+        ..Keys::default()
+    };
+    let mut urls: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for repository in list("repositories") {
+        let id = text(&repository["id"]);
+        if repository["key"] == "global" {
+            urls.entry(text(&repository["storage"]))
+                .or_default()
+                .push(text(&repository["url"]));
+        } else {
+            keys.own.insert(id.clone(), text(&repository["key"]));
+        }
+        keys.recovery.insert(id, text(&repository["recovery_key"]));
+    }
+    let storages = list("storages")
+        .iter()
+        .filter_map(|storage| {
+            let id = text(&storage["id"]);
+            let urls = urls.remove(&id)?;
+            let mut document = storage.clone();
+            document["ca_cert"] = kit["certificates"][&id].clone();
+            Some(KitStorage { id, document, urls })
+        })
+        .collect();
+    Some((keys, storages))
 }
 
 // ---------------------------
@@ -266,9 +360,10 @@ pub fn unseal_as(kind: &Seal, raw: &[u8], secret: &str) -> Result<Value, SealErr
 //   fingerprint
 // ---------------------------
 /// The SHA-256 of a kit's or bundle's content, in hex: without its fingerprint and date, nor the name of
-/// the machine, which opens nothing and is another one at each update of a container.
+/// the machine, which opens nothing and is another one at each update of a container, nor the certificates,
+/// which open nothing either and are renewed.
 pub fn fingerprint(kit: &Value) -> String {
-    hashed(kit, &["fingerprint", "created", "host"])
+    hashed(kit, &["fingerprint", "created", "host", "certificates"])
 }
 
 /// The SHA-256 of a document without some of its fields, in hex.
@@ -300,7 +395,7 @@ pub fn opens(url: &str, key: &str) -> String {
 /// Whether a fingerprint is that of a kit: also as it was made up to version 0.3.12, with the name of the
 /// machine, so that a kit saved then is not asked for again.
 pub fn is_of(given: &str, kit: &Value) -> bool {
-    kit["fingerprint"] == given || hashed(kit, &["fingerprint", "created"]) == given
+    kit["fingerprint"] == given || hashed(kit, &["fingerprint", "created", "certificates"]) == given
 }
 
 // ---------------------------
@@ -446,5 +541,101 @@ mod tests {
             store.set_recovery_key("nope0000", "x").await,
             Err(crate::store::StoreError::Invalid(404, "not_found", _))
         ));
+    }
+
+    #[tokio::test]
+    async fn a_kit_says_where_to_look_and_opens_what_is_there() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = store_in(dir.path());
+        let disk = local_storage(&store, dir.path(), "disk").await;
+        let plan = plan_on(&store, dir.path(), &disk, "main", json!({})).await;
+        assert!(kit(&store.config(), &store.vault(), "h").get("certificates").is_none());
+        let own_key = json!({"name": "Own", "own_key": true, "password": "own-key-123456"});
+        let own = plan_on(&store, dir.path(), &disk, "own", own_key).await;
+        store.set_recovery_key(&plan.id, "recovery-key-1").await.unwrap();
+        let pem = rcgen::generate_simple_self_signed(vec!["nas.lan".to_string()])
+            .unwrap()
+            .cert
+            .pem();
+        let nas = json!({"name": "Nas", "kind": "rest", "location": "https://nas.lan:8000", "ca_cert": pem,
+            "secrets": {"RESTIC_REST_USERNAME": "me", "RESTIC_REST_PASSWORD": "rest-pass"}});
+        let nas = store.save_storage(None, &nas).await.unwrap();
+        let on_nas = plan_on(&store, dir.path(), &nas.id, "far", json!({"name": "Far"})).await;
+        // One that only a repository with a key of its own is on: the configuration is never there.
+        let cloud = json!({"name": "Cloud", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "far.lan", "user": "me"},
+            "secrets": {"pass": "sftp-pass"}});
+        let cloud = store.save_storage(None, &cloud).await.unwrap();
+        let far_key = json!({"name": "Cloudy", "own_key": true, "password": "own-key-654321"});
+        plan_on(&store, dir.path(), &cloud.id, "cloudy", far_key).await;
+        // One of rclone's, whose repositories are called by its ID.
+        let drive = json!({"name": "Drive", "kind": "rclone", "rclone_type": "sftp", "options": {"host": "drive.lan", "user": "me"},
+            "secrets": {"pass": "sftp-pass"}});
+        let drive = store.save_storage(None, &drive).await.unwrap();
+        let on_drive = plan_on(&store, dir.path(), &drive.id, "a/deep", json!({"name": "Deep"})).await;
+        let config = store.config();
+        let made = kit(&config, &store.vault(), "h");
+        assert_eq!(made["certificates"], json!({&nas.id: nas.ca_cert}));
+        // As its file holds it, written and read again.
+        let made: Value = serde_json::from_str(&format!("{made:#}")).unwrap();
+        let (keys, storages) = read_kit(&made).unwrap();
+        assert_eq!(
+            (keys.global.as_str(), keys.own.len(), keys.recovery.len()),
+            ("global-key-123", 2, 5)
+        );
+        assert_eq!(
+            (keys.own[&own.id].as_str(), keys.recovery[&plan.id].as_str()),
+            ("own-key-123456", "recovery-key-1")
+        );
+        let looked: Vec<_> = storages.iter().map(|one| (one.id.as_str(), one.urls.as_slice())).collect();
+        let url = |id: &str| vec![config.repo(id).unwrap().url.clone()];
+        assert_eq!(
+            looked,
+            [
+                (disk.as_str(), &url(&plan.id)[..]),
+                (nas.id.as_str(), &url(&on_nas.id)[..]),
+                (drive.id.as_str(), &url(&on_drive.id)[..])
+            ]
+        );
+        // Each can be saved on a new install as it is, and is the same storage there, with the same folders in it.
+        let other = store_in(&dir.path().join("other"));
+        let drive_again = other.save_storage(None, &storages[2].document).await.unwrap();
+        assert_ne!(drive_again.id, drive.id);
+        assert_eq!(storages[2].folders(&drive_again), ["a/deep"]);
+        let again = other.save_storage(None, &storages[1].document).await.unwrap();
+        assert_eq!(storages[1].folders(&again), ["far"]);
+        assert_eq!(storages[0].folders(&config.storages[0]), ["main"]);
+        // An address that is of no folder of it is none of its own.
+        assert!(storages[0].folders(&again).is_empty());
+        assert_eq!((again.location, again.ca_cert), (nas.location.clone(), nas.ca_cert.clone()));
+        assert_eq!(
+            other.vault().storage_secrets(&again.id, &again.secret_names),
+            store.vault().storage_secrets(&nas.id, &nas.secret_names)
+        );
+        // A certificate opens nothing: with it, without it or with the next one it is the same kit.
+        let mut other = made.clone();
+        other["certificates"][&nas.id] = json!("another");
+        assert_eq!(fingerprint(&other), made["fingerprint"]);
+        other.as_object_mut().unwrap().remove("certificates");
+        assert_eq!(fingerprint(&other), made["fingerprint"]);
+        assert!(is_of(&hashed(&other, &["fingerprint", "created"]), &made));
+        // What is no kit, or one of a version to come; and one with nothing in it.
+        for (field, value) in [("format", json!("quickrest-config")), ("version", json!(2))] {
+            let mut other = made.clone();
+            other[field] = value;
+            assert_eq!(read_kit(&other), None);
+        }
+        assert!(read_kit(&json!([])).is_none() && read_kit(&json!("x")).is_none());
+        let empty = json!({"format": KIT_FORMAT, "version": KIT_VERSION, "storages": [3, {"id": "x"}], "repositories": [{}]});
+        assert_eq!(
+            read_kit(&empty),
+            Some((
+                Keys {
+                    recovery: BTreeMap::from([(String::new(), String::new())]),
+                    own: BTreeMap::from([(String::new(), String::new())]),
+                    ..Keys::default()
+                },
+                Vec::new()
+            ))
+        );
     }
 }

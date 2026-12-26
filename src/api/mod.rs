@@ -42,7 +42,7 @@ use crate::alerts::Notifier;
 use crate::config::{CONFIG_TAG, PIN_TAG, PLAN_TAG_PREFIX, check_repo_path, clean_path, latest_filter};
 use crate::consts::{
     APPROVAL_NOTICE_PATH, COMMAND_CLIENT, HEADER_APPROVER, HEADER_CLIENT, HEADER_PLANS, HEADER_REAUTH, HEADER_ROLES,
-    HEADER_USER, REAUTH_PATTERN, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
+    HEADER_USER, REAUTH_PATTERN, RECOVERY_PATH, SOURCE_ALERTS, SOURCE_AUDIT, SOURCE_QUICKREST, SOURCE_RCLONE, SOURCE_RESTIC,
     STATE_IMPORT_PATH, STATE_MAX_BODY, VERSION,
 };
 use crate::cron;
@@ -402,9 +402,17 @@ pub fn error_with(status: u16, code: &str, problems: &Value) -> Response {
 // ---------------------------
 /// A 502 with the end of restic's error.
 fn restic_error(code: &str, text: &str) -> Response {
+    error_with(
+        502,
+        code,
+        &json!([{"field": "", "code": code, "params": {"text": error_tail(text)}}]),
+    )
+}
+
+/// The end of what restic said, short enough for an answer.
+fn error_tail(text: &str) -> String {
     let skip = text.chars().count().saturating_sub(ERROR_TAIL);
-    let tail: String = text.chars().skip(skip).collect();
-    error_with(502, code, &json!([{"field": "", "code": code, "params": {"text": tail}}]))
+    text.chars().skip(skip).collect()
 }
 
 // ---------------------------
@@ -739,7 +747,10 @@ fn routes(parts: Arc<Parts>, peers: Option<Vec<u32>>, commands: bool) -> (Router
         .route("/api/v1/key/reveal", post(post_key_reveal))
         .route("/api/v1/recovery-kit", post(post_recovery_kit))
         .route("/api/v1/recovery-kit/saved", post(post_recovery_kit_saved))
-        .route("/api/v1/recovery/restore", post(post_recovery_restore))
+        .route(
+            RECOVERY_PATH,
+            post(post_recovery_restore).layer(DefaultBodyLimit::max(STATE_MAX_BODY)),
+        )
         .route("/api/v1/state/export", post(post_state_export))
         .route(
             STATE_IMPORT_PATH,

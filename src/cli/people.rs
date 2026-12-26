@@ -6,6 +6,7 @@ use serde_json::{Value, json};
 use super::show::{self, clean};
 use super::table::{Asked, JSON, NEW_PASSWORD, NOTE, PASSWORD};
 use super::{Console, EXIT_OK, Halt, Service, Step, escaped, items, names, person, plan, protected};
+use crate::declared::MAX_SECRET_FILE;
 use crate::gateway::RECOVER_PATH;
 use crate::random;
 use crate::roles::ROLES;
@@ -26,7 +27,7 @@ pub(super) async fn secret_of(name: &str, value: Option<&str>, console: &Console
         return Ok(None);
     };
     let read = match value.strip_prefix('@') {
-        Some("-") => console.read_input().await,
+        Some("-") => console.read_input(MAX_SECRET_FILE).await,
         Some(file) => items::read_file(file),
         None => Err(format!(
             "every user of this machine can read the line of a command: --{name} @FILE takes it from a file, \
