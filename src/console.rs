@@ -298,14 +298,15 @@ fn split<'a>(command: &Command, words: &[&'a String]) -> Result<(Vec<&'a str>, V
 //   check_command
 // ---------------------------
 /// The words of a restic command, when the console may run them, and whether it changes
-/// the repository; else the code of why not. "restic" in front is dropped. A flag's value goes after "=" or as the next word; after
-/// "--" every word is an argument.
+/// the repository; else the code of why not. "restic" in front is dropped, and so is "--", which
+/// sets apart the words of another program. A flag's value goes after "=" or as the next word;
+/// after a "--" among them every word is an argument.
 ///
 /// # Errors
 /// `command_empty`, `command_too_long`, `command_not_allowed` (the subcommand),
 /// `flag_not_allowed` or `argument_not_allowed`.
 pub fn check_command(words: &[String]) -> Result<(Vec<String>, bool), &'static str> {
-    let words: Vec<&String> = words.iter().skip_while(|w| w.as_str() == "restic").collect();
+    let words: Vec<&String> = words.iter().skip_while(|w| matches!(w.as_str(), "restic" | "--")).collect();
     if words.is_empty() {
         return Err("command_empty");
     }
@@ -420,8 +421,24 @@ mod tests {
             assert_eq!(check_command(&words(line)).map(|(_, writes)| writes), Ok(false), "{line}");
         }
         assert_eq!(check_command(&words("restic snapshots -q")).unwrap().0, ["snapshots", "-q"]);
+        // The words of another program are often set apart: quickrest restic Data -- check.
+        for line in ["-- check", "restic -- check", "-- restic check"] {
+            assert_eq!(check_command(&words(line)).unwrap().0, ["check"], "{line}");
+        }
+        assert_eq!(check_command(&words("--")), Err("command_empty"));
         // A value given as the next word may look like a flag: it is only a value.
         assert!(check_command(&words("snapshots --host -o")).is_ok());
+    }
+
+    /// Who is refused is told which commands run: each of those that change the repository by its name.
+    #[test]
+    fn the_refusal_names_what_runs() {
+        let texts: serde_json::Value = serde_json::from_str(include_str!("../web/i18n/en.json")).unwrap();
+        let said = texts["error.command_not_allowed"].as_str().unwrap();
+        for command in COMMANDS.iter().filter(|command| command.writes || command.name == "unlock") {
+            let named = said.split([' ', ',', '.']).any(|word| word == command.name);
+            assert!(named, "{}: {said}", command.name);
+        }
     }
 
     /// What changes the repository goes through too, marked as such.
