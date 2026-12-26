@@ -211,7 +211,7 @@ Losing the key means losing every backup. The first start has you save a recover
 
 When QuickRest creates a repository, it adds a second, random key to it (`restic key add`, user "recovery"). A change of the global or own key replaces only the key QuickRest opens the repository with, so the recovery key still opens it after a mistaken or lost key change. The vault keeps the recovery keys so the kit can be shown again, and so that a change of the key can open a repository whose key was lost; nothing else uses them, and the API shows them only in the kit.
 
-The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date.
+The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date. The kit also names the machine, for who has more than one, and that name is not in the fingerprint: in a container without a `hostname:` it is another one after each update, and up to version 0.3.12 the kit was said to be out of date each time, with nothing changed in it.
 
 ## The configuration travels inside the repositories, sealed, without keys
 

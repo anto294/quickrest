@@ -288,7 +288,8 @@ Then, each time the disk is plugged in, the plans that write to it back up (with
 unplugged: after the backups, once the writes are flushed and the system unmounted it. While
 it is away, its scheduled runs are not queued, a copy to it waits for the next plug, and its
 plans are late only by their recovery point objective, which says when it is time to bring
-it back.
+it back. The prunes, the checks and the restore tests that were due there meanwhile are made after
+the backups.
 
 In a container, QuickRest cannot see the disks: type the filesystem's UUID (`lsblk -f`), and
 have the host mount the disk at the folder given to the container (in Docker, with

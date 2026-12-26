@@ -96,7 +96,7 @@ their repositories' snapshots and operations, and nothing else.
 |---|---|---|
 | `GET /healthz` | none | `ok` |
 | `GET /metrics` | V, or the metrics token | Prometheus metrics ([list](integrations.md#prometheus-metrics)) |
-| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found) |
+| `GET /api/v1/status` | V | version, operations running and queued, problems to look at; of each plan its last backup, its last good one, its next run, its last good restore test, and `doubts`: the last check and the last restore test of each of its repositories, when they failed (`damaged`: something wrong was found); `undelivered` (`{"since", "text"}`, else `null`): since when no notification gets through, and why |
 | `GET /api/v1/system` | V | programs, roots, disk space, time zone, uptime |
 | `GET /api/v1/dashboard` | V | the dashboard's figures |
 | `GET /api/v1/calendar?from=&to=` | V | the scheduled runs between two times (Unix seconds, at most 62 days apart) |
@@ -128,7 +128,7 @@ their repositories' snapshots and operations, and nothing else.
 
 | Method and path | Role | Does |
 |---|---|---|
-| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one |
+| `GET /api/v1/config` | V | settings, storages, plans, repositories, roots (never a secret); with a `rev` for each and for the whole ([below](#changing-what-was-read)). Of a storage, `offsite` says whether it is off this machine: a cloud, a server that is not this machine itself, a folder that is a share of one. Of a plan, `repositories` (`[{"path", "plan", "left_out"}]`) are those of this machine among its folders: its backups leave out its own, and that of a plan that backs up its own |
 | `PUT /api/v1/settings` | A | change settings |
 | `GET /api/v1/declared/export` | A | the configuration as a YAML file of configuration as code |
 | `POST /api/v1/notify/test` | A | send a test notification |
