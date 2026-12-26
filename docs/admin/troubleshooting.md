@@ -88,6 +88,7 @@ Other common cases:
 | The disk or the share where the files go is not mounted | mount it, then restore ([what happens](../guide/restore.md#when-the-disk-is-not-mounted)) |
 | The disk is plugged in but not mounted | add the `/etc/fstab` line the page gives and start its automount ([how](../guide/storages.md#usb-disks)) |
 | QuickRest cannot write its history | the disk that holds its configuration (`/var/lib/quickrest`) is full or read-only: no operation starts, and a notification says so once. Free some room: the scheduled backups missed meanwhile start by themselves within a minute (with **Make up a missed run** on, as it is unless changed) |
+| The history of the operations was damaged | `history.db` could not be read, as after a power cut or on a disk that is failing. QuickRest keeps it as `history.db.broken` and goes on with a new one: what is lost is the list of what ran, never a backup. Look at the health of that disk (`smartctl -a /dev/sda`), and at the plans once each has run |
 | Already queued or running | the same run is waiting or running: see Activity |
 | The hook must be root's and not writable by others | `chown root:root` and `chmod 755` the hook and its folder ([rules](../guide/databases-snapshots-hooks.md#where-hooks-come-from)) |
 | This install cannot run a dump inside a Podman container | open Podman's socket: `sudo systemctl enable --now podman.socket` ([why](../guide/databases-snapshots-hooks.md#in-a-container)) |

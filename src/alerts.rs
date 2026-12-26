@@ -523,6 +523,16 @@ impl Notifier {
     /// even begin, which no other message would tell. Queued unless notifications are off,
     /// always urgent. Never fails, never waits.
     pub fn unwritten(&self, error: &str) {
+        self.of_the_history("notify.history_unwritable", error);
+    }
+
+    /// The history was damaged (error), and a new one was begun: the disk may be failing.
+    pub fn damaged(&self, error: &str) {
+        self.of_the_history("notify.history_damaged", error);
+    }
+
+    /// A message on the history itself, by its text, with what went wrong.
+    fn of_the_history(&self, key: &str, error: &str) {
         let settings = self.store.config().settings.clone();
         if settings.notify_on == "never" {
             return;
@@ -531,7 +541,6 @@ impl Notifier {
             return;
         };
         let table = texts(&settings.notify_language);
-        let key = "notify.history_unwritable";
         let text = table
             .get(key)
             .cloned()

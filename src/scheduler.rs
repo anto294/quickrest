@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::Config;
-use crate::consts::SOURCE_SCHEDULER;
+use crate::consts::{HISTORY_DB, SOURCE_SCHEDULER};
 use crate::cron;
 use crate::engine::{BACKUP, CHECK, Engine, FORGET, Operation, PRUNE, SubmitError, VERIFY};
 use crate::history::History;
@@ -434,6 +434,16 @@ impl Scheduler {
     /// Queue what is due at minute (a timestamp on the minute), copy the state when its
     /// schedule says so, and purge the history hourly.
     pub async fn tick(&self, minute: i64) {
+        // One that was damaged at the start, when an operation was added, or in the hour before.
+        if let Some(why) = self.engine.history.take_damage() {
+            let kept = format!("{HISTORY_DB}{}", crate::history::BROKEN);
+            self.log(&format!(
+                "ERROR: {HISTORY_DB} was damaged ({why}): it is kept as {kept}, and a new one was begun"
+            ));
+            if let Some(notifier) = self.notifier.get() {
+                notifier.damaged(&why);
+            }
+        }
         let (schedules, own) = (self.schedules(), self.own());
         let keys = schedules.iter().map(|schedule| schedule.key.as_str());
         self.see(keys.chain(own.iter().map(|(name, _)| *name)), minute).await;
@@ -753,6 +763,34 @@ mod tests {
             1
         );
         assert_eq!(count("The history can be written again"), 1);
+        assert_eq!(count("Cannot send a notification"), 1, "{:?}", engine.logs.since(0));
+        engine.stop().await;
+    }
+
+    /// A history that could not be read is a new one, and that is said once, in the log and where the
+    /// notifications go; the backup due that very minute is made.
+    #[tokio::test]
+    async fn a_damaged_history_is_told_and_stops_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("history.db"), "what a power cut left of a database").unwrap();
+        let (engine, _, _) = setup(dir.path()).await;
+        let mut settings = serde_json::to_value(&engine.store.config().settings).unwrap();
+        settings["notify_format"] = json!("json");
+        settings["notify_url"] = json!("https://notify.invalid/hook");
+        engine.store.save_settings(&settings).await.unwrap();
+        let notifier = crate::alerts::Notifier::start(Arc::clone(&engine.store), Arc::clone(&engine.logs));
+        let (clock, _) = clock(at(3, 0));
+        let scheduler = Scheduler::new(Arc::clone(&engine), Some(clock));
+        scheduler.set_notifier(Arc::clone(&notifier));
+        scheduler.tick(at(3, 0)).await;
+        scheduler.tick(at(3, 1)).await;
+        assert_eq!(told(&engine), [(BACKUP.to_string(), "schedule".to_string())]);
+        notifier.stop().await;
+        let count = |text: &str| engine.logs.since(0).iter().filter(|l| l.text.contains(text)).count();
+        assert_eq!(
+            count("history.db was damaged (file is not a database): it is kept as history.db.broken"),
+            1
+        );
         assert_eq!(count("Cannot send a notification"), 1, "{:?}", engine.logs.since(0));
         engine.stop().await;
     }

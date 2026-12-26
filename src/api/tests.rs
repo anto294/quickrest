@@ -3970,6 +3970,36 @@ async fn a_storage_on_the_disk_of_the_files_is_told() {
     assert_eq!(copies, ["mine false", "near false", "share true"]);
 }
 
+/// A history that could not be read is a new one: the page says so, and where the old one is, for a week.
+#[tokio::test]
+async fn a_history_begun_again_is_told_for_a_week() {
+    let dir = tempfile::tempdir().unwrap();
+    let told = async |core: &Core| {
+        let status = parsed(&call(&core.socket, "GET", "/api/v1/status", &[], "").await.2);
+        status["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|check| check["code"] == "history_damaged")
+    };
+    let core = start(dir.path(), None, false).await;
+    assert!(!told(&core).await);
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("history.db"), "what a power cut left of a database").unwrap();
+    let core = start(other.path(), None, false).await;
+    assert!(told(&core).await);
+    let system = parsed(&call(&core.socket, "GET", "/api/v1/system", &[], "").await.2);
+    assert_eq!(
+        system["checks"][1],
+        json!({"code": "history_damaged", "params": {"file": "history.db.broken"}})
+    );
+    assert!(other.path().join("history.db.broken").is_file());
+    let day = 86400.0;
+    assert!(damage(Some(1000.0), 1000.0 + 6.9 * day).is_some());
+    assert_eq!(damage(Some(1000.0), 1000.0 + 7.1 * day), None);
+    assert_eq!(damage(None, 1000.0), None);
+}
+
 /// The status that no longer tells a backup as running tells it as the plan's last one: a page
 /// draws the plan when it sees the end, and would go on showing the backup before.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

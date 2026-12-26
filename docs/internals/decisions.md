@@ -213,6 +213,14 @@ When QuickRest creates a repository, it adds a second, random key to it (`restic
 
 The kit is shown only after the password is entered again (like every key), and each showing is in the audit log. The page confirms a kit was saved by sending back its fingerprint: a fingerprint is only in a kit, so a kit cannot be marked as saved without being shown. The vault keeps that fingerprint; any change of a key, a repository or a storage gives a different kit, and the status says the saved one is out of date. The kit also names the machine, for who has more than one, and that name is not in the fingerprint: in a container without a `hostname:` it is another one after each update, and up to version 0.3.12 the kit was said to be out of date each time, with nothing changed in it.
 
+## A damaged history is put aside, and stops no backup
+
+No operation starts without a row in history.db: what ran and is written nowhere would be a backup that nobody can account for. Up to version 0.3.12 that made of a damaged database, as a power cut leaves it on a disk that lies about what it wrote, the end of every backup. With its first page gone QuickRest did not start at all, and systemd tried again for ever; with another page gone it started, refused each operation, and told people to look at the free space.
+
+What the history holds is the past. The backups are in the repositories, the plans and the keys in other files. So a database that SQLite says is damaged is kept as `history.db.broken`, a new one is begun, and that is said in the log, by a notification and on the dashboard for a week, with the hint that the disk may be failing. It is looked for at each start (`PRAGMA quick_check`, a tenth of a second for the largest there is), when an operation is recorded, and every hour, since a damage among the old rows is met by who reads them alone. The operations that run then keep their IDs and are in the new one when they end. Of two damaged ones the larger is kept: on a disk that goes on failing the second has an hour of history, the first a year.
+
+A disk that is full, read-only or away damages nothing: there QuickRest waits, and says so, as before. What the new history does not know is asked for again (the lists of the snapshots, the sizes) or is known after the next backup of each plan (how many files it had, and on which disk).
+
 ## The configuration travels inside the repositories, sealed, without keys
 
 A lost node must not mean rebuilding every plan by hand. After each backup, when the configuration changed, QuickRest saves it as a snapshot (tag `qr-config`) in each repository opened with the global key: no other service, no other credentials, and it lives as long as the backups do. Bringing it back needs only a storage set up on the new install, the path of one repository and the global key.

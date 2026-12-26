@@ -2,18 +2,25 @@
 //!
 //! history.db, WAL. One row per operation, with its summary (JSON), its error, the last
 //! LOG_LINES lines of its log and, while it runs, its last progress (saved every few seconds,
-//! so an operation a stop interrupted still shows how far it got). The meta table keeps small values: when each schedule last ran
-//! (for the runs missed while quickrest was stopped), the last statistics of each repository
-//! and the test state of each repository and remote.
+//! so an operation a stop interrupted still shows how far it got). The meta table keeps small
+//! values: when each schedule last ran (for the runs missed while QuickRest was stopped), the last
+//! statistics of each repository and the test state of each repository and remote.
 //!
 //! It cleans itself: purge() drops operations older than KEEP_DAYS, and past KEEP_ROWS the
 //! oldest. Blocking: call it with `spawn_blocking`.
+//!
+//! No operation starts without a row here, so a database that is damaged, as a power cut leaves it on a
+//! disk that fails, would stop every backup, and the service itself at the next start. It is put
+//! aside (BROKEN) and a new one is begun, which is told (scheduler.rs): what is lost is what was,
+//! never a backup. So it is at the start, when an operation is added, and once an hour (purge).
 
-use std::path::Path;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{Connection, OptionalExtension, Row, params, params_from_iter};
+use rusqlite::{Connection, ErrorCode, OptionalExtension, Row, ffi, params, params_from_iter};
 use serde::Serialize;
 use serde_json::Value;
 
@@ -25,6 +32,10 @@ const KEEP_ROWS: i64 = 50_000;
 pub const LOG_LINES: usize = 400;
 /// The longest page of the history.
 const PAGE_MAX: i64 = 500;
+/// Added to the name of a damaged database that was put aside.
+pub const BROKEN: &str = ".broken";
+/// The meta key of a history that was begun again, with when: the one before it was damaged.
+const BEGUN_AGAIN: &str = "begun_again";
 
 /// Waiting for its turn.
 pub const QUEUED: &str = "queued";
@@ -211,49 +222,188 @@ pub struct Ran {
 }
 
 // ---------------------------
+//   is_damaged
+// ---------------------------
+/// Whether an error says that the database is damaged, not that its disk is full, read-only or away.
+fn is_damaged(err: &rusqlite::Error) -> bool {
+    let code = err.sqlite_error_code();
+    matches!(code, Some(ErrorCode::DatabaseCorrupt | ErrorCode::NotADatabase))
+}
+
+// ---------------------------
+//   whole
+// ---------------------------
+/// An error when a database is damaged somewhere. Of the largest that there is, a tenth of a second.
+fn whole(db: &Connection) -> rusqlite::Result<()> {
+    let state: String = db.query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+    if state == "ok" {
+        return Ok(());
+    }
+    Err(rusqlite::Error::SqliteFailure(
+        ffi::Error::new(ffi::SQLITE_CORRUPT),
+        Some(state),
+    ))
+}
+
+// ---------------------------
+//   opened
+// ---------------------------
+/// The database at path, made when there is none, with the operations that a stop interrupted as they were:
+/// they are marked so.
+fn opened(path: &Path) -> rusqlite::Result<(Connection, Vec<Record>)> {
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    whole(&db)?;
+    db.execute_batch(SCHEMA)?;
+    let has_progress: bool = db.query_row(
+        "SELECT COUNT(*) > 0 FROM pragma_table_info('operations') WHERE name = 'progress'",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_progress {
+        db.execute_batch("ALTER TABLE operations ADD COLUMN progress TEXT")?;
+    }
+    let interrupted = {
+        let mut statement = db.prepare(&format!(
+            "SELECT {COLUMNS} FROM operations WHERE status IN (?1, ?2) ORDER BY id"
+        ))?;
+        let rows = statement.query_map(params![QUEUED, RUNNING], record)?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    db.execute(
+        "UPDATE operations SET status = ?1, ended = COALESCE(ended, ?2) WHERE status IN (?3, ?4)",
+        params![INTERRUPTED, now(), QUEUED, RUNNING],
+    )?;
+    Ok((db, interrupted))
+}
+
+// ---------------------------
+//   begun_again
+// ---------------------------
+/// Put the damaged database at path aside (BROKEN), closed by now, and begin a new one. Of two that were
+/// put aside the larger one stays: a disk that fails damages the new one too, which has less.
+fn begun_again(path: &Path) -> rusqlite::Result<Connection> {
+    let named = |suffix: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let size = |path: &Path| std::fs::metadata(path).map_or(0, |found| found.len());
+    let broken = named(BROKEN);
+    let aside = if size(path) < size(&broken) {
+        std::fs::remove_file(path)
+    } else {
+        std::fs::rename(path, broken)
+    };
+    // SQLite brings its journal into it as it closes: one that is still there would be read as the new one's.
+    aside
+        .and_then(|()| gone(&named("-wal")))
+        .and_then(|()| gone(&named("-shm")))
+        .map_err(|err| rusqlite::Error::SqliteFailure(ffi::Error::new(ffi::SQLITE_CANTOPEN), Some(err.to_string())))?;
+    let (db, _) = opened(path)?;
+    db.execute(
+        "INSERT INTO meta (key, value) VALUES (?1, ?2)",
+        params![BEGUN_AGAIN, now().to_string()],
+    )?;
+    Ok(db)
+}
+
+// ---------------------------
+//   begun
+// ---------------------------
+/// When a database was begun in the place of a damaged one.
+fn begun(db: &Connection) -> Option<f64> {
+    let kept = db.query_row("SELECT value FROM meta WHERE key = ?1", params![BEGUN_AGAIN], |row| {
+        row.get::<_, String>(0)
+    });
+    kept.ok()?.parse().ok()
+}
+
+// ---------------------------
+//   gone
+// ---------------------------
+/// Remove a file, if it is there.
+fn gone(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() != io::ErrorKind::NotFound => Err(err),
+        _ => Ok(()),
+    }
+}
+
+// ---------------------------
 //   History
 // ---------------------------
 /// The operations table and the meta values.
 pub struct History {
     /// The database, used by one thread at a time.
     db: Mutex<Connection>,
+    /// Its file.
+    path: PathBuf,
     /// The operations queued or running when quickrest last stopped, until taken.
     interrupted: Mutex<Vec<Record>>,
+    /// The last ID given: a history begun again goes on from there, as do the operations that run.
+    last: AtomicI64,
+    /// What was wrong with the one before this, until it is told.
+    damage: Mutex<Option<String>>,
+    /// When this one was begun in the place of a damaged one (BEGUN_AGAIN).
+    begun: Mutex<Option<f64>>,
 }
 
 // ---------------------------
 //   History impl
 // ---------------------------
 impl History {
-    /// Open (or create) the database, and mark what a stop interrupted (kept for take_interrupted).
+    /// Open (or create) the database, and mark what a stop interrupted (kept for take_interrupted). A
+    /// damaged one is put aside, and another begun.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        let db = Connection::open(path)?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "NORMAL")?;
-        db.execute_batch(SCHEMA)?;
-        let has_progress: bool = db.query_row(
-            "SELECT COUNT(*) > 0 FROM pragma_table_info('operations') WHERE name = 'progress'",
-            [],
-            |row| row.get(0),
-        )?;
-        if !has_progress {
-            db.execute_batch("ALTER TABLE operations ADD COLUMN progress TEXT")?;
-        }
-        let interrupted = {
-            let mut statement = db.prepare(&format!(
-                "SELECT {COLUMNS} FROM operations WHERE status IN (?1, ?2) ORDER BY id"
-            ))?;
-            let rows = statement.query_map(params![QUEUED, RUNNING], record)?;
-            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        let ((db, interrupted), damage) = match opened(path) {
+            Err(err) if is_damaged(&err) => ((begun_again(path)?, Vec::new()), Some(err.to_string())),
+            found => (found?, None),
         };
-        db.execute(
-            "UPDATE operations SET status = ?1, ended = COALESCE(ended, ?2) WHERE status IN (?3, ?4)",
-            params![INTERRUPTED, now(), QUEUED, RUNNING],
-        )?;
+        let last: Option<i64> = db.query_row("SELECT MAX(id) FROM operations", [], |row| row.get(0))?;
+        let begun = begun(&db);
         Ok(Self {
             db: Mutex::new(db),
+            path: path.to_path_buf(),
             interrupted: Mutex::new(interrupted),
+            last: AtomicI64::new(last.unwrap_or(0)),
+            damage: Mutex::new(damage),
+            begun: Mutex::new(begun),
         })
+    }
+
+    /// Put the database aside, which an error says is damaged, and go on with a new one. What runs keeps its
+    /// ID, and its row is written again (update).
+    fn begin_again(&self, why: &rusqlite::Error) -> rusqlite::Result<()> {
+        let mut db = self.db();
+        // Closed before: as it closes SQLite removes the journal at this path, by then that of the new one.
+        *db = Connection::open_in_memory()?;
+        match begun_again(&self.path) {
+            Ok(new) => *db = new,
+            Err(err) => {
+                *db = Connection::open(&self.path)?;
+                return Err(err);
+            }
+        }
+        let last = self.last.load(Ordering::SeqCst);
+        db.execute(
+            "INSERT INTO sqlite_sequence (name, seq) VALUES ('operations', ?1)",
+            params![last],
+        )?;
+        *self.begun.lock().unwrap_or_else(PoisonError::into_inner) = begun(&db);
+        *self.damage.lock().unwrap_or_else(PoisonError::into_inner) = Some(why.to_string());
+        Ok(())
+    }
+
+    /// What was wrong with a history that was put aside since this was last asked, once: to be told.
+    pub fn take_damage(&self) -> Option<String> {
+        self.damage.lock().unwrap_or_else(PoisonError::into_inner).take()
+    }
+
+    /// When this history was begun in the place of a damaged one; None when it was not.
+    pub fn begun(&self) -> Option<f64> {
+        *self.begun.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The operations a stop interrupted (as they were then), once: later calls get none.
@@ -266,19 +416,41 @@ impl History {
         self.db.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Record a new operation and return its ID.
+    /// Record a new operation and return its ID. In a database that turns out to be damaged, in the new one
+    /// that is begun: this is what every operation does first.
     pub fn add(&self, row: &OpRow) -> rusqlite::Result<i64> {
+        match self.insert(None, row) {
+            Err(err) if is_damaged(&err) => {
+                self.begin_again(&err)?;
+                self.insert(None, row)
+            }
+            added => added,
+        }
+    }
+
+    /// Write the row of an operation, with an ID that it has or a new one, and return it.
+    fn insert(&self, id: Option<i64>, row: &OpRow) -> rusqlite::Result<i64> {
         let db = self.db();
         db.execute(
-            "INSERT INTO operations (kind, plan, repo, trigger, status, queued, attempt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![row.kind, row.plan, row.repo, row.trigger, row.status, row.queued, row.attempt],
+            "INSERT INTO operations (id, kind, plan, repo, trigger, status, queued, attempt) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![id, row.kind, row.plan, row.repo, row.trigger, row.status, row.queued, row.attempt],
         )?;
-        Ok(db.last_insert_rowid())
+        let id = db.last_insert_rowid();
+        self.last.fetch_max(id, Ordering::SeqCst);
+        Ok(id)
     }
 
     /// Save the state of an operation; the log, when given, keeps its last LOG_LINES lines. An
-    /// ended one loses its progress.
+    /// ended one loses its progress. One that began before the history was begun again has no row
+    /// there yet.
     pub fn update(&self, id: i64, row: &OpRow, log: Option<&[String]>) -> rusqlite::Result<()> {
+        let known: Option<i64> = self
+            .db()
+            .query_row("SELECT id FROM operations WHERE id = ?1", params![id], |row| row.get(0))
+            .optional()?;
+        if known.is_none() {
+            self.insert(Some(id), row)?;
+        }
         let summary = row.summary.as_ref().map(Value::to_string);
         let db = self.db();
         db.execute(
@@ -521,10 +693,7 @@ impl History {
     /// needs, checked before anything is replaced.
     pub fn check_file(path: &Path) -> rusqlite::Result<()> {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let state: String = db.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
-        if state != "ok" {
-            return Err(rusqlite::Error::InvalidQuery);
-        }
+        whole(&db)?;
         db.query_row("SELECT count(*) FROM operations", [], |row| row.get::<_, i64>(0))?;
         Ok(())
     }
@@ -563,8 +732,15 @@ impl History {
         Ok(removed)
     }
 
-    /// Drop operations older than KEEP_DAYS, and the oldest past KEEP_ROWS; how many went.
+    /// Drop operations older than KEEP_DAYS, and the oldest past KEEP_ROWS; how many went. First look
+    /// whether the database is whole: a damage far from what is written is met by who reads alone.
     pub fn purge(&self, now: f64) -> rusqlite::Result<usize> {
+        let looked = whole(&self.db());
+        if let Err(err) = looked
+            && is_damaged(&err)
+        {
+            self.begin_again(&err)?;
+        }
         let cutoff = now - KEEP_DAYS * 86400.0;
         let db = self.db();
         let mut gone = db.execute(
@@ -797,6 +973,156 @@ mod tests {
         let now_row = reopened.get(running).unwrap().unwrap();
         assert_eq!(now_row.row.status, INTERRUPTED);
         assert_eq!(serde_json::to_value(&now_row).unwrap()["progress"]["phase"], "backup");
+    }
+
+    /// Write over a database, from a byte on, what no page of one is.
+    fn spoil(path: &Path, from: u64) {
+        use std::io::{Seek as _, Write as _};
+        let mut file = std::fs::File::options().write(true).open(path).unwrap();
+        let size = file.seek(io::SeekFrom::End(0)).unwrap();
+        file.seek(io::SeekFrom::Start(from)).unwrap();
+        file.write_all(&vec![0xA5; usize::try_from(size - from).unwrap()]).unwrap();
+    }
+
+    /// The database has all it was given, and keeps none of it in memory: what is on the disk is read again.
+    fn settle(history: &History) {
+        let db = history.db();
+        db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA shrink_memory")
+            .unwrap();
+    }
+
+    /// A database that cannot be read is no reason not to start: it is put aside, whole, and a new one is
+    /// begun, which is told once. One that is not damaged stays, and so does what is no file.
+    #[test]
+    fn a_damaged_history_does_not_stop_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let (path, broken) = (dir.path().join("history.db"), dir.path().join("history.db.broken"));
+        let history = History::open(&path).unwrap();
+        for _ in 0..50 {
+            history.add(&row("backup", "p1", SUCCESS)).unwrap();
+        }
+        drop(history);
+        let history = History::open(&path).unwrap();
+        assert_eq!((history.take_damage(), history.begun()), (None, None));
+        assert_eq!(history.list(&Filter::default(), None, 100).unwrap().len(), 50);
+        drop(history);
+        assert!(!broken.exists());
+        spoil(&path, 0);
+        let old = std::fs::read(&path).unwrap();
+        let history = History::open(&path).unwrap();
+        assert!(history.take_damage().unwrap().contains("not a database"));
+        assert_eq!(history.take_damage(), None);
+        assert_eq!(history.list(&Filter::default(), None, 100).unwrap().len(), 0);
+        assert_eq!(history.add(&row("backup", "p1", SUCCESS)).unwrap(), 1);
+        assert_eq!(std::fs::read(&broken).unwrap(), old);
+        // It is known at the next starts too, for as long as it is told.
+        let begun = history.begun().unwrap();
+        assert!((now() - begun).abs() < 60.0);
+        drop(history);
+        let history = History::open(&path).unwrap();
+        assert_eq!((history.take_damage(), history.begun()), (None, Some(begun)));
+        drop(history);
+        // Of two that were damaged the larger stays, which has more of what was.
+        std::fs::write(&path, "not a database, and a short one: a disk that goes on failing").unwrap();
+        std::fs::write(dir.path().join("history.db-wal"), "its journal").unwrap();
+        let history = History::open(&path).unwrap();
+        assert!(history.take_damage().is_some());
+        assert_eq!(std::fs::read(&broken).unwrap(), old);
+        drop(history);
+        std::fs::write(&path, vec![0xA5; old.len() + 1]).unwrap();
+        std::fs::write(dir.path().join("history.db-wal"), "its journal").unwrap();
+        let history = History::open(&path).unwrap();
+        assert!(history.take_damage().is_some());
+        assert_eq!(std::fs::read(&broken).unwrap().len(), old.len() + 1);
+        assert_eq!(history.add(&row("backup", "p1", SUCCESS)).unwrap(), 1);
+        // No file at all, or one that cannot be opened: nothing is damaged, and nothing is moved.
+        assert!(History::open(dir.path()).is_err());
+        assert!(History::open(&dir.path().join("no/history.db")).is_err());
+        assert!(path.is_file());
+    }
+
+    /// Damaged while it is in use: the operation that comes is recorded in the new one, and those that run
+    /// keep their ID, and are there when they end.
+    #[test]
+    fn a_history_damaged_in_use_is_begun_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let history = History::open(&path).unwrap();
+        for _ in 0..50 {
+            history.add(&row("backup", "p1", SUCCESS)).unwrap();
+        }
+        let running = history.add(&row("prune", "p1", RUNNING)).unwrap();
+        settle(&history);
+        spoil(&path, 4096);
+        let next = history.add(&row("backup", "p2", QUEUED)).unwrap();
+        assert_eq!(next, running + 1);
+        assert!(history.take_damage().is_some());
+        assert!(history.begun().is_some());
+        assert!(dir.path().join("history.db.broken").is_file());
+        assert!(history.get(running).unwrap().is_none());
+        history
+            .save_progress(running, &row("prune", "p1", RUNNING), &json!({"phase": "prune"}))
+            .unwrap();
+        let log = ["done".to_string()];
+        history.update(running, &row("prune", "p1", SUCCESS), Some(&log)).unwrap();
+        let kept = history.get(running).unwrap().unwrap();
+        assert_eq!((kept.row.kind.as_str(), kept.row.status.as_str()), ("prune", SUCCESS));
+        assert_eq!(kept.row.repo.as_deref(), Some("r1"));
+        // The new one is a file as the other was: it is all there at the next start.
+        drop(history);
+        let history = History::open(&path).unwrap();
+        let ids: Vec<i64> = history
+            .list(&Filter::default(), None, 10)
+            .unwrap()
+            .iter()
+            .map(|op| op.id)
+            .collect();
+        assert_eq!(ids, [next, running]);
+        assert_eq!(history.take_damage(), None);
+    }
+
+    /// A damage that no new operation meets, among the old ones, is found by the look of every hour.
+    #[test]
+    fn a_damage_among_the_old_is_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.db");
+        let history = History::open(&path).unwrap();
+        let log = [String::from("a line of the log ").repeat(100)];
+        for _ in 0..200 {
+            let id = history.add(&row("backup", "p1", SUCCESS)).unwrap();
+            history.update(id, &row("backup", "p1", SUCCESS), Some(&log)).unwrap();
+        }
+        assert_eq!(history.purge(now()).unwrap(), 0);
+        settle(&history);
+        let whole = std::fs::read(&path).unwrap();
+        // One page in the middle, of those that hold the logs.
+        let page = whole.len() / 4096 / 2 * 4096;
+        let mut spoilt = whole.clone();
+        spoilt[page..page + 4096].fill(0xA5);
+        std::fs::write(&path, &spoilt).unwrap();
+        assert_eq!(history.add(&row("backup", "p1", SUCCESS)).unwrap(), 201);
+        assert_eq!(history.take_damage(), None);
+        // At a start it would be found too, also where the start itself reads nothing: among the values of meta.
+        let other = dir.path().join("other.db");
+        std::fs::write(&other, &spoilt).unwrap();
+        assert!(History::open(&other).unwrap().take_damage().is_some());
+        let third = dir.path().join("third.db");
+        let kept = History::open(&third).unwrap();
+        for n in 0..500 {
+            kept.set_meta(&format!("snapshots:{n:04}"), &"x".repeat(400)).unwrap();
+        }
+        drop(kept);
+        let mut spoilt = std::fs::read(&third).unwrap();
+        let middle = spoilt.len() / 4096 / 2 * 4096;
+        spoilt[middle..middle + 4096].fill(0xA5);
+        std::fs::write(&third, &spoilt).unwrap();
+        assert!(History::open(&third).unwrap().take_damage().is_some());
+        history.purge(now()).unwrap();
+        assert!(history.take_damage().is_some());
+        assert_eq!(history.add(&row("backup", "p1", SUCCESS)).unwrap(), 202);
+        assert_eq!(history.list(&Filter::default(), None, 100).unwrap().len(), 1);
+        assert_eq!(history.purge(now()).unwrap(), 0);
+        assert_eq!(history.take_damage(), None);
     }
 
     #[test]

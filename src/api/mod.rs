@@ -154,6 +154,8 @@ const STOP_WITH_CLIENT: &[&str] = &["/api/v1/plans/dry-run", "/api/v1/repos/{rep
 const PREVIEW_TIME: Duration = Duration::from_secs(90);
 /// Removing more operations than this at once is refused.
 pub const OPERATIONS_REMOVE_MAX: usize = 500;
+/// For how long it is told that the history was damaged and is a new one, in seconds: a week.
+const DAMAGE_TOLD: f64 = 7.0 * 86400.0;
 /// The IDs named one by one in the audit line of a removal; the rest are counted.
 const AUDIT_IDS: usize = 20;
 /// Removing more snapshots than this at once is refused.
@@ -854,8 +856,16 @@ fn next_run(plan: &crate::config::Plan, now: f64) -> Option<i64> {
     cron::parse(schedule).ok()?.next(now)
 }
 
+/// For the page, that the history was damaged: the one there is was begun in its place, not longer ago than
+/// DAMAGE_TOLD.
+fn damage(begun: Option<f64>, now: f64) -> Option<Value> {
+    begun.filter(|begun| now - begun < DAMAGE_TOLD)?;
+    let file = format!("{}{}", crate::consts::HISTORY_DB, history::BROKEN);
+    Some(json!({"code": "history_damaged", "params": {"file": file}}))
+}
+
 /// The checks made at the start that still hold: a configuration mended since (an import,
-/// a copy brought back) no longer shows as broken.
+/// a copy brought back) no longer shows as broken. And that the history was damaged (damage).
 fn checks_now(parts: &Parts) -> Vec<Value> {
     let broken = parts.store.broken().is_some();
     let problems = !parts.store.load_problems().is_empty();
@@ -868,6 +878,7 @@ fn checks_now(parts: &Parts) -> Vec<Value> {
             _ => true,
         })
         .cloned()
+        .chain(damage(parts.history.begun(), history::now()))
         .collect()
 }
 
