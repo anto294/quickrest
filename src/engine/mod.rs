@@ -300,10 +300,10 @@ impl From<ResticError> for OpError {
 impl From<KeyMissing> for OpError {
     /// Which key is not here.
     fn from(err: KeyMissing) -> Self {
-        let text = if err.own {
-            "the key of this repository is not here"
-        } else {
-            "no global encryption key is set"
+        let text = match err {
+            KeyMissing::Global => "no global encryption key is set",
+            KeyMissing::Own => "the key of this repository is not here",
+            KeyMissing::Unread => "the keys cannot be read: secrets.json is damaged",
         };
         Self::failed(err.code(), text)
     }

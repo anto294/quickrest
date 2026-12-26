@@ -127,21 +127,39 @@ impl From<VaultError> for StoreError {
 // ---------------------------
 //   KeyMissing
 // ---------------------------
-/// A repository whose key is not here: the global one, which is not set, or its own, without which it was
-/// brought back.
+/// Why the key of a repository is not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct KeyMissing {
-    /// Whether it is its own.
-    pub own: bool,
+pub enum KeyMissing {
+    /// No global key is set.
+    Global,
+    /// It has a key of its own, and was brought back without it.
+    Own,
+    /// The secrets cannot be read (Vault::error): nobody can tell which there are.
+    Unread,
 }
 
 // ---------------------------
 //   KeyMissing impl
 // ---------------------------
 impl KeyMissing {
+    /// Of a repository, whose key vault does not have; own: whether it is one of its own.
+    pub fn of(vault: &Vault, own: bool) -> Self {
+        if vault.error.is_some() {
+            Self::Unread
+        } else if own {
+            Self::Own
+        } else {
+            Self::Global
+        }
+    }
+
     /// error.<code> of the page.
     pub fn code(self) -> &'static str {
-        if self.own { "own_key_missing" } else { "global_key_unset" }
+        match self {
+            Self::Global => "global_key_unset",
+            Self::Own => "own_key_missing",
+            Self::Unread => "config_broken",
+        }
     }
 }
 
@@ -344,7 +362,7 @@ impl Store {
         };
         let password = vault.key_of(&repo.id, repo.own_key);
         if password.is_empty() {
-            return Err(KeyMissing { own: repo.own_key });
+            return Err(KeyMissing::of(vault, repo.own_key));
         }
         Ok(self.target_opened(repo, vault, password))
     }

@@ -103,18 +103,18 @@ pub(super) async fn post_key_reveal(State(app): State<App>, body: Bytes) -> Resp
     };
     let repo_id = data.get("repo").and_then(Value::as_str).unwrap_or_default();
     let (config, vault) = parts.store.config_and_vault();
-    let mut missing = KeyMissing { own: false };
+    let mut own = false;
     let key = if repo_id.is_empty() {
         vault.global_password().to_string()
     } else {
         let Some(repo) = config.repo(repo_id) else {
             return error(404, "not_found");
         };
-        missing.own = repo.own_key;
+        own = repo.own_key;
         vault.key_of(&repo.id, repo.own_key).to_string()
     };
     if key.is_empty() {
-        return error(404, missing.code());
+        return error(404, KeyMissing::of(&vault, own).code());
     }
     let which = if repo_id.is_empty() {
         "global".to_string()

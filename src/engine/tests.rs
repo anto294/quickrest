@@ -3343,6 +3343,32 @@ async fn a_copy_does_not_take_again_what_it_forgot() {
     assert_eq!(held(&copy).len(), held(&plan.id).len());
 }
 
+/// A backup that has no key says why: none is set, or the file with all of them cannot be read, where to
+/// set one is no advice.
+#[tokio::test]
+async fn keys_that_cannot_be_read_are_not_keys_that_are_not_set() {
+    for (spoilt, code) in [(true, "config_broken"), (false, "global_key_unset")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (engine, repo, plan) = setup(dir.path()).await;
+        drop(engine);
+        let secrets = dir.path().join("secrets.json");
+        if spoilt {
+            std::fs::write(&secrets, "{\"repo_keys\": {").unwrap();
+        } else {
+            std::fs::remove_file(&secrets).unwrap();
+        }
+        let store = Arc::new(store_in(dir.path()));
+        assert_eq!(store.broken().is_some(), spoilt);
+        let (restic, _) = fake_restic(dir.path());
+        let logs = LogBuffer::new(1000, false);
+        let engine = Engine::new(store, Arc::new(restic), logs, "h", dir.path().join("tmp"), false);
+        let op = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await;
+        assert_eq!((op.status(), op.error_code().as_deref()), (FAILED.to_string(), Some(code)));
+        let said = op.with_log()["error"].as_str().unwrap().to_string();
+        assert_eq!(said.contains("secrets.json is damaged"), spoilt, "{said}");
+    }
+}
+
 /// The parent of a backup is one of this machine that has all its folders, which restic finds by itself, a
 /// folder that is back after a night away among them. With a new folder in the plan there is none: then
 /// it is the last one of the plan, and the other folders are not read again. Nor are they when the
