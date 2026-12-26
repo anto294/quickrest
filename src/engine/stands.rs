@@ -93,6 +93,8 @@ pub(super) struct Looked {
     before: Stood,
     /// What is there now.
     now: BTreeMap<String, Stand>,
+    /// Those whose files have no number of their own (Watch::unnumbered).
+    unnumbered: BTreeSet<String>,
 }
 
 // ---------------------------
@@ -110,6 +112,7 @@ impl Looked {
     ) -> Self {
         let mut looked = Self {
             now: standing(disks, plan, present),
+            unnumbered: present.iter().filter(|folder| disks.unnumbered(folder)).cloned().collect(),
             ..Self::default()
         };
         let fstab = disks.wanted_in(&plan.paths);
@@ -147,6 +150,11 @@ impl Looked {
         }
         looked.before = before;
         looked
+    }
+
+    /// Whether none of these folders has files with a number of their own.
+    pub(super) fn unnumbered(&self, folders: &[String]) -> bool {
+        !folders.is_empty() && folders.iter().all(|folder| self.unnumbered.contains(folder))
     }
 
     /// The folders that held something at the last whole backup, and what was mounted in them.

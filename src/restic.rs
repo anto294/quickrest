@@ -2409,6 +2409,49 @@ exit 3
         assert!(there.join(&inner).is_file());
     }
 
+    /// What the backup of a FAT asks the real engine for (ground::unnumbered): a file that is only another
+    /// one by its number is not read again, as it is otherwise; one written since is.
+    async fn not_by_number(restic: &Restic, dir: &std::path::Path) {
+        let (card, never) = (dir.join("card"), CancellationToken::new());
+        let (file, other) = (card.join("photo.jpg"), dir.join("other"));
+        std::fs::create_dir(&card).unwrap();
+        std::fs::write(&file, "first").unwrap();
+        let to = target(&dir.join("card-repo").to_string_lossy());
+        restic.json(&to, &["init"], &never).await.unwrap();
+        let backup = async |more: &[&str]| {
+            let mut found = Value::Null;
+            let mut on_json = |line: &Value| {
+                if line["message_type"] == "summary" {
+                    found = line.clone();
+                }
+            };
+            let mut args: Vec<String> = ["backup", "--json"].iter().chain(more).map(ToString::to_string).collect();
+            args.push(card.to_string_lossy().into_owned());
+            let ran = restic.run(&to, &args, Some(&mut on_json), None, None, false, &never);
+            assert_eq!(ran.await.unwrap().exit_code, EXIT_OK);
+            ["files_new", "files_changed", "files_unmodified"].map(|key| found[key].as_u64().unwrap())
+        };
+        // The same file with another number, as after another mount.
+        let mounted_again = || {
+            let written = std::fs::metadata(&file).unwrap().modified().unwrap();
+            std::fs::copy(&file, &other).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&other)
+                .unwrap()
+                .set_modified(written)
+                .unwrap();
+            std::fs::rename(&other, &file).unwrap();
+        };
+        assert_eq!(backup(&[]).await, [1, 0, 0]);
+        mounted_again();
+        assert_eq!(backup(&["--ignore-inode"]).await, [0, 0, 1]);
+        mounted_again();
+        assert_eq!(backup(&[]).await, [0, 1, 0]);
+        std::fs::write(&file, "other").unwrap();
+        assert_eq!(backup(&["--ignore-inode"]).await, [0, 1, 0]);
+    }
+
     #[tokio::test]
     async fn real_engine() {
         let Ok(binary) = std::env::var("QUICKREST_TEST_ENGINE") else {
@@ -2445,6 +2488,7 @@ exit 3
         assert_eq!((scan.folders[0].files, scan.folders[0].bytes, scan.errors), (1, 7, 0));
         assert_eq!(scan.folders[0].apart, []);
         counts_apart(&restic, &data).await;
+        not_by_number(&restic, dir.path()).await;
         std::fs::remove_file(data.join("skipped.tmp")).unwrap();
         let cancel = CancellationToken::new();
         for url in [folder("local"), format!("rclone:box:{}", folder("remote"))] {

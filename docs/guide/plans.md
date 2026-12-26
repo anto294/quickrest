@@ -108,6 +108,11 @@ backed up as that link and nothing else. The page says so as it [counts](#dry-ru
 and **Back up that folder** puts the folder it leads to in its place; each backup of a plan saved so
 ends with a warning.
 
+**After the first backup only what changed is read**: the files that are new, or that have another size
+or other times than at the backup before. Each snapshot has all of them all the same, and is restored
+by itself. Of a FAT or an exFAT, as most cards and USB disks are, the size and the time of the last write
+decide, when all the folders of the plan are on such disks: they keep nothing more of a file.
+
 ### Containers
 
 **Containers** lists those of this machine, Docker's and Podman's, project by project. Tick one, or

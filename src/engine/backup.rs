@@ -439,6 +439,11 @@ impl Engine {
         // What did not change since the last backup is not read again.
         let before = self.backed_up(plan).await;
         args.extend(before.found_by(&self.host, &present).map(|by| format!("--group-by={by}")));
+        // On a FAT or an exFAT the size and the time of the last write tell it: restic would look at two
+        // things more, which are others at each mount.
+        if looked.as_ref().is_some_and(|looked| looked.unnumbered(&present)) {
+            args.push("--ignore-inode".into());
+        }
         args.extend(plan.sources().filter_args());
         // Not its own repository, nor one that grows with it.
         for held in self

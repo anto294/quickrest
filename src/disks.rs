@@ -521,6 +521,11 @@ impl Watch {
         ground::stands(&self.paths, Path::new(&self.real(folder)))
     }
 
+    /// Whether no file of folder has a number of its own (ground::unnumbered); blocking.
+    pub fn unnumbered(&self, folder: &str) -> bool {
+        ground::unnumbered(&self.paths, Path::new(&self.real(folder)))
+    }
+
     /// What fstab mounts, but for what keeps nothing, each with whether it may be away: mounted when
     /// needed (noauto), or not missed (nofail).
     fn fstab(&self) -> Vec<(Stand, bool)> {

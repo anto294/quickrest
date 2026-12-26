@@ -3409,6 +3409,46 @@ async fn a_backup_goes_on_from_the_last_of_its_plan() {
     assert_eq!(sets().as_array().unwrap().len(), 2);
 }
 
+/// Of a FAT or an exFAT, a card or most USB disks, the size and the time of the last write tell what
+/// changed: by the rest, which Linux makes up at each mount, all of it would be read again. When a plan
+/// has a folder elsewhere too, or a disk mounted inside, there the rest counts.
+#[tokio::test]
+async fn a_card_is_not_read_again_at_each_mount() {
+    let dir = tempfile::tempdir().unwrap();
+    let (before, repo, plan) = setup(dir.path()).await;
+    let (restic, commands) = fake_restic(dir.path());
+    let (logs, tmp) = (LogBuffer::new(1000, false), dir.path().join("tmp"));
+    let engine = Engine::new(Arc::clone(&before.store), Arc::new(restic), logs, "nas", tmp, false);
+    let paths = crate::disks::tests::paths_in(dir.path());
+    let mountinfo = paths.mountinfo.clone();
+    engine.set_disks(Arc::new(crate::disks::Watch::new(paths)));
+    let data = std::fs::canonicalize(dir.path().join("data")).unwrap();
+    let at = |name: &str| data.join(name).to_string_lossy().into_owned();
+    let (docs, card, inside) = (at("docs"), at("card"), at("card/inside"));
+    std::fs::create_dir(&card).unwrap();
+    std::fs::write(at("card/photo.jpg"), "x").unwrap();
+    let mut document = serde_json::to_value(before.store.config().plan(&plan).unwrap()).unwrap();
+    document["paths"] = json!([docs, card]);
+    document["retries"] = json!(0);
+    before.store.save_plan(Some(&plan), &document).await.unwrap();
+    let aside = async |mounts: &[(&str, &str, &str)], status: &str| {
+        std::fs::write(&mountinfo, mounted_now(mounts)).unwrap();
+        let told = run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.with_log();
+        assert_eq!(told["status"], status, "{told}");
+        let told = commands.lock().unwrap();
+        let line = told.iter().rev().find(|line| line.contains("backup --json")).unwrap();
+        line.split(' ').any(|word| word == "--ignore-inode")
+    };
+    let (first, second) = ((docs.as_str(), "vfat", "/dev/sdb1"), (card.as_str(), "exfat", "/dev/sdc1"));
+    assert!(!aside(&[], SUCCESS).await);
+    assert!(!aside(&[second], SUCCESS).await, "the documents are elsewhere");
+    assert!(aside(&[first, second], SUCCESS).await);
+    assert!(!aside(&[first, second, (&inside, "ext4", "/dev/sdd1")], SUCCESS).await);
+    // The one that is not plugged in is an empty folder of the system's disk, and is left out.
+    std::fs::remove_file(at("docs/a.txt")).unwrap();
+    assert!(aside(&[second], WARNING).await);
+}
+
 /// On a storage that refuses deletions, a backup leaves the retention to it, and a forget,
 /// a prune or a console command that writes is refused; reading still runs.
 #[tokio::test]
