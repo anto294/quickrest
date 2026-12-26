@@ -36,7 +36,7 @@ Five fields, as in crontab(5): **minute hour day-of-month month day-of-week**.
 | day of week | 0–7 (0 and 7 are Sunday) | `sun`…`sat` |
 
 Each field takes `*`, a number, a range `a-b`, a step `*/n`, `a-b/n` or `a/n`, and lists of
-those joined by commas. Two additions:
+those joined by commas. A range of days may end on Sunday: `sat-sun`. Two additions:
 
 - `L` in the day of the month is its last day, in a list too: `0 3 1,15,L * *`.
 - `day#n` in the day of the week is the n-th such day of the month, n from 1 to 5:

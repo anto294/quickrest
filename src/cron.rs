@@ -3,10 +3,10 @@
 //! The five fields of crontab(5): minute, hour, day of month, month, day of week. Each takes
 //! `*`, a number, a range `a-b`, a step `*/n`, `a-b/n` or `a/n`, and lists of those joined by
 //! commas; months and days of the week also take their English names (`jan`, `mon`), and
-//! Sunday is 0 or 7. The macros `@hourly`, `@daily` (`@midnight`), `@weekly`, `@monthly` and
-//! `@yearly` (`@annually`) work too. As in Vixie cron, when both the day of the month and the
-//! day of the week are restricted (neither starts with `*`), a day that matches either one
-//! matches.
+//! Sunday is 0 or 7, whichever a range needs (`sat-sun`). The macros `@hourly`, `@daily`
+//! (`@midnight`), `@weekly`, `@monthly` and `@yearly` (`@annually`) work too. As in Vixie cron,
+//! when both the day of the month and the day of the week are restricted (neither starts with
+//! `*`), a day that matches either one matches.
 //!
 //! Two additions, for the schedule picker: `L` in the day of the month is its last day (in a
 //! list too: `1,15,L`), and `day#n` in the day of the week is the n-th such day of the month
@@ -44,8 +44,10 @@ const MONTHS: [&str; 12] = [
 const DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
 /// The names of the fields, for the errors.
 const FIELD_NAMES: [&str; 5] = ["minute", "hour", "day", "month", "weekday"];
+/// Sunday as the last day of a week: the same as 0, the first.
+const SUNDAY_LAST: u32 = 7;
 /// (low, high) of each field.
-const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)];
+const RANGES: [(u32, u32); 5] = [(0, 59), (0, 23), (1, 31), (1, 12), (0, SUNDAY_LAST)];
 /// An expression longer than this is refused.
 const MAX_LENGTH: usize = 200;
 /// How far to look for the next or previous run: 5 years covers every leap day.
@@ -298,6 +300,12 @@ fn field_of(text: &str, index: usize) -> Result<u64, CronError> {
             (low, high)
         } else if let Some((first, last)) = base.split_once('-') {
             let (start, end) = (value_of(first, index)?, value_of(last, index)?);
+            // Sunday ends a week as well as it starts one: "sat-sun".
+            let end = if index == 4 && end == 0 && start > 0 {
+                SUNDAY_LAST
+            } else {
+                end
+            };
             if start > end {
                 return Err(CronError::value(index, part));
             }
@@ -313,8 +321,8 @@ fn field_of(text: &str, index: usize) -> Result<u64, CronError> {
             value += step.unwrap_or(1);
         }
     }
-    if index == 4 && values & (1 << 7) != 0 {
-        values = (values & !(1 << 7)) | 1;
+    if index == 4 && values & (1 << SUNDAY_LAST) != 0 {
+        values = (values & !(1 << SUNDAY_LAST)) | 1;
     }
     Ok(values)
 }
@@ -450,6 +458,23 @@ mod tests {
         assert!(!cron.matches(at(2030, 1, 7, 2, 31)));
         assert_eq!(parse("@daily").unwrap(), parse("0 0 * * *").unwrap());
         assert_eq!(parse("0 0 * * 7").unwrap(), parse("0 0 * * sun").unwrap());
+        // A range of days may end on Sunday, by any of its names; no other goes around.
+        for weekend in ["sat-sun", "6-0", "6-7", "SAT-SUN/1"] {
+            let cron = parse(&format!("0 0 * * {weekend}")).unwrap();
+            assert_eq!(cron, parse("0 0 * * 0,6").unwrap(), "{weekend}");
+        }
+        assert_eq!(parse("0 0 * * mon-sun").unwrap(), parse("0 0 * * 0-6").unwrap());
+        assert_eq!(parse("0 0 * * sun-sun").unwrap(), parse("0 0 * * 0").unwrap());
+        assert_eq!(parse("0 0 * * fri-sun/2").unwrap(), parse("0 0 * * 5,0").unwrap());
+        for around in [
+            "0 0 * * fri-mon",
+            "0 0 * * 6-1",
+            "0 0 * dec-jan *",
+            "0 22-0 * * *",
+            "0 5-0 * * *",
+        ] {
+            assert_eq!(parse(around).unwrap_err().code, "cron_value", "{around}");
+        }
         assert!(parse("5/20 * * jan *").unwrap().matches(at(2030, 1, 1, 0, 45)));
         assert!(parse("1,2 3-4/1 * * *").unwrap().matches(at(2030, 1, 1, 4, 2)));
     }
