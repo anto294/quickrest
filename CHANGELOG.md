@@ -102,6 +102,8 @@ All notable changes are recorded here. The format follows [Keep a Changelog](htt
 - What was written in a page in the very moment it came was lost when an operation started or ended just then: the page was drawn twice.
 - After a backup, the page of its plan could go on saying **No backup yet**, or the backup before, until something else happened: on a busy machine the service told the backup as over an instant before it had written it down.
 - The bell never said how an operation ended, and a screen reader did not hear it: of a backup it kept only that it was queued.
+- With the keyboard, giving up a question asked by a notice under the bell led back to the top of the page. It leads to the bell.
+- An operation during which the clock was set back had lasted "-1d 23h", in the page.
 - In the drawing of a retention, the dots of the snapshots kept ran under its line, over the dates.
 - In Chrome, the words of a side panel showed for a line under its buttons, at the foot of the screen.
 

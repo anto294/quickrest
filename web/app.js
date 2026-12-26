@@ -711,7 +711,9 @@ function watchAlerts() {
     event.target.style.right = `${Math.max(8, window.innerWidth - place.right)}px`;
   });
   document.getElementById("alerts").addEventListener("click", (event) => {
-    if (event.target.closest("button")) document.getElementById("alerts").hidePopover();
+    if (!event.target.closest("button")) return;
+    document.getElementById("alerts").hidePopover();
+    keyboardToBell();
   });
 }
 

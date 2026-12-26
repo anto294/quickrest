@@ -4050,6 +4050,16 @@ test("with the storage of a plan lost the page says how a copy takes its place",
   const place = page.getByText("do not create it again, empty: a copy of this plan has its snapshots, and can take its place");
   await expect(place).toBeVisible();
   expect(await overflows(page)).toEqual([]);
+  // The notice is under the bell, and closes when its button is used: who gives up with the keyboard goes
+  // on from the bell, not from the top of the page.
+  await page.getByRole("button", { name: "Use the copy" }).press("Enter");
+  const dialog = page.getByRole("dialog", { name: "Make this copy the main repository?" });
+  await expect(dialog).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(dialog).toBeHidden();
+  await expect(page.locator("#alerts-button")).toBeFocused();
+  await page.keyboard.press("Enter");
+  await expect(place).toBeVisible();
   copy = "failed";
   await page.reload();
   const again = page.getByText("If its storage is reachable and the folder was emptied, create it again");

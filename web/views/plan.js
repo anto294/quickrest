@@ -579,7 +579,7 @@ function useCopyDialog(plan, copies) {
   const told = (key, times) => t(key, { count: times.length, n: number(times.length), time: snapTime({ time: times[0] }) });
   let copy = copies[0];
   const text = el("p");
-  const has = el("p", { class: "muted" });
+  const has = el("p", { class: "muted", role: "status" });
   const lacks = el("p", { class: "warning small", role: "status" });
   const error = el("p", { class: "error", role: "alert" });
   // One that is lost may take long to say so: what the copy has does not wait for it.
