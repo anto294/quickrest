@@ -673,7 +673,7 @@ def main():
             save(folder, data)
             return
         tags = opts.get("tag", [])
-        mine = [s for s in data["snapshots"] if all(t in s["tags"] for t in tags)]
+        mine = sorted((s for s in data["snapshots"] if all(t in s["tags"] for t in tags)), key=lambda s: s["time"])
         keep_last = int(opts.get("keep-last", ["0"])[0] or 0)
         keep = mine[-keep_last:] if keep_last else mine
         # As restic: a snapshot with a tag of --keep-tag is kept whatever the counts.
@@ -691,8 +691,10 @@ def main():
         # "original", else its ID) and the same tags is; a tag changed makes it copied again.
         first = lambda s: (s.get("original") or s["id"], tuple(sorted(s["tags"])))
         have = {first(s) for s in data["snapshots"]}
+        # Those named, else those with the tags.
+        chosen = lambda s: any(s["id"].startswith(p) for p in pos) if pos else all(t in s["tags"] for t in tags)
         for snap in source["snapshots"]:
-            if all(t in snap["tags"] for t in tags) and first(snap) not in have:
+            if chosen(snap) and first(snap) not in have:
                 data["snapshots"].append(snap)
                 shutil.copytree(source_folder / "data" / snap["id"], folder / "data" / snap["id"], dirs_exist_ok=True)
                 print(f"snapshot {snap['id'][:8]} copied")

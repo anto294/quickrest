@@ -16,6 +16,11 @@ use crate::ground::Stand;
 use crate::history::LACKS;
 use crate::restic::{FileError, is_full};
 
+/// The meta key, before the ID of a plan, of the sets of folders its backups were made of (folders_held).
+const HELD: &str = "held:";
+/// The sets kept: more than the disks of a plan that come and go.
+const HELD_SETS: usize = 8;
+
 /// What look_at_sources gives: the folders that are there, those that are links with where they
 /// lead, and what they stand on, where that can be told.
 type Sources = (Vec<String>, Vec<(String, String)>, Option<Looked>);
@@ -36,6 +41,14 @@ fn incomplete(missing: &[String], unread: &FileErrors) -> String {
         return "Some files could not be read".into();
     }
     said.join(". ")
+}
+
+// ---------------------------
+//   covered
+// ---------------------------
+/// Whether one of the sets of folders that backups were made of has all these.
+fn covered(held: &[Vec<String>], folders: &[String]) -> bool {
+    held.iter().any(|set| folders.iter().all(|folder| set.contains(folder)))
 }
 
 impl Engine {
@@ -396,6 +409,13 @@ impl Engine {
             format!("--compression={}", repo.compression),
         ];
         args.extend(plan.tags.iter().map(|t| format!("--tag={t}")));
+        // What did not change since the last backup is not read again: restic looks for one that has all
+        // these folders. With a new one in the plan there is none yet, and it would read them all: then
+        // the last one of the plan will do, whatever folders it has.
+        let held = self.folders_held(plan).await;
+        if copy.is_none() && !held.is_empty() && !covered(&held, &present) {
+            args.push("--group-by=tags".into());
+        }
         args.extend(plan.sources().filter_args());
         // The folders read from snapshots of their filesystems, taken now (not for a local copy).
         let taken = if plan.fs_snapshot && copy.is_none() {
@@ -445,6 +465,9 @@ impl Engine {
             }
         };
         unread.end(self, op, "read");
+        if copy.is_none() && !covered(&held, &present) {
+            self.keep_folders_held(plan, held, present.clone()).await;
+        }
         op.summary(|summary| {
             if unread.count > 0 {
                 summary.insert("file_errors".into(), json!(unread.count));
@@ -494,6 +517,24 @@ impl Engine {
             self.remember(op, plan, looked, stood).await;
         }
         Ok(())
+    }
+
+    /// The sets of folders that the backups of a plan were made of, the last ones: none when nobody knows.
+    async fn folders_held(&self, plan: &Plan) -> Vec<Vec<String>> {
+        let (history, key) = (Arc::clone(&self.history), format!("{HELD}{}", plan.id));
+        let kept = tokio::task::spawn_blocking(move || history.get_meta(&key)).await;
+        let text = kept.ok().and_then(Result::ok).flatten().unwrap_or_default();
+        serde_json::from_str(&text).unwrap_or_default()
+    }
+
+    /// Add to them the folders that a backup was just made of, in the place of the sets with some of them
+    /// alone. One that cannot be written costs a backup that reads what it had not to.
+    async fn keep_folders_held(&self, plan: &Plan, mut held: Vec<Vec<String>>, folders: Vec<String>) {
+        held.retain(|set| !set.iter().all(|folder| folders.contains(folder)));
+        held.push(folders);
+        held.drain(..held.len().saturating_sub(HELD_SETS));
+        let (history, key) = (Arc::clone(&self.history), format!("{HELD}{}", plan.id));
+        let _ = tokio::task::spawn_blocking(move || history.set_meta(&key, &json!(held).to_string())).await;
     }
 
     /// The folders of a plan that are there, those among them that are links, and what they stand on.
@@ -667,14 +708,15 @@ impl Engine {
                     }
                     op.phase("replicas");
                     self.log(op, &format!("Copying to {}", replica.name), SOURCE_RESTIC);
-                    self.restic(
-                        op,
-                        &replica_target,
-                        &["copy".to_string(), format!("--tag={}", plan.tag())],
-                        None,
-                        Some(&source),
-                    )
-                    .await?;
+                    // A repository that lets nothing go has every snapshot there was: those that the
+                    // copy has forgotten would go there again each night, to be forgotten again.
+                    let args = if forget && self.keeps_all(repo).is_some() && self.keeps_all(&replica).is_none() {
+                        let kept = self.kept_by_retention(op, plan, &source).await?;
+                        ["copy", "--"].map(str::to_string).into_iter().chain(kept).collect()
+                    } else {
+                        vec!["copy".to_string(), format!("--tag={}", plan.tag())]
+                    };
+                    self.restic(op, &replica_target, &args, None, Some(&source)).await?;
                 }
                 if forget && self.keeps_all(&replica).is_none() {
                     let _alone = self.exclusive(&replica.id, &op.cancel).await?;

@@ -3177,6 +3177,131 @@ async fn protected_snapshots_are_never_forgotten() {
     assert_eq!(op.status(), SUCCESS);
 }
 
+/// A copy of a repository that lets nothing go takes the snapshots that its own retention keeps, those
+/// that are pinned too, and not each night all those that it has forgotten. While the retention
+/// waits, and in a plan that keeps everything, it takes them all.
+#[tokio::test]
+async fn a_copy_does_not_take_again_what_it_forgot() {
+    let dir = tempfile::tempdir().unwrap();
+    let (engine, _, _) = setup(dir.path()).await;
+    let store = Arc::clone(&engine.store);
+    let near = store.config().storages[0].id.clone();
+    let far = local_storage(&store, dir.path(), "far").await;
+    let keep = json!({"keep_last": 2, "keep_daily": 0, "keep_weekly": 0, "keep_monthly": 0});
+    let extra = json!({"retention": keep, "replicas": [{"storage": far, "path": "copy"}]});
+    let plan = plan_on(&store, dir.path(), &near, "kept", extra).await;
+    let copy = plan.replicas[0].id.clone();
+    store.edit_config(|config| config.storages.iter_mut().find(|s| s.id == near).unwrap().append_only = true);
+    let (made, never) = (["init".to_string()], CancellationToken::new());
+    for repo in [&plan.id, &copy] {
+        let target = store.target(store.config().repo(repo).unwrap(), None).unwrap();
+        let outcome = engine.restic.run(&target, &made, None, None, None, false, &never).await;
+        assert_eq!(outcome.unwrap().exit_code, 0);
+    }
+    let backup = async || {
+        let told = run(&engine, BACKUP, &plan.id, Some(&plan.id), Value::Null).await.with_log();
+        assert_eq!(told["status"], SUCCESS, "{told}");
+        let count = |text: &str| {
+            told["log"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|l| l.to_string().contains(text))
+                .count()
+        };
+        count(" copied")
+    };
+    let held = |repo: &str| {
+        let folder = store.config().repo(repo).unwrap().url.clone();
+        let text = std::fs::read_to_string(PathBuf::from(&folder).join("repo.json")).unwrap();
+        let told: Value = serde_json::from_str(&text).unwrap();
+        let plans = |snapshot: &&Value| snapshot["tags"].to_string().contains(&plan.tag());
+        told["snapshots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(plans)
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    for night in 1..=6 {
+        assert_eq!(backup().await, 1, "night {night}: the new one alone");
+        assert_eq!((held(&plan.id).len(), held(&copy).len()), (night, night.min(2)));
+    }
+    // An old one, pinned where it cannot be forgotten, goes to the copy and stays.
+    let url = store.config().repo(&plan.id).unwrap().url.clone();
+    let file = PathBuf::from(&url).join("repo.json");
+    let mut told: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    let first = held(&plan.id)[0]["id"].clone();
+    let snapshots = told["snapshots"].as_array_mut().unwrap();
+    let pinned = snapshots.iter_mut().find(|snapshot| snapshot["id"] == first).unwrap();
+    pinned["tags"].as_array_mut().unwrap().push(json!(crate::config::PIN_TAG));
+    std::fs::write(&file, told.to_string()).unwrap();
+    assert_eq!((backup().await, held(&copy).len()), (2, 3));
+    assert_eq!((backup().await, held(&copy).len()), (1, 3));
+    // Kept forever: every one of them.
+    let mut document = serde_json::to_value(store.config().plan(&plan.id).unwrap()).unwrap();
+    document["forget"] = json!(false);
+    store.save_plan(Some(&plan.id), &document).await.unwrap();
+    assert_eq!(backup().await, held(&plan.id).len() - 3);
+    assert_eq!(held(&copy).len(), held(&plan.id).len());
+}
+
+/// The parent of a backup is one that has all its folders, which restic finds by itself, a folder that is
+/// back after a night away among them. With a new folder in the plan there is none: then it is the last
+/// one of the plan, and the other folders are not read again.
+#[tokio::test]
+async fn a_backup_goes_on_from_the_last_of_its_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let (before, repo, plan) = setup(dir.path()).await;
+    let (restic, commands) = fake_restic(dir.path());
+    let logs = LogBuffer::new(1000, false);
+    let tmp = dir.path().join("tmp");
+    let engine = Engine::new(Arc::clone(&before.store), Arc::new(restic), logs, "h", tmp, false);
+    let grouped = async |status: &str| {
+        assert_eq!(run(&engine, BACKUP, &repo, Some(&plan), Value::Null).await.status(), status);
+        let told = commands.lock().unwrap();
+        let mut of_plan = told.iter().rev().filter(|line| line.contains("backup --json"));
+        of_plan.next().unwrap().contains("--group-by=tags")
+    };
+    let folder = |name: &str| dir.path().join("data").join(name).to_string_lossy().into_owned();
+    let plan_of = async |names: &[&str]| {
+        for name in names {
+            std::fs::create_dir_all(folder(name)).unwrap();
+        }
+        let mut document = serde_json::to_value(engine.store.config().plan(&plan).unwrap()).unwrap();
+        document["paths"] = names.iter().map(|name| folder(name)).collect();
+        document["retries"] = json!(0);
+        engine.store.save_plan(Some(&plan), &document).await.unwrap();
+        engine.accept_stands(&plan).await;
+    };
+    let held = || {
+        let kept = engine.history.get_meta(&format!("held:{plan}")).unwrap().unwrap();
+        serde_json::from_str::<Vec<Vec<String>>>(&kept).unwrap()
+    };
+    plan_of(&["docs", "films"]).await;
+    assert!(!grouped(SUCCESS).await, "nothing is known of the backups there were");
+    assert!(!grouped(SUCCESS).await);
+    // One more folder: once, then there is one that has them all.
+    plan_of(&["docs", "films", "mail"]).await;
+    assert!(grouped(SUCCESS).await);
+    assert!(!grouped(SUCCESS).await);
+    assert_eq!(
+        held(),
+        [vec![folder("docs"), folder("films"), folder("mail")]],
+        "one with fewer is no use"
+    );
+    // One away for a night, then back: the backup of before has them all.
+    std::fs::remove_dir(folder("films")).unwrap();
+    assert!(!grouped(WARNING).await);
+    std::fs::create_dir(folder("films")).unwrap();
+    assert!(!grouped(SUCCESS).await);
+    // Another in the place of one: the last backup has most of them.
+    plan_of(&["docs", "mail", "photos"]).await;
+    assert!(grouped(SUCCESS).await);
+    assert_eq!(held().len(), 2);
+}
+
 /// On a storage that refuses deletions, a backup leaves the retention to it, and a forget,
 /// a prune or a console command that writes is refused; reading still runs.
 #[tokio::test]
