@@ -1185,13 +1185,20 @@ impl Store {
     /// the key of each go to the other. With keep the repository of before stays, as a copy; else it is left
     /// out of the plan, and its keys stay in the vault as those of a copy that is taken away do. The plan as
     /// it is now. What the history keeps of the two is the caller's to follow (dashboard::repositories_swapped).
-    pub async fn use_copy(&self, copy: &str, keep: bool) -> Result<Plan, StoreError> {
+    ///
+    /// seen is the plan as the caller looked at it, and at what is in the copy: with its repositories in other
+    /// places by now, another change came first and nothing is exchanged.
+    pub async fn use_copy(&self, seen: &Plan, copy: &str, keep: bool) -> Result<Plan, StoreError> {
         let _guard = self.save_lock.lock().await;
         let mut next = (*self.config()).clone();
         let of_it = |replica: &config::Replica| replica.id == copy;
-        let Some(plan) = next.plans.iter_mut().find(|plan| plan.replicas.iter().any(of_it)) else {
+        let plan = next.plans.iter_mut().find(|plan| plan.id == seen.id);
+        let Some(plan) = plan.filter(|plan| plan.replicas.iter().any(of_it)) else {
             return Err(StoreError::not_found());
         };
+        if plan.places() != seen.places() {
+            return Err(StoreError::changed_elsewhere());
+        }
         for replica in plan.replicas.iter_mut().filter(|replica| of_it(replica)) {
             std::mem::swap(&mut plan.storage, &mut replica.storage);
             std::mem::swap(&mut plan.path, &mut replica.path);
@@ -2605,7 +2612,7 @@ pub mod tests {
         let before = vec![of(&plan.id, "main", "main"), of(&copy, "copy", "copy")];
         let after = vec![of(&plan.id, "copy", "copy"), of(&copy, "main", "main")];
         assert_eq!(places_of(&store, &plan.id), before);
-        let now = store.use_copy(&copy, true).await.unwrap();
+        let now = store.use_copy(&plan, &copy, true).await.unwrap();
         assert_eq!(
             (now.storage.as_str(), now.replicas[0].storage.as_str()),
             (plan.replicas[0].storage.as_str(), plan.storage.as_str())
@@ -2616,16 +2623,22 @@ pub mod tests {
             assert_eq!(places_of(store, &plan.id), after);
             assert_eq!((store.config().plan(&plan.id), store.vault().swapped()), (Some(&now), None));
         }
-        assert_eq!(store.use_copy(&copy, true).await.unwrap(), plan);
+        // The same request once more, of who had not seen the first: it does not undo it.
+        assert_eq!(
+            codes(store.use_copy(&plan, &copy, true).await.unwrap_err()),
+            ["changed_elsewhere"]
+        );
+        assert_eq!(places_of(&store, &plan.id), after);
+        assert_eq!(store.use_copy(&now, &copy, true).await.unwrap(), plan);
         assert_eq!(places_of(&store, &plan.id), before);
         // Neither one that is no copy, nor the repository of the plan itself.
         for other in ["nope0000", plan.id.as_str()] {
             assert!(matches!(
-                store.use_copy(other, true).await,
+                store.use_copy(&plan, other, true).await,
                 Err(StoreError::Invalid(404, "not_found", _))
             ));
         }
-        let alone = store.use_copy(&copy, false).await.unwrap();
+        let alone = store.use_copy(&plan, &copy, false).await.unwrap();
         assert!(alone.replicas.is_empty() && alone.path == "copy");
         assert_eq!(places_of(&store, &plan.id), after[..1]);
         assert_eq!(store.vault().repo_password(&copy), "main-key-12345");
@@ -2639,7 +2652,7 @@ pub mod tests {
             json!({"name": "Two", "replicas": own}),
         )
         .await;
-        let now = store.use_copy(&two.replicas[0].id, true).await.unwrap();
+        let now = store.use_copy(&two, &two.replicas[0].id, true).await.unwrap();
         assert_eq!((now.own_key, now.replicas[0].own_key), (true, false));
         let keys: Vec<String> = places_of(&store, &two.id).into_iter().map(|(_, _, key, _)| key).collect();
         assert_eq!(keys, ["copy-key-67890", "global-key-123"]);
@@ -2684,7 +2697,7 @@ pub mod tests {
             (before.clone(), None)
         );
         // Both were, and what says so was still there.
-        let now = again.use_copy(&copy, true).await.unwrap();
+        let now = again.use_copy(&plan, &copy, true).await.unwrap();
         let after = places_of(&again, &plan.id);
         let mark = Change {
             swapped: Some(why),
@@ -2694,13 +2707,16 @@ pub mod tests {
         let again = store_in(dir.path());
         assert_eq!((places_of(&again, &plan.id), again.vault().swapped()), (after, None));
         assert_eq!(again.config().plan(&plan.id), Some(&now));
-        again.use_copy(&copy, true).await.unwrap();
+        again.use_copy(&now, &copy, true).await.unwrap();
         // Neither file can be written over a folder: the secrets first, then the configuration alone.
         for (file, name) in [(&secrets, "secrets"), (&dir.path().join("config.json"), "config")] {
             let kept = std::fs::read(file).unwrap();
             std::fs::remove_file(file).unwrap();
             std::fs::create_dir_all(file.join("in the way")).unwrap();
-            assert!(matches!(again.use_copy(&copy, true).await, Err(StoreError::Io(_))), "{name}");
+            assert!(
+                matches!(again.use_copy(&plan, &copy, true).await, Err(StoreError::Io(_))),
+                "{name}"
+            );
             assert_eq!(
                 (places_of(&again, &plan.id), again.vault().swapped()),
                 (before.clone(), None),

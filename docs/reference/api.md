@@ -213,7 +213,7 @@ what the system said (`text`) and, for the first three codes, the `address` trie
 | `GET /api/v1/repos/{repo}/snapshots` | V | its snapshots |
 | `POST /api/v1/repos/{repo}/test` | O | test the repository |
 | `POST /api/v1/repos/{repo}/check`, `prune`, `verify`, `stats`, `unlock` | O | check, prune, restore test, measure, unlock |
-| `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), or an operation of the plan is queued or runs (`plan_busy`) |
+| `POST /api/v1/repos/{repo}/use` | A | let this copy take the place of the repository of its plan: `{"keep": true}` (or nothing) keeps that one as a copy, `false` leaves it out of the plan. The two change IDs, so the plan's own repository still has the plan's, and each keeps its keys and what is known of it. The answer is that of a plan saved, `{"plan", "tested"}`. `409` when the copy does not open (with the code of why), has no snapshot of the plan (`copy_empty`), an operation of the plan is queued or runs (`plan_busy`), or the plan was changed while the copy was looked at (`changed_elsewhere`) |
 | `POST /api/v1/repos/{repo}/snapshots/pin` | O | pin a snapshot |
 | `POST /api/v1/repos/{repo}/snapshots/unpin` | A, P | unpin it |
 | `POST /api/v1/repos/{repo}/snapshots/forget` | A, P | delete snapshots (or start their wait) |

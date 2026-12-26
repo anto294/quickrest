@@ -410,7 +410,7 @@ pub(super) async fn post_use_copy(State(app): State<App>, Path(id): Path<String>
         let Some(_still) = parts.engine.still(&plan.id).await else {
             return error(409, "plan_busy");
         };
-        let changed = match parts.store.use_copy(&copy.id, keep).await {
+        let changed = match parts.store.use_copy(plan, &copy.id, keep).await {
             Ok(changed) => changed,
             Err(err) => return store_error(parts, err),
         };
